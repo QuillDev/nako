@@ -1,0 +1,84 @@
+import type { Generated } from "kysely";
+import { z } from "zod";
+
+export const SessionRowSchema = z.object({
+  id: z.string(),
+  source: z.string(),
+  user_id: z.string().nullable(),
+  chat_id: z.string().nullable(),
+  chat_type: z.string().nullable(),
+  thread_id: z.string().nullable(),
+  display_name: z.string().nullable(),
+  model: z.string().nullable(),
+  provider: z.string().nullable(),
+  system_prompt: z.string().nullable(),
+  parent_session_id: z.string().nullable(),
+  started_at: z.coerce.number(),
+  ended_at: z.coerce.number().nullable(),
+  end_reason: z.string().nullable(),
+  message_count: z.coerce.number(),
+  tool_call_count: z.coerce.number(),
+  input_tokens: z.coerce.number(),
+  output_tokens: z.coerce.number(),
+  cache_read_tokens: z.coerce.number(),
+  cache_write_tokens: z.coerce.number(),
+  reasoning_tokens: z.coerce.number(),
+  cwd: z.string().nullable(),
+  title: z.string().nullable(),
+  last_activity_at: z.coerce.number().nullable(),
+  profile_name: z.string().nullable(),
+  archived: z.coerce.number(),
+  pinned: z.coerce.number(),
+  hidden: z.coerce.number(),
+});
+
+export type SessionRow = z.infer<typeof SessionRowSchema>;
+
+export const MessageRowSchema = z.object({
+  id: z.coerce.number(),
+  session_id: z.string(),
+  role: z.string(),
+  content: z.string().nullable(),
+  tool_call_id: z.string().nullable(),
+  tool_calls: z.string().nullable(),
+  tool_name: z.string().nullable(),
+  timestamp: z.coerce.number(),
+  token_count: z.coerce.number().nullable(),
+  finish_reason: z.string().nullable(),
+  reasoning: z.string().nullable(),
+  compacted: z.coerce.number(),
+  active: z.coerce.number(),
+});
+
+export type MessageRow = z.infer<typeof MessageRowSchema>;
+
+export const SessionUsageRowSchema = z.object({
+  session_id: z.string(),
+  model: z.string(),
+  provider: z.string(),
+  api_call_count: z.coerce.number(),
+  input_tokens: z.coerce.number(),
+  output_tokens: z.coerce.number(),
+  cache_read_tokens: z.coerce.number(),
+  cache_write_tokens: z.coerce.number(),
+  reasoning_tokens: z.coerce.number(),
+  estimated_cost_usd: z.coerce.number(),
+  first_seen: z.coerce.number().nullable(),
+  last_seen: z.coerce.number().nullable(),
+});
+
+export type SessionUsageRow = z.infer<typeof SessionUsageRowSchema>;
+
+export const KvRowSchema = z.object({
+  key: z.string(),
+  value: z.string(),
+});
+
+export type KvRow = z.infer<typeof KvRowSchema>;
+
+export interface Database {
+  sessions: SessionRow;
+  messages: Omit<MessageRow, "id"> & { id: Generated<number> };
+  session_model_usage: SessionUsageRow;
+  kv: KvRow;
+}

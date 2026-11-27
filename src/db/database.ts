@@ -1,0 +1,332 @@
+import { Database as BunSqlite, type SQLQueryBindings } from "bun:sqlite";
+import { chmodSync, existsSync, mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import {
+  CompiledQuery,
+  type DatabaseConnection,
+  type Driver,
+  Kysely,
+  PostgresDialect,
+  type QueryResult,
+  type RawBuilder,
+  SqliteAdapter,
+  SqliteIntrospector,
+  SqliteQueryCompiler,
+  sql,
+} from "kysely";
+import { Pool } from "pg";
+import type { z } from "zod";
+import type { Database } from "./schemas.ts";
+
+export type DbDialectKind = "sqlite" | "postgres";
+
+export type AppDatabase = {
+  readonly kind: DbDialectKind;
+  readonly db: Kysely<Database>;
+  close: () => Promise<void>;
+};
+
+class BunSqliteConnection implements DatabaseConnection {
+  readonly #db: BunSqlite;
+
+  constructor(db: BunSqlite) {
+    this.#db = db;
+  }
+
+  executeQuery<R>(compiledQuery: CompiledQuery): Promise<QueryResult<R>> {
+    const stmt = this.#db.query(compiledQuery.sql);
+    const params = compiledQuery.parameters as SQLQueryBindings[];
+    if (stmt.columnNames.length > 0) {
+      const rows = stmt.all(...params) as R[];
+      return Promise.resolve({ rows });
+    }
+    const result = stmt.run(...params);
+    return Promise.resolve({
+      numAffectedRows: BigInt(result.changes),
+      insertId: BigInt(result.lastInsertRowid),
+      rows: [],
+    });
+  }
+
+  async *streamQuery<R>(compiledQuery: CompiledQuery): AsyncIterableIterator<QueryResult<R>> {
+    const stmt = this.#db.query(compiledQuery.sql);
+    const params = compiledQuery.parameters as SQLQueryBindings[];
+    for (const row of stmt.iterate(...params)) {
+      yield { rows: [row as R] };
+    }
+  }
+}
+
+class BunSqliteDriver implements Driver {
+  readonly #db: BunSqlite;
+  readonly #connection: BunSqliteConnection;
+  #lock: Promise<void> = Promise.resolve();
+  #releaseLock: (() => void) | null = null;
+
+  constructor(path: string) {
+    if (path !== ":memory:") {
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    }
+    this.#db = new BunSqlite(path, { create: true });
+    if (path !== ":memory:" && existsSync(path)) {
+      chmodSync(path, 0o600);
+    }
+    this.#db.run("PRAGMA journal_mode = WAL");
+    this.#db.run("PRAGMA synchronous = NORMAL");
+    this.#db.run("PRAGMA busy_timeout = 5000");
+    this.#db.run("PRAGMA foreign_keys = ON");
+    this.#connection = new BunSqliteConnection(this.#db);
+  }
+
+  init(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  async acquireConnection(): Promise<DatabaseConnection> {
+    const previous = this.#lock;
+    let release!: () => void;
+    this.#lock = new Promise<void>((res) => {
+      release = res;
+    });
+    await previous;
+    this.#releaseLock = release;
+    return this.#connection;
+  }
+
+  async beginTransaction(connection: DatabaseConnection): Promise<void> {
+    await connection.executeQuery(CompiledQuery.raw("begin"));
+  }
+
+  async commitTransaction(connection: DatabaseConnection): Promise<void> {
+    await connection.executeQuery(CompiledQuery.raw("commit"));
+  }
+
+  async rollbackTransaction(connection: DatabaseConnection): Promise<void> {
+    await connection.executeQuery(CompiledQuery.raw("rollback"));
+  }
+
+  releaseConnection(): Promise<void> {
+    const release = this.#releaseLock;
+    this.#releaseLock = null;
+    release?.();
+    return Promise.resolve();
+  }
+
+  destroy(): Promise<void> {
+    this.#db.close();
+    return Promise.resolve();
+  }
+}
+
+const SQLITE_SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    user_id TEXT,
+    chat_id TEXT,
+    chat_type TEXT,
+    thread_id TEXT,
+    display_name TEXT,
+    model TEXT,
+    provider TEXT,
+    system_prompt TEXT,
+    parent_session_id TEXT,
+    started_at REAL NOT NULL,
+    ended_at REAL,
+    end_reason TEXT,
+    message_count INTEGER NOT NULL DEFAULT 0,
+    tool_call_count INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    cwd TEXT,
+    title TEXT,
+    last_activity_at REAL,
+    profile_name TEXT DEFAULT 'default',
+    archived INTEGER NOT NULL DEFAULT 0,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    hidden INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_sessions_source_activity ON sessions(source, archived, last_activity_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_sessions_chat_id ON sessions(source, chat_id)`,
+  `CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    content TEXT,
+    tool_call_id TEXT,
+    tool_calls TEXT,
+    tool_name TEXT,
+    timestamp REAL NOT NULL,
+    token_count INTEGER,
+    finish_reason TEXT,
+    reasoning TEXT,
+    compacted INTEGER NOT NULL DEFAULT 0,
+    active INTEGER NOT NULL DEFAULT 1
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)`,
+  `CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(content, content='messages', content_rowid='id')`,
+  `CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(rowid, content) VALUES (new.id, COALESCE(new.content, ''));
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.id, COALESCE(old.content, ''));
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.id, COALESCE(old.content, ''));
+    INSERT INTO messages_fts(rowid, content) VALUES (new.id, COALESCE(new.content, ''));
+  END`,
+  `CREATE TABLE IF NOT EXISTS session_model_usage (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT '',
+    api_call_count INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd REAL NOT NULL DEFAULT 0,
+    first_seen REAL,
+    last_seen REAL,
+    PRIMARY KEY (session_id, model, provider)
+  )`,
+  `CREATE TABLE IF NOT EXISTS kv (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  )`,
+];
+
+const POSTGRES_SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    user_id TEXT,
+    chat_id TEXT,
+    chat_type TEXT,
+    thread_id TEXT,
+    display_name TEXT,
+    model TEXT,
+    provider TEXT,
+    system_prompt TEXT,
+    parent_session_id TEXT,
+    started_at DOUBLE PRECISION NOT NULL,
+    ended_at DOUBLE PRECISION,
+    end_reason TEXT,
+    message_count INTEGER NOT NULL DEFAULT 0,
+    tool_call_count INTEGER NOT NULL DEFAULT 0,
+    input_tokens BIGINT NOT NULL DEFAULT 0,
+    output_tokens BIGINT NOT NULL DEFAULT 0,
+    cache_read_tokens BIGINT NOT NULL DEFAULT 0,
+    cache_write_tokens BIGINT NOT NULL DEFAULT 0,
+    reasoning_tokens BIGINT NOT NULL DEFAULT 0,
+    cwd TEXT,
+    title TEXT,
+    last_activity_at DOUBLE PRECISION,
+    profile_name TEXT DEFAULT 'default',
+    archived INTEGER NOT NULL DEFAULT 0,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    hidden INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_sessions_source_activity ON sessions(source, archived, last_activity_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_sessions_chat_id ON sessions(source, chat_id)`,
+  `CREATE TABLE IF NOT EXISTS messages (
+    id BIGSERIAL PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    content TEXT,
+    tool_call_id TEXT,
+    tool_calls TEXT,
+    tool_name TEXT,
+    timestamp DOUBLE PRECISION NOT NULL,
+    token_count INTEGER,
+    finish_reason TEXT,
+    reasoning TEXT,
+    compacted INTEGER NOT NULL DEFAULT 0,
+    active INTEGER NOT NULL DEFAULT 1
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)`,
+  `CREATE INDEX IF NOT EXISTS idx_messages_fts ON messages USING GIN (to_tsvector('english', COALESCE(content, '')))`,
+  `CREATE TABLE IF NOT EXISTS session_model_usage (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT '',
+    api_call_count INTEGER NOT NULL DEFAULT 0,
+    input_tokens BIGINT NOT NULL DEFAULT 0,
+    output_tokens BIGINT NOT NULL DEFAULT 0,
+    cache_read_tokens BIGINT NOT NULL DEFAULT 0,
+    cache_write_tokens BIGINT NOT NULL DEFAULT 0,
+    reasoning_tokens BIGINT NOT NULL DEFAULT 0,
+    estimated_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
+    first_seen DOUBLE PRECISION,
+    last_seen DOUBLE PRECISION,
+    PRIMARY KEY (session_id, model, provider)
+  )`,
+  `CREATE TABLE IF NOT EXISTS kv (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  )`,
+];
+
+export function isPostgresUrl(target: string): boolean {
+  return target.startsWith("postgres://") || target.startsWith("postgresql://");
+}
+
+export async function openDatabase(target: string): Promise<AppDatabase> {
+  if (isPostgresUrl(target)) {
+    const pool = new Pool({ connectionString: target });
+    const db = new Kysely<Database>({
+      dialect: new PostgresDialect({ pool }),
+    });
+    for (const stmt of POSTGRES_SCHEMA_STATEMENTS) {
+      await sql.raw(stmt).execute(db);
+    }
+    return {
+      kind: "postgres",
+      db,
+      close: async () => {
+        await db.destroy();
+      },
+    };
+  }
+
+  const db = new Kysely<Database>({
+    dialect: {
+      createAdapter: () => new SqliteAdapter(),
+      createDriver: () => new BunSqliteDriver(target),
+      createIntrospector: (instance) => new SqliteIntrospector(instance),
+      createQueryCompiler: () => new SqliteQueryCompiler(),
+    },
+  });
+  for (const stmt of SQLITE_SCHEMA_STATEMENTS) {
+    await sql.raw(stmt).execute(db);
+  }
+  return {
+    kind: "sqlite",
+    db,
+    close: async () => {
+      await db.destroy();
+    },
+  };
+}
+
+export async function queryRows<T extends z.ZodType>(
+  db: Kysely<Database>,
+  query: RawBuilder<unknown>,
+  schema: T,
+): Promise<z.infer<T>[]> {
+  const { rows } = await query.execute(db);
+  return rows.map((row) => schema.parse(row));
+}
+
+export async function queryOne<T extends z.ZodType>(
+  db: Kysely<Database>,
+  query: RawBuilder<unknown>,
+  schema: T,
+): Promise<z.infer<T> | null> {
+  const { rows } = await query.execute(db);
+  const first = rows[0];
+  return first === undefined ? null : schema.parse(first);
+}

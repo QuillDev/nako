@@ -1,0 +1,246 @@
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import YAML from "yaml";
+import { z } from "zod";
+import type { McpServerConfig } from "../config/index.ts";
+import { defineTool, type ToolRegistry } from "../tools/registry.ts";
+import { McpConnection, type McpToolInfo, transportKind } from "./client.ts";
+
+type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>;
+
+export type McpServerState = "disabled" | "connecting" | "connected" | "needs_auth" | "error" | "stopped";
+
+export type McpServerStatus = {
+  name: string;
+  transport: "stdio" | "http" | "invalid";
+  enabled: boolean;
+  state: McpServerState;
+  error: string | null;
+  authorization_url: string | null;
+  tools: number;
+  server: { name: string; version: string } | null;
+};
+
+type ServerEntry = {
+  config: McpServerConfig;
+  state: McpServerState;
+  error: string | null;
+  connection: McpConnection | null;
+  tools: McpToolInfo[];
+};
+
+/** `whim-erp` → `whim_erp`: registry names keep to letters, digits and `_`. */
+function cleanName(s: string): string {
+  return s.replaceAll(/[^A-Za-z0-9_]/g, "_");
+}
+
+export function mcpToolName(server: string, tool: string): string {
+  return `mcp__${cleanName(server)}__${cleanName(tool)}`;
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function toolAllowed(cfg: McpServerConfig, tool: string): boolean {
+  if (cfg.tools && cfg.tools.length > 0 && !cfg.tools.includes(tool)) return false;
+  return !cfg.disabled_tools?.includes(tool);
+}
+
+/**
+ * Connects the MCP servers from config.yaml `mcp_servers`, registers their tools into the
+ * ToolRegistry (deferred by default, named mcp__<server>__<tool>), and serves the Portal's
+ * status / list / test / enable / disable / tools actions.
+ */
+export class McpManager {
+  readonly #registry: ToolRegistry;
+  readonly #profileHome: string;
+  readonly #configPath: string;
+  readonly #env: Record<string, string | undefined> | undefined;
+  readonly #fetch: FetchLike | undefined;
+  readonly #servers = new Map<string, ServerEntry>();
+
+  constructor(options: {
+    registry: ToolRegistry;
+    profileHome: string;
+    servers?: Record<string, McpServerConfig>;
+    configPath?: string;
+    env?: Record<string, string | undefined>;
+    fetch?: FetchLike;
+  }) {
+    this.#registry = options.registry;
+    this.#profileHome = options.profileHome;
+    this.#configPath = options.configPath ?? join(options.profileHome, "config.yaml");
+    this.#env = options.env;
+    this.#fetch = options.fetch;
+    for (const [name, config] of Object.entries(options.servers ?? {})) {
+      this.#servers.set(name, { config, state: config.enabled === false ? "disabled" : "stopped", error: null, connection: null, tools: [] });
+    }
+  }
+
+  get #tokenDir(): string {
+    return join(this.#profileHome, "mcp-tokens");
+  }
+
+  #entry(name: string): ServerEntry {
+    const entry = this.#servers.get(name);
+    if (!entry) throw new Error(`No MCP server named "${name}"`);
+    return entry;
+  }
+
+  async startAll(): Promise<McpServerStatus[]> {
+    await Promise.allSettled([...this.#servers.entries()].filter(([, e]) => e.config.enabled !== false).map(([name]) => this.start(name)));
+    return this.status();
+  }
+
+  async start(name: string): Promise<McpServerStatus> {
+    const entry = this.#entry(name);
+    await this.#disconnect(name, entry);
+    entry.state = "connecting";
+    entry.error = null;
+    let connection: McpConnection | null = null;
+    try {
+      connection = new McpConnection(name, entry.config, { tokenDir: this.#tokenDir, env: this.#env, fetch: this.#fetch });
+      await connection.connect();
+      entry.tools = await connection.listTools();
+      entry.connection = connection;
+      entry.state = "connected";
+      this.#register(name, entry);
+    } catch (err) {
+      await connection?.close().catch(() => undefined);
+      entry.connection = null;
+      entry.tools = [];
+      entry.error = errorText(err);
+      entry.state = connection?.authorizationUrl ? "needs_auth" : "error";
+      if (connection?.authorizationUrl) entry.error = `Sign-in needed: ${connection.authorizationUrl}`;
+    }
+    return this.#statusOf(name, entry, connection?.authorizationUrl ?? null);
+  }
+
+  async stop(name: string): Promise<McpServerStatus> {
+    const entry = this.#entry(name);
+    await this.#disconnect(name, entry);
+    entry.state = entry.config.enabled === false ? "disabled" : "stopped";
+    return this.#statusOf(name, entry, null);
+  }
+
+  async #disconnect(name: string, entry: ServerEntry): Promise<void> {
+    this.#registry.unregisterSource(`mcp:${name}`);
+    const conn = entry.connection;
+    entry.connection = null;
+    entry.tools = [];
+    await conn?.close().catch(() => undefined);
+  }
+
+  #register(name: string, entry: ServerEntry): void {
+    this.#registry.unregisterSource(`mcp:${name}`);
+    for (const tool of entry.tools) {
+      if (!toolAllowed(entry.config, tool.name)) continue;
+      this.#registry.register(
+        defineTool({
+          name: mcpToolName(name, tool.name),
+          description: tool.description || `${tool.name} from MCP server ${name}`,
+          parameters: z.record(z.string(), z.unknown()),
+          jsonSchema: tool.inputSchema,
+          deferred: entry.config.deferred ?? true,
+          source: `mcp:${name}`,
+          execute: async (args, ctx) => {
+            let live = this.#servers.get(name)?.connection;
+            if (!live?.connected) {
+              // The server went away (crash, idle close): reconnect once before failing the call.
+              const restarted = await this.start(name);
+              live = this.#servers.get(name)?.connection;
+              if (restarted.state !== "connected" || !live) return { error: `MCP server "${name}" is ${restarted.state}: ${restarted.error ?? ""}` };
+            }
+            return live.callTool(tool.name, args, ctx.signal);
+          },
+        }),
+      );
+    }
+  }
+
+  #statusOf(name: string, entry: ServerEntry, authUrl: string | null): McpServerStatus {
+    let transport: McpServerStatus["transport"] = "invalid";
+    try {
+      transport = transportKind(entry.config);
+    } catch {
+      // Reported through `error` once a start is attempted.
+    }
+    return {
+      name,
+      transport,
+      enabled: entry.config.enabled !== false,
+      state: entry.state,
+      error: entry.error,
+      authorization_url: authUrl ?? entry.connection?.authorizationUrl ?? null,
+      tools: entry.tools.filter((t) => toolAllowed(entry.config, t.name)).length,
+      server: entry.connection?.serverInfo ?? null,
+    };
+  }
+
+  status(): McpServerStatus[] {
+    return [...this.#servers.entries()].map(([name, e]) => this.#statusOf(name, e, null));
+  }
+
+  /** Configured servers with their non-secret connection details. */
+  list(): Array<{ name: string; transport: string; enabled: boolean; command?: string; args?: string[]; url?: string; deferred: boolean }> {
+    return [...this.#servers.entries()].map(([name, e]) => {
+      const row: { name: string; transport: string; enabled: boolean; command?: string; args?: string[]; url?: string; deferred: boolean } = {
+        name,
+        transport: e.config.url ? "http" : e.config.command ? "stdio" : "invalid",
+        enabled: e.config.enabled !== false,
+        deferred: e.config.deferred ?? true,
+      };
+      if (e.config.command) Object.assign(row, { command: e.config.command, args: e.config.args ?? [] });
+      if (e.config.url) row.url = e.config.url;
+      return row;
+    });
+  }
+
+  /** Connects a throwaway client, lists the tools and disconnects; the live connection is untouched. */
+  async test(name: string): Promise<{ ok: boolean; tools: string[]; error: string | null; elapsed_ms: number }> {
+    const entry = this.#entry(name);
+    const started = Date.now();
+    const conn = new McpConnection(name, entry.config, { tokenDir: this.#tokenDir, env: this.#env, fetch: this.#fetch });
+    try {
+      await conn.connect();
+      const tools = await conn.listTools();
+      return { ok: true, tools: tools.map((t) => t.name), error: null, elapsed_ms: Date.now() - started };
+    } catch (err) {
+      return { ok: false, tools: [], error: errorText(err), elapsed_ms: Date.now() - started };
+    } finally {
+      await conn.close().catch(() => undefined);
+    }
+  }
+
+  tools(name: string): Array<McpToolInfo & { registered_as: string; enabled: boolean }> {
+    const entry = this.#entry(name);
+    return entry.tools.map((t) => Object.assign({}, t, { registered_as: mcpToolName(name, t.name), enabled: toolAllowed(entry.config, t.name) }));
+  }
+
+  async enable(name: string): Promise<McpServerStatus> {
+    const entry = this.#entry(name);
+    entry.config = { ...entry.config, enabled: true };
+    this.#persistEnabled(name, true);
+    return this.start(name);
+  }
+
+  async disable(name: string): Promise<McpServerStatus> {
+    const entry = this.#entry(name);
+    entry.config = { ...entry.config, enabled: false };
+    this.#persistEnabled(name, false);
+    return this.stop(name);
+  }
+
+  #persistEnabled(name: string, enabled: boolean): void {
+    const doc = existsSync(this.#configPath) ? YAML.parseDocument(readFileSync(this.#configPath, "utf8")) : new YAML.Document({});
+    doc.setIn(["mcp_servers", name, "enabled"], enabled);
+    const tmp = `${this.#configPath}.tmp.${process.pid}`;
+    writeFileSync(tmp, doc.toString(), "utf8");
+    renameSync(tmp, this.#configPath);
+  }
+
+  async shutdown(): Promise<void> {
+    await Promise.allSettled([...this.#servers.entries()].map(([name, e]) => this.#disconnect(name, e)));
+  }
+}

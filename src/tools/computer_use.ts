@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { defineTool, type ContentResult, type RegisteredTool } from "./registry.ts";
@@ -12,8 +13,21 @@ const ALIASES: Record<string, string> = {
   move: "move_cursor",
 };
 
+function findManagedCuaDriver(profileHome: string): string | null {
+  const roots = [join(profileHome, "tools"), join(homedir(), ".nako", "tools"), join(homedir(), ".hermes", "tools")];
+  for (const root of roots) {
+    if (!existsSync(root)) continue;
+    for (const entry of readdirSync(root).toSorted().toReversed()) {
+      if (!entry.startsWith("cua-driver")) continue;
+      const candidate = join(root, entry, "cua-driver");
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
 export function createComputerUseTools(deps: { profileHome: string; binary?: string; socket?: string }): RegisteredTool[] {
-  const binary = () => deps.binary ?? process.env.CUA_DRIVER_PATH ?? which("cua-driver");
+  const binary = () => deps.binary ?? process.env.CUA_DRIVER_PATH ?? which("cua-driver") ?? findManagedCuaDriver(deps.profileHome);
   return [
     defineTool({
       name: "computer_use",

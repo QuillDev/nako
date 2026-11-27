@@ -712,19 +712,31 @@ export class PortalLink {
       mcp_servers: () => rt.facade.mcpServers(rt.profile),
       mcp_catalog: () => [],
       mcp_install: unsupported("Installing MCP servers"),
-      mcp_add: unsupported("Adding MCP servers"),
+      mcp_add: (body: unknown) =>
+        refusing(() => {
+          if (!rt.facade.mcpAdd) throw new ValueError("Adding MCP servers isn't available here");
+          return rt.facade.mcpAdd(rt.profile, body);
+        }),
       mcp_set_enabled: (name: string, enabled: boolean) =>
         refusing(() => {
           if (!rt.facade.mcpSetEnabled) throw new ValueError("Turning MCP servers on and off isn't available here");
           return rt.facade.mcpSetEnabled(rt.profile, String(name), Boolean(enabled));
         }),
-      mcp_remove: unsupported("Removing MCP servers"),
+      mcp_remove: (name: string) =>
+        refusing(() => {
+          if (!rt.facade.mcpRemove) throw new ValueError("Removing MCP servers isn't available here");
+          return rt.facade.mcpRemove(rt.profile, String(name));
+        }),
       mcp_test: (name: string) =>
         refusing(() => {
           if (!rt.facade.mcpTest) throw new ValueError("Testing MCP servers isn't available here");
           return rt.facade.mcpTest(rt.profile, String(name));
         }),
-      mcp_set_tools: unsupported("Choosing MCP tools"),
+      mcp_set_tools: (name: string, tools: string[], on: string[]) =>
+        refusing(() => {
+          if (!rt.facade.mcpSetTools) throw new ValueError("Choosing MCP tools isn't available here");
+          return rt.facade.mcpSetTools(rt.profile, String(name), Array.isArray(tools) ? tools.map(String) : [], Array.isArray(on) ? on.map(String) : []);
+        }),
       mcp_start_signin: unsupported("MCP sign-in"),
       mcp_signin: unsupported("MCP sign-in"),
       mcp_cancel_signin: unsupported("MCP sign-in"),

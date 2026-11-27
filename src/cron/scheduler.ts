@@ -2,10 +2,21 @@
  * Runs a profile's scheduled jobs from `<profileHome>/cron/jobs.json`, the same file Nako keeps:
  * `{jobs: [...], updated_at}`, each job with a schedule of kind "cron" (5-field expression),
  * "interval" (every N minutes) or "once" (an ISO time). Unknown job fields are kept as they are.
+ *
+ * Supports:
+ * - IANA timezones (`job.timezone`)
+ * - Pre-run `script` + `no_agent` + JSON wake gate (`{"wakeAgent": false}`)
+ * - `monitor_script` hash-suppressed change detection + diff injection
+ * - `context_from` (e.g. `["self"]` or upstream job id/name) from `cron/output/<id>/`
+ * - `skills` / `skill` prompt preloading
+ * - Silent output suppression (`[SILENT]`, `NO_REPLY`, blank)
+ * - `failure_deliver` routing + `attach_to_session` mirroring + per-run archiving
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { extname, join } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { extname, isAbsolute, join } from "node:path";
 import { z } from "zod";
+import { loadProfileEnv } from "../config/index.ts";
 
 const FIELD_RANGES = [
   { min: 0, max: 59 },
@@ -16,6 +27,7 @@ const FIELD_RANGES = [
 ] as const;
 const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 const DAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+const WEEKDAY_SHORT: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
 const MACROS: Record<string, string> = {
   "@yearly": "0 0 1 1 *",
   "@annually": "0 0 1 1 *",
@@ -26,6 +38,10 @@ const MACROS: Record<string, string> = {
   "@hourly": "0 * * * *",
 };
 const SCRIPT_TIMEOUT_MS = 120_000;
+const MAX_CONTEXT_CHARS = 8_000;
+const MAX_DIFF_CHARS = 4_000;
+const MONITOR_SNAPSHOT_FILE = "monitor_last_output.txt";
+const SILENT_RE = /^\s*(?:\[SILENT\]|SILENT|NO_REPLY|\[NO_REPLY\])\s*$/i;
 
 export type CronExpression = {
   minutes: Set<number>;
@@ -91,52 +107,98 @@ export function parseCron(expression: string): CronExpression {
   }
 }
 
-function dayMatches(cron: CronExpression, date: Date): boolean {
-  const dom = cron.days.has(date.getDate());
-  const dow = cron.weekdays.has(date.getDay());
-  // Standard cron: when both day fields are restricted, either one matching is enough.
+type DateParts = { month: number; day: number; hour: number; minute: number; weekday: number };
+
+function partsInZone(date: Date, timeZone?: string | null): DateParts {
+  if (!timeZone) {
+    return {
+      month: date.getMonth() + 1,
+      day: date.getDate(),
+      hour: date.getHours(),
+      minute: date.getMinutes(),
+      weekday: date.getDay(),
+    };
+  }
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hourCycle: "h23",
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "numeric",
+    weekday: "short",
+  });
+  const p = Object.fromEntries(fmt.formatToParts(date).map((x) => [x.type, x.value]));
+  return {
+    month: Number(p.month),
+    day: Number(p.day),
+    hour: Number(p.hour) % 24,
+    minute: Number(p.minute),
+    weekday: WEEKDAY_SHORT[p.weekday!] ?? 0,
+  };
+}
+
+function dayMatchesParts(cron: CronExpression, parts: DateParts): boolean {
+  const dom = cron.days.has(parts.day);
+  const dow = cron.weekdays.has(parts.weekday);
   if (!cron.anyDay && !cron.anyWeekday) return dom || dow;
   return dom && dow;
 }
 
-/** Whether the expression fires in the minute that holds `date` (local time). */
-export function cronMatches(expression: string | CronExpression, date: Date): boolean {
+/** Whether the expression fires in the minute that holds `date` (in `timeZone`, or host local time). */
+export function cronMatches(expression: string | CronExpression, date: Date, timeZone?: string | null): boolean {
   const cron = typeof expression === "string" ? parseCron(expression) : expression;
-  return (
-    cron.minutes.has(date.getMinutes()) &&
-    cron.hours.has(date.getHours()) &&
-    cron.months.has(date.getMonth() + 1) &&
-    dayMatches(cron, date)
-  );
+  const parts = partsInZone(date, timeZone);
+  return cron.minutes.has(parts.minute) && cron.hours.has(parts.hour) && cron.months.has(parts.month) && dayMatchesParts(cron, parts);
 }
 
-/** The first minute strictly after `after` that the expression fires in (local time). */
-export function nextCronTime(expression: string | CronExpression, after: Date): Date {
+/** The first minute strictly after `after` that the expression fires in (in `timeZone`, or host local time). */
+export function nextCronTime(expression: string | CronExpression, after: Date, timeZone?: string | null): Date {
   const cron = typeof expression === "string" ? parseCron(expression) : expression;
-  const t = new Date(after.getTime());
-  t.setSeconds(0, 0);
-  t.setMinutes(t.getMinutes() + 1);
+  if (!timeZone) {
+    const t = new Date(after.getTime());
+    t.setSeconds(0, 0);
+    t.setMinutes(t.getMinutes() + 1);
+    const limit = after.getTime() + 5 * 366 * 24 * 3600 * 1000;
+    while (t.getTime() <= limit) {
+      if (!cron.months.has(t.getMonth() + 1)) {
+        t.setMonth(t.getMonth() + 1, 1);
+        t.setHours(0, 0, 0, 0);
+        continue;
+      }
+      if (!dayMatchesParts(cron, partsInZone(t))) {
+        t.setDate(t.getDate() + 1);
+        t.setHours(0, 0, 0, 0);
+        continue;
+      }
+      if (!cron.hours.has(t.getHours())) {
+        t.setHours(t.getHours() + 1, 0, 0, 0);
+        continue;
+      }
+      if (!cron.minutes.has(t.getMinutes())) {
+        t.setMinutes(t.getMinutes() + 1, 0, 0);
+        continue;
+      }
+      return t;
+    }
+    throw new Error("That cron expression never fires");
+  }
+  let ms = Math.floor(after.getTime() / 60_000) * 60_000 + 60_000;
   const limit = after.getTime() + 5 * 366 * 24 * 3600 * 1000;
-  while (t.getTime() <= limit) {
-    if (!cron.months.has(t.getMonth() + 1)) {
-      t.setMonth(t.getMonth() + 1, 1);
-      t.setHours(0, 0, 0, 0);
+  while (ms <= limit) {
+    const candidate = new Date(ms);
+    const p = partsInZone(candidate, timeZone);
+    if (!cron.months.has(p.month) || !dayMatchesParts(cron, p)) {
+      const leftMin = (23 - p.hour) * 60 + (60 - p.minute);
+      ms += Math.max(1, leftMin - 60) * 60_000;
       continue;
     }
-    if (!dayMatches(cron, t)) {
-      t.setDate(t.getDate() + 1);
-      t.setHours(0, 0, 0, 0);
+    if (!cron.hours.has(p.hour)) {
+      ms += Math.max(1, 60 - p.minute) * 60_000;
       continue;
     }
-    if (!cron.hours.has(t.getHours())) {
-      t.setHours(t.getHours() + 1, 0, 0, 0);
-      continue;
-    }
-    if (!cron.minutes.has(t.getMinutes())) {
-      t.setMinutes(t.getMinutes() + 1, 0, 0);
-      continue;
-    }
-    return t;
+    if (cron.minutes.has(p.minute)) return candidate;
+    ms += 60_000;
   }
   throw new Error("That cron expression never fires");
 }
@@ -150,9 +212,10 @@ export const CronScheduleSchema = z.union([
 export type CronSchedule = z.infer<typeof CronScheduleSchema>;
 
 export const CronOriginSchema = z.looseObject({
-  platform: z.string(),
-  chat_id: z.union([z.string(), z.number()]).transform(String),
+  platform: z.string().optional(),
+  chat_id: z.union([z.string(), z.number()]).transform(String).optional(),
   thread_id: z.union([z.string(), z.number()]).nullish(),
+  session_id: z.string().nullish(),
 });
 
 export const CronJobSchema = z.looseObject({
@@ -160,13 +223,27 @@ export const CronJobSchema = z.looseObject({
   name: z.string().optional(),
   prompt: z.string().nullish(),
   schedule: CronScheduleSchema,
+  timezone: z.string().nullish(),
   enabled: z.boolean().optional(),
   state: z.string().nullish(),
   deliver: z.string().nullish(),
+  failure_deliver: z.string().nullish(),
+  attach_to_session: z.boolean().nullish(),
   origin: CronOriginSchema.nullish(),
   script: z.string().nullish(),
+  monitor_script: z.string().nullish(),
+  monitor_state: z.looseObject({ hash: z.string().nullish(), last_changed_at: z.string().nullish() }).nullish(),
   no_agent: z.boolean().nullish(),
+  skills: z.union([z.array(z.string()), z.string()]).nullish(),
+  skill: z.string().nullish(),
+  context_from: z.array(z.string()).nullish(),
+  enabled_toolsets: z.array(z.string()).nullish(),
+  model: z.string().nullish(),
+  provider: z.string().nullish(),
+  workdir: z.string().nullish(),
+  reasoning_effort: z.string().nullish(),
   repeat: z.looseObject({ times: z.number().nullish(), completed: z.number().nullish() }).nullish(),
+  failure_streak: z.number().nullish(),
   next_run_at: z.string().nullish(),
   last_run_at: z.string().nullish(),
   last_status: z.string().nullish(),
@@ -181,16 +258,21 @@ const JobsFileSchema = z.looseObject({ jobs: z.array(z.unknown()).default([]) })
 export type DeliveryTarget = { platform: string; chatId: string | null; threadId?: string | null };
 
 /** Where a job's output goes: `origin`, `local`, `all`, a platform, or `platform:chat`, comma-separated. */
-export function resolveDeliveryTargets(job: Pick<CronJob, "deliver" | "origin">, platforms: readonly string[]): DeliveryTarget[] {
+export function resolveDeliveryTargets(
+  job: Pick<CronJob, "deliver" | "origin">,
+  platforms: readonly string[],
+  overrideDeliver?: string | null,
+): DeliveryTarget[] {
   const out: DeliveryTarget[] = [];
   const add = (target: DeliveryTarget) => {
     if (!out.some((t) => t.platform === target.platform && t.chatId === target.chatId)) out.push(target);
   };
-  for (const raw of (job.deliver || "origin").split(",")) {
+  const spec = overrideDeliver ?? job.deliver ?? "origin";
+  for (const raw of spec.split(",")) {
     const entry = raw.trim();
     if (!entry) continue;
     if (entry === "origin") {
-      if (job.origin && job.origin.platform !== "local") {
+      if (job.origin?.platform && job.origin.platform !== "local" && job.origin.chat_id) {
         add({ platform: job.origin.platform, chatId: job.origin.chat_id, threadId: job.origin.thread_id ? String(job.origin.thread_id) : null });
       } else {
         add({ platform: "local", chatId: null });
@@ -208,10 +290,53 @@ export function resolveDeliveryTargets(job: Pick<CronJob, "deliver" | "origin">,
   return out;
 }
 
+/** False only when the last non-empty line is JSON `{"wakeAgent": false}`. */
+export function parseWakeGate(scriptOutput: string): boolean {
+  const lines = scriptOutput.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  const last = lines.at(-1);
+  if (!last) return true;
+  try {
+    const parsed = JSON.parse(last.trim()) as unknown;
+    return !(parsed && typeof parsed === "object" && (parsed as { wakeAgent?: unknown }).wakeAgent === false);
+  } catch {
+    return true;
+  }
+}
+
+/** True when the response intentionally signals nothing to deliver. */
+export function isSilentOutput(text: string): boolean {
+  const trimmed = text.trim();
+  return !trimmed || SILENT_RE.test(trimmed);
+}
+
+function sha256(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+/** Simple bounded line diff for `monitor_script` change prompts. */
+export function buildMonitorDiff(oldText: string, newText: string): string {
+  const oldLines = oldText.split(/\r?\n/);
+  const newLines = newText.split(/\r?\n/);
+  const oldSet = new Set(oldLines);
+  const newSet = new Set(newLines);
+  const out = ["--- previous", "+++ current"];
+  for (const line of oldLines) if (!newSet.has(line)) out.push(`- ${line}`);
+  for (const line of newLines) if (!oldSet.has(line)) out.push(`+ ${line}`);
+  const joined = out.join("\n");
+  return joined.length > MAX_DIFF_CHARS ? `${joined.slice(0, MAX_DIFF_CHARS)}\n... [diff truncated]` : joined;
+}
+
+function extractArchivedAnswer(archive: string): string | null {
+  const idx = archive.lastIndexOf("## Response\n");
+  const body = (idx >= 0 ? archive.slice(idx + "## Response\n".length) : archive).trim();
+  if (!body || isSilentOutput(body)) return null;
+  return body.length > MAX_CONTEXT_CHARS ? `${body.slice(0, MAX_CONTEXT_CHARS)}\n... [truncated]` : body;
+}
+
 /** Sends a job's output to one platform; `chatId` null means that platform's home channel. */
 export type Deliverer = (target: DeliveryTarget, text: string, job: CronJob) => Promise<void>;
 
-export type CronRunResult = { text: string; ok: boolean };
+export type CronRunResult = { text: string; ok: boolean; skipped?: boolean; noChange?: boolean };
 
 /** Runs a job's prompt through the agent. */
 export type CronRunner = (job: CronJob, prompt: string) => Promise<CronRunResult>;
@@ -220,6 +345,10 @@ export type CronSchedulerOptions = {
   profileHome: string;
   run: CronRunner;
   deliverers?: Record<string, Deliverer>;
+  /** Loads a skill's SKILL.md text by name for jobs with `skills` / `skill`. */
+  loadSkill?: (name: string) => string | null;
+  /** Called when a job with `attach_to_session: true` delivers non-silent text to a chat. */
+  onAttachToSession?: (target: DeliveryTarget, text: string, job: CronJob) => Promise<void>;
   now?: () => Date;
   tickMs?: number;
 };
@@ -229,8 +358,8 @@ function iso(date: Date): string {
 }
 
 /** When a job runs next after `after`, or null when it won't run again. */
-export function nextRunAfter(schedule: CronSchedule, after: Date): Date | null {
-  if (schedule.kind === "cron") return nextCronTime(schedule.expr, after);
+export function nextRunAfter(schedule: CronSchedule, after: Date, timeZone?: string | null): Date | null {
+  if (schedule.kind === "cron") return nextCronTime(schedule.expr, after, timeZone);
   if (schedule.kind === "interval") return new Date(after.getTime() + schedule.minutes * 60_000);
   return null;
 }
@@ -240,6 +369,8 @@ export class CronScheduler {
   readonly #profileHome: string;
   readonly #run: CronRunner;
   readonly #deliverers: Record<string, Deliverer>;
+  readonly #loadSkill?: (name: string) => string | null;
+  readonly #onAttachToSession?: (target: DeliveryTarget, text: string, job: CronJob) => Promise<void>;
   readonly #now: () => Date;
   readonly #tickMs: number;
   #timer: ReturnType<typeof setInterval> | null = null;
@@ -250,6 +381,8 @@ export class CronScheduler {
     this.jobsPath = join(options.profileHome, "cron", "jobs.json");
     this.#run = options.run;
     this.#deliverers = options.deliverers ?? {};
+    this.#loadSkill = options.loadSkill;
+    this.#onAttachToSession = options.onAttachToSession;
     this.#now = options.now ?? (() => new Date());
     this.#tickMs = options.tickMs ?? 30_000;
   }
@@ -267,7 +400,9 @@ export class CronScheduler {
 
   #readRaw(): { file: Record<string, unknown>; jobs: unknown[] } {
     if (!existsSync(this.jobsPath)) return { file: { jobs: [] }, jobs: [] };
-    const file = JobsFileSchema.parse(JSON.parse(readFileSync(this.jobsPath, "utf8")));
+    const parsed = JSON.parse(readFileSync(this.jobsPath, "utf8")) as unknown;
+    if (Array.isArray(parsed)) return { file: { jobs: parsed }, jobs: parsed };
+    const file = JobsFileSchema.parse(parsed);
     return { file, jobs: file.jobs };
   }
 
@@ -276,6 +411,25 @@ export class CronScheduler {
       const parsed = CronJobSchema.safeParse(raw);
       return parsed.success ? [parsed.data] : [];
     });
+  }
+
+  findJob(idOrName: string): CronJob | null {
+    const jobs = this.listJobs();
+    return jobs.find((j) => j.id === idOrName) ?? jobs.find((j) => j.name === idOrName) ?? null;
+  }
+
+  setJobEnabled(idOrName: string, enabled: boolean): CronJob {
+    const job = this.findJob(idOrName);
+    if (!job) throw new Error(`No cron job "${idOrName}"`);
+    this.#update(job.id, (raw) => {
+      raw.enabled = enabled;
+      raw.state = enabled ? "scheduled" : "paused";
+      if (enabled) {
+        const next = nextRunAfter(job.schedule, this.#now(), job.timezone);
+        if (next) raw.next_run_at = iso(next);
+      }
+    });
+    return this.findJob(job.id)!;
   }
 
   /** Rewrites one job in place (by id), keeping every field this code doesn't know. */
@@ -301,7 +455,7 @@ export class CronScheduler {
       const at = Date.parse(job.next_run_at);
       if (Number.isFinite(at)) return at <= now.getTime();
     }
-    if (job.schedule.kind === "cron") return cronMatches(job.schedule.expr, now) && !this.#ranThisMinute(job, now);
+    if (job.schedule.kind === "cron") return cronMatches(job.schedule.expr, now, job.timezone) && !this.#ranThisMinute(job, now);
     const last = job.last_run_at ? Date.parse(job.last_run_at) : Number.NaN;
     return !Number.isFinite(last) || last + job.schedule.minutes * 60_000 <= now.getTime();
   }
@@ -346,42 +500,152 @@ export class CronScheduler {
     return fired;
   }
 
+  #latestOutputFor(jobId: string): string | null {
+    const dir = join(this.#profileHome, "cron", "output", jobId);
+    if (!existsSync(dir)) return null;
+    const files = readdirSync(dir)
+      .filter((f) => f.endsWith(".md") && f !== MONITOR_SNAPSHOT_FILE)
+      .toSorted()
+      .toReversed();
+    for (const file of files) {
+      const text = readFileSync(join(dir, file), "utf8");
+      const answer = extractArchivedAnswer(text);
+      if (answer) return answer;
+    }
+    return null;
+  }
+
+  #archiveRun(job: CronJob, now: Date, text: string): void {
+    const dir = join(this.#profileHome, "cron", "output", job.id);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const header = `# Cron Job: ${job.name ?? job.id}\n\n**Job ID:** ${job.id}\n**Run Time:** ${iso(now)}\n\n## Response\n\n`;
+    writeFileSync(join(dir, `${iso(now).replaceAll(":", "-")}.md`), `${header}${text}\n`, { mode: 0o600 });
+  }
+
+  #buildPrompt(job: CronJob, extraBlocks: string[]): string {
+    const sections: string[] = [];
+    const skillNames = Array.isArray(job.skills)
+      ? job.skills
+      : typeof job.skills === "string"
+        ? [job.skills]
+        : job.skill
+          ? [job.skill]
+          : [];
+    if (this.#loadSkill) {
+      for (const name of skillNames) {
+        const content = this.#loadSkill(name);
+        if (content) sections.push(`## Preloaded Skill: ${name}\n\n${content}`);
+      }
+    }
+    const allJobs = (job.context_from?.length ?? 0) > 0 ? this.listJobs() : [];
+    for (const ref of job.context_from ?? []) {
+      const targetId = ref === "self" ? job.id : (allJobs.find((j) => j.id === ref || j.name === ref)?.id ?? ref);
+      const prev = this.#latestOutputFor(targetId);
+      if (prev) {
+        const heading = ref === "self" ? "Previous Run Output (self)" : `Upstream Job Output (${ref})`;
+        sections.push(`## ${heading}\n\n\`\`\`\n${prev}\n\`\`\``);
+      }
+    }
+    sections.push(...extraBlocks.filter((b) => b.trim().length > 0));
+    if (job.prompt?.trim()) sections.push(job.prompt.trim());
+    return sections.join("\n\n");
+  }
+
+  async #checkMonitor(job: CronJob): Promise<{ skip: boolean; block?: string; commit?: { hash: string; output: string } }> {
+    if (!job.monitor_script) return { skip: false };
+    const monOut = await this.#runScript(job.monitor_script, job.workdir ?? undefined);
+    const hash = sha256(monOut);
+    const prevHash = job.monitor_state?.hash ?? null;
+    if (prevHash && prevHash === hash) return { skip: true };
+    const snapPath = join(this.#profileHome, "cron", "output", job.id, MONITOR_SNAPSHOT_FILE);
+    const prevOutput = existsSync(snapPath) ? readFileSync(snapPath, "utf8") : "";
+    const capped = monOut.length > MAX_CONTEXT_CHARS ? `${monOut.slice(0, MAX_CONTEXT_CHARS)}\n... [output truncated]` : monOut;
+    const diff = prevHash ? buildMonitorDiff(prevOutput, monOut) : "";
+    const block = diff
+      ? `## MONITOR CHANGE DETECTED\n\n### Diff\n\`\`\`diff\n${diff}\n\`\`\`\n\n### Current Output\n\`\`\`\n${capped}\n\`\`\``
+      : `## MONITOR INITIAL SNAPSHOT\n\n\`\`\`\n${capped}\n\`\`\``;
+    return { skip: false, block, commit: { hash, output: monOut } };
+  }
+
+  async #deliverResult(job: CronJob, now: Date, result: CronRunResult): Promise<string[]> {
+    const silent = result.ok && isSilentOutput(result.text);
+    if (silent || !result.text.trim()) return [];
+    this.#archiveRun(job, now, result.text);
+    const deliveryErrors: string[] = [];
+    const deliverSpec = !result.ok && job.failure_deliver ? job.failure_deliver : undefined;
+    for (const target of resolveDeliveryTargets(job, Object.keys(this.#deliverers), deliverSpec)) {
+      if (target.platform === "local") continue;
+      try {
+        await this.#deliver(target, result.text, job, now);
+        if (job.attach_to_session && result.ok && this.#onAttachToSession) {
+          await this.#onAttachToSession(target, result.text, job).catch(() => undefined);
+        }
+      } catch (error) {
+        deliveryErrors.push(`${target.platform}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return deliveryErrors;
+  }
+
   /** Runs one job now, delivers its output, and records how it went. */
   async runJob(job: CronJob, now = this.#now()): Promise<CronRunResult> {
     let result: CronRunResult;
+    let monitorCommit: { hash: string; output: string } | null = null;
     try {
-      const scriptOutput = job.script ? await this.#runScript(job.script) : null;
+      const monitor = await this.#checkMonitor(job);
+      if (monitor.skip) {
+        const res: CronRunResult = { text: "", ok: true, noChange: true };
+        this.#recordOutcome(job, now, res, [], null);
+        return res;
+      }
+      monitorCommit = monitor.commit ?? null;
+      const scriptOutput = job.script ? await this.#runScript(job.script, job.workdir ?? undefined) : null;
+      if (scriptOutput !== null && !parseWakeGate(scriptOutput)) {
+        const res: CronRunResult = { text: "", ok: true, skipped: true };
+        this.#recordOutcome(job, now, res, [], monitorCommit);
+        return res;
+      }
       if (job.no_agent) {
         result = { text: scriptOutput ?? "", ok: true };
       } else {
-        const prompt = [scriptOutput, job.prompt ?? ""].filter((part) => part !== null && part !== "").join("\n\n");
-        result = await this.#run(job, prompt);
+        const extraBlocks = [monitor.block ?? "", scriptOutput ?? ""].filter(Boolean);
+        result = await this.#run(job, this.#buildPrompt(job, extraBlocks));
       }
     } catch (error) {
       result = { text: `Cron job "${job.name ?? job.id}" failed: ${error instanceof Error ? error.message : String(error)}`, ok: false };
     }
 
-    const deliveryErrors: string[] = [];
-    if (result.text.trim()) {
-      for (const target of resolveDeliveryTargets(job, Object.keys(this.#deliverers))) {
-        try {
-          await this.#deliver(target, result.text, job, now);
-        } catch (error) {
-          deliveryErrors.push(`${target.platform}: ${error instanceof Error ? error.message : String(error)}`);
-        }
-      }
-    }
+    const deliveryErrors = await this.#deliverResult(job, now, result);
+    this.#recordOutcome(job, now, result, deliveryErrors, result.ok ? monitorCommit : null);
+    return result;
+  }
 
+  #recordOutcome(
+    job: CronJob,
+    now: Date,
+    result: CronRunResult,
+    deliveryErrors: string[],
+    monitorCommit: { hash: string; output: string } | null,
+  ): void {
     const finishedAt = this.#now();
+    if (monitorCommit) {
+      const dir = join(this.#profileHome, "cron", "output", job.id);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(dir, MONITOR_SNAPSHOT_FILE), monitorCommit.output, { mode: 0o600 });
+    }
     this.#update(job.id, (raw) => {
       const repeat = (raw.repeat && typeof raw.repeat === "object" ? raw.repeat : {}) as { times?: number | null; completed?: number | null };
       const completed = (repeat.completed ?? 0) + 1;
       raw.repeat = { ...repeat, completed };
       raw.last_run_at = iso(now);
-      raw.last_status = result.ok ? "ok" : "error";
+      raw.last_status = result.noChange ? "no_change" : result.skipped ? "skipped" : result.ok ? "ok" : "error";
       raw.last_error = result.ok ? null : result.text;
       raw.last_delivery_error = deliveryErrors.length > 0 ? deliveryErrors.join("; ") : null;
-      const next = nextRunAfter(job.schedule, job.schedule.kind === "interval" ? finishedAt : now);
+      raw.failure_streak = result.ok ? 0 : (typeof raw.failure_streak === "number" ? raw.failure_streak : 0) + 1;
+      if (monitorCommit) {
+        raw.monitor_state = { hash: monitorCommit.hash, last_changed_at: iso(now) };
+      }
+      const next = nextRunAfter(job.schedule, job.schedule.kind === "interval" ? finishedAt : now, job.timezone);
       const exhausted = typeof repeat.times === "number" && completed >= repeat.times;
       if (next === null || exhausted) {
         raw.enabled = false;
@@ -391,14 +655,11 @@ export class CronScheduler {
         raw.next_run_at = iso(next);
       }
     });
-    return result;
   }
 
   async #deliver(target: DeliveryTarget, text: string, job: CronJob, now: Date): Promise<void> {
     if (target.platform === "local") {
-      const dir = join(this.#profileHome, "cron", "output", job.id);
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      writeFileSync(join(dir, `${iso(now).replaceAll(":", "-")}.md`), `${text}\n`, { mode: 0o600 });
+      this.#archiveRun(job, now, text);
       return;
     }
     const deliverer = this.#deliverers[target.platform];
@@ -406,12 +667,19 @@ export class CronScheduler {
     await deliverer(target, text, job);
   }
 
-  async #runScript(script: string): Promise<string> {
-    const path = join(this.#profileHome, "scripts", script);
+  async #runScript(script: string, workdir?: string): Promise<string> {
+    const path = isAbsolute(script) ? script : join(this.#profileHome, "scripts", script);
     if (!existsSync(path)) throw new Error(`The job's script ${path} doesn't exist`);
     const ext = extname(path);
     const cmd = ext === ".py" ? ["python3", path] : ext === ".sh" ? ["bash", path] : [path];
-    const proc = Bun.spawn(cmd, { cwd: this.#profileHome, stdout: "pipe", stderr: "pipe", timeout: SCRIPT_TIMEOUT_MS });
+    const cwd = workdir && existsSync(workdir) && statSync(workdir).isDirectory() ? workdir : this.#profileHome;
+    const profileEnv = loadProfileEnv(this.#profileHome);
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) if (v !== undefined) env[k] = v;
+    for (const [k, v] of Object.entries(profileEnv)) if (v !== undefined) env[k] = v;
+    env.HERMES_HOME = this.#profileHome;
+    env["NAKO_HOME"] = this.#profileHome;
+    const proc = Bun.spawn(cmd, { cwd, env, stdout: "pipe", stderr: "pipe", timeout: SCRIPT_TIMEOUT_MS });
     const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
     if (code !== 0) throw new Error(`${script} exited ${code}: ${stderr.trim().slice(-500)}`);
     return stdout.trim();

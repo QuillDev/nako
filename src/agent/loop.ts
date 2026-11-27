@@ -221,8 +221,15 @@ class TurnRunner {
   async #history(): Promise<{ system: string; messages: ChatMessage[] }> {
     const rows = await this.#opts.store.getMessages(this.#opts.sessionId, { activeOnly: true });
     const { summaries, conversation } = splitHistory(rows);
-    const messages = conversation.map((row) => {
-      const msg = rowToMessage(row);
+    let lastUserIdx = -1;
+    for (let i = conversation.length - 1; i >= 0; i -= 1) {
+      if (conversation[i]!.role === "user") {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    const messages = conversation.map((row, idx) => {
+      const msg = rowToMessage(row, { inlineImages: idx === lastUserIdx });
       const signature = this.#signatures.get(row.id);
       if (signature) msg.reasoningSignature = signature;
       return msg;

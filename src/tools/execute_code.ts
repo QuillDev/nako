@@ -19,11 +19,41 @@ export type ToolHandler = (name: string, args: Record<string, unknown>) => Promi
  *                  {type:"done", id, stdout, error}
  */
 const PYTHON_WORKER = String.raw`
-import sys, json, io, traceback, types, contextlib
+import sys, json, io, shlex, time, traceback, types, contextlib
 _out, _in = sys.stdout, sys.stdin
 _g = {"__name__": "__main__"}
 _seq = [0]
 _params = {}
+
+def json_parse(text):
+    if not isinstance(text, str):
+        return text
+    s = text.strip()
+    try:
+        return json.loads(s)
+    except Exception:
+        for ch_open, ch_close in (("{", "}"), ("[", "]")):
+            i, j = s.find(ch_open), s.rfind(ch_close)
+            if i != -1 and j > i:
+                try:
+                    return json.loads(s[i : j + 1])
+                except Exception:
+                    pass
+        raise
+
+def shell_quote(s):
+    return shlex.quote(str(s))
+
+def retry(fn, max_attempts=3, delay=2):
+    last = None
+    for attempt in range(max_attempts):
+        try:
+            return fn()
+        except Exception as exc:
+            last = exc
+            if attempt + 1 < max_attempts:
+                time.sleep(delay * (2 ** attempt))
+    raise last
 
 def _send(msg):
     _out.write(json.dumps(msg, default=str) + "\n")
@@ -57,8 +87,15 @@ class _Tools(types.ModuleType):
 
 _mod = _Tools("nako_tools")
 _mod.call_tool = call_tool
+_mod.json_parse = json_parse
+_mod.shell_quote = shell_quote
+_mod.retry = retry
 sys.modules["nako_tools"] = _mod
+sys.modules["hermes_tools"] = _mod
 _g["call_tool"] = call_tool
+_g["json_parse"] = json_parse
+_g["shell_quote"] = shell_quote
+_g["retry"] = retry
 
 for _line in _in:
     _msg = json.loads(_line)

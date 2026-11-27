@@ -16,11 +16,12 @@ import {
   validateProfileName,
 } from "../src/config/index.ts";
 import { createAgentFacade } from "../src/agent/facade.ts";
-import { CronScheduler, type Deliverer } from "../src/cron/scheduler.ts";
+import { type CronJob as SchedulerCronJob, CronScheduler, type Deliverer } from "../src/cron/scheduler.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { describeTarget, migrate } from "../src/migrate/migrator.ts";
 import { NakoRuntime } from "../src/runtime.ts";
 import { createApi } from "../src/server/api.ts";
+import { SkillsStore } from "../src/skills/store.ts";
 import { DiscordTransport } from "../src/transports/discord.ts";
 import { PortalLink } from "../src/transports/portal-link.ts";
 import { SlackTransport } from "../src/transports/slack.ts";
@@ -30,6 +31,7 @@ const HELP = `nako-bun: the Nako Bun runtime
 
   serve [--profile <name>] [--port <n>] [--no-portal] [--no-cron] [--no-discord] [--no-slack] [--no-mcp] [--portal-dir <dir>]
   migrate [--from <dir>] [--to <dir>] [--db <sqlite-path-or-pg-url>] [--days <n>] [--all]
+  cron list | run <id-or-name> | pause <id-or-name> | resume <id-or-name>   [--profile <name>]
   sessions list [--archived] [--source <s>] [--limit <n>] [--profile <name>]
   sessions search <query> | archive <id> | unarchive <id> | rename <id> <title>
   secret list | set <name> [--note <text>] | get <name> | remove <name> | run <name> -- <command...>   [--profile <name>]
@@ -129,16 +131,80 @@ async function serve(argv: string[]): Promise<void> {
   const profile = validateProfileName(values.profile ?? "default");
   const port = z.coerce.number().int().min(0).max(65535).parse(values.port ?? "8650");
   ensureProfileDirs(getProfileHome(profile, root));
+  const portalDir = values["portal-dir"] ? resolve(values["portal-dir"]) : join(root, "nako-portal");
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(databaseTarget(root)), profile });
-  runtime.facade = createAgentFacade(runtime, { connectMcp: !values["no-mcp"] });
   const profileHome = runtime.profileHome(profile);
   const env: Record<string, string | undefined> = { ...loadProfileEnv(profileHome), ...process.env };
   const deliverers: Record<string, Deliverer> = {};
+  const schedulers = new Map<string, CronScheduler>();
   const stops: Array<() => unknown> = [];
+
+  const sendMessage = async (args: { target: string; message: string; platform?: string; chatId?: string }) => {
+    const raw = args.target.trim();
+    const resolved = raw === "origin" && args.platform ? `${args.platform}${args.chatId ? `:${args.chatId}` : ""}` : raw;
+    const colon = resolved.indexOf(":");
+    const platform = colon === -1 ? resolved : resolved.slice(0, colon);
+    const rest = colon === -1 ? null : resolved.slice(colon + 1) || null;
+    if (platform === "portal") {
+      if (!portal) throw new Error("Portal isn't connected");
+      const chat = await portal.post(rest ?? "inbox", args.message);
+      return { ok: true, platform: "portal", chat_id: chat };
+    }
+    const deliver = deliverers[platform];
+    if (!deliver) throw new Error(`${platform} isn't connected`);
+    const threadColon = platform === "slack" && rest ? rest.indexOf(":") : -1;
+    const chatId = threadColon > 0 && rest ? rest.slice(0, threadColon) : rest;
+    const threadId = threadColon > 0 && rest ? rest.slice(threadColon + 1) : null;
+    await deliver({ platform, chatId, threadId }, args.message, {
+      id: "send_message",
+      schedule: { kind: "once", run_at: new Date().toISOString() },
+    });
+    return { ok: true, platform, chat_id: chatId };
+  };
+
+  const makeScheduler = (prof: string): CronScheduler => {
+    const home = runtime.profileHome(prof);
+    const skills = new SkillsStore(home);
+    return new CronScheduler({
+      profileHome: home,
+      deliverers,
+      loadSkill: (name) => skills.view(name)?.content ?? null,
+      onAttachToSession: async (target, text) => {
+        if (!target.chatId) return;
+        const chat = await runtime.findChat(target.platform, target.chatId, prof);
+        if (chat) await runtime.store.appendMessage({ sessionId: chat.id, role: "assistant", content: text });
+      },
+      run: async (job, prompt) => {
+        const out = await runtime.handleInbound({
+          platform: "cron",
+          chatId: `${job.id}:${Date.now()}`,
+          title: job.name ?? job.id,
+          text: prompt,
+          profile: prof,
+          workdir: job.workdir ?? undefined,
+          model: job.model ?? undefined,
+          provider: job.provider ?? undefined,
+          enabledToolsets: job.enabled_toolsets ?? undefined,
+          reasoningEffort: job.reasoning_effort ?? undefined,
+        });
+        return { text: out.text, ok: out.outcome === "success" };
+      },
+    });
+  };
+
+  runtime.facade = createAgentFacade(runtime, {
+    connectMcp: !values["no-mcp"],
+    portalDir,
+    onSendMessage: sendMessage,
+    runCronJob: async (job, ctx) => {
+      const sched = schedulers.get(ctx.profileName) ?? makeScheduler(ctx.profileName);
+      return sched.runJob(job as unknown as SchedulerCronJob);
+    },
+  });
 
   let portal: PortalLink | null = null;
   if (!values["no-portal"]) {
-    const link = new PortalLink(runtime, { portalDir: values["portal-dir"] ? resolve(values["portal-dir"]) : undefined });
+    const link = new PortalLink(runtime, { portalDir });
     const target = link.target();
     if (target) {
       link.start();
@@ -185,26 +251,16 @@ async function serve(argv: string[]): Promise<void> {
     console.log("slack: connecting");
   }
 
-  let cron: CronScheduler | null = null;
   if (!values["no-cron"]) {
-    const scheduler = new CronScheduler({
-      profileHome,
-      deliverers,
-      run: async (job, prompt) => {
-        const out = await runtime.handleInbound({
-          platform: "cron",
-          chatId: `${job.id}:${Date.now()}`,
-          title: job.name ?? job.id,
-          text: prompt,
-          profile,
-        });
-        return { text: out.text, ok: out.outcome === "success" };
-      },
-    });
-    scheduler.start();
-    cron = scheduler;
-    stops.push(() => scheduler.stop());
-    console.log(`cron: ${scheduler.listJobs().filter((j) => j.enabled !== false).length} enabled jobs`);
+    let totalEnabled = 0;
+    for (const prof of runtime.profiles()) {
+      const scheduler = makeScheduler(prof);
+      schedulers.set(prof, scheduler);
+      scheduler.start();
+      stops.push(() => scheduler.stop());
+      totalEnabled += scheduler.listJobs().filter((j) => j.enabled !== false).length;
+    }
+    console.log(`cron: ${totalEnabled} enabled jobs across ${schedulers.size} profile(s)`);
   }
 
   const api = createApi(runtime, {
@@ -213,7 +269,7 @@ async function serve(argv: string[]): Promise<void> {
       portal: () => portal?.connected ?? false,
       discord: () => discord !== null,
       slack: () => slack !== null,
-      cronJobs: () => cron?.listJobs().length ?? 0,
+      cronJobs: () => [...schedulers.values()].reduce((sum, s) => sum + s.listJobs().length, 0),
     },
   }).listen({ hostname: "127.0.0.1", port });
   console.log(`api: http://127.0.0.1:${api.server?.port}/api (token in ${join(root, "api-token")})`);
@@ -405,6 +461,66 @@ function authCommand(): void {
   }
 }
 
+async function cronCommand(argv: string[]): Promise<void> {
+  const [sub = "list", ...rest] = argv;
+  const { values, positionals } = parseArgs({
+    args: rest,
+    allowPositionals: true,
+    options: { profile: { type: "string" } },
+  });
+  const root = getRootHome();
+  const profile = validateProfileName(values.profile ?? "default");
+  const home = getProfileHome(profile, root);
+  if (sub === "list") {
+    const scheduler = new CronScheduler({ profileHome: home, run: () => Promise.resolve({ text: "", ok: true }) });
+    for (const job of scheduler.listJobs()) {
+      const state = job.enabled === false || job.state === "paused" ? "paused" : (job.state ?? "on");
+      const sched = job.schedule.kind === "cron" ? job.schedule.expr : job.schedule.kind === "interval" ? `every ${job.schedule.minutes}m` : job.schedule.run_at;
+      console.log(`${job.id}  ${state.padEnd(9)} ${sched.padEnd(22)} ${job.name ?? ""}`);
+    }
+    return;
+  }
+  const target = positionals[0];
+  if (!target) fail(`cron ${sub} <id-or-name>`);
+  if (sub === "pause" || sub === "resume") {
+    const scheduler = new CronScheduler({ profileHome: home, run: () => Promise.resolve({ text: "", ok: true }) });
+    const updated = scheduler.setJobEnabled(target, sub === "resume");
+    console.log(`${updated.id} (${updated.name ?? ""}) -> ${updated.state}`);
+    return;
+  }
+  if (sub === "run") {
+    await withRuntime(profile, async (runtime) => {
+      runtime.facade = createAgentFacade(runtime, { connectMcp: false });
+      const skills = new SkillsStore(home);
+      const scheduler = new CronScheduler({
+        profileHome: home,
+        loadSkill: (name) => skills.view(name)?.content ?? null,
+        run: async (job, prompt) => {
+          const out = await runtime.handleInbound({
+            platform: "cron",
+            chatId: `${job.id}:${Date.now()}`,
+            title: job.name ?? job.id,
+            text: prompt,
+            profile,
+            workdir: job.workdir ?? undefined,
+            model: job.model ?? undefined,
+            provider: job.provider ?? undefined,
+            enabledToolsets: job.enabled_toolsets ?? undefined,
+            reasoningEffort: job.reasoning_effort ?? undefined,
+          });
+          return { text: out.text, ok: out.outcome === "success" };
+        },
+      });
+      const job = scheduler.findJob(target);
+      if (!job) fail(`No cron job "${target}"`);
+      const res = await scheduler.runJob(job);
+      console.log(res.text || (res.noChange ? "(no change)" : res.skipped ? "(skipped by wake gate)" : "(empty)"));
+    });
+    return;
+  }
+  fail(`Unknown cron command "${sub}"`);
+}
+
 /** Runs a command; `serve` keeps running and returns null. */
 export async function main(argv: string[]): Promise<number | null> {
   const [cmd = "--help", ...rest] = argv;
@@ -420,6 +536,9 @@ export async function main(argv: string[]): Promise<number | null> {
         return null;
       case "migrate":
         await migrateCommand(rest);
+        return 0;
+      case "cron":
+        await cronCommand(rest);
         return 0;
       case "sessions":
         await sessionsCommand(rest);

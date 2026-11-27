@@ -106,7 +106,9 @@ describe("CronScheduler", () => {
       { target: { platform: "discord", chatId: "D9" }, text: "ran: new mail: 2\n\nalert me" },
     ]);
     const localDir = join(home, "cron", "output", "watch");
-    expect(readdirSync(localDir).map((f) => readFileSync(join(localDir, f), "utf8"))).toEqual(["ran: new mail: 2\n\nalert me\n"]);
+    const archived = readdirSync(localDir).map((f) => readFileSync(join(localDir, f), "utf8"));
+    expect(archived).toHaveLength(1);
+    expect(archived[0]).toContain("## Response\n\nran: new mail: 2\n\nalert me\n");
 
     const saved = JSON.parse(readFileSync(join(home, "cron", "jobs.json"), "utf8")) as { jobs: Array<Record<string, unknown>> };
     const byId = Object.fromEntries(saved.jobs.map((j) => [j.id, j]));

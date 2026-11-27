@@ -75,6 +75,8 @@ export type ToolContext = {
   profileName: string;
   profileHome: string;
   cwd: string;
+  platform?: string;
+  chatId?: string;
   signal?: AbortSignal;
   onToolProgress?: (line: string) => void;
 };

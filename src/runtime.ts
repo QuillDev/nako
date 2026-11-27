@@ -39,6 +39,11 @@ export type TurnRequest = {
   attachments: string[];
   history: MessageRow[];
   steering?: SteeringQueue;
+  workdir?: string | null;
+  model?: string | null;
+  provider?: string | null;
+  enabledToolsets?: string[] | null;
+  reasoningEffort?: string | null;
   signal: AbortSignal;
 };
 
@@ -84,8 +89,11 @@ export interface AgentRuntimeFacade {
   sessionModel: (profile: string, sessionId: string) => Promise<unknown>;
   setSessionModel: (profile: string, sessionId: string, body: unknown) => Promise<unknown>;
   mcpServers: (profile: string) => Promise<unknown>;
+  mcpAdd?: (profile: string, body: unknown) => Promise<{ name: string }>;
   mcpSetEnabled?: (profile: string, name: string, enabled: boolean) => Promise<void>;
+  mcpRemove?: (profile: string, name: string) => Promise<void>;
   mcpTest?: (profile: string, name: string) => Promise<unknown>;
+  mcpSetTools?: (profile: string, name: string, tools: string[], on: string[]) => Promise<void>;
   commands: (profile: string) => Promise<CommandInfo[]>;
   processes?: (profile: string, sessionId: string) => Promise<unknown[]>;
   processLog?: (profile: string, sessionId: string, procId: string, lines?: number) => Promise<unknown>;
@@ -119,7 +127,19 @@ export type InboundMessage = {
   userId?: string | null;
   displayName?: string | null;
   chatType?: string;
+  workdir?: string | null;
+  model?: string | null;
+  provider?: string | null;
+  enabledToolsets?: string[] | null;
+  reasoningEffort?: string | null;
 };
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
+
+function formatAttachment(file: InboundFile, savedPath: string): string {
+  const isImage = file.content_type?.startsWith("image/") || IMAGE_EXT_RE.test(savedPath);
+  return isImage ? `[Image attached at: ${savedPath}]` : `[attached: ${savedPath}]`;
+}
 
 /** How a transport hears what a turn does. Every hook is optional. */
 export type TurnSink = {
@@ -251,8 +271,8 @@ export class NakoRuntime {
     const active = this.#turns.get(session.id);
     if (active) {
       const profileHome = this.profileHome(profile);
-      const attachments = (message.files ?? []).map((file) => this.#saveAttachment(profileHome, file));
-      const steered = [message.text, ...attachments.map((path) => `[attached: ${path}]`)].filter(Boolean).join("\n");
+      const attachments = (message.files ?? []).map((file) => ({ file, path: this.#saveAttachment(profileHome, file) }));
+      const steered = [message.text, ...attachments.map((a) => formatAttachment(a.file, a.path))].filter(Boolean).join("\n");
       if (steered) active.steering.push(steered);
       return { text: "", outcome: "success", persisted: true };
     }
@@ -268,8 +288,9 @@ export class NakoRuntime {
 
   async #runTurn(sessionId: string, profile: string, message: InboundMessage, sink: TurnSink): Promise<TurnOutput> {
     const profileHome = this.profileHome(profile);
-    const attachments = (message.files ?? []).map((file) => this.#saveAttachment(profileHome, file));
-    const userText = [message.text, ...attachments.map((path) => `[attached: ${path}]`)].filter(Boolean).join("\n");
+    const saved = (message.files ?? []).map((file) => ({ file, path: this.#saveAttachment(profileHome, file) }));
+    const attachments = saved.map((a) => a.path);
+    const userText = [message.text, ...saved.map((a) => formatAttachment(a.file, a.path))].filter(Boolean).join("\n");
     await this.store.appendMessage({ sessionId, role: "user", content: userText });
     const session = (await this.store.getSession(sessionId))!;
     const history = await this.store.getMessages(sessionId, { activeOnly: true });
@@ -291,6 +312,11 @@ export class NakoRuntime {
           attachments,
           history,
           steering,
+          workdir: message.workdir,
+          model: message.model,
+          provider: message.provider,
+          enabledToolsets: message.enabledToolsets,
+          reasoningEffort: message.reasoningEffort,
           signal: controller.signal,
         },
         {

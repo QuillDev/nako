@@ -176,9 +176,16 @@ const CronArgsSchema = z.object({
   schedule: z.string().optional(),
   timezone: z.string().optional(),
   deliver: z.string().optional(),
+  failure_deliver: z.string().optional(),
+  attach_to_session: z.boolean().optional(),
   skills: z.array(z.string()).optional(),
   model: z.string().optional(),
+  provider: z.string().optional(),
   script: z.string().optional(),
+  monitor_script: z.string().optional(),
+  no_agent: z.boolean().optional(),
+  context_from: z.array(z.string()).optional(),
+  enabled_toolsets: z.array(z.string()).optional(),
   workdir: z.string().optional(),
   repeat: z.number().int().min(1).optional(),
 });
@@ -189,22 +196,44 @@ function checkTimezone(tz: string | undefined): void {
   if (tz) Intl.DateTimeFormat("en-US", { timeZone: tz });
 }
 
-function newJob(args: CronArgs, schedule: CronSchedule, created: Date, ctx: ToolContext): CronJob {
+function jobOrigin(ctx: ToolContext) {
   return {
+    platform: ctx.platform ?? "local",
+    chat_id: ctx.chatId ?? ctx.sessionId,
+    session_id: ctx.sessionId,
+    profile: ctx.profileName,
+  };
+}
+
+function newJob(args: CronArgs, schedule: CronSchedule, created: Date, ctx: ToolContext): CronJob {
+  const skills = args.skills ?? [];
+  const defaults: Record<string, unknown> = {
+    skill: skills[0] ?? null,
+    model: null,
+    provider: null,
+    base_url: null,
+    script: null,
+    monitor_script: null,
+    no_agent: false,
+    context_from: [],
+    timezone: null,
+    deliver: "origin",
+    failure_deliver: null,
+    attach_to_session: false,
+    enabled_toolsets: [],
+    workdir: null,
+  };
+  for (const [k, v] of Object.entries(args)) {
+    if (v !== undefined && k in defaults) defaults[k] = v;
+  }
+  return {
+    ...defaults,
     id: randomBytes(6).toString("hex"),
     name: args.name ?? (args.prompt ?? args.script ?? "job").slice(0, 40),
     prompt: args.prompt ?? "",
-    skills: args.skills ?? [],
-    skill: null,
-    model: args.model ?? null,
-    provider: null,
-    base_url: null,
-    script: args.script ?? null,
-    no_agent: false,
-    context_from: [],
+    skills,
     schedule,
     schedule_display: schedule.display,
-    timezone: args.timezone ?? null,
     repeat: { times: args.repeat ?? (schedule.kind === "once" ? 1 : null), completed: 0 },
     enabled: true,
     state: "scheduled",
@@ -216,14 +245,27 @@ function newJob(args: CronArgs, schedule: CronSchedule, created: Date, ctx: Tool
     last_status: null,
     last_error: null,
     failure_streak: 0,
-    deliver: args.deliver ?? "origin",
-    origin: { session_id: ctx.sessionId, profile: ctx.profileName },
-    enabled_toolsets: [],
-    workdir: args.workdir ?? null,
+    origin: jobOrigin(ctx),
   };
 }
 
-const EDITABLE = ["name", "prompt", "deliver", "skills", "model", "script", "workdir", "timezone"] as const;
+const EDITABLE = [
+  "name",
+  "prompt",
+  "deliver",
+  "failure_deliver",
+  "attach_to_session",
+  "skills",
+  "model",
+  "provider",
+  "script",
+  "monitor_script",
+  "no_agent",
+  "context_from",
+  "enabled_toolsets",
+  "workdir",
+  "timezone",
+] as const;
 
 function editJob(job: CronJob, args: CronArgs, at: Date): void {
   checkTimezone(args.timezone);

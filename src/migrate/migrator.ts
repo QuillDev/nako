@@ -44,6 +44,8 @@ const PROFILE_FILES: Array<{ path: string; secret?: boolean }> = [
 ];
 const PROFILE_DIRS: Array<{ path: string; secret?: boolean }> = [
   { path: "skills" },
+  { path: "scripts" },
+  { path: "cron/output", secret: true },
   { path: "claude-logins", secret: true },
   { path: "mcp-tokens", secret: true },
 ];

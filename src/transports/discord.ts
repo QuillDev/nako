@@ -2,6 +2,8 @@
  * Discord over its Gateway WebSocket (receive) and REST API (send/edit). Each channel (or DM)
  * is one chat; a reply longer than Discord's 2000-character limit goes out as several messages.
  */
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { basename } from "node:path";
 import { z } from "zod";
 import type { NakoRuntime, TurnSink } from "../runtime.ts";
 
@@ -11,6 +13,25 @@ const GATEWAY = "wss://gateway.discord.gg/?v=10&encoding=json";
 // GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT
 const INTENTS = 1 | (1 << 9) | (1 << 12) | (1 << 15);
 const EDIT_EVERY_MS = 1500;
+const MEDIA_LINE_RE = /^\s*MEDIA:\s*(.+?)\s*$/;
+
+/** Splits `MEDIA:/path/to/file` lines out of outgoing chat text so transports can upload them as attachments. */
+export function extractMediaLines(text: string): { text: string; media: string[] } {
+  const kept: string[] = [];
+  const media: string[] = [];
+  for (const line of text.split("\n")) {
+    const match = MEDIA_LINE_RE.exec(line);
+    if (match) {
+      const raw = match[1]!.replace(/^["'`]|["'`]$/g, "").trim();
+      if (raw && existsSync(raw) && statSync(raw).isFile()) {
+        media.push(raw);
+        continue;
+      }
+    }
+    kept.push(line);
+  }
+  return { text: kept.join("\n").trim(), media };
+}
 
 /** Splits text into pieces of at most `limit` characters, preferring line, then word, breaks. */
 export function chunkText(text: string, limit: number): string[] {
@@ -111,14 +132,41 @@ export class DiscordTransport {
     throw new Error(`Discord ${method} ${path} stayed rate limited`);
   }
 
-  /** Sends text to a channel as as many messages as it takes; returns their ids. */
-  async send(channelId: string, text: string, replyTo?: string): Promise<string[]> {
+  async #uploadFiles(channelId: string, text: string, files: string[], replyTo?: string): Promise<string> {
+    const form = new FormData();
+    const payload: Record<string, unknown> = { content: text.slice(0, DISCORD_LIMIT), allowed_mentions: { parse: [] } };
+    if (replyTo) payload.message_reference = { message_id: replyTo, fail_if_not_exists: false };
+    form.set("payload_json", JSON.stringify(payload));
+    for (const [i, filePath] of files.entries()) {
+      form.append(`files[${i}]`, new Blob([readFileSync(filePath)]), basename(filePath));
+    }
+    const res = await this.#fetch(`${this.#api}/channels/${channelId}/messages`, {
+      method: "POST",
+      headers: { Authorization: `Bot ${this.#options.token}` },
+      body: form,
+    });
+    if (!res.ok) throw new Error(`Discord media upload failed: ${res.status} ${await res.text()}`);
+    return z.object({ id: z.string() }).parse(await res.json()).id;
+  }
+
+  /** Sends text (and any `MEDIA:/path` lines as file uploads) to a channel; returns message ids. */
+  async send(channelId: string, rawText: string, replyTo?: string): Promise<string[]> {
+    const { text, media } = extractMediaLines(rawText);
     const ids: string[] = [];
-    for (const [i, chunk] of chunkText(text, DISCORD_LIMIT).entries()) {
-      const body: Record<string, unknown> = { content: chunk, allowed_mentions: { parse: [] } };
-      if (i === 0 && replyTo) body.message_reference = { message_id: replyTo, fail_if_not_exists: false };
-      const sent = z.object({ id: z.string() }).parse(await this.#rest("POST", `/channels/${channelId}/messages`, body));
-      ids.push(sent.id);
+    const chunks = text ? chunkText(text, DISCORD_LIMIT) : [];
+    for (const [i, chunk] of chunks.entries()) {
+      const attach = i === chunks.length - 1 ? media : [];
+      if (attach.length > 0) {
+        ids.push(await this.#uploadFiles(channelId, chunk, attach, i === 0 ? replyTo : undefined));
+      } else {
+        const body: Record<string, unknown> = { content: chunk, allowed_mentions: { parse: [] } };
+        if (i === 0 && replyTo) body.message_reference = { message_id: replyTo, fail_if_not_exists: false };
+        const sent = z.object({ id: z.string() }).parse(await this.#rest("POST", `/channels/${channelId}/messages`, body));
+        ids.push(sent.id);
+      }
+    }
+    if (chunks.length === 0 && media.length > 0) {
+      ids.push(await this.#uploadFiles(channelId, "", media, replyTo));
     }
     return ids;
   }

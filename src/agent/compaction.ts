@@ -1,12 +1,16 @@
 /** Token estimates, session-history conversion, and summarizing older turns when the context fills up. */
+import { existsSync, readFileSync } from "node:fs";
 import type { SessionStore } from "../db/sessions.ts";
 import type { MessageRow } from "../db/schemas.ts";
 import { messageText } from "../providers/http.ts";
 import { type ModelRoute, streamWithFallback } from "../providers/registry.ts";
-import type { ChatMessage, ToolCall, UsageStats } from "../providers/types.ts";
+import type { ChatMessage, ContentPart, ToolCall, UsageStats } from "../providers/types.ts";
+import { sniffImageType } from "../tools/vision.ts";
 
 export const COMPACTION_FINISH_REASON = "compaction";
 const SUMMARY_PREFIX = "[Compacted conversation summary]\n";
+const IMAGE_ATTACH_RE = /\[Image attached at:\s*([^\n\]]+)\]/g;
+const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
 
 /** Rough count: ~4 chars per token plus per-message framing. Good enough to decide when to compact. */
 export function estimateTokens(messages: ChatMessage[], systemPrompt = ""): number {
@@ -37,9 +41,34 @@ function parseToolCalls(raw: string | null): ToolCall[] | undefined {
   }
 }
 
-export function rowToMessage(row: MessageRow): ChatMessage {
+export function hydrateUserImages(text: string): string | ContentPart[] {
+  const parts: ContentPart[] = [];
+  let matched = false;
+  for (const m of text.matchAll(IMAGE_ATTACH_RE)) {
+    const filePath = m[1]?.trim();
+    if (!filePath || !existsSync(filePath)) continue;
+    try {
+      const bytes = readFileSync(filePath);
+      if (bytes.length === 0 || bytes.length > MAX_INLINE_IMAGE_BYTES) continue;
+      const mimeType = sniffImageType(bytes);
+      if (!mimeType) continue;
+      if (!matched) {
+        parts.push({ type: "text", text });
+        matched = true;
+      }
+      parts.push({ type: "image", mimeType, base64: Buffer.from(bytes).toString("base64") });
+    } catch {
+      // Unreadable image path; keep text as-is.
+    }
+  }
+  return matched ? parts : text;
+}
+
+export function rowToMessage(row: MessageRow, options?: { inlineImages?: boolean }): ChatMessage {
   const role = row.role === "assistant" || row.role === "tool" || row.role === "system" ? row.role : "user";
-  const msg: ChatMessage = { role, content: row.content ?? "" };
+  const raw = row.content ?? "";
+  const content = role === "user" && options?.inlineImages ? hydrateUserImages(raw) : raw;
+  const msg: ChatMessage = { role, content };
   const calls = parseToolCalls(row.tool_calls);
   if (calls) msg.toolCalls = calls;
   if (row.tool_call_id) msg.toolCallId = row.tool_call_id;
@@ -102,7 +131,7 @@ export type CompactionResult = {
 export async function compactIfNeeded(opts: CompactionOptions): Promise<CompactionResult> {
   const rows = await opts.store.getMessages(opts.sessionId, { activeOnly: true });
   const { summaries, conversation } = splitHistory(rows);
-  const messages = conversation.map(rowToMessage);
+  const messages = conversation.map((r) => rowToMessage(r));
   const tokensBefore = estimateTokens(messages, systemWithSummaries(opts.systemPrompt, summaries));
   const threshold = opts.contextWindow * (opts.thresholdRatio ?? 0.8);
   if (tokensBefore <= threshold) return { compacted: false, tokensBefore };

@@ -8,10 +8,13 @@ import { MemoryStore } from "../memory/store.ts";
 import { AuthLoader } from "../providers/auth.ts";
 import type { FetchLike } from "../providers/http.ts";
 import { canonicalProviderId, type ModelRoute, PROVIDERS, ProviderRegistry } from "../providers/registry.ts";
-import type { ToolCall } from "../providers/types.ts";
+import type { ToolCall, ToolContext, ToolSchemaSpec } from "../providers/types.ts";
 import type { AgentRuntimeFacade, CommandInfo, NakoRuntime, TurnCallbacks, TurnOutput, TurnRequest } from "../runtime.ts";
 import { SkillsStore } from "../skills/store.ts";
+import type { CronJob } from "../tools/cron.ts";
+import type { PortalApiCall } from "../tools/groups.ts";
 import { type BuiltinTools, createBuiltinTools } from "../tools/index.ts";
+import type { SendMessageFn } from "../tools/messaging.ts";
 import { compactIfNeeded, splitHistory } from "./compaction.ts";
 import { runAgentTurn } from "./loop.ts";
 import { buildSystemPrompt } from "./prompt.ts";
@@ -119,7 +122,86 @@ export type AgentFacadeOptions = {
   fetch?: FetchLike;
   baseUrls?: Partial<Record<string, string>>;
   agyCommand?: string | null;
+  portalDir?: string;
+  portalApiCall?: PortalApiCall;
+  onSendMessage?: SendMessageFn;
+  runCronJob?: (job: CronJob, ctx: ToolContext) => Promise<unknown>;
 };
+
+const TOOLSET_BY_TOOL: Record<string, string> = {
+  read_file: "file",
+  write_file: "file",
+  patch: "file",
+  search_files: "file",
+  terminal: "terminal",
+  process_manage: "terminal",
+  web_search: "web",
+  web_extract: "web",
+  vision_analyze: "vision",
+  browser_exec: "browser",
+  browser_vault: "browser",
+  computer_use: "computer_use",
+  execute_code: "code_execution",
+  image_generate: "image_gen",
+  cronjob_manage: "cronjob",
+  memory: "memory",
+  skills_list: "skills",
+  skill_view: "skills",
+  skill_manage: "skills",
+  session_search: "session_search",
+  todo_list: "todo",
+  secret_list: "secrets",
+  secret_request: "secrets",
+  secret_share: "secrets",
+  send_message: "messaging",
+  group_list: "groups",
+  group_overview: "groups",
+  group_create: "groups",
+  group_update: "groups",
+  group_thread_update: "groups",
+  group_delete: "groups",
+  group_add: "groups",
+  group_remove: "groups",
+};
+
+const McpAddBodySchema = z.looseObject({
+  name: z.string().min(1),
+  url: z.string().optional(),
+  command: z.string().optional(),
+  args: z.array(z.string()).optional(),
+  env: z.record(z.string(), z.string()).optional(),
+  auth: z.union([z.string(), z.record(z.string(), z.unknown())]).optional(),
+  token: z.string().optional(),
+});
+
+function filterToolsForToolsets(
+  specs: ToolSchemaSpec[],
+  enabledToolsets: readonly string[] | null | undefined,
+  configuredMcp: readonly string[],
+): ToolSchemaSpec[] {
+  if (enabledToolsets === null || enabledToolsets === undefined) return specs;
+  if (enabledToolsets.length === 0) return [];
+  const raw = new Set(enabledToolsets.map((s) => s.trim()).filter(Boolean));
+  const noMcp = raw.has("no_mcp");
+  raw.delete("no_mcp");
+  const knownMcp = new Set(configuredMcp);
+  const explicitMcp = new Set<string>();
+  for (const t of raw) {
+    const bare = t.startsWith("mcp-") ? t.slice(4) : t;
+    if (knownMcp.has(bare)) explicitMcp.add(bare);
+  }
+  const allowAllMcp = !noMcp && explicitMcp.size === 0;
+  return specs.filter((spec) => {
+    if (spec.name === "tool_search" || spec.name === "tool_describe" || spec.name === "tool_call") return true;
+    if (spec.name.startsWith("mcp__")) {
+      if (noMcp) return false;
+      const server = spec.name.slice(5).split("__")[0] ?? "";
+      return allowAllMcp || explicitMcp.has(server);
+    }
+    const ts = TOOLSET_BY_TOOL[spec.name];
+    return Boolean(ts && raw.has(ts));
+  });
+}
 
 function optionsFor(provider: string): { efforts: string[]; speeds: string[] } {
   return {
@@ -152,11 +234,24 @@ function updateDotEnv(envPath: string, key: string, value: string | null): void 
   renameSync(tmp, envPath);
 }
 
-function updateConfigModel(profileHome: string, provider: string, model: string): void {
+function updateConfigModel(profileHome: string, provider: string, model: string, effort?: string): void {
   const cfgPath = join(profileHome, "config.yaml");
   const doc = existsSync(cfgPath) ? YAML.parseDocument(readFileSync(cfgPath, "utf8")) : new YAML.Document({});
   doc.setIn(["model", "provider"], provider);
   doc.setIn(["model", "default"], model);
+  if (effort !== undefined) {
+    if (effort) doc.setIn(["model", "reasoning_effort"], effort);
+    else doc.deleteIn(["model", "reasoning_effort"]);
+  }
+  const tmp = `${cfgPath}.tmp.${process.pid}.${Date.now()}`;
+  writeFileSync(tmp, doc.toString(), "utf8");
+  renameSync(tmp, cfgPath);
+}
+
+function editProfileConfig(profileHome: string, mutate: (doc: YAML.Document) => void): void {
+  const cfgPath = join(profileHome, "config.yaml");
+  const doc = existsSync(cfgPath) ? YAML.parseDocument(readFileSync(cfgPath, "utf8")) : new YAML.Document({});
+  mutate(doc);
   const tmp = `${cfgPath}.tmp.${process.pid}.${Date.now()}`;
   writeFileSync(tmp, doc.toString(), "utf8");
   renameSync(tmp, cfgPath);
@@ -256,6 +351,10 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       skills,
       sessions: this.#runtime.store,
       vault,
+      portalDir: this.#options.portalDir,
+      portalApiCall: this.#options.portalApiCall,
+      onSendMessage: this.#options.onSendMessage,
+      runCronJob: this.#options.runCronJob,
       onSecretRequest: async (req) => {
         const ask = this.#activeAsks.get(req.sessionId);
         if (!ask) throw new Error("No portal client is attached to this turn");
@@ -394,25 +493,12 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     return null;
   }
 
-  async runTurn(request: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
-    const ctx = this.#getContext(request.profile);
-    const slash = await this.#handleSlashCommand(request, ctx);
-    if (slash) return slash;
-
-    const routes = this.#resolveRoutes(ctx, request.session.provider, request.session.model);
-    if (routes.length === 0) {
-      return {
-        text: "no model provider is configured for this profile yet. check .env, auth.json, or claude-logins.",
-        outcome: "failure",
-      };
-    }
-
-    const cwd = request.session.cwd || ctx.config.terminal?.cwd || process.cwd();
+  #buildPromptForTurn(request: TurnRequest, ctx: ProfileContext, cwd: string, route: ModelRoute | undefined): string {
     const extra =
       request.session.source === "portal"
         ? "You are chatting in the user's private Nako Portal app. End every reply with <signoff>...</signoff> on its own line: a 3-9 word lowercase aside about the specific thing you just did."
         : undefined;
-    const systemPrompt = buildSystemPrompt({
+    return buildSystemPrompt({
       profileHome: request.profileHome,
       profileName: request.profile,
       cwd,
@@ -420,8 +506,8 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       skills: ctx.skills,
       memoryEnabled: ctx.config.memory?.memory_enabled,
       userProfileEnabled: ctx.config.memory?.user_profile_enabled,
-      model: routes[0]?.model,
-      provider: routes[0]?.provider,
+      model: route?.model,
+      provider: route?.provider,
       session: {
         source: request.session.source,
         chatName: request.session.title ?? undefined,
@@ -430,6 +516,41 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       },
       extra,
     });
+  }
+
+  async #resolveEffort(request: TurnRequest, ctx: ProfileContext): Promise<string | undefined> {
+    if (request.reasoningEffort) return request.reasoningEffort;
+    const saved = await this.#runtime.store.getKv(`session_effort:${request.session.id}`);
+    if (saved) return saved;
+    const configured = ctx.config.model?.reasoning_effort;
+    return typeof configured === "string" && configured ? configured : undefined;
+  }
+
+  async runTurn(request: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
+    const ctx = this.#getContext(request.profile);
+    const slash = await this.#handleSlashCommand(request, ctx);
+    if (slash) return slash;
+
+    const routes = this.#resolveRoutes(
+      ctx,
+      request.provider ?? request.session.provider,
+      request.model ?? request.session.model,
+    );
+    if (routes.length === 0) {
+      return {
+        text: "no model provider is configured for this profile yet. check .env, auth.json, or claude-logins.",
+        outcome: "failure",
+      };
+    }
+
+    const cwd = request.workdir || request.session.cwd || ctx.config.terminal?.cwd || process.cwd();
+    const systemPrompt = this.#buildPromptForTurn(request, ctx, cwd, routes[0]);
+    const reasoningEffort = await this.#resolveEffort(request, ctx);
+    const specs = filterToolsForToolsets(
+      ctx.tools.registry.specs(),
+      request.enabledToolsets,
+      Object.keys(ctx.config.mcp_servers ?? {}),
+    );
 
     let roundText = "";
     this.#activeAsks.set(request.session.id, callbacks.ask);
@@ -439,12 +560,19 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         sessionId: request.session.id,
         routes,
         systemPrompt,
-        tools: ctx.tools.registry.specs(),
+        tools: specs,
         executor: {
           execute: (call: ToolCall, toolCtx) => ctx.tools.registry.call(call.name, call.arguments, toolCtx),
         },
-        toolContext: { profileName: request.profile, profileHome: request.profileHome, cwd },
+        toolContext: {
+          profileName: request.profile,
+          profileHome: request.profileHome,
+          cwd,
+          platform: request.session.source,
+          chatId: request.session.chat_id ?? request.session.id,
+        },
         steering: request.steering,
+        reasoningEffort,
         signal: request.signal,
         maxTurns: ctx.config.agent?.max_turns ?? 60,
         callbacks: {
@@ -550,7 +678,8 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   model(profile: string): Promise<unknown> {
     const ctx = this.#getContext(profile);
     const cur = this.#defaultModelOf(ctx);
-    return Promise.resolve({ ...cur, ...optionsFor(cur.provider) });
+    const effort = typeof ctx.config.model?.reasoning_effort === "string" ? ctx.config.model.reasoning_effort : "";
+    return Promise.resolve({ ...cur, ...(effort ? { effort } : {}), ...optionsFor(cur.provider) });
   }
 
   modelOptions(_profile: string, provider: string, _model: string): Promise<unknown> {
@@ -564,7 +693,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const provider = canonicalProviderId(parsed.provider ?? cur.provider);
     const model = parsed.model ?? cur.model;
     if (!provider || !model) throw new Error("Pick a provider and model");
-    updateConfigModel(ctx.profileHome, provider, model);
+    updateConfigModel(ctx.profileHome, provider, model, parsed.effort);
     await this.#reloadProfile(profile);
     this.#runtime.emit("providers_changed");
   }
@@ -576,10 +705,14 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const def = this.#defaultModelOf(ctx);
     const provider = session.provider ? canonicalProviderId(session.provider) : def.provider;
     const model = session.model ?? def.model;
+    const savedEffort = await this.#runtime.store.getKv(`session_effort:${sessionId}`);
+    const defaultEffort = typeof ctx.config.model?.reasoning_effort === "string" ? ctx.config.model.reasoning_effort : "";
+    const effort = savedEffort ?? defaultEffort;
     return {
       provider,
       model,
-      overridden: Boolean(session.model || session.provider),
+      ...(effort ? { effort } : {}),
+      overridden: Boolean(session.model || session.provider || savedEffort),
       ...optionsFor(provider),
     };
   }
@@ -592,21 +725,29 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const def = this.#defaultModelOf(ctx);
     if (parsed.reset) {
       await this.#runtime.store.setSessionModel(sessionId, null, null);
+      await this.#runtime.store.setKv(`session_effort:${sessionId}`, "");
     } else {
       const provider = parsed.provider ? canonicalProviderId(parsed.provider) : (session.provider ?? def.provider);
       const model = parsed.model ?? session.model ?? def.model;
       if (!model) throw new Error("Pick a model");
       await this.#runtime.store.setSessionModel(sessionId, model, provider);
+      if (parsed.effort !== undefined) {
+        await this.#runtime.store.setKv(`session_effort:${sessionId}`, parsed.effort);
+      }
     }
     const providers = await this.models(profile);
     const updated = (await this.#runtime.store.getSession(sessionId))!;
     const provider = updated.provider ? canonicalProviderId(updated.provider) : def.provider;
     const model = updated.model ?? def.model;
+    const savedEffort = await this.#runtime.store.getKv(`session_effort:${sessionId}`);
+    const defaultEffort = typeof ctx.config.model?.reasoning_effort === "string" ? ctx.config.model.reasoning_effort : "";
+    const effort = savedEffort || defaultEffort;
     return {
       provider,
       model,
+      ...(effort ? { effort } : {}),
       providers,
-      overridden: Boolean(updated.model || updated.provider),
+      overridden: Boolean(updated.model || updated.provider || savedEffort),
       ...optionsFor(provider),
     };
   }
@@ -620,6 +761,28 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     return Promise.resolve({ servers, codex: false });
   }
 
+  async mcpAdd(profile: string, body: unknown): Promise<{ name: string }> {
+    const parsed = McpAddBodySchema.parse(body ?? {});
+    const name = parsed.name.trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) {
+      throw new Error("MCP server names may only use letters, digits, dots, hyphens, and underscores");
+    }
+    if (!parsed.url && !parsed.command) throw new Error("Provide either a URL or a command for the MCP server");
+    const entry: Record<string, unknown> = { enabled: true };
+    if (parsed.url) entry.url = parsed.url.trim();
+    if (parsed.command) entry.command = parsed.command.trim();
+    if (parsed.args && parsed.args.length > 0) entry.args = parsed.args;
+    if (parsed.env && Object.keys(parsed.env).length > 0) entry.env = parsed.env;
+    if (parsed.auth) entry.auth = parsed.auth;
+    if (parsed.token) entry.headers = { Authorization: `Bearer ${parsed.token}` };
+    editProfileConfig(this.#runtime.profileHome(profile), (doc) => {
+      doc.setIn(["mcp_servers", name], entry);
+    });
+    await this.#reloadProfile(profile);
+    this.#runtime.emit("mcp_changed");
+    return { name };
+  }
+
   async mcpSetEnabled(profile: string, name: string, enabled: boolean): Promise<void> {
     const ctx = this.#getContext(profile);
     if (enabled) await ctx.mcp.enable(name);
@@ -627,14 +790,38 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     this.#runtime.emit("mcp_changed");
   }
 
+  async mcpRemove(profile: string, name: string): Promise<void> {
+    const ctx = this.#getContext(profile);
+    if (!ctx.config.mcp_servers?.[name]) throw new Error(`No MCP server named "${name}"`);
+    editProfileConfig(ctx.profileHome, (doc) => {
+      doc.deleteIn(["mcp_servers", name]);
+    });
+    await this.#reloadProfile(profile);
+    this.#runtime.emit("mcp_changed");
+  }
+
   async mcpTest(profile: string, name: string): Promise<unknown> {
     const ctx = this.#getContext(profile);
     const res = await ctx.mcp.test(name);
+    const disabled = new Set(ctx.config.mcp_servers?.[name]?.disabled_tools ?? []);
     return {
       ok: res.ok,
       error: res.error ?? "",
-      tools: res.tools.map((toolName) => ({ name: toolName, description: "", on: true })),
+      tools: res.tools.map((toolName) => ({ name: toolName, description: "", on: !disabled.has(toolName) })),
     };
+  }
+
+  async mcpSetTools(profile: string, name: string, tools: string[], on: string[]): Promise<void> {
+    const ctx = this.#getContext(profile);
+    if (!ctx.config.mcp_servers?.[name]) throw new Error(`No MCP server named "${name}"`);
+    const onSet = new Set(on);
+    const disabled = tools.filter((t) => !onSet.has(t));
+    editProfileConfig(ctx.profileHome, (doc) => {
+      if (disabled.length > 0) doc.setIn(["mcp_servers", name, "disabled_tools"], disabled);
+      else doc.deleteIn(["mcp_servers", name, "disabled_tools"]);
+    });
+    await this.#reloadProfile(profile);
+    this.#runtime.emit("mcp_changed");
   }
 
   commands(profile: string): Promise<CommandInfo[]> {

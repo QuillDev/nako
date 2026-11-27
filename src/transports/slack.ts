@@ -2,9 +2,11 @@
  * Slack over Socket Mode (receive) and the Web API (send/update). A DM is one chat; in a
  * channel each thread is its own chat, and replies go into that thread.
  */
+import { readFileSync } from "node:fs";
+import { basename } from "node:path";
 import { z } from "zod";
 import type { NakoRuntime, TurnSink } from "../runtime.ts";
-import { chunkText } from "./discord.ts";
+import { chunkText, extractMediaLines } from "./discord.ts";
 
 const API = "https://slack.com/api";
 export const SLACK_LIMIT = 3900;
@@ -102,12 +104,34 @@ export class SlackTransport {
     this.#ws = null;
   }
 
-  /** Posts text, split to Slack's size; `threadTs` replies in that thread. Returns the message ts list. */
-  async post(channel: string, text: string, threadTs?: string | null): Promise<string[]> {
+  async #uploadFile(channel: string, filePath: string, threadTs?: string | null): Promise<void> {
+    const bytes = readFileSync(filePath);
+    const filename = basename(filePath);
+    const start = await this.#call("files.getUploadURLExternal", { filename, length: bytes.byteLength });
+    const uploadUrl = String(start.upload_url ?? "");
+    const fileId = String(start.file_id ?? "");
+    if (!uploadUrl || !fileId) throw new Error("Slack files.getUploadURLExternal returned no upload_url");
+    const up = await this.#fetch(uploadUrl, { method: "POST", body: bytes });
+    if (!up.ok) throw new Error(`Slack file upload failed: HTTP ${up.status}`);
+    await this.#call("files.completeUploadExternal", {
+      files: [{ id: fileId, title: filename }],
+      channel_id: channel,
+      ...(threadTs ? { thread_ts: threadTs } : {}),
+    });
+  }
+
+  /** Posts text (and uploads any `MEDIA:/path` files), split to Slack's size; `threadTs` replies in that thread. */
+  async post(channel: string, rawText: string, threadTs?: string | null): Promise<string[]> {
+    const { text, media } = extractMediaLines(rawText);
     const ids: string[] = [];
-    for (const chunk of chunkText(text, SLACK_LIMIT)) {
-      const sent = await this.#call("chat.postMessage", { channel, text: chunk, ...(threadTs ? { thread_ts: threadTs } : {}) });
-      ids.push(String(sent.ts));
+    if (text) {
+      for (const chunk of chunkText(text, SLACK_LIMIT)) {
+        const sent = await this.#call("chat.postMessage", { channel, text: chunk, ...(threadTs ? { thread_ts: threadTs } : {}) });
+        ids.push(String(sent.ts));
+      }
+    }
+    for (const filePath of media) {
+      await this.#uploadFile(channel, filePath, threadTs);
     }
     return ids;
   }

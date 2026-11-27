@@ -97,7 +97,14 @@ export class TerminalManager {
     const argv = which("setsid") ? ["setsid", "bash", "-c", script] : ["bash", "-c", script];
     const proc = Bun.spawn(argv, {
       cwd,
-      env: { ...state.env, NAKO_TERM_STATE: stateDir },
+      env: {
+        ...state.env,
+        "NAKO_TERM_STATE": stateDir,
+        "NAKO_SESSION_ID": ctx.sessionId,
+        HERMES_SESSION_ID: ctx.sessionId,
+        "NAKO_HOME": this.#profileHome,
+        HERMES_HOME: this.#profileHome,
+      },
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",

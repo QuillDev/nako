@@ -1,4 +1,5 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import type { SecretsVault } from "../vault/vault.ts";
@@ -44,7 +45,21 @@ export class CdpBrowser {
 
   async #ensureChrome(): Promise<void> {
     if (await this.#reachable()) return;
-    const chrome = this.#chromePath ?? ["google-chrome", "chromium", "chromium-browser", "google-chrome-stable"].map(which).find(Boolean);
+    let chrome = this.#chromePath ?? ["google-chrome", "chromium", "chromium-browser", "google-chrome-stable"].map(which).find(Boolean);
+    if (!chrome) {
+      for (const root of [join(this.#profileDir, "..", "..", "tools"), join(homedir(), ".nako", "tools"), join(homedir(), ".hermes", "tools")]) {
+        if (!existsSync(root)) continue;
+        for (const entry of readdirSync(root).toSorted().toReversed()) {
+          if (!entry.startsWith("chromium")) continue;
+          const candidate = join(root, entry, "chrome-linux64", "chrome");
+          if (existsSync(candidate)) {
+            chrome = candidate;
+            break;
+          }
+        }
+        if (chrome) break;
+      }
+    }
     if (!chrome) throw new Error(`No Chrome reachable at ${this.#endpoint} and none installed to launch`);
     const port = new URL(this.#endpoint).port || "9222";
     mkdirSync(this.#profileDir, { recursive: true });

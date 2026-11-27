@@ -9,8 +9,10 @@ import { createComputerUseTools } from "./computer_use.ts";
 import { type CronJob, createCronTools } from "./cron.ts";
 import { CodeWorkerPool, createExecuteCodeTools } from "./execute_code.ts";
 import { createFileTools } from "./files.ts";
+import { createGroupTools, type PortalApiCall } from "./groups.ts";
 import { createImageGenTools } from "./image_gen.ts";
 import { createMemoryTools } from "./memory.ts";
+import { createMessagingTools, type SendMessageFn } from "./messaging.ts";
 import { ToolRegistry } from "./registry.ts";
 import { createSecretTools, type SecretRequest } from "./secrets.ts";
 import { createSessionTools } from "./sessions.ts";
@@ -23,7 +25,27 @@ import { createWebTools } from "./web.ts";
 export { ToolRegistry, defineTool, isContentResult, type ContentResult, type RegisteredTool } from "./registry.ts";
 
 /** Tools that load on demand through tool_search instead of being sent with every request. */
-const DEFERRED = new Set(["browser_vault", "computer_use", "cronjob_manage", "image_generate", "session_search", "process_manage", "todo_list", "secret_list", "secret_request", "secret_share"]);
+const DEFERRED = new Set([
+  "browser_vault",
+  "computer_use",
+  "cronjob_manage",
+  "image_generate",
+  "session_search",
+  "process_manage",
+  "todo_list",
+  "secret_list",
+  "secret_request",
+  "secret_share",
+  "send_message",
+  "group_list",
+  "group_overview",
+  "group_create",
+  "group_update",
+  "group_thread_update",
+  "group_delete",
+  "group_add",
+  "group_remove",
+]);
 
 export type BuiltinToolDeps = {
   profileHome: string;
@@ -33,7 +55,10 @@ export type BuiltinToolDeps = {
   skills?: SkillsStore;
   sessions?: SessionStore;
   vault?: SecretsVault;
+  portalDir?: string;
+  portalApiCall?: PortalApiCall;
   onSecretRequest?: (req: SecretRequest, ctx: ToolContext) => void | Promise<void>;
+  onSendMessage?: SendMessageFn;
   runCronJob?: (job: CronJob, ctx: ToolContext) => Promise<unknown>;
 };
 
@@ -73,6 +98,8 @@ export function createBuiltinTools(deps: BuiltinToolDeps): BuiltinTools {
     ...(deps.skills ? createSkillTools(deps.skills) : []),
     ...(deps.sessions ? createSessionTools(deps.sessions) : []),
     ...(deps.vault ? createSecretTools({ vault: deps.vault, onSecretRequest: deps.onSecretRequest }) : []),
+    ...(deps.onSendMessage ? createMessagingTools(deps.onSendMessage) : []),
+    ...(deps.portalDir || deps.portalApiCall ? createGroupTools({ portalDir: deps.portalDir ?? "", call: deps.portalApiCall }) : []),
   ];
   for (const tool of tools) registry.register({ ...tool, source: tool.source ?? "builtin", deferred: tool.deferred ?? DEFERRED.has(tool.name) });
 

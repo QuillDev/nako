@@ -1,0 +1,312 @@
+/**
+ * Discord over its Gateway WebSocket (receive) and REST API (send/edit). Each channel (or DM)
+ * is one chat; a reply longer than Discord's 2000-character limit goes out as several messages.
+ */
+import { z } from "zod";
+import type { NakoRuntime, TurnSink } from "../runtime.ts";
+
+export const DISCORD_LIMIT = 2000;
+const API = "https://discord.com/api/v10";
+const GATEWAY = "wss://gateway.discord.gg/?v=10&encoding=json";
+// GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT
+const INTENTS = 1 | (1 << 9) | (1 << 12) | (1 << 15);
+const EDIT_EVERY_MS = 1500;
+
+/** Splits text into pieces of at most `limit` characters, preferring line, then word, breaks. */
+export function chunkText(text: string, limit: number): string[] {
+  const chunks: string[] = [];
+  let rest = text;
+  while (rest.length > limit) {
+    const window = rest.slice(0, limit);
+    let cut = window.lastIndexOf("\n");
+    if (cut < limit / 2) cut = window.lastIndexOf(" ");
+    if (cut < limit / 2) cut = limit;
+    chunks.push(rest.slice(0, cut).trimEnd());
+    rest = rest.slice(cut).replace(/^\n/, "");
+  }
+  if (rest.trim() || chunks.length === 0) chunks.push(rest);
+  return chunks;
+}
+
+const GatewayFrameSchema = z.looseObject({
+  op: z.number(),
+  d: z.unknown(),
+  s: z.number().nullish(),
+  t: z.string().nullish(),
+});
+
+const MessageCreateSchema = z.looseObject({
+  id: z.string(),
+  channel_id: z.string(),
+  guild_id: z.string().nullish(),
+  content: z.string().default(""),
+  author: z.looseObject({ id: z.string(), username: z.string().optional(), bot: z.boolean().optional() }),
+  mentions: z.array(z.looseObject({ id: z.string() })).default([]),
+  attachments: z.array(z.looseObject({ url: z.string(), filename: z.string(), content_type: z.string().optional() })).default([]),
+});
+
+export type DiscordOptions = {
+  token: string;
+  /** User ids allowed to talk to the bot; empty means anyone. */
+  allowedUsers?: string[];
+  /** In servers, answer only when mentioned (DMs always answer). */
+  requireMention?: boolean;
+  homeChannel?: string | null;
+  profile?: string;
+  fetch?: typeof fetch;
+  gatewayUrl?: string;
+  apiUrl?: string;
+};
+
+export class DiscordTransport {
+  readonly runtime: NakoRuntime;
+  readonly #options: DiscordOptions;
+  readonly #fetch: typeof fetch;
+  readonly #api: string;
+  #ws: WebSocket | null = null;
+  #heartbeat: ReturnType<typeof setInterval> | null = null;
+  #seq: number | null = null;
+  #sessionId: string | null = null;
+  #resumeUrl: string | null = null;
+  #botId: string | null = null;
+  #running = false;
+  #attempt = 0;
+  #acked = true;
+
+  constructor(runtime: NakoRuntime, options: DiscordOptions) {
+    this.runtime = runtime;
+    this.#options = options;
+    this.#fetch = options.fetch ?? fetch;
+    this.#api = options.apiUrl ?? API;
+  }
+
+  start(): void {
+    if (this.#running) return;
+    this.#running = true;
+    this.#connect();
+  }
+
+  stop(): void {
+    this.#running = false;
+    this.#stopHeartbeat();
+    this.#ws?.close(1000);
+    this.#ws = null;
+  }
+
+  async #rest(method: string, path: string, body?: unknown): Promise<unknown> {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const res = await this.#fetch(`${this.#api}${path}`, {
+        method,
+        headers: { Authorization: `Bot ${this.#options.token}`, "Content-Type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      if (res.status === 429) {
+        const wait = z.object({ retry_after: z.number() }).safeParse(await res.json().catch(() => ({})));
+        await Bun.sleep(Math.ceil((wait.success ? wait.data.retry_after : 1) * 1000));
+        continue;
+      }
+      if (!res.ok) throw new Error(`Discord ${method} ${path} failed: ${res.status} ${await res.text()}`);
+      return res.status === 204 ? null : res.json();
+    }
+    throw new Error(`Discord ${method} ${path} stayed rate limited`);
+  }
+
+  /** Sends text to a channel as as many messages as it takes; returns their ids. */
+  async send(channelId: string, text: string, replyTo?: string): Promise<string[]> {
+    const ids: string[] = [];
+    for (const [i, chunk] of chunkText(text, DISCORD_LIMIT).entries()) {
+      const body: Record<string, unknown> = { content: chunk, allowed_mentions: { parse: [] } };
+      if (i === 0 && replyTo) body.message_reference = { message_id: replyTo, fail_if_not_exists: false };
+      const sent = z.object({ id: z.string() }).parse(await this.#rest("POST", `/channels/${channelId}/messages`, body));
+      ids.push(sent.id);
+    }
+    return ids;
+  }
+
+  async edit(channelId: string, messageId: string, text: string): Promise<void> {
+    await this.#rest("PATCH", `/channels/${channelId}/messages/${messageId}`, { content: text.slice(0, DISCORD_LIMIT) });
+  }
+
+  /** Delivers text (cron, notifications) to a channel, or the home channel. */
+  async deliver(channelId: string | null, text: string): Promise<void> {
+    const target = channelId ?? this.#options.homeChannel;
+    if (!target) throw new Error("Set DISCORD_HOME_CHANNEL to deliver there");
+    await this.send(target, text);
+  }
+
+  #connect(): void {
+    if (!this.#running) return;
+    const url = this.#resumeUrl && this.#sessionId ? `${this.#resumeUrl}/?v=10&encoding=json` : (this.#options.gatewayUrl ?? GATEWAY);
+    const ws = new WebSocket(url);
+    this.#ws = ws;
+    ws.addEventListener("message", (event) => {
+      if (this.#ws === ws && typeof event.data === "string") this.#onFrame(event.data);
+    });
+    ws.addEventListener("close", (event) => {
+      if (this.#ws !== ws) return;
+      this.#stopHeartbeat();
+      this.#ws = null;
+      // 4004 bad token, 4010-4014 bad shard/intents: retrying can't help.
+      if (event.code === 4004 || (event.code >= 4010 && event.code <= 4014)) {
+        console.error(`discord: the gateway refused this bot (${event.code} ${event.reason})`);
+        this.#running = false;
+        return;
+      }
+      if (event.code === 4007 || event.code === 4009) this.#forgetSession();
+      const delay = Math.min(1000 * 2 ** this.#attempt, 60_000);
+      this.#attempt += 1;
+      setTimeout(() => this.#connect(), delay);
+    });
+  }
+
+  #forgetSession(): void {
+    this.#sessionId = null;
+    this.#resumeUrl = null;
+    this.#seq = null;
+  }
+
+  #send(op: number, d: unknown): void {
+    this.#ws?.send(JSON.stringify({ op, d }));
+  }
+
+  #stopHeartbeat(): void {
+    if (this.#heartbeat) clearInterval(this.#heartbeat);
+    this.#heartbeat = null;
+  }
+
+  #onFrame(data: string): void {
+    const parsed = GatewayFrameSchema.safeParse(JSON.parse(data));
+    if (!parsed.success) return;
+    const frame = parsed.data;
+    if (typeof frame.s === "number") this.#seq = frame.s;
+    switch (frame.op) {
+      case 10: {
+        const { heartbeat_interval } = z.object({ heartbeat_interval: z.number() }).parse(frame.d);
+        this.#stopHeartbeat();
+        this.#acked = true;
+        this.#heartbeat = setInterval(() => {
+          if (!this.#acked) {
+            this.#ws?.close(4000, "missed heartbeat ack");
+            return;
+          }
+          this.#acked = false;
+          this.#send(1, this.#seq);
+        }, heartbeat_interval);
+        if (this.#sessionId) {
+          this.#send(6, { token: this.#options.token, session_id: this.#sessionId, seq: this.#seq });
+        } else {
+          this.#send(2, {
+            token: this.#options.token,
+            intents: INTENTS,
+            properties: { os: process.platform, browser: "nako-bun", device: "nako-bun" },
+          });
+        }
+        return;
+      }
+      case 11:
+        this.#acked = true;
+        return;
+      case 1:
+        this.#send(1, this.#seq);
+        return;
+      case 7:
+        this.#ws?.close(4000, "reconnect requested");
+        return;
+      case 9:
+        if (frame.d !== true) this.#forgetSession();
+        this.#ws?.close(4000, "invalid session");
+        return;
+      case 0:
+        this.#dispatch(frame.t ?? "", frame.d);
+        return;
+      default:
+        return;
+    }
+  }
+
+  #dispatch(type: string, data: unknown): void {
+    if (type === "READY") {
+      const ready = z
+        .looseObject({ session_id: z.string(), resume_gateway_url: z.string(), user: z.looseObject({ id: z.string() }) })
+        .parse(data);
+      this.#sessionId = ready.session_id;
+      this.#resumeUrl = ready.resume_gateway_url;
+      this.#botId = ready.user.id;
+      this.#attempt = 0;
+      return;
+    }
+    if (type === "RESUMED") {
+      this.#attempt = 0;
+      return;
+    }
+    if (type === "MESSAGE_CREATE") {
+      const message = MessageCreateSchema.safeParse(data);
+      if (message.success) void this.#onMessage(message.data);
+    }
+  }
+
+  async #onMessage(message: z.infer<typeof MessageCreateSchema>): Promise<void> {
+    if (message.author.bot || message.author.id === this.#botId) return;
+    const allowed = this.#options.allowedUsers ?? [];
+    if (allowed.length > 0 && !allowed.includes(message.author.id)) return;
+    const inGuild = !!message.guild_id;
+    const mentioned = message.mentions.some((m) => m.id === this.#botId);
+    if (inGuild && (this.#options.requireMention ?? true) && !mentioned) return;
+    const text = message.content.replaceAll(`<@${this.#botId}>`, "").replaceAll(`<@!${this.#botId}>`, "").trim();
+    const files = await Promise.all(
+      message.attachments.map(async (a) => ({
+        filename: a.filename,
+        content_type: a.content_type,
+        data: new Uint8Array(await (await this.#fetch(a.url)).arrayBuffer()),
+      })),
+    );
+    if (!text && files.length === 0) return;
+    try {
+      await this.runtime.handleInbound(
+        {
+          platform: "discord",
+          chatId: message.channel_id,
+          text,
+          files,
+          profile: this.#options.profile,
+          userId: message.author.id,
+          displayName: message.author.username ?? null,
+          chatType: inGuild ? "channel" : "dm",
+        },
+        this.#sink(message.channel_id, message.id),
+      );
+    } catch (error) {
+      console.error("discord: handling a message failed", error);
+    }
+  }
+
+  /** Streams a turn into one message that's edited as it grows, then splits the final reply. */
+  #sink(channelId: string, replyTo: string): TurnSink {
+    let messageId: string | null = null;
+    let lastEdit = 0;
+    let pending: Promise<unknown> = Promise.resolve();
+    const queue = (work: () => Promise<unknown>) => {
+      pending = pending.then(work).catch((error: unknown) => console.error("discord: sending failed", error));
+      return pending;
+    };
+    return {
+      started: () => void this.#rest("POST", `/channels/${channelId}/typing`).catch(() => undefined),
+      text: (text) => {
+        if (text.length > DISCORD_LIMIT || Date.now() - lastEdit < EDIT_EVERY_MS) return;
+        lastEdit = Date.now();
+        void queue(async () => {
+          if (messageId) await this.edit(channelId, messageId, text);
+          else messageId = (await this.send(channelId, text, replyTo))[0] ?? null;
+        });
+      },
+      finished: (_session, result) =>
+        void queue(async () => {
+          if (!result.text) return;
+          const [first, ...rest] = chunkText(result.text, DISCORD_LIMIT);
+          if (messageId) await this.edit(channelId, messageId, first!);
+          else messageId = (await this.send(channelId, first!, replyTo))[0] ?? null;
+          for (const chunk of rest) await this.send(channelId, chunk);
+        }),
+    };
+  }
+}

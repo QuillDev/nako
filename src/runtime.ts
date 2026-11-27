@@ -1,0 +1,342 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { basename, join } from "node:path";
+import { getProfileHome, listProfiles, loadSoulPrompt, validateProfileName } from "./config/index.ts";
+import type { AppDatabase } from "./db/database.ts";
+import type { MessageRow, SessionRow } from "./db/schemas.ts";
+import { SessionStore } from "./db/sessions.ts";
+import { SecretsVault } from "./vault/vault.ts";
+
+export type InboundFile = {
+  filename: string;
+  content_type?: string;
+  data: Uint8Array;
+};
+
+export type ToolEvent = {
+  callId: string;
+  name: string;
+  context: string;
+  state: "running" | "done" | "failed";
+};
+
+/** An approval or a question a turn needs answered: the portal's `ask` request shape. */
+export type AskRequest = {
+  method: "approval" | "clarify" | "secret";
+  params: Record<string, unknown>;
+  private?: Record<string, unknown>;
+};
+
+export type TurnOutcome = "success" | "failure" | "cancelled";
+
+export type TurnRequest = {
+  session: SessionRow;
+  profile: string;
+  profileHome: string;
+  systemPrompt: string;
+  text: string;
+  attachments: string[];
+  history: MessageRow[];
+  signal: AbortSignal;
+};
+
+export type TurnCallbacks = {
+  /** The reply so far (the whole text, not a delta). */
+  text: (text: string) => void;
+  tool: (event: ToolEvent) => void;
+  ask: (request: AskRequest) => Promise<unknown>;
+};
+
+export type TurnOutput = {
+  text: string;
+  outcome: TurnOutcome;
+  usage?: {
+    model: string;
+    provider: string;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens?: number;
+    cacheWriteTokens?: number;
+    reasoningTokens?: number;
+    estimatedCostUsd?: number;
+  };
+};
+
+export type CommandInfo = { name: string; description: string; skill: boolean };
+
+/**
+ * What the transports need from the agent itself. The model loop, providers and MCP live
+ * behind this, so transports, cron and the HTTP API run without them.
+ */
+export interface AgentRuntimeFacade {
+  runTurn: (request: TurnRequest, callbacks: TurnCallbacks) => Promise<TurnOutput>;
+  providers: (profile: string) => Promise<unknown[]>;
+  models: (profile: string) => Promise<unknown[]>;
+  model: (profile: string) => Promise<unknown>;
+  sessionModel: (profile: string, sessionId: string) => Promise<unknown>;
+  setSessionModel: (profile: string, sessionId: string, body: unknown) => Promise<unknown>;
+  mcpServers: (profile: string) => Promise<unknown>;
+  commands: (profile: string) => Promise<CommandInfo[]>;
+}
+
+export const NO_AGENT_REPLY = "nako-bun has no model provider wired in yet, so this message wasn't answered.";
+
+export function createStubFacade(): AgentRuntimeFacade {
+  return {
+    runTurn: () => Promise.resolve({ text: NO_AGENT_REPLY, outcome: "failure" }),
+    providers: () => Promise.resolve([]),
+    models: () => Promise.resolve([]),
+    model: () => Promise.resolve(null),
+    sessionModel: () => Promise.resolve(null),
+    setSessionModel: () => Promise.reject(new Error("No model provider is wired in yet")),
+    mcpServers: () => Promise.resolve({ servers: [], codex: "" }),
+    commands: () => Promise.resolve([]),
+  };
+}
+
+export type RuntimeEvent = "sessions_changed" | "secrets_changed" | "providers_changed" | "mcp_changed";
+
+export type InboundMessage = {
+  platform: string;
+  chatId: string;
+  text: string;
+  files?: InboundFile[];
+  profile?: string;
+  title?: string;
+  userId?: string | null;
+  displayName?: string | null;
+  chatType?: string;
+};
+
+/** How a transport hears what a turn does. Every hook is optional. */
+export type TurnSink = {
+  started?: (session: SessionRow) => void | Promise<void>;
+  text?: (text: string) => void | Promise<void>;
+  tool?: (session: SessionRow, event: ToolEvent) => void | Promise<void>;
+  ask?: (session: SessionRow, request: AskRequest & { id: string }) => void | Promise<void>;
+  finished?: (session: SessionRow, result: TurnOutput) => void | Promise<void>;
+};
+
+type PendingAsk = { resolve: (value: unknown) => void; reject: (error: Error) => void };
+
+export type RuntimeOptions = {
+  rootHome: string;
+  database: AppDatabase;
+  profile?: string;
+  facade?: AgentRuntimeFacade;
+};
+
+export class NakoRuntime {
+  readonly rootHome: string;
+  readonly database: AppDatabase;
+  readonly store: SessionStore;
+  facade: AgentRuntimeFacade;
+  #profile: string;
+  readonly #vaults = new Map<string, SecretsVault>();
+  readonly #listeners = new Set<(event: RuntimeEvent) => void>();
+  readonly #queues = new Map<string, Promise<unknown>>();
+  readonly #asks = new Map<string, PendingAsk>();
+  readonly #turns = new Map<string, AbortController>();
+
+  constructor(options: RuntimeOptions) {
+    this.rootHome = options.rootHome;
+    this.database = options.database;
+    this.store = new SessionStore(options.database);
+    this.facade = options.facade ?? createStubFacade();
+    this.#profile = validateProfileName(options.profile ?? "default");
+  }
+
+  /** The profile the portal shows and new work runs in unless a message names its own. */
+  get profile(): string {
+    return this.#profile;
+  }
+
+  profiles(): string[] {
+    return listProfiles(this.rootHome);
+  }
+
+  useProfile(name: string): void {
+    if (!this.profiles().includes(name)) {
+      throw new Error(`There is no profile named "${name}"`);
+    }
+    this.#profile = name;
+  }
+
+  profileHome(profile = this.#profile): string {
+    return getProfileHome(profile, this.rootHome);
+  }
+
+  vault(profile = this.#profile): SecretsVault {
+    let vault = this.#vaults.get(profile);
+    if (!vault) {
+      vault = new SecretsVault(this.profileHome(profile));
+      this.#vaults.set(profile, vault);
+    }
+    return vault;
+  }
+
+  on(listener: (event: RuntimeEvent) => void): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  emit(event: RuntimeEvent): void {
+    for (const listener of this.#listeners) listener(event);
+  }
+
+  /** The open session for a chat on a platform, created when there is none. */
+  async ensureChat(
+    platform: string,
+    chatId: string,
+    options?: { title?: string | null; profile?: string; cwd?: string | null; userId?: string | null; displayName?: string | null; chatType?: string },
+  ): Promise<SessionRow> {
+    const profile = options?.profile ?? this.#profile;
+    const existing = await this.findChat(platform, chatId, profile);
+    if (existing) return existing;
+    const created = await this.store.createSession({
+      source: platform,
+      chatId,
+      chatType: options?.chatType ?? "dm",
+      title: options?.title ?? null,
+      cwd: options?.cwd ?? null,
+      userId: options?.userId ?? null,
+      displayName: options?.displayName ?? null,
+      profileName: profile,
+    });
+    this.emit("sessions_changed");
+    return created;
+  }
+
+  async findChat(platform: string, chatId: string, profile = this.#profile): Promise<SessionRow | null> {
+    const row = await this.store.db
+      .selectFrom("sessions")
+      .selectAll()
+      .where("source", "=", platform)
+      .where("chat_id", "=", chatId)
+      .where("ended_at", "is", null)
+      .where("profile_name", "=", profile)
+      .orderBy("started_at", "desc")
+      .executeTakeFirst();
+    return row ? this.store.getSession(row.id) : null;
+  }
+
+  /** Runs one message through the agent, one turn at a time per session. */
+  async handleInbound(message: InboundMessage, sink: TurnSink = {}): Promise<TurnOutput> {
+    const profile = message.profile ?? this.#profile;
+    const session = await this.ensureChat(message.platform, message.chatId, {
+      profile,
+      title: message.title,
+      userId: message.userId,
+      displayName: message.displayName,
+      chatType: message.chatType,
+    });
+    if (message.text.trim() === "/stop") {
+      // Stops the running turn; it finishes as cancelled and tells its own sink.
+      this.#turns.get(session.id)?.abort();
+      return { text: "", outcome: "cancelled" };
+    }
+    const previous = this.#queues.get(session.id) ?? Promise.resolve();
+    const run = previous.catch(() => undefined).then(() => this.#runTurn(session.id, profile, message, sink));
+    this.#queues.set(session.id, run);
+    try {
+      return await run;
+    } finally {
+      if (this.#queues.get(session.id) === run) this.#queues.delete(session.id);
+    }
+  }
+
+  async #runTurn(sessionId: string, profile: string, message: InboundMessage, sink: TurnSink): Promise<TurnOutput> {
+    const profileHome = this.profileHome(profile);
+    const attachments = (message.files ?? []).map((file) => this.#saveAttachment(profileHome, file));
+    const userText = [message.text, ...attachments.map((path) => `[attached: ${path}]`)].filter(Boolean).join("\n");
+    await this.store.appendMessage({ sessionId, role: "user", content: userText });
+    const session = (await this.store.getSession(sessionId))!;
+    const history = await this.store.getMessages(sessionId, { activeOnly: true });
+
+    const controller = new AbortController();
+    this.#turns.set(sessionId, controller);
+    let streamed = "";
+    let output: TurnOutput;
+    try {
+      await sink.started?.(session);
+      output = await this.facade.runTurn(
+        {
+          session,
+          profile,
+          profileHome,
+          systemPrompt: loadSoulPrompt(profileHome),
+          text: message.text,
+          attachments,
+          history,
+          signal: controller.signal,
+        },
+        {
+          text: (text) => {
+            streamed = text;
+            void sink.text?.(text);
+          },
+          tool: (event) => void sink.tool?.(session, event),
+          ask: (request) => this.#ask(session, request, sink),
+        },
+      );
+    } catch (error) {
+      const failed = `The turn failed: ${error instanceof Error ? error.message : String(error)}`;
+      output = { text: controller.signal.aborted ? "" : failed, outcome: "failure" };
+    } finally {
+      this.#turns.delete(sessionId);
+    }
+    if (controller.signal.aborted) output = { text: output.text, outcome: "cancelled" };
+
+    if (output.text) {
+      await this.store.appendMessage({
+        sessionId,
+        role: "assistant",
+        content: output.text,
+        finishReason: output.outcome === "success" ? "stop" : output.outcome,
+      });
+      if (output.text !== streamed) await sink.text?.(output.text);
+    }
+    if (output.usage) {
+      await this.store.recordUsage({ sessionId, ...output.usage });
+    }
+    await sink.finished?.(session, output);
+    return output;
+  }
+
+  async #ask(session: SessionRow, request: AskRequest, sink: TurnSink): Promise<unknown> {
+    if (!sink.ask) throw new Error("Nobody is here to answer that");
+    const id = randomUUID().replaceAll("-", "");
+    const answered = new Promise<unknown>((resolve, reject) => {
+      this.#asks.set(id, { resolve, reject });
+    });
+    try {
+      await sink.ask(session, { ...request, id });
+      return await answered;
+    } finally {
+      this.#asks.delete(id);
+    }
+  }
+
+  /** Answers an open `ask`; false when that request is no longer open. */
+  resolveAsk(id: string, result: unknown): boolean {
+    const pending = this.#asks.get(id);
+    if (!pending) return false;
+    pending.resolve(result);
+    return true;
+  }
+
+  #saveAttachment(profileHome: string, file: InboundFile): string {
+    const dir = join(profileHome, "attachments");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const path = join(dir, `${randomUUID().slice(0, 8)}-${basename(file.filename) || "file"}`);
+    writeFileSync(path, file.data, { mode: 0o600 });
+    return path;
+  }
+
+  async close(): Promise<void> {
+    for (const pending of this.#asks.values()) pending.reject(new Error("The runtime stopped"));
+    for (const vault of this.#vaults.values()) vault.close();
+    this.#vaults.clear();
+    await this.database.close();
+  }
+}

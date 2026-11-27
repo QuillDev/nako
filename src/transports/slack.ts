@@ -1,0 +1,263 @@
+/**
+ * Slack over Socket Mode (receive) and the Web API (send/update). A DM is one chat; in a
+ * channel each thread is its own chat, and replies go into that thread.
+ */
+import { z } from "zod";
+import type { NakoRuntime, TurnSink } from "../runtime.ts";
+import { chunkText } from "./discord.ts";
+
+const API = "https://slack.com/api";
+export const SLACK_LIMIT = 3900;
+const EDIT_EVERY_MS = 1500;
+
+const EnvelopeSchema = z.looseObject({
+  type: z.string(),
+  envelope_id: z.string().optional(),
+  payload: z.unknown().optional(),
+});
+
+const MessageEventSchema = z.looseObject({
+  type: z.string(),
+  channel: z.string(),
+  user: z.string().optional(),
+  text: z.string().default(""),
+  ts: z.string(),
+  thread_ts: z.string().optional(),
+  channel_type: z.string().optional(),
+  bot_id: z.string().optional(),
+  subtype: z.string().optional(),
+  files: z
+    .array(z.looseObject({ name: z.string().optional(), mimetype: z.string().optional(), url_private_download: z.string().optional() }))
+    .default([]),
+});
+
+type SlackMessage = z.infer<typeof MessageEventSchema>;
+
+export type SlackOptions = {
+  botToken: string;
+  appToken: string;
+  allowedUsers?: string[];
+  /** In channels, answer only when mentioned or inside a thread the bot is already in. */
+  requireMention?: boolean;
+  homeChannel?: string | null;
+  homeThread?: string | null;
+  profile?: string;
+  fetch?: typeof fetch;
+  apiUrl?: string;
+};
+
+/** The chat a Slack message belongs to: the DM itself, or the channel thread it sits in. */
+export function slackChatId(event: Pick<SlackMessage, "channel" | "channel_type" | "ts" | "thread_ts">): string {
+  if (event.channel_type === "im") return event.channel;
+  return `${event.channel}:${event.thread_ts ?? event.ts}`;
+}
+
+export class SlackTransport {
+  readonly runtime: NakoRuntime;
+  readonly #options: SlackOptions;
+  readonly #fetch: typeof fetch;
+  readonly #api: string;
+  #ws: WebSocket | null = null;
+  #running = false;
+  #attempt = 0;
+  #botUserId: string | null = null;
+  readonly #seen = new Set<string>();
+
+  constructor(runtime: NakoRuntime, options: SlackOptions) {
+    this.runtime = runtime;
+    this.#options = options;
+    this.#fetch = options.fetch ?? fetch;
+    this.#api = options.apiUrl ?? API;
+  }
+
+  async #call(method: string, body: Record<string, unknown>, token = this.#options.botToken): Promise<Record<string, unknown>> {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const res = await this.#fetch(`${this.#api}/${method}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json; charset=utf-8" },
+        body: JSON.stringify(body),
+      });
+      if (res.status === 429) {
+        await Bun.sleep(Number(res.headers.get("retry-after") ?? "1") * 1000);
+        continue;
+      }
+      const json = z.looseObject({ ok: z.boolean(), error: z.string().optional() }).parse(await res.json());
+      if (!json.ok) throw new Error(`Slack ${method} failed: ${json.error ?? res.status}`);
+      return json;
+    }
+    throw new Error(`Slack ${method} stayed rate limited`);
+  }
+
+  async start(): Promise<void> {
+    if (this.#running) return;
+    this.#running = true;
+    const auth = await this.#call("auth.test", {});
+    this.#botUserId = typeof auth.user_id === "string" ? auth.user_id : null;
+    await this.#connect();
+  }
+
+  stop(): void {
+    this.#running = false;
+    this.#ws?.close(1000);
+    this.#ws = null;
+  }
+
+  /** Posts text, split to Slack's size; `threadTs` replies in that thread. Returns the message ts list. */
+  async post(channel: string, text: string, threadTs?: string | null): Promise<string[]> {
+    const ids: string[] = [];
+    for (const chunk of chunkText(text, SLACK_LIMIT)) {
+      const sent = await this.#call("chat.postMessage", { channel, text: chunk, ...(threadTs ? { thread_ts: threadTs } : {}) });
+      ids.push(String(sent.ts));
+    }
+    return ids;
+  }
+
+  async update(channel: string, ts: string, text: string): Promise<void> {
+    await this.#call("chat.update", { channel, ts, text: text.slice(0, SLACK_LIMIT) });
+  }
+
+  /** Delivers text (cron, notifications) to `channel` or `channel:thread`, or the home channel. */
+  async deliver(target: string | null, text: string, threadTs?: string | null): Promise<void> {
+    const raw = target ?? this.#options.homeChannel;
+    if (!raw) throw new Error("Set SLACK_HOME_CHANNEL to deliver there");
+    const [channel, thread] = raw.split(":");
+    await this.post(channel!, text, threadTs ?? thread ?? (target ? null : this.#options.homeThread));
+  }
+
+  async #connect(): Promise<void> {
+    if (!this.#running) return;
+    let url: string;
+    try {
+      const opened = await this.#call("apps.connections.open", {}, this.#options.appToken);
+      url = String(opened.url);
+    } catch (error) {
+      console.error("slack: couldn't open a socket mode connection", error);
+      this.#reconnectLater();
+      return;
+    }
+    const ws = new WebSocket(url);
+    this.#ws = ws;
+    ws.addEventListener("message", (event) => {
+      if (this.#ws === ws && typeof event.data === "string") this.#onFrame(ws, event.data);
+    });
+    ws.addEventListener("close", () => {
+      if (this.#ws !== ws) return;
+      this.#ws = null;
+      this.#reconnectLater();
+    });
+  }
+
+  #reconnectLater(): void {
+    if (!this.#running) return;
+    const delay = Math.min(1000 * 2 ** this.#attempt, 60_000);
+    this.#attempt += 1;
+    setTimeout(() => void this.#connect(), delay);
+  }
+
+  #onFrame(ws: WebSocket, data: string): void {
+    const parsed = EnvelopeSchema.safeParse(JSON.parse(data));
+    if (!parsed.success) return;
+    const envelope = parsed.data;
+    if (envelope.envelope_id) ws.send(JSON.stringify({ envelope_id: envelope.envelope_id }));
+    if (envelope.type === "hello") {
+      this.#attempt = 0;
+      return;
+    }
+    if (envelope.type === "disconnect") {
+      ws.close(1000);
+      return;
+    }
+    if (envelope.type !== "events_api") return;
+    const event = z.looseObject({ event: z.unknown() }).safeParse(envelope.payload);
+    const message = event.success ? MessageEventSchema.safeParse(event.data.event) : null;
+    if (message?.success) void this.#onMessage(message.data);
+  }
+
+  /** A mention arrives as both `message` and `app_mention`; only the first counts. */
+  #firstTime(key: string): boolean {
+    if (this.#seen.has(key)) return false;
+    this.#seen.add(key);
+    if (this.#seen.size > 1000) this.#seen.delete(this.#seen.values().next().value!);
+    return true;
+  }
+
+  /** Whether this event is a person's new message the bot should answer. */
+  async #accepts(event: SlackMessage): Promise<boolean> {
+    if (event.type !== "message" && event.type !== "app_mention") return false;
+    if (event.bot_id || !event.user || event.user === this.#botUserId) return false;
+    if (event.subtype && event.subtype !== "file_share" && event.subtype !== "thread_broadcast") return false;
+    if (!this.#firstTime(`${event.channel}:${event.ts}`)) return false;
+    const allowed = this.#options.allowedUsers ?? [];
+    if (allowed.length > 0 && !allowed.includes(event.user)) return false;
+    if (event.channel_type === "im" || !(this.#options.requireMention ?? true)) return true;
+    if (this.#botUserId && event.text.includes(`<@${this.#botUserId}>`)) return true;
+    // In a thread the bot already answers in, no mention is needed.
+    const profile = this.#options.profile ?? this.runtime.profile;
+    return !!event.thread_ts && (await this.runtime.findChat("slack", slackChatId(event), profile)) !== null;
+  }
+
+  async #download(files: SlackMessage["files"]) {
+    return Promise.all(
+      files
+        .filter((f) => f.url_private_download)
+        .map(async (f) => {
+          const res = await this.#fetch(f.url_private_download!, { headers: { Authorization: `Bearer ${this.#options.botToken}` } });
+          return { filename: f.name ?? "file", content_type: f.mimetype, data: new Uint8Array(await res.arrayBuffer()) };
+        }),
+    );
+  }
+
+  async #onMessage(event: SlackMessage): Promise<void> {
+    if (!(await this.#accepts(event))) return;
+    const text = (this.#botUserId ? event.text.replaceAll(`<@${this.#botUserId}>`, "") : event.text).trim();
+    const files = await this.#download(event.files);
+    if (!text && files.length === 0) return;
+    const isDm = event.channel_type === "im";
+    const threadTs = isDm ? (event.thread_ts ?? null) : (event.thread_ts ?? event.ts);
+    try {
+      await this.runtime.handleInbound(
+        {
+          platform: "slack",
+          chatId: slackChatId(event),
+          text,
+          files,
+          profile: this.#options.profile,
+          userId: event.user,
+          chatType: isDm ? "dm" : "thread",
+        },
+        this.#sink(event.channel, threadTs),
+      );
+    } catch (error) {
+      console.error("slack: handling a message failed", error);
+    }
+  }
+
+  /** Streams a turn into one message that's updated as it grows, then splits the final reply. */
+  #sink(channel: string, threadTs: string | null): TurnSink {
+    let ts: string | null = null;
+    let lastEdit = 0;
+    let pending: Promise<unknown> = Promise.resolve();
+    const queue = (work: () => Promise<unknown>) => {
+      pending = pending.then(work).catch((error: unknown) => console.error("slack: sending failed", error));
+      return pending;
+    };
+    return {
+      text: (text) => {
+        if (text.length > SLACK_LIMIT || Date.now() - lastEdit < EDIT_EVERY_MS) return;
+        lastEdit = Date.now();
+        void queue(async () => {
+          if (ts) await this.update(channel, ts, text);
+          else ts = (await this.post(channel, text, threadTs))[0] ?? null;
+        });
+      },
+      finished: (_session, result) =>
+        void queue(async () => {
+          if (!result.text) return;
+          const [first, ...rest] = chunkText(result.text, SLACK_LIMIT);
+          if (ts) await this.update(channel, ts, first!);
+          else ts = (await this.post(channel, first!, threadTs))[0] ?? null;
+          for (const chunk of rest) await this.post(channel, chunk, threadTs);
+        }),
+    };
+  }
+}

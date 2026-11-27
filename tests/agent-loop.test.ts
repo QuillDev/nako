@@ -1,0 +1,347 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { compactIfNeeded } from "../src/agent/compaction.ts";
+import { runAgentTurn, SteeringQueue, type ToolExecutor } from "../src/agent/loop.ts";
+import { type AppDatabase, openDatabase } from "../src/db/database.ts";
+import { SessionStore } from "../src/db/sessions.ts";
+import { OpenAIChatClient } from "../src/providers/openai.ts";
+import type { ModelRoute } from "../src/providers/registry.ts";
+import type { CompletionRequest, ProviderClient, StreamEvent, ToolCall } from "../src/providers/types.ts";
+
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()?.();
+});
+
+async function freshStore(): Promise<{ store: SessionStore; sessionId: string; db: AppDatabase }> {
+  const db = await openDatabase(":memory:");
+  cleanups.push(() => db.close());
+  const store = new SessionStore(db);
+  const session = await store.createSession({ source: "portal" });
+  return { store, sessionId: session.id, db };
+}
+
+type Reply = StreamEvent[] | ((req: CompletionRequest) => AsyncIterable<StreamEvent>);
+
+/** A model that answers each call with the next scripted reply and keeps every request it saw. */
+class ScriptedModel implements ProviderClient {
+  readonly id = "scripted";
+  readonly requests: CompletionRequest[] = [];
+  readonly #replies: Reply[];
+
+  constructor(replies: Reply[]) {
+    this.#replies = replies;
+  }
+
+  async *stream(req: CompletionRequest): AsyncIterable<StreamEvent> {
+    this.requests.push(structuredClone({ ...req, signal: undefined }));
+    const reply = this.#replies.shift();
+    if (!reply) throw new Error("script exhausted");
+    if (typeof reply === "function") {
+      yield* reply(req);
+      return;
+    }
+    for (const ev of reply) yield ev;
+  }
+}
+
+const usage = (input: number, output: number): StreamEvent => ({ type: "usage", usage: { inputTokens: input, outputTokens: output } });
+const call = (id: string, name: string, args: Record<string, unknown> = {}): StreamEvent => ({ type: "tool-call", call: { id, name, arguments: args } });
+const text = (t: string): StreamEvent => ({ type: "text-delta", text: t });
+const done = (reason = "stop"): StreamEvent => ({ type: "done", finishReason: reason });
+
+const route = (client: ProviderClient, provider = "scripted", model = "m-1"): ModelRoute => ({ provider, model, client });
+const toolContext = { profileName: "default", profileHome: "/tmp/nako-test", cwd: "/tmp" };
+
+function tools(impl: Record<string, (args: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>>): ToolExecutor {
+  return {
+    execute: (c: ToolCall, ctx) => {
+      const fn = impl[c.name];
+      if (!fn) return Promise.reject(new Error(`unknown tool ${c.name}`));
+      return fn(c.arguments, ctx.signal);
+    },
+  };
+}
+
+describe("runAgentTurn: tools, steering, cancellation", () => {
+  test("runs several tool rounds, executes one round's calls in parallel, and records messages and usage", async () => {
+    const { store, sessionId } = await freshStore();
+    const model = new ScriptedModel([
+      [text("Checking both."), call("a", "slow", { tag: "A" }), call("b", "slow", { tag: "B" }), usage(100, 10), done("tool_use")],
+      [call("c", "slow", { tag: "C" }), usage(150, 5), done("tool_use")],
+      [text("All done: A B C"), usage(200, 8), done()],
+    ]);
+    const spans: Record<string, { start: number; end: number }> = {};
+    const executor = tools({
+      slow: async (args) => {
+        const tag = String(args.tag);
+        spans[tag] = { start: performance.now(), end: 0 };
+        await Bun.sleep(80);
+        spans[tag]!.end = performance.now();
+        return { tag, ok: true };
+      },
+    });
+    const deltas: string[] = [];
+
+    const result = await runAgentTurn({
+      store,
+      sessionId,
+      routes: [route(model)],
+      systemPrompt: "sys",
+      userMessage: "run A, B then C",
+      executor,
+      toolContext,
+      callbacks: { onTextDelta: (t) => deltas.push(t) },
+    });
+
+    expect(result).toMatchObject({ status: "completed", text: "All done: A B C", rounds: 3, usage: { inputTokens: 450, outputTokens: 23 } });
+    expect(deltas.join("")).toBe("Checking both.All done: A B C");
+    // A and B overlapped: each started before the other finished.
+    expect(spans.A!.start).toBeLessThan(spans.B!.end);
+    expect(spans.B!.start).toBeLessThan(spans.A!.end);
+
+    const rows = await store.getMessages(sessionId);
+    expect(rows.map((r) => [r.role, r.tool_call_id, r.content])).toEqual([
+      ["user", null, "run A, B then C"],
+      ["assistant", null, "Checking both."],
+      ["tool", "a", '{"tag":"A","ok":true}'],
+      ["tool", "b", '{"tag":"B","ok":true}'],
+      ["assistant", null, ""],
+      ["tool", "c", '{"tag":"C","ok":true}'],
+      ["assistant", null, "All done: A B C"],
+    ]);
+    // The model saw its own tool calls and their results on the next round.
+    expect(model.requests[1]!.messages.slice(1)).toEqual([
+      { role: "assistant", content: "Checking both.", toolCalls: [{ id: "a", name: "slow", arguments: { tag: "A" } }, { id: "b", name: "slow", arguments: { tag: "B" } }] },
+      { role: "tool", content: '{"tag":"A","ok":true}', toolCallId: "a", toolName: "slow" },
+      { role: "tool", content: '{"tag":"B","ok":true}', toolCallId: "b", toolName: "slow" },
+    ]);
+
+    const session = await store.getSession(sessionId);
+    expect(session).toMatchObject({ input_tokens: 450, output_tokens: 23, message_count: 7 });
+    const [modelUsage] = await store.getUsageSummary();
+    expect(modelUsage).toMatchObject({ provider: "scripted", model: "m-1", api_call_count: 3, input_tokens: 450, output_tokens: 23 });
+  });
+
+  test("injects messages queued mid-turn between tool rounds and after a final answer", async () => {
+    const { store, sessionId } = await freshStore();
+    const steering = new SteeringQueue();
+    const model = new ScriptedModel([
+      [call("a", "search", { q: "flights" }), done("tool_use")],
+      [text("Found flights."), done()],
+      [text("Also booked a hotel."), done()],
+    ]);
+    const executor = tools({
+      search: () => {
+        steering.push("only nonstop please");
+        return Promise.resolve("3 results");
+      },
+    });
+    const steered: string[] = [];
+
+    const result = await runAgentTurn({
+      store,
+      sessionId,
+      routes: [route(model)],
+      systemPrompt: "sys",
+      userMessage: "find flights",
+      executor,
+      toolContext,
+      steering,
+      callbacks: {
+        onSteer: (t) => steered.push(t),
+        onTextDelta: (t) => {
+          if (t === "Found flights.") steering.push("and a hotel");
+        },
+      },
+    });
+
+    expect(result).toMatchObject({ status: "completed", text: "Also booked a hotel.", rounds: 3 });
+    expect(steered).toEqual(["only nonstop please", "and a hotel"]);
+    expect(model.requests[1]!.messages.slice(-2)).toEqual([
+      { role: "tool", content: "3 results", toolCallId: "a", toolName: "search" },
+      { role: "user", content: "only nonstop please" },
+    ]);
+    expect(model.requests[2]!.messages.at(-1)).toEqual({ role: "user", content: "and a hotel" });
+  });
+
+  test("an abort mid-stream stops the turn and keeps the text that already streamed", async () => {
+    const { store, sessionId } = await freshStore();
+    const controller = new AbortController();
+    const model = new ScriptedModel([
+      async function* (req) {
+        yield text("Partial ans");
+        controller.abort();
+        await Bun.sleep(5);
+        if (req.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+        yield text("wer never arrives");
+      },
+    ]);
+
+    const result = await runAgentTurn({ store, sessionId, routes: [route(model)], systemPrompt: "sys", userMessage: "hi", toolContext, signal: controller.signal });
+
+    expect(result).toMatchObject({ status: "interrupted", text: "Partial ans", rounds: 1 });
+    const last = (await store.getMessages(sessionId)).at(-1)!;
+    expect(last).toMatchObject({ role: "assistant", content: "Partial ans", finish_reason: "interrupted" });
+  });
+
+  test("an abort during a hung tool returns at once and records the call as interrupted", async () => {
+    const { store, sessionId } = await freshStore();
+    const controller = new AbortController();
+    const model = new ScriptedModel([[call("t1", "hang"), done("tool_use")]]);
+    const executor = tools({ hang: () => new Promise(() => {}) });
+    setTimeout(() => controller.abort(), 30);
+
+    const started = performance.now();
+    const result = await runAgentTurn({ store, sessionId, routes: [route(model)], systemPrompt: "sys", userMessage: "go", executor, toolContext, signal: controller.signal });
+
+    expect(performance.now() - started).toBeLessThan(1_000);
+    expect(result.status).toBe("interrupted");
+    expect(model.requests).toHaveLength(1);
+    const last = (await store.getMessages(sessionId)).at(-1)!;
+    expect(last).toMatchObject({ role: "tool", tool_call_id: "t1", content: "Error: interrupted by the user" });
+  });
+
+});
+
+describe("runAgentTurn: fallback, compaction, guardrails", () => {
+  test("falls back past a 5xx and a 429 to the next route and records usage there", async () => {
+    const { store, sessionId } = await freshStore();
+    const servers = [
+      Bun.serve({ port: 0, fetch: () => new Response("upstream down", { status: 503 }) }),
+      Bun.serve({ port: 0, fetch: () => new Response("slow down", { status: 429, headers: { "retry-after": "30" } }) }),
+      Bun.serve({
+        port: 0,
+        fetch: () =>
+          new Response(
+            [
+              `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "hello from backup" } }] })}`,
+              `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 12, completion_tokens: 3 } })}`,
+              "data: [DONE]",
+              "",
+            ].join("\n\n"),
+            { headers: { "content-type": "text/event-stream" } },
+          ),
+      }),
+    ];
+    for (const s of servers) cleanups.push(() => s.stop(true));
+    const credentials = { get: () => Promise.resolve({ kind: "api-key" as const, apiKey: "k", source: "test" }) };
+    const routes = servers.map((s, i) =>
+      route(new OpenAIChatClient({ id: `p${i}`, baseUrl: `http://127.0.0.1:${s.port}`, credentials }), `p${i}`, `model-${i}`),
+    );
+    const fellBack: string[] = [];
+
+    const result = await runAgentTurn({
+      store,
+      sessionId,
+      routes,
+      systemPrompt: "sys",
+      userMessage: "hi",
+      toolContext,
+      callbacks: { onFallback: (from) => fellBack.push(from.provider) },
+    });
+
+    expect(result).toMatchObject({ status: "completed", text: "hello from backup", route: { provider: "p2", model: "model-2" } });
+    expect(fellBack).toEqual(["p0", "p1"]);
+    const usageRows = await store.getUsageSummary();
+    expect(usageRows.map((u) => [u.provider, u.model, u.input_tokens, u.output_tokens])).toEqual([["p2", "model-2", 12, 3]]);
+  });
+
+  test("a client error is not retried on the fallback route", async () => {
+    const { store, sessionId } = await freshStore();
+    const bad = Bun.serve({ port: 0, fetch: () => new Response("bad request: unknown field", { status: 400 }) });
+    cleanups.push(() => bad.stop(true));
+    const backup = new ScriptedModel([[text("should not run"), done()]]);
+    const credentials = { get: () => Promise.resolve({ kind: "api-key" as const, apiKey: "k", source: "test" }) };
+
+    const result = await runAgentTurn({
+      store,
+      sessionId,
+      routes: [route(new OpenAIChatClient({ baseUrl: `http://127.0.0.1:${bad.port}`, credentials }), "openai", "x"), route(backup)],
+      systemPrompt: "sys",
+      userMessage: "hi",
+      toolContext,
+    });
+
+    expect(result.status).toBe("error");
+    expect(result.error).toContain("HTTP 400");
+    expect(backup.requests).toHaveLength(0);
+  });
+
+  test("compacts older turns into a persisted summary once history nears the context window", async () => {
+    const { store, sessionId } = await freshStore();
+    const filler = "lorem ipsum ".repeat(200); // ~600 tokens each
+    for (let i = 0; i < 6; i++) {
+      await store.appendMessage({ sessionId, role: "user", content: `old question ${i}: ${filler}` });
+      await store.appendMessage({ sessionId, role: "assistant", content: `old answer ${i}: ${filler}` });
+    }
+    const model = new ScriptedModel([
+      [text("SUMMARY: user asked six old questions."), usage(5000, 40), done()],
+      [text("fresh answer"), usage(300, 4), done()],
+    ]);
+    const compactions: string[] = [];
+
+    const result = await runAgentTurn({
+      store,
+      sessionId,
+      routes: [route(model)],
+      systemPrompt: "sys",
+      userMessage: "new question",
+      toolContext,
+      compaction: { contextWindow: 4_000, thresholdRatio: 0.8, keepRatio: 0.3 },
+      callbacks: { onCompaction: (s) => compactions.push(s) },
+    });
+
+    expect(result).toMatchObject({ status: "completed", text: "fresh answer" });
+    expect(compactions).toEqual(["SUMMARY: user asked six old questions."]);
+    const summarizerInput = String(model.requests[0]!.messages[0]!.content);
+    expect(summarizerInput).toContain("old question 0");
+
+    const active = await store.getMessages(sessionId, { activeOnly: true });
+    expect(active.some((r) => r.content?.startsWith("old question 0"))).toBe(false);
+    expect(active.find((r) => r.finish_reason === "compaction")?.content).toContain("SUMMARY: user asked six old questions.");
+    const all = await store.getMessages(sessionId);
+    expect(all.filter((r) => r.compacted === 1).length).toBeGreaterThan(0);
+
+    const mainRequest = model.requests[1]!;
+    expect(mainRequest.systemPrompt).toContain("SUMMARY: user asked six old questions.");
+    expect(mainRequest.messages.at(-1)).toEqual({ role: "user", content: "new question" });
+    expect(mainRequest.messages.some((m) => String(m.content).startsWith("old question 0"))).toBe(false);
+    // The summarizer call is billed to the session too.
+    expect((await store.getSession(sessionId))?.input_tokens).toBe(5300);
+
+    // Below the threshold, nothing is compacted again.
+    const again = await compactIfNeeded({ store, sessionId, routes: [route(model)], systemPrompt: "sys", contextWindow: 4_000 });
+    expect(again.compacted).toBe(false);
+  });
+
+  test("stops after the same tool error repeats, and at the round limit", async () => {
+    const failing = await freshStore();
+    const broken = new ScriptedModel(Array.from({ length: 10 }, () => [call("x", "fetch_page", { url: "http://dead" }), done("tool_use")]));
+    const repeated = await runAgentTurn({
+      store: failing.store,
+      sessionId: failing.sessionId,
+      routes: [route(broken)],
+      systemPrompt: "sys",
+      userMessage: "read it",
+      executor: tools({ fetch_page: () => Promise.reject(new Error("ECONNREFUSED")) }),
+      toolContext,
+      maxRepeatedErrors: 3,
+    });
+    expect(repeated).toMatchObject({ status: "repeated-errors", rounds: 3, error: "Error: ECONNREFUSED" });
+
+    const looping = await freshStore();
+    const busy = new ScriptedModel(Array.from({ length: 10 }, (_, i) => [call(`c${i}`, "tick"), done("tool_use")]));
+    const limited = await runAgentTurn({
+      store: looping.store,
+      sessionId: looping.sessionId,
+      routes: [route(busy)],
+      systemPrompt: "sys",
+      userMessage: "loop",
+      executor: tools({ tick: () => Promise.resolve("ok") }),
+      toolContext,
+      maxTurns: 4,
+    });
+    expect(limited).toMatchObject({ status: "max-turns", rounds: 4 });
+    expect(busy.requests).toHaveLength(4);
+  });
+});

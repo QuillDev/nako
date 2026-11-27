@@ -8,6 +8,8 @@ export type ToolCall = {
   id: string;
   name: string;
   arguments: Record<string, unknown>;
+  /** Opaque provider signature that must be replayed with the call (Gemini thoughtSignature). */
+  signature?: string;
 };
 
 export type ChatMessage = {
@@ -17,6 +19,8 @@ export type ChatMessage = {
   toolCallId?: string;
   toolName?: string;
   reasoning?: string;
+  /** Anthropic thinking signature; replayed so a tool round keeps its thinking block. */
+  reasoningSignature?: string;
 };
 
 export type UsageStats = {
@@ -40,12 +44,15 @@ export type CompletionRequest = {
   tools?: ToolSchemaSpec[];
   maxTokens?: number;
   temperature?: number;
+  /** Provider-neutral reasoning effort ("low" | "medium" | "high" | ...); omitted means provider default. */
+  reasoningEffort?: string;
   signal?: AbortSignal;
 };
 
 export type StreamEvent =
   | { type: "text-delta"; text: string }
   | { type: "reasoning-delta"; text: string }
+  | { type: "reasoning-signature"; signature: string }
   | { type: "tool-call"; call: ToolCall }
   | { type: "usage"; usage: UsageStats }
   | { type: "done"; finishReason: string };

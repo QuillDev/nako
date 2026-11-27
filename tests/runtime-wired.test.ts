@@ -1,0 +1,219 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createAgentFacade } from "../src/agent/facade.ts";
+import { ensureProfileDirs } from "../src/config/index.ts";
+import { openDatabase } from "../src/db/database.ts";
+import { NakoRuntime } from "../src/runtime.ts";
+import { PortalLink } from "../src/transports/portal-link.ts";
+
+const tempDirs: string[] = [];
+const cleanups: Array<() => void | Promise<void>> = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) await fn();
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function sse(events: Array<{ event: string; data: unknown }>): Response {
+  const body = events.map((e) => `event: ${e.event}\ndata: ${JSON.stringify(e.data)}\n\n`).join("");
+  return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
+  test("executes multi-round tool calls, streams Portal events, persists transcript without duplicates, and handles models/providers/secrets/mcp", async () => {
+    const root = makeTempDir("nako-wired-");
+    const workdir = makeTempDir("nako-work-");
+    ensureProfileDirs(root);
+    writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
+    writeFileSync(join(root, "config.yaml"), "model:\n  provider: anthropic\n  default: claude-sonnet-5-5\n", "utf8");
+    writeFileSync(join(root, "SOUL.md"), "You are Nako.", "utf8");
+
+    const targetFile = join(workdir, "hello.txt");
+    let callNum = 0;
+    const mockFetch = async () => {
+      callNum += 1;
+      if (callNum === 1) {
+        return sse([
+          { event: "message_start", data: { type: "message_start", message: { usage: { input_tokens: 100 } } } },
+          { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } },
+          { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "writing it now" } } },
+          { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+          {
+            event: "content_block_start",
+            data: { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_1", name: "write_file" } },
+          },
+          {
+            event: "content_block_delta",
+            data: {
+              type: "content_block_delta",
+              index: 1,
+              delta: { type: "input_json_delta", partial_json: JSON.stringify({ path: targetFile, content: "bun works!\n" }) },
+            },
+          },
+          { event: "content_block_stop", data: { type: "content_block_stop", index: 1 } },
+          { event: "message_delta", data: { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 25 } } },
+          { event: "message_stop", data: { type: "message_stop" } },
+        ]);
+      }
+      return sse([
+        { event: "message_start", data: { type: "message_start", message: { usage: { input_tokens: 150 } } } },
+        { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } },
+        { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "all done." } } },
+        { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+        { event: "message_delta", data: { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 10 } } },
+        { event: "message_stop", data: { type: "message_stop" } },
+      ]);
+    };
+
+    const db = await openDatabase(":memory:");
+    const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
+    runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: null });
+    cleanups.push(() => runtime.close());
+
+    const link = new PortalLink(runtime);
+    const methods = link.methods();
+
+    // Portal contracts: providers, models, model, mcp_servers, commands
+    const providers = (await (methods.providers as () => Promise<Array<{ slug: string; connected: boolean }>>)()) ?? [];
+    expect(providers.find((p) => p.slug === "anthropic")?.connected).toBe(true);
+    const models = (await (methods.models as () => Promise<Array<{ provider: string; models: string[] }>>)()) ?? [];
+    expect(models.some((m) => m.provider === "anthropic" && m.models.includes("claude-sonnet-5-5"))).toBe(true);
+    const currentModel = (await (methods.model as () => Promise<{ provider: string; model: string }>)())!;
+    expect(currentModel.provider).toBe("anthropic");
+    expect(currentModel.model).toBe("claude-sonnet-5-5");
+
+    const mcp = (await (methods.mcp_servers as () => Promise<{ servers: unknown[]; codex: boolean }>)())!;
+    expect(mcp.codex).toBe(false);
+    expect(Array.isArray(mcp.servers)).toBe(true);
+
+    const cmds = (await (methods.commands as () => Promise<Array<{ name: string }>>)()) ?? [];
+    expect(cmds.some((c) => c.name === "status")).toBe(true);
+
+    // Run a real tool-calling turn through NakoRuntime
+    const seenEvents: string[] = [];
+    const output = await runtime.handleInbound(
+      { platform: "portal", chatId: "chat-wired", text: "write hello.txt" },
+      {
+        started: () => {
+          seenEvents.push("started");
+        },
+        text: (t) => {
+          seenEvents.push(`text:${t}`);
+        },
+        tool: (_s, ev) => {
+          seenEvents.push(`tool:${ev.name}:${ev.state}`);
+        },
+        finished: (_s, res) => {
+          seenEvents.push(`finished:${res.outcome}`);
+        },
+      },
+    );
+
+    expect(output.outcome).toBe("success");
+    expect(output.text).toBe("all done.");
+    expect(existsSync(targetFile)).toBe(true);
+    expect(readFileSync(targetFile, "utf8")).toBe("bun works!\n");
+    expect(seenEvents).toContain("started");
+    expect(seenEvents).toContain("tool:write_file:running");
+    expect(seenEvents).toContain("tool:write_file:done");
+    expect(seenEvents).toContain("finished:success");
+
+    // Verify no duplicate assistant messages in stored transcript
+    const sess = await runtime.findChat("portal", "chat-wired");
+    expect(sess).not.toBeNull();
+    const thread = (await (methods.thread as (id: string) => Promise<{ messages: Array<{ role: string; text?: string }> }>)(sess!.id))!;
+    const finalAssistants = thread.messages.filter((m) => m.role === "assistant" && m.text === "all done.");
+    expect(finalAssistants.length).toBe(1);
+
+    // Verify per-session model override & slash commands
+    const updatedModel = (await (methods.set_session_model as (id: string, body: unknown) => Promise<{ model: string; overridden: boolean }>)(
+      sess!.id,
+      { provider: "anthropic", model: "claude-opus-5-5" },
+    ))!;
+    expect(updatedModel.model).toBe("claude-opus-5-5");
+    expect(updatedModel.overridden).toBe(true);
+
+    const statusOut = await runtime.handleInbound({ platform: "portal", chatId: "chat-wired", text: "/status" });
+    expect(statusOut.text).toContain("claude-opus-5-5");
+  });
+
+  test("routes secret_request tool through Portal ask/resolve and saves into vault", async () => {
+    const root = makeTempDir("nako-secret-");
+    ensureProfileDirs(root);
+    writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
+    writeFileSync(join(root, "config.yaml"), "model:\n  provider: anthropic\n  default: claude-sonnet-5-5\n", "utf8");
+
+    let callNum = 0;
+    const mockFetch = async () => {
+      callNum += 1;
+      if (callNum === 1) {
+        return sse([
+          { event: "message_start", data: { type: "message_start", message: { usage: { input_tokens: 40 } } } },
+          {
+            event: "content_block_start",
+            data: { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_sec", name: "tool_call" } },
+          },
+          {
+            event: "content_block_delta",
+            data: {
+              type: "content_block_delta",
+              index: 0,
+              delta: {
+                type: "input_json_delta",
+                partial_json: JSON.stringify({ calls: [{ name: "secret_request", arguments: { name: "DEMO_API_KEY", note: "for test" } }] }),
+              },
+            },
+          },
+          { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+          { event: "message_delta", data: { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 15 } } },
+          { event: "message_stop", data: { type: "message_stop" } },
+        ]);
+      }
+      return sse([
+        { event: "message_start", data: { type: "message_start", message: { usage: { input_tokens: 50 } } } },
+        { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } },
+        { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "stored!" } } },
+        { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+        { event: "message_delta", data: { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } } },
+        { event: "message_stop", data: { type: "message_stop" } },
+      ]);
+    };
+
+    const db = await openDatabase(":memory:");
+    const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
+    runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: null });
+    cleanups.push(() => runtime.close());
+
+    const events: string[] = [];
+    runtime.on((ev) => events.push(ev));
+
+    const out = await runtime.handleInbound(
+      { platform: "portal", chatId: "chat-sec", text: "ask for DEMO_API_KEY" },
+      {
+        ask: (_s, req) => {
+          expect(req.method).toBe("secret");
+          expect(req.params.name).toBe("DEMO_API_KEY");
+          queueMicrotask(() => runtime.resolveAsk(req.id, { value: "super-secret-value-999" }));
+        },
+      },
+    );
+
+    expect(out.outcome).toBe("success");
+    expect(runtime.vault().get("DEMO_API_KEY")).toBe("super-secret-value-999");
+    expect(events).toContain("secrets_changed");
+  });
+});

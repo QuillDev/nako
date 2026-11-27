@@ -15,6 +15,7 @@ import {
   loadProfileEnv,
   validateProfileName,
 } from "../src/config/index.ts";
+import { createAgentFacade } from "../src/agent/facade.ts";
 import { CronScheduler, type Deliverer } from "../src/cron/scheduler.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { describeTarget, migrate } from "../src/migrate/migrator.ts";
@@ -27,7 +28,7 @@ import { SecretsVault } from "../src/vault/vault.ts";
 
 const HELP = `nako-bun: the Nako Bun runtime
 
-  serve [--profile <name>] [--port <n>] [--no-portal] [--no-cron] [--no-discord] [--no-slack] [--portal-dir <dir>]
+  serve [--profile <name>] [--port <n>] [--no-portal] [--no-cron] [--no-discord] [--no-slack] [--no-mcp] [--portal-dir <dir>]
   migrate [--from <dir>] [--to <dir>] [--db <sqlite-path-or-pg-url>] [--days <n>] [--all]
   sessions list [--archived] [--source <s>] [--limit <n>] [--profile <name>]
   sessions search <query> | archive <id> | unarchive <id> | rename <id> <title>
@@ -120,6 +121,7 @@ async function serve(argv: string[]): Promise<void> {
       "no-cron": { type: "boolean" },
       "no-discord": { type: "boolean" },
       "no-slack": { type: "boolean" },
+      "no-mcp": { type: "boolean" },
       "portal-dir": { type: "string" },
     },
   });
@@ -128,6 +130,7 @@ async function serve(argv: string[]): Promise<void> {
   const port = z.coerce.number().int().min(0).max(65535).parse(values.port ?? "8650");
   ensureProfileDirs(getProfileHome(profile, root));
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(databaseTarget(root)), profile });
+  runtime.facade = createAgentFacade(runtime, { connectMcp: !values["no-mcp"] });
   const profileHome = runtime.profileHome(profile);
   const env: Record<string, string | undefined> = { ...loadProfileEnv(profileHome), ...process.env };
   const deliverers: Record<string, Deliverer> = {};

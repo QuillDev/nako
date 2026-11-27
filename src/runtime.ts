@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
+import { SteeringQueue } from "./agent/loop.ts";
 import { getProfileHome, listProfiles, loadSoulPrompt, validateProfileName } from "./config/index.ts";
 import type { AppDatabase } from "./db/database.ts";
 import type { MessageRow, SessionRow } from "./db/schemas.ts";
@@ -37,6 +38,7 @@ export type TurnRequest = {
   text: string;
   attachments: string[];
   history: MessageRow[];
+  steering?: SteeringQueue;
   signal: AbortSignal;
 };
 
@@ -50,6 +52,8 @@ export type TurnCallbacks = {
 export type TurnOutput = {
   text: string;
   outcome: TurnOutcome;
+  /** True when the facade already persisted assistant/tool messages and usage to SessionStore. */
+  persisted?: boolean;
   usage?: {
     model: string;
     provider: string;
@@ -71,12 +75,21 @@ export type CommandInfo = { name: string; description: string; skill: boolean };
 export interface AgentRuntimeFacade {
   runTurn: (request: TurnRequest, callbacks: TurnCallbacks) => Promise<TurnOutput>;
   providers: (profile: string) => Promise<unknown[]>;
+  setProviderKey?: (profile: string, slug: string, value: string) => Promise<void>;
+  removeProviderKey?: (profile: string, slug: string) => Promise<void>;
   models: (profile: string) => Promise<unknown[]>;
   model: (profile: string) => Promise<unknown>;
+  modelOptions?: (profile: string, provider: string, model: string) => Promise<unknown>;
+  setModelOptions?: (profile: string, body: unknown) => Promise<void>;
   sessionModel: (profile: string, sessionId: string) => Promise<unknown>;
   setSessionModel: (profile: string, sessionId: string, body: unknown) => Promise<unknown>;
   mcpServers: (profile: string) => Promise<unknown>;
+  mcpSetEnabled?: (profile: string, name: string, enabled: boolean) => Promise<void>;
+  mcpTest?: (profile: string, name: string) => Promise<unknown>;
   commands: (profile: string) => Promise<CommandInfo[]>;
+  processes?: (profile: string, sessionId: string) => Promise<unknown[]>;
+  processLog?: (profile: string, sessionId: string, procId: string, lines?: number) => Promise<unknown>;
+  shutdown?: () => Promise<void>;
 }
 
 export const NO_AGENT_REPLY = "nako-bun has no model provider wired in yet, so this message wasn't answered.";
@@ -89,7 +102,7 @@ export function createStubFacade(): AgentRuntimeFacade {
     model: () => Promise.resolve(null),
     sessionModel: () => Promise.resolve(null),
     setSessionModel: () => Promise.reject(new Error("No model provider is wired in yet")),
-    mcpServers: () => Promise.resolve({ servers: [], codex: "" }),
+    mcpServers: () => Promise.resolve({ servers: [], codex: false }),
     commands: () => Promise.resolve([]),
   };
 }
@@ -136,7 +149,7 @@ export class NakoRuntime {
   readonly #listeners = new Set<(event: RuntimeEvent) => void>();
   readonly #queues = new Map<string, Promise<unknown>>();
   readonly #asks = new Map<string, PendingAsk>();
-  readonly #turns = new Map<string, AbortController>();
+  readonly #turns = new Map<string, { controller: AbortController; steering: SteeringQueue }>();
 
   constructor(options: RuntimeOptions) {
     this.rootHome = options.rootHome;
@@ -232,8 +245,16 @@ export class NakoRuntime {
     });
     if (message.text.trim() === "/stop") {
       // Stops the running turn; it finishes as cancelled and tells its own sink.
-      this.#turns.get(session.id)?.abort();
+      this.#turns.get(session.id)?.controller.abort();
       return { text: "", outcome: "cancelled" };
+    }
+    const active = this.#turns.get(session.id);
+    if (active) {
+      const profileHome = this.profileHome(profile);
+      const attachments = (message.files ?? []).map((file) => this.#saveAttachment(profileHome, file));
+      const steered = [message.text, ...attachments.map((path) => `[attached: ${path}]`)].filter(Boolean).join("\n");
+      if (steered) active.steering.push(steered);
+      return { text: "", outcome: "success", persisted: true };
     }
     const previous = this.#queues.get(session.id) ?? Promise.resolve();
     const run = previous.catch(() => undefined).then(() => this.#runTurn(session.id, profile, message, sink));
@@ -254,7 +275,8 @@ export class NakoRuntime {
     const history = await this.store.getMessages(sessionId, { activeOnly: true });
 
     const controller = new AbortController();
-    this.#turns.set(sessionId, controller);
+    const steering = new SteeringQueue();
+    this.#turns.set(sessionId, { controller, steering });
     let streamed = "";
     let output: TurnOutput;
     try {
@@ -268,6 +290,7 @@ export class NakoRuntime {
           text: message.text,
           attachments,
           history,
+          steering,
           signal: controller.signal,
         },
         {
@@ -285,18 +308,18 @@ export class NakoRuntime {
     } finally {
       this.#turns.delete(sessionId);
     }
-    if (controller.signal.aborted) output = { text: output.text, outcome: "cancelled" };
+    if (controller.signal.aborted) output = { ...output, outcome: "cancelled" };
 
-    if (output.text) {
+    if (output.text && !output.persisted) {
       await this.store.appendMessage({
         sessionId,
         role: "assistant",
         content: output.text,
         finishReason: output.outcome === "success" ? "stop" : output.outcome,
       });
-      if (output.text !== streamed) await sink.text?.(output.text);
     }
-    if (output.usage) {
+    if (output.text && output.text !== streamed) await sink.text?.(output.text);
+    if (output.usage && !output.persisted) {
       await this.store.recordUsage({ sessionId, ...output.usage });
     }
     await sink.finished?.(session, output);
@@ -335,6 +358,7 @@ export class NakoRuntime {
 
   async close(): Promise<void> {
     for (const pending of this.#asks.values()) pending.reject(new Error("The runtime stopped"));
+    await this.facade.shutdown?.();
     for (const vault of this.#vaults.values()) vault.close();
     this.#vaults.clear();
     await this.database.close();

@@ -257,7 +257,13 @@ export function projectThread(rows: readonly MessageRow[]): Record<string, unkno
     if (row.role === "tool") {
       messages.push(toolMessage(row, row.tool_call_id ? calls.get(row.tool_call_id) : undefined));
     } else if ((row.role === "user" || row.role === "assistant") && row.content?.trim()) {
-      messages.push({ role: row.role, text: row.content, row_id: row.id, timestamp: row.timestamp });
+      messages.push({
+        role: row.role,
+        text: row.content,
+        row_id: row.id,
+        timestamp: row.timestamp,
+        ...(row.reasoning ? { reasoning: row.reasoning } : {}),
+      });
     }
   }
   return messages;
@@ -443,11 +449,16 @@ export class PortalLink {
 
   /** What a turn in a portal thread tells the hub. */
   sinkFor(chat: string): TurnSink {
-    const messageId = randomUUID().replaceAll("-", "");
+    let messageId = randomUUID().replaceAll("-", "");
     return {
       started: () => this.#inOrder(chat, "turn_started", chat),
       text: (text) => void this.#inOrder(chat, "outgoing", chat, messageId, text),
-      tool: (session, event) => void this.#inOrder(chat, "tool", session.id, event.callId, event.name, event.context, event.state),
+      tool: (session, event) => {
+        if (event.state === "done" || event.state === "failed") {
+          messageId = randomUUID().replaceAll("-", "");
+        }
+        void this.#inOrder(chat, "tool", session.id, event.callId, event.name, event.context, event.state);
+      },
       ask: (_session, request) =>
         this.#inOrder(chat, "ask", chat, { id: request.id, method: request.method, params: request.params, private: request.private ?? {} }),
       finished: (_session, result) => this.#inOrder(chat, "turn_finished", chat, result.outcome),
@@ -573,7 +584,7 @@ export class PortalLink {
       thread: async (session: string) => {
         const row = await this.#portalSession(String(session));
         if (!row || row.source === "tool") return null;
-        const messages = projectThread(await store.getMessages(row.id, { activeOnly: true }));
+        const messages = projectThread(await store.getMessages(row.id));
         return { title: row.title ?? "", messages, source: row.source };
       },
       chat_of: async (session: string) => {
@@ -610,55 +621,10 @@ export class PortalLink {
         await store.setKv(`yolo:portal:${rt.profile}:${String(chat)}`, "1");
       },
       commands: () => rt.facade.commands(rt.profile),
-      processes: () => [],
-      process_log: () => null,
-      sign_off: () => null,
-      sign_off_models: () => [],
-      sign_off_model: () => ({ provider: "auto", model: "" }),
-      set_sign_off_model: unsupported("Choosing the sign-off model"),
-      profiles: () => ({ profile: rt.profile, profiles: rt.profiles() }),
-      use_profile: async (name: string) => {
-        await refusing(() => rt.useProfile(String(name)));
-        await rt.ensureChat("portal", HOME_CHANNEL, { title: CHANNELS[HOME_CHANNEL] });
-        return { profile: rt.profile, profiles: rt.profiles() };
-      },
-      models: () => rt.facade.models(rt.profile),
-      model: () => rt.facade.model(rt.profile),
-      usage: () => null,
-      use_reset: () => null,
-      secrets: () => rt.vault().list(),
-      secret: (name: string) => refusing(() => rt.vault().get(String(name))),
-      set_secret: (name: string, value: string, note?: string | null) =>
-        refusing(() => {
-          rt.vault().put(String(name), String(value ?? ""), { note: note ?? undefined, origin: "you" });
-        }),
-      remove_secret: (name: string) => refusing(() => rt.vault().remove(String(name))),
-      providers: () => rt.facade.providers(rt.profile),
-      set_provider_key: unsupported("Saving provider keys"),
-      remove_provider_key: unsupported("Removing provider keys"),
-      start_provider_signin: unsupported("Provider sign-in"),
-      provider_signin: unsupported("Provider sign-in"),
-      start_account_signin: unsupported("Account sign-in"),
-      finish_account_signin: unsupported("Account sign-in"),
-      account_signin: unsupported("Account sign-in"),
-      cancel_account_signin: unsupported("Account sign-in"),
-      remove_account: unsupported("Removing accounts"),
-      mcp_servers: () => rt.facade.mcpServers(rt.profile),
-      mcp_catalog: () => [],
-      mcp_install: unsupported("Installing MCP servers"),
-      mcp_add: unsupported("Adding MCP servers"),
-      mcp_set_enabled: unsupported("Turning MCP servers on and off"),
-      mcp_remove: unsupported("Removing MCP servers"),
-      mcp_test: unsupported("Testing MCP servers"),
-      mcp_set_tools: unsupported("Choosing MCP tools"),
-      mcp_start_signin: unsupported("MCP sign-in"),
-      mcp_signin: unsupported("MCP sign-in"),
-      mcp_cancel_signin: unsupported("MCP sign-in"),
-      mcp_oauth_callback: unsupported("MCP sign-in"),
-      model_options: unsupported("Model options"),
-      set_model_options: unsupported("Model options"),
-      session_model: (session: string) => rt.facade.sessionModel(rt.profile, String(session)),
-
+      processes: (session: string) => (rt.facade.processes ? rt.facade.processes(rt.profile, String(session)) : []),
+      process_log: (session: string, procId: string, lines?: number) =>
+        rt.facade.processLog ? rt.facade.processLog(rt.profile, String(session), String(procId), Number(lines) || 200) : null,
+      ...this.#settingsMethods(),
       restart_work: () => ({ instance: String(process.pid), work: [] }),
       restart_thread: () => "Needs review",
       new_thread: async (chat: string, title?: string | null, cwd?: string | null) => {
@@ -699,5 +665,81 @@ export class PortalLink {
         refusing(() => rt.facade.setSessionModel(rt.profile, String(session), body)),
     };
     return methods;
+  }
+
+  #settingsMethods() {
+    const rt = this.runtime;
+    return {
+      sign_off: () => null,
+      sign_off_models: () => [],
+      sign_off_model: () => ({ provider: "auto", model: "" }),
+      set_sign_off_model: unsupported("Choosing the sign-off model"),
+      profiles: () => ({ profile: rt.profile, profiles: rt.profiles() }),
+      use_profile: async (name: string) => {
+        await refusing(() => rt.useProfile(String(name)));
+        await rt.ensureChat("portal", HOME_CHANNEL, { title: CHANNELS[HOME_CHANNEL] });
+        return { profile: rt.profile, profiles: rt.profiles() };
+      },
+      models: () => rt.facade.models(rt.profile),
+      model: () => rt.facade.model(rt.profile),
+      usage: () => null,
+      use_reset: () => null,
+      secrets: () => rt.vault().list(),
+      secret: (name: string) => refusing(() => rt.vault().get(String(name))),
+      set_secret: (name: string, value: string, note?: string | null) =>
+        refusing(() => {
+          rt.vault().put(String(name), String(value ?? ""), { note: note ?? undefined, origin: "you" });
+        }),
+      remove_secret: (name: string) => refusing(() => rt.vault().remove(String(name))),
+      providers: () => rt.facade.providers(rt.profile),
+      set_provider_key: (slug: string, value: string) =>
+        refusing(() => {
+          if (!rt.facade.setProviderKey) throw new ValueError("Saving provider keys isn't available here");
+          return rt.facade.setProviderKey(rt.profile, String(slug), String(value ?? ""));
+        }),
+      remove_provider_key: (slug: string) =>
+        refusing(() => {
+          if (!rt.facade.removeProviderKey) throw new ValueError("Removing provider keys isn't available here");
+          return rt.facade.removeProviderKey(rt.profile, String(slug));
+        }),
+      start_provider_signin: unsupported("Provider sign-in"),
+      provider_signin: unsupported("Provider sign-in"),
+      start_account_signin: unsupported("Account sign-in"),
+      finish_account_signin: unsupported("Account sign-in"),
+      account_signin: unsupported("Account sign-in"),
+      cancel_account_signin: unsupported("Account sign-in"),
+      remove_account: unsupported("Removing accounts"),
+      mcp_servers: () => rt.facade.mcpServers(rt.profile),
+      mcp_catalog: () => [],
+      mcp_install: unsupported("Installing MCP servers"),
+      mcp_add: unsupported("Adding MCP servers"),
+      mcp_set_enabled: (name: string, enabled: boolean) =>
+        refusing(() => {
+          if (!rt.facade.mcpSetEnabled) throw new ValueError("Turning MCP servers on and off isn't available here");
+          return rt.facade.mcpSetEnabled(rt.profile, String(name), Boolean(enabled));
+        }),
+      mcp_remove: unsupported("Removing MCP servers"),
+      mcp_test: (name: string) =>
+        refusing(() => {
+          if (!rt.facade.mcpTest) throw new ValueError("Testing MCP servers isn't available here");
+          return rt.facade.mcpTest(rt.profile, String(name));
+        }),
+      mcp_set_tools: unsupported("Choosing MCP tools"),
+      mcp_start_signin: unsupported("MCP sign-in"),
+      mcp_signin: unsupported("MCP sign-in"),
+      mcp_cancel_signin: unsupported("MCP sign-in"),
+      mcp_oauth_callback: unsupported("MCP sign-in"),
+      model_options: (provider: string, model: string) =>
+        refusing(() => {
+          if (!rt.facade.modelOptions) throw new ValueError("Model options aren't available here");
+          return rt.facade.modelOptions(rt.profile, String(provider), String(model));
+        }),
+      set_model_options: (body: unknown) =>
+        refusing(() => {
+          if (!rt.facade.setModelOptions) throw new ValueError("Model options aren't available here");
+          return rt.facade.setModelOptions(rt.profile, body);
+        }),
+      session_model: (session: string) => rt.facade.sessionModel(rt.profile, String(session)),
+    };
   }
 }

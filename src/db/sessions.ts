@@ -118,8 +118,11 @@ export class SessionStore {
       cwd: input.cwd ?? null,
       title: input.title ?? null,
       last_activity_at: now,
+      last_activity_description: null,
+      git_branch: null,
       profile_name: input.profileName ?? "default",
       archived: input.archived ? 1 : 0,
+      auto_archived: 0,
       pinned: 0,
       hidden: 0,
     };
@@ -231,6 +234,7 @@ export class SessionStore {
           reasoning: input.reasoning ?? null,
           compacted: 0,
           active: 1,
+          observed: 0,
         })
         .returningAll()
         .executeTakeFirstOrThrow();
@@ -293,6 +297,7 @@ export class SessionStore {
           reasoning: null,
           compacted: 0,
           active: 1,
+          observed: 0,
         })
         .execute();
     });

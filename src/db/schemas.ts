@@ -26,8 +26,11 @@ export const SessionRowSchema = z.object({
   cwd: z.string().nullable(),
   title: z.string().nullable(),
   last_activity_at: z.coerce.number().nullable(),
+  last_activity_description: z.string().nullable().default(null),
+  git_branch: z.string().nullable().default(null),
   profile_name: z.string().nullable(),
   archived: z.coerce.number(),
+  auto_archived: z.coerce.number().default(0),
   pinned: z.coerce.number(),
   hidden: z.coerce.number(),
 });
@@ -48,6 +51,7 @@ export const MessageRowSchema = z.object({
   reasoning: z.string().nullable(),
   compacted: z.coerce.number(),
   active: z.coerce.number(),
+  observed: z.coerce.number().default(0),
 });
 
 export type MessageRow = z.infer<typeof MessageRowSchema>;

@@ -243,7 +243,10 @@ function sessionSelect(cols: Set<string>): string {
     text("cwd"),
     text("title"),
     text("last_activity_at"),
+    text("last_activity_description"),
+    text("git_branch"),
     num("archived"),
+    num("auto_archived"),
     num("pinned"),
     num("hidden"),
   ].join(", ");
@@ -263,6 +266,7 @@ type SourceMessage = {
   reasoning: unknown;
   compacted: number;
   active: number;
+  observed: number;
 };
 
 function messageSelect(cols: Set<string>): string {
@@ -283,6 +287,7 @@ function messageSelect(cols: Set<string>): string {
     `${reasoning} AS reasoning`,
     `COALESCE(${pick(cols, "compacted", "0")}, 0) AS compacted`,
     `COALESCE(${pick(cols, "active", "1")}, 1) AS active`,
+    `COALESCE(${pick(cols, "observed", "0")}, 0) AS observed`,
   ].join(", ");
 }
 
@@ -379,6 +384,7 @@ async function migrateSessions(
                   reasoning: asText(m.reasoning, postgres),
                   compacted: Number(m.compacted) || 0,
                   active: Number(m.active),
+                  observed: Number(m.observed) || 0,
                 })),
               )
               .execute();

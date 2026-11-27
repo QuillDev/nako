@@ -317,6 +317,7 @@ export class PortalLink {
     const url = new URL("/gateway", base.replace(/^http/, "ws"));
     url.searchParams.set("code", this.#options.code ?? readServerCode(this.#portalDir) ?? "auto");
     url.searchParams.set("backend", "bun");
+    url.searchParams.set("home", this.runtime.profileHome("default"));
     url.searchParams.set("hermes_version", this.#options.version ?? "0.1.0");
     url.searchParams.set("hermes_build", this.#options.build ?? "bun");
     return { url: url.toString(), token };

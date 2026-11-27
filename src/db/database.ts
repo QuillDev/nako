@@ -144,8 +144,11 @@ const SQLITE_SCHEMA_STATEMENTS = [
     cwd TEXT,
     title TEXT,
     last_activity_at REAL,
+    last_activity_description TEXT,
+    git_branch TEXT,
     profile_name TEXT DEFAULT 'default',
     archived INTEGER NOT NULL DEFAULT 0,
+    auto_archived INTEGER NOT NULL DEFAULT 0,
     pinned INTEGER NOT NULL DEFAULT 0,
     hidden INTEGER NOT NULL DEFAULT 0
   )`,
@@ -164,7 +167,8 @@ const SQLITE_SCHEMA_STATEMENTS = [
     finish_reason TEXT,
     reasoning TEXT,
     compacted INTEGER NOT NULL DEFAULT 0,
-    active INTEGER NOT NULL DEFAULT 1
+    active INTEGER NOT NULL DEFAULT 1,
+    observed INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)`,
   `CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(content, content='messages', content_rowid='id')`,
@@ -225,8 +229,11 @@ const POSTGRES_SCHEMA_STATEMENTS = [
     cwd TEXT,
     title TEXT,
     last_activity_at DOUBLE PRECISION,
+    last_activity_description TEXT,
+    git_branch TEXT,
     profile_name TEXT DEFAULT 'default',
     archived INTEGER NOT NULL DEFAULT 0,
+    auto_archived INTEGER NOT NULL DEFAULT 0,
     pinned INTEGER NOT NULL DEFAULT 0,
     hidden INTEGER NOT NULL DEFAULT 0
   )`,
@@ -245,7 +252,8 @@ const POSTGRES_SCHEMA_STATEMENTS = [
     finish_reason TEXT,
     reasoning TEXT,
     compacted INTEGER NOT NULL DEFAULT 0,
-    active INTEGER NOT NULL DEFAULT 1
+    active INTEGER NOT NULL DEFAULT 1,
+    observed INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)`,
   `CREATE INDEX IF NOT EXISTS idx_messages_fts ON messages USING GIN (to_tsvector('english', COALESCE(content, '')))`,
@@ -274,6 +282,20 @@ export function isPostgresUrl(target: string): boolean {
   return target.startsWith("postgres://") || target.startsWith("postgresql://");
 }
 
+const SQLITE_MIGRATIONS: Array<{ table: string; column: string; ddl: string }> = [
+  { table: "sessions", column: "auto_archived", ddl: "ALTER TABLE sessions ADD COLUMN auto_archived INTEGER NOT NULL DEFAULT 0" },
+  { table: "sessions", column: "last_activity_description", ddl: "ALTER TABLE sessions ADD COLUMN last_activity_description TEXT" },
+  { table: "sessions", column: "git_branch", ddl: "ALTER TABLE sessions ADD COLUMN git_branch TEXT" },
+  { table: "messages", column: "observed", ddl: "ALTER TABLE messages ADD COLUMN observed INTEGER NOT NULL DEFAULT 0" },
+];
+
+const POSTGRES_MIGRATIONS = [
+  "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS auto_archived INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_activity_description TEXT",
+  "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS git_branch TEXT",
+  "ALTER TABLE messages ADD COLUMN IF NOT EXISTS observed INTEGER NOT NULL DEFAULT 0",
+];
+
 export async function openDatabase(target: string): Promise<AppDatabase> {
   if (isPostgresUrl(target)) {
     const pool = new Pool({ connectionString: target });
@@ -281,6 +303,9 @@ export async function openDatabase(target: string): Promise<AppDatabase> {
       dialect: new PostgresDialect({ pool }),
     });
     for (const stmt of POSTGRES_SCHEMA_STATEMENTS) {
+      await sql.raw(stmt).execute(db);
+    }
+    for (const stmt of POSTGRES_MIGRATIONS) {
       await sql.raw(stmt).execute(db);
     }
     return {
@@ -302,6 +327,19 @@ export async function openDatabase(target: string): Promise<AppDatabase> {
   });
   for (const stmt of SQLITE_SCHEMA_STATEMENTS) {
     await sql.raw(stmt).execute(db);
+  }
+  const colsByTable = new Map<string, Set<string>>();
+  for (const mig of SQLITE_MIGRATIONS) {
+    let cols = colsByTable.get(mig.table);
+    if (!cols) {
+      const res = await sql.raw(`PRAGMA table_info(${mig.table})`).execute(db);
+      cols = new Set((res.rows as Array<{ name?: string }>).map((r) => String(r.name ?? "")));
+      colsByTable.set(mig.table, cols);
+    }
+    if (!cols.has(mig.column)) {
+      await sql.raw(mig.ddl).execute(db);
+      cols.add(mig.column);
+    }
   }
   return {
     kind: "sqlite",

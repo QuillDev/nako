@@ -13,9 +13,11 @@ import { createCronTools } from "../src/tools/cron.ts";
 import { createExecuteCodeTools } from "../src/tools/execute_code.ts";
 import { createGroupTools } from "../src/tools/groups.ts";
 import { createMessagingTools } from "../src/tools/messaging.ts";
+import { createPrTools } from "../src/tools/prs.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 import { createTerminalTools, TerminalManager } from "../src/tools/terminal.ts";
 import { DiscordTransport, extractMediaLines } from "../src/transports/discord.ts";
+import { PortalLink } from "../src/transports/portal-link.ts";
 import { SlackTransport } from "../src/transports/slack.ts";
 
 const tempDirs: string[] = [];
@@ -383,5 +385,72 @@ describe("messaging, groups, media uploads, effort, MCP config, migrator", () =>
     await migrate({ from: src, to: dst });
     expect(existsSync(join(dst, "scripts", "sub", "watch.sh"))).toBe(true);
     expect(readFileSync(join(dst, "cron", "output", "job1", "monitor_last_output.txt"), "utf8")).toBe("snap");
+  });
+});
+
+describe("portal PR tools and schema parity", () => {
+  test("PR tools hit Portal loopback API, PortalLink sends home param, and SQLite schema satisfies Portal group_overview/prs queries", async () => {
+    const reqs: Array<{ method: string; path: string; body: unknown }> = [];
+    const prTools = createPrTools({
+      portalDir: "/unused",
+      call: async (method, path, body) => {
+        reqs.push({ method, path, body });
+        return { ok: true };
+      },
+    });
+    const byName = new Map(prTools.map((t) => [t.name, t]));
+    const ctx = { sessionId: "sess-pr", profileName: "default", profileHome: "/tmp", cwd: "/tmp" };
+    await byName.get("pr_attach")!.execute({ pr: "QuillDev/nako-bun#5", title: "parity" }, ctx);
+    await byName.get("pr_list")!.execute({}, ctx);
+    await byName.get("pr_detach")!.execute({ pr: "https://github.com/QuillDev/nako-bun/pull/5" }, ctx);
+    expect(reqs).toEqual([
+      { method: "POST", path: "/sessions/sess-pr/prs", body: { pr: "QuillDev/nako-bun#5", title: "parity" } },
+      { method: "GET", path: "/sessions/sess-pr/prs", body: undefined },
+      { method: "DELETE", path: "/sessions/sess-pr/prs/QuillDev/nako-bun/5", body: undefined },
+    ]);
+
+    const dir = makeTempDir("portal-schema-");
+    const dbPath = join(dir, "state.db");
+    const db = await openDatabase(dbPath);
+    const runtime = new NakoRuntime({ rootHome: dir, database: db });
+    try {
+      const link = new PortalLink(runtime, { localUrl: "http://127.0.0.1:9999", token: "tok", code: "c" });
+      const target = link.target()!;
+      expect(new URL(target.url).searchParams.get("home")).toBe(dir);
+
+      const session = await runtime.ensureChat("portal", "chat-1", { title: "PR chat" });
+      await runtime.store.appendMessage({ sessionId: session.id, role: "user", content: "working on https://github.com/QuillDev/nako-bun/pull/5" });
+
+      // Run Portal's exact read-only group_overview.py & prs.py SQL queries directly against Bun's state.db.
+      const { Database: BunSqlite } = await import("bun:sqlite");
+      const ro = new BunSqlite(dbPath, { readonly: true });
+      try {
+        const sessRows = ro
+          .query(
+            "SELECT id, chat_id, title, archived, auto_archived, pinned, message_count, " +
+              "COALESCE(last_activity_at, started_at), last_activity_description, started_at, git_branch, cwd " +
+              "FROM sessions WHERE chat_id IN (?) AND source = 'portal' AND COALESCE(hidden, 0) = 0",
+          )
+          .all("chat-1");
+        expect(sessRows).toHaveLength(1);
+        const msgRows = ro
+          .query(
+            "SELECT id, role, content, tool_calls, timestamp FROM messages WHERE session_id = ? AND id > 0 " +
+              "AND role IN ('user', 'assistant') AND active = 1 AND COALESCE(observed, 0) = 0 ORDER BY id",
+          )
+          .all(session.id);
+        expect(msgRows).toHaveLength(1);
+        const ftsRows = ro
+          .query(
+            "SELECT s.id AS sid FROM messages_fts f JOIN messages m ON m.id = f.rowid JOIN sessions s ON s.id = m.session_id WHERE messages_fts MATCH ?",
+          )
+          .all('"github.com/QuillDev/nako-bun/pull/5"');
+        expect(ftsRows).toHaveLength(1);
+      } finally {
+        ro.close();
+      }
+    } finally {
+      await runtime.close();
+    }
   });
 });

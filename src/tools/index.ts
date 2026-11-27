@@ -13,7 +13,8 @@ import { createGroupTools, type PortalApiCall } from "./groups.ts";
 import { createImageGenTools } from "./image_gen.ts";
 import { createMemoryTools } from "./memory.ts";
 import { createMessagingTools, type SendMessageFn } from "./messaging.ts";
-import { ToolRegistry } from "./registry.ts";
+import { createPrTools } from "./prs.ts";
+import { type RegisteredTool, ToolRegistry } from "./registry.ts";
 import { createSecretTools, type SecretRequest } from "./secrets.ts";
 import { createSessionTools } from "./sessions.ts";
 import { createSkillTools } from "./skills.ts";
@@ -45,6 +46,9 @@ const DEFERRED = new Set([
   "group_delete",
   "group_add",
   "group_remove",
+  "pr_attach",
+  "pr_detach",
+  "pr_list",
 ]);
 
 export type BuiltinToolDeps = {
@@ -68,6 +72,20 @@ export type BuiltinTools = {
   /** Kills background processes, code workers and any Chrome this process launched. */
   shutdown: () => void;
 };
+
+function optionalTools(deps: BuiltinToolDeps): RegisteredTool[] {
+  const out: RegisteredTool[] = [];
+  if (deps.memory) out.push(...createMemoryTools(deps.memory));
+  if (deps.skills) out.push(...createSkillTools(deps.skills));
+  if (deps.sessions) out.push(...createSessionTools(deps.sessions));
+  if (deps.vault) out.push(...createSecretTools({ vault: deps.vault, onSecretRequest: deps.onSecretRequest }));
+  if (deps.onSendMessage) out.push(...createMessagingTools(deps.onSendMessage));
+  if (deps.portalDir || deps.portalApiCall) {
+    const portalDeps = { portalDir: deps.portalDir ?? "", call: deps.portalApiCall };
+    out.push(...createGroupTools(portalDeps), ...createPrTools(portalDeps));
+  }
+  return out;
+}
 
 export function createBuiltinTools(deps: BuiltinToolDeps): BuiltinTools {
   const registry = new ToolRegistry();
@@ -94,12 +112,7 @@ export function createBuiltinTools(deps: BuiltinToolDeps): BuiltinTools {
     ...createImageGenTools({ profileHome: deps.profileHome, env, config: deps.config?.image_gen }),
     ...createCronTools({ profileHome: deps.profileHome, runJob: deps.runCronJob }),
     ...createTodoTools(),
-    ...(deps.memory ? createMemoryTools(deps.memory) : []),
-    ...(deps.skills ? createSkillTools(deps.skills) : []),
-    ...(deps.sessions ? createSessionTools(deps.sessions) : []),
-    ...(deps.vault ? createSecretTools({ vault: deps.vault, onSecretRequest: deps.onSecretRequest }) : []),
-    ...(deps.onSendMessage ? createMessagingTools(deps.onSendMessage) : []),
-    ...(deps.portalDir || deps.portalApiCall ? createGroupTools({ portalDir: deps.portalDir ?? "", call: deps.portalApiCall }) : []),
+    ...optionalTools(deps),
   ];
   for (const tool of tools) registry.register({ ...tool, source: tool.source ?? "builtin", deferred: tool.deferred ?? DEFERRED.has(tool.name) });
 

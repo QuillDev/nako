@@ -1,9 +1,9 @@
 import { useRef, useState } from "react";
 import { Popover } from "radix-ui";
-import { ArrowDownToLineIcon, RefreshCwIcon } from "lucide-react";
+import { ArrowDownToLineIcon, MoonIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { appVersion, canCheck, checkForUpdate, installDesktopUpdate, useDesktopUpdate } from "@/lib/desktop-update";
-import type { AgentBuild } from "@/lib/types";
+import type { AgentBuild, SessionRow } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 /** Green while the portal and nako are both reachable, amber while this page reconnects to the portal, red while nako is offline. */
@@ -35,10 +35,21 @@ const CHECK_LABEL = {
   error: "couldn't check",
 } as const;
 
+function versionLabel(version: string) {
+  return /^v?(\d+\.\d+\.\d+)(?:[-+]|$)/i.exec(version)?.[1] ?? version;
+}
+
+function buildKind(version: string) {
+  if (/(?:^|[-+.])nightly(?:$|[-+.])/i.test(version)) return "Nightly build";
+  if (/\+(?:handoff\.|[a-f0-9]{7,40}(?:-dirty)?$)/i.test(version)) return "Local build";
+  return /^v?\d+\.\d+\.\d+-/.test(version) ? "Prerelease build" : null;
+}
+
 /** The running Nako Agent's version; hover, focus or tap shows the full build. */
-export function AgentVersion({ version }: { version: AgentBuild }) {
+export function AgentVersion({ version, sessions }: { version: AgentBuild; sessions: SessionRow[] }) {
   const [open, setOpen] = useState(false);
   const retiring = version.retiring ?? [];
+  const kind = buildKind(version.version);
   const leave = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const enter = () => {
     clearTimeout(leave.current);
@@ -62,8 +73,8 @@ export function AgentVersion({ version }: { version: AgentBuild }) {
           }}
           onClick={(event) => { if (event.detail === 0 || (event.nativeEvent instanceof PointerEvent && event.nativeEvent.pointerType === "mouse")) { event.preventDefault(); enter(); } }}
         >
-          {(version.queued || retiring.length > 0) && <RefreshCwIcon aria-hidden="true" className="mr-1 size-3 motion-safe:animate-[spin_3s_linear_infinite]" />}
-          {version.queued ?? version.version}
+          <span className="max-w-24 truncate">{versionLabel(version.version)}</span>
+          {kind && <MoonIcon aria-hidden="true" className="ml-1 size-3" />}
         </Popover.Trigger>
         <Popover.Portal>
           <Popover.Content
@@ -77,22 +88,33 @@ export function AgentVersion({ version }: { version: AgentBuild }) {
             onPointerEnter={(event) => { if (event.pointerType === "mouse") enter(); }}
             onPointerLeave={(event) => { if (event.pointerType === "mouse") exit(); }}
           >
-            <div className="mb-0.5 font-medium">{retiring.length ? `New turns are running on ${version.version}` : version.queued ? "Restart queued" : "Nako Agent"}</div>
+            <div className="mb-0.5 font-medium">{kind ?? "Nako Agent"}</div>
+            <div className="break-all text-muted-foreground">{version.version}</div>
+            {version.build !== version.version && <div className="break-all text-muted-foreground">{version.build}</div>}
+            {version.queued && <div className="mt-2">Restart queued for {version.queued}</div>}
             {retiring.map(slot => (
               <section key={slot.instance} className="mt-2 border-t pt-2">
-                <div className="font-medium">Finishing on {slot.version} · PID {slot.instance}</div>
+                <div className="font-medium">Finishing on <span title={slot.version}>{versionLabel(slot.version)}</span> · PID {slot.instance}</div>
                 <ul className="mt-1 space-y-1">
-                  {slot.threads.map(thread => (
-                    <li key={thread.id} className="break-words">
-                      {thread.title}
-                      <div className="text-muted-foreground">{[thread.profile, thread.platform, ...thread.tools].join(" · ")}</div>
-                    </li>
-                  ))}
+                  {slot.threads.map(thread => {
+                    const chat = sessions.find(row => row.id === thread.id);
+                    return (
+                      <li key={thread.id} className="break-words">
+                        {chat ? (
+                          <a href={`#/c/${encodeURIComponent(chat.id)}`} className="block max-w-72 truncate underline underline-offset-2" title={chat.title} onClick={() => setOpen(false)}>
+                            {chat.title}
+                          </a>
+                        ) : <span className="block max-w-72 truncate" title={thread.title}>{thread.title}</span>}
+                        <div className="text-muted-foreground">
+                          {thread.platform} · {thread.profile} profile{thread.tools.length > 0 && ` · Running ${thread.tools.join(", ")}`}
+                        </div>
+                      </li>
+                    );
+                  })}
                 </ul>
                 {!slot.threads.length && <span className="text-muted-foreground">Finishing a gateway request</span>}
               </section>
             ))}
-            {!retiring.length && <div className="break-all text-muted-foreground">{version.queued ? `${version.queued} takes over once the current turn finishes.` : version.build}</div>}
           </Popover.Content>
         </Popover.Portal>
       </Popover.Root>

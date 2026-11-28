@@ -2,14 +2,14 @@
  * Google models two ways: the Gemini REST streaming API (API key), and the Antigravity CLI (`agy`)
  * driven through ACP on the user's Google sign-in. agy owns its own auth; we never read its token.
  */
-import { agySession, type AcpPromptPart } from "./agy-acp.ts";
+import { type AcpPromptPart, AgySession, type AgySessionOptions } from "./agy-acp.ts";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CredentialSource } from "./anthropic.ts";
 import { type FetchLike, PromptByteLimitError, ProviderHttpError, messageText, parseJsonObject, postJson, readSse } from "./http.ts";
-import type { ChatMessage, CompletionRequest, ContentPart, ProviderClient, StreamEvent, ToolCall, UsageStats } from "./types.ts";
+import type { AgentToolHost, ChatMessage, CompletionRequest, ContentPart, ProviderClient, StreamEvent, ToolCall, UsageStats } from "./types.ts";
 
 export const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
 
@@ -164,11 +164,19 @@ function geminiUsage(u: Json): UsageStats {
 
 // The CLI has clipped flattened user prompts around 192 KB without returning an error.
 const AGY_PROMPT_LIMIT_BYTES = 180_000;
-/** Flattens the whole conversation into one prompt; agy keeps no state between our calls. */
-function formatAgyPrompt(req: CompletionRequest): AcpPromptPart[] {
+// A warm agy process holds ~300 MB, so keep few and let idle ones go.
+const AGY_WARM_LIMIT = 6;
+const AGY_IDLE_MS = 15 * 60_000;
+
+type Image = Extract<ContentPart, { type: "image" }>;
+
+/**
+ * Flattens messages into prompt text. `images` carries the numbering of images agy already has,
+ * so a later prompt in the same conversation keeps referring to them by the same number.
+ */
+function formatAgyPrompt(messages: ChatMessage[], images: Image[] = []): AcpPromptPart[] {
   const transcript: AcpPromptPart[] = [];
-  const images: Extract<ContentPart, { type: "image" }>[] = [];
-  for (const msg of req.messages) {
+  for (const msg of messages) {
     let content = msg.content;
     if (msg.role === "tool" && typeof content === "string" && content.startsWith('{"content":[')) {
       const parts = parseJsonObject(content).content;
@@ -200,6 +208,37 @@ function formatAgyPrompt(req: CompletionRequest): AcpPromptPart[] {
   return transcript;
 }
 
+function fingerprint(msg: ChatMessage): string {
+  return createHash("sha256")
+    .update(JSON.stringify([msg.role, msg.content, msg.toolCallId ?? null, (msg.toolCalls ?? []).map(c => [c.id, c.name, c.arguments])]))
+    .digest("hex");
+}
+
+/** A chat's agy conversation: what it was opened with, and what it has already seen. */
+type WarmSession = {
+  key: string;
+  session: AgySession;
+  /** Fingerprints of the messages agy holds, in order. */
+  seen: string[];
+  images: Image[];
+  /** Rows agy wrote itself during its last turn; Nako stores them, but agy needs no copy. */
+  ownCalls: Set<string>;
+  ownAnswer: string;
+  busy: boolean;
+  idle?: ReturnType<typeof setTimeout>;
+};
+
+/** The messages agy hasn't seen yet, without the ones it wrote itself; null when the history diverged. */
+function unseen(warm: WarmSession, messages: ChatMessage[], prints: string[]): ChatMessage[] | null {
+  if (prints.length <= warm.seen.length || warm.seen.some((print, i) => prints[i] !== print)) return null;
+  return messages.slice(warm.seen.length).filter(msg => {
+    if (msg.role === "tool") return !warm.ownCalls.has(msg.toolCallId ?? "");
+    if (msg.role !== "assistant") return true;
+    if (msg.toolCalls?.length) return !msg.toolCalls.every(call => warm.ownCalls.has(call.id));
+    return messageText(msg.content) !== warm.ownAnswer;
+  });
+}
+
 export type AntigravityClientOptions = {
   id?: string;
   profileHome?: string;
@@ -219,6 +258,8 @@ export class AntigravityClient implements ProviderClient {
 
   readonly #timeoutMs: number;
   readonly #profileHome?: string;
+  /** Live conversations by chat, least recently used first. */
+  readonly #warm = new Map<string, WarmSession>();
 
   constructor(options: AntigravityClientOptions) {
     this.id = options.id ?? "antigravity";
@@ -230,28 +271,117 @@ export class AntigravityClient implements ProviderClient {
   }
 
   async *stream(req: CompletionRequest): AsyncIterable<StreamEvent> {
-    const prompt = formatAgyPrompt(req);
     const host = req.agentHost;
     if (req.tools?.length && !host) throw new Error("Antigravity tools require an MCP executor");
-    const instructions = [req.systemPrompt, host?.nativeTools
-      ? "Use your built-in tools for workspace operations and the nako MCP server for Nako capabilities."
-      : "Use only the tools supplied by the nako MCP server for this turn. If none are supplied, answer directly."].filter(Boolean).join("\n");
-    const bytes = prompt.reduce((n, part) => n + (part.type === "text" ? Buffer.byteLength(part.text) : 0), Buffer.byteLength(instructions));
-    if (bytes > AGY_PROMPT_LIMIT_BYTES) throw new PromptByteLimitError(this.id, AGY_PROMPT_LIMIT_BYTES, bytes);
-    let cwd = host?.nativeTools ? host.cwd : undefined;
-    if (!cwd && this.#profileHome && req.sessionId) {
-      const key = createHash("sha256").update(req.sessionId).digest("hex");
-      cwd = join(this.#profileHome, "cache", "agy-workspaces", key);
-      mkdirSync(cwd, { recursive: true, mode: 0o700 });
+    const instructions = agyInstructions(req);
+    const cwd = this.#workspace(req);
+    const options = { command: [this.#command, ...this.#args], env: this.#env, model: req.model, systemPrompt: instructions,
+      tools: host?.tools ?? [], timeoutMs: this.#timeoutMs, signal: req.signal };
+    const current = req.sessionId ? this.#warm.get(req.sessionId) : undefined;
+    // Without a chat there is nothing to keep warm; a second request while the chat's turn runs is answered on its own.
+    if (!cwd || !req.sessionId || current?.busy) {
+      yield* this.#once(req.messages, host, { ...options, cwd });
+      return;
     }
-    const scratch = cwd ? undefined : mkdtempSync(join(tmpdir(), "nako-agy-"));
+    const key = sessionKey(req, instructions, cwd);
+    const prints = req.messages.map(fingerprint);
+    const reusable = current && current.key === key && current.session.alive ? unseen(current, req.messages, prints) : null;
+    if (current && reusable?.length) {
+      yield* this.#continue(req.sessionId, current, reusable, prints, host, req.signal);
+      return;
+    }
+    if (current) this.#drop(req.sessionId, current);
+    checkPromptBytes(this.id, formatAgyPrompt(req.messages), instructions);
+    const session = await AgySession.open({ ...options, cwd });
+    const fresh: WarmSession = { key, session, seen: [], images: [], ownCalls: new Set(), ownAnswer: "", busy: false };
+    yield* this.#continue(req.sessionId, fresh, req.messages, prints, host, req.signal);
+  }
+
+  #workspace(req: CompletionRequest): string | undefined {
+    if (req.agentHost?.nativeTools) return req.agentHost.cwd;
+    if (!this.#profileHome || !req.sessionId) return undefined;
+    const cwd = join(this.#profileHome, "cache", "agy-workspaces", createHash("sha256").update(req.sessionId).digest("hex"));
+    mkdirSync(cwd, { recursive: true, mode: 0o700 });
+    return cwd;
+  }
+
+  /** Sends the messages agy hasn't seen and keeps the conversation for the chat's next request. */
+  async *#continue(sessionId: string, warm: WarmSession, delta: ChatMessage[], prints: string[],
+    host: AgentToolHost | undefined, signal: AbortSignal | undefined): AsyncGenerator<StreamEvent> {
+    this.#warm.delete(sessionId);
+    this.#warm.set(sessionId, warm);
+    this.#evict();
+    const images = [...warm.images];
+    const prompt = formatAgyPrompt(delta, images);
+    if (warm.seen.length) checkPromptBytes(this.id, prompt, "");
+    clearTimeout(warm.idle);
+    warm.busy = true;
+    const ownCalls = new Set<string>();
+    let answer = "";
+    let finished = false;
     try {
-      yield* agySession([this.#command, ...this.#args], cwd ?? scratch!, this.#env, req.model, prompt,
-        host, req.signal, this.#timeoutMs, instructions);
+      for await (const event of warm.session.prompt(prompt, host, signal, this.#timeoutMs)) {
+        if (event.type === "provider-tool-start") { ownCalls.add(event.call.id); answer = ""; }
+        if (event.type === "text-delta") answer += event.text;
+        if (event.type === "done") finished = true;
+        yield event;
+      }
     } finally {
+      warm.busy = false;
+      if (finished && warm.session.alive) {
+        Object.assign(warm, { seen: prints, images, ownCalls, ownAnswer: answer });
+        warm.idle = setTimeout(() => this.#drop(sessionId, warm), AGY_IDLE_MS);
+        warm.idle.unref?.();
+      } else {
+        this.#drop(sessionId, warm);
+      }
+    }
+  }
+
+  /** A conversation used for one request only, for callers with no chat to keep it for. */
+  async *#once(messages: ChatMessage[], host: AgentToolHost | undefined, options: Omit<AgySessionOptions, "cwd"> & { cwd?: string }): AsyncGenerator<StreamEvent> {
+    const prompt = formatAgyPrompt(messages);
+    checkPromptBytes(this.id, prompt, options.systemPrompt ?? "");
+    const scratch = options.cwd ? undefined : mkdtempSync(join(tmpdir(), "nako-agy-"));
+    const session = await AgySession.open({ ...options, cwd: options.cwd ?? scratch! });
+    try {
+      yield* session.prompt(prompt, host, options.signal, options.timeoutMs);
+    } finally {
+      await session.close();
       if (scratch) rmSync(scratch, { recursive: true, force: true });
     }
   }
+
+  #drop(sessionId: string, warm: WarmSession): void {
+    clearTimeout(warm.idle);
+    if (this.#warm.get(sessionId) === warm) this.#warm.delete(sessionId);
+    void warm.session.close();
+  }
+
+  #evict(): void {
+    for (const [sessionId, warm] of this.#warm) {
+      if (this.#warm.size <= AGY_WARM_LIMIT) return;
+      if (!warm.busy) this.#drop(sessionId, warm);
+    }
+  }
+}
+
+function agyInstructions(req: CompletionRequest): string {
+  return [req.systemPrompt, req.agentHost?.nativeTools
+    ? "Use your built-in tools for workspace operations and the nako MCP server for Nako capabilities."
+    : "Use only the tools supplied by the nako MCP server for this turn. If none are supplied, answer directly."].filter(Boolean).join("\n");
+}
+
+/** Anything agy fixes when a conversation opens must match, or the chat starts a new one. */
+function sessionKey(req: CompletionRequest, instructions: string, cwd: string): string {
+  const host = req.agentHost;
+  return createHash("sha256").update(JSON.stringify([req.model, instructions, cwd, !!host?.nativeTools,
+    (host?.tools ?? []).map(tool => tool.name).toSorted()])).digest("hex");
+}
+
+function checkPromptBytes(id: string, prompt: AcpPromptPart[], instructions: string): void {
+  const bytes = prompt.reduce((n, part) => n + (part.type === "text" ? Buffer.byteLength(part.text) : 0), Buffer.byteLength(instructions));
+  if (bytes > AGY_PROMPT_LIMIT_BYTES) throw new PromptByteLimitError(id, AGY_PROMPT_LIMIT_BYTES, bytes);
 }
 
 /** `agy models` → exact ids and names, or [] when the CLI is missing or signed out. */

@@ -219,7 +219,7 @@ export class SessionStore {
           if (content.startsWith("{")) {
             try { value = JSON.parse(content); } catch { /* Older tools returned plain text. */ }
           }
-          detail = toolFailure(row.tool_name ?? "", value);
+          detail = toolFailure(row.tool_name ?? "", value) ?? (row.finish_reason === "tool_error" ? content || "Tool failed" : null);
         }
         if (!detail) continue;
         if (errors.length === 50) return { errors, before: errors[49]!.id };

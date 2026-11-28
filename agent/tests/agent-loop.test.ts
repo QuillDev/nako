@@ -447,3 +447,20 @@ describe("context overflow recovery", () => {
   });
 
 });
+
+test("a provider tool failure survives graceful pause and appears in the Portal error feed", async () => {
+  const { store, sessionId } = await freshStore();
+  const native = { id: "native-1", name: "agy_execute", arguments: { title: "Native command" } };
+  let draining = false;
+  const model = new ScriptedModel([[text("Checking."), { type: "provider-tool-start", call: native },
+    { type: "provider-tool-end", call: native, content: "Permission denied", isError: true, durationMs: 2 },
+    text("Finished."), done()]]);
+  const result = await runAgentTurn({ store, sessionId, routes: [route(model)], toolContext, systemPrompt: "sys",
+    userMessage: "Check", shouldPause: () => draining, callbacks: { onToolStart: () => { draining = true; } } });
+  expect(result.status).toBe("paused");
+  const rows = await store.getMessages(sessionId);
+  expect(rows.map(r => r.role)).toEqual(["user", "assistant", "tool"]);
+  expect(rows[1]!.content).toBe("Checking.");
+  expect(rows[2]!.tool_call_id).toBe(native.id);
+  expect((await store.agentErrors("default")).errors[0]).toMatchObject({ tool: native.name, detail: "Permission denied" });
+});

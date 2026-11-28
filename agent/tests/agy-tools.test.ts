@@ -1,0 +1,110 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync, chmodSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { serveAgyTools } from "../src/providers/agy-mcp.ts";
+import { AntigravityClient } from "../src/providers/gemini.ts";
+import type { AgentToolHost, StreamEvent } from "../src/providers/types.ts";
+
+const receipt = { name: "receipt", description: "Read receipt", inputSchema: { type: "object" } };
+test("the ACP stdio MCP server lists scoped tools and returns actual results, images and errors", async () => {
+  const calls: string[] = [];
+  const controller = new AbortController();
+  const bridge = serveAgyTools(
+    {
+      cwd: tmpdir(),
+      tools: [receipt],
+      nativeTools: true,
+      approve: async () => false,
+      execute: async (name, args) => {
+        calls.push(name);
+        return args.fail
+          ? { error: "receipt missing" }
+          : { content: [{ type: "image", base64: "YWJj", mimeType: "image/png" }] };
+      },
+    },
+    controller.signal,
+  );
+  const env = Object.fromEntries(bridge.config.env.map((e) => [e.name, e.value]));
+  const client = new Client({ name: "agy-test", version: "1" });
+  try {
+    expect((await fetch(env.NAKO_TOOL_ENDPOINT!)).status).toBe(403);
+    await client.connect(new StdioClientTransport({ ...bridge.config, env }));
+    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(["receipt"]);
+    expect((await client.callTool({ name: "receipt", arguments: {} })).content).toEqual([
+      { type: "image", data: "YWJj", mimeType: "image/png" },
+    ]);
+    expect((await client.callTool({ name: "receipt", arguments: { fail: true } })).isError).toBe(true);
+    expect((await client.callTool({ name: "terminal" })).isError).toBe(true);
+    expect(calls).toEqual(["receipt", "receipt"]);
+  } finally {
+    controller.abort();
+    await client.close();
+    await bridge.close();
+  }
+});
+
+test("ACP reports provider-executed calls once, routes native permission requests and surfaces failure", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "nako-acp-test-"));
+  const fake = join(cwd, "agy");
+  writeFileSync(
+    fake,
+    `#!/usr/bin/env bun
+import {createInterface} from "node:readline";
+const emit = x => console.log(JSON.stringify(x));
+const update = data => emit({method:"session/update",params:{sessionId:"s", update:data}});
+for await(const line of createInterface({input:process.stdin})) {
+  const {id,method,params,result} = JSON.parse(line);
+  if(method==="initialize") emit({id,result:{agentCapabilities:{}}});
+  if(method==="session/new") {
+    if(params.cwd!==process.cwd() || params.mcpServers[0].name!=="nako") process.exit(2);
+    emit({id,result:{sessionId:"s",models:{currentModelId:"test"}}});
+  }
+  if(method==="session/prompt") {
+    update({sessionUpdate:"tool_call",toolCallId:"1",kind:"execute",title:"native shell",rawInput:{command:"example"}});
+    emit({id:50,method:"session/request_permission",params:{sessionId:"s",toolCall:{title:"native shell",rawInput:{command:"example"}},
+      options:[{kind:"allow_once",optionId:"allow"},{kind:"reject_once",optionId:"deny"}]}});
+  }
+  if(id===50 && result.outcome.optionId==="deny") {
+    const end={sessionUpdate:"tool_call_update",toolCallId:"1",status:"failed",rawOutput:"Permission denied"};
+    update(end); update(end);
+    update({sessionUpdate:"agent_message_chunk",content:{type:"text",text:"You declined the command."}});
+    emit({id:4,result:{stopReason:"end_turn"}});
+  }
+}`,
+  );
+  chmodSync(fake, 0o755);
+  const prompts: string[] = [];
+  const host: AgentToolHost = {
+    cwd,
+    nativeTools: true,
+    tools: [receipt],
+    execute: async () => {
+      throw new Error("A native call must execute only in the provider");
+    },
+    approve: async (title) => {
+      prompts.push(title);
+      return false;
+    },
+  };
+  try {
+    const events: StreamEvent[] = [];
+    for await (const event of new AntigravityClient({ command: fake, timeoutMs: 3000 }).stream({
+      model: "test",
+      agentHost: host,
+      messages: [{ role: "user", content: "Run example" }],
+    }))
+      events.push(event);
+    const starts = events.filter((e) => e.type === "provider-tool-start");
+    const ends = events.filter((e) => e.type === "provider-tool-end");
+    expect(starts).toHaveLength(1);
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({ call: starts[0]!.call, isError: true, content: "Permission denied" });
+    expect(prompts).toEqual(["native shell"]);
+    expect(events.at(-1)).toEqual({ type: "done", finishReason: "stop" });
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});

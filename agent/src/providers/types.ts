@@ -37,7 +37,16 @@ export type ToolSchemaSpec = {
   inputSchema: Record<string, unknown>;
 };
 
+export type AgentToolHost = {
+  cwd: string;
+  nativeTools: boolean;
+  tools: ToolSchemaSpec[];
+  execute(name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown>;
+  approve(title: string, args: Record<string, unknown>, signal: AbortSignal): Promise<boolean>;
+};
+
 export type CompletionRequest = {
+  agentHost?: AgentToolHost;
   model: string;
   systemPrompt?: string;
   messages: ChatMessage[];
@@ -55,6 +64,8 @@ export type StreamEvent =
   | { type: "reasoning-delta"; text: string }
   | { type: "reasoning-signature"; signature: string }
   | { type: "tool-call"; call: ToolCall }
+  | { type: "provider-tool-start"; call: ToolCall }
+  | { type: "provider-tool-end"; call: ToolCall; content: string; isError: boolean; durationMs: number }
   | { type: "usage"; usage: UsageStats }
   | { type: "done"; finishReason: string };
 

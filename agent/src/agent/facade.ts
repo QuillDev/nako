@@ -12,12 +12,12 @@ import { agyUsage, codexResetAccount, codexUsage, openRouterUsage, redeemCodexRe
 import { AuthLoader } from "../providers/auth.ts";
 import type { FetchLike } from "../providers/http.ts";
 import { canonicalProviderId, contextWindowFor, type ModelRoute, PROVIDERS, ProviderRegistry } from "../providers/registry.ts";
-import type { ToolCall, ToolContext, ToolSchemaSpec } from "../providers/types.ts";
+import type { AgentToolHost, ToolCall, ToolContext, ToolSchemaSpec } from "../providers/types.ts";
 import type { AgentRuntimeFacade, CommandInfo, NakoRuntime, TurnCallbacks, TurnOutput, TurnRequest } from "../runtime.ts";
 import { SkillsStore } from "../skills/store.ts";
 import type { CronJob } from "../tools/cron.ts";
 import type { PortalApiCall } from "../tools/groups.ts";
-import { type BuiltinTools, createBuiltinTools } from "../tools/index.ts";
+import { type BuiltinTools, createBuiltinTools, ToolRegistry } from "../tools/index.ts";
 import type { SendMessageFn } from "../tools/messaging.ts";
 import { compactIfNeeded, splitHistory } from "./compaction.ts";
 import { runAgentTurn } from "./loop.ts";
@@ -550,6 +550,32 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     return typeof configured === "string" && configured ? configured : undefined;
   }
 
+  #agyHost(request: TurnRequest, ctx: ProfileContext, cwd: string, callbacks: TurnCallbacks): AgentToolHost {
+    // A restricted turn runs its selected tools through MCP. The ordinary coding turn
+    // gives the provider its workspace and only publishes Nako capabilities over MCP.
+    const nativeTools = request.enabledToolsets == null;
+    const providerTools = new ToolRegistry();
+    const all = ctx.tools.registry.list();
+    const enabled = filterToolsForToolsets(all.map(t => ctx.tools.registry.spec(t)), request.enabledToolsets, Object.keys(ctx.config.mcp_servers ?? {}));
+    const names = new Set(enabled.map(t => t.name));
+    const native = new Set(["file", "terminal", "web", "vision", "code_execution", "todo"]);
+    providerTools.registerAll(all.filter(t => names.has(t.name) && !(nativeTools && native.has(TOOLSET_BY_TOOL[t.name] ?? ""))));
+    return {
+      cwd, nativeTools, tools: providerTools.specs(),
+      execute: (name, args, signal) => providerTools.call(name, args, {
+        sessionId: request.session.id, profileName: request.profile, profileHome: request.profileHome,
+        cwd, platform: request.session.source, chatId: request.session.chat_id ?? request.session.id, signal,
+      }),
+      approve: async (title, args, signal) => {
+        if (request.session.source === "portal" && await this.#runtime.store.getKv(`yolo:portal:${request.profile}:${request.session.chat_id ?? request.session.id}`) === "1") return true;
+        const answer = await callbacks.ask({ method: "approval", params: {
+          description: title, command: JSON.stringify(args), choices: ["once", "deny"],
+        } }, signal) as { choice?: string } | null;
+        return answer?.choice === "once";
+      },
+    };
+  }
+
   async runTurn(request: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
     const ctx = this.#getContext(request.profile);
     const slash = await this.#handleSlashCommand(request, ctx);
@@ -586,6 +612,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         routes,
         systemPrompt,
         tools: specs,
+        agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, cwd, callbacks) : undefined,
         executor: {
           execute: (call: ToolCall, toolCtx) => ctx.tools.registry.call(call.name, call.arguments, toolCtx),
         },

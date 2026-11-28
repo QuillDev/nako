@@ -10,7 +10,7 @@ From the repository root on Linux or macOS, install Bun 1.4.2, Node 26/npm and u
 
 ## Branches
 
-Every change goes through a pull request. Feature PRs target `develop` and are squash merged, so each PR is one commit there. To release, open a PR from `develop` to `main` and merge it with a merge commit, so `main` carries the same squashed history. Both branches refuse direct pushes, force pushes and deletion.
+Every change goes through a pull request. Feature PRs target `develop` and are squash merged, so each PR is one commit there. To release, open a PR from `develop` to `main` and merge it with a merge commit, so `main` carries the same squashed history. A required check refuses a PR into `main` from any other branch. Both branches refuse direct pushes, force pushes and deletion.
 
 ## Releases
 

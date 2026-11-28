@@ -1,7 +1,8 @@
 # Installs or updates Nako on Windows from a published release. Running it again updates in place.
 #   iex (irm https://nako.bot/install.ps1)                                    stable
 #   & ([scriptblock]::Create((irm https://nako.bot/install.ps1))) -Nightly    nightly (every merge to develop)
-param([switch]$Nightly, [switch]$Stable)
+# -Check prints the channel's newest version and changes nothing.
+param([switch]$Nightly, [switch]$Stable, [switch]$Check)
 $ErrorActionPreference = "Stop"
 
 function Say($Message) { Write-Host "nako: $Message" }
@@ -50,6 +51,7 @@ function Field($Name) {
   return $Match.Groups[1].Value.Trim()
 }
 $Version = Field "version"
+if ($Check) { Write-Output $Version; exit 0 }
 $Tag = Field "tag"
 $Sha = Field "sha"
 
@@ -158,15 +160,16 @@ foreach ($Name in $Tasks) {
   $Body = "# Written by install.ps1`r`n`$ErrorActionPreference = 'Stop'`r`nforeach (`$Line in Get-Content `"$EnvFile`" -ErrorAction SilentlyContinue) { if (`$Line -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { Set-Item `"env:`$(`$Matches[1])`" `$Matches[2] } }`r`n$($Launchers[$Name])`r`n"
   Set-Content -Path $Launcher -Value $Body -Encoding Utf8
   $Action = New-ScheduledTaskAction -Execute $Ps -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Launcher`""
+  $Principal = New-ScheduledTaskPrincipal -UserId $Me -LogonType Interactive -RunLevel Limited
   if ($Name -eq "update") {
-    $Trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 15)
+    # No trigger: the portal's update button starts it.
     $Settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
+    Register-ScheduledTask -TaskName "nako-$Name" -Action $Action -Settings $Settings -Principal $Principal -Force | Out-Null
   } else {
     $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $Me
     $Settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
+    Register-ScheduledTask -TaskName "nako-$Name" -Action $Action -Trigger $Trigger -Settings $Settings -Principal $Principal -Force | Out-Null
   }
-  $Principal = New-ScheduledTaskPrincipal -UserId $Me -LogonType Interactive -RunLevel Limited
-  Register-ScheduledTask -TaskName "nako-$Name" -Action $Action -Trigger $Trigger -Settings $Settings -Principal $Principal -Force | Out-Null
 }
 
 if (-not $Old) {
@@ -191,7 +194,7 @@ Get-ChildItem (Join-Path $Root "releases") -Directory | Where-Object { $_.Name -
   ForEach-Object { Remove-Item -Recurse -Force $_.FullName -ErrorAction SilentlyContinue }
 
 if (-not $Old) {
-  Say "installed $Version and started it. it checks for $Channel updates every 15 minutes."
+  Say "installed $Version and started it. update it from its version in the portal, or rerun this script."
 } elseif ($Old -ne $Dest) {
   Say "updated $(Split-Path $Old -Leaf) -> $Version"
 } else {

@@ -98,6 +98,7 @@ class Portal(AuthRoutes, LocalAPI):
         inspector=None,
         read_only=False,
         prs=None,
+        release_update=None,
         clock=time.time,
     ):
         self.vapid = vapid
@@ -115,6 +116,8 @@ class Portal(AuthRoutes, LocalAPI):
         self.read_only = bool(read_only)
         # GitHub PR tracker (`prs.PRService`), else None.
         self.prs = prs
+        # The installed Nako release and its update job (`release_update.ReleaseUpdate`), else None.
+        self.release_update = release_update
         # Desktop sign-ins the browser approved, waiting for the app: code -> challenge, passkey, expiry.
         self.handoffs = {}
         parsed = urlparse(origin)
@@ -231,6 +234,8 @@ class Portal(AuthRoutes, LocalAPI):
         r.add_get("/api/sessions/{session}/prs", self._auth(self.session_prs))
         r.add_post("/api/prs/review-chat", self._auth(self.start_review_chat))
         r.add_get("/api/machine-load", self._auth(self.read_machine_load))
+        r.add_get("/api/release", self._auth(self.release))
+        r.add_post("/api/release/update", self._auth(self.update_release))
         r.add_post("/api/register/options", self.register_options)
         r.add_post("/api/register/finish", self.register_finish)
         r.add_post("/api/login/options", self.login_options)
@@ -545,6 +550,22 @@ class Portal(AuthRoutes, LocalAPI):
         if self.machine_load is None:
             raise web.HTTPNotFound(text=json.dumps({"error": "machine load isn't available here"}), content_type="application/json")
         return web.json_response(await asyncio.to_thread(self.machine_load.read))
+
+    async def release(self, request):
+        """The installed release, the newest one on its channel, and whether an update is running."""
+        view = await self.release_update.view() if self.release_update is not None else None
+        if view is None:
+            raise web.HTTPNotFound(text=json.dumps({"error": "this portal doesn't run from an installed release"}), content_type="application/json")
+        return web.json_response(view)
+
+    async def update_release(self, request):
+        """Start the update job, which installs the newest release and hands over to it."""
+        if self.release_update is None:
+            raise web.HTTPNotFound(text=json.dumps({"error": "this portal doesn't run from an installed release"}), content_type="application/json")
+        try:
+            return web.json_response(await self.release_update.start())
+        except ValueError as error:
+            return web.json_response({"error": str(error)}, status=409)
 
     async def set_name(self, request):
         """The name the new-chat greeting uses, kept here so every device says the same thing."""

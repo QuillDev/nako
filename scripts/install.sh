@@ -2,6 +2,7 @@
 # Installs or updates Nako from a published release. Running it again updates in place.
 #   curl -fsSL https://nako.bot/install.sh | bash                  stable
 #   curl -fsSL https://nako.bot/install.sh | bash -s -- --nightly  nightly (every merge to develop)
+# --check prints the channel's newest version and changes nothing.
 set -euo pipefail
 
 # The channel comes from the flag, then NAKO_CHANNEL, then the one this machine was installed with.
@@ -10,11 +11,13 @@ env_file=$config/nako/gateway.env
 channel=${NAKO_CHANNEL:-}
 [[ -z $channel && -f $env_file ]] && channel=$(sed -n 's/^NAKO_CHANNEL=//p' "$env_file")
 channel=${channel:-stable}
+check=
 for arg in "$@"; do
   case $arg in
     --nightly) channel=nightly ;;
     --stable) channel=stable ;;
-    *) echo "usage: install.sh [--stable|--nightly]" >&2; exit 1 ;;
+    --check) check=1 ;;
+    *) echo "usage: install.sh [--stable|--nightly] [--check]" >&2; exit 1 ;;
   esac
 done
 
@@ -27,6 +30,12 @@ case $channel in
   stable) url=$repo/latest/download/install.sh ;;
   *) die "unknown channel $channel (use stable or nightly)" ;;
 esac
+if [[ -n $check ]]; then
+  version=$(curl --proto '=https' -fsSL --retry 3 "$url" | sed -n 's/^version=//p')
+  [[ -n $version ]] || die "couldn't read the $channel release"
+  echo "$version"
+  exit 0
+fi
 
 for tool in curl tar uv; do command -v "$tool" >/dev/null || die "$tool is required. install it and try again."; done
 if ! command -v bun >/dev/null; then
@@ -39,6 +48,11 @@ fi
 bun=$(command -v bun)
 
 root=${XDG_DATA_HOME:-$HOME/.local/share}/nako
+# Installers before the update button ran this every 15 minutes from a timer; updates now wait to be asked.
+if [[ $(uname -s) == Linux && -f $config/systemd/user/nako-update.timer ]]; then
+  systemctl --user disable --now -q nako-update.timer 2>/dev/null || true
+  rm -f "$config/systemd/user/nako-update.timer"
+fi
 installer=$(mktemp)
 trap 'rm -f "$installer"' EXIT
 curl --proto '=https' -fsSL --retry 3 "$url" -o "$installer"
@@ -85,14 +99,13 @@ case $(uname -s) in
     systemctl --user show-environment >/dev/null 2>&1 || { say "installed. run 'nako serve' to start it; rerun this script to update."; exit 0; }
     units=$config/systemd/user
     mkdir -p "$units"
-    for unit in nako-bun-supervisor.service nako-bun.service nako-portal.service nako-update.service nako-update.timer; do
+    for unit in nako-bun-supervisor.service nako-bun.service nako-portal.service nako-update.service; do
       cp "$dest/scripts/systemd/$unit" "$units/$unit"
     done
     systemctl --user daemon-reload
     portal=()
     [[ -f $portal_config ]] && portal=(nako-portal.service)
-    systemctl --user enable -q nako-bun-supervisor.service nako-bun.service nako-update.timer "${portal[@]}"
-    systemctl --user start nako-update.timer
+    systemctl --user enable -q nako-bun-supervisor.service nako-bun.service "${portal[@]}"
     if [[ -z $old ]]; then
       systemctl --user start nako-bun-supervisor.service nako-bun.service "${portal[@]}"
     elif [[ $old != "$dest" ]]; then
@@ -129,7 +142,7 @@ case $(uname -s) in
     ;;
 esac
 if [[ -z $old ]]; then
-  say "installed $version and started it. it checks for $channel updates every 15 minutes."
+  say "installed $version and started it. update it from its version in the portal, or rerun this script."
 elif [[ $old != "$dest" ]]; then
   say "updated ${old##*/} -> $version"
 fi

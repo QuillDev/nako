@@ -464,3 +464,21 @@ test("a provider tool failure survives graceful pause and appears in the Portal 
   expect(rows[2]!.tool_call_id).toBe(native.id);
   expect((await store.agentErrors("default")).errors[0]).toMatchObject({ tool: native.name, detail: "Permission denied" });
 });
+
+test("sends an image tool result back to the model as an image, not as its base64 text", async () => {
+  const { store, sessionId } = await freshStore();
+  const base64 = "A".repeat(400_000);
+  const model = new ScriptedModel([[call("v", "vision_analyze"), done("tool_calls")], [text("A cat"), done()]]);
+  const executor = tools({
+    vision_analyze: async () => ({ content: [{ type: "text", text: "source: cat.png" }, { type: "image", mimeType: "image/png", base64 }] }),
+  });
+  const result = await runAgentTurn({ store, sessionId, routes: [route(model)], systemPrompt: "sys", userMessage: "What is this?", executor, toolContext });
+  expect(result.status).toBe("completed");
+  const history = model.requests[1]!.messages;
+  expect(estimateTokens(history)).toBeLessThan(1_000);
+  const wire = toAnthropicMessages(history, false).messages;
+  expect(wire.at(-1)?.content).toEqual([{ type: "tool_result", tool_use_id: "v", content: [
+    { type: "text", text: "source: cat.png" },
+    { type: "image", source: { type: "base64", media_type: "image/png", data: base64 } },
+  ] }]);
+});

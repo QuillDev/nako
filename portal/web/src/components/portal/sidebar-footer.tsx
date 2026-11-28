@@ -2,8 +2,8 @@ import { useRef, useState } from "react";
 import { Popover } from "radix-ui";
 import { ArrowDownToLineIcon, LoaderCircleIcon, MoonIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { appVersion, canCheck, checkForUpdate, installDesktopUpdate, useDesktopUpdate } from "@/lib/desktop-update";
-import { useReleaseUpdate } from "@/lib/release-update";
+import { canCheck, checkForUpdate, installDesktopUpdate, useDesktopUpdate } from "@/lib/desktop-update";
+import { type CheckState, useReleaseUpdate } from "@/lib/release-update";
 import type { AgentBuild, SessionRow } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -46,10 +46,29 @@ function buildKind(version: string) {
   return /^v?\d+\.\d+\.\d+-/.test(version) ? "Prerelease build" : null;
 }
 
-/** The running Nako Agent's version; hover, focus or tap shows the full build. A newer release gets its update button beside it. */
+/** What a check the owner asked for says, across Nako and an app that updates itself; null shows the version. */
+function checkLabel(agent: CheckState | null | undefined, app: string | undefined, found: boolean): CheckState | null {
+  if (agent === "checking" || app === "checking") return "checking";
+  if (agent === "error" || app === "error") return "error";
+  if (found) return null;
+  return agent === "latest" || app === "latest" ? "latest" : null;
+}
+
+/** One check for Nako's release channel and an app that updates itself, and what it says so far. */
+function useUpdateCheck(release: ReturnType<typeof useReleaseUpdate>) {
+  const app = useDesktopUpdate()?.state;
+  const check = () => {
+    if (release && release.checked !== "checking") void release.check();
+    if (canCheck() && app !== "checking" && app !== "installing") checkForUpdate();
+  };
+  return { checked: checkLabel(release?.checked, app, Boolean(release?.available)), check };
+}
+
+/** The running Nako Agent's version; hover, focus or tap shows the full build. Clicking it checks Nako and the app for updates, and each newer release gets its update button beside it. */
 export function AgentVersion({ version, sessions }: { version: AgentBuild; sessions: SessionRow[] }) {
   const [open, setOpen] = useState(false);
   const release = useReleaseUpdate();
+  const { checked, check } = useUpdateCheck(release);
   const retiring = version.retiring ?? [];
   const kind = buildKind(version.version);
   const leave = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -62,7 +81,6 @@ export function AgentVersion({ version, sessions }: { version: AgentBuild; sessi
   };
   return (
     <>
-      {appVersion && <span aria-hidden="true" className="text-muted-foreground text-xs">·</span>}
       <Popover.Root open={open} onOpenChange={setOpen}>
         <Popover.Trigger
           aria-label={version.queued ? `Restart queued: ${version.queued}` : `Nako Agent ${version.version} build details`}
@@ -73,10 +91,19 @@ export function AgentVersion({ version, sessions }: { version: AgentBuild; sessi
           onBlur={(event) => {
             if (!event.relatedTarget || !document.getElementById(event.currentTarget.getAttribute("aria-controls") ?? "")?.contains(event.relatedTarget)) exit();
           }}
-          onClick={(event) => { if (event.detail === 0 || (event.nativeEvent instanceof PointerEvent && event.nativeEvent.pointerType === "mouse")) { event.preventDefault(); enter(); } }}
+          onClick={(event) => {
+            check();
+            if (event.detail === 0 || (event.nativeEvent instanceof PointerEvent && event.nativeEvent.pointerType === "mouse")) { event.preventDefault(); enter(); }
+          }}
         >
-          <span className="max-w-24 truncate">{versionLabel(version.version)}</span>
-          {kind && <MoonIcon aria-hidden="true" className="ml-1 size-3" />}
+          {checked ? (
+            <span role="status">{CHECK_LABEL[checked]}</span>
+          ) : (
+            <>
+              <span className="max-w-24 truncate">{versionLabel(version.version)}</span>
+              {kind && <MoonIcon aria-hidden="true" className="ml-1 size-3" />}
+            </>
+          )}
         </Popover.Trigger>
         <Popover.Portal>
           <Popover.Content
@@ -142,50 +169,21 @@ export function AgentVersion({ version, sessions }: { version: AgentBuild; sessi
   );
 }
 
-/** The app's version; in an app that updates itself, clicking it checks, and a found update gets its button beside it. */
-export function AppVersion() {
+/** An update the desktop or Android app found for itself; checks start from the Nako version beside it. */
+export function AppUpdate() {
   const update = useDesktopUpdate();
-  if (!appVersion) return <span />;
   const state = update?.state;
-  const label =
-    (state === "checking" || state === "latest" || state === "error"
-      ? CHECK_LABEL[state]
-      : null) ?? `v${appVersion}`;
-  const ready =
-    (state === "ready" || state === "installing") && update?.version;
+  if (!(state === "ready" || state === "installing") || !update?.version) return null;
   return (
-    <div className="flex min-w-0 items-center">
-      {canCheck() ? (
-        <button
-          className="rounded-md px-2 py-1 text-muted-foreground text-xs tabular-nums hover:bg-accent hover:text-foreground disabled:pointer-events-none"
-          disabled={state === "checking" || state === "installing"}
-          onClick={checkForUpdate}
-          title={update?.error ?? "Check for updates"}
-          type="button"
-        >
-          {label}
-        </button>
-      ) : (
-        <span className="px-2 text-muted-foreground text-xs tabular-nums">
-          {label}
-        </span>
-      )}
-      {ready && (
-        <Button
-          aria-label={`Update to ${update.version}`}
-          className="text-primary hover:text-primary"
-          onClick={installDesktopUpdate}
-          size="icon"
-          title={
-            update.error
-              ? `Update to ${update.version} (last try: ${update.error})`
-              : `Update to ${update.version}`
-          }
-          variant="ghost"
-        >
-          <ArrowDownToLineIcon />
-        </Button>
-      )}
-    </div>
+    <Button
+      aria-label={`Update the app to ${update.version}`}
+      className="text-primary hover:text-primary"
+      onClick={installDesktopUpdate}
+      size="icon"
+      title={update.error ? `Update the app to ${update.version} (last try: ${update.error})` : `Update the app to ${update.version}`}
+      variant="ghost"
+    >
+      <ArrowDownToLineIcon />
+    </Button>
   );
 }

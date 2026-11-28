@@ -101,8 +101,8 @@ class ReleaseUpdate:
             "error": self.error,
         }
 
-    async def view(self):
-        """None when this portal doesn't run from an installed release."""
+    async def view(self, fresh=False):
+        """None when this portal doesn't run from an installed release. `fresh` asks the channel now."""
         if self.installed() is None:
             return None
         async with self.lock:
@@ -111,7 +111,7 @@ class ReleaseUpdate:
                 if self.clock() - self.started < START_GRACE or await self._job_running():
                     return self._view(True)
                 finished = True
-            if self.checked is None or self.clock() - self.checked >= CHECK_EVERY:
+            if fresh or self.checked is None or self.clock() - self.checked >= CHECK_EVERY:
                 await self._check()
             if finished:
                 installed = self.installed()

@@ -4,7 +4,7 @@ import { runAgentTurn, SteeringQueue, type ToolExecutor } from "../src/agent/loo
 import { type AppDatabase, openDatabase } from "../src/db/database.ts";
 import { SessionStore } from "../src/db/sessions.ts";
 import { toAnthropicMessages } from "../src/providers/anthropic.ts";
-import { ProviderHttpError } from "../src/providers/http.ts";
+import { PromptByteLimitError, ProviderHttpError } from "../src/providers/http.ts";
 import { OpenAIChatClient } from "../src/providers/openai.ts";
 import type { ModelRoute } from "../src/providers/registry.ts";
 import type { CompletionRequest, ProviderClient, StreamEvent, ToolCall } from "../src/providers/types.ts";
@@ -413,6 +413,22 @@ describe("context overflow recovery", () => {
     expect(model.requests[1]!.messages).toEqual([{ role: "user", content: "Check the reset date" }]);
     expect(model.requests[1]!.systemPrompt).toContain("Found the reset path");
     expect((await store.getMessages(sessionId)).find(row => row.tool_call_id === "big")?.content?.length).toBe(1_750_000);
+  });
+
+  test("compacts for the fallback transport's byte limit and preserves the latest question", async () => {
+    const { store, sessionId } = await freshStore();
+    await store.appendMessage({ sessionId, role: "user", content: "Earlier task" });
+    await store.appendMessage({ sessionId, role: "assistant", content: "界".repeat(70_000) });
+    const rateLimit = new ProviderHttpError("primary", 429, "rate limited");
+    const primary = new ScriptedModel(Array.from({ length: 3 }, () => () => { throw rateLimit; }));
+    const limit = new PromptByteLimitError("antigravity", 180_000, 211_000);
+    const fallback = new ScriptedModel([() => { throw limit; }, [text("Earlier task summarized"), done()], [text("Answered"), done()]]);
+    const result = await runAgentTurn({ store, sessionId, routes: [route(primary), route(fallback)], toolContext,
+      systemPrompt: "system instructions", userMessage: "What changed after the dry run?" });
+    expect(result.status).toBe("completed");
+    const retry = fallback.requests.at(-1)!;
+    expect(retry.messages).toEqual([{ role: "user", content: "What changed after the dry run?" }]);
+    expect(retry.systemPrompt).toContain("Earlier task summarized");
   });
 
   test("retries a provider context rejection once with smaller history and never reruns a completed tool", async () => {

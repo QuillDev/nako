@@ -16,7 +16,16 @@ export class ProviderHttpError extends Error {
   }
 }
 
+/** A local transport can clip a request before the provider sees it. */
+export class PromptByteLimitError extends Error {
+  constructor(provider: string, readonly limitBytes: number, actualBytes: number) {
+    super(`${provider} prompt is ${actualBytes} UTF-8 bytes; its safe input limit is ${limitBytes} bytes`);
+    this.name = "PromptByteLimitError";
+  }
+}
+
 export function isContextOverflow(error: unknown): boolean {
+  if (error instanceof PromptByteLimitError) return true;
   return error instanceof ProviderHttpError && (error.status === 400 || error.status === 413)
     && /context_length_exceeded|exceeds (?:the |this model.s )?context window|maximum context length|prompt is too long/i.test(error.body);
 }

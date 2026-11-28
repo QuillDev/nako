@@ -6,6 +6,7 @@ import { AnthropicClient } from "../src/providers/anthropic.ts";
 import { ClaudePool, usageWindows } from "../src/providers/claude-pool.ts";
 import { ClaudeCliClient } from "../src/providers/claude-cli.ts";
 import { AuthLoader } from "../src/providers/auth.ts";
+import { PromptByteLimitError } from "../src/providers/http.ts";
 import { AntigravityClient } from "../src/providers/gemini.ts";
 import { OpenAIChatClient } from "../src/providers/openai.ts";
 import { ProviderRegistry } from "../src/providers/registry.ts";
@@ -451,6 +452,16 @@ emit({ event: "result", result: { status: "SUCCESS", usage: { input_tokens: 900,
     expect(content).toContain("get_weather: Weather for a city");
     expect(content).toContain("Be Nako.");
     expect(content).toContain("User:\nweather in Cairo?");
+  });
+
+  test("rejects oversized UTF-8 prompts before either CLI transport can truncate the latest user message", async () => {
+    const client = new AntigravityClient({ command: "/no-such-agy" });
+    const prefix = "界".repeat(60_000);
+    const image = { type: "image" as const, mimeType: "image/png", base64: "AA==" };
+    for (const content of ["latest question", [{ type: "text" as const, text: "latest question" }, image]]) {
+      await expect(collect(client.stream({ model: "gemini-test", systemPrompt: prefix, messages: [{ role: "user", content }] })))
+        .rejects.toBeInstanceOf(PromptByteLimitError);
+    }
   });
 
   test("uses native ACP images for user attachments and vision results, without repeating their base64 in text", async () => {

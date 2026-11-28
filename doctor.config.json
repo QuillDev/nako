@@ -1,5 +1,0 @@
-{
-  "ignore": {
-    "files": ["server/**", "desktop/**", "scripts/**", "bin/**", "tests/**"]
-  }
-}

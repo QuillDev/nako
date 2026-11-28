@@ -1,11 +1,14 @@
 import { useRef, useState } from "react";
 import { Popover } from "radix-ui";
-import { ArrowDownToLineIcon, LoaderCircleIcon, MoonIcon } from "lucide-react";
+import { ArrowDownToLineIcon, LoaderCircleIcon, MoonIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { canCheck, checkForUpdate, installDesktopUpdate, useDesktopUpdate } from "@/lib/desktop-update";
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { appVersion, canCheck, checkForUpdate, installDesktopUpdate, useDesktopUpdate } from "@/lib/desktop-update";
 import { type CheckState, useReleaseUpdate } from "@/lib/release-update";
 import type { AgentBuild, SessionRow } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { useDrawer } from "./drawer";
+import { PANEL, SHEET, SlideToConfirm } from "./panel";
 
 /** Green while the portal and nako are both reachable, amber while this page reconnects to the portal, red while nako is offline. */
 export function ConnectionDot({
@@ -40,6 +43,12 @@ function versionLabel(version: string) {
   return /^v?(\d+\.\d+\.\d+)(?:[-+]|$)/i.exec(version)?.[1] ?? version;
 }
 
+/** A build short enough for one row: the version, plus the commit for builds that share it. */
+function shortBuild(version: string) {
+  const commit = /[.+]([a-f0-9]{7,40})(?:-dirty)?$/i.exec(version)?.[1];
+  return commit ? `${versionLabel(version)} (${commit.slice(0, 7)})` : versionLabel(version);
+}
+
 function buildKind(version: string) {
   if (/(?:^|[-+.])nightly(?:$|[-+.])/i.test(version)) return "Nightly build";
   if (/\+(?:handoff\.|[a-f0-9]{7,40}(?:-dirty)?$)/i.test(version)) return "Local build";
@@ -54,21 +63,82 @@ function checkLabel(agent: CheckState | null | undefined, app: string | undefine
   return agent === "latest" || app === "latest" ? "latest" : null;
 }
 
+type Release = ReturnType<typeof useReleaseUpdate>;
+type AppStatus = ReturnType<typeof useDesktopUpdate>;
+
 /** One check for Nako's release channel and an app that updates itself, and what it says so far. */
-function useUpdateCheck(release: ReturnType<typeof useReleaseUpdate>) {
-  const app = useDesktopUpdate()?.state;
+function useUpdateCheck(release: Release, app: AppStatus) {
+  const state = app?.state;
   const check = () => {
     if (release && release.checked !== "checking") void release.check();
-    if (canCheck() && app !== "checking" && app !== "installing") checkForUpdate();
+    if (canCheck() && state !== "checking" && state !== "installing") checkForUpdate();
   };
-  return { checked: checkLabel(release?.checked, app, Boolean(release?.available)), check };
+  return { checked: checkLabel(release?.checked, state, Boolean(release?.available)), check };
 }
 
-/** The running Nako Agent's version; hover, focus or tap shows the full build. Clicking it checks Nako and the app for updates, and each newer release gets its update button beside it. */
+/** What one Update would install: Nako's newer release and the app's own update, whichever are waiting. */
+function pendingUpdates(release: Release, app: AppStatus) {
+  const rows: { name: string; from: string; to: string }[] = [];
+  if (release?.available && release.latest && !release.updating) rows.push({ name: "Nako", from: release.installed, to: release.latest });
+  if (app?.state === "ready" && app.version) rows.push({ name: "App", from: appVersion ?? "", to: app.version });
+  return rows;
+}
+
+/** Every waiting update in one list, confirmed with one button (a slide on phones, so a stray tap can't restart anything). */
+function UpdateDialog({ open, onOpenChange, release, rows }: {
+  open: boolean; onOpenChange: (open: boolean) => void; release: Release; rows: ReturnType<typeof pendingUpdates>;
+}) {
+  const { phone } = useDrawer();
+  const restarts = rows.length > 1 ? "Nako and the app restart when they're done." : rows[0]?.name === "App" ? "The app restarts when it's done." : "Nako restarts when it's done.";
+  const update = () => {
+    onOpenChange(false);
+    if (rows.some(row => row.name === "Nako")) void release?.update();
+    if (rows.some(row => row.name === "App")) installDesktopUpdate();
+  };
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className={phone ? SHEET : PANEL} showCloseButton={false} onOpenAutoFocus={(event) => event.preventDefault()}>
+        <div className="flex items-start gap-2">
+          <div className="min-w-0 flex-1">
+            <DialogTitle className="font-medium text-base">Updates ready</DialogTitle>
+            <DialogDescription className="text-xs">{restarts}</DialogDescription>
+          </div>
+          <DialogClose asChild>
+            <Button aria-label="Close" className="rounded-full text-muted-foreground" size="icon-sm" variant="ghost"><XIcon /></Button>
+          </DialogClose>
+        </div>
+        <div className="space-y-1.5">
+          {rows.map(row => (
+            <div key={row.name} className="flex items-center justify-between gap-3 rounded-2xl border px-3 py-2.5 text-sm">
+              <span>{row.name}</span>
+              <span className="truncate text-muted-foreground text-xs tabular-nums" title={`${row.from} → ${row.to}`}>
+                {row.from && `${shortBuild(row.from)} → `}{shortBuild(row.to)}
+              </span>
+            </div>
+          ))}
+        </div>
+        {release?.error && <p className="text-destructive text-xs" role="alert">Last try: {release.error}</p>}
+        {phone ? (
+          <SlideToConfirm key={String(open)} label="Slide to update" disabled={!rows.length} onConfirm={update} />
+        ) : (
+          <div className="flex justify-end gap-2">
+            <DialogClose asChild><Button size="sm" variant="ghost">Cancel</Button></DialogClose>
+            <Button size="sm" disabled={!rows.length} onClick={update}>Update</Button>
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/** The running Nako Agent's version; hover, focus or tap shows the full build. Clicking it checks Nako and the app for updates; once one is waiting, an arrow joins the version and clicking opens the update list. */
 export function AgentVersion({ version, sessions }: { version: AgentBuild; sessions: SessionRow[] }) {
   const [open, setOpen] = useState(false);
+  const [updating, setUpdating] = useState(false);
   const release = useReleaseUpdate();
-  const { checked, check } = useUpdateCheck(release);
+  const app = useDesktopUpdate();
+  const { checked, check } = useUpdateCheck(release, app);
+  const rows = pendingUpdates(release, app);
   const retiring = version.retiring ?? [];
   const kind = buildKind(version.version);
   const leave = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -92,6 +162,13 @@ export function AgentVersion({ version, sessions }: { version: AgentBuild; sessi
             if (!event.relatedTarget || !document.getElementById(event.currentTarget.getAttribute("aria-controls") ?? "")?.contains(event.relatedTarget)) exit();
           }}
           onClick={(event) => {
+            if (rows.length) {
+              event.preventDefault();
+              clearTimeout(leave.current);
+              setOpen(false);
+              setUpdating(true);
+              return;
+            }
             check();
             if (event.detail === 0 || (event.nativeEvent instanceof PointerEvent && event.nativeEvent.pointerType === "mouse")) { event.preventDefault(); enter(); }
           }}
@@ -102,6 +179,11 @@ export function AgentVersion({ version, sessions }: { version: AgentBuild; sessi
             <>
               <span className="max-w-24 truncate">{versionLabel(version.version)}</span>
               {kind && <MoonIcon aria-hidden="true" className="ml-1 size-3" />}
+              {release?.updating ? (
+                <LoaderCircleIcon aria-label={`Updating to ${release.latest}`} className="ml-1.5 size-3.5 animate-spin" role="status" />
+              ) : rows.length > 0 && (
+                <ArrowDownToLineIcon aria-label="Updates ready" className="ml-1.5 size-3.5 text-primary" role="img" />
+              )}
             </>
           )}
         </Popover.Trigger>
@@ -149,41 +231,7 @@ export function AgentVersion({ version, sessions }: { version: AgentBuild; sessi
           </Popover.Content>
         </Popover.Portal>
       </Popover.Root>
-      {release?.updating ? (
-        <span aria-label={`Updating to ${release.latest}`} className="inline-flex size-9 items-center justify-center text-muted-foreground" role="status" title={`Updating to ${release.latest}`}>
-          <LoaderCircleIcon className="size-4 animate-spin" />
-        </span>
-      ) : release?.available && release.latest && (
-        <Button
-          aria-label={`Update Nako to ${release.latest}`}
-          className="text-primary hover:text-primary"
-          onClick={release.update}
-          size="icon"
-          title={release.error ? `Update Nako to ${release.latest} (last try: ${release.error})` : `Update Nako to ${release.latest}`}
-          variant="ghost"
-        >
-          <ArrowDownToLineIcon />
-        </Button>
-      )}
+      <UpdateDialog open={updating && rows.length > 0} onOpenChange={setUpdating} release={release} rows={rows} />
     </>
-  );
-}
-
-/** An update the desktop or Android app found for itself; checks start from the Nako version beside it. */
-export function AppUpdate() {
-  const update = useDesktopUpdate();
-  const state = update?.state;
-  if (!(state === "ready" || state === "installing") || !update?.version) return null;
-  return (
-    <Button
-      aria-label={`Update the app to ${update.version}`}
-      className="text-primary hover:text-primary"
-      onClick={installDesktopUpdate}
-      size="icon"
-      title={update.error ? `Update the app to ${update.version} (last try: ${update.error})` : `Update the app to ${update.version}`}
-      variant="ghost"
-    >
-      <ArrowDownToLineIcon />
-    </Button>
   );
 }

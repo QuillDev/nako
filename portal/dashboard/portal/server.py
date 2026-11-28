@@ -785,7 +785,8 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def _message(self, request):
         form = await request.post()
-        text = str(form.get("text") or "")
+        # Browsers send every line break in a form as \r\n; store the text as it was typed.
+        text = str(form.get("text") or "").replace("\r\n", "\n")
         client_id = str(form.get("id") or "").strip() or None
         files = []
         for part in form.getall("file", []):

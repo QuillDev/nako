@@ -129,6 +129,17 @@ async def test_https_logout_deletes_host_cookie_with_secure_attribute(world):
         await server.close()
 
 
+async def test_a_multi_line_message_is_saved_with_the_line_breaks_it_was_typed_with(world):
+    sid = world.hermes.add_session("20261024_030303_cccccc", "plans")
+    await world.sign_up()
+    # Browsers send every line break in a form field as \r\n.
+    sent = await world.http.post(world.url(f"/api/sessions/{sid}/messages"), data={"text": "merge it\r\n\r\ndon't hand over"}, headers={"Origin": ORIGIN})
+    assert sent.status == 200
+    assert world.hermes.received[-1][1] == "merge it\n\ndon't hand over"
+    opened = await (await world.http.get(world.url(f"/api/sessions/{sid}"))).json()
+    assert [m["text"] for m in opened["messages"] if m["role"] == "user"] == ["merge it\n\ndon't hand over"]
+
+
 async def test_a_message_goes_to_the_gateway_and_its_reply_streams_back(world):
     sid = world.hermes.add_session(
         "20261024_020202_bbbbbb", "fix the build", messages=[("user", "why is ci red"), ("assistant", "lint failed")]

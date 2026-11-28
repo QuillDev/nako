@@ -270,9 +270,13 @@ export class SlackTransport {
         body: new URLSearchParams({ channel: event.channel, ts: event.thread_ts!, limit: "50" }),
       });
       const json = z.looseObject({ ok: z.boolean(), messages: z.array(z.looseObject({ ts: z.string(), user: z.string().optional(), text: z.string().default("") })).default([]) }).parse(await res.json());
-      const lines = json.messages
+      const lines = await Promise.all(json.messages
         .filter((m) => Number(m.ts) < Number(event.ts) && m.text.trim())
-        .map((m) => `${m.user && m.user === this.#botUserId ? "you (bot)" : `<@${m.user ?? "unknown"}>`}: ${m.text.trim()}`);
+        .map(async (m) => {
+          if (m.user && m.user === this.#botUserId) return `you (bot): ${m.text.trim()}`;
+          const name = m.user ? await this.#displayName({ user: m.user }) : null;
+          return `<@${m.user ?? "unknown"}>${name ? ` (${name})` : ""}: ${m.text.trim()}`;
+        }));
       return lines.length ? `[Thread context: earlier messages in this Slack thread]\n${lines.join("\n")}\n[End of thread context]\n\n` : "";
     } catch (error) {
       console.error("slack: couldn't read the thread history", error);
@@ -280,7 +284,7 @@ export class SlackTransport {
     }
   }
 
-  async #displayName(event: SlackMessage): Promise<string | null> {
+  async #displayName(event: Pick<SlackMessage, "user" | "username">): Promise<string | null> {
     if (!event.user) return event.username ?? null;
     const cached = this.#names.get(event.user);
     if (cached) return cached;

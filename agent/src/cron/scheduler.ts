@@ -38,7 +38,7 @@ const MACROS: Record<string, string> = {
   "@midnight": "0 0 * * *",
   "@hourly": "0 * * * *",
 };
-const SCRIPT_TIMEOUT_MS = 120_000;
+const SCRIPT_TIMEOUT_MS = 600_000;
 const MAX_CONTEXT_CHARS = 8_000;
 const MAX_DIFF_CHARS = 4_000;
 const MONITOR_SNAPSHOT_FILE = "monitor_last_output.txt";

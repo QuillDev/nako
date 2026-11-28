@@ -14,6 +14,7 @@ import { join, resolve } from "node:path";
 import { sql } from "kysely";
 import { z } from "zod";
 import type { MessageRow, SessionRow } from "../db/schemas.ts";
+import type { GatewayState } from "../gateway/pool.ts";
 import type { InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
 
 import { LinkConnectionError, Peer, ValueError } from "./portal-peer.ts";
@@ -36,7 +37,7 @@ export const BACKEND_SYNC = [
   "mcp_install", "mcp_add", "mcp_set_enabled", "mcp_remove", "mcp_test", "mcp_set_tools", "mcp_start_signin",
   "mcp_signin", "mcp_cancel_signin", "mcp_oauth_callback", "model_options", "set_model_options", "session_model",
 ] as const;
-export const BACKEND_ASYNC = ["restart_work", "restart_thread", "new_thread", "adopt", "inbound", "resolve", "set_session_model"] as const;
+export const BACKEND_ASYNC = ["restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "resolve", "set_session_model"] as const;
 export const HUB_CALLS = [
   "turn_started", "turn_finished", "outgoing", "ask", "tool", "outside",
   "sessions_changed", "secrets_changed", "providers_changed", "mcp_changed", "release_queued",
@@ -59,6 +60,8 @@ export type PortalLinkOptions = {
   code?: string;
   version?: string;
   build?: string;
+  gatewayState?: () => GatewayState;
+  handoff?: () => Promise<GatewayState>;
   retryMs?: number;
   maxRetryMs?: number;
   callTimeoutMs?: number;
@@ -164,6 +167,10 @@ export class PortalLink {
   readonly #booted = readBuildInfo();
   #queued: string | null = null;
 
+  gatewayChanged(state: GatewayState): void {
+    if (this.connected) this.tell("release_queued", state);
+  }
+
   queueRelease(version: string | null): void {
     if (!version || version === (this.#options.version ?? this.#booted.version)) return;
     this.#queued = version;
@@ -189,7 +196,7 @@ export class PortalLink {
     url.searchParams.set("code", this.#options.code ?? readServerCode(this.#portalDir) ?? "auto");
     url.searchParams.set("backend", "bun");
     url.searchParams.set("home", this.runtime.profileHome("default"));
-    const booted = this.#booted;
+    const booted = this.#options.gatewayState?.() ?? this.#booted;
     url.searchParams.set("hermes_version", this.#options.version ?? booted.version);
     url.searchParams.set("hermes_build", this.#options.build ?? booted.build);
     return { url: url.toString(), token };
@@ -246,6 +253,7 @@ export class PortalLink {
         this.methods(),
         this.#options.callTimeoutMs,
       );
+      if (this.#options.gatewayState) this.gatewayChanged(this.#options.gatewayState());
       if (this.#queued) this.tell("release_queued", this.#queued);
       for (const waiter of this.#connectedWaiters.splice(0)) waiter();
       void this.#openHomeChannels();
@@ -500,7 +508,15 @@ export class PortalLink {
       process_log: (session: string, procId: string, lines?: number) =>
         rt.facade.processLog ? rt.facade.processLog(rt.profile, String(session), String(procId), Number(lines) || 200) : null,
       ...this.#settingsMethods(),
-      restart_work: () => ({ instance: String(process.pid), work: [] }),
+      restart_work: () => {
+        const state = this.#options.gatewayState?.();
+        return { instance: state?.instance ?? String(process.pid), rolling: Boolean(state), work: state?.retiring.flatMap(slot =>
+          slot.threads.map(thread => ({ title: thread.title, tool: thread.tools.join(", "), status: "Finishing on " + slot.version }))) ?? [] };
+      },
+      gateway_handoff: () => {
+        if (!this.#options.handoff) throw new ValueError("Gateway handoff is unavailable");
+        return this.#options.handoff();
+      },
       restart_thread: () => "Needs review",
       new_thread: async (chat: string, title?: string | null, cwd?: string | null) => {
         let directory: string | null = null;

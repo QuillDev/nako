@@ -152,8 +152,6 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def gateway_restart(self, request):
         self._require(request)
-        if self.ops is None:
-            raise ValueError('Gateway management is not available here')
         body = await request.json() if request.method == 'POST' else None
         return web.json_response(await self.restart_panel.request(body))
 

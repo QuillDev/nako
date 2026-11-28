@@ -38,6 +38,7 @@ const CHECK_LABEL = {
 /** The running Nako Agent's version; hover, focus or tap shows the full build. */
 export function AgentVersion({ version }: { version: AgentBuild }) {
   const [open, setOpen] = useState(false);
+  const retiring = version.retiring ?? [];
   const leave = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const enter = () => {
     clearTimeout(leave.current);
@@ -61,13 +62,13 @@ export function AgentVersion({ version }: { version: AgentBuild }) {
           }}
           onClick={(event) => { if (event.detail === 0 || (event.nativeEvent instanceof PointerEvent && event.nativeEvent.pointerType === "mouse")) { event.preventDefault(); enter(); } }}
         >
-          {version.queued && <RefreshCwIcon aria-hidden="true" className="mr-1 size-3 motion-safe:animate-[spin_3s_linear_infinite]" />}
+          {(version.queued || retiring.length > 0) && <RefreshCwIcon aria-hidden="true" className="mr-1 size-3 motion-safe:animate-[spin_3s_linear_infinite]" />}
           {version.queued ?? version.version}
         </Popover.Trigger>
         <Popover.Portal>
           <Popover.Content
             aria-label="Nako Agent build"
-            className="z-50 max-w-[calc(100vw-1rem)] rounded-lg border bg-popover px-3 py-2 text-xs shadow-md"
+            className="z-50 max-h-[min(70vh,32rem)] overflow-y-auto max-w-[min(26rem,calc(100vw-1rem))] rounded-lg border bg-popover px-3 py-2 text-xs shadow-md"
             side="top"
             sideOffset={6}
             collisionPadding={8}
@@ -76,8 +77,22 @@ export function AgentVersion({ version }: { version: AgentBuild }) {
             onPointerEnter={(event) => { if (event.pointerType === "mouse") enter(); }}
             onPointerLeave={(event) => { if (event.pointerType === "mouse") exit(); }}
           >
-            <div className="mb-0.5 font-medium">{version.queued ? "Restart queued" : "Nako Agent"}</div>
-            <div className="break-all text-muted-foreground">{version.queued ? `${version.queued} takes over once the current turn finishes.` : version.build}</div>
+            <div className="mb-0.5 font-medium">{retiring.length ? `New turns are running on ${version.version}` : version.queued ? "Restart queued" : "Nako Agent"}</div>
+            {retiring.map(slot => (
+              <section key={slot.instance} className="mt-2 border-t pt-2">
+                <div className="font-medium">Finishing on {slot.version} · PID {slot.instance}</div>
+                <ul className="mt-1 space-y-1">
+                  {slot.threads.map(thread => (
+                    <li key={thread.id} className="break-words">
+                      {thread.title}
+                      <div className="text-muted-foreground">{[thread.profile, thread.platform, ...thread.tools].join(" · ")}</div>
+                    </li>
+                  ))}
+                </ul>
+                {!slot.threads.length && <span className="text-muted-foreground">Finishing a gateway request</span>}
+              </section>
+            ))}
+            {!retiring.length && <div className="break-all text-muted-foreground">{version.queued ? `${version.queued} takes over once the current turn finishes.` : version.build}</div>}
           </Popover.Content>
         </Popover.Portal>
       </Popover.Root>

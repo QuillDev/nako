@@ -91,7 +91,7 @@ BACKEND_SYNC = (
     "session_model",
 )
 # These are awaited.
-BACKEND_ASYNC = ("restart_work", "restart_thread", "new_thread", "adopt", "inbound", "resolve", "set_session_model")
+BACKEND_ASYNC = ("restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "resolve", "set_session_model")
 # Reads the server answers itself from the session store while no gateway is connected.
 OFFLINE_READS = ("thread", "chat_of", "title_of", "search_sessions")
 # What the gateway tells the hub.
@@ -313,10 +313,18 @@ class GatewayLink:
         await ws.prepare(request)
         async def release_queued(version):
             build = self.builds.get(name)
-            if self.peers.get(name) is peer and build and isinstance(version, str) and version:
+            if self.peers.get(name) is not peer or build is None:
+                return
+            if isinstance(version, str) and version:
                 build["queued"] = version
-                if self.routed == name:
-                    await self.hub.broadcast({"kind": "agent.build", "hermes": build})
+            elif isinstance(version, dict) and isinstance(version.get("retiring"), list):
+                build.update(version=version["version"], build=version["build"], retiring=version["retiring"])
+                build.pop("queued", None)
+            else:
+                return
+            if self.routed == name:
+                self.hub.hermes_build = build
+                await self.hub.broadcast({"kind": "agent.build", "hermes": build})
 
         peer = Peer(ws, {**self._methods(), "release_queued": release_queued})
         before = self.routed
@@ -426,6 +434,8 @@ class GatewayClient:
 
             methods[name] = run
         for name in BACKEND_ASYNC:
+            if name == "gateway_handoff" and not hasattr(self.backend, name):
+                continue
             methods[name] = getattr(self.backend, name)
 
         async def inbound(chat, text, files):

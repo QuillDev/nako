@@ -65,10 +65,10 @@ async def test_a_gateway_on_other_code_is_told_to_start_a_fresh_server(world):
     assert world.hub.connected
 
 
-async def bun_gateway(world, hermes):
+async def bun_gateway(world, hermes, **params):
     """A second agent dialling in as `?backend=bun`, with no plugin code to match."""
     client = GatewayClient(world.local.make_url("/gateway"), LOCAL_TOKEN, None, Backend(hermes))
-    client.params = {"backend": "bun"}
+    client.params = {"backend": "bun", **params}
     hermes.hub = HubOverLink(client)
     task = asyncio.get_running_loop().create_task(client.run(world.gateway.http))
     await until(lambda: client.peer is not None)
@@ -132,6 +132,31 @@ async def test_switching_backends_moves_every_call_and_tells_the_apps(world):
     await ws.close()
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_cutover_tooltip_lists_blockers_by_gateway_and_restores_them_on_reconnect(world):
+    await world.sign_up()
+    bun = FakeGateway()
+    task = await bun_gateway(world, bun, hermes_version="1", hermes_build="first")
+    try:
+        await world.post("/api/backend", {"backend": "bun"})
+        ws = await world.http.ws_connect(world.url("/ws"), headers={"Origin": ORIGIN})
+        await next_message(ws, lambda frame: frame.get("kind") == "status.synced")
+        retiring = [{"instance": str(i), "version": str(i), "threads": [
+            {"id": f"chat-{i}", "title": f"Chat {i}", "platform": "portal", "profile": "default", "tools": ["terminal"]}
+        ]} for i in (1, 2)]
+        state = {"version": "3", "build": "third", "retiring": retiring}
+        await bun.hub.release_queued(state)
+        assert (await next_message(ws, lambda f: f.get("kind") == "agent.build"))["hermes"] == state
+        await ws.close()
+        ws = await world.http.ws_connect(world.url("/ws"), headers={"Origin": ORIGIN})
+        assert (await next_message(ws, lambda f: f.get("kind") == "hub.connected"))["hermes"] == state
+        await bun.hub.release_queued({**state, "retiring": []})
+        assert (await next_message(ws, lambda f: f.get("kind") == "agent.build"))["hermes"]["retiring"] == []
+        await ws.close()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_only_the_local_token_opens_the_gateway_link(world):

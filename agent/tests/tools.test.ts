@@ -323,7 +323,9 @@ describe("deferred tools", () => {
 
     const specs = registry.specs();
     expect(specs.map((s) => s.name)).toEqual(["eager_echo", "tool_search", "tool_describe", "tool_call"]);
-    expect(specs.find((s) => s.name === "tool_search")!.description).toContain("- slack_send: Send a Slack message to a channel");
+    registry.register(defineTool({ name: "calendar_list", description: "List calendars", deferred: true,
+      parameters: z.object({}), execute: async () => [] }));
+    expect(registry.specs()).toEqual(specs);
 
     const search = (await registry.call("tool_search", { queries: ["slack send message", "github"] }, c)) as Any;
     expect(search.results.map((r: Any) => r.tools.map((t: Any) => t.name))).toEqual([["slack_send"], []]);

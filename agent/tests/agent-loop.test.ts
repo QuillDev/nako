@@ -64,6 +64,23 @@ function tools(impl: Record<string, (args: Record<string, unknown>, signal?: Abo
   };
 }
 
+test("replays signed thinking identically in tool rounds and later user turns", async () => {
+  const { store, sessionId } = await freshStore();
+  const model = new ScriptedModel([
+    [{ type: "reasoning-delta", text: "Thought." }, { type: "reasoning-signature", signature: "signed" },
+      call("one", "read_file"), done("tool_use")],
+    [text("Answer."), done()], [text("Next."), done()],
+  ]);
+  const options = { store, sessionId, toolContext, routes: [route(model)], systemPrompt: "Static",
+    executor: tools({ read_file: async () => "Contents." }) };
+  await runAgentTurn({ ...options, userMessage: "Read it" });
+  await runAgentTurn({ ...options, userMessage: "Continue" });
+  const round = model.requests[1]!.messages;
+  const followup = model.requests[2]!.messages;
+  expect(round[1]).toMatchObject({ reasoning: "Thought.", reasoningSignature: "signed" });
+  expect(followup.slice(0, round.length)).toEqual(round);
+});
+
 test("replays a migrated tool call alongside a Bun call with inputs and result IDs intact", async () => {
   const { store, sessionId } = await freshStore();
   await store.appendMessage({ sessionId, role: "user", content: "Read two files" });
@@ -333,7 +350,8 @@ describe("runAgentTurn: fallback, compaction, guardrails", () => {
     expect(all.filter((r) => r.compacted === 1).length).toBeGreaterThan(0);
 
     const mainRequest = model.requests[1]!;
-    expect(mainRequest.systemPrompt).toContain("SUMMARY: user asked six old questions.");
+    expect(mainRequest.systemPrompt).toBe("sys");
+    expect(mainRequest.messages[0]?.content).toContain("SUMMARY: user asked six old questions.");
     expect(mainRequest.messages.at(-1)).toEqual({ role: "user", content: "new question" });
     expect(mainRequest.messages.some((m) => String(m.content).startsWith("old question 0"))).toBe(false);
     // The summarizer call is billed to the session too.
@@ -410,8 +428,9 @@ describe("context overflow recovery", () => {
       compaction: { contextWindow: 4_000 } });
     expect(result.status).toBe("completed");
     expect(String(model.requests[0]!.messages[0]!.content).length).toBeLessThanOrEqual(2400);
-    expect(model.requests[1]!.messages).toEqual([{ role: "user", content: "Check the reset date" }]);
-    expect(model.requests[1]!.systemPrompt).toContain("Found the reset path");
+    expect(model.requests[1]!.messages.at(-1)).toEqual({ role: "user", content: "Check the reset date" });
+    expect(model.requests[1]!.systemPrompt).toBe("");
+    expect(model.requests[1]!.messages[0]?.content).toContain("Found the reset path");
     expect((await store.getMessages(sessionId)).find(row => row.tool_call_id === "big")?.content?.length).toBe(1_750_000);
   });
 
@@ -427,8 +446,9 @@ describe("context overflow recovery", () => {
       systemPrompt: "system instructions", userMessage: "What changed after the dry run?" });
     expect(result.status).toBe("completed");
     const retry = fallback.requests.at(-1)!;
-    expect(retry.messages).toEqual([{ role: "user", content: "What changed after the dry run?" }]);
-    expect(retry.systemPrompt).toContain("Earlier task summarized");
+    expect(retry.messages.at(-1)).toEqual({ role: "user", content: "What changed after the dry run?" });
+    expect(retry.systemPrompt).toBe("system instructions");
+    expect(retry.messages[0]?.content).toContain("Earlier task summarized");
   });
 
   test("retries a provider context rejection once with smaller history and never reruns a completed tool", async () => {
@@ -443,7 +463,7 @@ describe("context overflow recovery", () => {
     expect(runs).toBe(1);
     expect(result.text).toBe("Recovered");
     expect(model.requests).toHaveLength(4);
-    expect(model.requests[3]!.messages).toEqual([{ role: "user", content: "find it" }]);
+    expect(model.requests[3]!.messages.at(-1)).toEqual({ role: "user", content: "find it" });
   });
 
 });

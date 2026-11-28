@@ -306,7 +306,7 @@ describe("messaging, groups, media uploads, effort, MCP config, migrator", () =>
     const dir = makeTempDir("img-hydrate-");
     const imgPath = join(dir, "shot.png");
     writeFileSync(imgPath, PNG_1X1);
-    const parts = hydrateUserImages(`look at this\n[Image attached at: ${imgPath}]`);
+    const parts = hydrateUserImages(`look at this\n[Image attached at: ${imgPath}]`, dir);
     expect(Array.isArray(parts)).toBe(true);
     if (Array.isArray(parts)) {
       expect(parts).toHaveLength(2);
@@ -453,4 +453,44 @@ describe("portal PR tools and schema parity", () => {
       await runtime.close();
     }
   });
+});
+
+test("Portal replays the first system prompt and original upload after a restart", async () => {
+  const dir = makeTempDir("immutable-portal-");
+  writeFileSync(join(dir, ".env"), "OPENAI_API_KEY=sk-test\n");
+  writeFileSync(join(dir, "SOUL.md"), "Original profile instructions.");
+  const requests: Array<{ instructions: string; input: unknown[] }> = [];
+  const fetch: FetchLike = async (_url, init) => {
+    requests.push(JSON.parse(String(init?.body)));
+    return new Response([
+      'data: {"type":"response.output_text.delta","delta":"ok"}',
+      'data: {"type":"response.completed","response":{"usage":{"input_tokens":5,"output_tokens":1}}}',
+    ].join("\n\n") + "\n\n", { headers: { "content-type": "text/event-stream" } });
+  };
+  async function start() {
+    const runtime = new NakoRuntime({ rootHome: dir, database: await openDatabase(join(dir, "state.db")) });
+    runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch });
+    return runtime;
+  }
+  let runtime = await start();
+  const message = { platform: "portal", chatId: "existing", provider: "openai", model: "gpt-5.4" };
+  try {
+    await runtime.handleInbound({ ...message, text: "Describe the upload", files: [{ filename: "photo.png", data: PNG_1X1 }] });
+    await runtime.close();
+    writeFileSync(join(dir, "SOUL.md"), "Updated profile instructions.");
+    rmSync(join(dir, "attachments"), { recursive: true });
+    runtime = await start();
+    await runtime.handleInbound({ ...message, text: "Continue", workdir: dir });
+    await runtime.handleInbound({ ...message, chatId: "new", text: "Hello" });
+    expect(requests).toHaveLength(3);
+    const [first, next, fresh] = requests;
+    expect(first!.instructions).toContain("Original profile instructions.");
+    expect(first!.instructions).not.toContain("Current date:");
+    expect(next!.instructions).toBe(first!.instructions);
+    expect(next!.input.slice(0, first!.input.length)).toEqual(first!.input);
+    expect(JSON.stringify(first!.input)).toContain(PNG_1X1.toString("base64"));
+    expect(fresh!.instructions).toContain("Updated profile instructions.");
+  } finally {
+    await runtime.close();
+  }
 });

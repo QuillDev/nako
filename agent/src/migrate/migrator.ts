@@ -264,6 +264,8 @@ type SourceMessage = {
   token_count: number | null;
   finish_reason: string | null;
   reasoning: unknown;
+  reasoning_signature: string | null;
+  prompt_images: string | null;
   compacted: number;
   active: number;
   observed: number;
@@ -285,6 +287,8 @@ function messageSelect(cols: Set<string>): string {
     pick(cols, "token_count", "NULL") + " AS token_count",
     pick(cols, "finish_reason", "NULL") + " AS finish_reason",
     `${reasoning} AS reasoning`,
+    pick(cols, "reasoning_signature", "NULL") + " AS reasoning_signature",
+    pick(cols, "prompt_images", "NULL") + " AS prompt_images",
     `COALESCE(${pick(cols, "compacted", "0")}, 0) AS compacted`,
     `COALESCE(${pick(cols, "active", "1")}, 1) AS active`,
     `COALESCE(${pick(cols, "observed", "0")}, 0) AS observed`,
@@ -382,6 +386,8 @@ async function migrateSessions(
                   token_count: m.token_count,
                   finish_reason: m.finish_reason,
                   reasoning: asText(m.reasoning, postgres),
+                  reasoning_signature: m.reasoning_signature,
+                  prompt_images: m.prompt_images,
                   compacted: Number(m.compacted) || 0,
                   active: Number(m.active),
                   observed: Number(m.observed) || 0,

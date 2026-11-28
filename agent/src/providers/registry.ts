@@ -180,7 +180,7 @@ export class ProviderRegistry {
       case "antigravity": {
         const cred = this.#auth.peek(id);
         if (cred?.kind !== "cli") throw new Error("Antigravity CLI (agy) is not installed");
-        return new AntigravityClient({ id, command: cred.command });
+        return new AntigravityClient({ id, command: cred.command, profileHome: this.#auth.profileHome });
       }
       default: {
         // Any other id is an OpenAI-compatible endpoint; it needs a base URL.

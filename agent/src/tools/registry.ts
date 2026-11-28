@@ -93,19 +93,11 @@ export class ToolRegistry {
 
   /** Tool definitions sent to the model: every eager tool, plus the discovery meta-tools when anything is deferred. */
   specs(): ToolSchemaSpec[] {
-    const eager = this.list({ deferred: false }).map((t) => this.spec(t));
+    const eager = this.list({ deferred: false }).toSorted((a, b) => a.name.localeCompare(b.name)).map((t) => this.spec(t));
     const deferred = this.list({ deferred: true });
     if (deferred.length === 0) return eager;
-    const catalog = deferred
-      .toSorted((a, b) => a.name.localeCompare(b.name))
-      .map((t) => `- ${t.name}: ${firstLine(t.description)}`)
-      .join("\n");
-    const meta = this.#metaTools().map((t) => this.spec(t));
-    meta[0] = {
-      ...meta[0]!,
-      description: `${meta[0]!.description}\n\nDeferred tool catalog (load schemas via tool_describe, invoke via tool_call):\n${catalog}`,
-    };
-    return [...eager, ...meta];
+    // Discover current integrations through tool_search without rewriting its schema.
+    return [...eager, ...this.#metaTools().map(tool => this.spec(tool))];
   }
 
   search(query: string, limit = 5): RegisteredTool[] {

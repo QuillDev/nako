@@ -54,7 +54,7 @@ export type TurnCallbacks = {
   /** The reply so far (the whole text, not a delta). */
   text: (text: string) => void;
   tool: (event: ToolEvent) => void;
-  ask: (request: AskRequest) => Promise<unknown>;
+  ask: (request: AskRequest, signal?: AbortSignal) => Promise<unknown>;
 };
 
 export type TurnOutput = {
@@ -365,7 +365,7 @@ export class NakoRuntime {
             void sink.text?.(text);
           },
           tool: (event) => void sink.tool?.(session, event),
-          ask: (request) => this.#ask(session, request, sink),
+          ask: (request, signal = controller.signal) => this.#ask(session, request, sink, signal),
         },
       );
     } catch (error) {
@@ -448,16 +448,19 @@ export class NakoRuntime {
     return resumed;
   }
 
-  async #ask(session: SessionRow, request: AskRequest, sink: TurnSink): Promise<unknown> {
+  async #ask(session: SessionRow, request: AskRequest, sink: TurnSink, signal: AbortSignal): Promise<unknown> {
     if (!sink.ask) throw new Error("Nobody is here to answer that");
+    signal.throwIfAborted();
     const id = randomUUID().replaceAll("-", "");
     const answered = new Promise<unknown>((resolve, reject) => {
       this.#asks.set(id, { resolve, reject });
     });
+    const cancel = () => this.#asks.get(id)?.reject(signal.reason);
+    signal.addEventListener("abort", cancel, { once: true });
     try {
-      await sink.ask(session, { ...request, id });
-      return await answered;
+      return (await Promise.all([answered, sink.ask(session, { ...request, id })]))[0];
     } finally {
+      signal.removeEventListener("abort", cancel);
       this.#asks.delete(id);
     }
   }

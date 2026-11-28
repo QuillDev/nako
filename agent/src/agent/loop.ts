@@ -3,7 +3,7 @@ import { isContextOverflow, PromptByteLimitError } from "../providers/http.ts";
 import { toolFailure } from "../tools/failure.ts";
 import type { SessionStore } from "../db/sessions.ts";
 import { contextWindowFor, type ModelRoute, streamWithFallback } from "../providers/registry.ts";
-import type { ChatMessage, StreamEvent, ToolCall, ToolContext, ToolSchemaSpec, UsageStats } from "../providers/types.ts";
+import type { AgentToolHost, ChatMessage, StreamEvent, ToolCall, ToolContext, ToolSchemaSpec, UsageStats } from "../providers/types.ts";
 import { compactIfNeeded, rowToMessage, splitHistory, systemWithSummaries } from "./compaction.ts";
 
 export interface ToolExecutor {
@@ -69,6 +69,7 @@ export type RunTurnOptions = {
   /** Appended to the session before the first round; omit to continue from stored history. */
   userMessage?: string;
   tools?: ToolSchemaSpec[];
+  agentHost?: AgentToolHost;
   executor?: ToolExecutor;
   toolContext: Omit<ToolContext, "sessionId" | "signal">;
   steering?: SteeringQueue;
@@ -136,6 +137,8 @@ async function runTool(executor: ToolExecutor | undefined, call: ToolCall, ctx: 
   }
 }
 
+class ProviderTurnPaused extends Error {}
+
 type RoundOutput = {
   text: string;
   reasoning: string;
@@ -158,6 +161,8 @@ class TurnRunner {
   #error: string | undefined;
   /** The round being streamed, kept so an abort can persist what arrived. */
   #partial: RoundOutput | null = null;
+  #providerRanTool = false;
+  readonly #toolPreambles = new Map<string, string>();
 
   constructor(opts: RunTurnOptions) {
     this.#opts = opts;
@@ -192,6 +197,10 @@ class TurnRunner {
     try {
       output = await this.#streamWithContextRecovery();
     } catch (error) {
+      if (error instanceof ProviderTurnPaused) {
+        await this.#injectSteering();
+        return "paused";
+      }
       return this.#streamFailed(error);
     }
     this.#lastText = output.text;
@@ -266,7 +275,7 @@ class TurnRunner {
     try {
       return await this.#stream();
     } catch (error) {
-      if (!isContextOverflow(error) || this.#partial?.text || this.#partial?.calls.length ||
+      if (!isContextOverflow(error) || this.#providerRanTool || this.#partial?.text || this.#partial?.calls.length ||
           this.#opts.signal?.aborted || !(await this.#compact(true, error instanceof PromptByteLimitError ? error.limitBytes : undefined))) throw error;
       this.#opts.signal?.throwIfAborted();
       return this.#stream();
@@ -277,10 +286,12 @@ class TurnRunner {
     const { system, messages } = await this.#history();
     const out: RoundOutput = { text: "", reasoning: "", signature: "", finishReason: "stop", calls: [] };
     this.#partial = out;
+    this.#providerRanTool = false;
     const request = {
       systemPrompt: system,
       messages,
       tools: this.#opts.tools,
+      agentHost: this.#opts.agentHost,
       maxTokens: this.#opts.maxTokens,
       reasoningEffort: this.#opts.reasoningEffort,
       serviceTier: this.#opts.serviceTier,
@@ -297,6 +308,7 @@ class TurnRunner {
       this.#lastRoute = route;
       await this.#onEvent(route, event, out);
     }
+    if (!out.calls.length && !out.text.trim()) throw new Error("The model returned no answer or tool call");
     return out;
   }
 
@@ -316,6 +328,23 @@ class TurnRunner {
       case "tool-call":
         out.calls.push(event.call);
         break;
+      case "provider-tool-start":
+        this.#providerRanTool = true;
+        this.#toolPreambles.set(event.call.id, out.text);
+        out.text = "";
+        this.#callbacks.onToolStart?.(event.call);
+        break;
+      case "provider-tool-end": {
+        const { sessionId, store } = this.#opts;
+        await store.appendMessage({ sessionId, role: "assistant", content: this.#toolPreambles.get(event.call.id) ?? "", toolCalls: JSON.stringify([event.call]), finishReason: "tool_calls" });
+        await store.appendMessage({ sessionId, role: "tool", toolCallId: event.call.id, toolName: event.call.name,
+          content: event.content, finishReason: event.isError ? "tool_error" : null });
+        this.#toolPreambles.delete(event.call.id);
+        this.#callbacks.onToolEnd?.(event.call, event);
+        if (!this.#toolPreambles.size && this.#opts.shouldPause?.()) throw new ProviderTurnPaused();
+
+        break;
+      }
       case "usage":
         addUsage(this.#usage, event.usage);
         await this.#opts.store.recordUsage({ sessionId: this.#opts.sessionId, model: route.model, provider: route.provider, ...event.usage });

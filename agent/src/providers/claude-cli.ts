@@ -1,0 +1,198 @@
+import { type ChildProcessByStdio, spawn } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import type { Readable, Writable } from "node:stream";
+import { createInterface } from "node:readline";
+import { AnthropicStreamDecoder, toAnthropicMessages } from "./anthropic.ts";
+import { ClaudePool, usageWindows } from "./claude-pool.ts";
+import { ProviderHttpError } from "./http.ts";
+import type { AuthLoader, Credential } from "./auth.ts";
+import type { CompletionRequest, ProviderClient, StreamEvent } from "./types.ts";
+
+type Frame = {
+  type: string;
+  event?: { type: string };
+  subtype?: string;
+  error?: string;
+  result?: string;
+  num_turns?: number;
+  is_error?: boolean;
+};
+
+type ClaudeProcess = ChildProcessByStdio<Writable, Readable, null>;
+type History = ReturnType<typeof toAnthropicMessages>;
+
+function loginEnvironment(credential: Credential, maxTokens?: number): NodeJS.ProcessEnv {
+  if (credential.kind !== "oauth") throw new Error("Sign in to a Claude subscription in Providers");
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_EXTRA_BODY", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"]) delete env[key];
+  if (credential.source.startsWith("env:")) env.CLAUDE_CODE_OAUTH_TOKEN = credential.accessToken;
+  else env.CLAUDE_CONFIG_DIR = dirname(credential.source);
+  env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
+  env.CLAUDE_CODE_DISABLE_CLAUDE_MDS = "1";
+  env.ENABLE_TOOL_SEARCH = "false";
+  if (maxTokens !== undefined) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(maxTokens);
+  return env;
+}
+
+async function probeUsage(command: string, account: Credential) {
+  const request = { type: "control_request", request_id: "usage", request: { subtype: "get_usage", skip_behaviors: true } };
+  const proc = Bun.spawn([command, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+    "--strict-mcp-config", "--tools", "", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"],
+    { env: loginEnvironment(account), cwd: tmpdir(), stdin: new Blob([JSON.stringify(request) + "\n"]), stdout: "pipe", stderr: "ignore" });
+  const timer = setTimeout(() => proc.kill("SIGKILL"), 5000);
+  try {
+    const text = await new Response(proc.stdout).text();
+    if (await proc.exited !== 0) return [];
+    for (const line of text.trim().split("\n")) {
+      const row = JSON.parse(line);
+      if (row.type === "control_response" && row.response?.request_id === "usage") {
+        return usageWindows(row.response.response?.rate_limits ?? {});
+      }
+    }
+    return [];
+  } finally { clearTimeout(timer); }
+}
+
+const ACCOUNT_ERRORS: Record<string, number> = { authentication_failed: 401, billing_error: 402, rate_limit: 429 };
+
+function cliArguments(req: CompletionRequest, system: string[], directory: string) {
+  const systemFile = join(directory, "system.md");
+  writeFileSync(systemFile, [req.systemPrompt, ...system].filter(Boolean).join("\n\n"), { mode: 0o600 });
+  const args = ["-p", "--model", req.model, "--system-prompt-file", systemFile, "--input-format", "stream-json",
+    "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--no-session-persistence",
+    "--tools", "", "--disable-slash-commands", "--strict-mcp-config", "--setting-sources", "", "--max-turns", "1", "--permission-mode", "dontAsk"];
+  if (req.tools?.length) {
+    const manifest = join(directory, "tools.json");
+    writeFileSync(manifest, JSON.stringify(req.tools), { mode: 0o600 });
+    args.push("--mcp-config", JSON.stringify({ mcpServers: { nako: {
+      command: process.execPath, args: [join(import.meta.dir, "claude-tools.ts"), manifest],
+    } } }));
+  }
+  if (req.reasoningEffort) args.push("--effort", req.reasoningEffort);
+  return args;
+}
+
+async function replayHistory(messages: History["messages"], stdin: Writable, lines: AsyncIterableIterator<string>) {
+  // An earlier user frame must be acknowledged as history before the next frame is submitted.
+  for (const [index, message] of messages.entries()) {
+    for (const block of message.content) {
+      if (block.type === "tool_use") block.name = `mcp__nako__${block.name}`;
+    }
+    const replay = message.role === "user" && index < messages.length - 1;
+    stdin.write(JSON.stringify({ type: message.role, message, ...(replay ? { shouldQuery: false } : {}) }) + "\n");
+    if (replay) {
+      let frame: Frame;
+      do {
+        const next = await lines.next();
+        if (next.done) throw new Error("Claude Code closed while loading conversation history");
+        frame = JSON.parse(next.value);
+      } while (frame.type !== "result");
+      if (frame.is_error || frame.num_turns !== 0) throw new Error("Claude Code could not restore conversation history");
+    }
+  }
+  stdin.end();
+}
+
+function checkAccountError(frame: Frame) {
+  if (frame.type === "assistant" && frame.error && ACCOUNT_ERRORS[frame.error]) {
+    throw new ProviderHttpError("claude-subscription", ACCOUNT_ERRORS[frame.error]!, frame.error);
+  }
+}
+
+async function* readReply(
+  lines: AsyncIterableIterator<string>, exit: Promise<number | null>, toolNames: Map<string, string>, signal?: AbortSignal,
+): AsyncGenerator<StreamEvent> {
+  const decoder = new AnthropicStreamDecoder("claude-subscription", toolNames);
+  let result: Frame | undefined;
+  let toolRequested = false;
+  let completed = false;
+  for await (const line of lines) {
+    const frame: Frame = JSON.parse(line);
+    checkAccountError(frame);
+    if (frame.type === "result") result = frame;
+    if (frame.type !== "stream_event" || !frame.event) continue;
+    if (frame.event.type === "message_stop") completed = true;
+    for (const event of decoder.handle(JSON.stringify(frame.event))) {
+      if (event.type === "tool-call") toolRequested = true;
+      yield event;
+    }
+  }
+  const code = await exit;
+  signal?.throwIfAborted();
+  const toolBoundary = toolRequested && result?.subtype === "error_max_turns";
+  if (!completed || !result || (!toolBoundary && (code !== 0 || result.is_error || result.subtype !== "success"))) {
+    throw new Error(result?.result || "Claude Code did not complete the request. Check the Claude subscription and CLI.");
+  }
+  yield* decoder.finish();
+}
+
+function stopProcess(child: ClaudeProcess) {
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+  try { process.kill(-child.pid, "SIGKILL"); } catch { /* Already exited. */ }
+}
+
+export class ClaudeCliClient implements ProviderClient {
+  readonly id = "claude-subscription";
+  readonly pool: ClaudePool;
+  constructor(readonly auth: AuthLoader, readonly command = "claude") {
+    this.pool = new ClaudePool(account => probeUsage(command, account));
+  }
+
+  async *stream(req: CompletionRequest): AsyncIterable<StreamEvent> {
+    req.signal?.throwIfAborted();
+    const accounts = this.auth.claudeCredentials();
+    if (!accounts.length) throw new Error("Sign in to a Claude subscription in Providers");
+    const candidates = await this.pool.candidates(accounts, req.model, true);
+    if (!candidates.length) throw new ProviderHttpError(this.id, 429, "All linked Claude accounts are at a limit for this model or temporarily unavailable");
+    for (const account of candidates) {
+      req.signal?.throwIfAborted();
+      let started = false;
+      if (account !== candidates[0]) this.pool.used(account);
+      try {
+        for await (const event of this.streamAccount(req, account)) {
+          started = true;
+          yield event;
+        }
+        return;
+      } catch (error) {
+        if (!(error instanceof ProviderHttpError) || ![401, 402, 429].includes(error.status)) throw error;
+        this.pool.failed(account, req.model, error.status);
+        if (started || req.signal?.aborted || account === candidates.at(-1)) throw error;
+      }
+    }
+  }
+
+  private async *streamAccount(req: CompletionRequest, account: Credential): AsyncIterable<StreamEvent> {
+    const env = loginEnvironment(account, req.maxTokens);
+    const history = toAnthropicMessages(req.messages, false);
+    if (history.messages.at(-1)?.role !== "user") throw new Error("Claude needs a user message or a tool result");
+    const toolNames = new Map((req.tools ?? []).map(tool => [`mcp__nako__${tool.name}`, tool.name]));
+    const directory = mkdtempSync(join(tmpdir(), "nako-claude-"));
+    try {
+      const args = cliArguments(req, history.system, directory);
+      const child = spawn(this.command, args, { env, cwd: directory, detached: true, stdio: ["pipe", "pipe", "ignore"] });
+      const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
+      const exit = new Promise<number | null>((resolve) => {
+        child.once("close", resolve);
+        child.once("error", () => resolve(null));
+      });
+      const stop = () => stopProcess(child);
+      child.stdin.on("error", stop);
+      req.signal?.addEventListener("abort", stop, { once: true });
+      try {
+        req.signal?.throwIfAborted();
+        await replayHistory(history.messages, child.stdin, lines);
+        yield* readReply(lines, exit, toolNames, req.signal);
+      } finally {
+        req.signal?.removeEventListener("abort", stop);
+        stop();
+        await exit;
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }
+}

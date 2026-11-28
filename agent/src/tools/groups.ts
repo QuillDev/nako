@@ -1,0 +1,171 @@
+/**
+ * Portal chat group tools: named, colored sets of portal chats in the sidebar.
+ * Talks to the portal server's loopback HTTP API (`<portalDir>/local-url` + `local-token`).
+ */
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { z } from "zod";
+import { defineTool, type RegisteredTool } from "./registry.ts";
+
+const COLORS = ["blue", "green", "yellow", "orange", "red", "teal", "purple", "grey"] as const;
+const TASK_STATES = ["working", "needs_you", "waiting", "idle", "done"] as const;
+
+export type PortalApiCall = (method: string, path: string, body?: unknown) => Promise<unknown>;
+
+function makePortalCaller(portalDir: string): PortalApiCall {
+  return async (method, path, body) => {
+    const urlPath = join(portalDir, "local-url");
+    const tokenPath = join(portalDir, "local-token");
+    if (!existsSync(urlPath) || !existsSync(tokenPath)) {
+      throw new Error(`Portal loopback API isn't configured (${urlPath} missing)`);
+    }
+    const base = readFileSync(urlPath, "utf8").trim().replace(/\/$/, "");
+    const token = readFileSync(tokenPath, "utf8").trim();
+    const res = await fetch(`${base}${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    if (!res.ok) throw new Error(`Portal API ${method} ${path} failed (${res.status}): ${text.slice(0, 300)}`);
+    return text ? (JSON.parse(text) as unknown) : { ok: true };
+  };
+}
+
+function q(value: string): string {
+  return encodeURIComponent(value);
+}
+
+function resolveSessions(sessions: string[] | undefined, current: string): string[] {
+  const list = sessions && sessions.length > 0 ? sessions : current ? [current] : [];
+  if (list.length === 0) throw new Error("Say which chats (session ids)");
+  return list;
+}
+
+export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall }): RegisteredTool[] {
+  const call = deps.call ?? makePortalCaller(deps.portalDir);
+
+  return [
+    defineTool({
+      name: "group_list",
+      description: "List the chat groups in the portal sidebar with id, name, color, lead_session, goal, counts and chats.",
+      deferred: true,
+      parameters: z.object({}),
+      execute: async (_args, ctx) => ({ groups: await call("GET", "/groups"), this_chat: ctx.sessionId }),
+    }),
+    defineTool({
+      name: "group_overview",
+      description: "Inspect a chat group's live progress: lead chat, child/worker thread states, summaries, and extracted artifacts.",
+      deferred: true,
+      parameters: z.object({ group: z.string().min(1) }),
+      execute: async ({ group }) => call("GET", `/groups/${q(group)}`),
+    }),
+    defineTool({
+      name: "group_create",
+      description: "Create a chat group in the portal sidebar, optionally with a lead_session and shared goal.",
+      deferred: true,
+      parameters: z.object({
+        name: z.string().min(1),
+        color: z.enum(COLORS).optional(),
+        lead_session: z.string().nullable().optional(),
+        goal: z.string().optional(),
+      }),
+      execute: async (args) => call("POST", "/groups", args),
+    }),
+    defineTool({
+      name: "group_update",
+      description: "Rename a chat group, change its color, set/clear its lead_session, or set/clear its shared goal.",
+      deferred: true,
+      parameters: z.object({
+        group: z.string().min(1),
+        name: z.string().optional(),
+        color: z.enum(COLORS).optional(),
+        lead_session: z.string().nullable().optional(),
+        goal: z.string().optional(),
+      }),
+      execute: async ({ group, ...body }) => call("POST", `/groups/${q(group)}`, body),
+    }),
+    defineTool({
+      name: "group_thread_update",
+      description: "Update a portal thread's explicit task_state, short summary, or attached artifact links shown in its group overview.",
+      deferred: true,
+      parameters: z.object({
+        session: z.string().optional(),
+        task_state: z.enum(TASK_STATES).nullable().optional(),
+        summary: z.string().nullable().optional(),
+        links: z
+          .array(
+            z.object({
+              label: z.string(),
+              url: z.string(),
+              kind: z.enum(["pr", "preview", "branch", "link"]).optional(),
+            }),
+          )
+          .optional(),
+      }),
+      execute: async ({ session, ...body }, ctx) => {
+        const id = session || ctx.sessionId;
+        if (!id) throw new Error("Say which chat (session id)");
+        return call("POST", `/sessions/${q(id)}/meta`, body);
+      },
+    }),
+    defineTool({
+      name: "group_delete",
+      description: "Delete a chat group. Its chats stay; they just show ungrouped again.",
+      deferred: true,
+      parameters: z.object({ group: z.string().min(1) }),
+      execute: async ({ group }) => ({
+        deleted: await call("POST", `/groups/${q(group)}/remove`, {}),
+        note: "its chats are kept, just ungrouped",
+      }),
+    }),
+    defineTool({
+      name: "group_add",
+      description: "Put portal chats in a group, moving each out of any group it was in.",
+      deferred: true,
+      parameters: z.object({
+        group: z.string().min(1),
+        sessions: z.array(z.string()).optional(),
+        create: z.boolean().optional(),
+        color: z.enum(COLORS).optional(),
+        lead_session: z.string().nullable().optional(),
+        goal: z.string().optional(),
+      }),
+      execute: async (args, ctx) => {
+        if (args.create) {
+          const known = (await call("GET", "/groups")) as Array<{ id: string; name: string }>;
+          const lower = args.group.toLowerCase();
+          if (!known.some((g) => g.id === args.group || g.name.toLowerCase() === lower)) {
+            await call("POST", "/groups", {
+              name: args.group,
+              ...(args.color ? { color: args.color } : {}),
+              ...(args.goal !== undefined ? { goal: args.goal } : {}),
+              ...(args.lead_session !== undefined ? { lead_session: args.lead_session } : {}),
+            });
+          }
+        }
+        const added = [];
+        for (const s of resolveSessions(args.sessions, ctx.sessionId)) {
+          added.push(await call("POST", `/sessions/${q(s)}/group`, { group: args.group }));
+        }
+        return { added };
+      },
+    }),
+    defineTool({
+      name: "group_remove",
+      description: "Take portal chats out of their group.",
+      deferred: true,
+      parameters: z.object({ sessions: z.array(z.string()).optional() }),
+      execute: async (args, ctx) => {
+        const removed = [];
+        for (const s of resolveSessions(args.sessions, ctx.sessionId)) {
+          removed.push(await call("POST", `/sessions/${q(s)}/group`, { group: null }));
+        }
+        return { removed };
+      },
+    }),
+  ];
+}

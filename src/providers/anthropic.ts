@@ -53,8 +53,8 @@ function wireToolName(name: string, oauth: boolean): string {
 }
 
 function contentBlocks(content: string | ContentPart[]): Block[] {
-  if (typeof content === "string") return content ? [{ type: "text", text: content }] : [];
-  return content.map((part) =>
+  if (typeof content === "string") return content.trim() ? [{ type: "text", text: content }] : [];
+  return content.filter((part) => part.type !== "text" || part.text.trim()).map((part) =>
     part.type === "text"
       ? { type: "text", text: part.text }
       : { type: "image", source: { type: "base64", media_type: part.mimeType, data: part.base64 } },

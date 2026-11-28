@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { compactIfNeeded } from "../src/agent/compaction.ts";
+import { compactIfNeeded, estimateTokens } from "../src/agent/compaction.ts";
 import { runAgentTurn, SteeringQueue, type ToolExecutor } from "../src/agent/loop.ts";
 import { type AppDatabase, openDatabase } from "../src/db/database.ts";
 import { SessionStore } from "../src/db/sessions.ts";
+import { toAnthropicMessages } from "../src/providers/anthropic.ts";
 import { OpenAIChatClient } from "../src/providers/openai.ts";
 import type { ModelRoute } from "../src/providers/registry.ts";
 import type { CompletionRequest, ProviderClient, StreamEvent, ToolCall } from "../src/providers/types.ts";
@@ -61,6 +62,30 @@ function tools(impl: Record<string, (args: Record<string, unknown>, signal?: Abo
     },
   };
 }
+
+test("replays a migrated tool call alongside a Bun call with inputs and result IDs intact", async () => {
+  const { store, sessionId } = await freshStore();
+  await store.appendMessage({ sessionId, role: "user", content: "Read two files" });
+  await store.appendMessage({ sessionId, role: "assistant", content: "  ", toolCalls: JSON.stringify([
+    { id: "old", call_id: "old", type: "function", response_item_id: "item_1", function: { name: "read_file", arguments: '{"path":"a"}' } },
+    { id: "new", name: "read_file", arguments: { path: "b" }, signature: "retain-me" },
+  ]) });
+  for (const id of ["old", "new"]) {
+    await store.appendMessage({ sessionId, role: "tool", toolCallId: id, toolName: "read_file", content: "ok" });
+  }
+  const model = new ScriptedModel([[{ type: "text-delta", text: "Done" }, { type: "done", finishReason: "stop" }]]);
+  const result = await runAgentTurn({ store, sessionId, routes: [route(model)], systemPrompt: "sys", userMessage: "Continue", toolContext });
+  expect(result.status).toBe("completed");
+  const history = model.requests[0]!.messages;
+  expect(estimateTokens(history)).toBeGreaterThan(0);
+  expect(history[1]?.toolCalls?.[1]?.signature).toBe("retain-me");
+  const wire = toAnthropicMessages(history, false).messages;
+  expect(wire[1]?.content).toEqual([
+    { type: "tool_use", id: "old", name: "read_file", input: { path: "a" } },
+    { type: "tool_use", id: "new", name: "read_file", input: { path: "b" } },
+  ]);
+  expect(wire[2]?.content.slice(0, 2).map(block => block.tool_use_id)).toEqual(["old", "new"]);
+});
 
 describe("runAgentTurn: tools, steering, cancellation", () => {
   test("runs several tool rounds, executes one round's calls in parallel, and records messages and usage", async () => {

@@ -1,10 +1,11 @@
 /** Token estimates, session-history conversion, and summarizing older turns when the context fills up. */
 import { existsSync, readFileSync } from "node:fs";
 import type { SessionStore } from "../db/sessions.ts";
+import { storedToolCalls } from "../db/tool-calls.ts";
 import type { MessageRow } from "../db/schemas.ts";
 import { messageText } from "../providers/http.ts";
 import { type ModelRoute, streamWithFallback } from "../providers/registry.ts";
-import type { ChatMessage, ContentPart, ToolCall, UsageStats } from "../providers/types.ts";
+import type { ChatMessage, ContentPart, UsageStats } from "../providers/types.ts";
 import { sniffImageType } from "../tools/vision.ts";
 
 export const COMPACTION_FINISH_REASON = "compaction";
@@ -29,16 +30,6 @@ export function isSummaryRow(row: MessageRow): boolean {
 
 export function summaryText(row: MessageRow): string {
   return (row.content ?? "").replace(SUMMARY_PREFIX, "");
-}
-
-function parseToolCalls(raw: string | null): ToolCall[] | undefined {
-  if (!raw) return undefined;
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) && parsed.length > 0 ? (parsed as ToolCall[]) : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 export function hydrateUserImages(text: string): string | ContentPart[] {
@@ -69,8 +60,8 @@ export function rowToMessage(row: MessageRow, options?: { inlineImages?: boolean
   const raw = row.content ?? "";
   const content = role === "user" && options?.inlineImages ? hydrateUserImages(raw) : raw;
   const msg: ChatMessage = { role, content };
-  const calls = parseToolCalls(row.tool_calls);
-  if (calls) msg.toolCalls = calls;
+  const calls = storedToolCalls(row.tool_calls).filter(call => call.name);
+  if (calls.length) msg.toolCalls = calls;
   if (row.tool_call_id) msg.toolCallId = row.tool_call_id;
   if (row.tool_name) msg.toolName = row.tool_name;
   if (row.reasoning) msg.reasoning = row.reasoning;

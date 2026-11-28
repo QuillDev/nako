@@ -19,6 +19,7 @@ import { type BuiltinTools, createBuiltinTools } from "../tools/index.ts";
 import type { SendMessageFn } from "../tools/messaging.ts";
 import { compactIfNeeded, splitHistory } from "./compaction.ts";
 import { runAgentTurn } from "./loop.ts";
+import { slackSilenceHint } from "../transports/slack-silence.ts";
 import { buildSystemPrompt } from "./prompt.ts";
 
 const BUILTIN_COMMANDS: CommandInfo[] = [
@@ -533,7 +534,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         userName: request.session.display_name ?? undefined,
         sessionId: request.session.id,
       },
-      extra,
+      extra: request.session.source === "slack" ? slackSilenceHint : extra,
     });
   }
 

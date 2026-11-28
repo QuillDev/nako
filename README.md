@@ -19,3 +19,9 @@ Before switching installs: prove passkey and session continuity, send/stream/rec
 ### Rehearsing existing-passkey sign-in
 
 `bun portal/server/main.ts <sandbox-server.json> <free-port>` starts the Bun login service on loopback, against an already initialized **sandbox** Portal database. Behind a sandbox proxy, send only `POST /api/login/options` and `POST /api/login/finish` to this process, keeping the same external origin. Everything else (registration, app handoff, logout, chat and sockets) still goes to the existing Portal server. No deployment changes are automatic. To switch back, route both login endpoints back together; a pending sign-in needs to be retried, but issued cookies remain valid.
+
+### Native text chat (sandbox only)
+
+`bun portal/server/chat-main.ts <sandbox-server.json> <free-port> <new-link-directory>` serves existing-passkey login and authenticated text chat together. Start the sandbox Bun agent with `--portal-dir <new-link-directory>`; the agent link is a separate private listener, not a public proxy target. No Python process participates in this path. Use a disposable initialized Portal DB, and don't repoint a live agent.
+
+This is not a replacement for the full public Portal yet. It supports listing, opening, creating and sending text chats, live reply edits, and reconnecting mid-turn. Files, interactive requests, notifications, full sidebar state, settings, mesh, offline reads and native update delivery are not served here. The normal start and release commands still use the existing server.

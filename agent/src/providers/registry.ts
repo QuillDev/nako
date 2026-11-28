@@ -1,5 +1,5 @@
 /** Provider catalog, status for Portal, client construction, and the primary → fallback route chain. */
-import { ClaudeCliClient } from "./claude-cli.ts";
+import { type ClaudeAccountStore, ClaudeCliClient } from "./claude-cli.ts";
 import type { AppConfig } from "../config/index.ts";
 import { AnthropicClient, type CredentialSource } from "./anthropic.ts";
 import type { AuthLoader, Credential } from "./auth.ts";
@@ -91,6 +91,7 @@ export type ModelRoute = { provider: string; model: string; client: ProviderClie
 
 export type RegistryOptions = {
   auth: AuthLoader;
+  claudeAccountStore?: ClaudeAccountStore;
   config?: AppConfig;
   fetch?: FetchLike;
   /** Per-provider base URL overrides (tests, proxies). */
@@ -110,7 +111,7 @@ export class ProviderRegistry {
 
   constructor(options: RegistryOptions) {
     this.#auth = options.auth;
-    this.claude = new ClaudeCliClient(options.auth);
+    this.claude = new ClaudeCliClient(options.auth, "claude", options.claudeAccountStore);
     this.#config = options.config ?? {};
     this.#fetch = options.fetch;
     this.#baseUrls = options.baseUrls ?? {};

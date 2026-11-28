@@ -356,6 +356,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     });
     const registry = new ProviderRegistry({
       auth,
+      claudeAccountStore: this.#runtime.store,
       config,
       fetch: this.#options.fetch,
       baseUrls: this.#options.baseUrls,

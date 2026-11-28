@@ -1,3 +1,4 @@
+import type { SessionStore } from "../db/sessions.ts";
 import { createHash } from "node:crypto";
 import { type ChildProcessByStdio, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -148,23 +149,38 @@ function stopProcess(child: ClaudeProcess) {
   try { process.kill(-child.pid, "SIGKILL"); } catch { /* Already exited. */ }
 }
 
+export type ClaudeAccountStore = Pick<SessionStore, "getKv" | "claimClaudeAccount">;
+
 export class ClaudeCliClient implements ProviderClient {
   readonly id = "claude-subscription";
   readonly pool: ClaudePool;
-  constructor(readonly auth: AuthLoader, readonly command = "claude") {
+  constructor(readonly auth: AuthLoader, readonly command = "claude", private readonly accounts?: ClaudeAccountStore) {
     this.pool = new ClaudePool(account => probeUsage(command, account));
+  }
+
+  private async pickAccount(available: Credential[], model: string, key?: string): Promise<Credential | undefined> {
+    const saved = key && this.accounts ? await this.accounts.getKv(key) : null;
+    const pinned = available.find(account => account.source === saved);
+    if (pinned && (await this.pool.candidates([pinned], model, true)).length) return pinned;
+
+    const eligible = await this.pool.candidates(available, model, true);
+    const first = eligible[0];
+    if (!first || !key || !this.accounts) return first;
+    const source = await this.accounts.claimClaudeAccount(key, first.source, eligible.map(account => account.source));
+    return eligible.find(account => account.source === source);
   }
 
   async *stream(req: CompletionRequest): AsyncIterable<StreamEvent> {
     req.signal?.throwIfAborted();
-    const accounts = this.auth.claudeCredentials();
-    if (!accounts.length) throw new Error("Sign in to a Claude subscription in Providers");
-    const candidates = await this.pool.candidates(accounts, req.model, true);
-    if (!candidates.length) throw new ProviderHttpError(this.id, 429, "All linked Claude accounts are at a limit for this model or temporarily unavailable");
-    for (const account of candidates) {
+    let available = this.auth.claudeCredentials();
+    if (!available.length) throw new Error("Sign in to a Claude subscription in Providers");
+    const key = req.sessionId && `claude_account:${JSON.stringify([this.auth.profileHome, req.sessionId])}`;
+    let lastError: ProviderHttpError | undefined;
+    while (available.length) {
+      const account = await this.pickAccount(available, req.model, key);
+      if (!account) break;
       req.signal?.throwIfAborted();
       let started = false;
-      if (account !== candidates[0]) this.pool.used(account);
       try {
         for await (const event of this.streamAccount(req, account)) {
           started = true;
@@ -174,9 +190,12 @@ export class ClaudeCliClient implements ProviderClient {
       } catch (error) {
         if (!(error instanceof ProviderHttpError) || ![401, 402, 429].includes(error.status)) throw error;
         this.pool.failed(account, req.model, error.status);
-        if (started || req.signal?.aborted || account === candidates.at(-1)) throw error;
+        if (started || req.signal?.aborted) throw error;
+        lastError = error;
+        available = available.filter(candidate => candidate.source !== account.source);
       }
     }
+    throw lastError ?? new ProviderHttpError(this.id, 429, "All linked Claude accounts are at a limit for this model or temporarily unavailable");
   }
 
   private async *streamAccount(req: CompletionRequest, account: Credential): AsyncIterable<StreamEvent> {

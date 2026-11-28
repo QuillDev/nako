@@ -3,6 +3,8 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AnthropicClient } from "../src/providers/anthropic.ts";
+import { openDatabase } from "../src/db/database.ts";
+import { SessionStore } from "../src/db/sessions.ts";
 import { ClaudePool, usageWindows } from "../src/providers/claude-pool.ts";
 import { ClaudeCliClient } from "../src/providers/claude-cli.ts";
 import { AuthLoader } from "../src/providers/auth.ts";
@@ -115,6 +117,70 @@ test("routes by remaining model-specific quota, rotates equal accounts, and retr
   expect((await pool.candidates(accounts, opus)).map(a => a.source)).toEqual(["B", "D"]);
   now += 60_001;
   expect((await pool.candidates(accounts, opus)).map(a => a.source)).toEqual(["A", "B", "D"]);
+});
+
+test("Claude chats keep an eligible login across turns and gateway replacements, and stay on their failover login", async () => {
+  const home = tempDir("nako-claude-routing-");
+  for (const login of ["A", "B"]) {
+    const dir = join(home, "claude-logins", login);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "fixture" } }));
+  }
+  const command = join(home, "claude");
+  writeFileSync(command, `#!/usr/bin/env bun
+const fs = require("node:fs");
+const dir = process.env.CLAUDE_CONFIG_DIR;
+const login = require("node:path").basename(dir);
+const { used, error } = JSON.parse(fs.readFileSync(dir + "/state.json"));
+const input = await Bun.stdin.text();
+if (JSON.parse(input).type === "control_request") {
+  console.log(JSON.stringify({type:"control_response",response:{request_id:"usage",response:{rate_limits:{five_hour:{utilization:used}}}}}));
+} else {
+  fs.appendFileSync(${JSON.stringify(join(home, "attempts"))}, login);
+  if (error === "partial") console.log(JSON.stringify({type:"stream_event",event:{type:"content_block_delta",index:0,delta:{type:"text_delta",text:"partial"}}}));
+  if (error) console.log(JSON.stringify({type:"assistant",error:"rate_limit"}));
+  else {
+    console.log(JSON.stringify({type:"stream_event",event:{type:"message_stop"}}));
+    console.log(JSON.stringify({type:"result",subtype:"success"}));
+  }
+}
+`, { mode: 0o700 });
+  const state = (login: string, used: number, error: boolean | "partial" = false) =>
+    writeFileSync(join(home, "claude-logins", login, "state.json"), JSON.stringify({ used, error }));
+  const db = await openDatabase(":memory:");
+  try {
+    const store = new SessionStore(db);
+    const makeClient = () => new ClaudeCliClient(new AuthLoader({ profileHome: home, env: {} }), command, store);
+    let client = makeClient();
+    const send = async (sessionId: string) => {
+      writeFileSync(join(home, "attempts"), "");
+      await collect(client.stream({ sessionId, model: "claude-opus-5-5", messages: [{ role: "user", content: "test" }] }));
+      return readFileSync(join(home, "attempts"), "utf8");
+    };
+    state("A", 10); state("B", 70);
+    expect(await send("one")).toBe("A");
+    state("A", 99); state("B", 1);
+    client = makeClient();
+    expect(await send("one")).toBe("A");
+    expect(await send("two")).toBe("B");
+    state("A", 99, true);
+    expect(await send("one")).toBe("AB");
+    state("A", 0); state("B", 90);
+    client = makeClient();
+    expect(await send("one")).toBe("B");
+    state("B", 100);
+    client.pool.invalidate();
+    expect(await send("one")).toBe("A");
+    state("A", 50, "partial");
+    state("B", 80);
+    client.pool.invalidate();
+    await expect(send("one")).rejects.toThrow("rate_limit");
+    expect(readFileSync(join(home, "attempts"), "utf8")).toBe("A");
+    rmSync(join(home, "claude-logins", "A"), { recursive: true });
+    expect(await send("one")).toBe("B");
+  } finally {
+    await db.close();
+  }
 });
 
 test("Claude subscription chats use the selected CLI login, replay history and return Nako tool calls", async () => {

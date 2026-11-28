@@ -789,11 +789,12 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     return speed === "fast" ? "priority" : speed;
   }
 
-  model(profile: string): Promise<unknown> {
+  async model(profile: string): Promise<unknown> {
     const ctx = this.#getContext(profile);
     const cur = this.#defaultModelOf(ctx);
     const effort = typeof ctx.config.model?.reasoning_effort === "string" ? ctx.config.model.reasoning_effort : "";
-    return Promise.resolve({ ...cur, ...(effort ? { effort } : {}), speed: this.#profileSpeed(ctx), ...optionsFor(cur.provider, cur.model) });
+    return { ...cur, ...(effort ? { effort } : {}), speed: this.#profileSpeed(ctx), ...optionsFor(cur.provider, cur.model),
+      cacheRates6h: await this.#runtime.store.portalCacheRates(profile) };
   }
 
   modelOptions(_profile: string, provider: string, model: string): Promise<unknown> {
@@ -826,6 +827,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       provider,
       model,
       ...(effort ? { effort } : {}),
+      cacheRates6h: await this.#runtime.store.portalCacheRates(profile),
       overridden: Boolean(session.model || session.provider || savedEffort),
       speed: await this.#sessionSpeed(ctx, sessionId),
       ...optionsFor(provider, model),

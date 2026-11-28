@@ -189,7 +189,7 @@ function chatUsage(u: Json): UsageStats {
   return {
     inputTokens: num(u.prompt_tokens),
     outputTokens: num(u.completion_tokens),
-    cacheReadTokens: num(promptDetails.cached_tokens),
+    cacheReadTokens: typeof promptDetails.cached_tokens === "number" ? promptDetails.cached_tokens : undefined,
     reasoningTokens: num(completionDetails.reasoning_tokens),
   };
 }
@@ -367,7 +367,7 @@ class ResponsesStreamDecoder {
     this.#usage = {
       inputTokens: num(u.input_tokens),
       outputTokens: num(u.output_tokens),
-      cacheReadTokens: num(inDetails.cached_tokens),
+      cacheReadTokens: typeof inDetails.cached_tokens === "number" ? inDetails.cached_tokens : undefined,
       reasoningTokens: num(outDetails.reasoning_tokens),
     };
     return out;

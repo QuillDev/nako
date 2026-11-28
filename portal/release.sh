@@ -9,7 +9,7 @@
 # It builds a fresh checkout of origin/main in a temporary worktree, so the clone you run it
 # from can be on any branch, dirty or not. See desktop/release.sh and android/release.sh for
 # what each build needs. To run the newest copy of this script without checking it out:
-#   git fetch origin main && RELEASE_REPO=$PWD bash <(git show origin/main:release.sh)
+#   git fetch origin main && RELEASE_REPO=$PWD bash <(git show origin/main:portal/release.sh)
 set -euo pipefail
 
 what=${1:-all}
@@ -35,12 +35,18 @@ trap 'git worktree remove --force "$tree"' EXIT
 echo "releasing $(git -C "$tree" log -1 --format='%h %s')"
 
 # One patch version past the highest published version, across every API page.
+# Floors continue past the final releases published from archived QuillDev/nako-portal.
 next() {
-  local last
+  local last floor
+  case $1 in
+    desktop) floor=0.3.17 ;;
+    android) floor=0.2.21 ;;
+    *) floor=0.0.0 ;;
+  esac
   last=$(gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[] | select(.draft | not) | .tag_name' |
     sed -nE "s/^$1-v([0-9]+\.[0-9]+\.[0-9]+)$/\1/p" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n1) || return
   local major minor patch
-  IFS=. read -r major minor patch <<<"${last:-0.0.0}"
+  IFS=. read -r major minor patch <<<"${last:-$floor}"
   echo "$major.$minor.$((10#$patch + 1))"
 }
 
@@ -48,6 +54,6 @@ for app in desktop android; do
   if [ "$what" = all ] || [ "$what" = "$app" ]; then
     v=${version:-$(next "$app")}
     echo "== $app $v"
-    "$tree/$app/release.sh" "$v"
+    "$tree/portal/$app/release.sh" "$v"
   fi
 done

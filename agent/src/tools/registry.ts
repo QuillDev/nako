@@ -101,7 +101,7 @@ export class ToolRegistry {
   }
 
   search(query: string, limit = 5): RegisteredTool[] {
-    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const words = query.toLowerCase().replaceAll(/[_-]+/g, " ").split(/\s+/).filter(Boolean);
     if (words.length === 0) return [];
     const scored: Array<{ tool: RegisteredTool; score: number }> = [];
     for (const tool of this.list({ deferred: true })) {

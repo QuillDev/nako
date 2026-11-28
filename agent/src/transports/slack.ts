@@ -59,6 +59,18 @@ export type SlackOptions = {
   apiUrl?: string;
 };
 
+/**
+ * Slack only pings a raw `<@U…>`. Models also write "@Name (U…)", a bare "@U…", or keep the
+ * "(Name)" our inbound lines put after a tag; turn all of those into the bare tag.
+ */
+export function slackMentions(text: string, names: ReadonlyMap<string, string>): string {
+  return text
+    .replace(/@?[\w.-]+ \((?:<@)?([UW][A-Z0-9]{8,})>?\)/g, "<@$1>")
+    .replace(/(?<!<)@([UW][A-Z0-9]{8,})\b/g, "<@$1>")
+    .replace(/<@([UW][A-Z0-9]{8,})> \(@?([^()\n]+)\)/g, (tag, id: string, name: string) =>
+      names.get(id)?.toLowerCase() === name.trim().toLowerCase() ? `<@${id}>` : tag);
+}
+
 /** The chat a Slack message belongs to: the DM itself, or the channel thread it sits in. */
 export function slackChatId(event: Pick<SlackMessage, "channel" | "channel_type" | "ts" | "thread_ts">): string {
   if (event.channel_type === "im") return event.channel;
@@ -139,7 +151,7 @@ export class SlackTransport {
     const { text, media } = extractMediaLines(rawText);
     const ids: string[] = [];
     if (text) {
-      for (const chunk of chunkText(text, SLACK_LIMIT)) {
+      for (const chunk of chunkText(slackMentions(text, this.#names), SLACK_LIMIT)) {
         const sent = await this.#call("chat.postMessage", { channel, text: chunk, ...(threadTs ? { thread_ts: threadTs } : {}) });
         ids.push(String(sent.ts));
       }

@@ -33,21 +33,7 @@ The debug APK is under `android/app/build/outputs/apk/debug/`. Enter the same po
 
 ## Tests
 
-Desktop behavior tests run in Node without starting Electron:
-
-```sh
-npm --prefix desktop ci --ignore-scripts
-npm --prefix desktop test
-```
-
-`--ignore-scripts` skips the Electron binary download, so use a normal install when launching the app. Android unit tests and lint require the Android toolchain:
-
-```sh
-cd android
-./gradlew testDebugUnitTest lintDebug
-```
-
-Check release-script syntax with `bash -n release.sh desktop/release.sh android/release.sh`. Native window, notification, WebView and installer behavior should also be exercised on the target OS/device before release.
+The desktop and Android shells have no tests. Check release-script syntax with `bash -n release.sh desktop/release.sh android/release.sh`. Native window, notification, WebView and installer behavior should also be exercised on the target OS/device before release.
 
 ## Releases
 

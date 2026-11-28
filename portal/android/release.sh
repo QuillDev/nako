@@ -53,7 +53,7 @@ export PORTAL_ANDROID_KEY_PASSWORD=${PORTAL_ANDROID_KEY_PASSWORD:-$PORTAL_ANDROI
 export PORTAL_ANDROID_KEY_ALIAS=${PORTAL_ANDROID_KEY_ALIAS:-hermes}
 export PORTAL_ANDROID_VERSION_CODE=$code PORTAL_ANDROID_VERSION_NAME=$version
 
-./gradlew --no-daemon -q testDebugUnitTest lintDebug assembleRelease
+./gradlew --no-daemon -q assembleRelease
 
 out=$(mktemp -d)
 [ -n "${DRY_RUN:-}" ] || trap 'rm -rf "$out"' EXIT

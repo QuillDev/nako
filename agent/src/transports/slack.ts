@@ -25,6 +25,7 @@ const MessageEventSchema = z.looseObject({
   text: z.string().default(""),
   ts: z.string(),
   thread_ts: z.string().optional(),
+  parent_user_id: z.string().optional(),
   channel_type: z.string().optional(),
   bot_id: z.string().optional(),
   subtype: z.string().optional(),
@@ -205,19 +206,34 @@ export class SlackTransport {
     return true;
   }
 
-  /** Whether this event is a person's new message the bot should answer. */
-  async #accepts(event: SlackMessage): Promise<boolean> {
+  #replyKey(channel: string, ts: string): string {
+    return `slack-reply:${this.#options.profile ?? this.runtime.profile}:${channel}:${ts}`;
+  }
+
+  #newUserMessage(event: SlackMessage): boolean {
     if (event.type !== "message" && event.type !== "app_mention") return false;
     if (event.bot_id || !event.user || event.user === this.#botUserId) return false;
     if (event.subtype && event.subtype !== "file_share" && event.subtype !== "thread_broadcast") return false;
     if (!this.#firstTime(`${event.channel}:${event.ts}`)) return false;
     const allowed = this.#options.allowedUsers ?? [];
     if (allowed.length > 0 && !allowed.includes(event.user)) return false;
-    if (event.channel_type === "im" || !(this.#options.requireMention ?? true)) return true;
-    if (this.#botUserId && event.text.includes(`<@${this.#botUserId}>`)) return true;
-    // In a thread the bot already answers in, no mention is needed.
+    return true;
+  }
+
+  /** Accept only addressed conversations, and continue the original chat under a bot reply. */
+  async #chatFor(event: SlackMessage): Promise<string | null> {
+    if (!this.#newUserMessage(event)) return null;
+    const chat = slackChatId(event);
+    if (event.channel_type === "im") return chat;
+    if (event.thread_ts) {
+      const original = await this.runtime.store.getKv(this.#replyKey(event.channel, event.thread_ts));
+      if (original) return original;
+      // Slack identifies the parent author even for replies posted before this mapping existed.
+      if (this.#botUserId && event.parent_user_id === this.#botUserId) return chat;
+    }
+    if (!(this.#options.requireMention ?? true) || (this.#botUserId && event.text.includes(`<@${this.#botUserId}>`))) return chat;
     const profile = this.#options.profile ?? this.runtime.profile;
-    return !!event.thread_ts && (await this.runtime.findChat("slack", slackChatId(event), profile)) !== null;
+    return event.thread_ts && await this.runtime.findChat("slack", chat, profile) ? chat : null;
   }
 
   async #download(files: SlackMessage["files"]) {
@@ -232,7 +248,8 @@ export class SlackTransport {
   }
 
   async #onMessage(event: SlackMessage): Promise<void> {
-    if (!(await this.#accepts(event))) return;
+    const chatId = await this.#chatFor(event);
+    if (!chatId) return;
     const text = (this.#botUserId ? event.text.replaceAll(`<@${this.#botUserId}>`, "") : event.text).trim();
     const files = await this.#download(event.files);
     if (!text && files.length === 0) return;
@@ -242,7 +259,7 @@ export class SlackTransport {
       await this.runtime.handleInbound(
         {
           platform: "slack",
-          chatId: slackChatId(event),
+          chatId,
           text,
           files,
           profile: this.#options.profile,
@@ -250,7 +267,7 @@ export class SlackTransport {
           replyThread: threadTs,
           chatType: isDm ? "dm" : "thread",
         },
-        this.#sink(event.channel, threadTs),
+        this.#sink(event.channel, threadTs, chatId),
       );
     } catch (error) {
       console.error("slack: handling a message failed", error);
@@ -260,11 +277,18 @@ export class SlackTransport {
   /** Older paused turns stored no reply destination; keep their original routing. */
   resumeSink(chatId: string, replyThread?: string | null): TurnSink {
     const [channel, legacyThread] = chatId.split(":");
-    return this.#sink(channel!, replyThread === undefined ? legacyThread ?? null : replyThread);
+    return this.#sink(channel!, replyThread === undefined ? legacyThread ?? null : replyThread, chatId);
   }
 
   /** Streams a turn into one message that's updated as it grows, then splits the final reply. */
-  #sink(channel: string, threadTs: string | null): TurnSink {
+  #sink(channel: string, threadTs: string | null, chatId: string): TurnSink {
+    const postReply = async (text: string) => {
+      const ids = await this.post(channel, text, threadTs);
+      if (!threadTs && chatId !== channel) {
+        for (const id of ids) await this.runtime.store.setKv(this.#replyKey(channel, id), chatId);
+      }
+      return ids[0] ?? null;
+    };
     let ts: string | null = null;
     let lastEdit = 0;
     let pending: Promise<unknown> = Promise.resolve();
@@ -278,7 +302,7 @@ export class SlackTransport {
         lastEdit = Date.now();
         void queue(async () => {
           if (ts) await this.update(channel, ts, text);
-          else ts = (await this.post(channel, text, threadTs))[0] ?? null;
+          else ts = await postReply(text);
         });
       },
       finished: (_session, result) =>
@@ -286,8 +310,8 @@ export class SlackTransport {
           if (!result.text) return;
           const [first, ...rest] = chunkText(result.text, SLACK_LIMIT);
           if (ts) await this.update(channel, ts, first!);
-          else ts = (await this.post(channel, first!, threadTs))[0] ?? null;
-          for (const chunk of rest) await this.post(channel, chunk, threadTs);
+          else ts = await postReply(first!);
+          for (const chunk of rest) await postReply(chunk);
         }),
     };
   }

@@ -34,9 +34,9 @@ test("Slack replies in place, including threaded DMs, and ignores redelivery aft
     },
   });
   const slack = new SlackTransport(runtime, { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
-  function send(id: string, channel: string, ts: string, thread?: string) {
+  function send(id: string, channel: string, ts: string, thread?: string, text = `<@UBOT> ${ts}`, parent?: string) {
     sockets.at(-1)!.send(JSON.stringify({ type: "events_api", envelope_id: id, payload: { event: {
-      type: "message", user: "UHUMAN", channel, channel_type: channel === "D1" ? "im" : "channel", text: `<@UBOT> ${ts}`, ts, thread_ts: thread,
+      type: "message", user: "UHUMAN", channel, channel_type: channel === "D1" ? "im" : "channel", text, ts, thread_ts: thread, parent_user_id: parent,
     } } }));
   }
   try {
@@ -46,10 +46,17 @@ test("Slack replies in place, including threaded DMs, and ignores redelivery aft
     send("retry", "C1", "1.0"); send("b", "C1", "2.0", "1.0"); await until(() => posts.length >= 2);
     send("c", "D1", "3.0"); await until(() => posts.length >= 3);
     send("d", "D1", "4.0", "3.0"); await until(() => posts.length >= 4);
+    send("other", "C2", "5.0", "1", "unrelated", "UOTHER");
+    send("under-reply", "C1", "6.0", "1", "follow-up"); await until(() => posts.length >= 5);
+    const original = await runtime.findChat("slack", "C1:1.0", "default");
+    expect((await runtime.store.getMessages(original!.id)).filter(r => r.role === "user").map(r => r.content)).toEqual(["1.0", "2.0", "follow-up"]);
+    send("older-reply", "C1", "7.0", "old-parent", "old thread", "UBOT"); await until(() => posts.length >= 6);
     expect(seen.has("retry")).toBe(true);
     expect(posts).toEqual([
       {channel: "C1", text: "answer: 1.0"}, {channel: "C1", thread_ts: "1.0", text: "answer: 2.0"},
       {channel: "D1", text: "answer: 3.0"}, {channel: "D1", thread_ts: "3.0", text: "answer: 4.0"},
+      {channel: "C1", thread_ts: "1", text: "answer: follow-up"},
+      {channel: "C1", thread_ts: "old-parent", text: "answer: old thread"},
     ]);
   } finally { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
 });

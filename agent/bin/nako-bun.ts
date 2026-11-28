@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { createAgentFacade } from "../src/agent/facade.ts";
-import { readBuildInfo } from "../src/build-info.ts";
+import { nextServiceRelease, readBuildInfo } from "../src/build-info.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -27,7 +27,7 @@ import { type AgentRuntimeFacade, NakoRuntime } from "../src/runtime.ts";
 import { createApi } from "../src/server/api.ts";
 import { SkillsStore } from "../src/skills/store.ts";
 import { DiscordTransport, type DiscordSession } from "../src/transports/discord.ts";
-import { type HubCall, PortalLink } from "../src/transports/portal-link.ts";
+import { type BackendMethod, type HubCall, PortalLink } from "../src/transports/portal-link.ts";
 import { SlackTransport } from "../src/transports/slack.ts";
 import { SecretsVault } from "../src/vault/vault.ts";
 
@@ -293,23 +293,6 @@ async function serve(argv: string[]): Promise<void> {
   });
   runtime.facade = readProcessesFromOwner(facade, (session) => handover.ownerOf(session));
 
-  const { portal, discord, slack } = makeTransports(runtime, {
-    values, env, profile, profileHome, portalDir, deliverers,
-    gatewayState: () => handover.state(), handoff: () => handover.handoff(directory),
-  });
-
-  if (!values["no-cron"]) for (const prof of runtime.profiles()) schedulers.set(prof, makeScheduler(prof));
-
-  const apiApp = createApi(runtime, {
-    token: ensureApiToken(root),
-    status: {
-      portal: () => portal?.connected ?? false,
-      discord: () => discord !== null,
-      slack: () => slack !== null,
-      cronJobs: () => [...schedulers.values()].reduce((sum, s) => sum + s.listJobs().length, 0),
-    },
-  });
-
   // Network ingress and the cron clock belong to the newest Nako of a handover chain only.
   let unlock: (() => void) | null = null;
   let listening = false;
@@ -339,13 +322,13 @@ async function serve(argv: string[]): Promise<void> {
       console.log(`portal: dialing ${new URL(portal.target()!.url).origin}`);
     }
   };
-  const dropIngress = async (hub: (method: string, args: unknown[]) => Promise<unknown>) => {
+  const dropIngress = async (relay: NonNullable<PortalLink["relay"]>) => {
     for (const scheduler of schedulers.values()) scheduler.stop();
     if (listening) await apiApp.stop();
     listening = false;
     slack?.stop();
     const session = discord?.suspend() ?? null;
-    portal?.relayTo((method, args) => hub(method, args));
+    portal?.relayTo(relay);
     unlock?.();
     unlock = null;
     console.log("handover: the new release took over; finishing the turns still running here");
@@ -361,7 +344,29 @@ async function serve(argv: string[]): Promise<void> {
     changed: (state) => portal?.gatewayChanged(state),
     stop: (code) => void shutdown(code),
   });
+  const { portal, discord, slack } = makeTransports(runtime, {
+    values, env, profile, profileHome, portalDir, deliverers,
+    gatewayState: () => handover.state(), handoff: () => handover.handoff(directory, true),
+  });
+
+  if (!values["no-cron"]) for (const prof of runtime.profiles()) schedulers.set(prof, makeScheduler(prof));
+
+  const apiApp = createApi(runtime, {
+    token: ensureApiToken(root),
+    status: {
+      portal: () => portal?.connected ?? false,
+      discord: () => discord !== null,
+      slack: () => slack !== null,
+      cronJobs: () => [...schedulers.values()].reduce((sum, s) => sum + s.listJobs().length, 0),
+    },
+  });
+
   const control = await serveControl(root, (dir) => handover.handoff(dir), {
+    // Portal calls an older Nako still received; this one answers them.
+    backend: (method: BackendMethod, args: unknown[]) => {
+      if (!portal) throw new Error("Portal isn't connected");
+      return (portal.methods()[method] as (...a: unknown[]) => unknown)(...args);
+    },
     ...handover.methods(),
     // A retiring Nako's Portal calls, sent through this one's link.
     hub: async (method: HubCall, args: unknown[]) => {
@@ -389,6 +394,7 @@ async function serve(argv: string[]): Promise<void> {
   shutdown = async (code: number) => {
     if (stopping) return forceStop(runtime);
     stopping = true;
+    if (portal && !handover.retired) portal.queueRelease(nextServiceRelease());
     for (const scheduler of schedulers.values()) scheduler.stop();
     console.log("shutdown: waiting for running turns to finish their tool calls");
     const [{ paused, forced }] = await Promise.all([runtime.drain(drainMs), handover.stopRetiring()]);

@@ -19,6 +19,7 @@ export type Thread = { id: string; title: string; platform: string; profile: str
 export type Retiring = { instance: string; version: string; endpoint: Endpoint; threads: Thread[]; cron: string[] };
 export type GatewayState = BuildInfo & { instance: string; retiring: { instance: string; version: string; threads: Thread[] }[] };
 type Taken = { discord: DiscordSession | null; retiring: Retiring[] };
+type Relay = (method: string, args: unknown[]) => Promise<unknown>;
 type Candidate = { endpoint?: Endpoint; discord?: DiscordSession | null; ready: ReturnType<typeof Promise.withResolvers<GatewayState>> };
 
 export type HandoverOptions = {
@@ -31,8 +32,11 @@ export type HandoverOptions = {
   publish: () => void;
   /** Takes the lock, the API port, the cron clock, Slack, Discord and the Portal link. */
   takeIngress: (discord: DiscordSession | null) => Promise<void>;
-  /** Gives them up; what this Nako tells Portal goes out through `hub` from then on. */
-  dropIngress: (hub: (method: string, args: unknown[]) => Promise<unknown>) => Promise<DiscordSession | null>;
+  /**
+   * Gives them up. From then on what this Nako tells Portal goes out through `hub`, and Portal
+   * calls still reaching this one are answered by the newest Nako through `backend`.
+   */
+  dropIngress: (relay: { hub: Relay; backend: Relay }) => Promise<DiscordSession | null>;
   cronRunning: () => string[];
   changed: (state: GatewayState) => void;
   /** The normal stop: running turns pause and are saved to continue on the next start. */
@@ -118,8 +122,12 @@ export class Handover {
     this.#options.changed(this.state());
   }
 
-  /** Starts `directory`'s release beside this one and hands it ingress; resolves once it serves. */
-  handoff(directory: string): Promise<GatewayState> {
+  /**
+   * Starts `directory`'s release beside this one and hands it ingress; resolves once it serves.
+   * `again` hands over to the release already running too, for a fresh process.
+   */
+  handoff(directory: string, again = false): Promise<GatewayState> {
+    if (!again && realpathSync(directory) === realpathSync(this.#options.directory)) return Promise.resolve(this.state());
     const run = this.#chain.then(() => this.#handoff(directory));
     this.#chain = run.catch(() => undefined);
     return run;
@@ -145,12 +153,15 @@ export class Handover {
       env: { ...process.env, NAKO_HANDOVER_FROM: JSON.stringify(this.#options.endpoint()) },
     });
     child.unref();
+    const exited = new Promise<void>(resolve => child.once("exit", () => resolve()));
     let settled = false;
     const fail = async (reason: string) => {
       if (settled) return;
       settled = true;
-      if (child.exitCode === null) child.kill("SIGKILL");
-      if (candidate.endpoint) await this.#restore(candidate);
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      // Its port and lock are free once it is gone.
+      await exited;
+      if (candidate.endpoint) await this.#restore(candidate).catch(error => console.error("handover: couldn't take ingress back", error));
       candidate.ready.reject(new Error(reason));
     };
     child.once("error", error => void fail(error.message));
@@ -190,12 +201,9 @@ export class Handover {
     return false;
   }
 
-  /** Where this Nako's Portal calls go once it retired: the newest Nako, read fresh each time. */
+  /** Where this Nako's Portal calls go once it retired: the newest Nako. */
   #hub(method: string, args: unknown[]): Promise<unknown> {
-    const newest = readEndpoint(this.#options.root);
-    const target = newest.token === this.#options.endpoint().token ? this.#successor : newest;
-    if (!target) return Promise.reject(new Error("No newer Nako to reach Portal through"));
-    return callEndpoint(target, "hub", method, args);
+    return callEndpoint(this.#newest(), "hub", method, args);
   }
 
   async #snapshot(): Promise<Retiring> {
@@ -252,7 +260,10 @@ export class Handover {
         if (!candidate || candidate.endpoint) throw new Error("No handover is waiting for this process");
         this.#successor = endpoint;
         candidate.endpoint = endpoint;
-        candidate.discord = await this.#options.dropIngress((method, args) => this.#hub(method, args));
+        candidate.discord = await this.#options.dropIngress({
+          hub: (method, args) => this.#hub(method, args),
+          backend: (method, args) => callEndpoint(endpoint, "backend", method, args),
+        });
         return { discord: candidate.discord, retiring: [...this.#retiring.values(), await this.#snapshot()] };
       },
       ready: (state: GatewayState) => {

@@ -168,7 +168,11 @@ export class PortalLink {
   #unsubscribe: (() => void) | null = null;
   readonly #booted = readBuildInfo();
   #queued: string | null = null;
-  #relay: ((method: HubCall, args: unknown[]) => Promise<unknown>) | null = null;
+  #relay: { hub: (method: string, args: unknown[]) => Promise<unknown>; backend: (method: string, args: unknown[]) => Promise<unknown> } | null = null;
+
+  get relay() {
+    return this.#relay;
+  }
 
   gatewayChanged(state: GatewayState): void {
     if (this.connected) this.tell("release_queued", state);
@@ -228,10 +232,11 @@ export class PortalLink {
   }
 
   /**
-   * Sends what this Nako tells the hub through `relay`, a newer Nako's link, and stops redialing
-   * once the portal moves to that link. With null it dials its own link again.
+   * Hands this link over to a newer Nako: what this one tells the hub goes through `relay.hub`,
+   * hub calls still arriving here are answered by `relay.backend`, and the link isn't redialed once
+   * the portal moves to the newer one. With null it dials its own link again.
    */
-  relayTo(relay: ((method: HubCall, args: unknown[]) => Promise<unknown>) | null): void {
+  relayTo(relay: PortalLink["relay"]): void {
     this.#relay = relay;
     this.#running = relay === null;
     if (this.#retryTimer) clearTimeout(this.#retryTimer);
@@ -265,9 +270,13 @@ export class PortalLink {
     ws.addEventListener("open", () => {
       if (this.#ws !== ws) return;
       this.#attempt = 0;
+      const methods = this.methods();
+      // Once a newer Nako took over, it answers the calls that still reach this link.
+      const routed = Object.fromEntries(Object.entries(methods).map(([name, method]) =>
+        [name, (...args: unknown[]) => this.#relay ? this.#relay.backend(name, args) : (method as (...a: unknown[]) => unknown)(...args)]));
       this.#peer = new Peer(
         (frame) => ws.send(frame),
-        this.methods(),
+        routed,
         this.#options.callTimeoutMs,
       );
       if (this.#options.gatewayState) this.gatewayChanged(this.#options.gatewayState());
@@ -318,7 +327,7 @@ export class PortalLink {
   }
 
   call(method: HubCall, ...args: unknown[]): Promise<unknown> {
-    if (this.#relay && !this.#peer) return this.#relay(method, args);
+    if (this.#relay && !this.#peer) return this.#relay.hub(method, args);
     const peer = this.#peer;
     if (!peer) return Promise.reject(new LinkConnectionError("the portal server isn't connected"));
     return peer.call(method, ...args);

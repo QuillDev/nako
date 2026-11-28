@@ -1,5 +1,5 @@
 [Unit]
-Description=Promote the selected Nako agent release
+Description=Hand Nako over to the selected release
 Requires=nako-bun-supervisor.service
 After=nako-bun-supervisor.service
 
@@ -9,7 +9,6 @@ RemainAfterExit=yes
 WorkingDirectory=%h
 EnvironmentFile=-%h/.config/nako/gateway.env
 Environment=NAKO_GATEWAY_LAUNCHER=1
-ExecStartPre=/usr/bin/python3 %h/.local/share/nako/supervisor/scripts/systemd/check-gateway-release.py %n
 ExecStart=%h/.bun/bin/bun %h/.local/share/nako/current/agent/bin/nako-bun.ts serve
 
 [Install]

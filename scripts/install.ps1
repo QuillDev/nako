@@ -108,8 +108,6 @@ function Point($Link, $Target) {
   New-Item -ItemType Junction -Path $Link -Target $Target | Out-Null
 }
 if ($Old -ne $Dest) { Point $Current $Dest }
-$Supervisor = Join-Path $Root "supervisor"
-if (-not (Test-Path $Supervisor)) { Point $Supervisor $Dest }
 
 $BinDir = if ($env:NAKO_BIN_DIR) { $env:NAKO_BIN_DIR } else { Join-Path $HOME ".local\bin" }
 New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
@@ -142,13 +140,13 @@ function Refused {
   throw "$Version refused the handoff; still on $(Split-Path $Old -Leaf)"
 }
 
-# Background tasks: the supervisor stays up while each release's gateway hands off to the next.
+# Background tasks. A scheduled task tracks one process, so an update restarts Nako on the new release.
 $PortalConfig = Join-Path $HOME ".nako\nako-portal\server.json"
 $Logs = Join-Path $Root "logs"
 New-Item -ItemType Directory -Path $Logs -Force | Out-Null
 $Ps = (Get-Process -Id $PID).Path
 $Launchers = @{
-  "supervisor" = "& `"$Bun`" `"$Supervisor\agent\bin\nako-bun.ts`" serve --portal-dir `"$HOME\.nako\nako-portal`" --port 8650 *>> `"$Logs\supervisor.log`""
+  "supervisor" = "& `"$Bun`" `"$Current\agent\bin\nako-bun.ts`" serve --portal-dir `"$HOME\.nako\nako-portal`" --port 8650 *>> `"$Logs\supervisor.log`""
   "portal" = "& `"$Current\portal\.venv\Scripts\python.exe`" `"$Current\portal\dashboard\serve.py`" `"$PortalConfig`" *>> `"$Logs\portal.log`""
   "update" = "& `"$Ps`" -NoProfile -ExecutionPolicy Bypass -File `"$Current\scripts\install.ps1`" *>> `"$Logs\update.log`""
 }
@@ -175,9 +173,8 @@ foreach ($Name in $Tasks) {
 if (-not $Old) {
   foreach ($Name in $Tasks | Where-Object { $_ -ne "update" }) { Start-ScheduledTask -TaskName "nako-$Name" }
 } elseif ($Old -ne $Dest) {
-  Load-Env
-  & $Bun (Join-Path $Dest "agent\bin\nako-bun.ts") handoff | Out-Null
-  if ($LASTEXITCODE -ne 0) { Refused }
+  Stop-ScheduledTask -TaskName "nako-supervisor"
+  Start-ScheduledTask -TaskName "nako-supervisor"
   if ($Tasks -contains "portal") {
     $Changed = Compare-Object (Get-ChildItem -Recurse -File (Join-Path $Old "portal") -Exclude *.pyc | Where-Object { $_.FullName -notmatch '\\.venv\\' } | Get-FileHash | Select-Object -ExpandProperty Hash) `
       (Get-ChildItem -Recurse -File (Join-Path $Dest "portal") -Exclude *.pyc | Where-Object { $_.FullName -notmatch '\\.venv\\' } | Get-FileHash | Select-Object -ExpandProperty Hash)
@@ -186,7 +183,7 @@ if (-not $Old) {
 }
 
 # Keep the three newest releases for rollback, plus any release a process still runs from.
-$Keep = @($Dest, (Get-Item $Supervisor).Target | Select-Object -First 1)
+$Keep = @($Dest)
 $Running = (Get-CimInstance Win32_Process | Select-Object -ExpandProperty CommandLine) -join "`n"
 Get-ChildItem (Join-Path $Root "releases") -Directory | Where-Object { $_.Name -notlike ".install-*" } |
   Sort-Object LastWriteTime -Descending | Select-Object -Skip 3 |

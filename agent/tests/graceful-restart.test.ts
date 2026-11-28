@@ -1,8 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve as resolvePath } from "node:path";
-import { GatewayPool } from "../src/gateway/pool.ts";
+import { join } from "node:path";
 import { createAgentFacade } from "../src/agent/facade.ts";
 import { ensureProfileDirs } from "../src/config/index.ts";
 import { openDatabase } from "../src/db/database.ts";
@@ -147,80 +146,3 @@ test("a tool still running at the time limit is stopped, and the turn continues 
   expect(out.outcome).toBe("success");
   expect(out.text).toContain("Nako restarted");
 });
-
-test("three releases overlap, new chats finish immediately and each retiring owner stays through delivery", async () => {
-  const { root } = setup();
-  const gate = (name: string) => `touch ${root}/${name}.started; while [ ! -f ${root}/${name}.release ]; do sleep 0.05; done; echo ${name}-done`;
-  const model = fakeModel({ first: gate("first"), second: gate("second"), fresh: "echo fresh-done" });
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0,
-    fetch: async request => model.fetch("", { body: await request.text() }) });
-  cleanups.push(() => server.stop(true));
-  writeFileSync(join(root, "config.yaml"), `model:
-  provider: anthropic
-  default: claude-sonnet-5-5
-  base_url: ${server.url.origin}
-`);
-  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(join(root, "state.db")) });
-  cleanups.push(() => runtime.close());
-  const pool = new GatewayPool({ root, portalDir: join(root, "portal"), connectMcp: false,
-    sendMessage: async () => ({}), runCron: async () => null, event: () => undefined, changed: () => undefined });
-  const delivered = Promise.withResolvers<void>();
-  cleanups.push(async () => {
-    for (const name of ["first", "second"]) writeFileSync(join(root, name + ".release"), "");
-    delivered.resolve();
-    await pool.close();
-  });
-  const source = resolvePath(import.meta.dir, "..");
-  const release = (version: string) => {
-    const directory = join(root, version, "agent");
-    mkdirSync(directory, { recursive: true });
-    cpSync(join(source, "src"), join(directory, "src"), { recursive: true });
-    symlinkSync(join(source, "node_modules"), join(directory, "node_modules"), "dir");
-    writeFileSync(join(root, version, "VERSION"), version);
-    return directory;
-  };
-  const firstGateway = await pool.handoff(release("1.0"));
-  runtime.acquireGateway = session => pool.acquire(session);
-  const start = (chatId: string, finished?: () => Promise<void>) =>
-    runtime.handleInbound({ platform: "portal", chatId, text: chatId, title: chatId }, { finished });
-
-  const first = start("first", () => delivered.promise);
-  await until(() => existsSync(join(root, "first.started")));
-  const middle = await pool.handoff(release("2.0"));
-  expect(middle.retiring[0]).toMatchObject({ instance: firstGateway.instance,
-    threads: [{ title: "first", tools: ["terminal"] }] });
-  const second = start("second");
-  await until(() => existsSync(join(root, "second.started")));
-  await expect(pool.handoff(root)).rejects.toThrow();
-  expect(pool.state().instance).toBe(middle.instance);
-  const green = await pool.handoff(release("3.0"));
-  expect(green.version).toBe("3.0");
-  expect(green.retiring.map(slot => slot.version)).toEqual(["1.0", "2.0"]);
-  expect(new Set([firstGateway.instance, middle.instance, green.instance]).size).toBe(3);
-  expect(green.retiring.map(slot => slot.threads[0]?.title)).toEqual(["first", "second"]);
-  expect((await start("fresh")).text).toContain("fresh-done");
-  writeFileSync(join(root, "second.release"), "");
-  expect((await second).text).toContain("second-done");
-  expect(pool.state().retiring.map(slot => slot.instance)).toEqual([firstGateway.instance]);
-  await runtime.handleInbound({ platform: "portal", chatId: "first", text: "keep going" });
-  writeFileSync(join(root, "first.release"), "");
-  await until(() => pool.state().retiring[0]?.threads[0]?.tools.length === 0);
-  expect(pool.state().retiring[0]?.instance).toBe(firstGateway.instance);
-  const [fourth, fifth] = await Promise.all([pool.handoff(release("4.0")), pool.handoff(release("5.0"))]);
-  expect([fourth.version, fifth.version, pool.state().version]).toEqual(["4.0", "5.0", "5.0"]);
-  expect(pool.state().retiring.map(slot => slot.version)).toEqual(["1.0"]);
-  delivered.resolve();
-  expect((await first).text).toContain("first-done");
-  expect(pool.state().retiring).toEqual([]);
-  await until(() => [firstGateway, middle].every(gateway => {
-    try { process.kill(Number(gateway.instance), 0); return false; }
-    catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
-  }));
-  const firstSession = await runtime.findChat("portal", "first");
-  expect((await runtime.store.getMessages(firstSession!.id)).filter(row => row.role === "user").map(row => row.content)).toContain("keep going");
-  for (const name of ["first", "second", "fresh"]) {
-    const session = await runtime.findChat("portal", name);
-    const replies = (await runtime.store.getMessages(session!.id)).filter(row => row.role === "assistant" && row.finish_reason === "end_turn");
-    expect(replies).toHaveLength(1);
-  }
-}, 20_000);

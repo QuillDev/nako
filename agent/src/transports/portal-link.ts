@@ -14,7 +14,7 @@ import { join, resolve } from "node:path";
 import { sql } from "kysely";
 import { z } from "zod";
 import type { MessageRow, SessionRow } from "../db/schemas.ts";
-import type { GatewayState } from "../gateway/pool.ts";
+import type { GatewayState } from "../gateway/handover.ts";
 import type { InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
 import { startTally } from "../trace.ts";
 
@@ -168,6 +168,7 @@ export class PortalLink {
   #unsubscribe: (() => void) | null = null;
   readonly #booted = readBuildInfo();
   #queued: string | null = null;
+  #relay: ((method: HubCall, args: unknown[]) => Promise<unknown>) | null = null;
 
   gatewayChanged(state: GatewayState): void {
     if (this.connected) this.tell("release_queued", state);
@@ -224,6 +225,20 @@ export class PortalLink {
       ws.close();
       await Promise.race([closed, Bun.sleep(1000)]);
     }
+  }
+
+  /**
+   * Sends what this Nako tells the hub through `relay`, a newer Nako's link, and stops redialing
+   * once the portal moves to that link. With null it dials its own link again.
+   */
+  relayTo(relay: ((method: HubCall, args: unknown[]) => Promise<unknown>) | null): void {
+    this.#relay = relay;
+    this.#running = relay === null;
+    if (this.#retryTimer) clearTimeout(this.#retryTimer);
+    this.#retryTimer = null;
+    // The open link stays up until the portal closes it for the newer one, so the portal never
+    // sees the agent leave and keeps showing this Nako's running turns.
+    if (!relay && !this.#ws) this.#dial();
   }
 
   /** Resolves once the link is up. */
@@ -303,6 +318,7 @@ export class PortalLink {
   }
 
   call(method: HubCall, ...args: unknown[]): Promise<unknown> {
+    if (this.#relay && !this.#peer) return this.#relay(method, args);
     const peer = this.#peer;
     if (!peer) return Promise.reject(new LinkConnectionError("the portal server isn't connected"));
     return peer.call(method, ...args);
@@ -561,9 +577,9 @@ export class PortalLink {
         // Accepted here; reports started vs queued immediately while the turn runs on through hub calls.
         return this.#startTurn(String(chat), String(text ?? ""), decoded, clientId ? String(clientId) : undefined);
       },
-      resolve: (request: { id?: unknown }, result: unknown) => {
+      resolve: async (request: { id?: unknown }, result: unknown) => {
         const id = typeof request?.id === "string" ? request.id : "";
-        if (!rt.resolveAsk(id, result)) throw new ValueError("That request is no longer open");
+        if (!(await rt.answerAsk(id, result))) throw new ValueError("That request is no longer open");
         return null;
       },
       set_session_model: (session: string, body: unknown) =>

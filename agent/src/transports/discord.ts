@@ -66,6 +66,9 @@ const MessageCreateSchema = z.looseObject({
   attachments: z.array(z.looseObject({ url: z.string(), filename: z.string(), content_type: z.string().optional() })).default([]),
 });
 
+/** A Gateway session another process can resume, so Discord replays what it sent in between. */
+export type DiscordSession = { sessionId: string; resumeUrl: string; seq: number | null };
+
 export type DiscordOptions = {
   token: string;
   /** User ids allowed to talk to the bot; empty means anyone. */
@@ -112,6 +115,26 @@ export class DiscordTransport {
     this.#stopHeartbeat();
     this.#ws?.close(1000);
     this.#ws = null;
+  }
+
+  /** Stops listening but keeps the session resumable (a 1000 close would end it); `start` or another process resumes it. */
+  suspend(): DiscordSession | null {
+    this.#running = false;
+    this.#stopHeartbeat();
+    const ws = this.#ws;
+    this.#ws = null;
+    ws?.close(4000, "handing over");
+    return this.#sessionId && this.#resumeUrl ? { sessionId: this.#sessionId, resumeUrl: this.#resumeUrl, seq: this.#seq } : null;
+  }
+
+  /** Listens again, resuming `session` when another process held it in between. */
+  resume(session: DiscordSession | null): void {
+    if (session) {
+      this.#sessionId = session.sessionId;
+      this.#resumeUrl = session.resumeUrl;
+      this.#seq = session.seq;
+    }
+    this.start();
   }
 
   async #rest(method: string, path: string, body?: unknown): Promise<unknown> {

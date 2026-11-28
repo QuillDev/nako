@@ -105,6 +105,7 @@ function httpBaseUrl(value: unknown): string | undefined {
 export class ProviderRegistry {
   readonly #auth: AuthLoader;
   readonly claude: ClaudeCliClient;
+  #agy: { command: string; client: AntigravityClient } | undefined;
   readonly #config: AppConfig;
   readonly #fetch: FetchLike | undefined;
   readonly #baseUrls: Partial<Record<string, string>>;
@@ -154,6 +155,16 @@ export class ProviderRegistry {
     return { get: () => this.#auth.resolve(provider), refresh: () => this.#auth.refresh(provider) };
   }
 
+  #antigravityClient(): AntigravityClient {
+    const cred = this.#auth.peek("antigravity");
+    if (cred?.kind !== "cli") throw new Error("Antigravity CLI (agy) is not installed");
+    if (this.#agy?.command !== cred.command) {
+      void this.#agy?.client.close();
+      this.#agy = { command: cred.command, client: new AntigravityClient({ id: "antigravity", command: cred.command, profileHome: this.#auth.profileHome }) };
+    }
+    return this.#agy.client;
+  }
+
   client(providerId: string, options?: { baseUrl?: string; apiKey?: string }): ProviderClient {
     const id = canonicalProviderId(providerId);
     const baseUrl = options?.baseUrl ?? this.#baseUrls[id];
@@ -178,11 +189,8 @@ export class ProviderRegistry {
         });
       case "gemini":
         return new GeminiClient({ id, ...shared, credentials: this.#credentials(id) });
-      case "antigravity": {
-        const cred = this.#auth.peek(id);
-        if (cred?.kind !== "cli") throw new Error("Antigravity CLI (agy) is not installed");
-        return new AntigravityClient({ id, command: cred.command, profileHome: this.#auth.profileHome });
-      }
+      case "antigravity":
+        return this.#antigravityClient();
       default: {
         // Any other id is an OpenAI-compatible endpoint; it needs a base URL.
         if (!baseUrl) throw new Error(`Unknown provider "${providerId}" and no base_url to treat it as OpenAI-compatible`);
@@ -219,6 +227,12 @@ export class ProviderRegistry {
       }
     }
     return out;
+  }
+
+  async close(): Promise<void> {
+    const agy = this.#agy;
+    this.#agy = undefined;
+    await agy?.client.close();
   }
 }
 

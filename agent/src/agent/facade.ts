@@ -425,6 +425,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     if (!existing) return;
     this.#contexts.delete(profile);
     existing.tools.shutdown();
+    await existing.registry.close().catch(() => undefined);
     await existing.mcp.shutdown().catch(() => undefined);
   }
 
@@ -997,6 +998,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     this.signIns.shutdown();
     for (const ctx of this.#contexts.values()) {
       ctx.tools.shutdown();
+      await ctx.registry.close().catch(() => undefined);
       await ctx.mcp.shutdown().catch(() => undefined);
     }
     this.#contexts.clear();

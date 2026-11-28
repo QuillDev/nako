@@ -302,3 +302,72 @@ test("the Portal sends the selected Claude organization and grant to the reset s
   expect(await redeem("claude-subscription", key, true, "weekly-grant")).toMatchObject({ redeemed: true });
   expect(writes).toEqual(["https://api.anthropic.com/api/organizations/org-two/reset_rate_limits"]);
 });
+
+test("reuses one warm Antigravity session across turns in a chat and closes it on shutdown", async () => {
+  const root = makeTempDir("nako-agy-reuse-");
+  const workdir = makeTempDir("nako-agy-work-");
+  ensureProfileDirs(root);
+  writeFileSync(join(root, "config.yaml"), "model:\n  provider: antigravity\n  default: gemini-test\n", "utf8");
+
+  const log = join(root, "agy.jsonl");
+  const agy = join(root, "agy");
+  writeFileSync(
+    agy,
+    `#!/usr/bin/env bun
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const pid = process.pid;
+appendFileSync(${JSON.stringify(log)}, JSON.stringify({ pid, start: true }) + "\\n");
+let turns = 0;
+const emit = (x: unknown) => console.log(JSON.stringify(x));
+for await (const line of createInterface({ input: process.stdin })) {
+  const m = JSON.parse(line);
+  if (m.method === "initialize") emit({ jsonrpc: "2.0", id: m.id, result: { agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } } });
+  if (m.method === "session/new") emit({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s", models: { currentModelId: "gemini-test" } } });
+  if (m.method === "session/prompt") {
+    turns++;
+    const text = m.params.prompt.map((p: { text?: string }) => p.text ?? "").join("");
+    appendFileSync(${JSON.stringify(log)}, JSON.stringify({ pid, prompt: text }) + "\\n");
+    if (turns === 1) {
+      emit({ method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "tool_call", toolCallId: "t1", kind: "read", title: "Read file", rawInput: { path: "a.txt" } } } });
+      emit({ method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed", rawOutput: "contents" } } });
+    }
+    emit({ method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "reply " + turns } } } });
+    emit({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+  }
+}
+`,
+    { mode: 0o700 },
+  );
+
+  const db = await openDatabase(":memory:");
+  const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: agy });
+  let closed = false;
+  cleanups.push(async () => {
+    if (!closed) await runtime.close();
+  });
+
+  const first = await runtime.handleInbound({ platform: "portal", chatId: "chat-agy", text: "first question", workdir });
+  expect(first).toMatchObject({ outcome: "success", text: "reply 1" });
+
+  const second = await runtime.handleInbound({ platform: "portal", chatId: "chat-agy", text: "second question", workdir });
+  expect(second).toMatchObject({ outcome: "success", text: "reply 2" });
+
+  const entries = readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { pid: number; start?: boolean; prompt?: string });
+  const starts = entries.filter((e) => e.start);
+  const prompts = entries.filter((e) => e.prompt !== undefined);
+  expect(starts).toHaveLength(1);
+  expect(prompts).toHaveLength(2);
+  expect(prompts[0]!.pid).toBe(starts[0]!.pid);
+  expect(prompts[1]!.pid).toBe(starts[0]!.pid);
+  expect(prompts[1]!.prompt).toContain("second question");
+  expect(prompts[1]!.prompt).not.toContain("first question");
+  expect(prompts[1]!.prompt).not.toContain("reply 1");
+
+  const warmPid = starts[0]!.pid;
+  expect(() => process.kill(warmPid, 0)).not.toThrow();
+  closed = true;
+  await runtime.close();
+  expect(() => process.kill(warmPid, 0)).toThrow();
+});

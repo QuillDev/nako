@@ -134,6 +134,7 @@ export type InboundMessage = {
   userId?: string | null;
   displayName?: string | null;
   chatType?: string;
+  replyThread?: string | null;
   workdir?: string | null;
   model?: string | null;
   provider?: string | null;
@@ -142,7 +143,7 @@ export type InboundMessage = {
 };
 
 /** What a turn runs with besides its transcript; saved with a paused turn so it resumes the same way. */
-type TurnSettings = Pick<InboundMessage, "platform" | "chatId" | "workdir" | "model" | "provider" | "enabledToolsets" | "reasoningEffort">;
+type TurnSettings = Pick<InboundMessage, "platform" | "chatId" | "replyThread" | "workdir" | "model" | "provider" | "enabledToolsets" | "reasoningEffort">;
 
 const RESUME_PREFIX = "resume_turn:";
 
@@ -316,8 +317,8 @@ export class NakoRuntime {
   }
 
   async #savePaused(sessionId: string, profile: string, settings: TurnSettings): Promise<void> {
-    const { platform, chatId, workdir, model, provider, enabledToolsets, reasoningEffort } = settings;
-    const record = { profile, platform, chatId, workdir, model, provider, enabledToolsets, reasoningEffort };
+    const { platform, chatId, replyThread, workdir, model, provider, enabledToolsets, reasoningEffort } = settings;
+    const record = { profile, platform, chatId, replyThread, workdir, model, provider, enabledToolsets, reasoningEffort };
     await this.store.setKv(`${RESUME_PREFIX}${sessionId}`, JSON.stringify(record));
   }
 
@@ -424,7 +425,7 @@ export class NakoRuntime {
   }
 
   /** Continues every turn a restart paused, telling each chat's transport through `sinkFor`. */
-  async resumePaused(sinkFor: (platform: string, chatId: string) => TurnSink | undefined): Promise<string[]> {
+  async resumePaused(sinkFor: (platform: string, chatId: string, replyThread?: string | null) => TurnSink | undefined): Promise<string[]> {
     const resumed: string[] = [];
     for (const row of await this.store.kvWithPrefix(RESUME_PREFIX)) {
       const sessionId = row.key.slice(RESUME_PREFIX.length);
@@ -440,7 +441,7 @@ export class NakoRuntime {
           // Stopped while the model was replying: nothing to answer yet, so say what happened.
           await this.store.appendMessage({ sessionId, role: "user", content: "[Nako restarted while you were replying. Continue where you left off.]" });
         }
-        return this.#runTurn(sessionId, saved.profile, saved, sinkFor(saved.platform, saved.chatId) ?? {}, { text: "", attachments: [] });
+        return this.#runTurn(sessionId, saved.profile, saved, sinkFor(saved.platform, saved.chatId, saved.replyThread) ?? {}, { text: "", attachments: [] });
       }).catch((error: unknown) => console.error(`resume: the turn in ${sessionId} failed`, error));
     }
     return resumed;

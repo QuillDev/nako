@@ -34,8 +34,6 @@ function loginEnvironment(credential: Credential, maxTokens?: number): NodeJS.Pr
   env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
   env.CLAUDE_CODE_DISABLE_CLAUDE_MDS = "1";
   env.ENABLE_TOOL_SEARCH = "false";
-  // Nako marks its transcript below. CLI-added breakpoints can use all four API slots.
-  env.DISABLE_PROMPT_CACHING = "1";
   if (maxTokens !== undefined) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(maxTokens);
   return env;
 }
@@ -83,7 +81,7 @@ function cliArguments(req: CompletionRequest, system: string[], directory: strin
   return args;
 }
 
-async function replayHistory(messages: History["messages"], stdin: Writable, lines: AsyncIterableIterator<string>) {
+async function replayHistory(messages: History["messages"], stdin: Writable, lines: AsyncIterableIterator<string>, cacheTranscript: boolean) {
   // An earlier user frame must be acknowledged as history before the next frame is submitted.
   const firstUser = messages.findIndex(message => message.role === "user");
   const previousUser = messages.findLastIndex((message, index) => message.role === "user" && index < messages.length - 1);
@@ -93,7 +91,7 @@ async function replayHistory(messages: History["messages"], stdin: Writable, lin
     }
     // Claude Code appends its own date reminder after the submitted turn. Cache the
     // first, previous and newest user/tool-result prefixes, all before that reminder.
-    if (message.role === "user" && (index === firstUser || index === previousUser || index === messages.length - 1)) {
+    if (cacheTranscript && message.role === "user" && (index === firstUser || index === previousUser || index === messages.length - 1)) {
       const last = message.content.at(-1);
       if (last) last.cache_control = { type: "ephemeral" };
     }
@@ -185,6 +183,10 @@ export class ClaudeCliClient implements ProviderClient {
     const env = loginEnvironment(account, req.maxTokens);
     const history = toAnthropicMessages(req.messages, false);
     if (history.messages.at(-1)?.role !== "user") throw new Error("Claude needs a user message or a tool result");
+    // The first request lets the CLI cache shared tools and system instructions.
+    // For growing history, reserve the breakpoint slots for Nako’s transcript.
+    const cacheTranscript = history.messages.length > 1;
+    if (cacheTranscript) env.DISABLE_PROMPT_CACHING = "1";
     const toolNames = new Map((req.tools ?? []).map(tool => [`mcp__nako__${tool.name}`, tool.name]));
     const cwd = join(this.auth.profileHome, "cache", "claude-workspace");
     mkdirSync(cwd, { recursive: true, mode: 0o700 });
@@ -202,7 +204,7 @@ export class ClaudeCliClient implements ProviderClient {
       req.signal?.addEventListener("abort", stop, { once: true });
       try {
         req.signal?.throwIfAborted();
-        await replayHistory(history.messages, child.stdin, lines);
+        await replayHistory(history.messages, child.stdin, lines, cacheTranscript);
         yield* readReply(lines, exit, toolNames, req.signal);
       } finally {
         req.signal?.removeEventListener("abort", stop);

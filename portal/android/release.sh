@@ -35,8 +35,9 @@ if gh release view "$tag" -R "$repo" >/dev/null 2>&1; then
 fi
 
 # Codes need not follow tag order. Inspect every published Android manifest, on every page.
+# Floor continues past versionCode 36 (android-v0.2.21) on archived QuillDev/nako-portal.
 releases=$(gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[] | select(.draft | not) | select(.tag_name | test("^android-v[0-9]+\\.[0-9]+\\.[0-9]+$")) | select(any(.assets[]; .name == "android-release.json")) | .tag_name')
-code=1
+code=37
 while IFS= read -r released; do
   [ -n "$released" ] || continue
   previous=$(gh release download "$released" -R "$repo" -p android-release.json -O - |

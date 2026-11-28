@@ -844,6 +844,12 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     };
   }
 
+  /** Keeps `model` when `provider` offers it, otherwise that provider's first model. */
+  async #modelOffered(profile: string, provider: string, model: string): Promise<string> {
+    const offered = (await this.models(profile)).find((row) => row.provider === provider)?.models ?? [];
+    return offered.length === 0 || offered.includes(model) ? model : offered[0]!;
+  }
+
   async setSessionModel(profile: string, sessionId: string, body: unknown): Promise<unknown> {
     const parsed = ModelBodySchema.parse(body ?? {});
     const session = await this.#runtime.store.getSession(sessionId);
@@ -856,7 +862,8 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       await this.#runtime.store.setKv(`session_speed:${sessionId}`, "");
     } else {
       const provider = parsed.provider ? canonicalProviderId(parsed.provider) : (session.provider ?? def.provider);
-      const model = parsed.model ?? session.model ?? def.model;
+      const kept = session.model ?? def.model;
+      const model = parsed.model ?? (parsed.provider ? await this.#modelOffered(profile, provider, kept) : kept);
       if (!model) throw new Error("Pick a model");
       await this.#runtime.store.setSessionModel(sessionId, model, provider);
       if (parsed.speed !== undefined) await this.#runtime.store.setKv(`session_speed:${sessionId}`, parsed.speed);

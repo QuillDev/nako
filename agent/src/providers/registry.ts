@@ -230,7 +230,7 @@ export type RoutedEvent = { route: ModelRoute; event: StreamEvent };
 export async function* streamWithFallback(
   routes: ModelRoute[],
   req: Omit<CompletionRequest, "model">,
-  onFallback?: (from: ModelRoute, error: unknown) => void,
+  onFallback?: (from: ModelRoute, error: unknown) => void | Promise<void>,
 ): AsyncGenerator<RoutedEvent> {
   if (routes.length === 0) throw new Error("No model routes configured");
   let lastError: unknown;
@@ -246,7 +246,7 @@ export async function* streamWithFallback(
       lastError = error;
       const isLast = i === routes.length - 1;
       if (started || isLast || req.signal?.aborted || !isRetryableProviderError(error)) throw error;
-      onFallback?.(route, error);
+      await onFallback?.(route, error);
     }
   }
   throw lastError;

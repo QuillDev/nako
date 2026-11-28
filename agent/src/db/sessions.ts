@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { sql } from "kysely";
+import { toolFailure } from "../tools/failure.ts";
 import { z } from "zod";
 import { type AppDatabase, queryRows } from "./database.ts";
 import {
@@ -37,6 +38,7 @@ export type AppendMessageInput = {
   tokenCount?: number | null;
   finishReason?: string | null;
   reasoning?: string | null;
+  active?: boolean;
 };
 
 export type SearchHit = {
@@ -186,6 +188,48 @@ export class SessionStore {
     return rows.map((r) => SessionRowSchema.parse(r));
   }
 
+  async agentErrors(profile: string, before: number | null = null) {
+    // Old transcripts predate tool_error. Inspect likely candidates and confirm the actual result.
+    const errors = [];
+    let cursor = before;
+    for (;;) {
+      let query = this.db.selectFrom("messages as m").innerJoin("sessions as s", "s.id", "m.session_id")
+        .select(["m.id", "m.timestamp", "m.session_id", "m.content", "m.tool_name", "m.role", "m.finish_reason", "s.title", "s.source"])
+        .where(sql<string>`coalesce(s.profile_name, 'default')`, "=", profile)
+        .where("s.hidden", "=", 0)
+        .where(eb => eb.or([
+          eb.and([eb("m.role", "=", "system"), eb("m.finish_reason", "=", "provider_fallback")]),
+          eb.and([eb("m.role", "=", "assistant"), eb("m.finish_reason", "in", ["failure", "error"])]),
+          eb.and([eb("m.role", "=", "tool"), eb.or([
+            eb("m.finish_reason", "=", "tool_error"),
+            eb("m.content", "like", "Error: %"),
+            eb("m.content", "like", '{"error":%'),
+            eb.and([eb("m.tool_name", "=", "terminal"), eb("m.content", "like", '{"exit_code":%'), eb("m.content", "not like", '{"exit_code":0,%')]),
+            eb.and([eb("m.tool_name", "=", "tool_call"), eb("m.content", "like", '%"error":%')]),
+          ])]),
+        ]));
+      if (cursor !== null) query = query.where("m.id", "<", cursor);
+      const rows = await query.orderBy("m.id", "desc").limit(64).execute();
+      for (const row of rows) {
+        cursor = Number(row.id);
+        const content = row.content ?? "";
+        let detail: string | null = content;
+        if (row.role === "tool") {
+          let value: unknown = content;
+          if (content.startsWith("{")) {
+            try { value = JSON.parse(content); } catch { /* Older tools returned plain text. */ }
+          }
+          detail = toolFailure(row.tool_name ?? "", value);
+        }
+        if (!detail) continue;
+        if (errors.length === 50) return { errors, before: errors[49]!.id };
+        errors.push({ id: Number(row.id), session: row.session_id, title: row.title, source: row.source,
+          at: Number(row.timestamp), tool: row.tool_name, kind: row.role === "system" ? "Provider retry" : "Agent turn", detail: detail.slice(0, 1200) });
+      }
+      if (rows.length < 64) return { errors, before: null };
+    }
+  }
+
   async setTitle(id: string, title: string): Promise<void> {
     await this.#appDb.db.updateTable("sessions").set({ title }).where("id", "=", id).execute();
   }
@@ -233,7 +277,7 @@ export class SessionStore {
           finish_reason: input.finishReason ?? null,
           reasoning: input.reasoning ?? null,
           compacted: 0,
-          active: 1,
+          active: input.active === false ? 0 : 1,
           observed: 0,
         })
         .returningAll()

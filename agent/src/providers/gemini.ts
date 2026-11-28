@@ -2,12 +2,13 @@
  * Google models two ways: the Gemini REST streaming API (API key), and the Antigravity CLI (`agy`)
  * driven in stream-json mode on the user's Google sign-in. agy owns its own auth; we never read its token.
  */
+import { agyMedia } from "./agy-media.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CredentialSource } from "./anthropic.ts";
 import { type FetchLike, ProviderHttpError, messageText, parseJsonObject, postJson, readSse } from "./http.ts";
-import type { ChatMessage, CompletionRequest, ProviderClient, StreamEvent, ToolCall, ToolSchemaSpec, UsageStats } from "./types.ts";
+import type { ChatMessage, CompletionRequest, ContentPart, ProviderClient, StreamEvent, ToolCall, ToolSchemaSpec, UsageStats } from "./types.ts";
 
 export const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
 
@@ -176,34 +177,49 @@ function formatTools(tools: ToolSchemaSpec[]): string {
 }
 
 /** Flattens the whole conversation into one prompt; agy keeps no state between our calls. */
-export function formatAgyPrompt(req: CompletionRequest): string {
+export function formatAgyPrompt(req: CompletionRequest, images: Extract<ContentPart, { type: "image" }>[] = []): string {
   const sections = [AGY_PREAMBLE];
   if (req.tools?.length) sections.push(`Available tools:\n${formatTools(req.tools)}`);
   if (req.systemPrompt) sections.push(`System instructions:\n${req.systemPrompt}`);
   const transcript: string[] = [];
-  for (const msg of req.messages) {
-    const text = messageText(msg.content);
+  const lastUser = req.messages.findLastIndex(msg => msg.role === "user");
+  for (const [index, msg] of req.messages.entries()) {
+    let content = msg.content;
+    if (msg.role === "tool" && typeof content === "string" && content.startsWith('{"content":[')) {
+      const parts = parseJsonObject(content).content;
+      if (Array.isArray(parts) && parts.some(p => p?.type === "image") &&
+          parts.every(p => p?.type === "text" && typeof p.text === "string" ||
+            p?.type === "image" && typeof p.mimeType === "string" && typeof p.base64 === "string")) content = parts;
+    }
+    const media = typeof content === "string" ? [] : content.filter(p => p.type === "image");
+    const refs = media.map(image => {
+      if (index < lastUser) return "[Earlier image]";
+      let position = images.findIndex(i => i.base64 === image.base64 && i.mimeType === image.mimeType);
+      if (position < 0) position = images.push(image) - 1;
+      return `[Attached image ${position + 1}]`;
+    });
+    const text = [messageText(content), ...refs].filter(Boolean).join("\n");
     if (msg.role === "system") transcript.push(`System:\n${text}`);
     else if (msg.role === "user") transcript.push(`User:\n${text}`);
     else if (msg.role === "tool") transcript.push(`Tool Result (${msg.toolCallId ?? "tool"}):\n${text}`);
     else {
       const calls = (msg.toolCalls ?? []).map(
-        (c) => `${TOOL_OPEN}${JSON.stringify({ id: c.id, type: "function", function: { name: c.name, arguments: JSON.stringify(c.arguments) } })}${TOOL_CLOSE}`,
+        (c) => `Called ${c.name} (${c.id}) with ${JSON.stringify(c.arguments)}`,
       );
-      transcript.push(`Assistant:\n${[calls.length ? text.split(/(?:^|\n)\s*Tool Result \(/, 1)[0] : text, ...calls].filter(Boolean).join("\n")}`);
+      transcript.push(`Assistant:\n${[text.split(/(?:^|\n)\s*Tool Result \(/, 1)[0], ...calls].filter(Boolean).join("\n")}`);
     }
   }
   sections.push(`Conversation:\n${transcript.join("\n\n")}`, "Continue as the Assistant.");
   return sections.join("\n\n");
 }
 
-function parseToolBlock(block: string, index: number): ToolCall | null {
+function parseToolBlock(block: string): ToolCall | null {
   const obj = parseJsonObject(block.slice(TOOL_OPEN.length, -TOOL_CLOSE.length).trim());
   const fn = (obj.function ?? obj) as Json;
   const name = typeof fn.name === "string" ? fn.name : "";
   if (!name) return null;
   const args = typeof fn.arguments === "string" ? parseJsonObject(fn.arguments) : ((fn.arguments ?? {}) as Record<string, unknown>);
-  return { id: typeof obj.id === "string" && obj.id ? obj.id : `agy_call_${index}`, name, arguments: args };
+  return { id: `agy_${crypto.randomUUID()}`, name, arguments: args };
 }
 
 /** Splits streamed text into plain text and <tool_call> blocks, holding back a possible partial tag. */
@@ -211,6 +227,7 @@ class ToolTagSplitter {
   #buffer = "";
   #calls = 0;
   #finished = false;
+  #atLineStart = true;
 
   push(text: string): Array<StreamEvent> {
     if (this.#finished) return [];
@@ -228,6 +245,11 @@ class ToolTagSplitter {
         }
       }
       const open = this.#buffer.indexOf(TOOL_OPEN);
+      const beforeCall = open < 0 ? this.#buffer : this.#buffer.slice(0, open);
+      const prefix = this.#atLineStart ? "" : "x";
+      if (/(?:^|\n)[ \t]*Tool Result \(/.test(prefix + beforeCall)) {
+        throw new Error("Antigravity replayed a tool result instead of producing a new response");
+      }
       if (open === -1) {
         let keep = 0;
         for (let k = Math.min(TOOL_OPEN.length - 1, this.#buffer.length); k > 0; k--) {
@@ -236,7 +258,12 @@ class ToolTagSplitter {
             break;
           }
         }
+        const lastLine = (prefix + this.#buffer).split("\n").at(-1) ?? "";
+        if (lastLine.trimStart() && "Tool Result (".startsWith(lastLine.trimStart())) {
+          keep = Math.max(keep, Math.min(this.#buffer.length, lastLine.length));
+        }
         const safe = this.#buffer.slice(0, this.#buffer.length - keep);
+        if (safe) this.#atLineStart = safe.endsWith("\n");
         if (safe) out.push({ type: "text-delta", text: safe });
         this.#buffer = this.#buffer.slice(safe.length);
         return out;
@@ -247,7 +274,7 @@ class ToolTagSplitter {
         this.#buffer = this.#buffer.slice(open);
         return out;
       }
-      const call = parseToolBlock(this.#buffer.slice(open, close + TOOL_CLOSE.length), this.#calls);
+      const call = parseToolBlock(this.#buffer.slice(open, close + TOOL_CLOSE.length));
       if (call) {
         this.#calls++;
         out.push({ type: "tool-call", call });
@@ -274,6 +301,7 @@ export type AntigravityClientOptions = {
   /** Extra argv before our flags (tests point this at a script). */
   args?: string[];
   env?: Record<string, string | undefined>;
+  timeoutMs?: number;
 };
 
 class AgyNativeToolError extends Error {
@@ -288,35 +316,55 @@ export class AntigravityClient implements ProviderClient {
   readonly #args: string[];
   readonly #env: Record<string, string | undefined>;
 
+  readonly #timeoutMs: number;
+
   constructor(options: AntigravityClientOptions) {
     this.id = options.id ?? "antigravity";
     this.#command = options.command;
+    this.#timeoutMs = options.timeoutMs ?? 180_000;
     this.#args = options.args ?? [];
     this.#env = options.env ?? process.env;
   }
 
   async *stream(req: CompletionRequest): AsyncIterable<StreamEvent> {
-    const prompt = formatAgyPrompt(req);
+    const images: Extract<ContentPart, { type: "image" }>[] = [];
+    const prompt = formatAgyPrompt(req, images);
+    const deadline = AbortSignal.timeout(this.#timeoutMs);
+    const signal = req.signal ? AbortSignal.any([req.signal, deadline]) : deadline;
+    const bounded = { ...req, signal };
     let sentOutput = false;
     try {
-      for await (const event of this.#run(req, prompt)) {
+      for await (const event of this.#run(bounded, prompt, images)) {
         if (event.type === "text-delta" || event.type === "tool-call") sentOutput = true;
         yield event;
       }
     } catch (error) {
       req.signal?.throwIfAborted();
+      if (deadline.aborted) throw new Error(`Antigravity response exceeded ${this.#timeoutMs / 1000} seconds`, { cause: error });
       if (!(error instanceof AgyNativeToolError) || sentOutput || !req.tools?.some(t => t.name === error.toolName)) throw error;
       // Ask again in a fresh process. Only Nako's normal tool-call events reach the executor.
       const reminder = "Return your next Nako tool request as literal <tool_call> JSON </tool_call> text. " +
         "The CLI cannot dispatch the tools listed in this conversation. Use the text format above.";
-      yield* this.#run(req, prompt + "\n\n" + reminder);
+      yield* this.#run(bounded, prompt + "\n\n" + reminder, images);
     }
   }
 
-  async *#run(req: CompletionRequest, prompt: string): AsyncIterable<StreamEvent> {
-    req.signal?.throwIfAborted();
+  async *#run(req: CompletionRequest & { signal: AbortSignal }, prompt: string, images: Extract<ContentPart, { type: "image" }>[]): AsyncIterable<StreamEvent> {
+    req.signal.throwIfAborted();
     // An empty scratch workspace: agy's native tools have nothing of the user's to touch.
     const workspace = mkdtempSync(join(tmpdir(), "nako-agy-"));
+    if (images.length) {
+      try {
+        const decoder = new AgyEventDecoder(() => {});
+        for await (const frame of agyMedia([this.#command, ...this.#args], workspace, this.#env, req.model, prompt, images, req.signal)) {
+          yield* decoder.handle(JSON.stringify(frame));
+        }
+        yield* decoder.finish();
+      } finally {
+        rmSync(workspace, { recursive: true, force: true });
+      }
+      return;
+    }
     const argv = [
       this.#command,
       ...this.#args,
@@ -330,7 +378,7 @@ export class AntigravityClient implements ProviderClient {
     if (req.reasoningEffort && !/-(low|medium|high|xhigh)$/.test(req.model)) argv.push("--effort", req.reasoningEffort);
     const proc = Bun.spawn(argv, { cwd: workspace, env: this.#env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
     const onAbort = () => proc.kill();
-    req.signal?.addEventListener("abort", onAbort, { once: true });
+    req.signal.addEventListener("abort", onAbort, { once: true });
 
     try {
       proc.stdin.write(`${JSON.stringify({ event: "user", message: { content: prompt } })}\n`);
@@ -348,7 +396,7 @@ export class AntigravityClient implements ProviderClient {
       }
       yield* decoder.handle(buffer.trim());
       await proc.exited;
-      if (req.signal?.aborted) throw req.signal.reason ?? new DOMException("Aborted", "AbortError");
+      if (req.signal.aborted) throw req.signal.reason ?? new DOMException("Aborted", "AbortError");
       if (decoder.nativeToolError) throw decoder.nativeToolError;
       const failure = decoder.failure();
       if (failure !== null) {
@@ -358,7 +406,7 @@ export class AntigravityClient implements ProviderClient {
       }
       yield* decoder.finish();
     } finally {
-      req.signal?.removeEventListener("abort", onAbort);
+      req.signal.removeEventListener("abort", onAbort);
       if (proc.exitCode === null) proc.kill();
       rmSync(workspace, { recursive: true, force: true });
     }

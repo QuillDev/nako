@@ -33,6 +33,7 @@ CALL_TIMEOUT = 180
 HEARTBEAT = 20
 # The hub's backend, as calls over the link. These block (the hub runs them in a thread).
 BACKEND_SYNC = (
+    "agent_errors",
     "search_sessions",
     "sessions",
     "outside_sessions",
@@ -416,6 +417,8 @@ class GatewayClient:
     def _methods(self):
         methods = {}
         for name in BACKEND_SYNC:
+            if name == "agent_errors" and not hasattr(self.backend, name):
+                continue
             fn = getattr(self.backend, name)
 
             async def run(*args, _fn=fn):

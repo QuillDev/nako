@@ -27,7 +27,7 @@ const RESULT_CHARS = 2000;
 const CONTEXT_CHARS = 80;
 
 export const BACKEND_SYNC = [
-  "search_sessions", "sessions", "outside_sessions", "archived_sessions", "thread", "chat_of", "title_of",
+  "agent_errors", "search_sessions", "sessions", "outside_sessions", "archived_sessions", "thread", "chat_of", "title_of",
   "session_of", "set_title", "set_archived", "is_archived", "set_pinned", "set_yolo", "commands", "processes",
   "process_log", "sign_off", "sign_off_models", "sign_off_model", "set_sign_off_model", "profiles", "use_profile",
   "models", "model", "usage", "use_reset", "secrets", "secret", "set_secret", "remove_secret", "providers",
@@ -356,7 +356,7 @@ export class PortalLink {
 
   async #portalSession(id: string): Promise<SessionRow | null> {
     const row = await this.runtime.store.getSession(id);
-    return row && row.profile_name === this.runtime.profile ? row : null;
+    return row && (row.profile_name ?? "default") === this.runtime.profile ? row : null;
   }
 
   async #previews(ids: readonly string[]): Promise<Map<string, string>> {
@@ -408,6 +408,7 @@ export class PortalLink {
     const db = store.db;
 
     const methods: Record<BackendMethod, Method> = {
+      agent_errors: async (before?: number) => store.agentErrors(rt.profile, before ?? null),
       search_sessions: async (query: string) => {
         const hits = await store.searchMessages(String(query ?? ""), { limit: 100 });
         const portal = hits.filter((h) => h.source === "portal");

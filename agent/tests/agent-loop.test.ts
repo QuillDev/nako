@@ -267,6 +267,10 @@ describe("runAgentTurn: fallback, compaction, guardrails", () => {
 
     expect(result).toMatchObject({ status: "completed", text: "hello from backup", route: { provider: "p2", model: "model-2" } });
     expect(fellBack).toEqual(["p0", "p1"]);
+    const errors = (await store.agentErrors("default")).errors;
+    expect(errors.map(e => e.kind)).toEqual(["Provider retry", "Provider retry"]);
+    expect(errors[0]?.detail).toContain("429");
+    expect((await store.getMessages(sessionId, { activeOnly: true })).some(row => row.finish_reason === "provider_fallback")).toBe(false);
     const usageRows = await store.getUsageSummary();
     expect(usageRows.map((u) => [u.provider, u.model, u.input_tokens, u.output_tokens])).toEqual([["p2", "model-2", 12, 3]]);
   });
@@ -337,6 +341,29 @@ describe("runAgentTurn: fallback, compaction, guardrails", () => {
     // Below the threshold, nothing is compacted again.
     const again = await compactIfNeeded({ store, sessionId, routes: [route(model)], systemPrompt: "sys", contextWindow: 4_000 });
     expect(again.compacted).toBe(false);
+  });
+
+  test("reports structured tool failures, historical errors and turn failures only to their profile", async () => {
+    const { store, sessionId } = await freshStore();
+    const model = new ScriptedModel([[call("x", "read_file"), done("tool_use")], [done("stop")]]);
+    const states: boolean[] = [];
+    await runAgentTurn({ store, sessionId, routes: [route(model)], systemPrompt: "", userMessage: "read",
+      toolContext, executor: tools({ read_file: async () => ({ error: "missing file" }) }),
+      callbacks: { onToolEnd: (_call, result) => { states.push(result.isError); } } });
+    expect(states).toEqual([true]);
+    for (const [name, value] of [
+      ["terminal", { exit_code: 7, output: "unrelated stdout" }], ["execute_code", { error: null }],
+      ["tool_call", { results: [{ error: "nested error" }] }],
+    ] as const) await store.appendMessage({ sessionId, role: "tool", toolName: name, content: JSON.stringify(value) });
+    const other = await store.createSession({ source: "portal", profileName: "personal" });
+    await store.appendMessage({ sessionId: other.id, role: "assistant", finishReason: "failure", content: "private failure" });
+    for (let i = 0; i < 50; i++) await store.appendMessage({ sessionId, role: "assistant", finishReason: "failure", content: "provider failed" });
+    const first = await store.agentErrors("default");
+    expect(first.errors).toHaveLength(50);
+    const older = await store.agentErrors("default", first.before);
+    expect(older.errors.map(e => e.detail)).toEqual(["Call 1: nested error", "Process exited with code 7", "missing file"]);
+    expect(older.before).toBeNull();
+    expect((await store.agentErrors("personal")).errors.map(e => e.detail)).toEqual(["private failure"]);
   });
 
   test("stops after the same tool error repeats, and at the round limit", async () => {

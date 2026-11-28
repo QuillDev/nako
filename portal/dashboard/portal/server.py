@@ -219,6 +219,7 @@ class Portal(AuthRoutes, LocalAPI):
         r.add_get("/api/model/options", self.model_options)
         r.add_get("/api/model", self.model)
         r.add_post("/api/model", self.set_model)
+        r.add_get("/api/errors", self.agent_errors)
         r.add_get("/api/usage", self.usage)
         r.add_post("/api/usage/reset", self.use_reset)
         r.add_get("/api/model-picks", self.model_picks)
@@ -642,6 +643,14 @@ class Portal(AuthRoutes, LocalAPI):
         if current is None:
             raise web.HTTPNotFound(text=json.dumps({"error": "model-controls is not enabled"}), content_type="application/json")
         return web.json_response({**current, "providers": providers})
+
+    async def agent_errors(self, request):
+        self._require(request)
+        raw = request.query.get("before")
+        if raw is not None and (not raw.isascii() or not raw.isdecimal() or len(raw) > 16 or not 0 < int(raw) < 2**53):
+            raise web.HTTPBadRequest(text='{"error":"Invalid error cursor"}', content_type="application/json")
+        rows = await asyncio.to_thread(self.hub.backend.agent_errors, int(raw) if raw else None)
+        return web.json_response(rows)
 
     async def usage(self, request):
         """How much of each signed-in account's plan the shown profile has used."""

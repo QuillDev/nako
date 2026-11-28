@@ -4,12 +4,14 @@ import os
 import secrets
 import shutil
 import socket
+import sqlite3
+import sys
 import subprocess
 import tempfile
 import time
 from contextlib import ExitStack
 from pathlib import Path
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -84,6 +86,26 @@ def smoke():
         session = request(local + '/sessions', token, {'title': 'sandbox', 'text': '/status'})['session']
         transcript = local + '/sessions/' + session
         wait(lambda: any(m['role'] == 'assistant' and 'profile: default' in m['text'] for m in request(transcript, token)['messages']), agent)
+        # Seed a historic failure in the disposable transcript and exercise the signed-in gateway route.
+        with sqlite3.connect(home / 'agent/state.db') as state:
+            state.execute("INSERT INTO messages(session_id, role, tool_name, content, timestamp) VALUES (?, 'tool', 'terminal', ?, ?)",
+                          (session, '{"exit_code":7,"output":"test"}', time.time()))
+        sys.path.insert(0, str(ROOT / 'portal/dashboard'))
+        from portal.store import Store
+        store = Store(data / 'portal.db')
+        store.add_credential(b'smoke', b'fixture', 0, 'fixture')
+        login = store.start_login(b'smoke')
+        url = f'http://127.0.0.1:{port}/api/errors'
+        try:
+            urlopen(url, timeout=3)
+        except HTTPError as exc:
+            assert exc.code == 401
+        else:
+            raise AssertionError('errors accessible without sign-in')
+        with urlopen(Request(url, headers={'Cookie': 'portal=' + login}), timeout=3) as res:
+            row = json.load(res)['errors'][0]
+            assert row['session'] == session and row['detail'] == 'Process exited with code 7'
+        print('signed-in Portal found the historical tool failure through the agent gateway')
         print('portal created a chat, bun answered /status, and portal read the reply')
 
 

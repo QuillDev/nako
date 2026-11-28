@@ -49,6 +49,8 @@ export const MessageRowSchema = z.object({
   token_count: z.coerce.number().nullable(),
   finish_reason: z.string().nullable(),
   reasoning: z.string().nullable(),
+  reasoning_signature: z.string().nullable().optional(),
+  prompt_images: z.string().nullable().optional(),
   compacted: z.coerce.number(),
   active: z.coerce.number(),
   observed: z.coerce.number().default(0),

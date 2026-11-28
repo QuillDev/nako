@@ -489,7 +489,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         store: this.#runtime.store,
         sessionId: request.session.id,
         routes,
-        systemPrompt: request.systemPrompt,
+        systemPrompt: await this.#sessionPrompt(request, ctx),
         contextWindow: Math.min(...routes.map(route => contextWindowFor(route.model))),
         force: true,
         keepRatio: 0.25,
@@ -517,29 +517,20 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     return null;
   }
 
-  #buildPromptForTurn(request: TurnRequest, ctx: ProfileContext, cwd: string, route: ModelRoute | undefined): string {
+  #sessionPrompt(request: TurnRequest, ctx: ProfileContext): Promise<string> {
     const extra =
       request.session.source === "portal"
         ? "You are chatting in the user's private Nako Portal app. End every reply with <signoff>...</signoff> on its own line: a 3-9 word lowercase aside about the specific thing you just did."
         : undefined;
-    return buildSystemPrompt({
+    return this.#runtime.store.sessionPrompt(request.session.id, request.profile, () => buildSystemPrompt({
       profileHome: request.profileHome,
-      profileName: request.profile,
-      cwd,
+      soul: request.systemPrompt,
       memory: ctx.memory,
       skills: ctx.skills,
       memoryEnabled: ctx.config.memory?.memory_enabled,
       userProfileEnabled: ctx.config.memory?.user_profile_enabled,
-      model: route?.model,
-      provider: route?.provider,
-      session: {
-        source: request.session.source,
-        chatName: request.session.title ?? undefined,
-        userName: request.session.display_name ?? undefined,
-        sessionId: request.session.id,
-      },
       extra: request.session.source === "slack" ? slackSilenceHint : extra,
-    });
+    }));
   }
 
   async #resolveEffort(request: TurnRequest, ctx: ProfileContext): Promise<string | undefined> {
@@ -594,7 +585,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     }
 
     const cwd = request.workdir || request.session.cwd || ctx.config.terminal?.cwd || process.cwd();
-    const systemPrompt = this.#buildPromptForTurn(request, ctx, cwd, routes[0]);
+    const systemPrompt = await this.#sessionPrompt(request, ctx);
     const reasoningEffort = await this.#resolveEffort(request, ctx);
     const serviceTier = await this.#sessionTier(ctx, request.session.id, routes[0]!);
     const specs = filterToolsForToolsets(

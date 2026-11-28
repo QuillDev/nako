@@ -2,8 +2,9 @@
  * Google models two ways: the Gemini REST streaming API (API key), and the Antigravity CLI (`agy`)
  * driven through ACP on the user's Google sign-in. agy owns its own auth; we never read its token.
  */
-import { agySession } from "./agy-acp.ts";
-import { mkdtempSync, rmSync } from "node:fs";
+import { agySession, type AcpPromptPart } from "./agy-acp.ts";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CredentialSource } from "./anthropic.ts";
@@ -164,10 +165,10 @@ function geminiUsage(u: Json): UsageStats {
 // The CLI has clipped flattened user prompts around 192 KB without returning an error.
 const AGY_PROMPT_LIMIT_BYTES = 180_000;
 /** Flattens the whole conversation into one prompt; agy keeps no state between our calls. */
-export function formatAgyPrompt(req: CompletionRequest, images: Extract<ContentPart, { type: "image" }>[] = []): string {
-  const transcript: string[] = [];
-  const lastUser = req.messages.findLastIndex(msg => msg.role === "user");
-  for (const [index, msg] of req.messages.entries()) {
+function formatAgyPrompt(req: CompletionRequest): AcpPromptPart[] {
+  const transcript: AcpPromptPart[] = [];
+  const images: Extract<ContentPart, { type: "image" }>[] = [];
+  for (const msg of req.messages) {
     let content = msg.content;
     if (msg.role === "tool" && typeof content === "string" && content.startsWith('{"content":[')) {
       const parts = parseJsonObject(content).content;
@@ -176,28 +177,32 @@ export function formatAgyPrompt(req: CompletionRequest, images: Extract<ContentP
             p?.type === "image" && typeof p.mimeType === "string" && typeof p.base64 === "string")) content = parts;
     }
     const media = typeof content === "string" ? [] : content.filter(p => p.type === "image");
+    const firstNewImage = images.length;
     const refs = media.map(image => {
-      if (index < lastUser) return "[Earlier image]";
       let position = images.findIndex(i => i.base64 === image.base64 && i.mimeType === image.mimeType);
       if (position < 0) position = images.push(image) - 1;
       return `[Attached image ${position + 1}]`;
     });
     const text = [messageText(content), ...refs].filter(Boolean).join("\n");
-    if (msg.role === "system") transcript.push(`System:\n${text}`);
-    else if (msg.role === "user") transcript.push(`User:\n${text}`);
-    else if (msg.role === "tool") transcript.push(`Tool Result (${msg.toolCallId ?? "tool"}):\n${text}`);
+    let entry: string;
+    if (msg.role === "system") entry = `System:\n${text}`;
+    else if (msg.role === "user") entry = `User:\n${text}`;
+    else if (msg.role === "tool") entry = `Tool Result (${msg.toolCallId ?? "tool"}):\n${text}`;
     else {
-      const calls = (msg.toolCalls ?? []).map(
-        (c) => `Called ${c.name} (${c.id}) with ${JSON.stringify(c.arguments)}`,
-      );
-      transcript.push(`Assistant:\n${[text.split(/(?:^|\n)\s*Tool Result \(/, 1)[0], ...calls].filter(Boolean).join("\n")}`);
+      const calls = (msg.toolCalls ?? []).map(c => `Called ${c.name} (${c.id}) with ${JSON.stringify(c.arguments)}`);
+      entry = `Assistant:\n${[text.split(/(?:^|\n)\s*Tool Result \(/, 1)[0], ...calls].filter(Boolean).join("\n")}`;
+    }
+    transcript.push({ type: "text", text: transcript.length ? "\n\n" + entry : entry });
+    for (const image of images.slice(firstNewImage)) {
+      transcript.push({ type: "image", mimeType: image.mimeType, data: image.base64 });
     }
   }
-  return transcript.join("\n\n");
+  return transcript;
 }
 
 export type AntigravityClientOptions = {
   id?: string;
+  profileHome?: string;
   /** Path to the Antigravity ACP executable. */
   command: string;
   /** Extra argv before our flags (tests point this at a script). */
@@ -213,28 +218,35 @@ export class AntigravityClient implements ProviderClient {
   readonly #env: Record<string, string | undefined>;
 
   readonly #timeoutMs: number;
+  readonly #profileHome?: string;
 
   constructor(options: AntigravityClientOptions) {
     this.id = options.id ?? "antigravity";
     this.#command = options.command;
+    this.#profileHome = options.profileHome;
     this.#timeoutMs = options.timeoutMs ?? 180_000;
     this.#args = options.args ?? [];
     this.#env = options.env ?? process.env;
   }
 
   async *stream(req: CompletionRequest): AsyncIterable<StreamEvent> {
-    const images: Extract<ContentPart, { type: "image" }>[] = [];
-    const prompt = formatAgyPrompt(req, images);
+    const prompt = formatAgyPrompt(req);
     const host = req.agentHost;
     if (req.tools?.length && !host) throw new Error("Antigravity tools require an MCP executor");
     const instructions = [req.systemPrompt, host?.nativeTools
       ? "Use your built-in tools for workspace operations and the nako MCP server for Nako capabilities."
       : "Use only the tools supplied by the nako MCP server for this turn. If none are supplied, answer directly."].filter(Boolean).join("\n");
-    const bytes = Buffer.byteLength(prompt) + Buffer.byteLength(instructions);
+    const bytes = prompt.reduce((n, part) => n + (part.type === "text" ? Buffer.byteLength(part.text) : 0), Buffer.byteLength(instructions));
     if (bytes > AGY_PROMPT_LIMIT_BYTES) throw new PromptByteLimitError(this.id, AGY_PROMPT_LIMIT_BYTES, bytes);
-    const scratch = host?.nativeTools ? undefined : mkdtempSync(join(tmpdir(), "nako-agy-"));
+    let cwd = host?.nativeTools ? host.cwd : undefined;
+    if (!cwd && this.#profileHome && req.sessionId) {
+      const key = createHash("sha256").update(req.sessionId).digest("hex");
+      cwd = join(this.#profileHome, "cache", "agy-workspaces", key);
+      mkdirSync(cwd, { recursive: true, mode: 0o700 });
+    }
+    const scratch = cwd ? undefined : mkdtempSync(join(tmpdir(), "nako-agy-"));
     try {
-      yield* agySession([this.#command, ...this.#args], scratch ?? host!.cwd, this.#env, req.model, prompt, images,
+      yield* agySession([this.#command, ...this.#args], cwd ?? scratch!, this.#env, req.model, prompt,
         host, req.signal, this.#timeoutMs, instructions);
     } finally {
       if (scratch) rmSync(scratch, { recursive: true, force: true });

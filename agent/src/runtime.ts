@@ -6,6 +6,7 @@ import { RestartInterrupt, SteeringQueue } from "./agent/loop.ts";
 import { getProfileHome, listProfiles, loadSoulPrompt, validateProfileName } from "./config/index.ts";
 import type { AppDatabase } from "./db/database.ts";
 import type { MessageRow, SessionRow } from "./db/schemas.ts";
+import { sniffImageType } from "./tools/vision.ts";
 import { SessionStore } from "./db/sessions.ts";
 import { SecretsVault } from "./vault/vault.ts";
 
@@ -150,9 +151,24 @@ const RESUME_PREFIX = "resume_turn:";
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
 
+function imageAttachment(file: InboundFile, path: string) {
+  return file.content_type?.startsWith("image/") || IMAGE_EXT_RE.test(path);
+}
+
 function formatAttachment(file: InboundFile, savedPath: string): string {
-  const isImage = file.content_type?.startsWith("image/") || IMAGE_EXT_RE.test(savedPath);
-  return isImage ? `[Image attached at: ${savedPath}]` : `[attached: ${savedPath}]`;
+  return imageAttachment(file, savedPath) ? `[Image attached at: ${savedPath}]` : `[attached: ${savedPath}]`;
+}
+
+function attachmentMessage(text: string, saved: { file: InboundFile; path: string }[]) {
+  const content = [text, ...saved.map(a => formatAttachment(a.file, a.path))].filter(Boolean).join("\n");
+  const images = saved.flatMap(({ file, path }) => {
+    if (!imageAttachment(file, path) || file.data.length > 10 * 1024 * 1024) return [];
+    const mimeType = sniffImageType(file.data);
+    return mimeType ? [{ type: "image", mimeType, base64: Buffer.from(file.data).toString("base64") }] : [];
+  });
+  // An empty array distinguishes a literal path in new user text from a legacy attachment.
+  const promptImages = content.includes("[Image attached at:") ? JSON.stringify(images) : null;
+  return { content, promptImages };
 }
 
 /** How a transport hears what a turn does. Every hook is optional. */
@@ -287,8 +303,8 @@ export class NakoRuntime {
     if (active) {
       const profileHome = this.profileHome(profile);
       const attachments = (message.files ?? []).map((file) => ({ file, path: this.#saveAttachment(profileHome, file) }));
-      const steered = [message.text, ...attachments.map((a) => formatAttachment(a.file, a.path))].filter(Boolean).join("\n");
-      if (steered) active.steering.push(steered);
+      const steered = attachmentMessage(message.text, attachments);
+      active.steering.push(steered.content, steered.promptImages);
       return { text: "", outcome: "success", persisted: true };
     }
     return this.#enqueue(session.id, async () => {
@@ -312,8 +328,7 @@ export class NakoRuntime {
   async #saveUserMessage(sessionId: string, profile: string, message: InboundMessage): Promise<string[]> {
     const profileHome = this.profileHome(profile);
     const saved = (message.files ?? []).map((file) => ({ file, path: this.#saveAttachment(profileHome, file) }));
-    const userText = [message.text, ...saved.map((a) => formatAttachment(a.file, a.path))].filter(Boolean).join("\n");
-    await this.store.appendMessage({ sessionId, role: "user", content: userText });
+    await this.store.appendMessage({ sessionId, role: "user", ...attachmentMessage(message.text, saved) });
     return saved.map((a) => a.path);
   }
 

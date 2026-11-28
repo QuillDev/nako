@@ -46,6 +46,7 @@ export type AgentToolHost = {
 };
 
 export type CompletionRequest = {
+  sessionId?: string;
   agentHost?: AgentToolHost;
   model: string;
   systemPrompt?: string;

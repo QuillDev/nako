@@ -3,9 +3,9 @@ import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { serveAgyTools } from "./agy-mcp.ts";
 import { ProviderHttpError } from "./http.ts";
-import type { AgentToolHost, ContentPart, StreamEvent, ToolCall } from "./types.ts";
+import type { AgentToolHost, StreamEvent, ToolCall } from "./types.ts";
 
-type Image = Extract<ContentPart, { type: "image" }>;
+export type AcpPromptPart = { type: "text"; text: string } | { type: "image"; mimeType: string; data: string };
 type Update = {
   sessionUpdate: string;
   toolCallId?: string;
@@ -143,8 +143,7 @@ export async function* agySession(
   cwd: string,
   env: Record<string, string | undefined>,
   model: string,
-  prompt: string,
-  images: Image[],
+  prompt: AcpPromptPart[],
   host: AgentToolHost | undefined,
   parent: AbortSignal | undefined,
   timeoutMs: number,
@@ -190,17 +189,16 @@ export async function* agySession(
       method: "session/prompt",
       params: {
         sessionId,
-        prompt: [
-          { type: "text", text: !appendedSystem && systemPrompt ? `${systemPrompt}\n\n${prompt}` : prompt },
-          ...images.map((i) => ({ type: "image", mimeType: i.mimeType, data: i.base64 })),
-        ],
+        prompt: !appendedSystem && systemPrompt
+          ? [{ type: "text", text: systemPrompt + "\n\n" }, ...prompt]
+          : prompt,
       },
     });
   const transcript = new AcpTranscript(host);
   function* responseEvents(frame: { id: number; result: AcpResult }): Generator<StreamEvent> {
     if (frame.id === 1) {
       const caps = frame.result.agentCapabilities;
-      if (images.length && !caps?.promptCapabilities?.image) throw new Error("Antigravity CLI lacks image support");
+      if (prompt.some(part => part.type === "image") && !caps?.promptCapabilities?.image) throw new Error("Antigravity CLI lacks image support");
       appendedSystem = !!systemPrompt && canAppendSystem(caps);
       send({
         id: 2,

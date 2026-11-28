@@ -38,6 +38,8 @@ export type AppendMessageInput = {
   tokenCount?: number | null;
   finishReason?: string | null;
   reasoning?: string | null;
+  reasoningSignature?: string | null;
+  promptImages?: string | null;
   active?: boolean;
 };
 
@@ -276,6 +278,8 @@ export class SessionStore {
           token_count: input.tokenCount ?? null,
           finish_reason: input.finishReason ?? null,
           reasoning: input.reasoning ?? null,
+          reasoning_signature: input.reasoningSignature ?? null,
+          prompt_images: input.promptImages ?? null,
           compacted: 0,
           active: input.active === false ? 0 : 1,
           observed: 0,
@@ -297,6 +301,13 @@ export class SessionStore {
     });
 
     return inserted;
+  }
+
+  async snapshotMessageImages(id: number, images: string): Promise<string> {
+    await this.db.updateTable("messages").set({ prompt_images: images })
+      .where("id", "=", id).where("prompt_images", "is", null).execute();
+    const row = await this.db.selectFrom("messages").select("prompt_images").where("id", "=", id).executeTakeFirstOrThrow();
+    return row.prompt_images ?? "[]";
   }
 
   async getMessages(sessionId: string, options?: { activeOnly?: boolean; limit?: number }): Promise<MessageRow[]> {
@@ -474,6 +485,16 @@ export class SessionStore {
       snippet: (r.content ?? "").slice(0, 280),
       timestamp: r.timestamp,
     }));
+  }
+
+  async sessionPrompt(sessionId: string, profile: string, build: () => string): Promise<string> {
+    // Legacy imports may contain a different runtime's system_prompt. Start a Nako snapshot once.
+    const key = `nako_prompt:${JSON.stringify([profile, sessionId])}`;
+    const saved = await this.getKv(key);
+    if (saved !== null) return saved;
+    await this.db.insertInto("kv").values({ key, value: build() })
+      .onConflict(oc => oc.column("key").doNothing()).execute();
+    return (await this.db.selectFrom("kv").select("value").where("key", "=", key).executeTakeFirstOrThrow()).value;
   }
 
   async getKv(key: string): Promise<string | null> {

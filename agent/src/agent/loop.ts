@@ -1,10 +1,11 @@
+import { join } from "node:path";
 import { isContextOverflow, PromptByteLimitError } from "../providers/http.ts";
 /** The streaming agent turn: provider rounds, parallel tool execution, steering, cancellation, usage. */
 import { toolFailure } from "../tools/failure.ts";
 import type { SessionStore } from "../db/sessions.ts";
 import { contextWindowFor, type ModelRoute, streamWithFallback } from "../providers/registry.ts";
 import type { AgentToolHost, ChatMessage, StreamEvent, ToolCall, ToolContext, ToolSchemaSpec, UsageStats } from "../providers/types.ts";
-import { compactIfNeeded, rowToMessage, splitHistory, systemWithSummaries } from "./compaction.ts";
+import { compactIfNeeded, hydrateUserImages, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
 
 export interface ToolExecutor {
   execute(call: ToolCall, ctx: ToolContext): Promise<unknown>;
@@ -12,13 +13,13 @@ export interface ToolExecutor {
 
 /** User messages typed while a turn runs; drained between tool rounds. */
 export class SteeringQueue {
-  #items: string[] = [];
+  #items: { content: string; promptImages: string | null }[] = [];
 
-  push(text: string): void {
-    if (text.trim()) this.#items.push(text);
+  push(text: string, promptImages: string | null = null): void {
+    if (text.trim()) this.#items.push({ content: text, promptImages });
   }
 
-  drain(): string[] {
+  drain() {
     const out = this.#items;
     this.#items = [];
     return out;
@@ -151,8 +152,6 @@ class TurnRunner {
   readonly #opts: RunTurnOptions;
   readonly #callbacks: TurnCallbacks;
   readonly #usage: UsageStats = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 };
-  // Anthropic thinking signatures aren't stored in the DB; keep them for this turn's tool rounds.
-  readonly #signatures = new Map<number, string>();
   #rounds = 0;
   #lastText = "";
   #lastRoute: ModelRoute | undefined;
@@ -204,15 +203,15 @@ class TurnRunner {
       return this.#streamFailed(error);
     }
     this.#lastText = output.text;
-    const assistant = await this.#opts.store.appendMessage({
+    await this.#opts.store.appendMessage({
       sessionId: this.#opts.sessionId,
       role: "assistant",
       content: output.text,
       toolCalls: output.calls.length > 0 ? JSON.stringify(output.calls) : null,
       reasoning: output.reasoning || null,
+      reasoningSignature: output.signature || null,
       finishReason: output.finishReason,
     });
-    if (output.signature) this.#signatures.set(assistant.id, output.signature);
 
     if (output.calls.length === 0) {
       if (signal?.aborted) return "interrupted";
@@ -255,20 +254,14 @@ class TurnRunner {
   async #history(): Promise<{ system: string; messages: ChatMessage[] }> {
     const rows = await this.#opts.store.getMessages(this.#opts.sessionId, { activeOnly: true });
     const { summaries, conversation } = splitHistory(rows);
-    let lastUserIdx = -1;
-    for (let i = conversation.length - 1; i >= 0; i -= 1) {
-      if (conversation[i]!.role === "user") {
-        lastUserIdx = i;
-        break;
-      }
+    // A pre-upgrade pending upload has only its saved path. Snapshot it once when first sent.
+    const latest = conversation.findLast(row => row.role === "user");
+    if (latest && latest.prompt_images == null && latest.content?.includes("[Image attached at:")) {
+      const parts = hydrateUserImages(latest.content, join(this.#opts.toolContext.profileHome, "attachments"));
+      const images = Array.isArray(parts) ? parts.filter(part => part.type === "image") : [];
+      latest.prompt_images = await this.#opts.store.snapshotMessageImages(latest.id, JSON.stringify(images));
     }
-    const messages = conversation.map((row, idx) => {
-      const msg = rowToMessage(row, { inlineImages: idx === lastUserIdx });
-      const signature = this.#signatures.get(row.id);
-      if (signature) msg.reasoningSignature = signature;
-      return msg;
-    });
-    return { system: systemWithSummaries(this.#opts.systemPrompt, summaries), messages };
+    return { system: this.#opts.systemPrompt, messages: [...summaryMessages(summaries), ...conversation.map(rowToMessage)] };
   }
 
   async #streamWithContextRecovery(): Promise<RoundOutput> {
@@ -288,6 +281,7 @@ class TurnRunner {
     this.#partial = out;
     this.#providerRanTool = false;
     const request = {
+      sessionId: this.#opts.sessionId,
       systemPrompt: system,
       messages,
       tools: this.#opts.tools,
@@ -417,9 +411,9 @@ class TurnRunner {
 
   async #injectSteering(): Promise<boolean> {
     const queued = this.#opts.steering?.drain() ?? [];
-    for (const text of queued) {
-      await this.#opts.store.appendMessage({ sessionId: this.#opts.sessionId, role: "user", content: text });
-      this.#callbacks.onSteer?.(text);
+    for (const message of queued) {
+      await this.#opts.store.appendMessage({ sessionId: this.#opts.sessionId, role: "user", ...message });
+      this.#callbacks.onSteer?.(message.content);
     }
     return queued.length > 0;
   }

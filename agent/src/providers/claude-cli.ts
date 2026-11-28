@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { type ChildProcessByStdio, spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
@@ -33,6 +34,8 @@ function loginEnvironment(credential: Credential, maxTokens?: number): NodeJS.Pr
   env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
   env.CLAUDE_CODE_DISABLE_CLAUDE_MDS = "1";
   env.ENABLE_TOOL_SEARCH = "false";
+  // Nako marks its transcript below. CLI-added breakpoints can use all four API slots.
+  env.DISABLE_PROMPT_CACHING = "1";
   if (maxTokens !== undefined) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(maxTokens);
   return env;
 }
@@ -64,6 +67,11 @@ function cliArguments(req: CompletionRequest, system: string[], directory: strin
   const args = ["-p", "--model", req.model, "--system-prompt-file", systemFile, "--input-format", "stream-json",
     "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--no-session-persistence",
     "--tools", "", "--disable-slash-commands", "--strict-mcp-config", "--setting-sources", "", "--max-turns", "1", "--permission-mode", "dontAsk"];
+  if (req.sessionId) {
+    // Nako session IDs include a timestamp. The CLI requires a UUID for its conversation.
+    const hex = createHash("sha256").update(req.sessionId).digest("hex");
+    args.push("--session-id", `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`);
+  }
   if (req.tools?.length) {
     const manifest = join(directory, "tools.json");
     writeFileSync(manifest, JSON.stringify(req.tools), { mode: 0o600 });
@@ -77,9 +85,17 @@ function cliArguments(req: CompletionRequest, system: string[], directory: strin
 
 async function replayHistory(messages: History["messages"], stdin: Writable, lines: AsyncIterableIterator<string>) {
   // An earlier user frame must be acknowledged as history before the next frame is submitted.
+  const firstUser = messages.findIndex(message => message.role === "user");
+  const previousUser = messages.findLastIndex((message, index) => message.role === "user" && index < messages.length - 1);
   for (const [index, message] of messages.entries()) {
     for (const block of message.content) {
       if (block.type === "tool_use") block.name = `mcp__nako__${block.name}`;
+    }
+    // Claude Code appends its own date reminder after the submitted turn. Cache the
+    // first, previous and newest user/tool-result prefixes, all before that reminder.
+    if (message.role === "user" && (index === firstUser || index === previousUser || index === messages.length - 1)) {
+      const last = message.content.at(-1);
+      if (last) last.cache_control = { type: "ephemeral" };
     }
     const replay = message.role === "user" && index < messages.length - 1;
     stdin.write(JSON.stringify({ type: message.role, message, ...(replay ? { shouldQuery: false } : {}) }) + "\n");
@@ -170,10 +186,12 @@ export class ClaudeCliClient implements ProviderClient {
     const history = toAnthropicMessages(req.messages, false);
     if (history.messages.at(-1)?.role !== "user") throw new Error("Claude needs a user message or a tool result");
     const toolNames = new Map((req.tools ?? []).map(tool => [`mcp__nako__${tool.name}`, tool.name]));
+    const cwd = join(this.auth.profileHome, "cache", "claude-workspace");
+    mkdirSync(cwd, { recursive: true, mode: 0o700 });
     const directory = mkdtempSync(join(tmpdir(), "nako-claude-"));
     try {
       const args = cliArguments(req, history.system, directory);
-      const child = spawn(this.command, args, { env, cwd: directory, detached: true, stdio: ["pipe", "pipe", "ignore"] });
+      const child = spawn(this.command, args, { env, cwd, detached: true, stdio: ["pipe", "pipe", "ignore"] });
       const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
       const exit = new Promise<number | null>((resolve) => {
         child.once("close", resolve);

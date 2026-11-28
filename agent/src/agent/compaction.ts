@@ -1,5 +1,6 @@
 /** Token estimates, session-history conversion, and summarizing older turns when the context fills up. */
-import { existsSync, readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import type { SessionStore } from "../db/sessions.ts";
 import { storedToolCalls } from "../db/tool-calls.ts";
 import type { MessageRow } from "../db/schemas.ts";
@@ -33,15 +34,16 @@ export function summaryText(row: MessageRow): string {
   return (row.content ?? "").replace(SUMMARY_PREFIX, "");
 }
 
-export function hydrateUserImages(text: string): string | ContentPart[] {
+export function hydrateUserImages(text: string, attachmentDir: string): string | ContentPart[] {
   const parts: ContentPart[] = [];
   let matched = false;
   for (const m of text.matchAll(IMAGE_ATTACH_RE)) {
     const filePath = m[1]?.trim();
-    if (!filePath || !existsSync(filePath)) continue;
+    if (!filePath || dirname(resolve(filePath)) !== resolve(attachmentDir)) continue;
     try {
+      const info = lstatSync(filePath);
+      if (!info.isFile() || !info.size || info.size > MAX_INLINE_IMAGE_BYTES) continue;
       const bytes = readFileSync(filePath);
-      if (bytes.length === 0 || bytes.length > MAX_INLINE_IMAGE_BYTES) continue;
       const mimeType = sniffImageType(bytes);
       if (!mimeType) continue;
       if (!matched) {
@@ -67,16 +69,21 @@ function toolResultContent(raw: string): string | ContentPart[] {
   }
 }
 
-export function rowToMessage(row: MessageRow, options?: { inlineImages?: boolean }): ChatMessage {
+export function rowToMessage(row: MessageRow): ChatMessage {
   const role = row.role === "assistant" || row.role === "tool" || row.role === "system" ? row.role : "user";
   const raw = row.content ?? "";
-  const content = role === "tool" ? toolResultContent(raw) : role === "user" && options?.inlineImages ? hydrateUserImages(raw) : raw;
+  let content = role === "tool" ? toolResultContent(raw) : raw;
+  if (role === "user" && row.prompt_images) {
+    const images: ContentPart[] = JSON.parse(row.prompt_images);
+    if (images.length) content = [{ type: "text", text: raw }, ...images];
+  }
   const msg: ChatMessage = { role, content };
   const calls = storedToolCalls(row.tool_calls).filter(call => call.name);
   if (calls.length) msg.toolCalls = calls;
   if (row.tool_call_id) msg.toolCallId = row.tool_call_id;
   if (row.tool_name) msg.toolName = row.tool_name;
   if (row.reasoning) msg.reasoning = row.reasoning;
+  if (row.reasoning_signature) msg.reasoningSignature = row.reasoning_signature;
   return msg;
 }
 
@@ -85,11 +92,9 @@ export function splitHistory(rows: MessageRow[]): { summaries: MessageRow[]; con
   return { summaries: rows.filter(isSummaryRow), conversation: rows.filter((r) => !isSummaryRow(r)) };
 }
 
-/** Summaries ride at the end of the system prompt because the store appends them after kept rows. */
-export function systemWithSummaries(systemPrompt: string, summaries: MessageRow[]): string {
-  if (summaries.length === 0) return systemPrompt;
-  const text = summaries.map(summaryText).join("\n\n");
-  return `${systemPrompt}\n\n# Summary of earlier conversation (older turns were compacted)\n${text}`;
+/** A compaction replaces older history. Keep its summary at conversation priority. */
+export function summaryMessages(summaries: MessageRow[]): ChatMessage[] {
+  return summaries.map(row => ({ role: "user", content: row.content ?? "" }));
 }
 
 const SUMMARIZER_PROMPT = [
@@ -147,7 +152,7 @@ export async function compactIfNeeded(opts: CompactionOptions): Promise<Compacti
   const rows = await opts.store.getMessages(opts.sessionId, { activeOnly: true });
   const { summaries, conversation } = splitHistory(rows);
   const messages = conversation.map((r) => rowToMessage(r));
-  const tokensBefore = estimateTokens(messages, systemWithSummaries(opts.systemPrompt, summaries));
+  const tokensBefore = estimateTokens([...summaryMessages(summaries), ...messages], opts.systemPrompt);
   const threshold = opts.contextWindow * (opts.thresholdRatio ?? 0.8);
   if (!opts.force && tokensBefore <= threshold) return { compacted: false, tokensBefore };
 
@@ -174,6 +179,7 @@ export async function compactIfNeeded(opts: CompactionOptions): Promise<Compacti
   let summary = "";
   let usage: UsageStats | undefined;
   for await (const { route, event } of streamWithFallback(opts.routes, {
+    sessionId: opts.sessionId,
     systemPrompt: SUMMARIZER_PROMPT,
     messages: [{ role: "user", content: transcript }],
     maxTokens: Math.max(64, Math.min(4_000, Math.floor(opts.contextWindow * 0.15))),

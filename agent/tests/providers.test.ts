@@ -135,6 +135,10 @@ for await (const line of readline) {
   if (frame.shouldQuery === false) console.log(JSON.stringify({type:"result",num_turns:0}));
 }
 if (frames.length !== 3 || frames[1].message.content[0].name !== "mcp__nako__get_weather") process.exit(2);
+if (process.cwd() !== ${JSON.stringify(join(home, "cache", "claude-workspace"))}) process.exit(3);
+if (frames[2].message.content.at(-1).cache_control?.type !== "ephemeral") process.exit(4);
+const sessionArg = process.argv.indexOf("--session-id");
+if (sessionArg === -1 || !/^[0-9a-f-]{36}$/.test(process.argv[sessionArg+1])) process.exit(5);
 for (const event of [
   {type:"message_start",message:{usage:{input_tokens:10}}},
   {type:"content_block_start",index:0,content_block:{type:"tool_use",name:"mcp__nako__get_weather",id:"next"}},
@@ -145,7 +149,7 @@ console.log(JSON.stringify({type:"result",subtype:"error_max_turns",is_error:tru
 process.exitCode = 1;
 `, { mode: 0o700 });
   const client = new ClaudeCliClient(auth, command);
-  const events = await collect(client.stream({ messages: TOOL_HISTORY, model: "claude-opus-5-5[1m]", tools: [WEATHER_TOOL] }));
+  const events = await collect(client.stream({ sessionId: "existing-session", messages: TOOL_HISTORY, model: "claude-opus-5-5[1m]", tools: [WEATHER_TOOL] }));
   expect(events).toContainEqual({ type: "tool-call", call: { id: "next", name: "get_weather", arguments: { city: "Paris" } } });
   expect(events.at(-1)?.type).toBe("done");
 });
@@ -449,10 +453,11 @@ for await (const line of createInterface({input:process.stdin})) {
       { role: "tool", toolName: "vision_analyze", content: JSON.stringify({ content: [image] }) },
     ] }));
     const parts = JSON.parse(readFileSync(seen, "utf8"));
-    expect(parts).toHaveLength(2);
-    expect(parts[0].text).toContain("Which color?");
+    expect(parts).toHaveLength(4);
+    expect(parts[1].text).toContain("Which color?");
+    expect(parts[3].text).toContain("[Attached image 1]");
     expect(parts[0].text).not.toContain(image.base64);
-    expect(parts[1]).toEqual({ type: "image", mimeType: "image/png", data: image.base64 });
+    expect(parts[2]).toEqual({ type: "image", mimeType: "image/png", data: image.base64 });
     expect(textOf(events, "text-delta")).toBe("magenta");
   });
 
@@ -463,7 +468,7 @@ for await (const line of createInterface({input:process.stdin})) {
 import {createInterface} from "node:readline";
 for await (const line of createInterface({input:process.stdin})) {
   const {id, method, params} = JSON.parse(line);
-  if(method==="session/prompt" && params.prompt[0].text.includes("hang")) continue;
+  if(method==="session/prompt" && params.prompt.some(p=>p.text?.includes("hang"))) continue;
   const result = method==="session/new" ? {sessionId:"s",models:{currentModelId:"test"}} : method==="session/prompt" ? {stopReason:"end_turn"} : {};
   console.log(JSON.stringify({id, result}));
 }`);

@@ -86,6 +86,7 @@ export interface AgentRuntimeFacade {
   runTurn: (request: TurnRequest, callbacks: TurnCallbacks) => Promise<TurnOutput>;
   providers: (profile: string) => Promise<unknown[]>;
   usage?: (profile: string) => Promise<unknown[]>;
+  useReset?: (profile: string, provider: string, account: string, force: boolean, grant: string) => Promise<unknown>;
   signIns?: ProviderSignIns;
   setProviderKey?: (profile: string, slug: string, value: string) => Promise<void>;
   removeProviderKey?: (profile: string, slug: string) => Promise<void>;

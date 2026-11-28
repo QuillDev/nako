@@ -658,7 +658,9 @@ class Portal(AuthRoutes, LocalAPI):
         if not isinstance(body, dict) or not isinstance(body.get("provider"), str) or not body["provider"].strip():
             raise web.HTTPBadRequest(text=json.dumps({"error": "Pick a provider"}), content_type="application/json")
         account = body.get("account") if isinstance(body.get("account"), str) else ""
-        force = bool(body.get("force"))
+        force = body.get("force", False)
+        if not isinstance(force, bool):
+            raise web.HTTPBadRequest(text=json.dumps({"error": "Reset confirmation must be true or false"}), content_type="application/json")
         grant = body.get("grant") if isinstance(body.get("grant"), str) else ""
         try:
             args = (body["provider"].strip(), account, force, grant) if grant else (body["provider"].strip(), account, force)

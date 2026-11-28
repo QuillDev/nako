@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 import { createAgentFacade } from "../src/agent/facade.ts";
 import { ensureProfileDirs } from "../src/config/index.ts";
 import { openDatabase } from "../src/db/database.ts";
@@ -216,4 +217,88 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
     expect(runtime.vault().get("DEMO_API_KEY")).toBe("super-secret-value-999");
     expect(events).toContain("secrets_changed");
   });
+});
+
+const jwt = (claims: object) => `x.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.y`;
+
+describe("Plan usage over the Portal link", () => {
+  test("reports ChatGPT and Antigravity plan limits under the window names the usage page shows", async () => {
+    const root = makeTempDir("nako-usage-");
+    ensureProfileDirs(root);
+    const token = jwt({ exp: 4_000_000_000, "https://api.openai.com/auth": { chatgpt_account_id: "acct-1" } });
+    writeFileSync(join(root, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens: { access_token: token, refresh_token: "r" } } } }));
+    const seen: Array<{ url: string; account: string | null }> = [];
+    let availableCredits = 4;
+    const mockFetch = async (url: string, init?: RequestInit) => {
+      seen.push({ url, account: new Headers(init?.headers).get("ChatGPT-Account-ID") });
+      if (init?.method === "POST") {
+        expect(url).toBe("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume");
+        expect(JSON.parse(String(init.body)).redeem_request_id).toMatch(/^[0-9a-f-]{36}$/);
+        availableCredits--;
+        return Response.json({ code: "reset" });
+      }
+      return Response.json({ rate_limit_reset_credits: { available_count: availableCredits }, rate_limit: { primary_window: { used_percent: 80, limit_window_seconds: 604800, reset_at: 1796191861 }, secondary_window: null } });
+    };
+    const agy = join(root, "agy");
+    writeFileSync(agy, `#!/usr/bin/env bun
+if (process.argv[2] === "--version") { console.log("agy 1.5.18"); process.exit(0); }
+console.log(JSON.stringify({ status: "SUCCESS", num_turns: 0, command: { name: "usage", data: { groups: [
+  { name: "Gemini Models", buckets: [{ window: "weekly", remaining_fraction: 0.75, reset_time: "2026-12-03T07:02:25Z" }, { window: "5h", remaining_fraction: 0.5, reset_time: "2026-11-28T02:40:10Z" }] },
+  { name: "Claude and GPT models", buckets: [{ window: "5h", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" }, { window: "weekly" }] },
+] } } }));
+`, { mode: 0o700 });
+
+    const db = await openDatabase(":memory:");
+    const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
+    runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: agy });
+    cleanups.push(() => runtime.close());
+
+    const usage = await (new PortalLink(runtime).methods().usage as () => Promise<unknown>)();
+    expect(usage).toEqual([
+      { provider: "openai-codex", label: "ChatGPT (Codex)", accounts: [{ label: "", note: null, resets: { available: 4, usable: true, account: "acct-1" }, windows: [
+        { label: "Current week", used_percent: 80, resets_at: "2026-12-02T06:11:01.000Z" },
+      ] }] },
+      { provider: "antigravity", label: "Antigravity", accounts: [{ label: "", note: null, windows: [
+        { label: "Gemini 7d", used_percent: 25, resets_at: "2026-12-03T07:02:25.000Z" },
+        { label: "Gemini 5h", used_percent: 50, resets_at: "2026-11-28T02:40:10.000Z" },
+        { label: "Claude/GPT 5h", used_percent: 0, resets_at: null },
+      ] }] },
+    ]);
+    expect(seen).toEqual([{ url: "https://chatgpt.com/backend-api/wham/usage", account: "acct-1" }]);
+    const redeem = new PortalLink(runtime).methods().use_reset as (provider: string, account: string, force: boolean) => Promise<unknown>;
+    await expect(redeem("openai-codex", "acct-old", true)).rejects.toThrow("current ChatGPT account");
+    await expect(redeem("openai-codex", "acct-1", false)).rejects.toThrow("allowance remaining");
+    const accepted = redeem("openai-codex", "acct-1", true);
+    await expect(redeem("openai-codex", "acct-1", true)).rejects.toThrow("already in progress");
+    expect(await accepted).toMatchObject({ redeemed: true });
+    expect(availableCredits).toBe(3);
+  });
+});
+
+test("the Portal sends the selected Claude organization and grant to the reset service", async () => {
+  const root = makeTempDir("nako-reset-link-");
+  ensureProfileDirs(root);
+  const credsDir = join(root, "claude-logins", "selected");
+  mkdirSync(credsDir, { recursive: true });
+  writeFileSync(join(credsDir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "selected-token" } }));
+  writeFileSync(join(credsDir, ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: "user-two", organizationUuid: "org-two" } }));
+  const key = createHash("sha256").update(JSON.stringify(["user-two", "org-two"])).digest("hex");
+  const writes: string[] = [];
+  const fetchReset = async (path: RequestInfo | URL, request?: RequestInit) => {
+    expect(new Headers(request?.headers).get("authorization")).toBe("Bearer selected-token");
+    if (request?.method === "POST") {
+      writes.push(String(path));
+      expect(JSON.parse(String(request.body)).grant_id).toBe("weekly-grant");
+      return Response.json({ result: "reset" });
+    }
+    return Response.json({ cedar_ember: { eligible: true, grants: [{ id: "weekly-grant", usable_now: true, resets_left: 1, type: "weekly" }] } });
+  };
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), profile: "default" });
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: fetchReset });
+  cleanups.push(() => runtime.close());
+  const redeem = new PortalLink(runtime).methods().use_reset as (provider: string, account: string, force: boolean, grant: string) => Promise<unknown>;
+  await expect(redeem("claude-subscription", "stale-account", true, "weekly-grant")).rejects.toThrow("linked Claude account");
+  await expect(redeem("claude-subscription", key, true, "expired")).rejects.toThrow("no longer available");
+  expect(await redeem("claude-subscription", key, true, "weekly-grant")).toMatchObject({ redeemed: true });
+  expect(writes).toEqual(["https://api.anthropic.com/api/organizations/org-two/reset_rate_limits"]);
 });

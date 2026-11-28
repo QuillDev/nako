@@ -55,7 +55,7 @@ export function claudeInfo(dir: string, id: string) {
   const email = string(info.emailAddress);
   const principal = string(info.accountUuid) || email.toLowerCase();
   const identity = principal ? JSON.stringify([principal, string(info.organizationUuid)]) : "";
-  return { identity, account: { id, label: email || "Claude", email,
+  return { identity, organizationId: string(info.organizationUuid), account: { id, label: email || "Claude", email,
     plan: string(info.planDisplayName) || string(oauth.subscriptionType), signed_in: Boolean(string(oauth.accessToken)) } };
 }
 

@@ -57,7 +57,9 @@ function period(label: string) {
 
 const titles: Record<string, string> = {
   "openai-codex": "ChatGPT / Codex",
+  "claude-subscription": "Claude",
   "claude-subscription-directsdk-experimental": "Claude",
+  antigravity: "Google Antigravity",
   "antigravity-oauth": "Google Antigravity",
 }
 
@@ -162,14 +164,18 @@ function ResetRow({ provider, targetLabel, resets, windows, maxUsed, onUpdate, o
   // A model's own reset is judged by that model's limit; anything else by the account's.
   const usedFor = (kind: string) => {
     const own = windows.find(w => w.scope === "model" && w.label.toLowerCase().startsWith(`${kind.toLowerCase()} `))
-    return own ? Math.round(own.used_percent) : maxUsed
+    if (own) return Math.round(own.used_percent)
+    if (kind === "Fable") return null
+    const periodLabel = kind === "weekly" ? "Current week" : kind === "5-hour" ? "Current session" : null
+    const window = periodLabel && windows.find(w => !w.scope && w.label === periodLabel)
+    return window ? Math.round(window.used_percent) : windows.length ? maxUsed : null
   }
   const items = (resets.options && resets.options.length > 0
     ? resets.options.map(option => {
         const kind = option.label.replace(/\s*reset$/i, "")
         const used = usedFor(kind)
         return { key: option.id, grant: option.id, available: option.available, usable: option.usable, kind,
-                 note: used >= 100 ? null : `${kind.charAt(0).toUpperCase() + kind.slice(1)} is at ${used}% used. A reset now replaces what's left of it.` }
+                 note: used === null || used >= 100 ? null : `${kind.charAt(0).toUpperCase() + kind.slice(1)} is at ${used}% used. A reset now replaces what's left of it.` }
       })
     : [{ key: "default", grant: "", available: resets.available, usable: resets.usable, kind: "weekly",
          note: maxUsed >= 100
@@ -288,12 +294,13 @@ export function UsageSettings({ state, providers, session, onUpdate, onError }: 
               rows.push({ window, label: p.label, length: p.length })
               groups.set(p.group, rows)
             }
-            if (!groups.size) return []
+            if (!groups.size && !account.resets?.available && !account.note) return []
             const identity = identities?.find(a => a.id === account.label || a.label === account.label)
             const label = identity?.email || (/^(primary|secondary)$/i.test(account.label) ? `Account ${index + 1}` : account.label)
             const maxUsed = Math.max(0, ...account.windows.filter(w => w.scope !== "model").map(w => Math.round(w.used_percent)))
             return <div key={account.label || index} className="space-y-3" data-usage-account={account.label}>
               {label && <p className="break-words font-medium text-sm">{label}</p>}
+              {account.note && <p className="text-sm text-muted-foreground">{account.note}</p>}
               {Array.from(groups, ([group, rows]) => <div className="space-y-3" key={group}>
                 {group && <p className="font-medium text-sm">{group}</p>}
                 {rows.sort((a, b) => a.length - b.length).map(row => <Limit key={row.window.label} {...row} now={now} showReset={row.length > 5 * hour && firstReset(row.window)} />)}

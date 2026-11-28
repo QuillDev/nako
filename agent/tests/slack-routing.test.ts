@@ -61,6 +61,57 @@ test("Slack replies in place, including threaded DMs, and ignores redelivery aft
   } finally { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
+test("a reply under a cron post starts its chat knowing the thread so far, once", async () => {
+  const root = mkdtempSync(join(tmpdir(), "nako-slack-thread-"));
+  const prompts: string[] = [];
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), facade: {
+    ...createStubFacade(), runTurn: async req => { prompts.push(req.text); return { text: "on it", outcome: "success" }; },
+  } });
+  // Like Slack: the thread holds the cron post and every reply, and conversations.replies refuses a JSON body.
+  const thread = [
+    { ts: "100.1", user: "UBOT", bot_id: "B1", text: "ovh vps-4 is in stock, $27.50/mo" },
+    { ts: "100.2", user: "UFRIEND", text: "nice" },
+  ];
+  let sockets: ServerWebSocket<undefined>[] = [];
+  const server = Bun.serve<undefined>({ port: 0, hostname: "127.0.0.1",
+    async fetch(req, local) {
+      const url = new URL(req.url);
+      if (url.pathname === "/socket" && local.upgrade(req)) return;
+      if (url.pathname === "/auth.test") return Response.json({ ok: true, user_id: "UBOT" });
+      if (url.pathname === "/apps.connections.open") return Response.json({ ok: true, url: `ws://${url.host}/socket` });
+      if (url.pathname === "/conversations.replies") {
+        if (req.headers.get("content-type")?.includes("json")) return Response.json({ ok: false, error: "invalid_arguments" });
+        const form = new URLSearchParams(await req.text());
+        return Response.json({ ok: true, messages: form.get("channel") === "C1" && form.get("ts") === "100.1" ? thread : [] });
+      }
+      if (url.pathname === "/chat.postMessage") {
+        const body = await req.json();
+        const ts = `100.${thread.length + 1}`;
+        thread.push({ ts, user: "UBOT", bot_id: "B1", text: body.text });
+        return Response.json({ ok: true, ts });
+      }
+      return Response.json({ ok: false });
+    }, websocket: { open(ws) { sockets = [...sockets, ws]; ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
+  });
+  const slack = new SlackTransport(runtime, { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
+  function reply(id: string, text: string) {
+    const ts = `100.${thread.length + 1}`;
+    thread.push({ ts, user: "UHUMAN", text });
+    sockets.at(-1)!.send(JSON.stringify({ type: "events_api", envelope_id: id, payload: { event: {
+      type: "message", user: "UHUMAN", channel: "C1", channel_type: "channel", text, ts, thread_ts: "100.1", parent_user_id: "UBOT",
+    } } }));
+  }
+  try {
+    await slack.start(); await until(() => sockets.length === 1);
+    reply("a", "can you order one?"); await until(() => prompts.length === 1);
+    reply("b", "the cheapest plan"); await until(() => prompts.length === 2);
+    expect(prompts).toEqual([
+      "[Thread context: earlier messages in this Slack thread]\nyou (bot): ovh vps-4 is in stock, $27.50/mo\n<@UFRIEND>: nice\n[End of thread context]\n\ncan you order one?",
+      "the cheapest plan",
+    ]);
+  } finally { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
 test("Slack stays silent on NO_REPLY and posts ordinary replies once they finish", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-quiet-"));
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });

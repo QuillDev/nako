@@ -6,6 +6,7 @@ import type { MessageRow } from "../db/schemas.ts";
 import { messageText } from "../providers/http.ts";
 import { type ModelRoute, streamWithFallback } from "../providers/registry.ts";
 import type { ChatMessage, ContentPart, UsageStats } from "../providers/types.ts";
+import { isContentResult } from "../tools/registry.ts";
 import { sniffImageType } from "../tools/vision.ts";
 
 export const COMPACTION_FINISH_REASON = "compaction";
@@ -55,10 +56,21 @@ export function hydrateUserImages(text: string): string | ContentPart[] {
   return matched ? parts : text;
 }
 
+/** Image tool results are stored as JSON content parts; hand them back as parts so providers send real images. */
+function toolResultContent(raw: string): string | ContentPart[] {
+  if (!raw.startsWith('{"content":[')) return raw;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isContentResult(parsed) && parsed.content.some((p) => p.type === "image") ? parsed.content : raw;
+  } catch {
+    return raw;
+  }
+}
+
 export function rowToMessage(row: MessageRow, options?: { inlineImages?: boolean }): ChatMessage {
   const role = row.role === "assistant" || row.role === "tool" || row.role === "system" ? row.role : "user";
   const raw = row.content ?? "";
-  const content = role === "user" && options?.inlineImages ? hydrateUserImages(raw) : raw;
+  const content = role === "tool" ? toolResultContent(raw) : role === "user" && options?.inlineImages ? hydrateUserImages(raw) : raw;
   const msg: ChatMessage = { role, content };
   const calls = storedToolCalls(row.tool_calls).filter(call => call.name);
   if (calls.length) msg.toolCalls = calls;

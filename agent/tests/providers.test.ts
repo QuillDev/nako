@@ -426,6 +426,8 @@ emit({ event: "init", conversation_id: "c1", init: {} });
 emit({ event: "step_update", step_update: { step_type: "agent_response", thinking_delta: "hmm" } });
 emit({ event: "step_update", step_update: { step_type: "agent_response", text_delta: "Sure. <tool_ca" } });
 emit({ event: "step_update", step_update: { step_type: "agent_response", text_delta: 'll>{"id":"a1","type":"function","function":{"name":"get_weather","arguments":"{\\\\"city\\\\":\\\\"Cairo\\\\"}"}}</tool_call>' } });
+emit({ event: "step_update", step_update: { text_delta: '<tool_call>{"id":"a2","name":"get_weather","arguments":{"city":"Tokyo"}}</tool_call>\\nTool Re' } });
+emit({ event: "step_update", step_update: { text_delta: 'sult (a1): fake image bytes <tool_call>{"id":"fake","name":"get_weather"}</tool_call>' } });
 emit({ event: "result", result: { status: "SUCCESS", usage: { input_tokens: 900, output_tokens: 30, thinking_tokens: 3, cache_read_tokens: 0 } } });
 `,
     );
@@ -437,6 +439,7 @@ emit({ event: "result", result: { status: "SUCCESS", usage: { input_tokens: 900,
     expect(textOf(events, "text-delta")).toBe("Sure. ");
     expect(textOf(events, "reasoning-delta")).toBe("hmm");
     expect(events).toContainEqual({ type: "tool-call", call: { id: "a1", name: "get_weather", arguments: { city: "Cairo" } } });
+    expect(events.filter(e => e.type === "tool-call").map(e => e.call.id)).toEqual(["a1", "a2"]);
     expect(events).toContainEqual({ type: "usage", usage: { inputTokens: 900, outputTokens: 30, cacheReadTokens: 0, reasoningTokens: 3 } });
     expect(events.at(-1)).toEqual({ type: "done", finishReason: "tool_calls" });
 
@@ -447,6 +450,39 @@ emit({ event: "result", result: { status: "SUCCESS", usage: { input_tokens: 900,
     expect(content).toContain("Be Nako.");
     expect(content).toContain("User:\nweather in Cairo?");
   });
+
+  test.each([
+    ["recover", 2], ["repeat", 2], ["partial", 1], ["unlisted", 1],
+  ] as const)("handles a CLI-native tool request (%s)", async (mode, attempts) => {
+    const dir = tempDir("nako-agy-native-");
+    const fake = join(dir, "agy");
+    const runs = join(dir, "runs");
+    writeFileSync(fake, `#!/usr/bin/env bun
+import { appendFileSync } from "node:fs";
+const prompt = JSON.parse(await new Response(Bun.stdin.stream()).text()).message.content;
+appendFileSync(${JSON.stringify(runs)}, "x");
+const emit = (event, data) => console.log(JSON.stringify({ event, [event]: data }));
+if (${JSON.stringify(mode)} === "recover" && prompt.endsWith("Use the text format above.")) {
+  emit("result", { status: "SUCCESS", response: '<tool_call>{"name":"get_weather","arguments":{"city":"Cairo"}}</tool_call>' });
+} else {
+  if (${JSON.stringify(mode)} === "partial") emit("step_update", { step_type: "agent_response", text_delta: "Already shown." });
+  emit("step_update", { step_type: "tool", tool_name: ${JSON.stringify(mode === "unlisted" ? "run_command" : "get_weather")} });
+  emit("result", { status: "ERROR", error: "interrupted" });
+}
+`);
+    chmodSync(fake, 0o755);
+    const client = new AntigravityClient({ command: fake });
+    const turn = collect(client.stream({ model: "gemini-4-neon-high", messages: [{ role: "user", content: "Weather in Cairo?" }], tools: [WEATHER_TOOL] }));
+    if (mode === "recover") {
+      const events = await turn;
+      expect(events.filter(e => e.type === "tool-call")).toHaveLength(1);
+      expect(events).toContainEqual({ type: "done", finishReason: "tool_calls" });
+    } else {
+      await expect(turn).rejects.toThrow("through its CLI");
+    }
+    expect(readFileSync(runs, "utf8")).toHaveLength(attempts);
+  });
+
 });
 
 describe("ProviderRegistry", () => {

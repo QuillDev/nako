@@ -4,21 +4,27 @@ import { isContentResult } from "../tools/registry.ts";
 import { toolFailure } from "../tools/failure.ts";
 import type { AgentToolHost } from "./types.ts";
 
-/** Each ACP process gets a private MCP server backed by the current turn's executor. */
-export function serveAgyTools(host: AgentToolHost, signal: AbortSignal) {
+export type AgyToolTurn = { host?: AgentToolHost; signal: AbortSignal };
+
+/**
+ * Each ACP process gets a private MCP server. A process outlives one turn, so every request is
+ * answered by the turn running at that moment; between turns nothing runs.
+ */
+export function serveAgyTools(currentTurn: () => AgyToolTurn | undefined) {
   const token = randomBytes(32).toString("hex");
-  const names = new Set(host.tools.map((tool) => tool.name));
   const listener = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     idleTimeout: 0,
     async fetch(request) {
-      if (request.headers.get("authorization") !== `Bearer ${token}` || signal.aborted)
+      const turn = currentTurn();
+      if (request.headers.get("authorization") !== `Bearer ${token}` || !turn?.host || turn.signal.aborted)
         return new Response(null, { status: 403 });
+      const { host, signal } = turn;
       if (request.method === "GET") return Response.json({ tools: host.tools });
       if (request.method !== "POST") return new Response(null, { status: 405 });
       const { name, arguments: args } = await request.json();
-      if (!names.has(name))
+      if (!host.tools.some((tool) => tool.name === name))
         return Response.json({ isError: true, content: [{ type: "text", text: "Tool unavailable for this turn" }] });
       const value = await host.execute(name, args ?? {}, signal);
       const content = isContentResult(value)

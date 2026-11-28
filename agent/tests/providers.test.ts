@@ -553,6 +553,63 @@ for await (const line of createInterface({input:process.stdin})) {
     await expect(run("empty")).rejects.toThrow("no final answer");
   });
 
+  test("a chat keeps one agy conversation, catches it up on turns other models answered, and restarts when history changes", async () => {
+    const dir = tempDir("nako-agy-warm-");
+    const fake = join(dir, "agy");
+    const log = join(dir, "log.jsonl");
+    // Each process logs its start and every prompt it receives, then answers "ok".
+    writeFileSync(fake, `#!/usr/bin/env bun
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const pid = process.pid;
+appendFileSync(${JSON.stringify(log)}, JSON.stringify({ pid, start: true }) + "\\n");
+for await (const line of createInterface({ input: process.stdin })) {
+  const m = JSON.parse(line);
+  const response = result => console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result }));
+  if (m.method === "initialize") response({ agentCapabilities: {} });
+  if (m.method === "session/new") response({ sessionId: "s", models: { currentModelId: "test" } });
+  if (m.method === "session/prompt") {
+    appendFileSync(${JSON.stringify(log)}, JSON.stringify({ pid, prompt: m.params.prompt.map(p => p.text ?? "").join("") }) + "\\n");
+    console.log(JSON.stringify({ method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } } }));
+    response({ stopReason: "end_turn" });
+  }
+}`);
+    chmodSync(fake, 0o755);
+    const client = new AntigravityClient({ command: fake, profileHome: dir, timeoutMs: 3000 });
+    const ask = (messages: ChatMessage[]) => collect(client.stream({ sessionId: "chat", model: "test", messages }));
+    const entries = () => readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
+
+    const history: ChatMessage[] = [{ role: "user", content: "first question" }];
+    await ask(history);
+    history.push({ role: "assistant", content: "ok" }, { role: "user", content: "second question" });
+    await ask(history);
+    // Claude answers a turn agy never saw, then the chat switches back.
+    history.push({ role: "assistant", content: "ok" }, { role: "user", content: "asked claude" }, { role: "assistant", content: "claude's answer" },
+      { role: "user", content: "back to agy" });
+    await ask(history);
+    let log1 = entries();
+    expect(log1.filter(e => e.start)).toHaveLength(1);
+    const [, second, third] = log1.filter(e => e.prompt).map(e => e.prompt);
+    expect(second).toContain("second question");
+    expect(second).not.toContain("first question");
+    expect(third).toContain("asked claude");
+    expect(third).toContain("claude's answer");
+    expect(third).toContain("back to agy");
+    expect(third).not.toContain("second question");
+
+    // An earlier message changed (compaction, an edit) while the chat kept growing: agy's copy is
+    // stale, so a new conversation gets all of it.
+    history[0] = { role: "user", content: "summary of earlier turns" };
+    history.push({ role: "assistant", content: "ok" }, { role: "user", content: "after compaction" });
+    await ask(history);
+    log1 = entries();
+    expect(log1.filter(e => e.start)).toHaveLength(2);
+    const last = log1.at(-1)!;
+    expect(last.pid).not.toBe(log1[0].pid);
+    expect(last.prompt).toContain("summary of earlier turns");
+    expect(last.prompt).toContain("after compaction");
+  });
+
 });
 
 describe("ProviderRegistry", () => {

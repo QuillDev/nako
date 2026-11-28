@@ -553,7 +553,8 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def release(self, request):
         """The installed release, the newest one on its channel, and whether an update is running."""
-        view = await self.release_update.view() if self.release_update is not None else None
+        fresh = request.query.get("check") == "1"
+        view = await self.release_update.view(fresh) if self.release_update is not None else None
         if view is None:
             raise web.HTTPNotFound(text=json.dumps({"error": "this portal doesn't run from an installed release"}), content_type="application/json")
         return web.json_response(view)

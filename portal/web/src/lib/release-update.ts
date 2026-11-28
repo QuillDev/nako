@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { api, ApiError } from "./api"
 
 /** The Nako release this machine runs, the newest on its channel, and whether an update is running. */
@@ -12,11 +12,18 @@ export type ReleaseState = {
 
 const CHECK_EVERY = 60_000
 const WHILE_UPDATING = 3_000
+const SHOW_RESULT = 3_000
+
+/** Where a check the owner asked for stands, while it runs and briefly after. */
+export type CheckState = "checking" | "latest" | "error"
 
 /** Null where the portal doesn't run from an installed release (a checkout, a demo). */
 export function useReleaseUpdate() {
   const [state, setState] = useState<ReleaseState | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [checked, setChecked] = useState<CheckState | null>(null)
+  const clear = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  useEffect(() => () => clearTimeout(clear.current), [])
   const updating = Boolean(state?.updating)
   useEffect(() => {
     const controller = new AbortController()
@@ -43,5 +50,17 @@ export function useReleaseUpdate() {
       setError((e as Error).message)
     }
   }, [])
-  return state ? { ...state, error: error ?? state.error, update } : null
+  const check = useCallback(async () => {
+    clearTimeout(clear.current)
+    setChecked("checking")
+    let result: CheckState | null = "error"
+    try {
+      const release = await api<ReleaseState>("/api/release?check=1")
+      setState(release)
+      result = release.available ? null : "latest"
+    } catch {}
+    setChecked(result)
+    clear.current = setTimeout(() => setChecked(null), SHOW_RESULT)
+  }, [])
+  return state ? { ...state, error: error ?? state.error, update, check, checked } : null
 }

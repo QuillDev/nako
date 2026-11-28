@@ -15,3 +15,7 @@ For a headless sandbox, set `NAKO_BUN_HOME` to a fresh private directory and run
 The original release repositories still own their published installers, signing keys and update feeds. Do not run their release scripts from this checkout until those scripts have been adapted to the new layout and rehearsed. No release or production migration is part of the source import.
 
 Before switching installs: prove passkey and session continuity, send/stream/reconnect without duplicates, offline transcript reads and isolation for every profile. Rehearse on copies of both stores, including **all** archived agent sessions, Portal credentials, logins, groups, subscriptions and files. Check native updates on existing installs and rehearse rollback before retiring any old service.
+
+### Rehearsing existing-passkey sign-in
+
+`bun portal/server/main.ts <sandbox-server.json> <free-port>` starts the Bun login service on loopback, against an already initialized **sandbox** Portal database. Behind a sandbox proxy, send only `POST /api/login/options` and `POST /api/login/finish` to this process, keeping the same external origin. Everything else (registration, app handoff, logout, chat and sockets) still goes to the existing Portal server. No deployment changes are automatic. To switch back, route both login endpoints back together; a pending sign-in needs to be retried, but issued cookies remain valid.

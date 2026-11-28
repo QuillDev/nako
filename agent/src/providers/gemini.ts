@@ -260,6 +260,7 @@ export class AntigravityClient implements ProviderClient {
   readonly #profileHome?: string;
   /** Live conversations by chat, least recently used first. */
   readonly #warm = new Map<string, WarmSession>();
+  #closed = false;
 
   constructor(options: AntigravityClientOptions) {
     this.id = options.id ?? "antigravity";
@@ -279,7 +280,7 @@ export class AntigravityClient implements ProviderClient {
       tools: host?.tools ?? [], timeoutMs: this.#timeoutMs, signal: req.signal };
     const current = req.sessionId ? this.#warm.get(req.sessionId) : undefined;
     // Without a chat there is nothing to keep warm; a second request while the chat's turn runs is answered on its own.
-    if (!cwd || !req.sessionId || current?.busy) {
+    if (!cwd || !req.sessionId || current?.busy || this.#closed) {
       yield* this.#once(req.messages, host, { ...options, cwd });
       return;
     }
@@ -328,7 +329,7 @@ export class AntigravityClient implements ProviderClient {
       }
     } finally {
       warm.busy = false;
-      if (finished && warm.session.alive) {
+      if (!this.#closed && finished && warm.session.alive) {
         Object.assign(warm, { seen: prints, images, ownCalls, ownAnswer: answer });
         warm.idle = setTimeout(() => this.#drop(sessionId, warm), AGY_IDLE_MS);
         warm.idle.unref?.();
@@ -363,6 +364,14 @@ export class AntigravityClient implements ProviderClient {
       if (this.#warm.size <= AGY_WARM_LIMIT) return;
       if (!warm.busy) this.#drop(sessionId, warm);
     }
+  }
+
+  async close(): Promise<void> {
+    this.#closed = true;
+    const sessions = [...this.#warm.values()];
+    this.#warm.clear();
+    for (const warm of sessions) clearTimeout(warm.idle);
+    await Promise.allSettled(sessions.map((warm) => warm.session.close()));
   }
 }
 

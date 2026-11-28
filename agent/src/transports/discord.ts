@@ -344,8 +344,9 @@ export class DiscordTransport {
     };
     return {
       started: () => void this.#rest("POST", `/channels/${channelId}/typing`).catch(() => undefined),
-      text: (text) => {
-        if (text.length > DISCORD_LIMIT || Date.now() - lastEdit < EDIT_EVERY_MS) return;
+      text: (raw) => {
+        const { text } = extractMediaLines(raw);
+        if (!text || text.length > DISCORD_LIMIT || Date.now() - lastEdit < EDIT_EVERY_MS) return;
         lastEdit = Date.now();
         void queue(async () => {
           if (messageId) await this.edit(channelId, messageId, text);
@@ -355,10 +356,17 @@ export class DiscordTransport {
       finished: (_session, result) =>
         void queue(async () => {
           if (!result.text) return;
-          const [first, ...rest] = chunkText(result.text, DISCORD_LIMIT);
-          if (messageId) await this.edit(channelId, messageId, first!);
-          else messageId = (await this.send(channelId, first!, replyTo))[0] ?? null;
-          for (const chunk of rest) await this.send(channelId, chunk);
+          if (!messageId) {
+            await this.send(channelId, result.text, replyTo);
+            return;
+          }
+          const { text, media } = extractMediaLines(result.text);
+          if (text) {
+            const [first, ...rest] = chunkText(text, DISCORD_LIMIT);
+            await this.edit(channelId, messageId, first!);
+            for (const chunk of rest) await this.send(channelId, chunk);
+          }
+          if (media.length > 0) await this.#uploadFiles(channelId, "", media);
         }),
     };
   }

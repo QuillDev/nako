@@ -1,5 +1,5 @@
 /**
- * Slack over Socket Mode (receive) and the Web API (send/update). A DM is one chat; in a
+ * Slack over Socket Mode (receive) and the Web API (send). A DM is one chat; in a
  * channel each thread is its own chat, and replies go into that thread.
  */
 import { readFileSync } from "node:fs";
@@ -12,7 +12,6 @@ import { SLACK_NO_REPLY } from "./slack-silence.ts";
 
 const API = "https://slack.com/api";
 export const SLACK_LIMIT = 3900;
-const EDIT_EVERY_MS = 1500;
 
 const EnvelopeSchema = z.looseObject({
   type: z.string(),
@@ -137,10 +136,6 @@ export class SlackTransport {
       await this.#uploadFile(channel, filePath, threadTs);
     }
     return ids;
-  }
-
-  async update(channel: string, ts: string, text: string): Promise<void> {
-    await this.#call("chat.update", { channel, ts, text: text.slice(0, SLACK_LIMIT) });
   }
 
   /** Delivers text (cron, notifications) to `channel` or `channel:thread`, or the home channel. */
@@ -283,43 +278,20 @@ export class SlackTransport {
     return this.#sink(channel!, replyThread === undefined ? legacyThread ?? null : replyThread, chatId);
   }
 
-  /** Streams a turn into one message that's updated as it grows, then splits the final reply. */
+  /** Posts a turn's reply once it's finished; Slack replies don't stream. */
   #sink(channel: string, threadTs: string | null, chatId: string): TurnSink {
-    const postReply = async (text: string) => {
-      const ids = await this.post(channel, text, threadTs);
-      if (!threadTs && chatId !== channel) {
-        for (const id of ids) await this.runtime.store.setKv(this.#replyKey(channel, id), chatId);
-      }
-      return ids[0] ?? null;
-    };
-    let ts: string | null = null;
-    let lastEdit = 0;
-    let pending: Promise<unknown> = Promise.resolve();
-    const queue = (work: () => Promise<unknown>) => {
-      pending = pending.then(work).catch((error: unknown) => console.error("slack: sending failed", error));
-      return pending;
-    };
     return {
-      text: (text) => {
-        if (SLACK_NO_REPLY.startsWith(text.trim()) || text.length > SLACK_LIMIT || Date.now() - lastEdit < EDIT_EVERY_MS) return;
-        lastEdit = Date.now();
-        void queue(async () => {
-          if (ts) await this.update(channel, ts, text);
-          else ts = await postReply(text);
-        });
-      },
-      finished: (_session, result) =>
-        void queue(async () => {
-          if (!result.text) return;
-          if (result.text.trim() === SLACK_NO_REPLY) {
-            if (ts) await this.#call("chat.delete", { channel, ts });
-            return;
+      finished: async (_session, result) => {
+        if (!result.text || result.text.trim() === SLACK_NO_REPLY) return;
+        try {
+          const ids = await this.post(channel, result.text, threadTs);
+          if (!threadTs && chatId !== channel) {
+            for (const id of ids) await this.runtime.store.setKv(this.#replyKey(channel, id), chatId);
           }
-          const [first, ...rest] = chunkText(result.text, SLACK_LIMIT);
-          if (ts) await this.update(channel, ts, first!);
-          else ts = await postReply(first!);
-          for (const chunk of rest) await postReply(chunk);
-        }),
+        } catch (error) {
+          console.error("slack: sending failed", error);
+        }
+      },
     };
   }
 }

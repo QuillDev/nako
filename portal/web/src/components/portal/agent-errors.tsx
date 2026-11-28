@@ -13,14 +13,24 @@ export function AgentErrors() {
   useEffect(() => {
     const controller = new AbortController()
     const cursor = request.before
-    api<ErrorPage>(cursor ? `/api/errors?before=${cursor}` : "/api/errors", { signal: controller.signal })
-      .then(page => {
-        if (controller.signal.aborted) return
-        return setData(old => cursor && old ? { ...page, errors: [...old.errors, ...page.errors] } : page)
-      })
-      .catch(e => { if (!controller.signal.aborted) setError(e.message) })
-      .finally(() => { if (!controller.signal.aborted) setBusy(false) })
-    return () => controller.abort()
+    let timer: ReturnType<typeof setTimeout>
+    function read() {
+      return api<ErrorPage>(cursor ? `/api/errors?before=${cursor}` : "/api/errors", { signal: controller.signal })
+        .then(page => {
+          if (controller.signal.aborted) return
+          setError("")
+          return setData(old => cursor && old ? { ...page, errors: [...old.errors, ...page.errors] } : page)
+        })
+        .catch(e => { if (!controller.signal.aborted) setError(e.message) })
+        .finally(() => {
+          if (controller.signal.aborted) return
+          setBusy(false)
+          // Preserve the reader's place once they have opened older pages.
+          if (!cursor) timer = setTimeout(read, 30_000)
+        })
+    }
+    void read()
+    return () => { clearTimeout(timer); controller.abort() }
   }, [request])
   function load(before: number | null) {
     setBusy(true)

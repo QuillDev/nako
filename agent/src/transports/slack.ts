@@ -237,7 +237,7 @@ export class SlackTransport {
     const files = await this.#download(event.files);
     if (!text && files.length === 0) return;
     const isDm = event.channel_type === "im";
-    const threadTs = isDm ? (event.thread_ts ?? null) : (event.thread_ts ?? event.ts);
+    const threadTs = event.thread_ts ?? null;
     try {
       await this.runtime.handleInbound(
         {
@@ -247,6 +247,7 @@ export class SlackTransport {
           files,
           profile: this.#options.profile,
           userId: event.user,
+          replyThread: threadTs,
           chatType: isDm ? "dm" : "thread",
         },
         this.#sink(event.channel, threadTs),
@@ -256,10 +257,10 @@ export class SlackTransport {
     }
   }
 
-  /** Where a turn resumed after a restart replies, from the chat id `slackChatId` gave it. */
-  resumeSink(chatId: string): TurnSink {
-    const colon = chatId.indexOf(":");
-    return colon === -1 ? this.#sink(chatId, null) : this.#sink(chatId.slice(0, colon), chatId.slice(colon + 1));
+  /** Older paused turns stored no reply destination; keep their original routing. */
+  resumeSink(chatId: string, replyThread?: string | null): TurnSink {
+    const [channel, legacyThread] = chatId.split(":");
+    return this.#sink(channel!, replyThread === undefined ? legacyThread ?? null : replyThread);
   }
 
   /** Streams a turn into one message that's updated as it grows, then splits the final reply. */

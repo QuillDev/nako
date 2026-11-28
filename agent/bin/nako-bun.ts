@@ -274,8 +274,8 @@ async function serve(argv: string[]): Promise<void> {
   }).listen({ hostname: "127.0.0.1", port });
   console.log(`api: http://127.0.0.1:${api.server?.port}/api (token in ${join(root, "api-token")})`);
 
-  const resumeSink = (platform: string, chatId: string) =>
-    platform === "portal" ? portal?.sinkFor(chatId) : platform === "slack" ? slack?.resumeSink(chatId) : platform === "discord" ? discord?.resumeSink(chatId) : undefined;
+  const resumeSink = (platform: string, chatId: string, replyThread?: string | null) =>
+    platform === "portal" ? portal?.sinkFor(chatId) : platform === "slack" ? slack?.resumeSink(chatId, replyThread) : platform === "discord" ? discord?.resumeSink(chatId) : undefined;
   void (async () => {
     if (portal) await Promise.race([portal.waitConnected(), Bun.sleep(30_000)]);
     const resumed = await runtime.resumePaused(resumeSink);

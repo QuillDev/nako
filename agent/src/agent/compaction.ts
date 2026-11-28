@@ -188,7 +188,7 @@ export async function compactIfNeeded(opts: CompactionOptions): Promise<Compacti
     if (event.type === "text-delta") summary += event.text;
     else if (event.type === "usage") {
       usage = event.usage;
-      await opts.store.recordUsage({ sessionId: opts.sessionId, model: route.model, provider: route.provider, ...event.usage });
+      await opts.store.recordUsage({ sessionId: opts.sessionId, model: route.model, provider: route.provider, ...event.usage, cacheable: false });
     }
   }
   summary = summary.trim();

@@ -243,10 +243,12 @@ export class OpenAIResponsesClient implements ProviderClient {
     this.#headers = options.headers ?? {};
   }
 
-  #headersFor(cred: Credential): Record<string, string> {
+  #headersFor(cred: Credential, sessionId: string | undefined): Record<string, string> {
     const headers: Record<string, string> = { authorization: `Bearer ${bearer(cred)}`, accept: "text/event-stream" };
     if (this.#codex) {
       headers.originator = "nako-agent";
+      // The Codex backend keeps a chat's prompt cache on the server this header picks.
+      if (sessionId) headers.session_id = sessionId;
       headers["user-agent"] = "nako-bun";
       if (cred.kind === "oauth" && cred.accountId) headers["ChatGPT-Account-ID"] = cred.accountId;
     }
@@ -263,6 +265,7 @@ export class OpenAIResponsesClient implements ProviderClient {
       instructions,
       input: converted.input,
     };
+    if (req.sessionId) body.prompt_cache_key = req.sessionId;
     if (req.tools?.length) {
       body.tools = req.tools.map((t) => ({ type: "function", name: t.name, description: t.description, parameters: t.inputSchema }));
       body.tool_choice = "auto";
@@ -273,7 +276,7 @@ export class OpenAIResponsesClient implements ProviderClient {
     if (req.maxTokens !== undefined && !this.#codex) body.max_output_tokens = req.maxTokens;
     if (req.temperature !== undefined) body.temperature = req.temperature;
 
-    const res = await openWithRefresh(this.#fetch, this.id, `${this.#baseUrl}/responses`, this.#credentials, (c) => this.#headersFor(c), body, req.signal);
+    const res = await openWithRefresh(this.#fetch, this.id, `${this.#baseUrl}/responses`, this.#credentials, (c) => this.#headersFor(c, req.sessionId), body, req.signal);
 
     const decoder = new ResponsesStreamDecoder(this.id);
     for await (const sse of readSse(res.body)) {

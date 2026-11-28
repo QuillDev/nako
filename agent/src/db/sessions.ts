@@ -377,6 +377,8 @@ export class SessionStore {
     cacheWriteTokens?: number;
     reasoningTokens?: number;
     estimatedCostUsd?: number;
+    /** False for a prompt no cache could hold, like a compaction summary; it stays out of the Portal cache rate. */
+    cacheable?: boolean;
   }): Promise<void> {
     const now = Date.now() / 1000;
     const cacheRead = input.cacheReadTokens ?? 0;
@@ -399,7 +401,7 @@ export class SessionStore {
         .execute();
 
       await trx.deleteFrom("portal_cache_usage").where("recorded_at", "<", now - SIX_HOURS).execute();
-      if (input.inputTokens > 0 && input.cacheReadTokens !== undefined) {
+      if (input.inputTokens > 0 && input.cacheReadTokens !== undefined && input.cacheable !== false) {
         await sql`INSERT INTO portal_cache_usage (profile_name, provider, recorded_at, input_tokens, cache_read_tokens)
           SELECT coalesce(profile_name, 'default'), ${input.provider}, ${now}, ${input.inputTokens}, ${cacheRead}
           FROM sessions WHERE id = ${input.sessionId} AND source = 'portal'`.execute(trx);

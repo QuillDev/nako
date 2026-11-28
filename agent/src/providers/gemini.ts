@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CredentialSource } from "./anthropic.ts";
-import { type FetchLike, ProviderHttpError, messageText, parseJsonObject, postJson, readSse } from "./http.ts";
+import { type FetchLike, PromptByteLimitError, ProviderHttpError, messageText, parseJsonObject, postJson, readSse } from "./http.ts";
 import type { ChatMessage, CompletionRequest, ContentPart, ProviderClient, StreamEvent, ToolCall, ToolSchemaSpec, UsageStats } from "./types.ts";
 
 export const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
@@ -161,6 +161,8 @@ function geminiUsage(u: Json): UsageStats {
 
 // ── Antigravity CLI ──────────────────────────────────────────────────────────────────────────
 
+// The CLI has clipped flattened user prompts around 192 KB without returning an error.
+const AGY_PROMPT_LIMIT_BYTES = 180_000;
 const TOOL_OPEN = "<tool_call>";
 const TOOL_CLOSE = "</tool_call>";
 
@@ -351,6 +353,8 @@ export class AntigravityClient implements ProviderClient {
 
   async *#run(req: CompletionRequest & { signal: AbortSignal }, prompt: string, images: Extract<ContentPart, { type: "image" }>[]): AsyncIterable<StreamEvent> {
     req.signal.throwIfAborted();
+    const bytes = Buffer.byteLength(prompt, "utf8");
+    if (bytes > AGY_PROMPT_LIMIT_BYTES) throw new PromptByteLimitError(this.id, AGY_PROMPT_LIMIT_BYTES, bytes);
     // An empty scratch workspace: agy's native tools have nothing of the user's to touch.
     const workspace = mkdtempSync(join(tmpdir(), "nako-agy-"));
     if (images.length) {

@@ -1,4 +1,4 @@
-import { isContextOverflow } from "../providers/http.ts";
+import { isContextOverflow, PromptByteLimitError } from "../providers/http.ts";
 /** The streaming agent turn: provider rounds, parallel tool execution, steering, cancellation, usage. */
 import { toolFailure } from "../tools/failure.ts";
 import type { SessionStore } from "../db/sessions.ts";
@@ -217,20 +217,22 @@ class TurnRunner {
   }
 
   /** True only when history was reduced. Never retry the same rejected request unchanged. */
-  async #compact(force = false): Promise<boolean> {
+  async #compact(force = false, byteLimit?: number): Promise<boolean> {
     const { compaction, routes } = this.#opts;
     if (compaction === false || !routes[0]) return false;
     const settings = compaction ?? {};
+    const modelWindow = settings.contextWindow ?? Math.min(...routes.map(route => contextWindowFor(route.model)));
     try {
       const result = await compactIfNeeded({
         store: this.#opts.store,
         sessionId: this.#opts.sessionId,
         routes,
         systemPrompt: this.#opts.systemPrompt,
-        contextWindow: settings.contextWindow ?? Math.min(...routes.map(route => contextWindowFor(route.model))),
+        contextWindow: byteLimit === undefined ? modelWindow : Math.min(modelWindow, Math.floor(byteLimit / 4)),
         force,
         thresholdRatio: settings.thresholdRatio,
-        keepRatio: settings.keepRatio,
+        // On a byte-limit rejection, keep the latest user input intact and summarize prior work.
+        keepRatio: byteLimit === undefined ? settings.keepRatio : 0,
         signal: this.#opts.signal,
       });
       if (result.compacted) this.#callbacks.onCompaction?.(result.summary ?? "");
@@ -265,7 +267,7 @@ class TurnRunner {
       return await this.#stream();
     } catch (error) {
       if (!isContextOverflow(error) || this.#partial?.text || this.#partial?.calls.length ||
-          this.#opts.signal?.aborted || !(await this.#compact(true))) throw error;
+          this.#opts.signal?.aborted || !(await this.#compact(true, error instanceof PromptByteLimitError ? error.limitBytes : undefined))) throw error;
       this.#opts.signal?.throwIfAborted();
       return this.#stream();
     }

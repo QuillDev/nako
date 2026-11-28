@@ -2,7 +2,7 @@ import { useEffect, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { api } from "@/lib/api"
 
-type AgentError = { id: number; session: string; title: string | null; source: string; at: number; tool: string | null; detail: string }
+type AgentError = { id: number; session: string; title: string | null; source: string; at: number; tool: string | null; kind: string; detail: string }
 type ErrorPage = { errors: AgentError[]; before: number | null }
 
 export function AgentErrors() {
@@ -40,7 +40,7 @@ export function AgentErrors() {
   return (
     <section aria-label="Agent errors" className="space-y-3 text-sm">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-muted-foreground">Tool and turn failures for this profile</span>
+        <span className="text-muted-foreground">Tool failures, provider retries and failed turns for this profile</span>
         <Button size="sm" variant="outline" disabled={busy} onClick={() => load(null)}>Refresh</Button>
       </div>
       {error && <p role="alert">{error}</p>}
@@ -49,7 +49,7 @@ export function AgentErrors() {
       <ul className="divide-y">
         {data?.errors.map(row => <li key={row.id} className="space-y-1 py-3">
           <div className="flex flex-wrap items-baseline justify-between gap-x-2">
-            <strong>{row.tool ?? "Agent turn"}</strong>
+            <strong>{row.tool ?? row.kind}</strong>
             <time dateTime={new Date(row.at * 1000).toISOString()} className="text-xs text-muted-foreground">{new Date(row.at * 1000).toLocaleString()}</time>
           </div>
           <p className="whitespace-pre-wrap break-words">{row.detail}</p>

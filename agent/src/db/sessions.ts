@@ -38,6 +38,7 @@ export type AppendMessageInput = {
   tokenCount?: number | null;
   finishReason?: string | null;
   reasoning?: string | null;
+  active?: boolean;
 };
 
 export type SearchHit = {
@@ -197,6 +198,7 @@ export class SessionStore {
         .where(sql<string>`coalesce(s.profile_name, 'default')`, "=", profile)
         .where("s.hidden", "=", 0)
         .where(eb => eb.or([
+          eb.and([eb("m.role", "=", "system"), eb("m.finish_reason", "=", "provider_fallback")]),
           eb.and([eb("m.role", "=", "assistant"), eb("m.finish_reason", "in", ["failure", "error"])]),
           eb.and([eb("m.role", "=", "tool"), eb.or([
             eb("m.finish_reason", "=", "tool_error"),
@@ -222,7 +224,7 @@ export class SessionStore {
         if (!detail) continue;
         if (errors.length === 50) return { errors, before: errors[49]!.id };
         errors.push({ id: Number(row.id), session: row.session_id, title: row.title, source: row.source,
-          at: Number(row.timestamp), tool: row.tool_name, detail: detail.slice(0, 1200) });
+          at: Number(row.timestamp), tool: row.tool_name, kind: row.role === "system" ? "Provider retry" : "Agent turn", detail: detail.slice(0, 1200) });
       }
       if (rows.length < 64) return { errors, before: null };
     }
@@ -275,7 +277,7 @@ export class SessionStore {
           finish_reason: input.finishReason ?? null,
           reasoning: input.reasoning ?? null,
           compacted: 0,
-          active: 1,
+          active: input.active === false ? 0 : 1,
           observed: 0,
         })
         .returningAll()

@@ -269,7 +269,14 @@ class TurnRunner {
       serviceTier: this.#opts.serviceTier,
       signal: this.#opts.signal,
     };
-    for await (const { route, event } of streamWithFallback(this.#opts.routes, request, this.#callbacks.onFallback)) {
+    const onFallback = async (route: ModelRoute, error: unknown) => {
+      await this.#opts.store.appendMessage({
+        sessionId: this.#opts.sessionId, role: "system", active: false, finishReason: "provider_fallback",
+        content: `${route.provider} / ${route.model}: ${error instanceof Error ? error.message : String(error)}`,
+      });
+      this.#callbacks.onFallback?.(route, error);
+    };
+    for await (const { route, event } of streamWithFallback(this.#opts.routes, request, onFallback)) {
       this.#lastRoute = route;
       await this.#onEvent(route, event, out);
     }

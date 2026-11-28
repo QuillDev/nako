@@ -453,6 +453,39 @@ emit({ event: "result", result: { status: "SUCCESS", usage: { input_tokens: 900,
     expect(content).toContain("User:\nweather in Cairo?");
   });
 
+  test("uses native ACP images for user attachments and vision results, without repeating their base64 in text", async () => {
+    const dir = tempDir("nako-agy-media-");
+    const fake = join(dir, "agy");
+    const seen = join(dir, "prompt.json");
+    writeFileSync(fake, `#!/usr/bin/env bun
+import { createInterface } from "node:readline";
+for await (const line of createInterface({input:process.stdin})) {
+  const m = JSON.parse(line);
+  const response = result => console.log(JSON.stringify({jsonrpc:"2.0", id:m.id, result}));
+  if (m.method === "initialize") response({agentCapabilities:{promptCapabilities:{image:true}}});
+  if (m.method === "session/new") response({sessionId:"session",models:{currentModelId:"other"}});
+  if (m.method === "session/set_model" && m.params.modelId === "gemini-test") response({});
+  if (m.method === "session/prompt") {
+    await Bun.write(${JSON.stringify(seen)}, JSON.stringify(m.params.prompt));
+    console.log(JSON.stringify({method:"session/update",params:{update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:"magenta"}}}}));
+    response({stopReason:"end_turn"});
+  }
+}`);
+    chmodSync(fake, 0o755);
+    const image = { type: "image" as const, mimeType: "image/png", base64: "aW1hZ2U=" };
+    const client = new AntigravityClient({ command: fake, timeoutMs: 3000 });
+    const events = await collect(client.stream({ model: "gemini-test", messages: [
+      { role: "user", content: [{ type: "text", text: "Which color?" }, image] },
+      { role: "tool", toolName: "vision_analyze", content: JSON.stringify({ content: [image] }) },
+    ] }));
+    const parts = JSON.parse(readFileSync(seen, "utf8"));
+    expect(parts).toHaveLength(2);
+    expect(parts[0].text).toContain("Which color?");
+    expect(parts[0].text).not.toContain(image.base64);
+    expect(parts[1]).toEqual({ type: "image", mimeType: "image/png", data: image.base64 });
+    expect(textOf(events, "text-delta")).toBe("magenta");
+  });
+
   test("bounds stalled CLI responses and rejects replayed tool results before a tool can execute", async () => {
     const dir = tempDir("nako-agy-watchdog-");
     const fake = join(dir, "agy");

@@ -267,6 +267,10 @@ describe("runAgentTurn: fallback, compaction, guardrails", () => {
 
     expect(result).toMatchObject({ status: "completed", text: "hello from backup", route: { provider: "p2", model: "model-2" } });
     expect(fellBack).toEqual(["p0", "p1"]);
+    const errors = (await store.agentErrors("default")).errors;
+    expect(errors.map(e => e.kind)).toEqual(["Provider retry", "Provider retry"]);
+    expect(errors[0]?.detail).toContain("429");
+    expect((await store.getMessages(sessionId, { activeOnly: true })).some(row => row.finish_reason === "provider_fallback")).toBe(false);
     const usageRows = await store.getUsageSummary();
     expect(usageRows.map((u) => [u.provider, u.model, u.input_tokens, u.output_tokens])).toEqual([["p2", "model-2", 12, 3]]);
   });

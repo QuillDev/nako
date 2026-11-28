@@ -518,6 +518,16 @@ export class SessionStore {
     return (await this.db.selectFrom("kv").select("value").where("key", "=", key).executeTakeFirstOrThrow()).value;
   }
 
+  async claimClaudeAccount(key: string, first: string, eligible: string[]): Promise<string> {
+    // Another gateway may have claimed this chat since the caller read its binding.
+    const row = await this.db.insertInto("kv").values({ key, value: first })
+      .onConflict(oc => oc.column("key").doUpdateSet({
+        value: sql<string>`case when kv.value in (${sql.join(eligible)}) then kv.value else excluded.value end`,
+      }))
+      .returning("value").executeTakeFirstOrThrow();
+    return row.value;
+  }
+
   async getKv(key: string): Promise<string | null> {
     const row = await this.#appDb.db
       .selectFrom("kv")

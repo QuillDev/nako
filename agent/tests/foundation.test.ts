@@ -75,6 +75,21 @@ describe("SessionStore on Kysely (SQLite)", () => {
 
 const pgTestUrl = process.env.NAKO_TEST_POSTGRES_URL;
 for (const [engine, url] of [["SQLite", ":memory:"], ["Postgres", pgTestUrl]] as const) {
+  test.skipIf(!url)(`concurrent Claude account claims on ${engine} preserve an eligible winner`, async () => {
+    const db = await openDatabase(url!);
+    try {
+      const store = new SessionStore(db);
+      const key = `claude_account:${crypto.randomUUID()}`;
+      const [a, b] = await Promise.all([
+        store.claimClaudeAccount(key, "A", ["A", "B"]), store.claimClaudeAccount(key, "B", ["B", "A"]),
+      ]);
+      expect(a).toBe(b);
+      expect(await store.claimClaudeAccount(key, "C", ["C"])).toBe("C");
+    } finally {
+      await db.close();
+    }
+  });
+
   test.skipIf(!url)(`rolling Portal cache rates on ${engine}`, async () => {
     const db = await openDatabase(url!);
     try {

@@ -1,9 +1,14 @@
 import { randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { serveAgyTools } from "./agy-mcp.ts";
 import { ProviderHttpError } from "./http.ts";
 import type { AgentToolHost, StreamEvent, ToolCall } from "./types.ts";
+
+const TOOL_RUN_LIMIT_MS = 30 * 60_000;
 
 export type AcpPromptPart = { type: "text"; text: string } | { type: "image"; mimeType: string; data: string };
 type Update = {
@@ -153,7 +158,9 @@ export async function* agySession(
   const idle = new AbortController();
   const lifetime = new AbortController();
   const signal = AbortSignal.any([lifetime.signal, idle.signal, ...(parent ? [parent] : [])]);
-  const proc = Bun.spawn([...command, "acp", "--include-default-customizations=false"], {
+  const bridge = host?.tools.length ? serveAgyTools(host, signal) : undefined;
+  const geminiDir = privateGeminiDir(env, bridge, host);
+  const proc = Bun.spawn([...command, "acp", "--include-default-customizations=false", ...geminiDir.args], {
     cwd,
     env,
     stdin: "pipe",
@@ -169,16 +176,13 @@ export async function* agySession(
     lines.close();
   };
   signal.addEventListener("abort", stop, { once: true });
-  const bridge = host?.tools.length ? serveAgyTools(host, signal) : undefined;
   let timer: ReturnType<typeof setTimeout>;
   let awaitingApproval = 0;
   const resetTimer = () => {
     clearTimeout(timer);
-    if (!awaitingApproval)
-      timer = setTimeout(
-        () => idle.abort(new Error(`Antigravity response exceeded ${timeoutMs / 1000} seconds of inactivity`)),
-        timeoutMs,
-      );
+    if (awaitingApproval) return;
+    const limit = quietLimit(transcript.running.size > 0, timeoutMs);
+    timer = setTimeout(() => idle.abort(new Error(limit.message)), limit.ms);
   };
   const send = (data: object) => proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...data }) + "\n");
   let sessionId = "";
@@ -205,7 +209,7 @@ export async function* agySession(
         method: "session/new",
         params: {
           cwd,
-          mcpServers: bridge ? [bridge.config] : [],
+          mcpServers: [],
           ...(appendedSystem ? { _meta: { antigravity: { systemPrompt: { append: systemPrompt } } } } : {}),
         },
       });
@@ -232,6 +236,7 @@ export async function* agySession(
       if (frame.method === "session/update") {
         if (frame.params.sessionId && frame.params.sessionId !== sessionId) continue;
         yield* transcript.update(frame.params.update);
+        resetTimer();
       } else if (frame.method === "session/request_permission") {
         awaitingApproval++;
         resetTimer();
@@ -266,5 +271,39 @@ export async function* agySession(
     await bridge?.close();
     stop();
     await proc.exited;
+    geminiDir.remove();
   }
+}
+
+/** A running tool is quiet on purpose; only a tool that never finishes should end the turn. */
+function quietLimit(toolRunning: boolean, timeoutMs: number): { ms: number; message: string } {
+  return toolRunning
+    ? { ms: TOOL_RUN_LIMIT_MS, message: `Antigravity tool call ran longer than ${TOOL_RUN_LIMIT_MS / 60_000} minutes` }
+    : { ms: timeoutMs, message: `Antigravity response exceeded ${timeoutMs / 1000} seconds of inactivity` };
+}
+
+/**
+ * A per-turn Gemini dir whose mcp_config.json declares the nako server. agy caps every call to a
+ * server passed in session/new at three minutes; only a config-file entry can lift that, and Nako's
+ * own tools (long commands, approvals) can run longer. Conversations and sign-in stay in the real dir.
+ */
+function privateGeminiDir(
+  env: Record<string, string | undefined>,
+  bridge: ReturnType<typeof serveAgyTools> | undefined,
+  host: AgentToolHost | undefined,
+): { args: string[]; remove(): void } {
+  if (!bridge || !host) return { args: [], remove: () => {} };
+  const server = bridge.config;
+  const dir = mkdtempSync(join(tmpdir(), "nako-agy-gemini-"));
+  symlinkSync(join(env.HOME ?? homedir(), ".gemini", "antigravity-cli"), join(dir, "antigravity-cli"));
+  mkdirSync(join(dir, "config"));
+  const entry = {
+    command: server.command,
+    args: server.args,
+    env: Object.fromEntries(server.env.map((e) => [e.name, e.value])),
+    timeoutSeconds: -1,
+    tools: Object.fromEntries(host.tools.map((tool) => [tool.name, { eager: true }])),
+  };
+  writeFileSync(join(dir, "config", "mcp_config.json"), JSON.stringify({ mcpServers: { [server.name]: entry } }), { mode: 0o600 });
+  return { args: ["--gemini-dir", dir], remove: () => rmSync(dir, { recursive: true, force: true }) };
 }

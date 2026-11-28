@@ -4,6 +4,7 @@ explicit session PR attachments (loopback API + tools), and Portal web routes.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import time
@@ -305,6 +306,13 @@ async def test_pr_service_disk_cache_and_stale_while_revalidate(tmp_path, world)
     calls = []
     updates = []
 
+    refreshed = asyncio.Event()
+
+    def on_update():
+        updates.append(len(calls))
+        if len(updates) == 2:
+            refreshed.set()
+
     def collector(_viewer=None):
         calls.append(len(calls) + 1)
         return {
@@ -321,7 +329,7 @@ async def test_pr_service_disk_cache_and_stale_while_revalidate(tmp_path, world)
         cache_path=cache_path,
         ttl=60.0,
         collector=collector,
-        on_update=lambda: updates.append(len(calls)),
+        on_update=on_update,
         clock=lambda: now[0],
     )
 
@@ -340,8 +348,7 @@ async def test_pr_service_disk_cache_and_stale_while_revalidate(tmp_path, world)
     assert swr["prs"][0]["number"] == 101
 
     # Once background refresh completes, on_update fires and the next snapshot serves fresh data.
-    assert svc._running is not None
-    await svc._running
+    await asyncio.wait_for(refreshed.wait(), 5)
     assert len(calls) == 2
     assert len(updates) == 2
     fresh = await svc.snapshot()

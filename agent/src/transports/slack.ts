@@ -29,6 +29,7 @@ const MessageEventSchema = z.looseObject({
   parent_user_id: z.string().optional(),
   channel_type: z.string().optional(),
   bot_id: z.string().optional(),
+  username: z.string().optional(),
   subtype: z.string().optional(),
   files: z
     .array(z.looseObject({ name: z.string().optional(), mimetype: z.string().optional(), url_private_download: z.string().optional() }))
@@ -45,6 +46,10 @@ export type SlackOptions = {
   requireMention?: boolean;
   homeChannel?: string | null;
   homeThread?: string | null;
+  /** Channels where every message reaches the agent and top-level chatter shares one chat per channel. */
+  freeResponseChannels?: string[];
+  /** Accept messages from other bots; the bot's own messages are always dropped. */
+  allowBots?: boolean;
   profile?: string;
   fetch?: typeof fetch;
   apiUrl?: string;
@@ -65,7 +70,9 @@ export class SlackTransport {
   #running = false;
   #attempt = 0;
   #botUserId: string | null = null;
+  #botId: string | null = null;
   readonly #seen = new Set<string>();
+  readonly #names = new Map<string, string>();
 
   constructor(runtime: NakoRuntime, options: SlackOptions) {
     this.runtime = runtime;
@@ -97,6 +104,7 @@ export class SlackTransport {
     this.#running = true;
     const auth = await this.#call("auth.test", {});
     this.#botUserId = typeof auth.user_id === "string" ? auth.user_id : null;
+    this.#botId = typeof auth.bot_id === "string" ? auth.bot_id : null;
     await this.#connect();
   }
 
@@ -210,12 +218,18 @@ export class SlackTransport {
 
   #newUserMessage(event: SlackMessage): boolean {
     if (event.type !== "message" && event.type !== "app_mention") return false;
-    if (event.bot_id || !event.user || event.user === this.#botUserId) return false;
-    if (event.subtype && event.subtype !== "file_share" && event.subtype !== "thread_broadcast") return false;
+    const sender = event.user ?? event.bot_id;
+    if (!sender || sender === this.#botUserId || (event.bot_id && event.bot_id === this.#botId)) return false;
+    if (event.bot_id && !(this.#options.allowBots ?? true)) return false;
+    if (event.subtype && event.subtype !== "file_share" && event.subtype !== "thread_broadcast" && event.subtype !== "bot_message") return false;
     if (!this.#firstTime(`${event.channel}:${event.ts}`)) return false;
     const allowed = this.#options.allowedUsers ?? [];
-    if (allowed.length > 0 && !allowed.includes(event.user)) return false;
+    if (!event.bot_id && allowed.length > 0 && !allowed.includes(sender)) return false;
     return true;
+  }
+
+  #freeResponse(event: SlackMessage): boolean {
+    return (this.#options.freeResponseChannels ?? []).includes(event.channel);
   }
 
   /** Accept only addressed conversations, and continue the original chat under a bot reply. */
@@ -223,13 +237,14 @@ export class SlackTransport {
     if (!this.#newUserMessage(event)) return null;
     const chat = slackChatId(event);
     if (event.channel_type === "im") return chat;
+    if (this.#freeResponse(event) && !event.thread_ts) return event.channel;
     if (event.thread_ts) {
       const original = await this.runtime.store.getKv(this.#replyKey(event.channel, event.thread_ts));
       if (original) return original;
       // Slack identifies the parent author even for replies posted before this mapping existed.
       if (this.#botUserId && event.parent_user_id === this.#botUserId) return chat;
     }
-    if (!(this.#options.requireMention ?? true) || (this.#botUserId && event.text.includes(`<@${this.#botUserId}>`))) return chat;
+    if (!(this.#options.requireMention ?? true) || this.#freeResponse(event) || (this.#botUserId && event.text.includes(`<@${this.#botUserId}>`))) return chat;
     const profile = this.#options.profile ?? this.runtime.profile;
     return event.thread_ts && await this.runtime.findChat("slack", chat, profile) ? chat : null;
   }
@@ -265,6 +280,36 @@ export class SlackTransport {
     }
   }
 
+  async #displayName(event: SlackMessage): Promise<string | null> {
+    if (!event.user) return event.username ?? null;
+    const cached = this.#names.get(event.user);
+    if (cached) return cached;
+    try {
+      // users.info, like other read methods, ignores a JSON body.
+      const res = await this.#fetch(`${this.#api}/users.info`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${this.#options.botToken}` },
+        body: new URLSearchParams({ user: event.user }),
+      });
+      const json = z.looseObject({ user: z.looseObject({ name: z.string().optional(), real_name: z.string().optional(),
+        profile: z.looseObject({ display_name: z.string().optional() }).optional() }).optional() }).parse(await res.json());
+      const name = json.user?.profile?.display_name || json.user?.real_name || json.user?.name || event.username;
+      if (name) this.#names.set(event.user, name);
+      return name ?? null;
+    } catch (error) {
+      console.error("slack: couldn't look up the sender", error);
+      return event.username ?? null;
+    }
+  }
+
+  /** Who is speaking and where, verified by Slack rather than claimed in the message text. */
+  #origin(event: SlackMessage, name: string | null): string {
+    const sender = event.user ? `<@${event.user}>` : `bot ${event.bot_id}`;
+    const where = event.channel_type === "im" ? `DM ${event.channel}`
+      : `${event.thread_ts ? `thread ${event.thread_ts}` : "top-level"} in channel ${event.channel}${this.#freeResponse(event) ? " (free-response: reply only if relevant, else NO_REPLY)" : ""}`;
+    return `[Slack: from ${sender}${name ? ` (${name})` : ""}${event.bot_id ? ", a bot" : ""}; ${where}; you are <@${this.#botUserId ?? "unknown"}>]\n`;
+  }
+
   async #onMessage(event: SlackMessage): Promise<void> {
     const chatId = await this.#chatFor(event);
     if (!chatId) return;
@@ -272,7 +317,8 @@ export class SlackTransport {
     const files = await this.#download(event.files);
     if (!said && files.length === 0) return;
     const opening = event.thread_ts && !(await this.runtime.findChat("slack", chatId, this.#options.profile ?? this.runtime.profile));
-    const text = opening ? `${await this.#threadContext(event)}${said}` : said;
+    const displayName = await this.#displayName(event);
+    const text = `${this.#origin(event, displayName)}${opening ? await this.#threadContext(event) : ""}${said}`;
     const isDm = event.channel_type === "im";
     const threadTs = event.thread_ts ?? null;
     try {
@@ -283,9 +329,10 @@ export class SlackTransport {
           text,
           files,
           profile: this.#options.profile,
-          userId: event.user,
+          userId: event.user ?? event.bot_id,
+          displayName,
           replyThread: threadTs,
-          chatType: isDm ? "dm" : "thread",
+          chatType: isDm ? "dm" : chatId === event.channel ? "channel" : "thread",
         },
         this.#sink(event.channel, threadTs, chatId),
       );
@@ -307,7 +354,7 @@ export class SlackTransport {
         if (!result.text || result.text.trim() === SLACK_NO_REPLY) return;
         try {
           const ids = await this.post(channel, result.text, threadTs);
-          if (!threadTs && chatId !== channel) {
+          if (!threadTs) {
             for (const id of ids) await this.runtime.store.setKv(this.#replyKey(channel, id), chatId);
           }
         } catch (error) {

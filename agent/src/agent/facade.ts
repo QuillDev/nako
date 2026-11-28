@@ -2,7 +2,7 @@ import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "
 import { basename, dirname, join } from "node:path";
 import YAML from "yaml";
 import { z } from "zod";
-import { type AppConfig, type McpServerConfig, loadProfileConfig, loadProfileEnv } from "../config/index.ts";
+import { type AppConfig, type McpServerConfig, loadProfileConfig, loadProfileEnv, slackSettings } from "../config/index.ts";
 import { McpManager, type McpServerStatus } from "../mcp/manager.ts";
 import { MemoryStore } from "../memory/store.ts";
 import { accountSettings, claudeInfo } from "../providers/accounts.ts";
@@ -21,7 +21,7 @@ import { type BuiltinTools, createBuiltinTools, ToolRegistry } from "../tools/in
 import type { SendMessageFn } from "../tools/messaging.ts";
 import { compactIfNeeded, splitHistory } from "./compaction.ts";
 import { runAgentTurn } from "./loop.ts";
-import { slackSilenceHint } from "../transports/slack-silence.ts";
+import { slackSenderHint, slackSilenceHint } from "../transports/slack-silence.ts";
 import { buildSystemPrompt } from "./prompt.ts";
 import { span } from "../trace.ts";
 
@@ -520,10 +520,14 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   #sessionPrompt(request: TurnRequest, ctx: ProfileContext): Promise<string> {
+    const slack = slackSettings(ctx.config);
+    const channel = (request.session.chat_id ?? "").split(":")[0]!;
     const extra =
       request.session.source === "portal"
         ? "You are chatting in the user's private Nako Portal app. End every reply with <signoff>...</signoff> on its own line: a 3-9 word lowercase aside about the specific thing you just did."
-        : undefined;
+        : request.session.source === "slack"
+          ? [slackSilenceHint, slackSenderHint, slack.append, slack.channelPrompts[channel]].filter(Boolean).join("\n\n")
+          : undefined;
     return this.#runtime.store.sessionPrompt(request.session.id, request.profile, () => buildSystemPrompt({
       profileHome: request.profileHome,
       soul: request.systemPrompt,
@@ -531,7 +535,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       skills: ctx.skills,
       memoryEnabled: ctx.config.memory?.memory_enabled,
       userProfileEnabled: ctx.config.memory?.user_profile_enabled,
-      extra: request.session.source === "slack" ? slackSilenceHint : extra,
+      extra,
     }));
   }
 

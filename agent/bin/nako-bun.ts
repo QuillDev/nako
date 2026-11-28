@@ -15,6 +15,7 @@ import {
   listProfiles,
   loadProfileConfig,
   loadProfileEnv,
+  slackSettings,
   validateProfileName,
 } from "../src/config/index.ts";
 import { GatewayPool, type GatewayOptions } from "../src/gateway/pool.ts";
@@ -265,6 +266,7 @@ async function serve(argv: string[], unlock: () => void): Promise<void> {
       homeChannel: env.SLACK_HOME_CHANNEL ?? null,
       homeThread: env.SLACK_HOME_CHANNEL_THREAD_ID ?? null,
       profile,
+      ...slackSettings(loadProfileConfig(profileHome)),
     });
     transport.start().catch((error: unknown) => console.error("slack: couldn't start", error));
     slack = transport;

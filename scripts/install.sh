@@ -72,34 +72,65 @@ old=
 ln -sfn "$dest" "$root/current"
 [[ -e $root/supervisor ]] || ln -sfn "$dest" "$root/supervisor"
 
-if [[ $(uname -s) != Linux ]] || ! systemctl --user show-environment >/dev/null 2>&1; then
-  say "installed. run 'nako serve' to start it; rerun this script to update."
-  exit 0
-fi
+portal_config=$HOME/.nako/nako-portal/server.json
+portal_changed() { [[ ! -d $old/portal ]] || ! diff -rq -x .venv -x __pycache__ "$old/portal" "$dest/portal" >/dev/null; }
+refused() {
+  ln -sfn "$old" "$root/current"
+  die "$version refused the handoff; still on ${old##*/}"
+}
 
 # Services: the supervisor stays up while each release's gateway hands off to the next.
-units=$config/systemd/user
-mkdir -p "$units"
-for unit in nako-bun-supervisor.service nako-bun.service nako-portal.service nako-update.service nako-update.timer; do
-  cp "$dest/scripts/systemd/$unit" "$units/$unit"
-done
-systemctl --user daemon-reload
-portal=()
-[[ -f $HOME/.nako/nako-portal/server.json ]] && portal=(nako-portal.service)
-systemctl --user enable -q nako-bun-supervisor.service nako-bun.service nako-update.timer "${portal[@]}"
-systemctl --user start nako-update.timer
-
+case $(uname -s) in
+  Linux)
+    systemctl --user show-environment >/dev/null 2>&1 || { say "installed. run 'nako serve' to start it; rerun this script to update."; exit 0; }
+    units=$config/systemd/user
+    mkdir -p "$units"
+    for unit in nako-bun-supervisor.service nako-bun.service nako-portal.service nako-update.service nako-update.timer; do
+      cp "$dest/scripts/systemd/$unit" "$units/$unit"
+    done
+    systemctl --user daemon-reload
+    portal=()
+    [[ -f $portal_config ]] && portal=(nako-portal.service)
+    systemctl --user enable -q nako-bun-supervisor.service nako-bun.service nako-update.timer "${portal[@]}"
+    systemctl --user start nako-update.timer
+    if [[ -z $old ]]; then
+      systemctl --user start nako-bun-supervisor.service nako-bun.service "${portal[@]}"
+    elif [[ $old != "$dest" ]]; then
+      systemctl --user restart nako-bun.service || refused
+      portal_changed && systemctl --user try-restart nako-portal.service
+    fi
+    ;;
+  Darwin)
+    agents=$HOME/Library/LaunchAgents
+    domain=gui/$(id -u)
+    mkdir -p "$agents" "$HOME/Library/Logs/nako"
+    jobs=(bot.nako.supervisor bot.nako.update)
+    [[ -f $portal_config ]] && jobs+=(bot.nako.portal)
+    for job in "${jobs[@]}"; do
+      plist=$agents/$job.plist
+      sed -e "s|@HOME@|$HOME|g" -e "s|@BUN@|$bun|g" "$dest/scripts/launchd/$job.plist" >"$plist.new"
+      if ! cmp -s "$plist.new" "$plist"; then
+        mv "$plist.new" "$plist"
+        launchctl bootout "$domain/$job" 2>/dev/null || true
+        launchctl bootstrap "$domain" "$plist"
+      else
+        rm "$plist.new"
+        launchctl print "$domain/$job" >/dev/null 2>&1 || launchctl bootstrap "$domain" "$plist"
+      fi
+    done
+    if [[ -n $old && $old != "$dest" ]]; then
+      (set -a; [[ -f $env_file ]] && . "$env_file"; "$bun" "$dest/agent/bin/nako-bun.ts" handoff >/dev/null) || refused
+      [[ -f $portal_config ]] && portal_changed && launchctl kickstart -k "$domain/bot.nako.portal"
+    fi
+    ;;
+  *)
+    say "installed. run 'nako serve' to start it; rerun this script to update."
+    exit 0
+    ;;
+esac
 if [[ -z $old ]]; then
-  systemctl --user start nako-bun-supervisor.service nako-bun.service "${portal[@]}"
   say "installed $version and started it. it checks for $channel updates every 15 minutes."
 elif [[ $old != "$dest" ]]; then
-  if ! systemctl --user restart nako-bun.service; then
-    ln -sfn "$old" "$root/current"
-    die "$version refused the handoff; still on ${old##*/}"
-  fi
-  if ! diff -rq -x .venv -x __pycache__ "$old/portal" "$dest/portal" >/dev/null; then
-    systemctl --user try-restart nako-portal.service
-  fi
   say "updated ${old##*/} -> $version"
 fi
 

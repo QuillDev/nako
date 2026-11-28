@@ -1,12 +1,7 @@
-import { ChevronDownIcon, ChevronUpIcon, SearchIcon, XIcon } from "lucide-react"
+import { ChevronDownIcon, ChevronUpIcon, XIcon } from "lucide-react"
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { chatFindRanges, nextMatch } from "@/lib/chat-find"
-
-const OPEN = "nako-find-in-chat"
-export function FindInChatButton() {
-  return <Button aria-label="Find in chat" title="Find in chat (Ctrl/⌘ F)" className="text-muted-foreground" size="icon" variant="ghost" onClick={() => window.dispatchEvent(new Event(OPEN))}><SearchIcon /></Button>
-}
 
 export function ChatFind({ root, session }: { root: RefObject<HTMLDivElement | null>; session: string }) {
   const [open, setOpen] = useState(false)
@@ -33,8 +28,7 @@ export function ChatFind({ root, session }: { root: RefObject<HTMLDivElement | n
       } else if (event.key === "Escape" && input.current) { event.preventDefault(); close() }
     }
     window.addEventListener("keydown", onKey)
-    window.addEventListener(OPEN, show)
-    return () => { window.removeEventListener("keydown", onKey); window.removeEventListener(OPEN, show) }
+    return () => window.removeEventListener("keydown", onKey)
   }, [close])
 
   useEffect(() => {

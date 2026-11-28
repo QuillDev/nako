@@ -80,5 +80,12 @@ export class ClaudePool {
     this.#cache.delete(account.source);
   }
 
+  invalidateAccount(source: string) {
+    this.#cache.delete(source);
+    for (const key of this.#cooldowns.keys()) {
+      if (key === source || key.startsWith(source + ":")) this.#cooldowns.delete(key);
+    }
+  }
+
   invalidate() { this.#cache.clear(); this.#cooldowns.clear(); }
 }

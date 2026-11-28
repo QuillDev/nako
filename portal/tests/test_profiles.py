@@ -321,6 +321,8 @@ async def test_usage_reset_redeems_credit_and_returns_refreshed_limits(world):
         }],
     }]
 
+    invalid = await world.post("/api/usage/reset", {"provider": "openai-codex", "force": "false"})
+    assert invalid.status == 400
     redeemed = await world.post("/api/usage/reset", {"provider": "openai-codex", "force": True})
     assert redeemed.status == 200
     body = await redeemed.json()

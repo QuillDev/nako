@@ -7,7 +7,8 @@ import { McpManager, type McpServerStatus } from "../mcp/manager.ts";
 import { MemoryStore } from "../memory/store.ts";
 import { accountSettings, claudeInfo } from "../providers/accounts.ts";
 import { ProviderSignIns } from "../providers/signin.ts";
-import { agyUsage, codexUsage } from "../providers/usage.ts";
+import { ClaudeResets, claudeResetLogin } from "../providers/claude-resets.ts";
+import { agyUsage, codexResetAccount, codexUsage, openRouterUsage, redeemCodexReset } from "../providers/usage.ts";
 import { AuthLoader } from "../providers/auth.ts";
 import type { FetchLike } from "../providers/http.ts";
 import { canonicalProviderId, type ModelRoute, PROVIDERS, ProviderRegistry } from "../providers/registry.ts";
@@ -115,6 +116,7 @@ type ProfileContext = {
   env: Record<string, string | undefined>;
   auth: AuthLoader;
   registry: ProviderRegistry;
+  claudeResets: ClaudeResets;
   memory: MemoryStore;
   skills: SkillsStore;
   tools: BuiltinTools;
@@ -321,6 +323,7 @@ function formatMcpServer(
 class WiredAgentFacade implements AgentRuntimeFacade {
   readonly #runtime: NakoRuntime;
   readonly #options: AgentFacadeOptions;
+  readonly #pendingResets = new Set<string>();
   readonly #contexts = new Map<string, ProfileContext>();
   readonly signIns = new ProviderSignIns((home) => {
     for (const ctx of this.#contexts.values()) {
@@ -402,7 +405,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       fetch: this.#options.fetch,
     });
 
-    ctx = { profile, profileHome, config, env, auth, registry, memory, skills, tools, mcp, modelsCache: null };
+    ctx = { profile, profileHome, config, env, auth, registry, claudeResets: new ClaudeResets(this.#options.fetch ?? fetch), memory, skills, tools, mcp, modelsCache: null };
     this.#contexts.set(profile, ctx);
 
     if ((this.#options.connectMcp ?? true) && Object.keys(config.mcp_servers ?? {}).length > 0) {
@@ -638,20 +641,48 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         .map(({ label, used_percent, resets_at }) => ({ label, used_percent, resets_at }));
       const dir = dirname(credential.source);
       const label = credential.source.startsWith("env:") ? "Claude" : claudeInfo(dir, basename(dir)).account.label;
-      return { label, windows, note: windows.length ? null : "Usage could not be read from Claude Code" };
+      const login = claudeResetLogin(credential, ctx.config, ctx.env);
+      const resets = login ? await ctx.claudeResets.availability(login) : undefined;
+      return Object.assign({ label, windows, note: windows.length ? null : "Usage could not be read from Claude Code" }, resets && { resets });
     }));
     const codex = ctx.auth.peek("openai-codex") ? ctx.auth.resolve("openai-codex")
       .then(credential => codexUsage(credential, this.#options.fetch ?? fetch, this.#options.baseUrls?.["openai-codex"]))
-      .catch(() => []) : Promise.resolve(null);
+      .catch(() => ({ windows: [] })) : Promise.resolve(null);
     const agy = ctx.auth.peek("antigravity");
     const antigravity = agy?.kind === "cli" ? agyUsage(agy.command) : Promise.resolve(null);
-    const [claudeAccounts, codexWindows, agyWindows] = await Promise.all([claude, codex, antigravity]);
+    const routerKey = ctx.auth.peek("openrouter");
+    const router = routerKey ? openRouterUsage(routerKey, this.#options.fetch ?? fetch, this.#options.baseUrls?.openrouter) : null;
+    const [claudeAccounts, codexAccount, agyWindows, routerAccount] = await Promise.all([claude, codex, antigravity, router]);
     const rows = [];
     if (claudeAccounts.length) rows.push({ provider: "claude-subscription", label: "Claude subscription", accounts: claudeAccounts });
-    if (codexWindows) rows.push({ provider: "openai-codex", label: "ChatGPT (Codex)", accounts: [{ label: "", windows: codexWindows,
-      note: codexWindows.length ? null : "Usage could not be read from ChatGPT" }] });
+    if (codexAccount) rows.push({ provider: "openai-codex", label: "ChatGPT (Codex)", accounts: [{ label: "", ...codexAccount,
+      note: codexAccount.windows.length ? null : "Usage could not be read from ChatGPT" }] });
     if (agyWindows?.length) rows.push({ provider: "antigravity", label: "Antigravity", accounts: [{ label: "", windows: agyWindows, note: null }] });
+    if (routerAccount) rows.push({ provider: "openrouter", label: "OpenRouter", accounts: [routerAccount] });
     return rows;
+  }
+
+  async useReset(profile: string, provider: string, account: string, force: boolean, grant: string) {
+    const ctx = this.#getContext(profile);
+    const key = JSON.stringify([profile, provider, account]);
+    if (this.#pendingResets.has(key)) throw new Error("A reset request is already in progress for this account");
+    this.#pendingResets.add(key);
+    try {
+      if (provider === "openai-codex") {
+        const credential = await ctx.auth.resolve(provider);
+        if (credential.kind !== "oauth" || codexResetAccount(credential) !== account || grant) throw new Error("Refresh usage and select the current ChatGPT account");
+        return await redeemCodexReset(credential, this.#options.fetch ?? fetch, this.#options.baseUrls?.[provider], force);
+      }
+      if (provider !== "claude-subscription") throw new Error("This provider does not support usage resets");
+      const accounts = ctx.auth.claudeCredentials().map(c => ({ source: c.source, login: claudeResetLogin(c, ctx.config, ctx.env) }));
+      const selected = accounts.find(({ login }) => login?.key === account);
+      if (!selected?.login) throw new Error("Refresh usage and select a linked Claude account");
+      const result = await ctx.claudeResets.redeem(selected.login, grant);
+      ctx.registry.claude.pool.invalidateAccount(selected.source);
+      return result;
+    } finally {
+      this.#pendingResets.delete(key);
+    }
   }
 
   providers(profile: string): Promise<unknown[]> {

@@ -1,10 +1,11 @@
 /** Plan limits for the ChatGPT (Codex) and Antigravity subscriptions, shaped like the Claude pool's windows. */
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Credential } from "./auth.ts";
 import type { FetchLike } from "./http.ts";
-import { CODEX_BASE_URL } from "./openai.ts";
+import { CODEX_BASE_URL, OPENROUTER_BASE_URL } from "./openai.ts";
 import type { UsageWindow } from "./claude-pool.ts";
 
 type Json = Record<string, unknown>;
@@ -20,9 +21,9 @@ function resetAt(value: Date): string | null {
 const CODEX_WINDOWS_BY_SECONDS: Record<number, string> = { 18000: "Current session", 604800: "Current week" };
 
 /** The usage endpoint beside a Codex base URL: ChatGPT `/backend-api` bases use `/wham/`, others `/api/codex/`. */
-function codexUsageUrl(baseUrl: string): string {
+function codexUrl(baseUrl: string, path: string): string {
   const base = baseUrl.replace(/\/+$/, "").replace(/\/codex$/, "");
-  return base + (base.includes("/backend-api") ? "/wham/usage" : "/api/codex/usage");
+  return base + (base.includes("/backend-api") ? "/wham/" : "/api/codex/") + path;
 }
 
 /** Windows are labelled by their published length, since a weekly-only plan reports its week as `primary_window`. */
@@ -44,13 +45,68 @@ export function codexWindows(body: Json): UsageWindow[] {
   return windows;
 }
 
-export async function codexUsage(credential: Credential, fetchImpl: FetchLike, baseUrl = CODEX_BASE_URL): Promise<UsageWindow[]> {
-  if (credential.kind !== "oauth") return [];
+/** Bind a confirmed action to the login the page displayed, even when the token has no workspace ID. */
+export function codexResetAccount(credential: Credential): string {
+  if (credential.kind !== "oauth") throw new Error("Sign in with your ChatGPT account");
+  return credential.accountId ?? createHash("sha256").update(credential.accessToken).digest("hex");
+}
+
+function codexHeaders(credential: Credential): Record<string, string> {
+  if (credential.kind !== "oauth") throw new Error("Sign in with your ChatGPT account");
   const headers: Record<string, string> = { authorization: `Bearer ${credential.accessToken}`, accept: "application/json", "user-agent": "nako-bun" };
   if (credential.accountId) headers["ChatGPT-Account-ID"] = credential.accountId;
-  const res = await fetchImpl(codexUsageUrl(baseUrl), { headers, signal: AbortSignal.timeout(15_000) });
+  return headers;
+}
+
+export async function codexUsage(credential: Credential, fetchImpl: FetchLike, baseUrl = CODEX_BASE_URL) {
+  const res = await fetchImpl(codexUrl(baseUrl, "usage"), { headers: codexHeaders(credential), signal: AbortSignal.timeout(15_000) });
   if (!res.ok) throw new Error(`ChatGPT usage request failed (HTTP ${res.status})`);
-  return codexWindows(object(await res.json()));
+  const body = object(await res.json());
+  const available = number(object(body.rate_limit_reset_credits).available_count);
+  return {
+    windows: codexWindows(body),
+    ...(available !== null && Number.isSafeInteger(available) && available >= 0
+      ? { resets: { available, usable: available > 0, account: codexResetAccount(credential) } } : {}),
+  };
+}
+
+export async function redeemCodexReset(credential: Credential, fetchImpl: FetchLike, baseUrl: string | undefined, force: boolean) {
+  const { windows, resets } = await codexUsage(credential, fetchImpl, baseUrl);
+  if (!resets?.usable) throw new Error("No ChatGPT reset credits are available");
+  if (!force && !windows.some(window => window.used_percent >= 100)) throw new Error("Confirm before using a reset on a window with allowance remaining");
+  const res = await fetchImpl(codexUrl(baseUrl ?? CODEX_BASE_URL, "rate-limit-reset-credits/consume"), {
+    method: "POST", headers: { ...codexHeaders(credential), "content-type": "application/json" },
+    body: JSON.stringify({ redeem_request_id: crypto.randomUUID() }), signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) throw new Error(`ChatGPT reset request failed (HTTP ${res.status})`);
+  const reply = object(await res.json());
+  if (reply.code !== "reset") {
+    const messages: Record<string, string> = {
+      nothing_to_reset: "ChatGPT reported no limits to reset", no_credit: "No ChatGPT reset credits remain",
+      already_redeemed: "ChatGPT already processed this reset",
+    };
+    throw new Error(messages[String(reply.code)] ?? "ChatGPT did not confirm the reset");
+  }
+  return { status: "reset", redeemed: true, message: "ChatGPT limits reset." };
+}
+
+/** OpenRouter reports dollar balances and key spending rather than a five-hour or weekly window. */
+export async function openRouterUsage(credential: Credential, fetchImpl: FetchLike, baseUrl = OPENROUTER_BASE_URL) {
+  if (credential.kind !== "api-key") throw new Error("OpenRouter usage needs an API key");
+  const getData = async (path: string) => {
+    const res = await fetchImpl(baseUrl.replace(/\/+$/, "") + "/" + path, {
+      headers: { authorization: `Bearer ${credential.apiKey}`, accept: "application/json" }, signal: AbortSignal.timeout(10_000),
+    });
+    return res.ok ? object(object(await res.json()).data) : {};
+  };
+  const [credits, key] = await Promise.all([getData("credits").catch(() => ({} as Json)), getData("key").catch(() => ({} as Json))]);
+  const total = number(credits.total_credits), spent = number(credits.total_usage);
+  const limit = number(key.limit), remaining = number(key.limit_remaining), usage = number(key.usage);
+  const details: string[] = [];
+  if (total !== null && spent !== null) details.push(`Credit balance $${(total - spent).toFixed(2)}`);
+  if (limit !== null && remaining !== null) details.push(`Key allowance $${remaining.toFixed(2)} of $${limit.toFixed(2)} remaining`);
+  if (usage !== null) details.push(`Key spending $${usage.toFixed(2)} total`);
+  return { label: "", windows: [], note: details.join(" · ") || "OpenRouter usage could not be read" };
 }
 
 /** "Gemini Models" → "Gemini", "Claude and GPT models" → "Claude/GPT". */

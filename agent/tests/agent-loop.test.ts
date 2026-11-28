@@ -4,6 +4,7 @@ import { runAgentTurn, SteeringQueue, type ToolExecutor } from "../src/agent/loo
 import { type AppDatabase, openDatabase } from "../src/db/database.ts";
 import { SessionStore } from "../src/db/sessions.ts";
 import { toAnthropicMessages } from "../src/providers/anthropic.ts";
+import { ProviderHttpError } from "../src/providers/http.ts";
 import { OpenAIChatClient } from "../src/providers/openai.ts";
 import type { ModelRoute } from "../src/providers/registry.ts";
 import type { CompletionRequest, ProviderClient, StreamEvent, ToolCall } from "../src/providers/types.ts";
@@ -396,4 +397,37 @@ describe("runAgentTurn: fallback, compaction, guardrails", () => {
     expect(limited).toMatchObject({ status: "max-turns", rounds: 4 });
     expect(busy.requests).toHaveLength(4);
   });
+});
+
+describe("context overflow recovery", () => {
+  test("compacts a single user's oversized tool round before sending either provider request", async () => {
+    const { store, sessionId } = await freshStore();
+    await store.appendMessage({ sessionId, role: "user", content: "Check the reset date" });
+    await store.appendMessage({ sessionId, role: "assistant", toolCalls: JSON.stringify([{ id: "big", name: "search_files", arguments: {} }]) });
+    await store.appendMessage({ sessionId, role: "tool", toolName: "search_files", toolCallId: "big", content: "x".repeat(1_750_000) });
+    const model = new ScriptedModel([[text("Found the reset path"), done()], [text("Recovered"), done()]]);
+    const result = await runAgentTurn({ store, sessionId, routes: [route(model)], toolContext, systemPrompt: "",
+      compaction: { contextWindow: 4_000 } });
+    expect(result.status).toBe("completed");
+    expect(String(model.requests[0]!.messages[0]!.content).length).toBeLessThanOrEqual(2400);
+    expect(model.requests[1]!.messages).toEqual([{ role: "user", content: "Check the reset date" }]);
+    expect(model.requests[1]!.systemPrompt).toContain("Found the reset path");
+    expect((await store.getMessages(sessionId)).find(row => row.tool_call_id === "big")?.content?.length).toBe(1_750_000);
+  });
+
+  test("retries a provider context rejection once with smaller history and never reruns a completed tool", async () => {
+    const { store, sessionId } = await freshStore();
+    const error = new ProviderHttpError("openai-codex", 400, "Your input exceeds the context window of this model");
+    const overflow = () => { throw error; };
+    const model = new ScriptedModel([[call("once", "search_files"), done("tool_use")], overflow,
+      [text("Search already completed"), done()], [text("Recovered"), done()]]);
+    let runs = 0;
+    const result = await runAgentTurn({ store, sessionId, routes: [route(model)], toolContext, systemPrompt: "sys",
+      userMessage: "find it", executor: tools({ search_files: async () => { runs++; return "match ".repeat(300); } }) });
+    expect(runs).toBe(1);
+    expect(result.text).toBe("Recovered");
+    expect(model.requests).toHaveLength(4);
+    expect(model.requests[3]!.messages).toEqual([{ role: "user", content: "find it" }]);
+  });
+
 });

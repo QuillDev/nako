@@ -357,11 +357,22 @@ export function createFileTools(deps: { tracker?: ReadTracker } = {}): Registere
       if (res.exitCode > 1) return { error: res.stderr.trim() || `${argv[0]} exited ${res.exitCode}` };
       const lines = res.stdout.split("\n").filter(Boolean);
       if (args.target === "files") lines.sort();
-      const page = lines.slice(args.offset, args.offset + args.limit);
+      const page: string[] = [];
+      let size = 0;
+      for (let i = args.offset; i < Math.min(lines.length, args.offset + args.limit); i++) {
+        let match = lines[i]!;
+        if (args.target === "content" && args.output_mode === "content" && match.length > MAX_LINE_CHARS) {
+          match = match.slice(0, MAX_LINE_CHARS) + "… [line truncated]";
+        }
+        if (page.length && size + match.length > READ_CHAR_BUDGET) break;
+        page.push(match);
+        size += match.length + 1;
+      }
+      const next = args.offset + page.length;
       return {
         matches: page,
         total: lines.length,
-        ...(args.offset + args.limit < lines.length ? { next_offset: args.offset + args.limit } : {}),
+        ...(next < lines.length ? { next_offset: next } : {}),
       };
     },
   });

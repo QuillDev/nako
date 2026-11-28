@@ -87,7 +87,15 @@ const SUMMARIZER_PROMPT = [
   "Drop chit-chat and anything superseded. Output only the summary.",
 ].join(" ");
 
-function transcriptFor(summaries: MessageRow[], rows: MessageRow[]): string {
+function excerpt(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const marker = "\n[… excerpt …]\n";
+  if (limit <= marker.length) return text.slice(0, limit);
+  const half = Math.floor((limit - marker.length) / 2);
+  return text.slice(0, half) + marker + text.slice(text.length - (limit - marker.length - half));
+}
+
+function transcriptFor(summaries: MessageRow[], rows: MessageRow[], budget: number): string {
   const parts = summaries.map((s) => `[Earlier summary]\n${summaryText(s)}`);
   for (const row of rows) {
     const msg = rowToMessage(row);
@@ -95,7 +103,9 @@ function transcriptFor(summaries: MessageRow[], rows: MessageRow[]): string {
     const label = msg.role === "tool" ? `tool result (${msg.toolName ?? msg.toolCallId ?? ""})` : msg.role;
     parts.push(`[${label}]\n${messageText(msg.content)}${calls}`);
   }
-  return parts.join("\n\n");
+  // Share the space among entries so a minified file cannot crowd out later decisions.
+  const share = Math.max(64, Math.floor(budget / parts.length) - 2);
+  return excerpt(parts.map(part => excerpt(part, share)).join("\n\n"), budget);
 }
 
 export type CompactionOptions = {
@@ -106,6 +116,8 @@ export type CompactionOptions = {
   contextWindow: number;
   /** Compact once the estimate passes this share of the window. */
   thresholdRatio?: number;
+  /** The provider rejected the request, or the user explicitly requested compaction. */
+  force?: boolean;
   /** Share of the window the kept recent turns may use after compacting. */
   keepRatio?: number;
   signal?: AbortSignal;
@@ -125,24 +137,34 @@ export async function compactIfNeeded(opts: CompactionOptions): Promise<Compacti
   const messages = conversation.map((r) => rowToMessage(r));
   const tokensBefore = estimateTokens(messages, systemWithSummaries(opts.systemPrompt, summaries));
   const threshold = opts.contextWindow * (opts.thresholdRatio ?? 0.8);
-  if (tokensBefore <= threshold) return { compacted: false, tokensBefore };
+  if (!opts.force && tokensBefore <= threshold) return { compacted: false, tokensBefore };
 
-  // Cut only right before a user message, so a tool call is never split from its result.
-  const keepBudget = opts.contextWindow * (opts.keepRatio ?? 0.3);
-  const userStarts = conversation.flatMap((r, i) => (r.role === "user" && i > 0 ? [i] : []));
-  if (userStarts.length === 0) return { compacted: false, tokensBefore };
-  const cut = userStarts.find((i) => estimateTokens(messages.slice(i)) <= keepBudget) ?? userStarts.at(-1)!;
-
+  const latestUser = conversation.findLastIndex(row => row.role === "user");
+  const keepBudget = Math.min(opts.contextWindow * (opts.keepRatio ?? 0.3), tokensBefore / 2);
+  let cut = conversation.length;
+  let kept = 0;
+  // Walk backwards in complete rounds. A retained tool result must have its assistant call.
+  for (let i = conversation.length - 1; i >= 0; i--) {
+    kept += estimateTokens([messages[i]!]);
+    if (kept > keepBudget) break;
+    if (conversation[i]!.role !== "tool") cut = i;
+  }
+  if (cut === 0 && opts.force) {
+    cut = conversation.findIndex((row, i) => i > 0 && row.role !== "tool");
+    if (cut < 0) cut = conversation.length;
+  }
+  const preserveUser = latestUser >= 0 && latestUser < cut ? conversation[latestUser]!.id : undefined;
   const region = conversation.slice(0, cut);
+  if (!region.some(row => row.id !== preserveUser)) return { compacted: false, tokensBefore };
   const throughId = region.at(-1)!.id;
-  const foldedSummaries = summaries.filter((s) => s.id <= throughId);
+  const transcript = transcriptFor(summaries, region, Math.max(128, Math.min(64_000, Math.floor(opts.contextWindow * 0.6))));
 
   let summary = "";
   let usage: UsageStats | undefined;
   for await (const { route, event } of streamWithFallback(opts.routes, {
     systemPrompt: SUMMARIZER_PROMPT,
-    messages: [{ role: "user", content: transcriptFor(foldedSummaries, region) }],
-    maxTokens: 8_000,
+    messages: [{ role: "user", content: transcript }],
+    maxTokens: Math.max(64, Math.min(4_000, Math.floor(opts.contextWindow * 0.15))),
     signal: opts.signal,
   })) {
     if (event.type === "text-delta") summary += event.text;
@@ -154,6 +176,6 @@ export async function compactIfNeeded(opts: CompactionOptions): Promise<Compacti
   summary = summary.trim();
   if (!summary) throw new Error("Compaction produced an empty summary");
 
-  await opts.store.markMessagesCompacted(opts.sessionId, throughId, summary);
+  await opts.store.markMessagesCompacted(opts.sessionId, throughId, summary, preserveUser, summaries.map(row => row.id));
   return { compacted: true, tokensBefore, compactedThroughId: throughId, summary, usage };
 }

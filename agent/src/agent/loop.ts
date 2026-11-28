@@ -1,3 +1,4 @@
+import { isContextOverflow } from "../providers/http.ts";
 /** The streaming agent turn: provider rounds, parallel tool execution, steering, cancellation, usage. */
 import { toolFailure } from "../tools/failure.ts";
 import type { SessionStore } from "../db/sessions.ts";
@@ -183,11 +184,13 @@ class TurnRunner {
       await this.#injectSteering();
       return "paused";
     }
-    if (signal?.aborted || !(await this.#compact())) return "interrupted";
+    if (signal?.aborted) return "interrupted";
+    await this.#compact();
+    if (signal?.aborted) return "interrupted";
     this.#rounds++;
     let output: RoundOutput;
     try {
-      output = await this.#stream();
+      output = await this.#streamWithContextRecovery();
     } catch (error) {
       return this.#streamFailed(error);
     }
@@ -213,10 +216,10 @@ class TurnRunner {
     return null;
   }
 
-  /** False when compaction was interrupted. A failed summary leaves history intact and the turn goes on. */
-  async #compact(): Promise<boolean> {
+  /** True only when history was reduced. Never retry the same rejected request unchanged. */
+  async #compact(force = false): Promise<boolean> {
     const { compaction, routes } = this.#opts;
-    if (compaction === false || !routes[0]) return true;
+    if (compaction === false || !routes[0]) return false;
     const settings = compaction ?? {};
     try {
       const result = await compactIfNeeded({
@@ -224,16 +227,17 @@ class TurnRunner {
         sessionId: this.#opts.sessionId,
         routes,
         systemPrompt: this.#opts.systemPrompt,
-        contextWindow: settings.contextWindow ?? contextWindowFor(routes[0].model),
+        contextWindow: settings.contextWindow ?? Math.min(...routes.map(route => contextWindowFor(route.model))),
+        force,
         thresholdRatio: settings.thresholdRatio,
         keepRatio: settings.keepRatio,
         signal: this.#opts.signal,
       });
       if (result.compacted) this.#callbacks.onCompaction?.(result.summary ?? "");
       if (result.usage) addUsage(this.#usage, result.usage);
-      return true;
-    } catch (error) {
-      return !isAbort(error, this.#opts.signal);
+      return result.compacted;
+    } catch {
+      return false;
     }
   }
 
@@ -254,6 +258,17 @@ class TurnRunner {
       return msg;
     });
     return { system: systemWithSummaries(this.#opts.systemPrompt, summaries), messages };
+  }
+
+  async #streamWithContextRecovery(): Promise<RoundOutput> {
+    try {
+      return await this.#stream();
+    } catch (error) {
+      if (!isContextOverflow(error) || this.#partial?.text || this.#partial?.calls.length ||
+          this.#opts.signal?.aborted || !(await this.#compact(true))) throw error;
+      this.#opts.signal?.throwIfAborted();
+      return this.#stream();
+    }
   }
 
   async #stream(): Promise<RoundOutput> {

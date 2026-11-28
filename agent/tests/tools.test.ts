@@ -101,6 +101,18 @@ describe("files", () => {
     expect(readFileSync(path, "utf8")).toEndWith("const x = 9;\nconst y = 9;\n");
   });
 
+  test("search_files pages long matching lines without putting whole bundles into history", async () => {
+    const { work, call } = setup();
+    writeFileSync(join(work, "bundle.js"), ("needle" + "x".repeat(100_000) + "\n").repeat(80));
+    const first = await call("search_files", { pattern: "needle", limit: 80 });
+    expect(first.total).toBe(80);
+    expect(first.matches[0]).toContain("[line truncated]");
+    expect(JSON.stringify(first).length).toBeLessThan(101_000);
+    expect(first.next_offset).toBe(first.matches.length);
+    const second = await call("search_files", { pattern: "needle", offset: first.next_offset });
+    expect(second.matches[0]).toContain(`bundle.js:${first.next_offset + 1}:`);
+  });
+
   test("search_files finds content matches and files by glob", async () => {
     const { work, call } = setup();
     mkdirSync(join(work, "src"));

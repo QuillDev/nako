@@ -1,0 +1,19 @@
+name: Main source
+
+# main only takes the develop cutover; the main ruleset requires this check.
+on:
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  from-develop:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Only develop merges into main
+        env:
+          HEAD: ${{ github.head_ref }}
+          REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          [[ $HEAD == develop && $REPO == "$GITHUB_REPOSITORY" ]] || { echo "PRs into main come from develop, not $REPO:$HEAD. Open this PR against develop." >&2; exit 1; }

@@ -339,6 +339,29 @@ describe("runAgentTurn: fallback, compaction, guardrails", () => {
     expect(again.compacted).toBe(false);
   });
 
+  test("reports structured tool failures, historical errors and turn failures only to their profile", async () => {
+    const { store, sessionId } = await freshStore();
+    const model = new ScriptedModel([[call("x", "read_file"), done("tool_use")], [done("stop")]]);
+    const states: boolean[] = [];
+    await runAgentTurn({ store, sessionId, routes: [route(model)], systemPrompt: "", userMessage: "read",
+      toolContext, executor: tools({ read_file: async () => ({ error: "missing file" }) }),
+      callbacks: { onToolEnd: (_call, result) => { states.push(result.isError); } } });
+    expect(states).toEqual([true]);
+    for (const [name, value] of [
+      ["terminal", { exit_code: 7, output: "unrelated stdout" }], ["execute_code", { error: null }],
+      ["tool_call", { results: [{ error: "nested error" }] }],
+    ] as const) await store.appendMessage({ sessionId, role: "tool", toolName: name, content: JSON.stringify(value) });
+    const other = await store.createSession({ source: "portal", profileName: "personal" });
+    await store.appendMessage({ sessionId: other.id, role: "assistant", finishReason: "failure", content: "private failure" });
+    for (let i = 0; i < 50; i++) await store.appendMessage({ sessionId, role: "assistant", finishReason: "failure", content: "provider failed" });
+    const first = await store.agentErrors("default");
+    expect(first.errors).toHaveLength(50);
+    const older = await store.agentErrors("default", first.before);
+    expect(older.errors.map(e => e.detail)).toEqual(["Call 1: nested error", "Process exited with code 7", "missing file"]);
+    expect(older.before).toBeNull();
+    expect((await store.agentErrors("personal")).errors.map(e => e.detail)).toEqual(["private failure"]);
+  });
+
   test("stops after the same tool error repeats, and at the round limit", async () => {
     const failing = await freshStore();
     const broken = new ScriptedModel(Array.from({ length: 10 }, () => [call("x", "fetch_page", { url: "http://dead" }), done("tool_use")]));

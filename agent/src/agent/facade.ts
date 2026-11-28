@@ -624,8 +624,9 @@ class WiredAgentFacade implements AgentRuntimeFacade {
 
       if (result.status === "paused") return { text: "", outcome: "cancelled", persisted: true, paused: true };
       const outcome = result.status === "completed" ? "success" : result.status === "interrupted" ? "cancelled" : "failure";
-      if (result.status === "error" && !result.text) {
-        return { text: `The turn failed: ${result.error ?? "unknown error"}`, outcome: "failure", persisted: false };
+      if (outcome === "failure") {
+        const reason = result.error ?? (result.status === "max-turns" ? "Reached the tool-round limit" : result.status);
+        return { text: `The turn failed: ${reason}`, outcome, persisted: false };
       }
       return { text: result.text, outcome, persisted: true };
     } finally {

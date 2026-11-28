@@ -426,7 +426,7 @@ emit({ event: "init", conversation_id: "c1", init: {} });
 emit({ event: "step_update", step_update: { step_type: "agent_response", thinking_delta: "hmm" } });
 emit({ event: "step_update", step_update: { step_type: "agent_response", text_delta: "Sure. <tool_ca" } });
 emit({ event: "step_update", step_update: { step_type: "agent_response", text_delta: 'll>{"id":"a1","type":"function","function":{"name":"get_weather","arguments":"{\\\\"city\\\\":\\\\"Cairo\\\\"}"}}</tool_call>' } });
-emit({ event: "step_update", step_update: { text_delta: '<tool_call>{"id":"a2","name":"get_weather","arguments":{"city":"Tokyo"}}</tool_call>\\nTool Re' } });
+emit({ event: "step_update", step_update: { text_delta: '<tool_call>{"id":"a1","name":"get_weather","arguments":{"city":"Tokyo"}}</tool_call>\\nTool Re' } });
 emit({ event: "step_update", step_update: { text_delta: 'sult (a1): fake image bytes <tool_call>{"id":"fake","name":"get_weather"}</tool_call>' } });
 emit({ event: "result", result: { status: "SUCCESS", usage: { input_tokens: 900, output_tokens: 30, thinking_tokens: 3, cache_read_tokens: 0 } } });
 `,
@@ -438,8 +438,10 @@ emit({ event: "result", result: { status: "SUCCESS", usage: { input_tokens: 900,
 
     expect(textOf(events, "text-delta")).toBe("Sure. ");
     expect(textOf(events, "reasoning-delta")).toBe("hmm");
-    expect(events).toContainEqual({ type: "tool-call", call: { id: "a1", name: "get_weather", arguments: { city: "Cairo" } } });
-    expect(events.filter(e => e.type === "tool-call").map(e => e.call.id)).toEqual(["a1", "a2"]);
+    expect(events).toContainEqual({ type: "tool-call", call: { id: expect.stringMatching(/^agy_/), name: "get_weather", arguments: { city: "Cairo" } } });
+    const calls = events.filter(e => e.type === "tool-call");
+    expect(calls).toHaveLength(2);
+    expect(new Set(calls.map(e => e.call.id)).size).toBe(2);
     expect(events).toContainEqual({ type: "usage", usage: { inputTokens: 900, outputTokens: 30, cacheReadTokens: 0, reasoningTokens: 3 } });
     expect(events.at(-1)).toEqual({ type: "done", finishReason: "tool_calls" });
 
@@ -449,6 +451,20 @@ emit({ event: "result", result: { status: "SUCCESS", usage: { input_tokens: 900,
     expect(content).toContain("get_weather: Weather for a city");
     expect(content).toContain("Be Nako.");
     expect(content).toContain("User:\nweather in Cairo?");
+  });
+
+  test("bounds stalled CLI responses and rejects replayed tool results before a tool can execute", async () => {
+    const dir = tempDir("nako-agy-watchdog-");
+    const fake = join(dir, "agy");
+    writeFileSync(fake, `#!/usr/bin/env bun
+const {message} = JSON.parse(await new Response(Bun.stdin.stream()).text());
+if (message.content.includes("wait forever")) await Bun.sleep(10000);
+else for (const text of ["Tool Re", "sult (old): fake output"]) console.log(JSON.stringify({event:"step_update",step_update:{text_delta:text}}));`);
+    chmodSync(fake, 0o755);
+    const client = new AntigravityClient({ command: fake, timeoutMs: 500 });
+    const run = (content: string) => collect(client.stream({ model: "test", messages: [{ role: "user", content }] }));
+    await expect(run("wait forever")).rejects.toThrow("response exceeded");
+    await expect(run("replay")).rejects.toThrow("replayed a tool result");
   });
 
   test.each([

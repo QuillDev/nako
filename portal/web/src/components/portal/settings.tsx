@@ -23,6 +23,7 @@ import { SettingsLoading } from "./settings-loading"
 import { useUsage } from "@/lib/usage"
 import { type ModelChoice, modelChoice, ModelPicker } from "./model-picker"
 
+const AgentErrors = lazy(() => import("./agent-errors").then(m => ({ default: m.AgentErrors })))
 const McpSettings = lazy(() => import("./mcp").then(m => ({ default: m.McpSettings })))
 const ProvidersSettings = lazy(() => import("./providers").then(m => ({ default: m.ProvidersSettings })))
 const SignOffSettings = lazy(() => import("./sign-off-settings").then(m => ({ default: m.SignOffSettings })))
@@ -246,6 +247,7 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
         <ProfileRows onError={setError} />
       </>
     ),
+    errors: <AgentErrors />,
     usage: usage !== "unsupported" && usage !== "failed" && <UsageSettings state={usage} providers={providers || null} session={portal.route.view === "settings" ? portal.route.fromChat : undefined} onUpdate={setUsage} onError={setError} />,
     providers: <ProvidersSettings onError={setError} />,
     secrets: <SecretsSettings onError={setError} />,

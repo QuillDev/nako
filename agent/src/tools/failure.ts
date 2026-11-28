@@ -1,0 +1,18 @@
+/** Tool APIs can return a failure as data even when their promise resolves. */
+export function toolFailure(name: string, value: unknown): string | null {
+  if (typeof value === "string") return value.startsWith("Error: ") ? value : null;
+  if (!value || typeof value !== "object") return null;
+  const result = value as Record<string, unknown>;
+  if (typeof result.error === "string" && result.error.trim()) return result.error;
+  if (typeof result.exit_code === "number" && result.exit_code !== 0) {
+    return `Process exited with code ${result.exit_code}`;
+  }
+  if (name === "tool_call" && Array.isArray(result.results)) {
+    const failures = result.results.flatMap((item, index) => {
+      const reason = toolFailure("", item);
+      return reason ? [`Call ${index + 1}: ${reason}`] : [];
+    });
+    return failures.length ? failures.join("\n") : null;
+  }
+  return null;
+}

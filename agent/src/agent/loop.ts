@@ -1,4 +1,5 @@
 /** The streaming agent turn: provider rounds, parallel tool execution, steering, cancellation, usage. */
+import { toolFailure } from "../tools/failure.ts";
 import type { SessionStore } from "../db/sessions.ts";
 import { contextWindowFor, type ModelRoute, streamWithFallback } from "../providers/registry.ts";
 import type { ChatMessage, StreamEvent, ToolCall, ToolContext, ToolSchemaSpec, UsageStats } from "../providers/types.ts";
@@ -108,7 +109,8 @@ function addUsage(total: UsageStats, u: UsageStats): void {
 
 async function executeSafely(executor: ToolExecutor, call: ToolCall, ctx: ToolContext): Promise<{ content: string; isError: boolean }> {
   try {
-    return { content: stringifyResult(await executor.execute(call, ctx)), isError: false };
+    const value = await executor.execute(call, ctx);
+    return { content: stringifyResult(value), isError: toolFailure(call.name, value) !== null };
   } catch (error) {
     return { content: `Error: ${error instanceof Error ? error.message : String(error)}`, isError: true };
   }
@@ -337,6 +339,7 @@ class TurnRunner {
         content: outcomes[i]!.content,
         toolCallId: call.id,
         toolName: call.name,
+        finishReason: outcomes[i]!.isError ? "tool_error" : null,
       });
     }
     return outcomes;

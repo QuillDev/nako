@@ -632,9 +632,9 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         callbacks: {
           onTextDelta: (delta) => {
             roundText += delta;
-            callbacks.text(roundText);
           },
           onToolStart: (call) => {
+            if (roundText) callbacks.text(roundText);
             roundText = "";
             callbacks.tool({ callId: call.id, name: call.name, context: toolSummary(call.arguments), state: "running" });
           },

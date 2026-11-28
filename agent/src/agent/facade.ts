@@ -23,6 +23,7 @@ import { compactIfNeeded, splitHistory } from "./compaction.ts";
 import { runAgentTurn } from "./loop.ts";
 import { slackSilenceHint } from "../transports/slack-silence.ts";
 import { buildSystemPrompt } from "./prompt.ts";
+import { span } from "../trace.ts";
 
 const BUILTIN_COMMANDS: CommandInfo[] = [
   { name: "stop", description: "Stop the running turn", skill: false },
@@ -586,9 +587,9 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     }
 
     const cwd = request.workdir || request.session.cwd || ctx.config.terminal?.cwd || process.cwd();
-    const systemPrompt = await this.#sessionPrompt(request, ctx);
-    const reasoningEffort = await this.#resolveEffort(request, ctx);
-    const serviceTier = await this.#sessionTier(ctx, request.session.id, routes[0]!);
+    const systemPrompt = await span("build prompt", () => this.#sessionPrompt(request, ctx));
+    const reasoningEffort = await span("read chat settings", () => this.#resolveEffort(request, ctx));
+    const serviceTier = await span("read chat settings", () => this.#sessionTier(ctx, request.session.id, routes[0]!));
     const specs = filterToolsForToolsets(
       ctx.tools.registry.specs(),
       request.enabledToolsets,

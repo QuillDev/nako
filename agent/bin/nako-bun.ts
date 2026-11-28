@@ -38,6 +38,9 @@ const HELP = `nako-bun: the Nako Bun runtime
   cron list | run <id-or-name> | pause <id-or-name> | resume <id-or-name>   [--profile <name>]
   sessions list [--archived] [--source <s>] [--limit <n>] [--profile <name>]
   sessions search <query> | archive <id> | unarchive <id> | rename <id> <title>
+  trace [list] [--session <id>] [--limit <n>]   recent turns: time, rounds, history size
+  trace show <turn>                              one turn step by step, with sizes and tokens
+  trace summary [--session <id>] [--limit <n>]   each step's share of time across recent turns
   secret list | set <name> [--note <text>] | get <name> | remove <name> | run <name> -- <command...>   [--profile <name>]
   profile list | create <name>
   status
@@ -398,6 +401,76 @@ async function sessionsCommand(argv: string[]): Promise<void> {
   });
 }
 
+function ms(value: number): string {
+  return value >= 10_000 ? `${(value / 1000).toFixed(1)}s` : `${Math.round(value)}ms`;
+}
+
+function percentile(sorted: number[], p: number): number {
+  return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))] ?? 0;
+}
+
+function attrText(attrs: string | null): string {
+  if (!attrs) return "";
+  return Object.entries(JSON.parse(attrs) as Record<string, unknown>).map(([k, v]) => `${k}=${String(v)}`).join(" ");
+}
+
+async function traceCommand(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: { session: { type: "string" }, limit: { type: "string" } },
+  });
+  const [sub = "list", id] = positionals;
+  await withRuntime(undefined, async (runtime) => {
+    const store = runtime.store;
+    if (sub === "show") {
+      const turnId = z.coerce.number().int().positive().parse(id);
+      const turn = (await store.db.selectFrom("turn_traces").selectAll().where("id", "=", turnId).executeTakeFirst()) ?? fail(`No traced turn ${turnId}`);
+      console.log(`turn ${turn.id}  ${when(Number(turn.started_at))}  ${turn.session_id}  ${ms(Number(turn.duration_ms))}  ${turn.status ?? turn.outcome}  ${turn.provider ?? ""}/${turn.model ?? ""}`);
+      console.log(`  ${turn.rounds} rounds, ${turn.history_messages} history messages, ${turn.input_tokens} in / ${turn.output_tokens} out tokens, ${turn.cache_read_tokens} cache read, loop lag max ${ms(Number(turn.max_loop_lag_ms))}${turn.error ? `\n  error: ${turn.error}` : ""}`);
+      printTable((await store.traceSpans([turnId])).map((s) => [
+        `  r${s.round}`, `+${ms(s.start_ms)}`, s.name, ms(s.duration_ms), s.count > 1 ? `x${s.count} max ${ms(s.max_ms ?? 0)}` : "", attrText(s.attrs),
+      ]));
+      return;
+    }
+    const limit = z.coerce.number().int().positive().parse(values.limit ?? (sub === "summary" ? "200" : "20"));
+    const turns = await store.listTraces({ sessionId: values.session, limit });
+    if (turns.length === 0) {
+      console.log("no traced turns yet");
+      return;
+    }
+    if (sub === "list") {
+      printTable([
+        ["TURN", "WHEN", "SESSION", "TIME", "ROUNDS", "MSGS", "STATUS", "MODEL"],
+        ...turns.toReversed().map((t) => [String(t.id), when(t.started_at), t.session_id, ms(t.duration_ms), String(t.rounds), String(t.history_messages), t.status ?? t.outcome, t.model ?? ""]),
+      ]);
+      return;
+    }
+    if (sub !== "summary") fail("trace [list|summary|show <turn>] [--session <id>] [--limit <n>]");
+    const spans = await store.traceSpans(turns.map((t) => t.id));
+    const turnTime = turns.reduce((n, t) => n + t.duration_ms, 0);
+    const steps = new Map<string, { durations: number[]; total: number; count: number }>();
+    for (const s of spans) {
+      const step = steps.get(s.name) ?? { durations: [], total: 0, count: 0 };
+      step.durations.push(s.duration_ms / s.count);
+      step.total += s.duration_ms;
+      step.count += s.count;
+      steps.set(s.name, step);
+    }
+    const lags = turns.map((t) => t.max_loop_lag_ms).toSorted((a, b) => a - b);
+    console.log(`${turns.length} turns, ${ms(turnTime)} total, ${ms(turnTime / turns.length)} average, worst event-loop stall ${ms(lags.at(-1) ?? 0)}`);
+    printTable([
+      ["STEP", "SHARE", "CALLS", "P50", "P90", "MAX"],
+      ...[...steps.entries()]
+        .toSorted((a, b) => b[1].total - a[1].total)
+        .map(([name, st]) => {
+          const sorted = st.durations.toSorted((a, b) => a - b);
+          return [name, `${((st.total / turnTime) * 100).toFixed(1)}%`, String(st.count), ms(percentile(sorted, 0.5)), ms(percentile(sorted, 0.9)), ms(sorted.at(-1) ?? 0)];
+        }),
+    ]);
+  });
+}
+
 async function secretCommand(argv: string[]): Promise<void> {
   const split = argv.indexOf("--");
   const head = split === -1 ? argv : argv.slice(0, split);
@@ -605,6 +678,9 @@ export async function main(argv: string[]): Promise<number | null> {
         return 0;
       case "status":
         await statusCommand();
+        return 0;
+      case "trace":
+        await traceCommand(rest);
         return 0;
       case "auth":
         authCommand();

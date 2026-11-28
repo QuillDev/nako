@@ -217,6 +217,42 @@ const SQLITE_SCHEMA_STATEMENTS = [
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS turn_traces (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    profile TEXT NOT NULL,
+    source TEXT NOT NULL,
+    started_at REAL NOT NULL,
+    duration_ms REAL NOT NULL,
+    outcome TEXT NOT NULL,
+    status TEXT,
+    provider TEXT,
+    model TEXT,
+    rounds INTEGER NOT NULL DEFAULT 0,
+    history_messages INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    max_loop_lag_ms REAL NOT NULL DEFAULT 0,
+    version TEXT,
+    error TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_turn_traces_started ON turn_traces(started_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_turn_traces_session ON turn_traces(session_id, started_at)`,
+  `CREATE TABLE IF NOT EXISTS turn_spans (
+    turn_id INTEGER NOT NULL REFERENCES turn_traces(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    round INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    start_ms REAL NOT NULL,
+    duration_ms REAL NOT NULL,
+    count INTEGER NOT NULL DEFAULT 1,
+    max_ms REAL,
+    attrs TEXT,
+    PRIMARY KEY (turn_id, seq)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_turn_spans_name ON turn_spans(name)`,
 ];
 
 const POSTGRES_SCHEMA_STATEMENTS = [
@@ -295,6 +331,42 @@ const POSTGRES_SCHEMA_STATEMENTS = [
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS turn_traces (
+    id BIGSERIAL PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    profile TEXT NOT NULL,
+    source TEXT NOT NULL,
+    started_at DOUBLE PRECISION NOT NULL,
+    duration_ms DOUBLE PRECISION NOT NULL,
+    outcome TEXT NOT NULL,
+    status TEXT,
+    provider TEXT,
+    model TEXT,
+    rounds INTEGER NOT NULL DEFAULT 0,
+    history_messages INTEGER NOT NULL DEFAULT 0,
+    input_tokens BIGINT NOT NULL DEFAULT 0,
+    output_tokens BIGINT NOT NULL DEFAULT 0,
+    cache_read_tokens BIGINT NOT NULL DEFAULT 0,
+    cache_write_tokens BIGINT NOT NULL DEFAULT 0,
+    max_loop_lag_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
+    version TEXT,
+    error TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_turn_traces_started ON turn_traces(started_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_turn_traces_session ON turn_traces(session_id, started_at)`,
+  `CREATE TABLE IF NOT EXISTS turn_spans (
+    turn_id BIGINT NOT NULL REFERENCES turn_traces(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    round INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    start_ms DOUBLE PRECISION NOT NULL,
+    duration_ms DOUBLE PRECISION NOT NULL,
+    count INTEGER NOT NULL DEFAULT 1,
+    max_ms DOUBLE PRECISION,
+    attrs TEXT,
+    PRIMARY KEY (turn_id, seq)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_turn_spans_name ON turn_spans(name)`,
 ];
 
 export function isPostgresUrl(target: string): boolean {

@@ -16,6 +16,7 @@ import { z } from "zod";
 import type { MessageRow, SessionRow } from "../db/schemas.ts";
 import type { GatewayState } from "../gateway/pool.ts";
 import type { InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
+import { startTally } from "../trace.ts";
 
 import { LinkConnectionError, Peer, ValueError } from "./portal-peer.ts";
 export { CALL_TIMEOUT_MS, LinkConnectionError, Peer, ValueError } from "./portal-peer.ts";
@@ -314,8 +315,9 @@ export class PortalLink {
   /** Hub calls about one chat, one after another, so a reply never lands before its turn starts. */
   #inOrder(chat: string, method: HubCall, ...args: unknown[]): Promise<void> {
     const previous = this.#chatQueues.get(chat) ?? Promise.resolve();
+    const sent = startTally("portal frame");
     const next = previous.then(() =>
-      this.call(method, ...args).then(
+      this.call(method, ...args).finally(sent).then(
         () => undefined,
         (error: unknown) => {
           if (!(error instanceof LinkConnectionError)) console.warn(`portal: hub ${method} failed:`, error);

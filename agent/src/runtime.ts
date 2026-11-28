@@ -8,6 +8,8 @@ import type { AppDatabase } from "./db/database.ts";
 import type { MessageRow, SessionRow } from "./db/schemas.ts";
 import { sniffImageType } from "./tools/vision.ts";
 import { SessionStore } from "./db/sessions.ts";
+import { readBuildInfo } from "./build-info.ts";
+import { runTraced, span, TurnTrace } from "./trace.ts";
 import { SecretsVault } from "./vault/vault.ts";
 
 export type InboundFile = {
@@ -207,6 +209,7 @@ export class NakoRuntime {
   readonly #asks = new Map<string, PendingAsk>();
   readonly #turns = new Map<string, { controller: AbortController; steering: SteeringQueue }>();
   #draining = false;
+  #build: string | undefined;
 
   constructor(options: RuntimeOptions) {
     this.rootHome = options.rootHome;
@@ -324,8 +327,12 @@ export class NakoRuntime {
       return { text: "", outcome: "success", persisted: true };
     }
     return this.#enqueue(session.id, async () => {
-      const attachments = await this.#saveUserMessage(session.id, profile, message);
-      return this.#runTurn(session.id, profile, message, sink, { text: message.text, attachments });
+      const trace = new TurnTrace();
+      return runTraced(trace, async () => {
+        const attachments = await span("save user message", () => this.#saveUserMessage(session.id, profile, message));
+        return this.#tracedTurn(trace, { sessionId: session.id, profile, source: message.platform }, () =>
+          this.#runTurn(session.id, profile, message, sink, { text: message.text, attachments }));
+      });
     });
   }
 
@@ -338,6 +345,47 @@ export class NakoRuntime {
       return await run;
     } finally {
       if (this.#queues.get(sessionId) === run) this.#queues.delete(sessionId);
+    }
+  }
+
+  /** Runs a turn and saves where its time went; a failed save never fails the turn. */
+  async #tracedTurn(trace: TurnTrace, turn: { sessionId: string; profile: string; source: string }, work: () => Promise<TurnOutput>): Promise<TurnOutput> {
+    let output: TurnOutput | undefined;
+    try {
+      output = await work();
+      return output;
+    } finally {
+      const rounds = trace.spans.filter((s) => s.name === "model round");
+      const route = rounds.at(-1)?.attrs;
+      const text = (key: string) => (typeof trace.attrs[key] === "string" ? (trace.attrs[key] as string) : null);
+      const num = (key: string) => (typeof trace.attrs[key] === "number" ? (trace.attrs[key] as number) : 0);
+      this.#build ??= readBuildInfo().build;
+      await this.store.saveTrace(
+        {
+          session_id: turn.sessionId,
+          profile: turn.profile,
+          source: turn.source,
+          started_at: trace.startedAt / 1000,
+          duration_ms: trace.elapsed(),
+          outcome: output?.outcome ?? "failure",
+          status: text("status"),
+          provider: typeof route?.provider === "string" ? route.provider : null,
+          model: typeof route?.model === "string" ? route.model : null,
+          rounds: num("rounds"),
+          history_messages: typeof rounds[0]?.attrs?.messages === "number" ? rounds[0].attrs.messages : 0,
+          input_tokens: num("inputTokens"),
+          output_tokens: num("outputTokens"),
+          cache_read_tokens: num("cacheReadTokens"),
+          cache_write_tokens: num("cacheWriteTokens"),
+          max_loop_lag_ms: trace.maxLoopLag,
+          version: this.#build,
+          error: text("error"),
+        },
+        trace.spans.map((s, seq) => ({
+          seq, round: s.round, name: s.name, start_ms: s.start, duration_ms: s.duration, count: s.count,
+          max_ms: s.max ?? null, attrs: s.attrs ? JSON.stringify(s.attrs) : null,
+        })),
+      ).catch((error: unknown) => console.warn("trace: couldn't save a turn's timing:", error));
     }
   }
 
@@ -361,10 +409,10 @@ export class NakoRuntime {
     sink: TurnSink,
     input: { text: string; attachments: string[] },
   ): Promise<TurnOutput> {
-    const session = (await this.store.getSession(sessionId))!;
+    const session = (await span("load session", () => this.store.getSession(sessionId)))!;
     const lease = this.acquireGateway?.(session);
     try {
-      const history = lease ? [] : await this.store.getMessages(sessionId, { activeOnly: true });
+      const history = lease ? [] : await span("load session", () => this.store.getMessages(sessionId, { activeOnly: true }));
       return await this.#executeTurn(session, history, profile, settings, sink, input, lease?.runTurn ?? this.facade.runTurn.bind(this.facade));
     } finally { lease?.release(); }
   }
@@ -379,7 +427,7 @@ export class NakoRuntime {
     let streamed = "";
     let output: TurnOutput;
     try {
-      await sink.started?.(session);
+      await span("tell turn started", async () => sink.started?.(session));
       output = await execute(
         {
           session,
@@ -429,7 +477,7 @@ export class NakoRuntime {
     if (output.usage && !output.persisted) {
       await this.store.recordUsage({ sessionId, ...output.usage });
     }
-    await sink.finished?.(session, output);
+    await span("tell turn finished", async () => sink.finished?.(session, output));
     return output;
   }
 
@@ -481,7 +529,9 @@ export class NakoRuntime {
           // Stopped while the model was replying: nothing to answer yet, so say what happened.
           await this.store.appendMessage({ sessionId, role: "user", content: "[Nako restarted while you were replying. Continue where you left off.]" });
         }
-        return this.#runTurn(sessionId, saved.profile, saved, sinkFor(saved.platform, saved.chatId, saved.replyThread) ?? {}, { text: "", attachments: [] });
+        const trace = new TurnTrace();
+        return runTraced(trace, () => this.#tracedTurn(trace, { sessionId, profile: saved.profile, source: saved.platform }, () =>
+          this.#runTurn(sessionId, saved.profile, saved, sinkFor(saved.platform, saved.chatId, saved.replyThread) ?? {}, { text: "", attachments: [] })));
       }).catch((error: unknown) => console.error(`resume: the turn in ${sessionId} failed`, error));
     }
     return resumed;

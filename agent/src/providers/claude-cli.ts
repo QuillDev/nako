@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { type ChildProcessByStdio, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { createInterface } from "node:readline";
 import { AnthropicStreamDecoder, toAnthropicMessages } from "./anthropic.ts";
@@ -11,6 +11,7 @@ import { ClaudePool, usageWindows } from "./claude-pool.ts";
 import { ProviderHttpError } from "./http.ts";
 import type { AuthLoader, Credential } from "./auth.ts";
 import type { CompletionRequest, ProviderClient, StreamEvent } from "./types.ts";
+import { span, startSpan } from "../trace.ts";
 
 type Frame = {
   type: string;
@@ -177,7 +178,7 @@ export class ClaudeCliClient implements ProviderClient {
     const key = req.sessionId && `claude_account:${JSON.stringify([this.auth.profileHome, req.sessionId])}`;
     let lastError: ProviderHttpError | undefined;
     while (available.length) {
-      const account = await this.pickAccount(available, req.model, key);
+      const account = await span("claude pick account", () => this.pickAccount(available, req.model, key), { candidates: available.length });
       if (!account) break;
       req.signal?.throwIfAborted();
       let started = false;
@@ -212,7 +213,12 @@ export class ClaudeCliClient implements ProviderClient {
     const directory = mkdtempSync(join(tmpdir(), "nako-claude-"));
     try {
       const args = cliArguments(req, history.system, directory);
+      const login = basename(dirname(account.source));
+      const endSpawn = startSpan("claude spawn", { account: login });
+      const endReady = startSpan("claude first output");
       const child = spawn(this.command, args, { env, cwd, detached: true, stdio: ["pipe", "pipe", "ignore"] });
+      child.once("spawn", () => endSpawn());
+      child.stdout.once("data", () => endReady());
       const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
       const exit = new Promise<number | null>((resolve) => {
         child.once("close", resolve);
@@ -223,12 +229,13 @@ export class ClaudeCliClient implements ProviderClient {
       req.signal?.addEventListener("abort", stop, { once: true });
       try {
         req.signal?.throwIfAborted();
-        await replayHistory(history.messages, child.stdin, lines, cacheTranscript);
+        await span("claude startup and replay", () => replayHistory(history.messages, child.stdin, lines, cacheTranscript),
+          { messages: history.messages.length, cacheTranscript });
         yield* readReply(lines, exit, toolNames, req.signal);
       } finally {
         req.signal?.removeEventListener("abort", stop);
         stop();
-        await exit;
+        await span("claude exit", () => exit);
       }
     } finally {
       rmSync(directory, { recursive: true, force: true });

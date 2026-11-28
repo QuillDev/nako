@@ -7,6 +7,7 @@
  * answer `{id, result}` or `{id, error, type}` where `type` is "value", "connection" or "other".
  */
 import { randomUUID } from "node:crypto";
+import { readBuildInfo } from "../build-info.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { sql } from "kysely";
@@ -298,6 +299,7 @@ export class PortalLink {
   #connectedWaiters: Array<() => void> = [];
   readonly #chatQueues = new Map<string, Promise<unknown>>();
   #unsubscribe: (() => void) | null = null;
+  readonly #booted = readBuildInfo();
 
   constructor(runtime: NakoRuntime, options: PortalLinkOptions = {}) {
     this.runtime = runtime;
@@ -318,8 +320,9 @@ export class PortalLink {
     url.searchParams.set("code", this.#options.code ?? readServerCode(this.#portalDir) ?? "auto");
     url.searchParams.set("backend", "bun");
     url.searchParams.set("home", this.runtime.profileHome("default"));
-    url.searchParams.set("hermes_version", this.#options.version ?? "0.1.0");
-    url.searchParams.set("hermes_build", this.#options.build ?? "bun");
+    const booted = this.#booted;
+    url.searchParams.set("hermes_version", this.#options.version ?? booted.version);
+    url.searchParams.set("hermes_build", this.#options.build ?? booted.build);
     return { url: url.toString(), token };
   }
 

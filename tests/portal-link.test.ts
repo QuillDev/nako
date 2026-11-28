@@ -134,8 +134,6 @@ describe("PortalLink", () => {
     expect(url.pathname).toBe("/gateway");
     expect(url.searchParams.get("backend")).toBe("bun");
     expect(url.searchParams.get("code")).toBe("abc123");
-    expect(url.searchParams.get("hermes_version")).toBe("0.1.0");
-    expect(url.searchParams.get("hermes_build")).toBe("bun");
     expect(auth).toBe("Bearer tok-123");
   });
 

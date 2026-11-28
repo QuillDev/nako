@@ -3,6 +3,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
+import { accountSettings } from "../src/providers/accounts.ts";
+import { AuthLoader } from "../src/providers/auth.ts";
+import { ProviderSignIns } from "../src/providers/signin.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { type AgentRuntimeFacade, createStubFacade, NakoRuntime } from "../src/runtime.ts";
 import { PortalLink } from "../src/transports/portal-link.ts";
@@ -203,6 +206,58 @@ describe("PortalLink", () => {
 
     await portal.result("use_profile", "personal");
     expect(await portal.result("secrets")).toEqual([]);
+  });
+
+  test("links and refreshes profile accounts through the portal and keeps cancelled logins isolated", async () => {
+    const facade = echoFacade();
+    const { portal, runtime } = await setup(facade);
+    const home = runtime.profileHome("default");
+    const claude = join(home, "mock-claude");
+    writeFileSync(claude, `#!/bin/sh
+echo 'https://claude.ai/oauth/authorize?state=test'
+read -r code
+[ "$code" = approved ] || exit 1
+cd "$CLAUDE_CONFIG_DIR" || exit 1
+echo '{"oauthAccount":{"emailAddress":"claude@example.test","accountUuid":"123"}}' > .claude.json
+echo '{"claudeAiOauth":{"accessToken":"test-claude","refreshToken":"refresh"}}' > .credentials.json
+`, { mode: 0o700 });
+    const codex = join(home, "mock-codex");
+    writeFileSync(codex, `#!/bin/sh
+echo 'https://auth.openai.com/codex/device'
+echo 'TEST-ABCDE'
+echo '{"tokens":{"access_token":"test-openai","refresh_token":"refresh"}}' > "$CODEX_HOME/auth.json"
+`, { mode: 0o700 });
+    facade.signIns = new ProviderSignIns(() => runtime.emit("providers_changed"), {
+      "claude-subscription": claude, "openai-codex": codex,
+    });
+    cleanups.push(() => facade.signIns?.shutdown());
+    const auth = new AuthLoader({ profileHome: home, env: {} });
+    const start = async (provider: string) =>
+      await portal.result("start_account_signin", provider, null) as { attempt: string; mode: string };
+    const provider = "claude-subscription";
+    const cancelled = await start(provider);
+    await portal.result("use_profile", "personal");
+    expect(await portal.call("finish_account_signin", provider, cancelled.attempt, "approved")).toMatchObject({ type: "value" });
+    await portal.result("use_profile", "default");
+    await portal.result("cancel_account_signin", provider, cancelled.attempt);
+    expect(auth.peek(provider)).toBeNull();
+    for (const outcome of ["added", "refreshed"]) {
+      const prompt = await start(provider);
+      expect(prompt.mode).toBe("paste");
+      expect(await portal.result("finish_account_signin", provider, prompt.attempt, "approved")).toMatchObject({ outcome, email: "claude@example.test" });
+    }
+    expect(accountSettings(home, provider).accounts).toHaveLength(1);
+    expect(auth.peek(provider)).toMatchObject({ accessToken: "test-claude" });
+
+    const prompt = await start("openai-codex");
+    expect(prompt).toMatchObject({ mode: "code", user_code: "TEST-ABCDE" });
+    let state;
+    do {
+      await Bun.sleep(5);
+      state = await portal.result("account_signin", "openai-codex", prompt.attempt) as { status: string };
+    } while (state.status === "pending");
+    expect(state).toMatchObject({ status: "done", result: { outcome: "added" } });
+    expect(auth.peek("openai-codex")).toMatchObject({ accessToken: "test-openai" });
   });
 
   test("redials with the same handshake after the server drops the link", async () => {

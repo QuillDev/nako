@@ -1,10 +1,12 @@
 import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import YAML from "yaml";
 import { z } from "zod";
 import { type AppConfig, type McpServerConfig, loadProfileConfig, loadProfileEnv } from "../config/index.ts";
 import { McpManager, type McpServerStatus } from "../mcp/manager.ts";
 import { MemoryStore } from "../memory/store.ts";
+import { accountSettings, claudeInfo } from "../providers/accounts.ts";
+import { ProviderSignIns } from "../providers/signin.ts";
 import { AuthLoader } from "../providers/auth.ts";
 import type { FetchLike } from "../providers/http.ts";
 import { canonicalProviderId, type ModelRoute, PROVIDERS, ProviderRegistry } from "../providers/registry.ts";
@@ -95,6 +97,7 @@ const ModelBodySchema = z.looseObject({
   provider: z.string().optional(),
   model: z.string().optional(),
   effort: z.string().optional(),
+  speed: z.enum(["", "normal", "fast", "ultrafast"]).optional(),
   reset: z.boolean().optional(),
 });
 
@@ -206,10 +209,10 @@ function filterToolsForToolsets(
   });
 }
 
-function optionsFor(provider: string): { efforts: string[]; speeds: string[] } {
+function optionsFor(provider: string, model: string): { efforts: string[]; speeds: string[] } {
   return {
     efforts: EFFORT_PROVIDERS.has(canonicalProviderId(provider)) ? ["low", "medium", "high"] : [],
-    speeds: [],
+    speeds: canonicalProviderId(provider) === "openai-codex" && /^gpt-6\.2-(sol|astra)$/.test(model) ? ["normal", "fast", "ultrafast"] : [],
   };
 }
 
@@ -237,7 +240,7 @@ function updateDotEnv(envPath: string, key: string, value: string | null): void 
   renameSync(tmp, envPath);
 }
 
-function updateConfigModel(profileHome: string, provider: string, model: string, effort?: string): void {
+function updateConfigModel(profileHome: string, provider: string, model: string, effort?: string, speed?: string): void {
   const cfgPath = join(profileHome, "config.yaml");
   const doc = existsSync(cfgPath) ? YAML.parseDocument(readFileSync(cfgPath, "utf8")) : new YAML.Document({});
   doc.setIn(["model", "provider"], provider);
@@ -245,6 +248,10 @@ function updateConfigModel(profileHome: string, provider: string, model: string,
   if (effort !== undefined) {
     if (effort) doc.setIn(["model", "reasoning_effort"], effort);
     else doc.deleteIn(["model", "reasoning_effort"]);
+  }
+  if (speed !== undefined) {
+    if (speed) doc.setIn(["model", "service_tier"], speed === "fast" ? "priority" : speed);
+    else doc.deleteIn(["model", "service_tier"]);
   }
   const tmp = `${cfgPath}.tmp.${process.pid}.${Date.now()}`;
   writeFileSync(tmp, doc.toString(), "utf8");
@@ -313,6 +320,15 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   readonly #runtime: NakoRuntime;
   readonly #options: AgentFacadeOptions;
   readonly #contexts = new Map<string, ProfileContext>();
+  readonly signIns = new ProviderSignIns((home) => {
+    for (const ctx of this.#contexts.values()) {
+      if (ctx.profileHome === home) {
+        ctx.modelsCache = null;
+        ctx.registry.claude.pool.invalidate();
+      }
+    }
+    this.#runtime.emit("providers_changed");
+  });
   readonly #activeAsks = new Map<string, TurnCallbacks["ask"]>();
 
   constructor(runtime: NakoRuntime, options: AgentFacadeOptions = {}) {
@@ -328,7 +344,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const config = loadProfileConfig(profileHome);
     const env: Record<string, string | undefined> = { ...process.env, ...loadProfileEnv(profileHome) };
     const auth = new AuthLoader({
-      profileHome,
+      config, profileHome,
       env,
       fetch: this.#options.fetch,
       agyCommand: this.#options.agyCommand,
@@ -549,6 +565,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const cwd = request.workdir || request.session.cwd || ctx.config.terminal?.cwd || process.cwd();
     const systemPrompt = this.#buildPromptForTurn(request, ctx, cwd, routes[0]);
     const reasoningEffort = await this.#resolveEffort(request, ctx);
+    const serviceTier = await this.#sessionTier(ctx, request.session.id, routes[0]!);
     const specs = filterToolsForToolsets(
       ctx.tools.registry.specs(),
       request.enabledToolsets,
@@ -576,6 +593,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         },
         steering: request.steering,
         reasoningEffort,
+        serviceTier,
         signal: request.signal,
         maxTurns: ctx.config.agent?.max_turns ?? 60,
         callbacks: {
@@ -608,12 +626,23 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     }
   }
 
+  async usage(profile: string) {
+    const ctx = this.#getContext(profile);
+    const accounts = await Promise.all(ctx.auth.claudeCredentials().map(async credential => {
+      const windows = await ctx.registry.claude.pool.windows(credential);
+      const dir = dirname(credential.source);
+      const label = credential.source.startsWith("env:") ? "Claude" : claudeInfo(dir, basename(dir)).account.label;
+      return { label, windows, note: windows.length ? null : "Usage could not be read from Claude Code" };
+    }));
+    return accounts.length ? [{ provider: "claude-subscription", label: "Claude subscription", accounts }] : [];
+  }
+
   providers(profile: string): Promise<unknown[]> {
     const ctx = this.#getContext(profile);
     return Promise.resolve(
       ctx.registry.status().map((s) => {
         const meta = PROVIDER_META[s.id];
-        return {
+        return Object.assign({
           slug: s.id,
           label: s.label,
           description: meta?.description ?? s.label,
@@ -624,7 +653,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
           env_var: meta?.envVar ?? "",
           env_vars: meta?.envVars ?? [],
           signup_url: meta?.signupUrl ?? "",
-        };
+        }, accountSettings(ctx.profileHome, s.id));
       }),
     );
   }
@@ -678,15 +707,30 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     return nonEmpty;
   }
 
+  #profileSpeed(ctx: ProfileContext): string {
+    const tier = ctx.config.model?.service_tier;
+    return tier === "priority" ? "fast" : typeof tier === "string" ? tier : "";
+  }
+
+  async #sessionSpeed(ctx: ProfileContext, sessionId: string) {
+    return await this.#runtime.store.getKv(`session_speed:${sessionId}`) || this.#profileSpeed(ctx);
+  }
+
+  async #sessionTier(ctx: ProfileContext, sessionId: string, route: ModelRoute) {
+    const speed = await this.#sessionSpeed(ctx, sessionId);
+    if (!optionsFor(route.provider, route.model).speeds.includes(speed) || speed === "normal") return undefined;
+    return speed === "fast" ? "priority" : speed;
+  }
+
   model(profile: string): Promise<unknown> {
     const ctx = this.#getContext(profile);
     const cur = this.#defaultModelOf(ctx);
     const effort = typeof ctx.config.model?.reasoning_effort === "string" ? ctx.config.model.reasoning_effort : "";
-    return Promise.resolve({ ...cur, ...(effort ? { effort } : {}), ...optionsFor(cur.provider) });
+    return Promise.resolve({ ...cur, ...(effort ? { effort } : {}), speed: this.#profileSpeed(ctx), ...optionsFor(cur.provider, cur.model) });
   }
 
-  modelOptions(_profile: string, provider: string, _model: string): Promise<unknown> {
-    return Promise.resolve(optionsFor(provider));
+  modelOptions(_profile: string, provider: string, model: string): Promise<unknown> {
+    return Promise.resolve(optionsFor(provider, model));
   }
 
   async setModelOptions(profile: string, body: unknown): Promise<void> {
@@ -696,7 +740,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const provider = canonicalProviderId(parsed.provider ?? cur.provider);
     const model = parsed.model ?? cur.model;
     if (!provider || !model) throw new Error("Pick a provider and model");
-    updateConfigModel(ctx.profileHome, provider, model, parsed.effort);
+    updateConfigModel(ctx.profileHome, provider, model, parsed.effort, parsed.speed);
     await this.#reloadProfile(profile);
     this.#runtime.emit("providers_changed");
   }
@@ -716,7 +760,8 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       model,
       ...(effort ? { effort } : {}),
       overridden: Boolean(session.model || session.provider || savedEffort),
-      ...optionsFor(provider),
+      speed: await this.#sessionSpeed(ctx, sessionId),
+      ...optionsFor(provider, model),
     };
   }
 
@@ -729,11 +774,13 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     if (parsed.reset) {
       await this.#runtime.store.setSessionModel(sessionId, null, null);
       await this.#runtime.store.setKv(`session_effort:${sessionId}`, "");
+      await this.#runtime.store.setKv(`session_speed:${sessionId}`, "");
     } else {
       const provider = parsed.provider ? canonicalProviderId(parsed.provider) : (session.provider ?? def.provider);
       const model = parsed.model ?? session.model ?? def.model;
       if (!model) throw new Error("Pick a model");
       await this.#runtime.store.setSessionModel(sessionId, model, provider);
+      if (parsed.speed !== undefined) await this.#runtime.store.setKv(`session_speed:${sessionId}`, parsed.speed);
       if (parsed.effort !== undefined) {
         await this.#runtime.store.setKv(`session_effort:${sessionId}`, parsed.effort);
       }
@@ -751,7 +798,8 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       ...(effort ? { effort } : {}),
       providers,
       overridden: Boolean(updated.model || updated.provider || savedEffort),
-      ...optionsFor(provider),
+      speed: await this.#sessionSpeed(ctx, sessionId),
+      ...optionsFor(provider, model),
     };
   }
 
@@ -868,6 +916,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   async shutdown(): Promise<void> {
+    this.signIns.shutdown();
     for (const ctx of this.#contexts.values()) {
       ctx.tools.shutdown();
       await ctx.mcp.shutdown().catch(() => undefined);

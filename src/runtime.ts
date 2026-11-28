@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
+import type { ProviderSignIns } from "./providers/signin.ts";
 import { SteeringQueue } from "./agent/loop.ts";
 import { getProfileHome, listProfiles, loadSoulPrompt, validateProfileName } from "./config/index.ts";
 import type { AppDatabase } from "./db/database.ts";
@@ -80,6 +81,8 @@ export type CommandInfo = { name: string; description: string; skill: boolean };
 export interface AgentRuntimeFacade {
   runTurn: (request: TurnRequest, callbacks: TurnCallbacks) => Promise<TurnOutput>;
   providers: (profile: string) => Promise<unknown[]>;
+  usage?: (profile: string) => Promise<unknown[]>;
+  signIns?: ProviderSignIns;
   setProviderKey?: (profile: string, slug: string, value: string) => Promise<void>;
   removeProviderKey?: (profile: string, slug: string) => Promise<void>;
   models: (profile: string) => Promise<unknown[]>;

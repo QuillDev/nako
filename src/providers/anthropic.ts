@@ -197,7 +197,7 @@ type OpenBlock = { type: string; id?: string; name?: string; json: string; signa
 type Num = Record<string, number | undefined>;
 
 /** Turns Messages API SSE payloads into stream events. */
-class AnthropicStreamDecoder {
+export class AnthropicStreamDecoder {
   readonly #provider: string;
   readonly #toolNames: Map<string, string>;
   readonly #blocks = new Map<number, OpenBlock>();

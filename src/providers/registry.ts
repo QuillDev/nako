@@ -1,4 +1,5 @@
 /** Provider catalog, status for Portal, client construction, and the primary → fallback route chain. */
+import { ClaudeCliClient } from "./claude-cli.ts";
 import type { AppConfig } from "../config/index.ts";
 import { AnthropicClient, type CredentialSource } from "./anthropic.ts";
 import type { AuthLoader, Credential } from "./auth.ts";
@@ -28,6 +29,8 @@ const CLAUDE_MODELS = [
 ];
 
 const CODEX_MODELS = [
+  m("gpt-6.2-sol", "GPT-6.2 Sol", 500_000),
+  m("gpt-6.2-astra", "GPT-6.2 Astra", 272_000),
   m("gpt-6-sol", "GPT-6 Sol", 400_000),
   m("gpt-6-luna", "GPT-6 Luna", 400_000),
   m("gpt-5.6-sol", "GPT-5.6 Sol", 400_000),
@@ -39,7 +42,10 @@ const CODEX_MODELS = [
 ];
 
 export const PROVIDERS: ProviderDescriptor[] = [
-  { id: "claude-subscription", label: "Claude subscription", aliases: ["claude-subscription-directsdk-experimental", "claude-code"], models: CLAUDE_MODELS },
+  { id: "claude-subscription", label: "Claude subscription", aliases: ["claude-subscription-directsdk-experimental", "claude-code"], models: [...CLAUDE_MODELS,
+    m("claude-opus-5-5[1m]", "Claude Opus 5.5 (1M)", 1_000_000),
+    m("claude-fable-5-2[1m]", "Claude Fable 5.2 (1M)", 1_000_000),
+  ] },
   { id: "anthropic", label: "Anthropic API", aliases: [], models: CLAUDE_MODELS },
   { id: "openai-codex", label: "ChatGPT (Codex)", aliases: ["codex"], models: CODEX_MODELS },
   { id: "openai", label: "OpenAI API", aliases: [], models: CODEX_MODELS },
@@ -97,12 +103,14 @@ function httpBaseUrl(value: unknown): string | undefined {
 
 export class ProviderRegistry {
   readonly #auth: AuthLoader;
+  readonly claude: ClaudeCliClient;
   readonly #config: AppConfig;
   readonly #fetch: FetchLike | undefined;
   readonly #baseUrls: Partial<Record<string, string>>;
 
   constructor(options: RegistryOptions) {
     this.#auth = options.auth;
+    this.claude = new ClaudeCliClient(options.auth);
     this.#config = options.config ?? {};
     this.#fetch = options.fetch;
     this.#baseUrls = options.baseUrls ?? {};
@@ -150,8 +158,10 @@ export class ProviderRegistry {
     const baseUrl = options?.baseUrl ?? this.#baseUrls[id];
     const shared = { fetch: this.#fetch, baseUrl };
     switch (id) {
-      case "anthropic":
       case "claude-subscription":
+        if (!baseUrl) return this.claude;
+        return new AnthropicClient({ id, ...shared, credentials: this.#credentials(id) });
+      case "anthropic":
         return new AnthropicClient({ id, ...shared, credentials: this.#credentials(id) });
       case "openai":
         return new OpenAIResponsesClient({ id, ...shared, credentials: this.#credentials(id) });

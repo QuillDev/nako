@@ -70,6 +70,7 @@ export type RunTurnOptions = {
   maxRepeatedErrors?: number;
   maxTokens?: number;
   reasoningEffort?: string;
+  serviceTier?: string;
   compaction?: false | { contextWindow?: number; thresholdRatio?: number; keepRatio?: number };
   callbacks?: TurnCallbacks;
 };
@@ -247,6 +248,7 @@ class TurnRunner {
       tools: this.#opts.tools,
       maxTokens: this.#opts.maxTokens,
       reasoningEffort: this.#opts.reasoningEffort,
+      serviceTier: this.#opts.serviceTier,
       signal: this.#opts.signal,
     };
     for await (const { route, event } of streamWithFallback(this.#opts.routes, request, this.#callbacks.onFallback)) {

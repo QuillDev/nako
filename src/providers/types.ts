@@ -46,6 +46,7 @@ export type CompletionRequest = {
   temperature?: number;
   /** Provider-neutral reasoning effort ("low" | "medium" | "high" | ...); omitted means provider default. */
   reasoningEffort?: string;
+  serviceTier?: string;
   signal?: AbortSignal;
 };
 

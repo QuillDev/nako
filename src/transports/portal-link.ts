@@ -6,6 +6,7 @@
  * the hub what happens in portal threads. Frames are JSON: a call is `{id, call, args}`, its
  * answer `{id, result}` or `{id, error, type}` where `type` is "value", "connection" or "other".
  */
+import { storedToolCalls } from "../db/tool-calls.ts";
 import { randomUUID } from "node:crypto";
 import { readBuildInfo } from "../build-info.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -199,40 +200,11 @@ function toolContext(args: Record<string, unknown>): string {
   return (first ?? "").trim().split("\n")[0]!.slice(0, CONTEXT_CHARS);
 }
 
-const ToolCallsSchema = z.array(
-  z.looseObject({
-    id: z.string().optional(),
-    name: z.string().optional(),
-    arguments: z.unknown().optional(),
-    function: z.looseObject({ name: z.string().optional(), arguments: z.unknown().optional() }).optional(),
-  }),
-);
-
-function parseArgs(raw: unknown): Record<string, unknown> {
-  if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw as Record<string, unknown>;
-  if (typeof raw !== "string") return {};
-  try {
-    const parsed: unknown = JSON.parse(raw || "{}");
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
-  } catch {
-    return {};
-  }
-}
-
 type CallInfo = { name: string | null; args: Record<string, unknown> };
 
 function collectCalls(toolCalls: string, calls: Map<string, CallInfo>): void {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(toolCalls);
-  } catch {
-    return; // A malformed tool_calls column shows the reply without its calls.
-  }
-  const parsed = ToolCallsSchema.safeParse(raw);
-  for (const call of parsed.success ? parsed.data : []) {
-    if (call.id) {
-      calls.set(call.id, { name: call.function?.name ?? call.name ?? null, args: parseArgs(call.function?.arguments ?? call.arguments) });
-    }
+  for (const call of storedToolCalls(toolCalls)) {
+    calls.set(call.id, { name: call.name || null, args: call.arguments });
   }
 }
 
@@ -673,6 +645,10 @@ export class PortalLink {
 
   #settingsMethods() {
     const rt = this.runtime;
+    const signIns = () => {
+      if (!rt.facade.signIns) throw new ValueError("Provider sign-in is unavailable");
+      return rt.facade.signIns;
+    };
     return {
       sign_off: () => null,
       sign_off_models: () => [],
@@ -686,7 +662,7 @@ export class PortalLink {
       },
       models: () => rt.facade.models(rt.profile),
       model: () => rt.facade.model(rt.profile),
-      usage: () => null,
+      usage: () => rt.facade.usage?.(rt.profile) ?? null,
       use_reset: () => null,
       secrets: () => rt.vault().list(),
       secret: (name: string) => refusing(() => rt.vault().get(String(name))),
@@ -706,12 +682,22 @@ export class PortalLink {
           if (!rt.facade.removeProviderKey) throw new ValueError("Removing provider keys isn't available here");
           return rt.facade.removeProviderKey(rt.profile, String(slug));
         }),
-      start_provider_signin: unsupported("Provider sign-in"),
-      provider_signin: unsupported("Provider sign-in"),
-      start_account_signin: unsupported("Account sign-in"),
-      finish_account_signin: unsupported("Account sign-in"),
-      account_signin: unsupported("Account sign-in"),
-      cancel_account_signin: unsupported("Account sign-in"),
+      start_provider_signin: (slug: string) => refusing(async () => {
+        if (slug !== "openai-codex") throw new ValueError("Open the provider's account panel to sign in");
+        const prompt = await signIns().start(rt.profileHome(rt.profile), slug);
+        if (prompt.mode !== "code") throw new ValueError("This provider requires an account sign-in");
+        return { session_id: prompt.attempt, verification_url: prompt.verification_url, user_code: prompt.user_code,
+          poll_interval: prompt.poll_interval, expires_in: 900 };
+      }),
+      provider_signin: (slug: string, attempt: string) => refusing(() => {
+        const state = signIns().poll(rt.profileHome(rt.profile), slug, attempt);
+        return { status: state.status === "done" ? "approved" : state.status, error: state.status === "error" ? state.error : null };
+      }),
+      start_account_signin: (slug: string) => refusing(() => signIns().start(rt.profileHome(rt.profile), slug)),
+      finish_account_signin: (slug: string, attempt: string, code: string) =>
+        refusing(() => signIns().finish(rt.profileHome(rt.profile), slug, attempt, String(code ?? ""))),
+      account_signin: (slug: string, attempt: string) => refusing(() => signIns().poll(rt.profileHome(rt.profile), slug, attempt)),
+      cancel_account_signin: (slug: string, attempt: string) => refusing(() => signIns().cancel(rt.profileHome(rt.profile), slug, attempt)),
       remove_account: unsupported("Removing accounts"),
       mcp_servers: () => rt.facade.mcpServers(rt.profile),
       mcp_catalog: () => [],

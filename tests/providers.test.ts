@@ -3,6 +3,8 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AnthropicClient } from "../src/providers/anthropic.ts";
+import { ClaudePool, usageWindows } from "../src/providers/claude-pool.ts";
+import { ClaudeCliClient } from "../src/providers/claude-cli.ts";
 import { AuthLoader } from "../src/providers/auth.ts";
 import { AntigravityClient } from "../src/providers/gemini.ts";
 import { OpenAIChatClient } from "../src/providers/openai.ts";
@@ -90,6 +92,62 @@ const TOOL_HISTORY: ChatMessage[] = [
   { role: "tool", content: "18C and sunny", toolCallId: "call_1", toolName: "get_weather" },
   { role: "user", content: "and tomorrow?" },
 ];
+
+test("routes by remaining model-specific quota, rotates equal accounts, and retries after cooldown", async () => {
+  const accounts = ["A", "B", "C", "D"].map(source => ({ kind: "oauth" as const, accessToken: "test", source }));
+  let now = 0;
+  let probes = 0;
+  const pool = new ClaudePool(async account => {
+    probes++;
+    if (account.source === "D") throw new Error("probe unavailable");
+    return usageWindows({ limits: [
+      { kind: "weekly_all", percent: account.source === "C" ? 100 : 79 },
+      { kind: "weekly_scoped", percent: account.source === "A" ? 100 : 98, scope: { model: { display_name: "Fable" } } },
+    ] });
+  }, () => now);
+  const opus = "claude-opus-5-5[1m]";
+  const picks = await Promise.all([pool.candidates(accounts, opus, true), pool.candidates(accounts, opus, true)]);
+  expect(picks.map(rows => rows[0]?.source)).toEqual(["A", "B"]);
+  expect(probes).toBe(4);
+  expect((await pool.candidates(accounts, "claude-fable-5-2[1m]")).map(a => a.source)).toEqual(["B", "D"]);
+  pool.failed(accounts[0]!, opus, 429);
+  expect((await pool.candidates(accounts, opus)).map(a => a.source)).toEqual(["B", "D"]);
+  now += 60_001;
+  expect((await pool.candidates(accounts, opus)).map(a => a.source)).toEqual(["A", "B", "D"]);
+});
+
+test("Claude subscription chats use the selected CLI login, replay history and return Nako tool calls", async () => {
+  const home = tempDir("nako-claude-cli-");
+  const login = join(home, "claude-logins", "account");
+  mkdirSync(login, { recursive: true });
+  writeFileSync(join(login, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "test" } }));
+  const auth = new AuthLoader({ profileHome: home, env: {} });
+  expect(new ProviderRegistry({ auth }).client("claude-subscription-directsdk-experimental")).toBeInstanceOf(ClaudeCliClient);
+  const command = join(home, "claude");
+  writeFileSync(command, `#!/usr/bin/env bun
+if (process.env.CLAUDE_CONFIG_DIR !== ${JSON.stringify(login)} || process.env.ANTHROPIC_API_KEY) process.exit(1);
+const readline = require("node:readline").createInterface({input: process.stdin});
+const frames = [];
+for await (const line of readline) {
+  const frame = JSON.parse(line);
+  frames.push(frame);
+  if (frame.shouldQuery === false) console.log(JSON.stringify({type:"result",num_turns:0}));
+}
+if (frames.length !== 3 || frames[1].message.content[0].name !== "mcp__nako__get_weather") process.exit(2);
+for (const event of [
+  {type:"message_start",message:{usage:{input_tokens:10}}},
+  {type:"content_block_start",index:0,content_block:{type:"tool_use",name:"mcp__nako__get_weather",id:"next"}},
+  {type:"content_block_delta",index:0,delta:{type:"input_json_delta",partial_json:'{"city":"Paris"}'}},
+  {type:"content_block_stop",index:0}, {type:"message_stop"}
+]) console.log(JSON.stringify({type:"stream_event",event}));
+console.log(JSON.stringify({type:"result",subtype:"error_max_turns",is_error:true}));
+process.exitCode = 1;
+`, { mode: 0o700 });
+  const client = new ClaudeCliClient(auth, command);
+  const events = await collect(client.stream({ messages: TOOL_HISTORY, model: "claude-opus-5-5[1m]", tools: [WEATHER_TOOL] }));
+  expect(events).toContainEqual({ type: "tool-call", call: { id: "next", name: "get_weather", arguments: { city: "Paris" } } });
+  expect(events.at(-1)?.type).toBe("done");
+});
 
 describe("Anthropic Messages streaming", () => {
   test("streams text, thinking, and a tool call, and marks system plus newest user turn for caching", async () => {

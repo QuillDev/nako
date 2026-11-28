@@ -268,6 +268,7 @@ export class OpenAIResponsesClient implements ProviderClient {
       body.tool_choice = "auto";
       body.parallel_tool_calls = true;
     }
+    if (this.#codex && req.serviceTier) body.service_tier = req.serviceTier;
     if (req.reasoningEffort) body.reasoning = { effort: req.reasoningEffort, summary: "auto" };
     if (req.maxTokens !== undefined && !this.#codex) body.max_output_tokens = req.maxTokens;
     if (req.temperature !== undefined) body.temperature = req.temperature;

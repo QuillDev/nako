@@ -4,9 +4,10 @@
  *
  * Secrets never leave this module except as request headers; status() reports sources, not values.
  */
-import { chmodSync, existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { loadProfileEnv } from "../config/index.ts";
+import { claudeDirectories } from "./claude-logins.ts";
+import { type AppConfig, loadProfileConfig, loadProfileEnv } from "../config/index.ts";
 import type { FetchLike } from "./http.ts";
 import { ProviderHttpError } from "./http.ts";
 
@@ -33,6 +34,7 @@ const REFRESH_SKEW_MS = 5 * 60 * 1000;
 
 export type AuthLoaderOptions = {
   profileHome: string;
+  config?: AppConfig;
   /** Extra env layered under the profile .env (defaults to process.env). */
   env?: Record<string, string | undefined>;
   fetch?: FetchLike;
@@ -53,7 +55,7 @@ type ClaudeLoginFile = {
   [key: string]: unknown;
 };
 
-type AuthJson = {
+export type AuthJson = {
   providers?: Record<string, { tokens?: { access_token?: string; refresh_token?: string }; last_refresh?: string; [k: string]: unknown }>;
   credential_pool?: Record<string, Array<Record<string, unknown>>>;
   [key: string]: unknown;
@@ -68,7 +70,7 @@ function readJson<T>(path: string): T | null {
   }
 }
 
-function writePrivateJson(path: string, payload: unknown): void {
+export function writePrivateJson(path: string, payload: unknown): void {
   const tmp = `${path}.tmp.${process.pid}.${Date.now()}`;
   writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
   chmodSync(tmp, 0o600);
@@ -108,6 +110,7 @@ function nonEmpty(value: unknown): string | undefined {
 
 export class AuthLoader {
   readonly profileHome: string;
+  readonly #config: AppConfig;
   readonly #fetch: FetchLike;
   readonly #now: () => number;
   readonly #env: Record<string, string | undefined>;
@@ -118,6 +121,7 @@ export class AuthLoader {
 
   constructor(options: AuthLoaderOptions) {
     this.profileHome = options.profileHome;
+    this.#config = options.config ?? loadProfileConfig(options.profileHome);
     this.#fetch = options.fetch ?? fetch;
     this.#now = options.now ?? Date.now;
     this.#env = { ...(options.env ?? process.env), ...loadProfileEnv(options.profileHome) };
@@ -140,11 +144,10 @@ export class AuthLoader {
 
   /** Every Claude subscription login on disk, freshest expiry first. */
   #claudeLogins(): Array<{ path: string; file: ClaudeLoginFile }> {
-    const dir = join(this.profileHome, "claude-logins");
-    if (!existsSync(dir)) return [];
+
     const out: Array<{ path: string; file: ClaudeLoginFile }> = [];
-    for (const entry of readdirSync(dir)) {
-      const path = join(dir, entry, ".credentials.json");
+    for (const dir of claudeDirectories(this.profileHome, this.#config)) {
+      const path = join(dir, ".credentials.json");
       if (!existsSync(path) || !statSync(path).isFile()) continue;
       const file = readJson<ClaudeLoginFile>(path);
       if (nonEmpty(file?.claudeAiOauth?.accessToken)) out.push({ path, file: file! });
@@ -158,7 +161,7 @@ export class AuthLoader {
       case "anthropic":
         return this.#envKey(["ANTHROPIC_API_KEY"]);
       case "claude-subscription":
-        return this.#peekClaude();
+        return this.claudeCredentials()[0] ?? null;
       case "openai":
         return this.#envKey(["OPENAI_API_KEY"]);
       case "openai-codex":
@@ -176,19 +179,19 @@ export class AuthLoader {
     }
   }
 
-  #peekClaude(): Credential | null {
+  claudeCredentials(): Credential[] {
     const token = this.env("CLAUDE_CODE_OAUTH_TOKEN") ?? this.env("ANTHROPIC_OAUTH_TOKEN");
-    if (token) return { kind: "oauth", accessToken: token, source: "env:CLAUDE_CODE_OAUTH_TOKEN" };
-    const login = this.#claudeLogins()[0];
-    if (!login) return null;
-    const oauth = login.file.claudeAiOauth!;
-    return {
-      kind: "oauth",
-      accessToken: oauth.accessToken!,
-      refreshToken: nonEmpty(oauth.refreshToken),
-      expiresAt: typeof oauth.expiresAt === "number" ? oauth.expiresAt : undefined,
-      source: login.path,
-    };
+    if (token) return [{ kind: "oauth", accessToken: token, source: "env:CLAUDE_CODE_OAUTH_TOKEN" }];
+    return this.#claudeLogins().map(login => {
+      const oauth = login.file.claudeAiOauth!;
+      return {
+        kind: "oauth",
+        accessToken: oauth.accessToken!,
+        refreshToken: nonEmpty(oauth.refreshToken),
+        expiresAt: typeof oauth.expiresAt === "number" ? oauth.expiresAt : undefined,
+        source: login.path,
+      };
+    });
   }
 
   #peekCodex(): Credential | null {
@@ -196,12 +199,13 @@ export class AuthLoader {
     const auth = readJson<AuthJson>(path);
     const tokens = auth?.providers?.["openai-codex"]?.tokens;
     const pooled = auth?.credential_pool?.["openai-codex"]?.find((e) => nonEmpty(e.access_token));
-    const accessToken = nonEmpty(tokens?.access_token) ?? nonEmpty(pooled?.access_token);
+    const selected = nonEmpty(tokens?.access_token) ? tokens : pooled;
+    const accessToken = nonEmpty(selected?.access_token);
     if (!accessToken) return null;
     return {
       kind: "oauth",
       accessToken,
-      refreshToken: nonEmpty(tokens?.refresh_token) ?? nonEmpty(pooled?.refresh_token),
+      refreshToken: nonEmpty(selected?.refresh_token) ?? (pooled?.access_token === accessToken ? nonEmpty(pooled.refresh_token) : undefined),
       expiresAt: jwtExpiryMs(accessToken),
       accountId: codexAccountId(accessToken),
       source: path,
@@ -265,6 +269,11 @@ export class AuthLoader {
     const expiresAt = this.#now() + (json.expires_in ?? 3600) * 1000;
     const refreshToken = nonEmpty(json.refresh_token) ?? cred.refreshToken;
     const file = readJson<ClaudeLoginFile>(cred.source) ?? {};
+    if (file.claudeAiOauth?.refreshToken !== cred.refreshToken) {
+      const selected = this.peek("claude-subscription");
+      if (!selected) throw new Error("Claude login changed during refresh");
+      return selected;
+    }
     file.claudeAiOauth = { ...file.claudeAiOauth, accessToken: json.access_token, refreshToken, expiresAt };
     writePrivateJson(cred.source, file);
     return { kind: "oauth", accessToken: json.access_token!, refreshToken, expiresAt, source: cred.source };
@@ -285,9 +294,12 @@ export class AuthLoader {
     const refreshToken = nonEmpty(json.refresh_token) ?? cred.refreshToken;
     const lastRefresh = new Date(this.#now()).toISOString().replace(/\.\d{3}Z$/, "Z");
     const auth = readJson<AuthJson>(cred.source) ?? {};
+    const selected = this.peek("openai-codex");
+    if (selected?.kind !== "oauth") throw new Error("OpenAI login changed during refresh");
+    const stillSelected = selected.refreshToken === cred.refreshToken;
     auth.providers ??= {};
     const entry = auth.providers["openai-codex"] ?? {};
-    auth.providers["openai-codex"] = { ...entry, tokens: { ...entry.tokens, access_token: accessToken, refresh_token: refreshToken }, last_refresh: lastRefresh };
+    if (stillSelected) auth.providers["openai-codex"] = { ...entry, tokens: { ...entry.tokens, access_token: accessToken, refresh_token: refreshToken }, last_refresh: lastRefresh };
     // Pool entries holding the spent refresh token get the rotated pair too, or they replay a dead grant.
     for (const pooled of auth.credential_pool?.["openai-codex"] ?? []) {
       if (pooled.refresh_token === cred.refreshToken) {
@@ -297,6 +309,7 @@ export class AuthLoader {
       }
     }
     writePrivateJson(cred.source, auth);
+    if (!stillSelected) return selected;
     return {
       kind: "oauth",
       accessToken,

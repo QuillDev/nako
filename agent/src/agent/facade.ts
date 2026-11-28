@@ -11,7 +11,7 @@ import { ClaudeResets, claudeResetLogin } from "../providers/claude-resets.ts";
 import { agyUsage, codexResetAccount, codexUsage, openRouterUsage, redeemCodexReset } from "../providers/usage.ts";
 import { AuthLoader } from "../providers/auth.ts";
 import type { FetchLike } from "../providers/http.ts";
-import { canonicalProviderId, type ModelRoute, PROVIDERS, ProviderRegistry } from "../providers/registry.ts";
+import { canonicalProviderId, contextWindowFor, type ModelRoute, PROVIDERS, ProviderRegistry } from "../providers/registry.ts";
 import type { ToolCall, ToolContext, ToolSchemaSpec } from "../providers/types.ts";
 import type { AgentRuntimeFacade, CommandInfo, NakoRuntime, TurnCallbacks, TurnOutput, TurnRequest } from "../runtime.ts";
 import { SkillsStore } from "../skills/store.ts";
@@ -490,12 +490,12 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         sessionId: request.session.id,
         routes,
         systemPrompt: request.systemPrompt,
-        contextWindow: 100,
-        thresholdRatio: 0.1,
+        contextWindow: Math.min(...routes.map(route => contextWindowFor(route.model))),
+        force: true,
         keepRatio: 0.25,
         signal: request.signal,
       });
-      return { text: summary ? "compacted older turns into a summary." : "nothing needed compaction.", outcome: "success" };
+      return { text: summary.compacted ? "compacted older turns into a summary." : "nothing needed compaction.", outcome: "success" };
     }
 
     if (cmd === "/model") {

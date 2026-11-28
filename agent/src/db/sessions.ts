@@ -315,16 +315,16 @@ export class SessionStore {
     return rows.map((r) => MessageRowSchema.parse(r));
   }
 
-  async markMessagesCompacted(sessionId: string, upToMessageId: number, summaryContent: string): Promise<void> {
+  async markMessagesCompacted(sessionId: string, upToMessageId: number, summaryContent: string, preserveUser?: number, foldedSummaries: number[] = []): Promise<void> {
     const ts = Date.now() / 1000;
     await this.#appDb.db.transaction().execute(async (trx) => {
-      await trx
-        .updateTable("messages")
-        .set({ active: 0, compacted: 1 })
-        .where("session_id", "=", sessionId)
-        .where("id", "<=", upToMessageId)
-        .where("active", "=", 1)
-        .execute();
+      let update = trx.updateTable("messages").set({ active: 0, compacted: 1 })
+        .where("session_id", "=", sessionId).where("active", "=", 1)
+        .where(eb => foldedSummaries.length
+          ? eb.or([eb("id", "<=", upToMessageId), eb("id", "in", foldedSummaries)])
+          : eb("id", "<=", upToMessageId));
+      if (preserveUser !== undefined) update = update.where("id", "!=", preserveUser);
+      await update.execute();
 
       await trx
         .insertInto("messages")

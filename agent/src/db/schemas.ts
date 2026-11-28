@@ -82,10 +82,50 @@ export const KvRowSchema = z.object({
 
 export type KvRow = z.infer<typeof KvRowSchema>;
 
+export const TurnTraceRowSchema = z.object({
+  id: z.coerce.number(),
+  session_id: z.string(),
+  profile: z.string(),
+  source: z.string(),
+  started_at: z.coerce.number(),
+  duration_ms: z.coerce.number(),
+  outcome: z.string(),
+  status: z.string().nullable(),
+  provider: z.string().nullable(),
+  model: z.string().nullable(),
+  rounds: z.coerce.number(),
+  history_messages: z.coerce.number(),
+  input_tokens: z.coerce.number(),
+  output_tokens: z.coerce.number(),
+  cache_read_tokens: z.coerce.number(),
+  cache_write_tokens: z.coerce.number(),
+  max_loop_lag_ms: z.coerce.number(),
+  version: z.string().nullable(),
+  error: z.string().nullable(),
+});
+
+export type TurnTraceRow = z.infer<typeof TurnTraceRowSchema>;
+
+export const TurnSpanRowSchema = z.object({
+  turn_id: z.coerce.number(),
+  seq: z.coerce.number(),
+  round: z.coerce.number(),
+  name: z.string(),
+  start_ms: z.coerce.number(),
+  duration_ms: z.coerce.number(),
+  count: z.coerce.number(),
+  max_ms: z.coerce.number().nullable(),
+  attrs: z.string().nullable(),
+});
+
+export type TurnSpanRow = z.infer<typeof TurnSpanRowSchema>;
+
 export interface Database {
   sessions: SessionRow;
   messages: Omit<MessageRow, "id"> & { id: Generated<number> };
   portal_cache_usage: { profile_name: string; provider: string; recorded_at: number; input_tokens: number; cache_read_tokens: number };
   session_model_usage: SessionUsageRow;
   kv: KvRow;
+  turn_traces: Omit<TurnTraceRow, "id"> & { id: Generated<number> };
+  turn_spans: TurnSpanRow;
 }

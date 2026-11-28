@@ -6,6 +6,7 @@ import type { SessionStore } from "../db/sessions.ts";
 import { contextWindowFor, type ModelRoute, streamWithFallback } from "../providers/registry.ts";
 import type { AgentToolHost, ChatMessage, StreamEvent, ToolCall, ToolContext, ToolSchemaSpec, UsageStats } from "../providers/types.ts";
 import { compactIfNeeded, hydrateUserImages, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
+import { annotate, endedSpan, setRound, span, startSpan } from "../trace.ts";
 
 export interface ToolExecutor {
   execute(call: ToolCall, ctx: ToolContext): Promise<unknown>;
@@ -108,6 +109,11 @@ function stringifyResult(value: unknown): string {
   } catch {
     return String(value);
   }
+}
+
+function messageChars(m: ChatMessage): number {
+  const content = typeof m.content === "string" ? m.content.length : m.content.reduce((n, p) => n + (p.type === "text" ? p.text.length : p.base64.length), 0);
+  return content + (m.toolCalls ? JSON.stringify(m.toolCalls).length : 0) + (m.reasoning?.length ?? 0);
 }
 
 function addUsage(total: UsageStats, u: UsageStats): void {
@@ -239,7 +245,7 @@ class TurnRunner {
     const settings = compaction ?? {};
     const modelWindow = settings.contextWindow ?? Math.min(...routes.map(route => contextWindowFor(route.model)));
     try {
-      const result = await compactIfNeeded({
+      const result = await span("check compaction", () => compactIfNeeded({
         store: this.#opts.store,
         sessionId: this.#opts.sessionId,
         routes,
@@ -250,8 +256,11 @@ class TurnRunner {
         // On a byte-limit rejection, keep the latest user input intact and summarize prior work.
         keepRatio: byteLimit === undefined ? settings.keepRatio : 0,
         signal: this.#opts.signal,
-      });
-      if (result.compacted) this.#callbacks.onCompaction?.(result.summary ?? "");
+      }));
+      if (result.compacted) {
+        endedSpan("compacted", 0, { tokensBefore: result.tokensBefore, forced: force });
+        this.#callbacks.onCompaction?.(result.summary ?? "");
+      }
       if (result.usage) addUsage(this.#usage, result.usage);
       return result.compacted;
     } catch {
@@ -284,7 +293,7 @@ class TurnRunner {
   }
 
   async #stream(): Promise<RoundOutput> {
-    const { system, messages } = await this.#history();
+    const { system, messages } = await span("load history", () => this.#history());
     const out: RoundOutput = { text: "", reasoning: "", signature: "", finishReason: "stop", calls: [] };
     this.#partial = out;
     this.#providerRanTool = false;
@@ -306,9 +315,33 @@ class TurnRunner {
       });
       this.#callbacks.onFallback?.(route, error);
     };
-    for await (const { route, event } of streamWithFallback(this.#opts.routes, request, onFallback)) {
-      this.#lastRoute = route;
-      await this.#onEvent(route, event, out);
+    setRound(this.#rounds);
+    const sent = { messages: messages.length, historyChars: messages.reduce((n, m) => n + messageChars(m), 0), systemChars: system.length, tools: this.#opts.tools?.length ?? 0 };
+    const round = startSpan("model round", sent);
+    const firstToken = startSpan("time to first token");
+    const usageBefore = { ...this.#usage };
+    let error = "";
+    try {
+      for await (const { route, event } of streamWithFallback(this.#opts.routes, request, onFallback)) {
+        this.#lastRoute = route;
+        if (event.type === "text-delta" || event.type === "reasoning-delta" || event.type === "tool-call" || event.type === "provider-tool-start") firstToken();
+        await this.#onEvent(route, event, out);
+      }
+    } catch (caught) {
+      error = caught instanceof Error ? caught.message.slice(0, 300) : String(caught).slice(0, 300);
+      throw caught;
+    } finally {
+      firstToken();
+      const route = this.#lastRoute;
+      round({
+        ...(route ? { provider: route.provider, model: route.model } : {}),
+        inputTokens: this.#usage.inputTokens - usageBefore.inputTokens,
+        outputTokens: this.#usage.outputTokens - usageBefore.outputTokens,
+        cacheReadTokens: (this.#usage.cacheReadTokens ?? 0) - (usageBefore.cacheReadTokens ?? 0),
+        cacheWriteTokens: (this.#usage.cacheWriteTokens ?? 0) - (usageBefore.cacheWriteTokens ?? 0),
+        textChars: out.text.length, reasoningChars: out.reasoning.length, calls: out.calls.length, finishReason: out.finishReason,
+        ...(error ? { error } : {}),
+      });
     }
     if (!out.calls.length && !out.text.trim()) throw new Error("The model returned no answer or tool call");
     return out;
@@ -337,6 +370,7 @@ class TurnRunner {
         this.#callbacks.onToolStart?.(event.call);
         break;
       case "provider-tool-end": {
+        endedSpan(`tool ${event.call.name}`, event.durationMs, { inProvider: true, resultChars: event.content.length, isError: event.isError });
         const { sessionId, store } = this.#opts;
         await store.appendMessage({ sessionId, role: "assistant", content: this.#toolPreambles.get(event.call.id) ?? "", toolCalls: JSON.stringify([event.call]), finishReason: "tool_calls" });
         await store.appendMessage({ sessionId, role: "tool", toolCallId: event.call.id, toolName: event.call.name,
@@ -381,7 +415,9 @@ class TurnRunner {
     const outcomes = await Promise.all(
       calls.map(async (call) => {
         this.#callbacks.onToolStart?.(call);
+        const end = startSpan(`tool ${call.name}`, { argsChars: JSON.stringify(call.arguments ?? {}).length });
         const outcome = await runTool(this.#opts.executor, call, ctx, this.#opts.signal);
+        end({ resultChars: outcome.content.length, isError: outcome.isError });
         this.#callbacks.onToolEnd?.(call, outcome);
         return outcome;
       }),
@@ -428,6 +464,11 @@ class TurnRunner {
 
   #finish(status: TurnStatus): TurnResult {
     const result: TurnResult = { status, text: this.#lastText, rounds: this.#rounds, usage: this.#usage };
+    annotate({
+      status, rounds: this.#rounds, inputTokens: this.#usage.inputTokens, outputTokens: this.#usage.outputTokens,
+      cacheReadTokens: this.#usage.cacheReadTokens ?? 0, cacheWriteTokens: this.#usage.cacheWriteTokens ?? 0,
+      ...(this.#error ? { error: this.#error.slice(0, 300) } : {}),
+    });
     if (this.#lastRoute) result.route = { provider: this.#lastRoute.provider, model: this.#lastRoute.model };
     if (this.#error) result.error = this.#error;
     this.#callbacks.onTurnComplete?.(result);

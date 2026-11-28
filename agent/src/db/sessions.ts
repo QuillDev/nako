@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { sql } from "kysely";
 import { toolFailure } from "../tools/failure.ts";
 import { z } from "zod";
+import { tally } from "../trace.ts";
 import { type AppDatabase, queryRows } from "./database.ts";
 import {
   type MessageRow,
@@ -10,6 +11,10 @@ import {
   SessionRowSchema,
   type SessionUsageRow,
   SessionUsageRowSchema,
+  type TurnSpanRow,
+  TurnSpanRowSchema,
+  type TurnTraceRow,
+  TurnTraceRowSchema,
 } from "./schemas.ts";
 
 const SIX_HOURS = 6 * 60 * 60;
@@ -266,7 +271,7 @@ export class SessionStore {
     const ts = input.timestamp ?? Date.now() / 1000;
     const isToolCall = input.role === "tool";
 
-    const inserted = await this.#appDb.db.transaction().execute(async (trx) => {
+    const inserted = await tally("db write", () => this.#appDb.db.transaction().execute(async (trx) => {
       const row = await trx
         .insertInto("messages")
         .values({
@@ -300,7 +305,7 @@ export class SessionStore {
         .execute();
 
       return MessageRowSchema.parse(row);
-    });
+    }));
 
     return inserted;
   }
@@ -377,7 +382,7 @@ export class SessionStore {
     const reasoning = input.reasoningTokens ?? 0;
     const cost = input.estimatedCostUsd ?? 0;
 
-    await this.#appDb.db.transaction().execute(async (trx) => {
+    await tally("db write", () => this.#appDb.db.transaction().execute(async (trx) => {
       await trx
         .updateTable("sessions")
         .set({
@@ -427,7 +432,7 @@ export class SessionStore {
           }),
         )
         .execute();
-    });
+    }));
   }
 
   async portalCacheRates(profile: string) {
@@ -526,6 +531,33 @@ export class SessionStore {
       }))
       .returning("value").executeTakeFirstOrThrow();
     return row.value;
+  }
+
+  /** Saves a finished turn's timing with one row per step, and drops traces older than 30 days. */
+  async saveTrace(turn: Omit<TurnTraceRow, "id">, spans: Array<Omit<TurnSpanRow, "turn_id">>): Promise<void> {
+    await this.#appDb.db.transaction().execute(async (trx) => {
+      const { id } = await trx.insertInto("turn_traces").values(turn).returning("id").executeTakeFirstOrThrow();
+      // SQLite caps bound parameters per statement, so long turns go in chunks.
+      for (let i = 0; i < spans.length; i += 100) {
+        await trx.insertInto("turn_spans").values(spans.slice(i, i + 100).map((span) => Object.assign({ turn_id: Number(id) }, span))).execute();
+      }
+      const cutoff = turn.started_at - 30 * 86_400;
+      await trx.deleteFrom("turn_spans").where("turn_id", "in", trx.selectFrom("turn_traces").select("id").where("started_at", "<", cutoff)).execute();
+      await trx.deleteFrom("turn_traces").where("started_at", "<", cutoff).execute();
+    });
+  }
+
+  async listTraces(options?: { sessionId?: string; limit?: number }): Promise<TurnTraceRow[]> {
+    let q = this.#appDb.db.selectFrom("turn_traces").selectAll();
+    if (options?.sessionId) q = q.where("session_id", "=", options.sessionId);
+    const rows = await q.orderBy("started_at", "desc").limit(options?.limit ?? 20).execute();
+    return rows.map((r) => TurnTraceRowSchema.parse(r));
+  }
+
+  async traceSpans(turnIds: number[]): Promise<TurnSpanRow[]> {
+    if (turnIds.length === 0) return [];
+    const rows = await this.#appDb.db.selectFrom("turn_spans").selectAll().where("turn_id", "in", turnIds).orderBy("turn_id").orderBy("start_ms").execute();
+    return rows.map((r) => TurnSpanRowSchema.parse(r));
   }
 
   async getKv(key: string): Promise<string | null> {

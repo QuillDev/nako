@@ -1,0 +1,9 @@
+[Unit]
+Description=Install and promote the newest Nako release
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.bun/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-%h/.config/nako/gateway.env
+ExecStart=/usr/bin/bash %h/.local/share/nako/current/scripts/install.sh

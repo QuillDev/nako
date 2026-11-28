@@ -16,10 +16,24 @@
 curl -fsSL https://nako.bot/install.sh | bash
 ```
 
+that installs the newest stable release. for nightly (every merge to develop), add `--nightly`:
+
+```bash
+curl -fsSL https://nako.bot/install.sh | bash -s -- --nightly
+```
+
+rerun either one any time to update; it remembers the channel. on linux it also sets up the services and checks for updates every 15 minutes.
+
 **windows (powershell)**
 
 ```powershell
 iex (irm https://nako.bot/install.ps1)
+```
+
+for nightly on windows:
+
+```powershell
+& ([scriptblock]::Create((irm https://nako.bot/install.ps1))) -Nightly
 ```
 
 dev setup and rolling releases live in [docs/development.md](docs/development.md).

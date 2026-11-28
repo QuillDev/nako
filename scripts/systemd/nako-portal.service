@@ -1,0 +1,13 @@
+[Unit]
+Description=Nako Portal
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+ExecStart=%h/.local/share/nako/current/portal/.venv/bin/python %h/.local/share/nako/current/portal/dashboard/serve.py %h/.nako/nako-portal/server.json
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

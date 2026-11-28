@@ -39,7 +39,7 @@ export const BACKEND_SYNC = [
 export const BACKEND_ASYNC = ["restart_work", "restart_thread", "new_thread", "adopt", "inbound", "resolve", "set_session_model"] as const;
 export const HUB_CALLS = [
   "turn_started", "turn_finished", "outgoing", "ask", "tool", "outside",
-  "sessions_changed", "secrets_changed", "providers_changed", "mcp_changed",
+  "sessions_changed", "secrets_changed", "providers_changed", "mcp_changed", "release_queued",
 ] as const;
 
 export type BackendMethod = (typeof BACKEND_SYNC)[number] | (typeof BACKEND_ASYNC)[number];
@@ -162,6 +162,13 @@ export class PortalLink {
   readonly #chatQueues = new Map<string, Promise<unknown>>();
   #unsubscribe: (() => void) | null = null;
   readonly #booted = readBuildInfo();
+  #queued: string | null = null;
+
+  queueRelease(version: string | null): void {
+    if (!version || version === (this.#options.version ?? this.#booted.version)) return;
+    this.#queued = version;
+    if (this.connected) this.tell("release_queued", version);
+  }
 
   constructor(runtime: NakoRuntime, options: PortalLinkOptions = {}) {
     this.runtime = runtime;
@@ -239,6 +246,7 @@ export class PortalLink {
         this.methods(),
         this.#options.callTimeoutMs,
       );
+      if (this.#queued) this.tell("release_queued", this.#queued);
       for (const waiter of this.#connectedWaiters.splice(0)) waiter();
       void this.#openHomeChannels();
     });

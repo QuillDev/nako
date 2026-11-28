@@ -310,7 +310,14 @@ class GatewayLink:
         self.loop = asyncio.get_running_loop()
         ws = web.WebSocketResponse(heartbeat=HEARTBEAT, max_msg_size=MAX_FRAME)
         await ws.prepare(request)
-        peer = Peer(ws, self._methods())
+        async def release_queued(version):
+            build = self.builds.get(name)
+            if self.peers.get(name) is peer and build and isinstance(version, str) and version:
+                build["queued"] = version
+                if self.routed == name:
+                    await self.hub.broadcast({"kind": "agent.build", "hermes": build})
+
+        peer = Peer(ws, {**self._methods(), "release_queued": release_queued})
         before = self.routed
         old = self.peers.get(name)
         self.peers[name] = peer

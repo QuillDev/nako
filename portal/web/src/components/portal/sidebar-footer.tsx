@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { Popover } from "radix-ui";
-import { ArrowDownToLineIcon } from "lucide-react";
+import { ArrowDownToLineIcon, RefreshCwIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { appVersion, canCheck, checkForUpdate, installDesktopUpdate, useDesktopUpdate } from "@/lib/desktop-update";
 import type { AgentBuild } from "@/lib/types";
@@ -51,7 +51,7 @@ export function AgentVersion({ version }: { version: AgentBuild }) {
       {appVersion && <span aria-hidden="true" className="text-muted-foreground text-xs">·</span>}
       <Popover.Root open={open} onOpenChange={setOpen}>
         <Popover.Trigger
-          aria-label={`Nako Agent ${version.version} build details`}
+          aria-label={version.queued ? `Restart queued: ${version.queued}` : `Nako Agent ${version.version} build details`}
           className="ml-1 inline-flex min-h-9 shrink-0 items-center rounded-md px-1.5 text-muted-foreground text-xs tabular-nums hover:bg-accent focus-visible:bg-accent"
           onPointerEnter={(event) => { if (event.pointerType === "mouse") enter(); }}
           onPointerLeave={(event) => { if (event.pointerType === "mouse") exit(); }}
@@ -61,7 +61,8 @@ export function AgentVersion({ version }: { version: AgentBuild }) {
           }}
           onClick={(event) => { if (event.detail === 0 || (event.nativeEvent instanceof PointerEvent && event.nativeEvent.pointerType === "mouse")) { event.preventDefault(); enter(); } }}
         >
-          {version.version}
+          {version.queued && <RefreshCwIcon aria-hidden="true" className="mr-1 size-3 motion-safe:animate-[spin_3s_linear_infinite]" />}
+          {version.queued ?? version.version}
         </Popover.Trigger>
         <Popover.Portal>
           <Popover.Content
@@ -75,8 +76,8 @@ export function AgentVersion({ version }: { version: AgentBuild }) {
             onPointerEnter={(event) => { if (event.pointerType === "mouse") enter(); }}
             onPointerLeave={(event) => { if (event.pointerType === "mouse") exit(); }}
           >
-            <div className="mb-0.5 font-medium">Nako Agent</div>
-            <div className="break-all text-muted-foreground">{version.build}</div>
+            <div className="mb-0.5 font-medium">{version.queued ? "Restart queued" : "Nako Agent"}</div>
+            <div className="break-all text-muted-foreground">{version.queued ? `${version.queued} takes over once the current turn finishes.` : version.build}</div>
           </Popover.Content>
         </Popover.Portal>
       </Popover.Root>

@@ -118,7 +118,21 @@ class BunSqliteDriver implements Driver {
   }
 }
 
+// A short-lived sample per reported Portal request. Both engines support these types.
+const PORTAL_CACHE_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS portal_cache_usage (
+    profile_name TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    recorded_at DOUBLE PRECISION NOT NULL,
+    input_tokens BIGINT NOT NULL,
+    cache_read_tokens BIGINT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_portal_cache_window ON portal_cache_usage(profile_name, recorded_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_portal_cache_expiry ON portal_cache_usage(recorded_at)`,
+];
+
 const SQLITE_SCHEMA_STATEMENTS = [
+  ...PORTAL_CACHE_SCHEMA,
   `CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     source TEXT NOT NULL,
@@ -206,6 +220,7 @@ const SQLITE_SCHEMA_STATEMENTS = [
 ];
 
 const POSTGRES_SCHEMA_STATEMENTS = [
+  ...PORTAL_CACHE_SCHEMA,
   `CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     source TEXT NOT NULL,

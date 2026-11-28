@@ -12,6 +12,8 @@ import {
   SessionUsageRowSchema,
 } from "./schemas.ts";
 
+const SIX_HOURS = 6 * 60 * 60;
+
 export type CreateSessionInput = {
   id?: string;
   source: string;
@@ -389,6 +391,13 @@ export class SessionStore {
         .where("id", "=", input.sessionId)
         .execute();
 
+      await trx.deleteFrom("portal_cache_usage").where("recorded_at", "<", now - SIX_HOURS).execute();
+      if (input.inputTokens > 0 && input.cacheReadTokens !== undefined) {
+        await sql`INSERT INTO portal_cache_usage (profile_name, provider, recorded_at, input_tokens, cache_read_tokens)
+          SELECT coalesce(profile_name, 'default'), ${input.provider}, ${now}, ${input.inputTokens}, ${cacheRead}
+          FROM sessions WHERE id = ${input.sessionId} AND source = 'portal'`.execute(trx);
+      }
+
       await trx
         .insertInto("session_model_usage")
         .values({
@@ -419,6 +428,18 @@ export class SessionStore {
         )
         .execute();
     });
+  }
+
+  async portalCacheRates(profile: string) {
+    const now = Date.now() / 1000;
+    const rows = await this.#appDb.db.selectFrom("portal_cache_usage")
+      .select(["provider", sql<number>`sum(cache_read_tokens)`.as("cached"), sql<number>`sum(input_tokens)`.as("inputs")])
+      .where("profile_name", "=", profile)
+      .where("recorded_at", ">=", now - SIX_HOURS)
+      .where("recorded_at", "<=", now)
+      .groupBy("provider")
+      .execute();
+    return rows.map(row => ({ provider: row.provider, rate: Number(row.cached) / Number(row.inputs) }));
   }
 
   async getUsageSummary(): Promise<SessionUsageRow[]> {

@@ -85,6 +85,7 @@ export type KvRow = z.infer<typeof KvRowSchema>;
 export interface Database {
   sessions: SessionRow;
   messages: Omit<MessageRow, "id"> & { id: Generated<number> };
+  portal_cache_usage: { profile_name: string; provider: string; recorded_at: number; input_tokens: number; cache_read_tokens: number };
   session_model_usage: SessionUsageRow;
   kv: KvRow;
 }

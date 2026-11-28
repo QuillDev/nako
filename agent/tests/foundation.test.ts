@@ -74,6 +74,37 @@ describe("SessionStore on Kysely (SQLite)", () => {
 });
 
 const pgTestUrl = process.env.NAKO_TEST_POSTGRES_URL;
+for (const [engine, url] of [["SQLite", ":memory:"], ["Postgres", pgTestUrl]] as const) {
+  test.skipIf(!url)(`rolling Portal cache rates on ${engine}`, async () => {
+    const db = await openDatabase(url!);
+    try {
+      const store = new SessionStore(db);
+      const profile = `cache-${crypto.randomUUID()}`;
+      const first = await store.createSession({ source: "portal", profileName: profile });
+      const second = await store.createSession({ source: "portal", profileName: profile });
+      const slack = await store.createSession({ source: "slack", profileName: profile });
+      const other = await store.createSession({ source: "portal", profileName: profile + "-other" });
+      const record = (sessionId: string, provider: string, inputTokens: number, cacheReadTokens?: number) =>
+        store.recordUsage({ sessionId, provider, model: "test", inputTokens, cacheReadTokens, outputTokens: 0 });
+      await record(first.id, "cold", 20, 0);
+      await record(first.id, "mixed", 100, 100);
+      await record(second.id, "mixed", 300, 0);
+      await record(slack.id, "mixed", 300, 300);
+      await record(other.id, "mixed", 300, 300);
+      await record(first.id, "unreported", 40);
+      await record(first.id, "empty", 0, 0);
+      await record(first.id, "expired", 300, 300);
+      await db.db.updateTable("portal_cache_usage").set({ recorded_at: Date.now() / 1000 - 21601 })
+        .where("profile_name", "=", profile).where("provider", "=", "expired").execute();
+      expect((await store.portalCacheRates(profile)).toSorted((a, b) => a.provider.localeCompare(b.provider)))
+        .toEqual([{ provider: "cold", rate: 0 }, { provider: "mixed", rate: 0.25 }]);
+      expect(await store.portalCacheRates(profile + "-other")).toEqual([{ provider: "mixed", rate: 1 }]);
+    } finally {
+      await db.close();
+    }
+  });
+}
+
 describe.skipIf(!pgTestUrl)("SessionStore on Kysely (Postgres)", () => {
   test("runs session CRUD, usage, and full-text search on Postgres", async () => {
     const appDb = await openDatabase(pgTestUrl!);

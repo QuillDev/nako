@@ -1,5 +1,5 @@
 import { PaperclipIcon, SquareIcon } from "lucide-react"
-import { memo, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { memo, type ReactNode, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import {
   PromptInput,
@@ -19,7 +19,7 @@ import { burstHearts, saysThanks } from "@/lib/hearts"
 import type { GroupColor } from "@/lib/types"
 import { GroupSwatch } from "./groups"
 import { isCommand, SlashMenu, useSlashMenu } from "./slash-menu"
-import { type ModelSelection, NewChatModel, SessionModel } from "./model-picker"
+import { ComposerCacheRate, type ModelSelection, useComposerModel } from "./model-picker"
 
 const MAX_FILE = 25 * 1024 * 1024
 
@@ -157,18 +157,10 @@ const NO_COMMANDS: ComposerProps["commands"] = []
 
 function ComposerStartAddon({
   attachedTarget,
-  inChat,
-  session,
-  running,
-  model,
-  onPickModel,
+  picker,
 }: {
   attachedTarget?: AttachedTarget
-  inChat: boolean
-  session?: string
-  running: boolean
-  model: ModelSelection
-  onPickModel: (next: ModelSelection) => void
+  picker: ReactNode
 }) {
   return (
     <InputGroupAddon align="inline-start" className={`relative min-w-0 self-end pb-1.5 ${TALL.start}`}>
@@ -181,12 +173,7 @@ function ComposerStartAddon({
           <GroupSwatch className="size-1.5 rounded-full" color={attachedTarget.color} />
           <span className="truncate">to {attachedTarget.title}</span>
         </span>
-      ) : (
-        <>
-          {!inChat && <NewChatModel selection={model} onPick={onPickModel} />}
-          {session && <SessionModel key={session} session={session} running={running} />}
-        </>
-      )}
+      ) : picker}
     </InputGroupAddon>
   )
 }
@@ -200,6 +187,7 @@ function composerPlaceholder(attachedTarget: AttachedTarget | undefined, running
 function ComposerBody({ session, placeholder, running, inChat, attached, attachedTarget, commands, send, command, stop, setError }: ComposerProps) {
   const [sending, setSending] = useState(false)
   const [model, setModel] = useState<ModelSelection>({})
+  const { picker, value } = useComposerModel(session, running, model, setModel)
   const box = useRef<HTMLDivElement>(null)
   const targeted = Boolean(attachedTarget)
   const { textInput } = usePromptInputController()
@@ -257,14 +245,7 @@ function ComposerBody({ session, placeholder, running, inChat, attached, attache
           }
         }}
       >
-        <ComposerStartAddon
-          attachedTarget={attachedTarget}
-          inChat={inChat}
-          model={model}
-          onPickModel={setModel}
-          running={running}
-          session={session}
-        />
+        <ComposerStartAddon attachedTarget={attachedTarget} picker={picker} />
         <PromptInputTextarea
           className={TALL.text}
           enterKeyHint="send"
@@ -288,6 +269,7 @@ function ComposerBody({ session, placeholder, running, inChat, attached, attache
           <PromptInputSubmit className="rounded-full" disabled={sending} status={sending ? "submitted" : undefined} />
         </InputGroupAddon>
       </PromptInput>
+      {value && <ComposerCacheRate value={value} />}
     </div>
   )
 }

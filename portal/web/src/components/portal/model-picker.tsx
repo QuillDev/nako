@@ -6,12 +6,13 @@ import { Skullet } from "@/components/ui/skeleton"
 import { Button } from "@/components/ui/button"
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem } from "@/components/ui/command"
 import { DropdownContent, DropdownList, SearchableDropdown } from "@/components/ui/searchable-dropdown"
-import { api, ApiError } from "@/lib/api"
+import { api, ApiError, sessionPath } from "@/lib/api"
 import { modelProviderKey, presetDetails, presetMatches, refreshModelPicks, toggleModelFavorite, useModelFavorites, useModelPresets } from "@/lib/model-presets"
 import { favoriteId, type ModelFavorite } from "@/lib/model-favorites"
 
 export const modelChoice = d.object({
   provider: d.string(), model: d.string(),
+  cacheRates6h: d.array(d.object({ provider: d.string(), rate: d.number() })).optional(),
   providers: d.array(d.object({ provider: d.string(), label: d.string(), models: d.array(d.string()) })),
   effort: d.string().optional(), speed: d.string().optional(),
   efforts: d.array(d.string()).optional(), speeds: d.array(d.string()).optional(), overridden: d.boolean().optional(),
@@ -29,22 +30,6 @@ function ModelPlaceholder() {
       </Button>
     </Skullet>
   )
-}
-
-export function NewChatModel({ selection, onPick }: { selection: ModelSelection; onPick: (pick: ModelSelection) => void }) {
-  const [defaults, setDefaults] = useState<ModelChoice | null | false>(null)
-  useEffect(() => {
-    let active = true
-    void api<unknown>("/api/model").then(raw => { if (active) setDefaults(modelChoice.parse(raw)) }).catch(() => { if (active) setDefaults(false) })
-    return () => { active = false }
-  }, [])
-  if (!defaults) return defaults === null ? <ModelPlaceholder /> : null
-  const otherRoute = selection.model !== undefined && (selection.model !== defaults.model || selection.provider !== defaults.provider)
-  return <ModelPicker label="this chat" session chips canSavePreset={!otherRoute} value={{ ...defaults, ...selection, overridden: Object.keys(selection).length > 0 }} onPick={async pick => {
-    if (pick.reset) onPick({})
-    else if (pick.model !== undefined) onPick(pick)
-    else onPick({ ...selection, ...pick })
-  }} />
 }
 
 // Speed tiers read as animals; a tier with no animal keeps a plain gauge.
@@ -206,26 +191,57 @@ export function ModelPicker({ value, onPick, label = "Model", disabled = false, 
   </>
 }
 
-export function SessionModel({ session, running }: { session: string; running: boolean }) {
-  const [value, setValue] = useState<ModelChoice | null | false>(null)
-  const path = `/api/sessions/${session}/model`
+export function useComposerModel(session: string | undefined, running: boolean, selection: ModelSelection, setSelection: (pick: ModelSelection) => void) {
+  const [loaded, setLoaded] = useState<ModelChoice | null | false>(null)
+  const revision = useRef(0)
+  const path = session ? sessionPath(session, "/model") : "/api/model"
   useEffect(() => {
-    let active = true
-    const read = () => api<unknown>(path).then(raw => { if (active) setValue(modelChoice.parse(raw)) }).catch(e => {
-      if (active) setValue(previous => e instanceof ApiError && e.status === 404 ? false : previous ?? false)
-    })
+    const controller = new AbortController()
+    function read() {
+      const current = ++revision.current
+      return api<unknown>(path, { signal: controller.signal }).then(raw => {
+        if (!controller.signal.aborted && current === revision.current) setLoaded(modelChoice.parse(raw))
+      }).catch(error => {
+        if (controller.signal.aborted || current !== revision.current) return
+        setLoaded(previous => (error instanceof ApiError && error.status === 404) || !previous ? false : { ...previous, cacheRates6h: undefined })
+      })
+    }
+    const refresh = () => { if (!document.hidden) void read() }
     void read()
-    const timer = window.setInterval(read, 10000)
-    return () => { active = false; clearInterval(timer) }
-  }, [path, running])
-  if (!value) return value === null ? <ModelPlaceholder /> : null
-  return <ModelPicker label="this chat" session chips disabled={running} value={value} onPick={async body => {
+    const timer = window.setInterval(refresh, session ? 10000 : 60000)
+    document.addEventListener("visibilitychange", refresh)
+    return () => { controller.abort(); clearInterval(timer); document.removeEventListener("visibilitychange", refresh) }
+  }, [path, session, running])
+
+  const value = loaded && !session ? { ...loaded, ...selection, overridden: Object.keys(selection).length > 0 } : loaded
+  const otherRoute = loaded && !session && selection.model !== undefined && (selection.model !== loaded.model || selection.provider !== loaded.provider)
+  async function pick(body: ModelSelection) {
+    if (!session) {
+      setSelection(body.reset ? {} : body.model !== undefined ? body : { ...selection, ...body })
+      return
+    }
     let raw = await api<unknown>(path, { method: "POST", body })
     const warning = d.object({ confirmation: d.string(), message: d.string() }).safeParse(raw)
     if (warning.success) {
       if (!window.confirm(warning.data.message)) return
       raw = await api<unknown>(path, { method: "POST", body: { ...body, confirm: warning.data.confirmation } })
     }
-    setValue(modelChoice.parse(raw))
-  }} />
+    revision.current++
+    setLoaded(modelChoice.parse(raw))
+  }
+  const picker = value ? <ModelPicker label="this chat" session chips disabled={running} canSavePreset={!otherRoute} value={value} onPick={pick} /> : value === null ? <ModelPlaceholder /> : null
+  return { picker, value }
+}
+
+const formatRate = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 })
+
+export function ComposerCacheRate({ value }: { value: ModelChoice }) {
+  const provider = value.providers.find(item => item.provider === value.provider)?.label || value.provider
+  const sample = value.cacheRates6h?.find(item => item.provider === value.provider)
+  const detail = sample ? "Share of reported input tokens served from cache" :
+    value.cacheRates6h ? "No measured input tokens" : "Cache measurements unavailable"
+  return <div className="px-3 pt-1 text-right text-[11px] leading-4 text-muted-foreground tabular-nums"
+    title={`${detail} for ${provider} across this profile’s Portal chats in the past six hours.`}>
+    {provider} cache · 6h <span className="font-medium">{sample ? formatRate.format(sample.rate) : "—"}</span>
+  </div>
 }

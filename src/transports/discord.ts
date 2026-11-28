@@ -328,8 +328,13 @@ export class DiscordTransport {
     }
   }
 
+  /** Where a turn resumed after a restart replies. */
+  resumeSink(channelId: string): TurnSink {
+    return this.#sink(channelId);
+  }
+
   /** Streams a turn into one message that's edited as it grows, then splits the final reply. */
-  #sink(channelId: string, replyTo: string): TurnSink {
+  #sink(channelId: string, replyTo?: string): TurnSink {
     let messageId: string | null = null;
     let lastEdit = 0;
     let pending: Promise<unknown> = Promise.resolve();

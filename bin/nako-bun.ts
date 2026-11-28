@@ -274,7 +274,29 @@ async function serve(argv: string[]): Promise<void> {
   }).listen({ hostname: "127.0.0.1", port });
   console.log(`api: http://127.0.0.1:${api.server?.port}/api (token in ${join(root, "api-token")})`);
 
+  const resumeSink = (platform: string, chatId: string) =>
+    platform === "portal" ? portal?.sinkFor(chatId) : platform === "slack" ? slack?.resumeSink(chatId) : platform === "discord" ? discord?.resumeSink(chatId) : undefined;
+  void (async () => {
+    if (portal) await Promise.race([portal.waitConnected(), Bun.sleep(30_000)]);
+    const resumed = await runtime.resumePaused(resumeSink);
+    if (resumed.length > 0) console.log(`resume: continuing ${resumed.length} turn(s) a restart paused: ${resumed.join(", ")}`);
+  })();
+
+  // A stop waits for running turns to finish their tool calls, then saves them to continue on the
+  // next start. A second signal stops the tools right away; they are still saved to continue.
+  const drainMs = z.coerce.number().int().min(0).parse(env.NAKO_DRAIN_TIMEOUT_S ?? "1800") * 1000;
+  let stopping = false;
   const shutdown = async () => {
+    if (stopping) {
+      console.log("shutdown: stopping running tools now");
+      runtime.forceDrain();
+      return;
+    }
+    stopping = true;
+    for (const scheduler of schedulers.values()) scheduler.stop();
+    console.log("shutdown: waiting for running turns to finish their tool calls");
+    const { paused, forced } = await runtime.drain(drainMs);
+    console.log(`shutdown: ${paused} turn(s) saved to continue${forced > 0 ? `, ${forced} had tools stopped at the time limit` : ""}`);
     for (const stop of stops.toReversed()) await stop();
     await api.stop();
     await runtime.close();

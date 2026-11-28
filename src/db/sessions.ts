@@ -441,6 +441,14 @@ export class SessionStore {
     return row ? row.value : null;
   }
 
+  async kvWithPrefix(prefix: string): Promise<Array<{ key: string; value: string }>> {
+    return this.#appDb.db.selectFrom("kv").select(["key", "value"]).where("key", "like", `${prefix}%`).execute();
+  }
+
+  async deleteKv(key: string): Promise<void> {
+    await this.#appDb.db.deleteFrom("kv").where("key", "=", key).execute();
+  }
+
   async setKv(key: string, value: string): Promise<void> {
     await this.#appDb.db
       .insertInto("kv")

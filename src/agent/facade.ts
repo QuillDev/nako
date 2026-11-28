@@ -592,6 +592,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
           chatId: request.session.chat_id ?? request.session.id,
         },
         steering: request.steering,
+        shouldPause: request.shouldPause,
         reasoningEffort,
         serviceTier,
         signal: request.signal,
@@ -616,6 +617,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         },
       });
 
+      if (result.status === "paused") return { text: "", outcome: "cancelled", persisted: true, paused: true };
       const outcome = result.status === "completed" ? "success" : result.status === "interrupted" ? "cancelled" : "failure";
       if (result.status === "error" && !result.text) {
         return { text: `The turn failed: ${result.error ?? "unknown error"}`, outcome: "failure", persisted: false };

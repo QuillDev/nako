@@ -256,6 +256,12 @@ export class SlackTransport {
     }
   }
 
+  /** Where a turn resumed after a restart replies, from the chat id `slackChatId` gave it. */
+  resumeSink(chatId: string): TurnSink {
+    const colon = chatId.indexOf(":");
+    return colon === -1 ? this.#sink(chatId, null) : this.#sink(chatId.slice(0, colon), chatId.slice(colon + 1));
+  }
+
   /** Streams a turn into one message that's updated as it grows, then splits the final reply. */
   #sink(channel: string, threadTs: string | null): TurnSink {
     let ts: string | null = null;

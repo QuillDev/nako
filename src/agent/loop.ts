@@ -29,7 +29,14 @@ export class SteeringQueue {
 
 export type ToolOutcome = { content: string; isError: boolean; durationMs: number };
 
-export type TurnStatus = "completed" | "interrupted" | "max-turns" | "repeated-errors" | "error";
+export type TurnStatus = "completed" | "interrupted" | "paused" | "max-turns" | "repeated-errors" | "error";
+
+/** The abort reason when Nako is restarting, so a stopped tool says why. */
+export class RestartInterrupt extends Error {
+  constructor() {
+    super("Nako restarted before this finished");
+  }
+}
 
 export type TurnResult = {
   status: TurnStatus;
@@ -64,6 +71,8 @@ export type RunTurnOptions = {
   toolContext: Omit<ToolContext, "sessionId" | "signal">;
   steering?: SteeringQueue;
   signal?: AbortSignal;
+  /** True once the turn should stop before its next provider call; the transcript is left ready to continue. */
+  shouldPause?: () => boolean;
   /** Provider calls allowed in one turn. */
   maxTurns?: number;
   /** Consecutive rounds failing with identical tool errors before giving up. */
@@ -112,7 +121,10 @@ async function runTool(executor: ToolExecutor | undefined, call: ToolCall, ctx: 
   if (!executor) return done({ content: `Error: no tool executor is configured for "${call.name}"`, isError: true });
   if (signal?.aborted) return done({ content: "Error: interrupted before the tool ran", isError: true });
   const { promise: aborted, resolve } = Promise.withResolvers<{ content: string; isError: boolean }>();
-  const onAbort = () => resolve({ content: "Error: interrupted by the user", isError: true });
+  const onAbort = () => {
+    const why = signal?.reason instanceof RestartInterrupt ? "stopped because Nako restarted before it finished" : "interrupted by the user";
+    resolve({ content: `Error: ${why}`, isError: true });
+  };
   signal?.addEventListener("abort", onAbort, { once: true });
   try {
     return done(await Promise.race([executeSafely(executor, call, ctx), aborted]));
@@ -165,6 +177,10 @@ class TurnRunner {
   /** One provider call plus its tools. Returns a final status, or null to keep going. */
   async #round(): Promise<TurnStatus | null> {
     const signal = this.#opts.signal;
+    if (this.#opts.shouldPause?.()) {
+      await this.#injectSteering();
+      return "paused";
+    }
     if (signal?.aborted || !(await this.#compact())) return "interrupted";
     this.#rounds++;
     let output: RoundOutput;

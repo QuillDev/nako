@@ -2,7 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
 import type { ProviderSignIns } from "./providers/signin.ts";
-import { SteeringQueue } from "./agent/loop.ts";
+import { RestartInterrupt, SteeringQueue } from "./agent/loop.ts";
 import { getProfileHome, listProfiles, loadSoulPrompt, validateProfileName } from "./config/index.ts";
 import type { AppDatabase } from "./db/database.ts";
 import type { MessageRow, SessionRow } from "./db/schemas.ts";
@@ -46,6 +46,8 @@ export type TurnRequest = {
   enabledToolsets?: string[] | null;
   reasoningEffort?: string | null;
   signal: AbortSignal;
+  /** True while Nako is restarting: the turn stops after its running tools finish, to be resumed later. */
+  shouldPause?: () => boolean;
 };
 
 export type TurnCallbacks = {
@@ -60,6 +62,8 @@ export type TurnOutput = {
   outcome: TurnOutcome;
   /** True when the facade already persisted assistant/tool messages and usage to SessionStore. */
   persisted?: boolean;
+  /** True when the turn stopped for a restart with its transcript ready to continue. */
+  paused?: boolean;
   usage?: {
     model: string;
     provider: string;
@@ -137,6 +141,11 @@ export type InboundMessage = {
   reasoningEffort?: string | null;
 };
 
+/** What a turn runs with besides its transcript; saved with a paused turn so it resumes the same way. */
+type TurnSettings = Pick<InboundMessage, "platform" | "chatId" | "workdir" | "model" | "provider" | "enabledToolsets" | "reasoningEffort">;
+
+const RESUME_PREFIX = "resume_turn:";
+
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
 
 function formatAttachment(file: InboundFile, savedPath: string): string {
@@ -173,6 +182,7 @@ export class NakoRuntime {
   readonly #queues = new Map<string, Promise<unknown>>();
   readonly #asks = new Map<string, PendingAsk>();
   readonly #turns = new Map<string, { controller: AbortController; steering: SteeringQueue }>();
+  #draining = false;
 
   constructor(options: RuntimeOptions) {
     this.rootHome = options.rootHome;
@@ -279,22 +289,46 @@ export class NakoRuntime {
       if (steered) active.steering.push(steered);
       return { text: "", outcome: "success", persisted: true };
     }
-    const previous = this.#queues.get(session.id) ?? Promise.resolve();
-    const run = previous.catch(() => undefined).then(() => this.#runTurn(session.id, profile, message, sink));
-    this.#queues.set(session.id, run);
+    return this.#enqueue(session.id, async () => {
+      const attachments = await this.#saveUserMessage(session.id, profile, message);
+      return this.#runTurn(session.id, profile, message, sink, { text: message.text, attachments });
+    });
+  }
+
+  /** Runs work for one session after whatever that session is already running. */
+  async #enqueue(sessionId: string, work: () => Promise<TurnOutput>): Promise<TurnOutput> {
+    const previous = this.#queues.get(sessionId) ?? Promise.resolve();
+    const run = previous.catch(() => undefined).then(work);
+    this.#queues.set(sessionId, run);
     try {
       return await run;
     } finally {
-      if (this.#queues.get(session.id) === run) this.#queues.delete(session.id);
+      if (this.#queues.get(sessionId) === run) this.#queues.delete(sessionId);
     }
   }
 
-  async #runTurn(sessionId: string, profile: string, message: InboundMessage, sink: TurnSink): Promise<TurnOutput> {
+  async #saveUserMessage(sessionId: string, profile: string, message: InboundMessage): Promise<string[]> {
     const profileHome = this.profileHome(profile);
     const saved = (message.files ?? []).map((file) => ({ file, path: this.#saveAttachment(profileHome, file) }));
-    const attachments = saved.map((a) => a.path);
     const userText = [message.text, ...saved.map((a) => formatAttachment(a.file, a.path))].filter(Boolean).join("\n");
     await this.store.appendMessage({ sessionId, role: "user", content: userText });
+    return saved.map((a) => a.path);
+  }
+
+  async #savePaused(sessionId: string, profile: string, settings: TurnSettings): Promise<void> {
+    const { platform, chatId, workdir, model, provider, enabledToolsets, reasoningEffort } = settings;
+    const record = { profile, platform, chatId, workdir, model, provider, enabledToolsets, reasoningEffort };
+    await this.store.setKv(`${RESUME_PREFIX}${sessionId}`, JSON.stringify(record));
+  }
+
+  async #runTurn(
+    sessionId: string,
+    profile: string,
+    settings: TurnSettings,
+    sink: TurnSink,
+    input: { text: string; attachments: string[] },
+  ): Promise<TurnOutput> {
+    const profileHome = this.profileHome(profile);
     const session = (await this.store.getSession(sessionId))!;
     const history = await this.store.getMessages(sessionId, { activeOnly: true });
 
@@ -311,16 +345,17 @@ export class NakoRuntime {
           profile,
           profileHome,
           systemPrompt: loadSoulPrompt(profileHome),
-          text: message.text,
-          attachments,
+          text: input.text,
+          attachments: input.attachments,
           history,
           steering,
-          workdir: message.workdir,
-          model: message.model,
-          provider: message.provider,
-          enabledToolsets: message.enabledToolsets,
-          reasoningEffort: message.reasoningEffort,
+          workdir: settings.workdir,
+          model: settings.model,
+          provider: settings.provider,
+          enabledToolsets: settings.enabledToolsets,
+          reasoningEffort: settings.reasoningEffort,
           signal: controller.signal,
+          shouldPause: () => this.#draining && settings.platform !== "cron",
         },
         {
           text: (text) => {
@@ -337,7 +372,9 @@ export class NakoRuntime {
     } finally {
       this.#turns.delete(sessionId);
     }
-    if (controller.signal.aborted) output = { ...output, outcome: "cancelled" };
+    if (controller.signal.reason instanceof RestartInterrupt) output = { text: "", outcome: "cancelled", persisted: true, paused: true };
+    else if (controller.signal.aborted) output = { ...output, outcome: "cancelled" };
+    if (output.paused && settings.platform !== "cron") await this.#savePaused(sessionId, profile, settings);
 
     if (output.text && !output.persisted) {
       await this.store.appendMessage({
@@ -353,6 +390,60 @@ export class NakoRuntime {
     }
     await sink.finished?.(session, output);
     return output;
+  }
+
+  /**
+   * Stops taking new turns and waits for running ones to reach a safe point: each finishes its
+   * running tool calls, saves them, and stops before asking the model again. Turns still running
+   * after `timeoutMs` have their tools stopped. Every stopped turn is saved to resume on next start.
+   */
+  async drain(timeoutMs: number): Promise<{ paused: number; forced: number }> {
+    this.#draining = true;
+    let forced = 0;
+    if (!(await Promise.race([this.#idle().then(() => true), Bun.sleep(timeoutMs).then(() => false)]))) {
+      forced = this.#turns.size;
+      this.forceDrain();
+      await Promise.race([this.#idle(), Bun.sleep(10_000)]);
+    }
+    return { paused: (await this.pausedTurns()).length, forced };
+  }
+
+  /** Resolves once no session has work queued, including messages that arrived while waiting. */
+  async #idle(): Promise<void> {
+    while (this.#queues.size > 0) await Promise.all([...this.#queues.values()].map((run) => run.catch(() => undefined)));
+  }
+
+  /** Stops every running turn's tools right away; they are saved to resume like a drained turn. */
+  forceDrain(): void {
+    this.#draining = true;
+    for (const { controller } of this.#turns.values()) controller.abort(new RestartInterrupt());
+  }
+
+  async pausedTurns(): Promise<string[]> {
+    return (await this.store.kvWithPrefix(RESUME_PREFIX)).map((row) => row.key.slice(RESUME_PREFIX.length));
+  }
+
+  /** Continues every turn a restart paused, telling each chat's transport through `sinkFor`. */
+  async resumePaused(sinkFor: (platform: string, chatId: string) => TurnSink | undefined): Promise<string[]> {
+    const resumed: string[] = [];
+    for (const row of await this.store.kvWithPrefix(RESUME_PREFIX)) {
+      const sessionId = row.key.slice(RESUME_PREFIX.length);
+      // Removed before running, so a turn that crashes Nako isn't resumed again on every start.
+      await this.store.deleteKv(row.key);
+      const session = await this.store.getSession(sessionId);
+      if (!session) continue;
+      const saved = JSON.parse(row.value) as TurnSettings & { profile: string };
+      resumed.push(sessionId);
+      void this.#enqueue(sessionId, async () => {
+        const history = await this.store.getMessages(sessionId, { activeOnly: true });
+        if (history.at(-1)?.role === "assistant") {
+          // Stopped while the model was replying: nothing to answer yet, so say what happened.
+          await this.store.appendMessage({ sessionId, role: "user", content: "[Nako restarted while you were replying. Continue where you left off.]" });
+        }
+        return this.#runTurn(sessionId, saved.profile, saved, sinkFor(saved.platform, saved.chatId) ?? {}, { text: "", attachments: [] });
+      }).catch((error: unknown) => console.error(`resume: the turn in ${sessionId} failed`, error));
+    }
+    return resumed;
   }
 
   async #ask(session: SessionRow, request: AskRequest, sink: TurnSink): Promise<unknown> {

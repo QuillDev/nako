@@ -153,7 +153,10 @@ describe("PortalLink", () => {
     expect(await portal.result("chat_of", session)).toBe("chat-1");
 
     const file = { filename: "note.txt", content_type: "text/plain", data: Buffer.from("hello file").toString("base64") };
-    expect(await portal.result("inbound", "chat-1", "hi there", [file])).toBeNull();
+    expect(await portal.result("inbound", "chat-1", "hi there", [file], "msg-1")).toMatchObject({
+      delivery: "started",
+      id: "msg-1",
+    });
     await portal.waitFor((c) => c.call === "turn_finished");
 
     const turn = portal.hubCalls.filter((c) => ["turn_started", "tool", "outgoing", "turn_finished"].includes(c.call));
@@ -267,5 +270,72 @@ echo '{"tokens":{"access_token":"test-openai","refresh_token":"refresh"}}' > "$C
     await link.waitConnected();
     expect(portal.handshakes[1]!.url.searchParams.get("backend")).toBe("bun");
     expect(await portal.result("profiles")).toMatchObject({ profile: "default" });
+  });
+});
+
+describe("PortalLink mid-turn delivery", () => {
+  test("queues mid-turn messages, reports them steered when drained, and resyncs active turns on reconnect", async () => {
+    const gate = Promise.withResolvers<void>();
+    let steerStore: import("../src/db/sessions.ts").SessionStore | null = null;
+    const { portal, link, runtime } = await setup({
+      ...createStubFacade(),
+      runTurn: async (request, callbacks) => {
+        callbacks.tool({ callId: "t-1", name: "terminal", context: "sleep 480", state: "running" });
+        await gate.promise;
+        const queued = request.steering?.drain() ?? [];
+        for (const item of queued) {
+          const row = await steerStore!.appendMessage({
+            sessionId: request.session.id,
+            role: "user",
+            content: item.content,
+            timestamp: item.timestamp,
+            displayKind: "steer",
+          });
+          callbacks.steer?.({ id: item.id, text: item.content, rowId: row.id });
+        }
+        callbacks.tool({ callId: "t-1", name: "terminal", context: "sleep 480", state: "done" });
+        return { text: "all set", outcome: "success" };
+      },
+    });
+    steerStore = runtime.store;
+
+    const session = (await portal.result("new_thread", "chat-steer", "Steer test")) as string;
+    const first = (await portal.result("inbound", "chat-steer", "work on pr", [], "m1")) as Record<string, unknown>;
+    expect(first).toMatchObject({ delivery: "started", id: "m1" });
+    expect(typeof first.row_id).toBe("number");
+
+    await portal.waitFor((c) => c.call === "tool" && c.args[4] === "running");
+
+    const second = (await portal.result("inbound", "chat-steer", "also check logs", [], "m2")) as Record<string, unknown>;
+    expect(second).toMatchObject({ delivery: "queued", id: "m2", text: "also check logs" });
+
+    // Dropping the link mid-turn simulates a portal restart; reconnect must restore running tool + queued message.
+    portal.dropConnection();
+    while (portal.handshakes.length < 2) await Bun.sleep(10);
+    await link.waitConnected();
+    await portal.waitFor((c) => c.call === "sync_turns");
+    const synced = portal.hubCalls.find((c) => c.call === "sync_turns")!;
+    expect(synced.args[0]).toEqual([
+      {
+        session,
+        chat: "chat-steer",
+        tools: [{ callId: "t-1", name: "terminal", context: "sleep 480", state: "running" }],
+        queued: [{ id: "m2", text: "also check logs", timestamp: second.timestamp }],
+      },
+    ]);
+
+    gate.resolve();
+    await portal.waitFor((c) => c.call === "message_steered");
+    const steered = portal.hubCalls.find((c) => c.call === "message_steered")!;
+    expect(steered.args[0]).toBe("chat-steer");
+    expect(steered.args[1]).toBe("m2");
+    expect(typeof steered.args[2]).toBe("number");
+    await portal.waitFor((c) => c.call === "turn_finished");
+
+    const thread = (await portal.result("thread", session)) as { messages: Array<{ role: string; text: string; display_kind?: string }> };
+    expect(thread.messages.filter((m) => m.role === "user").map((m) => [m.text, m.display_kind ?? null])).toEqual([
+      ["work on pr", null],
+      ["also check logs", "steer"],
+    ]);
   });
 });

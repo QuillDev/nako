@@ -639,6 +639,9 @@ class WiredAgentFacade implements AgentRuntimeFacade {
               state: outcome.isError ? "failed" : "done",
             });
           },
+          onSteer: (text, id, rowId) => {
+            callbacks.steer?.({ id, text, rowId });
+          },
         },
       });
 

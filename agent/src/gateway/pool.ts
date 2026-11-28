@@ -6,7 +6,7 @@ import { RestartInterrupt } from "../agent/loop.ts";
 import type { BuildInfo } from "../build-info.ts";
 import type { SessionRow } from "../db/schemas.ts";
 import { ProviderSignIns } from "../providers/signin.ts";
-import type { AgentRuntimeFacade, AskRequest, GatewayLease, RuntimeEvent, ToolEvent, TurnCallbacks, TurnOutput } from "../runtime.ts";
+import type { AgentRuntimeFacade, AskRequest, GatewayLease, RuntimeEvent, SteerEvent, ToolEvent, TurnCallbacks, TurnOutput } from "../runtime.ts";
 import { Peer } from "../transports/portal-peer.ts";
 import type { SendMessageFn } from "../tools/messaging.ts";
 import type { CronJob } from "../cron/scheduler.ts";
@@ -115,6 +115,7 @@ export class GatewayPool {
           if (slot && this.#retiring.has(slot)) this.#changed();
         }
       },
+      steer: (id: string, event: SteerEvent) => this.#callbacks.get(id)?.steer?.(event),
       ask: async (id: string, askId: string, request: AskRequest) => {
         const callbacks = this.#callbacks.get(id);
         if (!callbacks) throw new Error("Turn ended");
@@ -178,7 +179,7 @@ export class GatewayPool {
         const abort = () => void slot.peer.call("abort", id, signal.reason instanceof RestartInterrupt).catch(console.error);
         signal.addEventListener("abort", abort, { once: true });
         if (signal.aborted) abort();
-        steering?.forward((text, images) => void slot.peer.call("steer", id, text, images).catch(console.error));
+        steering?.forward((text, images, steerId, timestamp) => void slot.peer.call("steer", id, text, images, steerId, timestamp).catch(console.error));
         try { return await result as TurnOutput; }
         finally { signal.removeEventListener("abort", abort); this.#callbacks.delete(id); }
       },

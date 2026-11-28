@@ -128,6 +128,8 @@ class Hub:
         # What a running turn has shown so far (its messages and tool calls), so a chat opened
         # mid-turn picks up where the live view is instead of starting blank.
         self.progress = {}
+        # User messages accepted while a turn runs and still waiting in the agent's steering queue.
+        self.queued = {}
         # Whether a gateway is there to run turns. The standalone server's link keeps this.
         self.connected = True
         self.hermes_build = None
@@ -405,6 +407,7 @@ class Hub:
             "source": thread.get("source") or "portal",
             "title": self.titles[session],
             "messages": _without_restated([_without_sign_off(_as_notification(_from_thread(_without_steer_origin(m)))) for m in messages if _is_shown(m)]),
+            "queued": list(self.queued.get(session, ())),
             "running": session in self.running,
             **({"live": _progress_view(self.progress[session])} if session in self.running and session in self.progress else {}),
             "status": self.status.get(session),
@@ -444,7 +447,7 @@ class Hub:
             raise ValueError("This chat isn't a portal thread, so it can't take new messages here")
         return chat
 
-    async def send(self, session, text, files=(), sender=None):
+    async def send(self, session, text, files=(), sender=None, client_id=None):
         """A message into a thread. `sender`: the thread it came from, when another thread sent it
         (the loopback API only); the person's own messages have none."""
         files = list(files)
@@ -464,7 +467,34 @@ class Hub:
                 raise ValueError("The sending thread's id isn't a session id")
             title = await asyncio.to_thread(self.backend.title_of, str(sender))
             text = from_thread_line(str(sender), title) + text
-        await self.backend.inbound(chat, text, files)
+        if client_id is not None:
+            ack = await self.backend.inbound(chat, text, files, client_id)
+        else:
+            ack = await self.backend.inbound(chat, text, files)
+        if isinstance(ack, dict) and ack.get("delivery") == "queued":
+            item = {
+                "id": str(ack.get("id") or client_id or uuid.uuid4().hex),
+                "text": str(ack.get("text") or text),
+                "timestamp": float(ack.get("timestamp") or time.time()),
+            }
+            self.running.add(session)
+            self.progress.setdefault(session, {"messages": {}, "tools": {}})
+            pending = self.queued.setdefault(session, [])
+            if not any(existing["id"] == item["id"] for existing in pending):
+                pending.append(item)
+            await self._set_status(session, WORKING)
+            await self._event(session, "message.queued", item)
+            return {"status": "queued", "id": item["id"], "timestamp": item["timestamp"]}
+        if isinstance(ack, dict) and ack.get("delivery") == "started":
+            self.running.add(session)
+            self.progress.setdefault(session, {"messages": {}, "tools": {}})
+            await self._set_status(session, WORKING)
+            result = {"status": "started", "id": str(ack.get("id") or client_id or "")}
+            if ack.get("row_id") is not None:
+                result["row_id"] = ack["row_id"]
+            if ack.get("timestamp") is not None:
+                result["timestamp"] = ack["timestamp"]
+            return result
         await self._set_status(session, WORKING)
         return {"status": "sent"}
 
@@ -695,6 +725,8 @@ class Hub:
             self.running.discard(prev)
             self.running.add(session)
             self.progress[session] = self.progress.pop(prev, {"messages": {}, "tools": {}})
+        if prev in self.queued:
+            self.queued[session] = self.queued.pop(prev)
         if chat not in self._command_turns and session in self.running:
             self._turn_sessions[chat] = (session, time.monotonic() + TURN_SESSION_TTL)
 
@@ -731,12 +763,14 @@ class Hub:
         if started is not None and started[0] != session:
             self.running.discard(started[0])
             self.progress.pop(started[0], None)
+            self.queued.pop(started[0], None)
         if session is None:
             return
         # An archived chat is out of sight on purpose; it doesn't ping when a turn ends.
         quiet = await asyncio.to_thread(self.backend.is_archived, session)
         self.running.discard(session)
         self.progress.pop(session, None)
+        self.queued.pop(session, None)
         failed = outcome == "failure"
         if not any(r["session"] == session for r in self.requests.values()):
             await self._set_status(session, FAILED if failed else DONE, archived=quiet)
@@ -782,6 +816,57 @@ class Hub:
             tools = self.progress[session]["tools"]
             tools[call_id or f"#{len(tools)}"] = tool
         await self._event(session, "tool", tool)
+
+    async def message_steered(self, chat, message_id, row_id=None):
+        """A queued message was picked up by the running turn and persisted as steered."""
+        session = await self._streaming_session(chat) or await self._session(chat)
+        if session is None:
+            return
+        mid = str(message_id or "")
+        if session in self.queued and mid:
+            remaining = [item for item in self.queued[session] if item["id"] != mid]
+            if remaining:
+                self.queued[session] = remaining
+            else:
+                self.queued.pop(session, None)
+        payload = {"id": mid}
+        if row_id is not None:
+            payload["row_id"] = row_id
+        await self._event(session, "message.steered", payload)
+
+    async def sync_turns(self, turns):
+        """Restore running turns, live tools, and queued messages after a gateway reconnect or portal restart."""
+        for turn in turns or ():
+            session = str(turn.get("session") or "")
+            if not session:
+                continue
+            chat = turn.get("chat")
+            if chat:
+                self._turn_sessions[str(chat)] = (session, time.monotonic() + TURN_SESSION_TTL)
+            self.running.add(session)
+            progress = self.progress.setdefault(session, {"messages": {}, "tools": {}})
+            tools = progress["tools"]
+            for item in turn.get("tools") or ():
+                call_id = str(item.get("callId") or item.get("id") or "")
+                key = call_id or f"#{len(tools)}"
+                tools[key] = {
+                    "id": call_id,
+                    "name": str(item.get("name") or "tool"),
+                    "context": str(item.get("context") or ""),
+                    "state": str(item.get("state") or "running"),
+                }
+            queued = [
+                {"id": str(q.get("id") or ""), "text": str(q.get("text") or ""), "timestamp": float(q.get("timestamp") or time.time())}
+                for q in (turn.get("queued") or ())
+                if q.get("id")
+            ]
+            if queued:
+                self.queued[session] = queued
+            else:
+                self.queued.pop(session, None)
+            if not any(r["session"] == session for r in self.requests.values()):
+                await self._set_status(session, WORKING)
+            await self._event(session, "turn.synced", {"running": True, "live": _progress_view(progress), "queued": list(self.queued.get(session, ()))})
 
     async def outgoing(self, chat, message_id, text):
         """A message the gateway sent or edited. Inside a turn it shows live until the reply is saved;

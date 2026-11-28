@@ -47,6 +47,7 @@ export type AppendMessageInput = {
   reasoning?: string | null;
   reasoningSignature?: string | null;
   promptImages?: string | null;
+  displayKind?: string | null;
   active?: boolean;
 };
 
@@ -287,6 +288,7 @@ export class SessionStore {
           reasoning: input.reasoning ?? null,
           reasoning_signature: input.reasoningSignature ?? null,
           prompt_images: input.promptImages ?? null,
+          display_kind: input.displayKind ?? null,
           compacted: 0,
           active: input.active === false ? 0 : 1,
           observed: 0,

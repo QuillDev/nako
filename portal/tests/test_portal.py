@@ -868,3 +868,69 @@ async def test_an_archived_chat_doesnt_ping_when_its_turn_ends_or_it_gets_a_post
     await world.hermes.post(sid, "background job finished")
     await asyncio.sleep(0.05)
     assert world.alerts == []
+
+
+async def test_mid_turn_messages_report_queued_survive_reload_and_resync_active_turns(world):
+    sid = world.hermes.add_session("20261024_091111_ababab", "Long turn")
+    chat = world.hermes.sessions[sid]["chat"]
+    await world.sign_up()
+
+    active = False
+
+    async def bun_inbound(c, text, files, client_id=None):
+        nonlocal active
+        if active:
+            return {"delivery": "queued", "id": client_id or "q1", "text": text, "timestamp": 1_700_000_050.0}
+        active = True
+        row = world.hermes._row(sid, "user", text)
+        asyncio.get_running_loop().create_task(world.hub.turn_started(c))
+        return {"delivery": "started", "id": client_id or "s1", "row_id": row["row_id"], "timestamp": row["timestamp"]}
+
+    world.hermes.inbound = bun_inbound
+    ws = await world.http.ws_connect(world.url("/ws"), headers={"Origin": ORIGIN})
+    await ws.send_json({"watch": sid})
+    await asyncio.sleep(0.05)
+
+    first = await world.http.post(world.url(f"/api/sessions/{sid}/messages"), data={"text": "run checks", "id": "m1"}, headers={"Origin": ORIGIN})
+    assert first.status == 200
+    assert (await first.json())["status"] == "started"
+    await next_message(ws, lambda m: m.get("type") == "message.start")
+
+    second = await world.http.post(world.url(f"/api/sessions/{sid}/messages"), data={"text": "then merge", "id": "m2"}, headers={"Origin": ORIGIN})
+    assert second.status == 200
+    assert (await second.json()) == {"status": "queued", "id": "m2", "timestamp": 1_700_000_050.0}
+    queued_ev = await next_message(ws, lambda m: m.get("type") == "message.queued")
+    assert queued_ev["payload"] == {"id": "m2", "text": "then merge", "timestamp": 1_700_000_050.0}
+
+    # Reloading the chat still shows the running turn and the queued message.
+    opened = await (await world.http.get(world.url(f"/api/sessions/{sid}"))).json()
+    assert opened["running"] is True
+    assert opened["queued"] == [{"id": "m2", "text": "then merge", "timestamp": 1_700_000_050.0}]
+
+    # Once the agent picks up the queued message, it clears from queued and notifies open views.
+    await world.hub.message_steered(chat, "m2", 99)
+    steered_ev = await next_message(ws, lambda m: m.get("type") == "message.steered")
+    assert steered_ev["payload"] == {"id": "m2", "row_id": 99}
+    opened = await (await world.http.get(world.url(f"/api/sessions/{sid}"))).json()
+    assert opened["queued"] == []
+
+    # After a portal restart wipes hub memory, sync_turns restores running state, tools, and queued messages.
+    world.hub.running.clear()
+    world.hub.progress.clear()
+    world.hub.queued.clear()
+    await world.hub.sync_turns([{
+        "session": sid,
+        "chat": chat,
+        "tools": [{"callId": "t1", "name": "terminal", "context": "sleep 480", "state": "running"}],
+        "queued": [{"id": "m3", "text": "one more", "timestamp": 1_700_000_090.0}],
+    }])
+    synced_ev = await next_message(ws, lambda m: m.get("type") == "turn.synced")
+    assert synced_ev["payload"]["running"] is True
+    assert synced_ev["payload"]["live"]["tools"] == [{"id": "t1", "name": "terminal", "context": "sleep 480", "state": "running"}]
+    assert synced_ev["payload"]["queued"] == [{"id": "m3", "text": "one more", "timestamp": 1_700_000_090.0}]
+
+    opened = await (await world.http.get(world.url(f"/api/sessions/{sid}"))).json()
+    assert opened["running"] is True
+    assert opened["live"]["tools"] == [{"id": "t1", "name": "terminal", "context": "sleep 480", "state": "running"}]
+    assert opened["queued"] == [{"id": "m3", "text": "one more", "timestamp": 1_700_000_090.0}]
+    await ws.close()

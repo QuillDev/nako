@@ -182,6 +182,7 @@ const SQLITE_SCHEMA_STATEMENTS = [
     reasoning TEXT,
     reasoning_signature TEXT,
     prompt_images TEXT,
+    display_kind TEXT,
     compacted INTEGER NOT NULL DEFAULT 0,
     active INTEGER NOT NULL DEFAULT 1,
     observed INTEGER NOT NULL DEFAULT 0
@@ -306,6 +307,7 @@ const POSTGRES_SCHEMA_STATEMENTS = [
     reasoning TEXT,
     reasoning_signature TEXT,
     prompt_images TEXT,
+    display_kind TEXT,
     compacted INTEGER NOT NULL DEFAULT 0,
     active INTEGER NOT NULL DEFAULT 1,
     observed INTEGER NOT NULL DEFAULT 0
@@ -380,6 +382,7 @@ const SQLITE_MIGRATIONS: Array<{ table: string; column: string; ddl: string }> =
   { table: "messages", column: "observed", ddl: "ALTER TABLE messages ADD COLUMN observed INTEGER NOT NULL DEFAULT 0" },
   { table: "messages", column: "reasoning_signature", ddl: "ALTER TABLE messages ADD COLUMN reasoning_signature TEXT" },
   { table: "messages", column: "prompt_images", ddl: "ALTER TABLE messages ADD COLUMN prompt_images TEXT" },
+  { table: "messages", column: "display_kind", ddl: "ALTER TABLE messages ADD COLUMN display_kind TEXT" },
 ];
 
 const POSTGRES_MIGRATIONS = [
@@ -389,6 +392,7 @@ const POSTGRES_MIGRATIONS = [
   "ALTER TABLE messages ADD COLUMN IF NOT EXISTS observed INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE messages ADD COLUMN IF NOT EXISTS reasoning_signature TEXT",
   "ALTER TABLE messages ADD COLUMN IF NOT EXISTS prompt_images TEXT",
+  "ALTER TABLE messages ADD COLUMN IF NOT EXISTS display_kind TEXT",
 ];
 
 export async function openDatabase(target: string): Promise<AppDatabase> {

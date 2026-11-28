@@ -205,6 +205,12 @@ describe("runAgentTurn: tools, steering, cancellation", () => {
       { role: "user", content: "only nonstop please" },
     ]);
     expect(model.requests[2]!.messages.at(-1)).toEqual({ role: "user", content: "and a hotel" });
+    const rows = await store.getMessages(sessionId);
+    expect(rows.filter((r) => r.role === "user").map((r) => [r.content, r.display_kind ?? null])).toEqual([
+      ["find flights", null],
+      ["only nonstop please", "steer"],
+      ["and a hotel", "steer"],
+    ]);
   });
 
   test("an abort mid-stream stops the turn and keeps the text that already streamed", async () => {

@@ -397,7 +397,7 @@ class FakeGateway:
         self.sessions[sid] = {**self.elsewhere.pop(sid), "chat": chat, "profile": self.profile}
         return sid
 
-    async def inbound(self, chat, text, files):
+    async def inbound(self, chat, text, files, client_id=None):
         sid = self.session_of(chat)
         paths = []
         for upload in files:

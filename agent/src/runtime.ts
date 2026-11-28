@@ -25,6 +25,33 @@ export type ToolEvent = {
   state: "running" | "done" | "failed";
 };
 
+export type SteerEvent = {
+  id?: string;
+  text: string;
+  rowId?: number;
+};
+
+export type QueuedMessage = {
+  id: string;
+  text: string;
+  timestamp: number;
+};
+
+export type ActiveTurnSnapshot = {
+  session: string;
+  chat: string;
+  tools: ToolEvent[];
+  queued: QueuedMessage[];
+};
+
+export type InboundAccepted = {
+  delivery: "started" | "queued" | "stopped";
+  id: string;
+  timestamp: number;
+  rowId?: number;
+  text?: string;
+};
+
 /** An approval or a question a turn needs answered: the portal's `ask` request shape. */
 export type AskRequest = {
   method: "approval" | "clarify" | "secret";
@@ -57,6 +84,7 @@ export type TurnCallbacks = {
   /** The reply so far (the whole text, not a delta). */
   text: (text: string) => void;
   tool: (event: ToolEvent) => void;
+  steer?: (event: SteerEvent) => void;
   ask: (request: AskRequest, signal?: AbortSignal) => Promise<unknown>;
 };
 
@@ -132,6 +160,7 @@ export type InboundMessage = {
   platform: string;
   chatId: string;
   text: string;
+  id?: string;
   files?: InboundFile[];
   profile?: string;
   title?: string;
@@ -178,8 +207,18 @@ export type TurnSink = {
   started?: (session: SessionRow) => void | Promise<void>;
   text?: (text: string) => void | Promise<void>;
   tool?: (session: SessionRow, event: ToolEvent) => void | Promise<void>;
+  steered?: (session: SessionRow, event: SteerEvent) => void | Promise<void>;
   ask?: (session: SessionRow, request: AskRequest & { id: string }) => void | Promise<void>;
   finished?: (session: SessionRow, result: TurnOutput) => void | Promise<void>;
+};
+
+type ActiveTurn = {
+  controller: AbortController;
+  steering: SteeringQueue;
+  platform: string;
+  chatId: string;
+  tools: Map<string, ToolEvent>;
+  queued: QueuedMessage[];
 };
 
 type PendingAsk = { resolve: (value: unknown) => void; reject: (error: Error) => void };
@@ -207,7 +246,7 @@ export class NakoRuntime {
   readonly #openingChats = new Map<string, Promise<SessionRow>>();
   readonly #queues = new Map<string, Promise<unknown>>();
   readonly #asks = new Map<string, PendingAsk>();
-  readonly #turns = new Map<string, { controller: AbortController; steering: SteeringQueue }>();
+  readonly #turns = new Map<string, ActiveTurn>();
   #draining = false;
   #build: string | undefined;
 
@@ -303,8 +342,23 @@ export class NakoRuntime {
     return row ? this.store.getSession(row.id) : null;
   }
 
-  /** Runs one message through the agent, one turn at a time per session. */
-  async handleInbound(message: InboundMessage, sink: TurnSink = {}): Promise<TurnOutput> {
+  /** Active portal turns with their live tools and queued steering messages, for reconnect sync. */
+  activePortalTurns(): ActiveTurnSnapshot[] {
+    const out: ActiveTurnSnapshot[] = [];
+    for (const [session, entry] of this.#turns) {
+      if (entry.platform !== "portal") continue;
+      out.push({
+        session,
+        chat: entry.chatId,
+        tools: [...entry.tools.values()],
+        queued: entry.queued.map((item) => ({ id: item.id, text: item.text, timestamp: item.timestamp })),
+      });
+    }
+    return out;
+  }
+
+  /** Accepts one inbound message, reports whether it started a turn or queued into one, and returns the turn promise. */
+  async acceptInbound(message: InboundMessage, sink: TurnSink = {}): Promise<{ accepted: InboundAccepted; done: Promise<TurnOutput> }> {
     const profile = message.profile ?? this.#profile;
     const session = await this.ensureChat(message.platform, message.chatId, {
       profile,
@@ -316,24 +370,61 @@ export class NakoRuntime {
     if (message.text.trim() === "/stop") {
       // Stops the running turn; it finishes as cancelled and tells its own sink.
       this.#turns.get(session.id)?.controller.abort();
-      return { text: "", outcome: "cancelled" };
+      return {
+        accepted: { delivery: "stopped", id: message.id ?? "", timestamp: Date.now() / 1000 },
+        done: Promise.resolve({ text: "", outcome: "cancelled" }),
+      };
     }
     const active = this.#turns.get(session.id);
     if (active) {
       const profileHome = this.profileHome(profile);
       const attachments = (message.files ?? []).map((file) => ({ file, path: this.#saveAttachment(profileHome, file) }));
       const steered = attachmentMessage(message.text, attachments);
-      active.steering.push(steered.content, steered.promptImages);
-      return { text: "", outcome: "success", persisted: true };
+      const id = message.id || randomUUID();
+      const timestamp = Date.now() / 1000;
+      if (steered.content.trim()) {
+        active.queued.push({ id, text: steered.content, timestamp });
+        active.steering.push(steered.content, steered.promptImages, id, timestamp);
+      }
+      return {
+        accepted: { delivery: "queued", id, timestamp, text: steered.content },
+        done: Promise.resolve({ text: "", outcome: "success", persisted: true }),
+      };
     }
-    return this.#enqueue(session.id, async () => {
-      const trace = new TurnTrace();
-      return runTraced(trace, async () => {
-        const attachments = await span("save user message", () => this.#saveUserMessage(session.id, profile, message));
-        return this.#tracedTurn(trace, { sessionId: session.id, profile, source: message.platform }, () =>
-          this.#runTurn(session.id, profile, message, sink, { text: message.text, attachments }));
-      });
-    });
+    const entry: ActiveTurn = {
+      controller: new AbortController(),
+      steering: new SteeringQueue(),
+      platform: message.platform,
+      chatId: message.chatId,
+      tools: new Map(),
+      queued: [],
+    };
+    this.#turns.set(session.id, entry);
+    const trace = new TurnTrace();
+    let saved: { row: MessageRow; attachments: string[] };
+    try {
+      saved = await runTraced(trace, () => span("save user message", () => this.#saveUserMessage(session.id, profile, message)));
+    } catch (error) {
+      if (this.#turns.get(session.id) === entry) this.#turns.delete(session.id);
+      throw error;
+    }
+    const done = this.#enqueue(session.id, () =>
+      runTraced(trace, () =>
+        this.#tracedTurn(trace, { sessionId: session.id, profile, source: message.platform }, () =>
+          this.#runTurn(session.id, profile, message, sink, { text: message.text, attachments: saved.attachments }, entry),
+        ),
+      ),
+    );
+    return {
+      accepted: { delivery: "started", id: message.id || String(saved.row.id), rowId: saved.row.id, timestamp: saved.row.timestamp },
+      done,
+    };
+  }
+
+  /** Runs one message through the agent, one turn at a time per session. */
+  async handleInbound(message: InboundMessage, sink: TurnSink = {}): Promise<TurnOutput> {
+    const { done } = await this.acceptInbound(message, sink);
+    return done;
   }
 
   /** Runs work for one session after whatever that session is already running. */
@@ -389,11 +480,11 @@ export class NakoRuntime {
     }
   }
 
-  async #saveUserMessage(sessionId: string, profile: string, message: InboundMessage): Promise<string[]> {
+  async #saveUserMessage(sessionId: string, profile: string, message: InboundMessage): Promise<{ row: MessageRow; attachments: string[] }> {
     const profileHome = this.profileHome(profile);
     const saved = (message.files ?? []).map((file) => ({ file, path: this.#saveAttachment(profileHome, file) }));
-    await this.store.appendMessage({ sessionId, role: "user", ...attachmentMessage(message.text, saved) });
-    return saved.map((a) => a.path);
+    const row = await this.store.appendMessage({ sessionId, role: "user", ...attachmentMessage(message.text, saved) });
+    return { row, attachments: saved.map((a) => a.path) };
   }
 
   async #savePaused(sessionId: string, profile: string, settings: TurnSettings): Promise<void> {
@@ -408,22 +499,45 @@ export class NakoRuntime {
     settings: TurnSettings,
     sink: TurnSink,
     input: { text: string; attachments: string[] },
+    existing?: ActiveTurn,
   ): Promise<TurnOutput> {
-    const session = (await span("load session", () => this.store.getSession(sessionId)))!;
-    const lease = this.acquireGateway?.(session);
     try {
-      const history = lease ? [] : await span("load session", () => this.store.getMessages(sessionId, { activeOnly: true }));
-      return await this.#executeTurn(session, history, profile, settings, sink, input, lease?.runTurn ?? this.facade.runTurn.bind(this.facade));
-    } finally { lease?.release(); }
+      const session = (await span("load session", () => this.store.getSession(sessionId)))!;
+      const lease = this.acquireGateway?.(session);
+      try {
+        const history = lease ? [] : await span("load session", () => this.store.getMessages(sessionId, { activeOnly: true }));
+        return await this.#executeTurn(
+          session,
+          history,
+          profile,
+          settings,
+          sink,
+          input,
+          lease?.runTurn ?? this.facade.runTurn.bind(this.facade),
+          existing,
+        );
+      } finally { lease?.release(); }
+    } catch (error) {
+      if (existing && this.#turns.get(sessionId) === existing) this.#turns.delete(sessionId);
+      throw error;
+    }
   }
 
   async #executeTurn(session: SessionRow, history: MessageRow[], profile: string, settings: TurnSettings,
-    sink: TurnSink, input: { text: string; attachments: string[] }, execute: AgentRuntimeFacade["runTurn"]): Promise<TurnOutput> {
+    sink: TurnSink, input: { text: string; attachments: string[] }, execute: AgentRuntimeFacade["runTurn"],
+    existing?: ActiveTurn): Promise<TurnOutput> {
     const sessionId = session.id;
     const profileHome = this.profileHome(profile);
-    const controller = new AbortController();
-    const steering = new SteeringQueue();
-    this.#turns.set(sessionId, { controller, steering });
+    const entry: ActiveTurn = existing ?? {
+      controller: new AbortController(),
+      steering: new SteeringQueue(),
+      platform: settings.platform,
+      chatId: settings.chatId,
+      tools: new Map(),
+      queued: [],
+    };
+    const { controller, steering } = entry;
+    this.#turns.set(sessionId, entry);
     let streamed = "";
     let output: TurnOutput;
     try {
@@ -451,7 +565,17 @@ export class NakoRuntime {
             streamed = text;
             void sink.text?.(text);
           },
-          tool: (event) => void sink.tool?.(session, event),
+          tool: (event) => {
+            entry.tools.set(event.callId, event);
+            void sink.tool?.(session, event);
+          },
+          steer: (event) => {
+            const at = event.id
+              ? entry.queued.findIndex((item) => item.id === event.id)
+              : entry.queued.findIndex((item) => item.text === event.text);
+            if (at >= 0) entry.queued.splice(at, 1);
+            void sink.steered?.(session, event);
+          },
           ask: (request, signal = controller.signal) => this.#ask(session, request, sink, signal),
         },
       );
@@ -459,7 +583,7 @@ export class NakoRuntime {
       const failed = `The turn failed: ${error instanceof Error ? error.message : String(error)}`;
       output = { text: controller.signal.aborted ? "" : failed, outcome: "failure" };
     } finally {
-      this.#turns.delete(sessionId);
+      if (this.#turns.get(sessionId) === entry) this.#turns.delete(sessionId);
     }
     if (controller.signal.reason instanceof RestartInterrupt) output = { text: "", outcome: "cancelled", persisted: true, paused: true };
     else if (controller.signal.aborted) output = { ...output, outcome: "cancelled" };

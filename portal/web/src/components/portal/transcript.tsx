@@ -1,5 +1,5 @@
-import { CheckIcon, CopyIcon, CornerDownLeftIcon, FileIcon, ForwardIcon, ImageOffIcon, LoaderIcon, XIcon } from "lucide-react"
-import { createContext, memo, type ReactNode, useContext, useEffect, useMemo, useRef, useState } from "react"
+import { AlertCircleIcon, CheckIcon, ClockIcon, CopyIcon, CornerDownLeftIcon, FileIcon, ForwardIcon, ImageOffIcon, LoaderCircleIcon, LoaderIcon, XIcon } from "lucide-react"
+import { createContext, memo, type MouseEvent, type ReactNode, useContext, useEffect, useMemo, useRef, useState } from "react"
 import { useStickToBottomContext } from "use-stick-to-bottom"
 import { ChainOfThought, ChainOfThoughtContent, ChainOfThoughtHeader, ChainOfThoughtStep } from "@/components/ai-elements/chain-of-thought"
 import { Message, MessageContent, MessageResponse } from "@/components/ai-elements/message"
@@ -15,7 +15,7 @@ import { copyReplyText, isHtml, isImage, splitReply, splitUserTurn } from "@/lib
 import { type ReplyPart, splitSecrets } from "@/lib/secrets"
 import { CHAT_HREF, linkSessionRefs, useChatTitle } from "@/lib/session-refs"
 import { dayLabel, dayOf, fullTime, timeOf } from "@/lib/times"
-import type { HistoryMessage, Live, Sender } from "@/lib/types"
+import type { HistoryMessage, Live, MessageDelivery, Sender } from "@/lib/types"
 
 import { HtmlThumb, HtmlViewer } from "./html-viewer"
 import { ImageViewer } from "./image-viewer"
@@ -248,13 +248,14 @@ const sessionFile = (session: string, path: string): Item => ({ url: fileUrl(ses
 
 // The time under a message; hovering (or tapping, on a phone) shows the day too, beside it so
 // it covers no text. Shares the single TooltipProvider mounted by Transcript.
-function Stamp({ at, children }: { at: number; children?: ReactNode }) {
+function Stamp({ at, children, state }: { at: number; children?: ReactNode; state?: string }) {
   const [open, setOpen] = useState(false)
   return (
     <Tooltip onOpenChange={setOpen} open={open}>
       <TooltipTrigger asChild>
         <button
           className="flex w-fit items-center gap-1 text-muted-foreground text-xs group-[.is-user]:ml-auto"
+          data-message-state={state}
           onClick={e => {
             e.preventDefault()
             setOpen(o => !o)
@@ -276,33 +277,106 @@ const Day = memo(function Day({ at }: { at: number }) {
   )
 })
 
-const User = memo(function User({ session, text, at, images, steered }: { session: string; text: string; at?: number; images?: string[]; steered?: boolean }) {
+function UserStamp({ at, steered, delivery, onRetry }: { at?: number; steered?: boolean; delivery?: MessageDelivery; onRetry?: () => void }) {
+  if (delivery === "sending") {
+    return (
+      <p className="ml-auto flex items-center gap-1 text-muted-foreground text-xs" data-message-state="sending">
+        <LoaderCircleIcon aria-hidden className="size-3 animate-spin" />
+        sending
+      </p>
+    )
+  }
+  if (delivery === "failed") {
+    return (
+      <button
+        className="ml-auto flex cursor-pointer items-center gap-1 text-destructive text-xs"
+        data-message-state="failed"
+        onClick={onRetry}
+        type="button"
+      >
+        <AlertCircleIcon aria-hidden className="size-3" />
+        <span>didn&apos;t send</span>
+        <span className="text-muted-foreground">· tap to resend</span>
+      </button>
+    )
+  }
+  if (delivery === "queued") {
+    if (at !== undefined) {
+      return (
+        <Stamp at={at} state="queued">
+          <ClockIcon aria-hidden className="size-3" />
+          <span>queued</span>
+          <span aria-hidden>·</span>
+        </Stamp>
+      )
+    }
+    return (
+      <p className="ml-auto flex items-center gap-1 text-muted-foreground text-xs" data-message-state="queued">
+        <ClockIcon aria-hidden className="size-3" />
+        queued
+      </p>
+    )
+  }
+  if (at !== undefined) {
+    return (
+      <Stamp at={at}>
+        {steered && (
+          <>
+            <CornerDownLeftIcon aria-hidden className="size-3" />
+            <span>steered</span>
+            <span aria-hidden>·</span>
+          </>
+        )}
+      </Stamp>
+    )
+  }
+  if (!steered) return null
+  return (
+    <p className="text-muted-foreground ml-auto flex items-center gap-1 text-xs">
+      <CornerDownLeftIcon aria-hidden className="size-3" />
+      steered
+    </p>
+  )
+}
+
+const User = memo(function User({
+  session,
+  text,
+  at,
+  images,
+  steered,
+  delivery,
+  onRetry,
+}: {
+  session: string
+  text: string
+  at?: number
+  images?: string[]
+  steered?: boolean
+  delivery?: MessageDelivery
+  onRetry?: () => void
+}) {
   const compact = useContext(Compact)
   const turn = splitUserTurn(text)
   const shown = [...(images || []).map(url => ({ url, name: "image", path: "image.png" })), ...turn.images.map(path => sessionFile(session, path))]
+  const dimmed = delivery === "sending" || delivery === "queued"
+  const failed = delivery === "failed"
+  const contentClass = [
+    compact ? "whitespace-pre-wrap text-[13px] group-[.is-user]:px-3 group-[.is-user]:py-2" : "whitespace-pre-wrap",
+    dimmed ? "opacity-60" : "",
+    failed ? "ring-1 ring-inset ring-destructive/45 cursor-pointer" : "",
+  ].filter(Boolean).join(" ")
+  const retryOnBubble = failed && onRetry ? (e: MouseEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest("button, a")) return
+    onRetry()
+  } : undefined
   return (
     <Message className={compact ? "gap-1" : undefined} from="user">
-      <MessageContent className={compact ? "whitespace-pre-wrap text-[13px] group-[.is-user]:px-3 group-[.is-user]:py-2" : "whitespace-pre-wrap"} data-find-text>
+      <MessageContent className={contentClass} data-find-text onClick={retryOnBubble}>
         <Files urls={shown} />
         {turn.body}
       </MessageContent>
-      {at !== undefined ? (
-        <Stamp at={at}>
-          {steered && (
-            <>
-              <CornerDownLeftIcon aria-hidden className="size-3" />
-              steered ·
-            </>
-          )}
-        </Stamp>
-      ) : (
-        steered && (
-          <p className="text-muted-foreground ml-auto flex items-center gap-1 text-xs">
-            <CornerDownLeftIcon aria-hidden className="size-3" />
-            steered
-          </p>
-        )
-      )}
+      <UserStamp at={at} delivery={delivery} onRetry={onRetry} steered={steered} />
     </Message>
   )
 })
@@ -461,21 +535,66 @@ const LiveTail = memo(function LiveTail({
   )
 })
 
+const PendingTail = memo(function PendingTail({
+  session,
+  pending,
+  onRetry,
+}: {
+  session: string
+  pending?: HistoryMessage[]
+  onRetry?: (clientId: string) => void
+}) {
+  if (!pending?.length) return null
+  return (
+    <>
+      {pending.map((m, i) => {
+        if (m.role !== "user") return null
+        const id = m.client_id ?? String(m.row_id ?? i)
+        return (
+          <User
+            at={m.timestamp}
+            delivery={m.delivery}
+            images={m.images}
+            key={`pending:${id}`}
+            onRetry={m.delivery === "failed" && onRetry ? () => onRetry(id) : undefined}
+            session={session}
+            steered={m.steered}
+            text={m.text}
+          />
+        )
+      })}
+    </>
+  )
+})
+
 export const Transcript = memo(function Transcript({
   session,
   messages,
+  pending,
   live,
   running,
   notes,
   quiet = false,
   compact = false,
-}: { session: string; messages: HistoryMessage[]; live: Live | null; running: boolean; notes?: Note[]; quiet?: boolean; compact?: boolean }) {
+  onRetry,
+}: {
+  session: string
+  messages: HistoryMessage[]
+  pending?: HistoryMessage[]
+  live: Live | null
+  running: boolean
+  notes?: Note[]
+  quiet?: boolean
+  compact?: boolean
+  onRetry?: (clientId: string) => void
+}) {
   return (
     <Compact.Provider value={compact}>
       <TooltipProvider delayDuration={300}>
         <StopScrollProvider>
           <HistoryBlocks messages={messages} notes={notes} quiet={quiet} session={session} />
           <LiveTail live={live} messages={messages} quiet={quiet} running={running} session={session} />
+          <PendingTail onRetry={onRetry} pending={pending} session={session} />
         </StopScrollProvider>
       </TooltipProvider>
     </Compact.Provider>

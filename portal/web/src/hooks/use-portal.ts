@@ -5,11 +5,12 @@ import type { ModelSelection } from "@/components/portal/model-picker"
 import { d } from "@/lib/decode"
 import { api, dataUrlToFile, sessionPath, whenOriginMoved, whenSignedOut } from "@/lib/api"
 import { desktopApp } from "@/lib/desktop-window"
+import { id as makeId } from "@/lib/id"
 import { reloadMcp } from "@/lib/mcp"
 import { reloadProviders } from "@/lib/providers"
 import { reloadPrs } from "@/lib/prs"
 import { reloadSecrets } from "@/lib/secrets"
-import { cachedLive, caughtUp, isCurrentRequest, reconcileSession, sentMessage } from "@/lib/portal-state"
+import { cachedLive, caughtUp, isCurrentRequest, type OutboxItem, pruneOutbox, reconcileSession, removeQueued, upsertQueued } from "@/lib/portal-state"
 import { rememberTitles } from "@/lib/session-refs"
 import { type Backends, ChatGroup, type Command, type CommandNote, type Frame, type GroupColor, type Live, type Me, type OpenSession, type Outside, type SessionRow } from "@/lib/types"
 
@@ -108,6 +109,14 @@ export function usePortal() {
   const [error, setError] = useState("")
   const [commands, setCommands] = useState<Command[]>([])
   const [notes, setNotes] = useState<CommandNote[]>([])
+  const [outbox, setOutboxState] = useState<OutboxItem[]>([])
+  const outboxRef = useRef<OutboxItem[]>([])
+  const updateOutbox = useCallback((update: (items: OutboxItem[]) => OutboxItem[]) => {
+    const next = update(outboxRef.current)
+    outboxRef.current = next
+    setOutboxState(next)
+  }, [])
+  const pendingFilesRef = useRef(new Map<string, Attachment[]>())
   // Nako's line about the open chat's last finished turn.
   const [signOff, setSignOff] = useState<{ session: string; text: string } | null>(null)
   // Sessions from other ways in (Slack, cron...): which ways there are and which run now.
@@ -181,6 +190,12 @@ export function usePortal() {
       const opened = await (since ? api<OpenSession>(sessionPath(session) + since) : read(session))
       if (!valid()) return
       setCurrent(c => c?.session === session && valid() ? { ...reconcileSession(c, opened), loadError: undefined } : c)
+      updateOutbox(items => {
+        const own = items.filter(i => i.session === session)
+        if (!own.length) return items
+        const kept = new Set(pruneOutbox(own, opened.messages, opened.queued).map(i => i.id))
+        return items.filter(i => i.session !== session || kept.has(i.id))
+      })
       setLive(l => opened.running ? caughtUp(l, opened.live, startedLive) : null)
       // Opening a chat marks it seen on the server too (the notifications chat's posts, any chat's ended turn).
       setSessions(rows => (rows.some(r => r.id === session && (r.unread || r.finished)) ? rows.map(r => (r.id === session ? { ...r, unread: false, finished: false } : r)) : rows))
@@ -190,7 +205,7 @@ export function usePortal() {
         else setError((e as Error).message)
       }
     }
-  }, [read, setLive])
+  }, [read, setLive, updateOutbox])
 
   const loadOlder = useCallback(async () => {
     const open = currentRef.current
@@ -305,9 +320,49 @@ export function usePortal() {
           })
           break
         }
+        case "message.queued": {
+          const item = { id: String(p.id || ""), text: String(p.text || ""), timestamp: Number(p.timestamp || Date.now() / 1000) }
+          if (!item.id) break
+          generation.current.turn += 1
+          const existing = outboxRef.current.find(i => i.id === item.id)
+          updateOutbox(items => items.filter(i => i.id !== item.id))
+          pendingFilesRef.current.delete(item.id)
+          setCurrent(c => c && { ...c, running: true, queued: upsertQueued(c.queued, existing?.images.length ? { ...item, images: existing.images } : item) })
+          break
+        }
+        case "message.steered": {
+          const mid = String(p.id || "")
+          const rowId = typeof p.row_id === "number" ? p.row_id : undefined
+          setCurrent(c => {
+            if (!c) return c
+            const promoted = c.queued?.find(q => q.id === mid)
+            const nextQueued = removeQueued(c.queued, mid)
+            const messages =
+              promoted && !(rowId !== undefined && c.messages.some(m => m.role === "user" && m.row_id === rowId))
+                ? [...c.messages, { role: "user" as const, text: promoted.text, row_id: rowId ?? `steered-${mid}`, timestamp: promoted.timestamp, images: promoted.images, steered: true }]
+                : c.messages
+            return { ...c, queued: nextQueued, messages }
+          })
+          refresh(open.session)
+          break
+        }
+        case "turn.synced": {
+          generation.current.turn += 1
+          const syncedQueued = Array.isArray(p.queued)
+            ? p.queued.flatMap(q =>
+                q && typeof q === "object" && "id" in q
+                  ? [{ id: String((q as Record<string, unknown>).id || ""), text: String((q as Record<string, unknown>).text || ""), timestamp: Number((q as Record<string, unknown>).timestamp || Date.now() / 1000) }]
+                  : [],
+              )
+            : []
+          const syncedLive = p.live && typeof p.live === "object" ? (p.live as Live) : undefined
+          setCurrent(c => c && { ...c, running: true, queued: syncedQueued })
+          setLive(l => caughtUp(l, syncedLive, l) ?? emptyLive())
+          break
+        }
         case "message.complete":
           generation.current.turn += 1
-          setCurrent(c => c && { ...c, running: false })
+          setCurrent(c => c && { ...c, running: false, queued: [] })
           refresh(open.session)
           break
         case "signoff":
@@ -321,7 +376,7 @@ export function usePortal() {
           break
       }
     },
-    [applyBackend, loadSessions, refresh, setLive],
+    [applyBackend, loadSessions, refresh, setLive, updateOutbox],
   )
 
   const onFrameRef = useRef(onFrame)
@@ -461,41 +516,87 @@ export function usePortal() {
     }
   }, [watchedSession, watchedRunning, refresh])
 
+  const deliver = useCallback(
+    async (session: string, clientId: string, text: string, attachments: Attachment[], images: string[]) => {
+      const form = new FormData()
+      form.set("text", text)
+      form.set("id", clientId)
+      for (const a of attachments) {
+        const name = a.filename || "file"
+        form.append("file", dataUrlToFile(a.url, name, a.mediaType), name)
+      }
+      try {
+        const ack = await api<{ status?: string; id?: string; row_id?: number; timestamp?: number }>(sessionPath(session, "/messages"), { method: "POST", form })
+        generation.current.turn += 1
+        pendingFilesRef.current.delete(clientId)
+        if (ack.status === "queued") {
+          const item = { id: ack.id || clientId, text, timestamp: ack.timestamp ?? Date.now() / 1000, ...(images.length ? { images } : {}) }
+          updateOutbox(items => items.filter(i => i.id !== clientId))
+          setCurrent(c => (c?.session === session ? { ...c, running: true, queued: upsertQueued(c.queued, item) } : c))
+        } else {
+          updateOutbox(items =>
+            items.map(i => (i.id === clientId ? { ...i, delivery: "sent", row_id: ack.row_id, timestamp: ack.timestamp ?? i.timestamp } : i)),
+          )
+          setCurrent(c => (c?.session === session ? { ...c, running: true } : c))
+          if (currentRef.current?.session === session) setLive(l => l || emptyLive())
+        }
+      } catch {
+        updateOutbox(items => items.map(i => (i.id === clientId ? { ...i, delivery: "failed" } : i)))
+      }
+    },
+    [setLive, updateOutbox],
+  )
+
   const send = useCallback(
     async (text: string, attachments: Attachment[], model?: ModelSelection) => {
+      for (const a of attachments) {
+        const name = a.filename || "file"
+        if (!a.url.startsWith("data:")) throw new Error(`Couldn't read ${name}. Please attach it again.`)
+      }
+      setError("")
+      const open = currentRef.current
+      if (open) {
+        const clientId = makeId()
+        const images = attachments.filter(a => a.mediaType.startsWith("image/") && a.url.startsWith("data:")).map(a => a.url)
+        if (attachments.length) pendingFilesRef.current.set(clientId, attachments)
+        updateOutbox(items => [...items, { id: clientId, session: open.session, text, images, timestamp: Date.now() / 1000, delivery: "sending" }])
+        void deliver(open.session, clientId, text, attachments, images)
+        return
+      }
       const form = new FormData()
       form.set("text", text)
       if (model) form.set("model", JSON.stringify(model))
       for (const a of attachments) {
         const name = a.filename || "file"
-        if (!a.url.startsWith("data:")) throw new Error(`Couldn't read ${name}. Please attach it again.`)
         form.append("file", dataUrlToFile(a.url, name, a.mediaType), name)
       }
-      setError("")
       try {
-        const open = currentRef.current
-        if (open) {
-          generation.current.turn += 1
-          await api(sessionPath(open.session, "/messages"), { method: "POST", form })
-          setCurrent(c => sentMessage(c, open.session, { role: "user", text, row_id: `pending-${Date.now()}`, timestamp: Date.now() / 1000, images: attachments.filter(a => a.mediaType.startsWith("image/") && a.url.startsWith("data:")).map(a => a.url) }))
-          if (currentRef.current?.session === open.session) setLive(l => l || emptyLive())
-        } else {
-          const created = d.object({ session: d.string(), confirmation: d.string().optional(), message: d.string().optional() }).parse(await api<unknown>("/api/sessions", { method: "POST", form }))
-          if (created.confirmation) {
-            if (!window.confirm(created.message)) throw new Error("Message not sent")
-            const selected = d.object({ confirmation: d.string().optional() }).parse(await api<unknown>(sessionPath(created.session, "/model"), { method: "POST", body: { ...model, confirm: created.confirmation } }))
-            if (selected.confirmation) throw new Error("Model selection changed. Pick it again before sending.")
-            await api(sessionPath(created.session, "/messages"), { method: "POST", form })
-          }
-          await loadSessions()
-          navigate(`#/c/${created.session}`)
+        const created = d.object({ session: d.string(), confirmation: d.string().optional(), message: d.string().optional() }).parse(await api<unknown>("/api/sessions", { method: "POST", form }))
+        if (created.confirmation) {
+          if (!window.confirm(created.message)) throw new Error("Message not sent")
+          const selected = d.object({ confirmation: d.string().optional() }).parse(await api<unknown>(sessionPath(created.session, "/model"), { method: "POST", body: { ...model, confirm: created.confirmation } }))
+          if (selected.confirmation) throw new Error("Model selection changed. Pick it again before sending.")
+          await api(sessionPath(created.session, "/messages"), { method: "POST", form })
         }
+        await loadSessions()
+        navigate(`#/c/${created.session}`)
       } catch (e) {
         setError((e as Error).message)
         throw e
       }
     },
-    [loadSessions, setLive],
+    [deliver, loadSessions, updateOutbox],
+  )
+
+  const resend = useCallback(
+    (session: string, clientId: string) => {
+      const item = outboxRef.current.find(i => i.session === session && i.id === clientId && i.delivery === "failed")
+      if (!item) return
+      const now = Date.now() / 1000
+      updateOutbox(items => items.map(i => (i.id === clientId ? { ...i, delivery: "sending", timestamp: now } : i)))
+      void deliver(session, clientId, item.text, pendingFilesRef.current.get(clientId) ?? [], item.images)
+    },
+    [deliver, updateOutbox],
   )
 
   const act = useCallback(
@@ -637,7 +738,7 @@ export function usePortal() {
     }
   }, [current, live])
 
-  return { me, setName, boot, refresh, sessions, sessionsState, outside, route, current, live, connected, agent, backend, linked, error, setError, send, stop, answer, rename, pin, archive, unarchive, setGroup, createGroup, updateGroup, deleteGroup, loadOlder, prefetch, commands, command, notes, signOff, machinesSeen }
+  return { me, setName, boot, refresh, sessions, sessionsState, outside, route, current, live, outbox, connected, agent, backend, linked, error, setError, send, resend, stop, answer, rename, pin, archive, unarchive, setGroup, createGroup, updateGroup, deleteGroup, loadOlder, prefetch, commands, command, notes, signOff, machinesSeen }
 }
 
 export type Portal = ReturnType<typeof usePortal>

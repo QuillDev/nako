@@ -1114,8 +1114,8 @@ class HermesBackend(_providers.ProviderBackend, _mcp.MCPBackend):
         self.owner[chat] = profile
         return session
 
-    async def inbound(self, chat, text, files):
-        return await self._inbound_event(chat, text, files)
+    async def inbound(self, chat, text, files, client_id=None):
+        return await self._inbound_event(chat, text, files, message_id=client_id)
 
     async def _inbound_event(self, chat, text, files, *, message_id=None):
         from gateway.platforms.base import cache_document_from_bytes, cache_image_from_bytes

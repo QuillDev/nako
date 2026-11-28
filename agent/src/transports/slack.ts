@@ -8,6 +8,8 @@ import { z } from "zod";
 import type { NakoRuntime, TurnSink } from "../runtime.ts";
 import { chunkText, extractMediaLines } from "./discord.ts";
 
+import { SLACK_NO_REPLY } from "./slack-silence.ts";
+
 const API = "https://slack.com/api";
 export const SLACK_LIMIT = 3900;
 const EDIT_EVERY_MS = 1500;
@@ -143,6 +145,7 @@ export class SlackTransport {
 
   /** Delivers text (cron, notifications) to `channel` or `channel:thread`, or the home channel. */
   async deliver(target: string | null, text: string, threadTs?: string | null): Promise<void> {
+    if (text.trim() === SLACK_NO_REPLY) return;
     const raw = target ?? this.#options.homeChannel;
     if (!raw) throw new Error("Set SLACK_HOME_CHANNEL to deliver there");
     const [channel, thread] = raw.split(":");
@@ -298,7 +301,7 @@ export class SlackTransport {
     };
     return {
       text: (text) => {
-        if (text.length > SLACK_LIMIT || Date.now() - lastEdit < EDIT_EVERY_MS) return;
+        if (SLACK_NO_REPLY.startsWith(text.trim()) || text.length > SLACK_LIMIT || Date.now() - lastEdit < EDIT_EVERY_MS) return;
         lastEdit = Date.now();
         void queue(async () => {
           if (ts) await this.update(channel, ts, text);
@@ -308,6 +311,10 @@ export class SlackTransport {
       finished: (_session, result) =>
         void queue(async () => {
           if (!result.text) return;
+          if (result.text.trim() === SLACK_NO_REPLY) {
+            if (ts) await this.#call("chat.delete", { channel, ts });
+            return;
+          }
           const [first, ...rest] = chunkText(result.text, SLACK_LIMIT);
           if (ts) await this.update(channel, ts, first!);
           else ts = await postReply(first!);

@@ -60,3 +60,29 @@ test("Slack replies in place, including threaded DMs, and ignores redelivery aft
     ]);
   } finally { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
 });
+
+test("Slack can stay silent without flashing a partial marker, but streams ordinary replies", async () => {
+  const root = mkdtempSync(join(tmpdir(), "nako-quiet-"));
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
+  const writes: Array<{ method: string; text: string }> = [];
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(req) {
+    writes.push({ method: new URL(req.url).pathname, text: (await req.json()).text });
+    return Response.json({ ok: true, ts: "2.0" });
+  } });
+  try {
+    const slack = new SlackTransport(runtime, { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
+    const session = await runtime.ensureChat("slack", "C1:1.0");
+    const quiet = slack.resumeSink("C1:1.0");
+    for (const text of [" \nN", " \nNO_RE", " \nNO_REPLY\n"]) await quiet.text?.(text);
+    await quiet.finished?.(session, { text: " \nNO_REPLY\n", outcome: "success" });
+    const reply = slack.resumeSink("C1:1.0");
+    await reply.text?.("NO_REPLY is");
+    await until(() => writes.some(w => w.text === "NO_REPLY is"));
+    await reply.finished?.(session, { text: "NO_REPLY is a marker", outcome: "success" });
+    await until(() => writes.some(w => w.text === "NO_REPLY is a marker"));
+    expect(writes).toEqual([
+      { method: "/chat.postMessage", text: "NO_REPLY is" },
+      { method: "/chat.update", text: "NO_REPLY is a marker" },
+    ]);
+  } finally { await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
+});

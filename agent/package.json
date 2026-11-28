@@ -1,6 +1,6 @@
 {
   "name": "nako-bun",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Nako stripped-down TypeScript/Bun agent runtime on Elysia, Kysely (SQLite + Postgres), and Zod.",
   "type": "module",
   "private": true,

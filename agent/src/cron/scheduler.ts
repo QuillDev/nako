@@ -16,6 +16,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { extname, isAbsolute, join } from "node:path";
 import { z } from "zod";
+import { slackSilenceHint } from "../transports/slack-silence.ts";
 import { loadProfileEnv } from "../config/index.ts";
 
 const FIELD_RANGES = [
@@ -548,6 +549,7 @@ export class CronScheduler {
     }
     sections.push(...extraBlocks.filter((b) => b.trim().length > 0));
     if (job.prompt?.trim()) sections.push(job.prompt.trim());
+    if (resolveDeliveryTargets(job, Object.keys(this.#deliverers)).some(t => t.platform === "slack")) sections.push(slackSilenceHint);
     return sections.join("\n\n");
   }
 

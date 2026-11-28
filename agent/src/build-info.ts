@@ -11,6 +11,20 @@ function git(root: string, ...args: string[]): string | null {
   return out.exitCode === 0 ? out.stdout.toString().trim() : null;
 }
 
+/** Read the selected next release, not the newest download (which might never be activated). */
+export function nextServiceRelease(): string | null {
+  if (!process.env.INVOCATION_ID || process.platform !== "linux") return null;
+  try {
+    const unit = readFileSync("/proc/self/cgroup", "utf8").trim().match(/\/([^/]+\.service)$/)?.[1];
+    if (!unit || !Bun.which("systemctl")) return null;
+    const result = Bun.spawnSync(["systemctl", "--user", "show", unit, "--property=ExecStart", "--value"], { timeout: 1000 });
+    const entry = result.stdout.toString().match(/\s(\/[^;\s]*?\/releases\/[^/\s]+)\/agent\/bin\/nako-bun\.ts(?:\s|;)/)?.[1];
+    if (result.exitCode !== 0 || !entry) return null;
+    const version = readFileSync(join(entry, "VERSION"), "utf8").trim();
+    return version || null;
+  } catch { return null; }
+}
+
 /** Installed releases carry their version beside agent/. Development checkouts also show the booted commit. */
 export function readBuildInfo(root = ROOT): BuildInfo {
   const releaseFile = join(root, "..", "VERSION");

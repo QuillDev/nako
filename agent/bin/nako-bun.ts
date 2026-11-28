@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { nextServiceRelease } from "../src/build-info.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -111,6 +112,11 @@ function ensureApiToken(root: string): string {
   const path = join(root, "api-token");
   if (!existsSync(path)) writeFileSync(path, `${randomBytes(24).toString("base64url")}\n`, { mode: 0o600 });
   return readFileSync(path, "utf8").trim();
+}
+
+function forceStop(runtime: NakoRuntime): void {
+  console.log("shutdown: stopping running tools now");
+  runtime.forceDrain();
 }
 
 async function serve(argv: string[]): Promise<void> {
@@ -287,12 +293,9 @@ async function serve(argv: string[]): Promise<void> {
   const drainMs = z.coerce.number().int().min(0).parse(env.NAKO_DRAIN_TIMEOUT_S ?? "1800") * 1000;
   let stopping = false;
   const shutdown = async () => {
-    if (stopping) {
-      console.log("shutdown: stopping running tools now");
-      runtime.forceDrain();
-      return;
-    }
+    if (stopping) return forceStop(runtime);
     stopping = true;
+    if (portal) portal.queueRelease(nextServiceRelease());
     for (const scheduler of schedulers.values()) scheduler.stop();
     console.log("shutdown: waiting for running turns to finish their tool calls");
     const { paused, forced } = await runtime.drain(drainMs);

@@ -210,6 +210,8 @@ export function usePortal() {
   const onFrame = useCallback(
     (frame: Frame) => {
       switch (frame.kind) {
+        case "agent.build":
+          return setAgent(frame.hermes)
         case "hub.connected":
           setConnected(true)
           setAgent(frame.hermes ?? null)

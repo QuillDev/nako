@@ -190,7 +190,7 @@ export function formatAgyPrompt(req: CompletionRequest): string {
       const calls = (msg.toolCalls ?? []).map(
         (c) => `${TOOL_OPEN}${JSON.stringify({ id: c.id, type: "function", function: { name: c.name, arguments: JSON.stringify(c.arguments) } })}${TOOL_CLOSE}`,
       );
-      transcript.push(`Assistant:\n${[text, ...calls].filter(Boolean).join("\n")}`);
+      transcript.push(`Assistant:\n${[calls.length ? text.split(/(?:^|\n)\s*Tool Result \(/, 1)[0] : text, ...calls].filter(Boolean).join("\n")}`);
     }
   }
   sections.push(`Conversation:\n${transcript.join("\n\n")}`, "Continue as the Assistant.");
@@ -210,11 +210,23 @@ function parseToolBlock(block: string, index: number): ToolCall | null {
 class ToolTagSplitter {
   #buffer = "";
   #calls = 0;
+  #finished = false;
 
   push(text: string): Array<StreamEvent> {
+    if (this.#finished) return [];
     this.#buffer += text;
     const out: StreamEvent[] = [];
     for (;;) {
+      // A turn may request several tools, but only the executor can speak after them.
+      if (this.#calls) {
+        this.#buffer = this.#buffer.trimStart();
+        if (TOOL_OPEN.startsWith(this.#buffer)) return out;
+        if (!this.#buffer.startsWith(TOOL_OPEN)) {
+          this.#finished = true;
+          this.#buffer = "";
+          return out;
+        }
+      }
       const open = this.#buffer.indexOf(TOOL_OPEN);
       if (open === -1) {
         let keep = 0;
@@ -247,7 +259,7 @@ class ToolTagSplitter {
   flush(): StreamEvent[] {
     const rest = this.#buffer;
     this.#buffer = "";
-    return rest ? [{ type: "text-delta", text: rest }] : [];
+    return rest && !this.#calls ? [{ type: "text-delta", text: rest }] : [];
   }
 
   get calls(): number {
@@ -264,6 +276,12 @@ export type AntigravityClientOptions = {
   env?: Record<string, string | undefined>;
 };
 
+class AgyNativeToolError extends Error {
+  constructor(readonly toolName: string) {
+    super(`Antigravity tried to invoke ${toolName || "a tool"} through its CLI. Nako stopped that attempt.`);
+  }
+}
+
 export class AntigravityClient implements ProviderClient {
   readonly id: string;
   readonly #command: string;
@@ -278,6 +296,25 @@ export class AntigravityClient implements ProviderClient {
   }
 
   async *stream(req: CompletionRequest): AsyncIterable<StreamEvent> {
+    const prompt = formatAgyPrompt(req);
+    let sentOutput = false;
+    try {
+      for await (const event of this.#run(req, prompt)) {
+        if (event.type === "text-delta" || event.type === "tool-call") sentOutput = true;
+        yield event;
+      }
+    } catch (error) {
+      req.signal?.throwIfAborted();
+      if (!(error instanceof AgyNativeToolError) || sentOutput || !req.tools?.some(t => t.name === error.toolName)) throw error;
+      // Ask again in a fresh process. Only Nako's normal tool-call events reach the executor.
+      const reminder = "Return your next Nako tool request as literal <tool_call> JSON </tool_call> text. " +
+        "The CLI cannot dispatch the tools listed in this conversation. Use the text format above.";
+      yield* this.#run(req, prompt + "\n\n" + reminder);
+    }
+  }
+
+  async *#run(req: CompletionRequest, prompt: string): AsyncIterable<StreamEvent> {
+    req.signal?.throwIfAborted();
     // An empty scratch workspace: agy's native tools have nothing of the user's to touch.
     const workspace = mkdtempSync(join(tmpdir(), "nako-agy-"));
     const argv = [
@@ -296,7 +333,7 @@ export class AntigravityClient implements ProviderClient {
     req.signal?.addEventListener("abort", onAbort, { once: true });
 
     try {
-      proc.stdin.write(`${JSON.stringify({ event: "user", message: { content: formatAgyPrompt(req) } })}\n`);
+      proc.stdin.write(`${JSON.stringify({ event: "user", message: { content: prompt } })}\n`);
       await proc.stdin.end();
 
       // agy tried a native tool: never let it run on the host, stop the process.
@@ -312,6 +349,7 @@ export class AntigravityClient implements ProviderClient {
       yield* decoder.handle(buffer.trim());
       await proc.exited;
       if (req.signal?.aborted) throw req.signal.reason ?? new DOMException("Aborted", "AbortError");
+      if (decoder.nativeToolError) throw decoder.nativeToolError;
       const failure = decoder.failure();
       if (failure !== null) {
         const stderr = (await new Response(proc.stderr).text()).slice(-500);
@@ -331,6 +369,7 @@ export class AntigravityClient implements ProviderClient {
 class AgyEventDecoder {
   readonly #splitter = new ToolTagSplitter();
   readonly #onNativeTool: () => void;
+  nativeToolError: AgyNativeToolError | undefined;
   #usage: UsageStats | null = null;
   #result: Json | null = null;
   #sawText = false;
@@ -340,7 +379,7 @@ class AgyEventDecoder {
   }
 
   handle(line: string): StreamEvent[] {
-    if (!line.startsWith("{")) return [];
+    if (this.nativeToolError || !line.startsWith("{")) return [];
     const event = parseJsonObject(line);
     if (event.event === "step_update") return this.#step((event.step_update ?? {}) as Json);
     if (event.event === "result") return this.#final((event.result ?? {}) as Json);
@@ -349,6 +388,8 @@ class AgyEventDecoder {
 
   #step(step: Json): StreamEvent[] {
     if (step.step_type === "tool") {
+      const name = step.tool_name ?? (step.tool_info as Json | undefined)?.name;
+      this.nativeToolError = new AgyNativeToolError(typeof name === "string" ? name : "");
       this.#onNativeTool();
       return [];
     }

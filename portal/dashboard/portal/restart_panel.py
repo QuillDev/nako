@@ -33,11 +33,17 @@ class RestartPanel:
         async with self.lock:
             plan = self.plan()
             live = await self.snapshot()
+            if self.portal.ops is None and not (live and live.get('rolling')):
+                raise ValueError('Gateway management is not available here')
             if body is not None:
                 if not isinstance(body, dict):
                     raise ValueError('Invalid action')
                 action = body.get('action')
-                if action == 'start' and plan['phase'] in ('idle', 'done', 'failed') and live:
+                if action == 'start' and live and live.get('rolling'):
+                    await self.portal.hub.backend.gateway_handoff()
+                    live = await self.snapshot()
+                    plan = {'phase': 'done', 'threads': {}}
+                elif action == 'start' and plan['phase'] in ('idle', 'done', 'failed') and live:
                     if self.portal.ops.running():
                         raise ValueError('Another machine job is running')
                     plan = {'phase': 'waiting', 'instance': live['instance'], 'threads': {}}

@@ -148,7 +148,10 @@ export type OutsideRow = { id: string; title: string; source: string; last_activ
 export type Outside = { sources: string[]; running: string[] }
 
 // The running agent's version and full build string, sent by the gateway as it links.
-export type AgentBuild = { version: string; build: string; queued?: string }
+export type AgentBuild = {
+  version: string; build: string; queued?: string
+  retiring?: { instance: string; version: string; threads: { id: string; title: string; platform: string; profile: string; tools: string[] }[] }[]
+}
 
 export type Frame =
   | { kind: "agent.build"; hermes: AgentBuild }

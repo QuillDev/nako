@@ -14,9 +14,17 @@ export interface ToolExecutor {
 /** User messages typed while a turn runs; drained between tool rounds. */
 export class SteeringQueue {
   #items: { content: string; promptImages: string | null }[] = [];
+  #receiver?: (text: string, promptImages: string | null) => void;
+
+  forward(receiver: (text: string, promptImages: string | null) => void): void {
+    this.#receiver = receiver;
+    for (const item of this.drain()) receiver(item.content, item.promptImages);
+  }
 
   push(text: string, promptImages: string | null = null): void {
-    if (text.trim()) this.#items.push({ content: text, promptImages });
+    if (!text.trim()) return;
+    if (this.#receiver) this.#receiver(text, promptImages);
+    else this.#items.push({ content: text, promptImages });
   }
 
   drain() {

@@ -23,17 +23,17 @@ const FrameSchema = z.looseObject({
   type: z.string().optional(),
 });
 
-type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
+type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> | undefined };
 
 /** One open link: calls the other side's methods and answers its calls, until it closes. */
 export class Peer {
   readonly #send: (frame: string) => void;
   readonly #methods: Record<string, Method>;
   readonly #pending = new Map<string, Pending>();
-  readonly #timeoutMs: number;
+  readonly #timeoutMs: number | null;
   #closed = false;
 
-  constructor(send: (frame: string) => void, methods: Record<string, Method>, timeoutMs = CALL_TIMEOUT_MS) {
+  constructor(send: (frame: string) => void, methods: Record<string, Method>, timeoutMs: number | null = CALL_TIMEOUT_MS) {
     this.#send = send;
     this.#methods = methods;
     this.#timeoutMs = timeoutMs;
@@ -43,7 +43,7 @@ export class Peer {
     if (this.#closed) return Promise.reject(new LinkConnectionError("the link closed"));
     const id = randomUUID().replaceAll("-", "").slice(0, 16);
     return new Promise((resolvePromise, reject) => {
-      const timer = setTimeout(() => {
+      const timer = this.#timeoutMs === null ? undefined : setTimeout(() => {
         this.#pending.delete(id);
         reject(new LinkConnectionError(`${method} timed out`));
       }, this.#timeoutMs);

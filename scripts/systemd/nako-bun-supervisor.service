@@ -1,0 +1,14 @@
+[Unit]
+Description=Nako gateway supervisor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+WorkingDirectory=%h
+EnvironmentFile=-%h/.config/nako/gateway.env
+ExecStart=%h/.bun/bin/bun %h/.local/share/nako/supervisor/agent/bin/nako-bun.ts serve --portal-dir %h/.nako/nako-portal --port 8650
+Restart=on-failure
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=1900

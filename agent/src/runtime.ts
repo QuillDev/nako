@@ -182,6 +182,8 @@ export type TurnSink = {
 
 type PendingAsk = { resolve: (value: unknown) => void; reject: (error: Error) => void };
 
+type ChatOptions = { title?: string | null; profile?: string; cwd?: string | null; userId?: string | null; displayName?: string | null; chatType?: string };
+
 export type RuntimeOptions = {
   rootHome: string;
   database: AppDatabase;
@@ -189,7 +191,10 @@ export type RuntimeOptions = {
   facade?: AgentRuntimeFacade;
 };
 
+export type GatewayLease = { runTurn: AgentRuntimeFacade["runTurn"]; release: () => void };
+
 export class NakoRuntime {
+  acquireGateway?: (session: SessionRow) => GatewayLease;
   readonly rootHome: string;
   readonly database: AppDatabase;
   readonly store: SessionStore;
@@ -197,6 +202,7 @@ export class NakoRuntime {
   #profile: string;
   readonly #vaults = new Map<string, SecretsVault>();
   readonly #listeners = new Set<(event: RuntimeEvent) => void>();
+  readonly #openingChats = new Map<string, Promise<SessionRow>>();
   readonly #queues = new Map<string, Promise<unknown>>();
   readonly #asks = new Map<string, PendingAsk>();
   readonly #turns = new Map<string, { controller: AbortController; steering: SteeringQueue }>();
@@ -252,9 +258,19 @@ export class NakoRuntime {
   async ensureChat(
     platform: string,
     chatId: string,
-    options?: { title?: string | null; profile?: string; cwd?: string | null; userId?: string | null; displayName?: string | null; chatType?: string },
+    options?: ChatOptions,
   ): Promise<SessionRow> {
     const profile = options?.profile ?? this.#profile;
+    const key = JSON.stringify([profile, platform, chatId]);
+    const pending = this.#openingChats.get(key);
+    if (pending) return pending;
+    const opened = this.#openChat(platform, chatId, profile, options);
+    this.#openingChats.set(key, opened);
+    try { return await opened; }
+    finally { this.#openingChats.delete(key); }
+  }
+
+  async #openChat(platform: string, chatId: string, profile: string, options?: ChatOptions): Promise<SessionRow> {
     const existing = await this.findChat(platform, chatId, profile);
     if (existing) return existing;
     const created = await this.store.createSession({
@@ -345,10 +361,18 @@ export class NakoRuntime {
     sink: TurnSink,
     input: { text: string; attachments: string[] },
   ): Promise<TurnOutput> {
-    const profileHome = this.profileHome(profile);
     const session = (await this.store.getSession(sessionId))!;
-    const history = await this.store.getMessages(sessionId, { activeOnly: true });
+    const lease = this.acquireGateway?.(session);
+    try {
+      const history = lease ? [] : await this.store.getMessages(sessionId, { activeOnly: true });
+      return await this.#executeTurn(session, history, profile, settings, sink, input, lease?.runTurn ?? this.facade.runTurn.bind(this.facade));
+    } finally { lease?.release(); }
+  }
 
+  async #executeTurn(session: SessionRow, history: MessageRow[], profile: string, settings: TurnSettings,
+    sink: TurnSink, input: { text: string; attachments: string[] }, execute: AgentRuntimeFacade["runTurn"]): Promise<TurnOutput> {
+    const sessionId = session.id;
+    const profileHome = this.profileHome(profile);
     const controller = new AbortController();
     const steering = new SteeringQueue();
     this.#turns.set(sessionId, { controller, steering });
@@ -356,7 +380,7 @@ export class NakoRuntime {
     let output: TurnOutput;
     try {
       await sink.started?.(session);
-      output = await this.facade.runTurn(
+      output = await execute(
         {
           session,
           profile,

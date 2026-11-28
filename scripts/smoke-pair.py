@@ -105,6 +105,23 @@ def smoke():
         with urlopen(Request(url, headers={'Cookie': 'portal=' + login}), timeout=3) as res:
             row = json.load(res)['errors'][0]
             assert row['session'] == session and row['detail'] == 'Process exited with code 7'
+        def signed(path, body=None):
+            req = Request(origin + path, data=json.dumps(body).encode() if body else None,
+                          headers={'Cookie': 'portal=' + login, 'Origin': origin, 'Content-Type': 'application/json'})
+            with urlopen(req, timeout=10) as res:
+                return json.load(res)
+        before = signed('/api/backend')
+        assert before['active'] == 'bun'
+        restarted = signed('/api/gateway/restart', {'action': 'start'})
+        assert restarted['phase'] == 'done' and restarted['online']
+        promoted = subprocess.run([shutil.which('bun'), ROOT / 'agent/bin/nako-bun.ts', 'handoff'],
+                                  env=env, capture_output=True, check=True, timeout=10)
+        assert promoted.stdout
+        assert signed('/api/backend')['active'] == 'bun'
+        request(transcript + '/messages', token, {'text': '/status'})
+        wait(lambda: len([m for m in request(transcript + '?last=10', token)['messages']
+                          if m['role'] == 'assistant' and 'profile: default' in m['text']]) == 2, agent)
+        print('Portal and release CLI each promoted a new gateway; the original chat answered again')
         print('signed-in Portal found the historical tool failure through the agent gateway')
         print('portal created a chat, bun answered /status, and portal read the reply')
 

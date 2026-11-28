@@ -10,6 +10,16 @@ From the repository root on Linux or macOS, install Bun 1.4.2, Node 26/npm and u
 
 For a headless sandbox, set `NAKO_BUN_HOME` to a fresh private directory and run `bun run agent serve --port 0 --no-portal --no-cron --no-discord --no-slack --no-mcp`. To run both services, start `bun run portal /path/to/sandbox/server.json` first, then launch the agent with `--portal-dir` pointing at that portal's data directory instead of `--no-portal`. Use separate homes, tokens and ports for development; never point a second writer at the live stores.
 
+## Rolling agent releases
+
+`nako-bun.ts serve` starts a supervisor and one gateway process. The supervisor owns the Portal connection, Slack and Discord ingress, the API listener, and the cron clock. Each gateway loads its release's model loop, providers, MCP clients, and tools. New turns go to the most recently promoted gateway. Steering, approvals, cancellation, and final delivery stay with each running turn until it finishes.
+
+To deploy, run `bun /path/to/the/new/release/agent/bin/nako-bun.ts handoff` under the supervisor's account with the same `NAKO_BUN_HOME`. The command returns after the candidate opens the shared session store and completes the gateway handshake. Concurrent promotions run in request order. Any number of previous gateways may finish in parallel. The sidebar version popover lists their threads and running tools. A failed candidate leaves the serving gateway in place. Use backward-compatible database migrations while releases overlap.
+
+For user systemd deployments, install the two units in [scripts/systemd](scripts/systemd/) under `~/.config/systemd/user/`. Point `~/.local/share/nako/supervisor` at a handoff-capable release, and point `~/.local/share/nako/current` at the release to promote. Both units can read site-specific environment settings from `~/.config/nako/gateway.env`. Put custom ingress flags, including the Portal directory and API port, on the supervisor unit. Existing release-specific `ExecStart=… nako-bun.ts serve` overrides on the launcher also work. After updating the selected release, `systemctl --user restart nako-bun.service` promotes it. To stop the entire agent, stop `nako-bun-supervisor.service`.
+
+The first migration from a single-process install requires one graceful stop of the legacy runtime before binding its ports. Install the matching Portal server and web bundle for blocker details. Later gateway promotions leave Portal and the supervisor online. Changes to the supervisor's transport adapters or the Portal server itself have their own service lifecycle.
+
 ## Migration boundaries
 
 The original release repositories still own their published installers, signing keys and update feeds. Do not run their release scripts from this checkout until those scripts have been adapted to the new layout and rehearsed. No release or production migration is part of the source import.

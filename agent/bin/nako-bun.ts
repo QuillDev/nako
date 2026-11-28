@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { createAgentFacade } from "../src/agent/facade.ts";
 import { nextServiceRelease } from "../src/build-info.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -16,8 +17,9 @@ import {
   loadProfileEnv,
   validateProfileName,
 } from "../src/config/index.ts";
-import { createAgentFacade } from "../src/agent/facade.ts";
-import { type CronJob as SchedulerCronJob, CronScheduler, type Deliverer } from "../src/cron/scheduler.ts";
+import { GatewayPool, type GatewayOptions } from "../src/gateway/pool.ts";
+import { handoffCommand, lockSupervisor, serveHandoffs } from "../src/gateway/control.ts";
+import { CronScheduler, type Deliverer } from "../src/cron/scheduler.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { describeTarget, migrate } from "../src/migrate/migrator.ts";
 import { NakoRuntime } from "../src/runtime.ts";
@@ -31,6 +33,7 @@ import { SecretsVault } from "../src/vault/vault.ts";
 const HELP = `nako-bun: the Nako Bun runtime
 
   serve [--profile <name>] [--port <n>] [--no-portal] [--no-cron] [--no-discord] [--no-slack] [--no-mcp] [--portal-dir <dir>]
+  handoff  Promote the gateway from this release on the running supervisor
   migrate [--from <dir>] [--to <dir>] [--db <sqlite-path-or-pg-url>] [--days <n>] [--all]
   cron list | run <id-or-name> | pause <id-or-name> | resume <id-or-name>   [--profile <name>]
   sessions list [--archived] [--source <s>] [--limit <n>] [--profile <name>]
@@ -119,7 +122,20 @@ function forceStop(runtime: NakoRuntime): void {
   runtime.forceDrain();
 }
 
-async function serve(argv: string[]): Promise<void> {
+async function startGateways(runtime: NakoRuntime, options: GatewayOptions) {
+  const installed = resolve(import.meta.dir, "..");
+  const pool = new GatewayPool({ ...options, selected: directory =>
+    runtime.store.setKv("gateway:selection", JSON.stringify({ supervisor: installed, directory })) });
+  const boot = await runtime.store.getKv("gateway:selection");
+  const selected = boot ? JSON.parse(boot) as { supervisor: string; directory: string } : null;
+  await pool.handoff(selected?.supervisor === installed ? selected.directory : installed);
+  const promote = (directory: string) => pool.handoff(directory);
+  runtime.acquireGateway = session => pool.acquire(session);
+  runtime.facade = pool.facade();
+  return { pool, promote };
+}
+
+async function serve(argv: string[], unlock: () => void): Promise<void> {
   const { values } = parseArgs({
     args: argv,
     options: {
@@ -198,19 +214,16 @@ async function serve(argv: string[]): Promise<void> {
     });
   };
 
-  runtime.facade = createAgentFacade(runtime, {
-    connectMcp: !values["no-mcp"],
-    portalDir,
-    onSendMessage: sendMessage,
-    runCronJob: async (job, ctx) => {
-      const sched = schedulers.get(ctx.profileName) ?? makeScheduler(ctx.profileName);
-      return sched.runJob(job as unknown as SchedulerCronJob);
-    },
+  let portal: PortalLink | null = null;
+  const { pool, promote } = await startGateways(runtime, {
+    root, portalDir, connectMcp: !values["no-mcp"], sendMessage,
+    runCron: (job, name) => (schedulers.get(name) ?? makeScheduler(name)).runJob(job),
+    event: event => runtime.emit(event),
+    changed: state => portal?.gatewayChanged(state),
   });
 
-  let portal: PortalLink | null = null;
   if (!values["no-portal"]) {
-    const link = new PortalLink(runtime, { portalDir });
+    const link = new PortalLink(runtime, { portalDir, gatewayState: () => pool.state(), handoff: () => promote(pool.directory) });
     const target = link.target();
     if (target) {
       link.start();
@@ -278,6 +291,7 @@ async function serve(argv: string[]): Promise<void> {
       cronJobs: () => [...schedulers.values()].reduce((sum, s) => sum + s.listJobs().length, 0),
     },
   }).listen({ hostname: "127.0.0.1", port });
+  const control = await serveHandoffs(root, promote);
   console.log(`api: http://127.0.0.1:${api.server?.port}/api (token in ${join(root, "api-token")})`);
 
   const resumeSink = (platform: string, chatId: string, replyThread?: string | null) =>
@@ -298,11 +312,15 @@ async function serve(argv: string[]): Promise<void> {
     if (portal) portal.queueRelease(nextServiceRelease());
     for (const scheduler of schedulers.values()) scheduler.stop();
     console.log("shutdown: waiting for running turns to finish their tool calls");
+    pool.pause();
+    await control.close();
     const { paused, forced } = await runtime.drain(drainMs);
     console.log(`shutdown: ${paused} turn(s) saved to continue${forced > 0 ? `, ${forced} had tools stopped at the time limit` : ""}`);
     for (const stop of stops.toReversed()) await stop();
     await api.stop();
+    await pool.close();
     await runtime.close();
+    unlock();
     process.exit(0);
   };
   process.on("SIGINT", () => void shutdown());
@@ -557,8 +575,19 @@ export async function main(argv: string[]): Promise<number | null> {
         console.log(HELP);
         return 0;
       case "serve":
-        await serve(rest);
+        if (process.env.NAKO_GATEWAY_LAUNCHER === "1") {
+          console.log(await handoffCommand(getRootHome(), resolve(import.meta.dir, ".."), true));
+          return 0;
+        }
+        {
+          const unlock = lockSupervisor(getRootHome());
+          try { await serve(rest, unlock); }
+          catch (error) { unlock(); throw error; }
+        }
         return null;
+      case "handoff":
+        console.log(await handoffCommand(getRootHome(), resolve(import.meta.dir, ".."), true));
+        return 0;
       case "migrate":
         await migrateCommand(rest);
         return 0;

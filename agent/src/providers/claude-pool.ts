@@ -4,17 +4,20 @@ export type UsageWindow = { label: string; used_percent: number; resets_at: stri
 type Limit = { kind?: string; percent?: number; resets_at?: string; scope?: { model?: { id?: string; display_name?: string } } };
 type Limits = { limits?: Limit[] } & Record<string, unknown>;
 
+// Account-wide limits get the names the usage page knows; anything else keeps its raw name.
+const LIMIT_LABELS: Record<string, string> = { session: "Current session", weekly_all: "Current week", five_hour: "Current session", seven_day: "Current week" };
+
 export function usageWindows(raw: Limits): UsageWindow[] {
   const windows: UsageWindow[] = [];
   for (const row of raw.limits ?? []) {
     if (typeof row.percent !== "number") continue;
-    windows.push({ label: row.kind?.replaceAll("_", " ") || "Plan usage", used_percent: row.percent, resets_at: row.resets_at ?? null,
-      scope: row.scope?.model?.id || row.scope?.model?.display_name });
+    windows.push({ label: (row.kind && LIMIT_LABELS[row.kind]) || row.kind?.replaceAll("_", " ") || "Plan usage", used_percent: row.percent,
+      resets_at: row.resets_at ?? null, scope: row.scope?.model?.id || row.scope?.model?.display_name });
   }
   if (!windows.length) {
     for (const key of ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"]) {
       const entry = raw[key] as { utilization?: number; resets_at?: string } | null;
-      if (typeof entry?.utilization === "number") windows.push({ label: key.replaceAll("_", " "), used_percent: entry.utilization,
+      if (typeof entry?.utilization === "number") windows.push({ label: LIMIT_LABELS[key] ?? key.replaceAll("_", " "), used_percent: entry.utilization,
         resets_at: entry.resets_at ?? null, scope: key.split("_")[2] });
     }
   }

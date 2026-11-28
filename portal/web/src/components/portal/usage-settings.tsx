@@ -57,7 +57,9 @@ function period(label: string) {
 
 const titles: Record<string, string> = {
   "openai-codex": "ChatGPT / Codex",
+  "claude-subscription": "Claude",
   "claude-subscription-directsdk-experimental": "Claude",
+  antigravity: "Google Antigravity",
   "antigravity-oauth": "Google Antigravity",
 }
 

@@ -7,6 +7,7 @@ import { McpManager, type McpServerStatus } from "../mcp/manager.ts";
 import { MemoryStore } from "../memory/store.ts";
 import { accountSettings, claudeInfo } from "../providers/accounts.ts";
 import { ProviderSignIns } from "../providers/signin.ts";
+import { agyUsage, codexUsage } from "../providers/usage.ts";
 import { AuthLoader } from "../providers/auth.ts";
 import type { FetchLike } from "../providers/http.ts";
 import { canonicalProviderId, type ModelRoute, PROVIDERS, ProviderRegistry } from "../providers/registry.ts";
@@ -631,13 +632,26 @@ class WiredAgentFacade implements AgentRuntimeFacade {
 
   async usage(profile: string) {
     const ctx = this.#getContext(profile);
-    const accounts = await Promise.all(ctx.auth.claudeCredentials().map(async credential => {
-      const windows = await ctx.registry.claude.pool.windows(credential);
+    const claude = Promise.all(ctx.auth.claudeCredentials().map(async credential => {
+      // A model-scoped cap (Fable's own week) never says whether the account itself is out.
+      const windows = (await ctx.registry.claude.pool.windows(credential)).filter(window => !window.scope)
+        .map(({ label, used_percent, resets_at }) => ({ label, used_percent, resets_at }));
       const dir = dirname(credential.source);
       const label = credential.source.startsWith("env:") ? "Claude" : claudeInfo(dir, basename(dir)).account.label;
       return { label, windows, note: windows.length ? null : "Usage could not be read from Claude Code" };
     }));
-    return accounts.length ? [{ provider: "claude-subscription", label: "Claude subscription", accounts }] : [];
+    const codex = ctx.auth.peek("openai-codex") ? ctx.auth.resolve("openai-codex")
+      .then(credential => codexUsage(credential, this.#options.fetch ?? fetch, this.#options.baseUrls?.["openai-codex"]))
+      .catch(() => []) : Promise.resolve(null);
+    const agy = ctx.auth.peek("antigravity");
+    const antigravity = agy?.kind === "cli" ? agyUsage(agy.command) : Promise.resolve(null);
+    const [claudeAccounts, codexWindows, agyWindows] = await Promise.all([claude, codex, antigravity]);
+    const rows = [];
+    if (claudeAccounts.length) rows.push({ provider: "claude-subscription", label: "Claude subscription", accounts: claudeAccounts });
+    if (codexWindows) rows.push({ provider: "openai-codex", label: "ChatGPT (Codex)", accounts: [{ label: "", windows: codexWindows,
+      note: codexWindows.length ? null : "Usage could not be read from ChatGPT" }] });
+    if (agyWindows?.length) rows.push({ provider: "antigravity", label: "Antigravity", accounts: [{ label: "", windows: agyWindows, note: null }] });
+    return rows;
   }
 
   providers(profile: string): Promise<unknown[]> {

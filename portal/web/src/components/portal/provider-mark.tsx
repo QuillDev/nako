@@ -2,7 +2,9 @@ import { cn } from "@/lib/utils"
 
 const marks: Record<string, string> = {
   "openai-codex": "openai",
+  "claude-subscription": "claude-color",
   "claude-subscription-directsdk-experimental": "claude-color",
+  antigravity: "antigravity-color",
   "antigravity-oauth": "antigravity-color",
   openrouter: "openrouter",
 }

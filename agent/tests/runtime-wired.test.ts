@@ -217,3 +217,45 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
     expect(events).toContain("secrets_changed");
   });
 });
+
+const jwt = (claims: object) => `x.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.y`;
+
+describe("Plan usage over the Portal link", () => {
+  test("reports ChatGPT and Antigravity plan limits under the window names the usage page shows", async () => {
+    const root = makeTempDir("nako-usage-");
+    ensureProfileDirs(root);
+    const token = jwt({ exp: 4_000_000_000, "https://api.openai.com/auth": { chatgpt_account_id: "acct-1" } });
+    writeFileSync(join(root, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens: { access_token: token, refresh_token: "r" } } } }));
+    const seen: Array<{ url: string; account: string | null }> = [];
+    const mockFetch = async (url: string, init?: RequestInit) => {
+      seen.push({ url, account: new Headers(init?.headers).get("ChatGPT-Account-ID") });
+      return Response.json({ rate_limit: { primary_window: { used_percent: 80, limit_window_seconds: 604800, reset_at: 1796191861 }, secondary_window: null } });
+    };
+    const agy = join(root, "agy");
+    writeFileSync(agy, `#!/usr/bin/env bun
+if (process.argv[2] === "--version") { console.log("agy 1.5.18"); process.exit(0); }
+console.log(JSON.stringify({ status: "SUCCESS", num_turns: 0, command: { name: "usage", data: { groups: [
+  { name: "Gemini Models", buckets: [{ window: "weekly", remaining_fraction: 0.75, reset_time: "2026-12-03T07:02:25Z" }, { window: "5h", remaining_fraction: 0.5, reset_time: "2026-11-28T02:40:10Z" }] },
+  { name: "Claude and GPT models", buckets: [{ window: "5h", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" }, { window: "weekly" }] },
+] } } }));
+`, { mode: 0o700 });
+
+    const db = await openDatabase(":memory:");
+    const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
+    runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: agy });
+    cleanups.push(() => runtime.close());
+
+    const usage = await (new PortalLink(runtime).methods().usage as () => Promise<unknown>)();
+    expect(usage).toEqual([
+      { provider: "openai-codex", label: "ChatGPT (Codex)", accounts: [{ label: "", note: null, windows: [
+        { label: "Current week", used_percent: 80, resets_at: "2026-12-02T06:11:01.000Z" },
+      ] }] },
+      { provider: "antigravity", label: "Antigravity", accounts: [{ label: "", note: null, windows: [
+        { label: "Gemini 7d", used_percent: 25, resets_at: "2026-12-03T07:02:25.000Z" },
+        { label: "Gemini 5h", used_percent: 50, resets_at: "2026-11-28T02:40:10.000Z" },
+        { label: "Claude/GPT 5h", used_percent: 0, resets_at: null },
+      ] }] },
+    ]);
+    expect(seen).toEqual([{ url: "https://chatgpt.com/backend-api/wham/usage", account: "acct-1" }]);
+  });
+});

@@ -59,6 +59,22 @@ function summary(account: string, grants: Grant[]) {
   return { account, available: options.reduce((n,o) => n + o.available, 0), usable: options.some(o => o.usable), options };
 }
 
+const DEFAULT_CLI_VERSION = "2.1.332";
+let detectedCliVersion: string | undefined;
+
+function claudeCliVersion(): string {
+  if (detectedCliVersion) return detectedCliVersion;
+  let version = DEFAULT_CLI_VERSION;
+  try {
+    const claude = Bun.which("claude");
+    const out = claude ? Bun.spawnSync([claude, "--version"], { stdout: "pipe", stderr: "pipe", timeout: 3_000 }) : null;
+    const match = out && out.exitCode === 0 ? /\b(\d+\.\d+\.\d+)\b/.exec(`${out.stdout.toString()} ${out.stderr.toString()}`) : null;
+    if (match?.[1]) version = match[1];
+  } catch { /* Fall back to a supported Claude CLI version when the binary cannot be probed. */ }
+  detectedCliVersion = version;
+  return version;
+}
+
 export class ClaudeResets {
   readonly #cache = new Map<string, { until: number; grants: Promise<Grant[] | null> }>();
   constructor(readonly fetchImpl: FetchLike) {}
@@ -66,7 +82,8 @@ export class ClaudeResets {
   async #request(login: Login, path: string, body?: Record<string,string>): Promise<Record<string, unknown>> {
     const res = await this.fetchImpl("https://api.anthropic.com" + path, {
       method: body ? "POST" : "GET", headers: { authorization: "Bearer " + login.token, "anthropic-beta": "oauth-2025-04-20",
-        "content-type": "application/json", "user-agent": "nako-bun" }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(8_000),
+        "content-type": "application/json", "user-agent": `claude-cli/${claudeCliVersion()} (external, cli)` },
+      body: body && JSON.stringify(body), signal: AbortSignal.timeout(8_000),
     });
     if (!res.ok) throw new Error(`Claude reset request failed (HTTP ${res.status})`);
     return z.record(z.string(), z.unknown()).parse(await res.json());

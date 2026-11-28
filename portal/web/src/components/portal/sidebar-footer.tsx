@@ -3,7 +3,7 @@ import { Popover } from "radix-ui";
 import { ArrowDownToLineIcon, RefreshCwIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { appVersion, canCheck, checkForUpdate, installDesktopUpdate, useDesktopUpdate } from "@/lib/desktop-update";
-import type { AgentBuild } from "@/lib/types";
+import type { AgentBuild, SessionRow } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 /** Green while the portal and nako are both reachable, amber while this page reconnects to the portal, red while nako is offline. */
@@ -36,7 +36,7 @@ const CHECK_LABEL = {
 } as const;
 
 /** The running Nako Agent's version; hover, focus or tap shows the full build. */
-export function AgentVersion({ version }: { version: AgentBuild }) {
+export function AgentVersion({ version, sessions }: { version: AgentBuild; sessions: SessionRow[] }) {
   const [open, setOpen] = useState(false);
   const retiring = version.retiring ?? [];
   const leave = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -82,12 +82,21 @@ export function AgentVersion({ version }: { version: AgentBuild }) {
               <section key={slot.instance} className="mt-2 border-t pt-2">
                 <div className="font-medium">Finishing on {slot.version} · PID {slot.instance}</div>
                 <ul className="mt-1 space-y-1">
-                  {slot.threads.map(thread => (
-                    <li key={thread.id} className="break-words">
-                      {thread.title}
-                      <div className="text-muted-foreground">{[thread.profile, thread.platform, ...thread.tools].join(" · ")}</div>
-                    </li>
-                  ))}
+                  {slot.threads.map(thread => {
+                    const chat = sessions.find(row => row.id === thread.id);
+                    return (
+                      <li key={thread.id} className="break-words">
+                        {chat ? (
+                          <a href={`#/c/${encodeURIComponent(chat.id)}`} className="underline underline-offset-2" onClick={() => setOpen(false)}>
+                            {chat.title}
+                          </a>
+                        ) : thread.title}
+                        <div className="text-muted-foreground">
+                          {thread.platform} · {thread.profile} profile{thread.tools.length > 0 && ` · Running ${thread.tools.join(", ")}`}
+                        </div>
+                      </li>
+                    );
+                  })}
                 </ul>
                 {!slot.threads.length && <span className="text-muted-foreground">Finishing a gateway request</span>}
               </section>

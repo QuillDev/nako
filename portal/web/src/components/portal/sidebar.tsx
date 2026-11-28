@@ -260,7 +260,7 @@ export const Sidebar = memo(function Sidebar({ className, currentSession, curren
           {portal.connected ? (
             <>
               <AppVersion />
-              {portal.linked && portal.agent && <AgentVersion version={portal.agent} />}
+              {portal.linked && portal.agent && <AgentVersion version={portal.agent} sessions={sessions} />}
             </>
           ) : (
             <span className="px-2 text-muted-foreground text-xs">

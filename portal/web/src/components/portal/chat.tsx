@@ -1,10 +1,7 @@
-import { MoreHorizontalIcon } from "lucide-react"
 import { memo, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { useStickToBottomContext } from "use-stick-to-bottom"
 import { Conversation, ConversationContent, ConversationScrollButton } from "@/components/ai-elements/conversation"
 import { Message, MessageContent } from "@/components/ai-elements/message"
-import { Button } from "@/components/ui/button"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Skullet } from "@/components/ui/skeleton"
 import { navigate, type Portal } from "@/hooks/use-portal"
 import { retryMarkdown, useMarkdown, useMarkdownError } from "@/lib/markdown"
@@ -23,33 +20,25 @@ import { GroupBackChip, GroupComposerDock } from "./group-dock"
 import { Processes } from "./processes"
 import { Requests } from "./requests"
 import { SecretDock } from "./secrets"
-import { useGroupPicker } from "./groups"
-import { type ChatActions, sessionActions, useRenameDialog } from "./session-actions"
 import { Transcript } from "./transcript"
-import { ChatFind, FindInChatButton } from "./chat-find"
+import { ChatFind } from "./chat-find"
 
-// The open chat's title, background processes and ⋯ menu; unchanged while a turn streams in below it.
+// The open chat's title and background processes; unchanged while a turn streams in below it.
 const ChatHeader = memo(function ChatHeader({
   title,
   session,
-  pinned,
-  groupable,
   group,
   leadSession,
   prefetch,
-  actions,
   running,
   environments,
   prs,
 }: {
   title: string
   session: string
-  pinned: boolean
-  groupable: boolean
   group?: ChatGroup | null
   leadSession?: string | null
   prefetch?: (session: string) => void
-  actions: ChatActions
   running: boolean
   environments: boolean
   prs: boolean
@@ -65,24 +54,8 @@ const ChatHeader = memo(function ChatHeader({
           {prs && <ChatPrs key={`prs:${session}`} session={session} />}
           {environments && <ChatEnvironments session={session} />}
           <Processes key={session} running={running} session={session} />
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button aria-label="More" size="icon" variant="ghost">
-                <MoreHorizontalIcon />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              {sessionActions(actions, session, pinned, groupable, group).map(a => (
-                <DropdownMenuItem key={a.label} onSelect={a.run}>
-                  <a.icon className="size-4 text-muted-foreground" />
-                  {a.label}
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
         </>
       )}
-      <FindInChatButton />
     </PageHeader>
   )
 })
@@ -285,7 +258,7 @@ function ReadOnlyChat({ portal, source, find }: { portal: Portal; source: string
             <span className="ml-2 font-normal text-muted-foreground text-xs">{name}</span>
           </>
         }
-      ><FindInChatButton /></PageHeader>
+      />
       {find}
       <Conversation className="min-h-0 flex-1" initial="instant" key={`${c.session}:${loading}`}>
         <ConversationContent className="mx-auto w-full max-w-3xl gap-6" scrollClassName="overflow-y-auto">
@@ -331,9 +304,7 @@ function PortalChat({ portal, find }: { portal: Portal; find?: ReactNode }) {
   const markdownError = useMarkdownError()
   const loading = !c || c.loading || (!renderer && !markdownError)
   const draftKey = c ? `draft:${c.session}` : ""
-  const rename = useRenameDialog(portal)
-  const picker = useGroupPicker(portal)
-  const { pin, archive, updateGroup, prefetch, command, commands, send, stop, setError } = portal
+  const { updateGroup, prefetch, command, commands, send, stop, setError } = portal
   const composerControls = useMemo(
     () => ({ command, commands, send, stop, setError }),
     [command, commands, send, stop, setError],
@@ -341,10 +312,6 @@ function PortalChat({ portal, find }: { portal: Portal; find?: ReactNode }) {
   const setLead = useMemo(
     () => (groupId: string, lead_session: string | null) => updateGroup(groupId, { lead_session }),
     [updateGroup],
-  )
-  const actions = useMemo(
-    () => ({ pin, archive, rename: rename.start, group: picker.start, setLead }),
-    [pin, archive, rename.start, picker.start, setLead],
   )
   const session = c?.session
   const start = c?.start ?? 0
@@ -378,20 +345,15 @@ function PortalChat({ portal, find }: { portal: Portal; find?: ReactNode }) {
   return (
     <>
       <ChatHeader
-        actions={actions}
         environments={Boolean(portal.me?.environments)}
         group={group}
-        groupable={!row?.machine}
         leadSession={leadSession}
-        pinned={Boolean(row?.pinned)}
         prefetch={prefetch}
         prs={Boolean(portal.me?.prs)}
         running={c.running}
         session={c.session}
         title={c.title || row?.title || "chat"}
       />
-      {rename.dialog}
-      {picker.dialog}
       {offline}
       {find}
       {/* A fresh scroller per opened chat, mounted once its latest page is in, so it starts at the bottom without scrolling there. */}

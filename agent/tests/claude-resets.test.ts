@@ -13,7 +13,9 @@ test("Claude availability is cached; redemption verifies the chosen account gran
   let reads = 0;
   let posts = 0;
   const resets = new ClaudeResets(async (url, init) => {
-    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer test-token");
+    const headers = new Headers(init?.headers);
+    expect(headers.get("authorization")).toBe("Bearer test-token");
+    expect(headers.get("user-agent")).toMatch(/^claude-cli\/\d+\.\d+\.\d+ \(external, cli\)$/);
     if (init?.method === "POST") {
       expect(String(url)).toBe("https://api.anthropic.com/api/organizations/org-2/reset_rate_limits");
       expect(JSON.parse(String(init.body))).toMatchObject({ program: "cedar_ember", grant_id: "weekly", request_id: expect.any(String) });

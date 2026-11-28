@@ -9,7 +9,7 @@ import type { MessageRow, SessionRow } from "./db/schemas.ts";
 import { sniffImageType } from "./tools/vision.ts";
 import { SessionStore } from "./db/sessions.ts";
 import { readBuildInfo } from "./build-info.ts";
-import { runTraced, span, TurnTrace } from "./trace.ts";
+import { handOff, runTraced, span, TurnTrace } from "./trace.ts";
 import { SecretsVault } from "./vault/vault.ts";
 
 export type InboundFile = {
@@ -248,7 +248,6 @@ export class NakoRuntime {
   readonly #asks = new Map<string, PendingAsk>();
   readonly #turns = new Map<string, ActiveTurn>();
   #draining = false;
-  #build: string | undefined;
 
   constructor(options: RuntimeOptions) {
     this.rootHome = options.rootHome;
@@ -440,43 +439,13 @@ export class NakoRuntime {
   }
 
   /** Runs a turn and saves where its time went; a failed save never fails the turn. */
-  async #tracedTurn(trace: TurnTrace, turn: { sessionId: string; profile: string; source: string }, work: () => Promise<TurnOutput>): Promise<TurnOutput> {
+  async #tracedTurn(trace: TurnTrace, turn: TracedTurn, work: () => Promise<TurnOutput>): Promise<TurnOutput> {
     let output: TurnOutput | undefined;
     try {
       output = await work();
       return output;
     } finally {
-      const rounds = trace.spans.filter((s) => s.name === "model round");
-      const route = rounds.at(-1)?.attrs;
-      const text = (key: string) => (typeof trace.attrs[key] === "string" ? (trace.attrs[key] as string) : null);
-      const num = (key: string) => (typeof trace.attrs[key] === "number" ? (trace.attrs[key] as number) : 0);
-      this.#build ??= readBuildInfo().build;
-      await this.store.saveTrace(
-        {
-          session_id: turn.sessionId,
-          profile: turn.profile,
-          source: turn.source,
-          started_at: trace.startedAt / 1000,
-          duration_ms: trace.elapsed(),
-          outcome: output?.outcome ?? "failure",
-          status: text("status"),
-          provider: typeof route?.provider === "string" ? route.provider : null,
-          model: typeof route?.model === "string" ? route.model : null,
-          rounds: num("rounds"),
-          history_messages: typeof rounds[0]?.attrs?.messages === "number" ? rounds[0].attrs.messages : 0,
-          input_tokens: num("inputTokens"),
-          output_tokens: num("outputTokens"),
-          cache_read_tokens: num("cacheReadTokens"),
-          cache_write_tokens: num("cacheWriteTokens"),
-          max_loop_lag_ms: trace.maxLoopLag,
-          version: this.#build,
-          error: text("error"),
-        },
-        trace.spans.map((s, seq) => ({
-          seq, round: s.round, name: s.name, start_ms: s.start, duration_ms: s.duration, count: s.count,
-          max_ms: s.max ?? null, attrs: s.attrs ? JSON.stringify(s.attrs) : null,
-        })),
-      ).catch((error: unknown) => console.warn("trace: couldn't save a turn's timing:", error));
+      if (!trace.handedOff) await saveTurnTrace(this.store, trace, turn, output);
     }
   }
 
@@ -504,6 +473,7 @@ export class NakoRuntime {
     try {
       const session = (await span("load session", () => this.store.getSession(sessionId)))!;
       const lease = this.acquireGateway?.(session);
+      if (lease) handOff();
       try {
         const history = lease ? [] : await span("load session", () => this.store.getMessages(sessionId, { activeOnly: true }));
         return await this.#executeTurn(
@@ -701,4 +671,43 @@ export class NakoRuntime {
     this.#vaults.clear();
     await this.database.close();
   }
+}
+
+type TracedTurn = { sessionId: string; profile: string; source: string };
+
+let build: string | undefined;
+
+/** Saves one finished turn's timing, one row per step; a failed save is logged, never thrown. */
+export async function saveTurnTrace(store: SessionStore, trace: TurnTrace, turn: TracedTurn, output: TurnOutput | undefined): Promise<void> {
+  const rounds = trace.spans.filter((s) => s.name === "model round");
+  const route = rounds.at(-1)?.attrs;
+  const text = (key: string) => (typeof trace.attrs[key] === "string" ? (trace.attrs[key] as string) : null);
+  const num = (key: string) => (typeof trace.attrs[key] === "number" ? (trace.attrs[key] as number) : 0);
+  build ??= readBuildInfo().build;
+  await store.saveTrace(
+    {
+      session_id: turn.sessionId,
+      profile: turn.profile,
+      source: turn.source,
+      started_at: trace.startedAt / 1000,
+      duration_ms: trace.elapsed(),
+      outcome: output?.outcome ?? "failure",
+      status: text("status"),
+      provider: typeof route?.provider === "string" ? route.provider : null,
+      model: typeof route?.model === "string" ? route.model : null,
+      rounds: num("rounds"),
+      history_messages: typeof rounds[0]?.attrs?.messages === "number" ? rounds[0].attrs.messages : 0,
+      input_tokens: num("inputTokens"),
+      output_tokens: num("outputTokens"),
+      cache_read_tokens: num("cacheReadTokens"),
+      cache_write_tokens: num("cacheWriteTokens"),
+      max_loop_lag_ms: trace.maxLoopLag,
+      version: build,
+      error: text("error"),
+    },
+    trace.spans.map((s, seq) => ({
+      seq, round: s.round, name: s.name, start_ms: s.start, duration_ms: s.duration, count: s.count,
+      max_ms: s.max ?? null, attrs: s.attrs ? JSON.stringify(s.attrs) : null,
+    })),
+  ).catch((error: unknown) => console.warn("trace: couldn't save a turn's timing:", error));
 }

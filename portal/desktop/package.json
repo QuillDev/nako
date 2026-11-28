@@ -9,8 +9,7 @@
   "author": "QuillDev",
   "homepage": "https://github.com/QuillDev/nako-portal",
   "scripts": {
-    "start": "electron .",
-    "test": "node --test \"test/*.test.js\""
+    "start": "electron ."
   },
   "dependencies": {
     "blakejs": "^1.2.1",

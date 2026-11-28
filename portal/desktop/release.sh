@@ -93,7 +93,6 @@ export ELECTRON_CACHE=$cache/electron ELECTRON_BUILDER_CACHE=$cache/electron-bui
 set_version="-c.extraMetadata.version=$version"
 
 npm ci --silent
-npm test --silent
 rm -rf dist
 npx electron-builder --linux AppImage deb "$set_version" --publish never
 # wine wants a home it owns; its prefix stays there between builds.

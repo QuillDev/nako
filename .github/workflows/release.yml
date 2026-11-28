@@ -1,0 +1,48 @@
+name: Release
+
+# Every push to main replaces the rolling `nightly` release; a pushed `v*` tag publishes that stable release.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Build and publish
+        run: |
+          set -euo pipefail
+          if [[ $GITHUB_REF == refs/tags/v* ]]; then
+            tag=${GITHUB_REF_NAME}
+            version=${tag#v}
+          else
+            tag=nightly
+            stable=$(gh release list --exclude-pre-releases --exclude-drafts -L 1 --json tagName -q '.[0].tagName')
+            version=${stable#v}-nightly.$(date -u +%Y%m%d%H%M%S).${GITHUB_SHA::7}
+          fi
+          out=$(mktemp -d)
+          git archive --format=tar.gz -o "$out/nako-$version.tar.gz" HEAD
+          sha=$(sha256sum "$out/nako-$version.tar.gz" | cut -d' ' -f1)
+          sed -e "s/@VERSION@/$version/" -e "s/@TAG@/$tag/" -e "s/@SHA@/$sha/" scripts/release/install.sh >"$out/install.sh"
+          (cd "$out" && sha256sum install.sh "nako-$version.tar.gz" >SHA256SUMS)
+          notes="$(git log -1 --format=%s) (${GITHUB_SHA::7})"
+          if [[ $tag == nightly ]]; then
+            gh release delete nightly --cleanup-tag --yes 2>/dev/null || true
+            gh release create nightly --target "$GITHUB_SHA" --prerelease --title "Nako nightly $version" --notes "$notes" "$out"/*
+          else
+            gh release create "$tag" --verify-tag --title "Nako $version" --notes "$notes" "$out"/*
+          fi

@@ -15,7 +15,7 @@ async function until(check: () => boolean) {
 test("Slack replies in place, including threaded DMs, and ignores redelivery after socket reconnect", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-slack-"));
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), facade: {
-    ...createStubFacade(), runTurn: async req => ({ text: `answer: ${req.text}`, outcome: "success" }),
+    ...createStubFacade(), runTurn: async req => ({ text: `answer: ${req.text.split("\n").at(-1)}`, outcome: "success" }),
   } });
   const posts: Array<{ channel: string; text: string; thread_ts?: string }> = [];
   const sockets: ServerWebSocket<undefined>[] = [];
@@ -49,7 +49,7 @@ test("Slack replies in place, including threaded DMs, and ignores redelivery aft
     send("other", "C2", "5.0", "1", "unrelated", "UOTHER");
     send("under-reply", "C1", "6.0", "1", "follow-up"); await until(() => posts.length >= 5);
     const original = await runtime.findChat("slack", "C1:1.0", "default");
-    expect((await runtime.store.getMessages(original!.id)).filter(r => r.role === "user").map(r => r.content)).toEqual(["1.0", "2.0", "follow-up"]);
+    expect((await runtime.store.getMessages(original!.id)).filter(r => r.role === "user").map(r => r.content?.split("\n").at(-1))).toEqual(["1.0", "2.0", "follow-up"]);
     send("older-reply", "C1", "7.0", "old-parent", "old thread", "UBOT"); await until(() => posts.length >= 6);
     expect(seen.has("retry")).toBe(true);
     expect(posts).toEqual([
@@ -106,8 +106,8 @@ test("a reply under a cron post starts its chat knowing the thread so far, once"
     reply("a", "can you order one?"); await until(() => prompts.length === 1);
     reply("b", "the cheapest plan"); await until(() => prompts.length === 2);
     expect(prompts).toEqual([
-      "[Thread context: earlier messages in this Slack thread]\nyou (bot): ovh vps-4 is in stock, $27.50/mo\n<@UFRIEND>: nice\n[End of thread context]\n\ncan you order one?",
-      "the cheapest plan",
+      "[Slack: from <@UHUMAN>; thread 100.1 in channel C1; you are <@UBOT>]\n[Thread context: earlier messages in this Slack thread]\nyou (bot): ovh vps-4 is in stock, $27.50/mo\n<@UFRIEND>: nice\n[End of thread context]\n\ncan you order one?",
+      "[Slack: from <@UHUMAN>; thread 100.1 in channel C1; you are <@UBOT>]\nthe cheapest plan",
     ]);
   } finally { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
 });

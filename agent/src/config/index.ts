@@ -67,6 +67,11 @@ export const AppConfigSchema = z
       .optional(),
     mcp_servers: z.record(z.string(), McpServerConfigSchema).optional(),
     platforms: z.record(z.string(), z.unknown()).optional(),
+    slack: z.looseObject({
+      channel_prompts: z.record(z.string(), z.string()).optional(),
+      free_response_channels: z.union([z.string(), z.array(z.string())]).optional(),
+    }).optional(),
+    platform_hints: z.record(z.string(), z.looseObject({ append: z.string().optional() })).optional(),
     cron: z.record(z.string(), z.unknown()).optional(),
     browser: z.record(z.string(), z.unknown()).optional(),
     image_gen: z.record(z.string(), z.unknown()).optional(),
@@ -82,6 +87,24 @@ export const AppConfigSchema = z
   .passthrough();
 
 export type AppConfig = z.infer<typeof AppConfigSchema>;
+
+const SlackExtraSchema = z.looseObject({
+  free_response_channels: z.union([z.string(), z.array(z.string())]).optional(),
+  allow_bots: z.union([z.string(), z.boolean()]).optional(),
+});
+
+/** Slack settings in config.yaml; `platforms.slack.extra` wins over the top-level `slack` block. */
+export function slackSettings(config: AppConfig) {
+  const slack = z.looseObject({ extra: SlackExtraSchema.optional() }).safeParse(config.platforms?.slack);
+  const extra = slack.success ? slack.data.extra ?? {} : {};
+  const channels = extra.free_response_channels ?? config.slack?.free_response_channels ?? [];
+  return {
+    freeResponseChannels: (typeof channels === "string" ? channels.split(",") : channels).map((c) => c.trim()).filter(Boolean),
+    allowBots: extra.allow_bots !== false && extra.allow_bots !== "none",
+    channelPrompts: config.slack?.channel_prompts ?? {},
+    append: config.platform_hints?.slack?.append ?? "",
+  };
+}
 
 const PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 

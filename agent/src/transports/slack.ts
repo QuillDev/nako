@@ -245,12 +245,34 @@ export class SlackTransport {
     );
   }
 
+  /** Earlier messages of a thread the chat starts in the middle of, such as one under a cron post. */
+  async #threadContext(event: SlackMessage): Promise<string> {
+    try {
+      // conversations.replies rejects a JSON body.
+      const res = await this.#fetch(`${this.#api}/conversations.replies`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${this.#options.botToken}` },
+        body: new URLSearchParams({ channel: event.channel, ts: event.thread_ts!, limit: "50" }),
+      });
+      const json = z.looseObject({ ok: z.boolean(), messages: z.array(z.looseObject({ ts: z.string(), user: z.string().optional(), text: z.string().default("") })).default([]) }).parse(await res.json());
+      const lines = json.messages
+        .filter((m) => Number(m.ts) < Number(event.ts) && m.text.trim())
+        .map((m) => `${m.user && m.user === this.#botUserId ? "you (bot)" : `<@${m.user ?? "unknown"}>`}: ${m.text.trim()}`);
+      return lines.length ? `[Thread context: earlier messages in this Slack thread]\n${lines.join("\n")}\n[End of thread context]\n\n` : "";
+    } catch (error) {
+      console.error("slack: couldn't read the thread history", error);
+      return "";
+    }
+  }
+
   async #onMessage(event: SlackMessage): Promise<void> {
     const chatId = await this.#chatFor(event);
     if (!chatId) return;
-    const text = (this.#botUserId ? event.text.replaceAll(`<@${this.#botUserId}>`, "") : event.text).trim();
+    const said = (this.#botUserId ? event.text.replaceAll(`<@${this.#botUserId}>`, "") : event.text).trim();
     const files = await this.#download(event.files);
-    if (!text && files.length === 0) return;
+    if (!said && files.length === 0) return;
+    const opening = event.thread_ts && !(await this.runtime.findChat("slack", chatId, this.#options.profile ?? this.runtime.profile));
+    const text = opening ? `${await this.#threadContext(event)}${said}` : said;
     const isDm = event.channel_type === "im";
     const threadTs = event.thread_ts ?? null;
     try {

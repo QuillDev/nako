@@ -1,9 +1,9 @@
 name: Release
 
-# Every push to main replaces the rolling `nightly` release; a pushed `v*` tag publishes that stable release.
+# Every push to develop replaces the rolling `nightly` release; a pushed `v*` tag on main publishes that stable release.
 on:
   push:
-    branches: [main]
+    branches: [develop]
     tags: ["v*"]
 
 permissions:
@@ -29,6 +29,8 @@ jobs:
           if [[ $GITHUB_REF == refs/tags/v* ]]; then
             tag=${GITHUB_REF_NAME}
             version=${tag#v}
+            status=$(gh api "repos/$GH_REPO/compare/main...$GITHUB_SHA" -q .status)
+            [[ $status == identical || $status == behind ]] || { echo "$tag is not on main" >&2; exit 1; }
           else
             tag=nightly
             stable=$(gh release list --exclude-pre-releases --exclude-drafts -L 1 --json tagName -q '.[0].tagName')

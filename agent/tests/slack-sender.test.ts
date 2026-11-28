@@ -56,3 +56,32 @@ test("every Slack message the agent sees names its real sender, and so does the 
     expect(prompts.at(-1)).toContain("you (bot): vps-4 is in stock\n<@UOWNER> (Quill): nice\n");
   } finally { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
 });
+
+test("names and ids the model writes around a tag post as one real Slack tag", async () => {
+  const root = mkdtempSync(join(tmpdir(), "nako-slack-tags-"));
+  const reply = "@Corey (U0COWORKER1) hi. <@U0COWORKER1> (Corey) again, @U0COWORKER1 once more, <@U0OTHER001> (the reviewer) stays";
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), facade: {
+    ...createStubFacade(), runTurn: async () => ({ text: reply, outcome: "success" }),
+  } });
+  const posts: string[] = [];
+  let sockets: ServerWebSocket<undefined>[] = [];
+  const server = Bun.serve<undefined>({ port: 0, hostname: "127.0.0.1",
+    async fetch(req, local) {
+      const url = new URL(req.url);
+      if (url.pathname === "/socket" && local.upgrade(req)) return;
+      if (url.pathname === "/auth.test") return Response.json({ ok: true, user_id: "UBOT" });
+      if (url.pathname === "/apps.connections.open") return Response.json({ ok: true, url: `ws://${url.host}/socket` });
+      if (url.pathname === "/users.info") return Response.json({ ok: true, user: { profile: { display_name: "Corey" } } });
+      if (url.pathname === "/chat.postMessage") posts.push(((await req.json()) as { text: string }).text);
+      return Response.json({ ok: true, ts: `${Date.now()}` });
+    }, websocket: { open(ws) { sockets = [...sockets, ws]; ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
+  });
+  const slack = new SlackTransport(runtime, { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
+  try {
+    await slack.start(); await until(() => sockets.length === 1);
+    const event = { type: "message", user: "U0COWORKER1", channel: "D1", channel_type: "im", text: "order one of what?", ts: "1.0" };
+    sockets[0]!.send(JSON.stringify({ type: "events_api", envelope_id: "1", payload: { event } }));
+    await until(() => posts.length === 1);
+    expect(posts).toEqual(["<@U0COWORKER1> hi. <@U0COWORKER1> again, <@U0COWORKER1> once more, <@U0OTHER001> (the reviewer) stays"]);
+  } finally { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
+});

@@ -22,7 +22,7 @@ that installs the newest stable release. for nightly (every merge to develop), a
 curl -fsSL https://nako.bot/install.sh | bash -s -- --nightly
 ```
 
-rerun either one any time to update; it remembers the channel. on linux it also sets up the services and checks for updates every 15 minutes.
+rerun either one any time to update; it remembers the channel. it also sets up nako to run in the background and checks for updates every 15 minutes.
 
 **windows (powershell)**
 

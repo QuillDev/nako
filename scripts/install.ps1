@@ -101,16 +101,25 @@ Set-Content -Path $EnvFile -Value ($Lines + "NAKO_CHANNEL=$Channel") -Encoding A
 $Current = Join-Path $Root "current"
 $Old = $null
 if (Test-Path $Current) { $Old = (Get-Item $Current).Target | Select-Object -First 1 }
-if ($Old -ne $Dest) {
-  if (Test-Path $Current) { (Get-Item $Current).Delete() }
-  New-Item -ItemType Junction -Path $Current -Target $Dest | Out-Null
+function Point($Link, $Target) {
+  if (Test-Path $Link) { (Get-Item $Link).Delete() }
+  New-Item -ItemType Junction -Path $Link -Target $Target | Out-Null
 }
+if ($Old -ne $Dest) { Point $Current $Dest }
+$Supervisor = Join-Path $Root "supervisor"
+if (-not (Test-Path $Supervisor)) { Point $Supervisor $Dest }
 
 $BinDir = if ($env:NAKO_BIN_DIR) { $env:NAKO_BIN_DIR } else { Join-Path $HOME ".local\bin" }
 New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
 $Entry = Join-Path $Current "agent\bin\nako-bun.ts"
-Set-Content -Path (Join-Path $BinDir "nako.cmd") -Value "@echo off`r`n`"$Bun`" `"$Entry`" %*" -Encoding Ascii
-Set-Content -Path (Join-Path $BinDir "nako.ps1") -Value "& `"$Bun`" `"$Entry`" @args" -Encoding Utf8
+# An unrelated `nako` already at this path is left alone.
+$Shim = Join-Path $BinDir "nako.cmd"
+if (-not (Test-Path $Shim) -or (Select-String -Path $Shim -Pattern "nako release shim" -Quiet)) {
+  Set-Content -Path $Shim -Value "@echo off`r`nrem nako release shim`r`n`"$Bun`" `"$Entry`" %*" -Encoding Ascii
+  Set-Content -Path (Join-Path $BinDir "nako.ps1") -Value "# nako release shim`r`n& `"$Bun`" `"$Entry`" @args" -Encoding Utf8
+} else {
+  Say "left the existing $Shim alone"
+}
 $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
 $Parts = if ($UserPath) { $UserPath -split ";" } else { @() }
 if (-not ($Parts -contains $BinDir)) {
@@ -120,13 +129,71 @@ if (-not ($Parts -contains $BinDir)) {
   Say "added $BinDir to your user PATH (open a new terminal if 'nako' isn't found)"
 }
 
-# Keep the three newest releases for rollback.
+function Load-Env {
+  if (-not (Test-Path $EnvFile)) { return }
+  foreach ($Line in Get-Content $EnvFile) {
+    if ($Line -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { Set-Item "env:$($Matches[1])" $Matches[2] }
+  }
+}
+function Refused {
+  Point $Current $Old
+  throw "$Version refused the handoff; still on $(Split-Path $Old -Leaf)"
+}
+
+# Background tasks: the supervisor stays up while each release's gateway hands off to the next.
+$PortalConfig = Join-Path $HOME ".nako\nako-portal\server.json"
+$Logs = Join-Path $Root "logs"
+New-Item -ItemType Directory -Path $Logs -Force | Out-Null
+$Ps = (Get-Process -Id $PID).Path
+$Launchers = @{
+  "supervisor" = "& `"$Bun`" `"$Supervisor\agent\bin\nako-bun.ts`" serve --portal-dir `"$HOME\.nako\nako-portal`" --port 8650 *>> `"$Logs\supervisor.log`""
+  "portal" = "& `"$Current\portal\.venv\Scripts\python.exe`" `"$Current\portal\dashboard\serve.py`" `"$PortalConfig`" *>> `"$Logs\portal.log`""
+  "update" = "& `"$Ps`" -NoProfile -ExecutionPolicy Bypass -File `"$Current\scripts\install.ps1`" *>> `"$Logs\update.log`""
+}
+$Tasks = @("supervisor", "update")
+if (Test-Path $PortalConfig) { $Tasks += "portal" }
+$Me = "$env:USERDOMAIN\$env:USERNAME"
+foreach ($Name in $Tasks) {
+  $Launcher = Join-Path $Root "run-$Name.ps1"
+  $Body = "# Written by install.ps1`r`n`$ErrorActionPreference = 'Stop'`r`nforeach (`$Line in Get-Content `"$EnvFile`" -ErrorAction SilentlyContinue) { if (`$Line -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { Set-Item `"env:`$(`$Matches[1])`" `$Matches[2] } }`r`n$($Launchers[$Name])`r`n"
+  Set-Content -Path $Launcher -Value $Body -Encoding Utf8
+  $Action = New-ScheduledTaskAction -Execute $Ps -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Launcher`""
+  if ($Name -eq "update") {
+    $Trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 15)
+    $Settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
+  } else {
+    $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $Me
+    $Settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
+  }
+  $Principal = New-ScheduledTaskPrincipal -UserId $Me -LogonType Interactive -RunLevel Limited
+  Register-ScheduledTask -TaskName "nako-$Name" -Action $Action -Trigger $Trigger -Settings $Settings -Principal $Principal -Force | Out-Null
+}
+
+if (-not $Old) {
+  foreach ($Name in $Tasks | Where-Object { $_ -ne "update" }) { Start-ScheduledTask -TaskName "nako-$Name" }
+} elseif ($Old -ne $Dest) {
+  Load-Env
+  & $Bun (Join-Path $Dest "agent\bin\nako-bun.ts") handoff | Out-Null
+  if ($LASTEXITCODE -ne 0) { Refused }
+  if ($Tasks -contains "portal") {
+    $Changed = Compare-Object (Get-ChildItem -Recurse -File (Join-Path $Old "portal") -Exclude *.pyc | Where-Object { $_.FullName -notmatch '\\.venv\\' } | Get-FileHash | Select-Object -ExpandProperty Hash) `
+      (Get-ChildItem -Recurse -File (Join-Path $Dest "portal") -Exclude *.pyc | Where-Object { $_.FullName -notmatch '\\.venv\\' } | Get-FileHash | Select-Object -ExpandProperty Hash)
+    if ($Changed) { Stop-ScheduledTask -TaskName "nako-portal"; Start-ScheduledTask -TaskName "nako-portal" }
+  }
+}
+
+# Keep the three newest releases for rollback, plus any release a process still runs from.
+$Keep = @($Dest, (Get-Item $Supervisor).Target | Select-Object -First 1)
+$Running = (Get-CimInstance Win32_Process | Select-Object -ExpandProperty CommandLine) -join "`n"
 Get-ChildItem (Join-Path $Root "releases") -Directory | Where-Object { $_.Name -notlike ".install-*" } |
   Sort-Object LastWriteTime -Descending | Select-Object -Skip 3 |
-  Where-Object { $_.FullName -ne $Dest } | ForEach-Object { Remove-Item -Recurse -Force $_.FullName -ErrorAction SilentlyContinue }
+  Where-Object { $Keep -notcontains $_.FullName -and -not $Running.Contains($_.FullName) } |
+  ForEach-Object { Remove-Item -Recurse -Force $_.FullName -ErrorAction SilentlyContinue }
 
-if ($Old -and $Old -ne $Dest) {
-  Say "updated $(Split-Path $Old -Leaf) -> $Version. restart 'nako serve' to run it; rerun this script to update."
+if (-not $Old) {
+  Say "installed $Version and started it. it checks for $Channel updates every 15 minutes."
+} elseif ($Old -ne $Dest) {
+  Say "updated $(Split-Path $Old -Leaf) -> $Version"
 } else {
-  Say "installed $Version. run 'nako serve' to start it; rerun this script to update."
+  Say "$Version is current"
 }

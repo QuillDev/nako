@@ -14,7 +14,7 @@ import { useGroupPicker, useGroupRename } from "./groups";
 import { useRenameDialog } from "./session-actions";
 import { CHAT_DRAG, canDrag, type ChatDrag, sections, useFolded } from "./sidebar-utils";
 import { ChannelRow, ChatRow, DOT, GroupBlock } from "./sidebar-rows";
-import { AgentVersion, AppUpdate, ConnectionDot } from "./sidebar-footer";
+import { AgentVersion, ConnectionDot } from "./sidebar-footer";
 
 type SidebarProps = Pick<Portal, "sessions" | "sessionsState" | "pin" | "archive" | "prefetch" | "setGroup" | "createGroup" | "updateGroup" | "deleteGroup" | "setError" | "rename" | "route" | "outside" | "connected" | "linked" | "agent" | "me"> & {
   currentSession?: string;
@@ -260,7 +260,6 @@ export const Sidebar = memo(function Sidebar({ className, currentSession, curren
           {portal.connected ? (
             <>
               {portal.linked && portal.agent && <AgentVersion version={portal.agent} sessions={sessions} />}
-              <AppUpdate />
             </>
           ) : (
             <span className="px-2 text-muted-foreground text-xs">

@@ -1,0 +1,171 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ensureProfileDirs, getProfileHome, listProfiles, parseEnvFile } from "../src/config/index.ts";
+import { openDatabase } from "../src/db/database.ts";
+import { SessionStore } from "../src/db/sessions.ts";
+import { MemoryStore } from "../src/memory/store.ts";
+import { SkillsStore } from "../src/skills/store.ts";
+import { Fernet, generateFernetKey } from "../src/vault/fernet.ts";
+import { SecretsVault } from "../src/vault/vault.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("SessionStore on Kysely (SQLite)", () => {
+  test("creates sessions, appends messages, searches via FTS5, and records usage", async () => {
+    const appDb = await openDatabase(":memory:");
+    try {
+      const store = new SessionStore(appDb);
+      const sess = await store.createSession({
+        source: "portal",
+        chatId: "chat-abc",
+        title: "Build bun backend",
+        profileName: "default",
+      });
+      await store.appendMessage({
+        sessionId: sess.id,
+        role: "user",
+        content: "Let us migrate everything to Kysely and Zod",
+      });
+      await store.appendMessage({
+        sessionId: sess.id,
+        role: "assistant",
+        content: "Kysely works across SQLite and Postgres cleanly.",
+      });
+      await store.recordUsage({
+        sessionId: sess.id,
+        model: "claude-opus-4-6",
+        provider: "anthropic",
+        inputTokens: 1200,
+        outputTokens: 350,
+        cacheReadTokens: 800,
+      });
+
+      const found = await store.findByChatId("portal", "chat-abc");
+      expect(found?.id).toBe(sess.id);
+      expect(found?.message_count).toBe(2);
+      expect(found?.input_tokens).toBe(1200);
+
+      const hits = await store.searchMessages("Kysely Postgres");
+      expect(hits.length).toBeGreaterThanOrEqual(1);
+      expect(hits[0]?.sessionId).toBe(sess.id);
+
+      await store.setArchived(sess.id, true);
+      expect((await store.listSessions({ source: "portal" })).length).toBe(0);
+      expect((await store.listSessions({ source: "portal", archived: true })).length).toBe(1);
+    } finally {
+      await appDb.close();
+    }
+  });
+});
+
+const pgTestUrl = process.env.NAKO_TEST_POSTGRES_URL;
+describe.skipIf(!pgTestUrl)("SessionStore on Kysely (Postgres)", () => {
+  test("runs session CRUD, usage, and full-text search on Postgres", async () => {
+    const appDb = await openDatabase(pgTestUrl!);
+    try {
+      const store = new SessionStore(appDb);
+      const sess = await store.createSession({
+        source: "portal",
+        chatId: `pg-${Date.now()}`,
+        title: "Postgres smoke test",
+      });
+      await store.appendMessage({
+        sessionId: sess.id,
+        role: "user",
+        content: "Verifying Postgres tsvector search works natively",
+      });
+      const hits = await store.searchMessages("tsvector natively");
+      expect(hits.some((h) => h.sessionId === sess.id)).toBe(true);
+    } finally {
+      await appDb.close();
+    }
+  });
+});
+
+describe("Fernet + SecretsVault", () => {
+  test("encrypts, decrypts, rejects tampered tokens, and redacts secret values", () => {
+    const key = generateFernetKey();
+    const f = new Fernet(key);
+    const token = f.encrypt("super-secret-api-token-123");
+    expect(f.decrypt(token).toString("utf8")).toBe("super-secret-api-token-123");
+
+    const tampered = Buffer.from(token);
+    tampered[tampered.length - 5] = tampered[tampered.length - 5]! ^ 0x01;
+    expect(() => f.decrypt(tampered)).toThrow();
+
+    const home = makeTempDir("nako-vault-");
+    const vault = new SecretsVault(home);
+    try {
+      vault.put("STRIPE_KEY", "sk_live_abc123456789", { note: "test key", origin: "you" });
+      expect(vault.get("STRIPE_KEY")).toBe("sk_live_abc123456789");
+      expect(vault.list().map((s) => s.name)).toEqual(["STRIPE_KEY"]);
+      expect(vault.redact("curl -H sk_live_abc123456789")).toBe("curl -H [REDACTED:STRIPE_KEY]");
+      expect(vault.remove("STRIPE_KEY")).toBe(true);
+      expect(vault.get("STRIPE_KEY")).toBeNull();
+    } finally {
+      vault.close();
+    }
+  });
+});
+
+describe("MemoryStore & SkillsStore & Profiles", () => {
+  test("applies atomic memory batches and enforces char budget", () => {
+    const home = makeTempDir("nako-mem-");
+    const mem = new MemoryStore(home, { memory: 60, user: 60 });
+    mem.apply("memory", [
+      { action: "add", content: "First fact" },
+      { action: "add", content: "Second fact" },
+    ]);
+    expect(mem.readEntries("memory")).toEqual(["First fact", "Second fact"]);
+
+    mem.apply("memory", [
+      { action: "patch", old_text: "First", content: "Updated" },
+      { action: "remove", old_text: "Second fact" },
+    ]);
+    expect(mem.readEntries("memory")).toEqual(["Updated fact"]);
+
+    expect(() => mem.apply("memory", [{ action: "add", content: "x".repeat(80) }])).toThrow();
+    expect(mem.readEntries("memory")).toEqual(["Updated fact"]);
+  });
+
+  test("discovers, views, and patches skills", () => {
+    const home = makeTempDir("nako-skills-");
+    const skills = new SkillsStore(home);
+    skills.create(
+      "demo-skill",
+      `---\nname: demo-skill\ndescription: "Use when testing skills."\n---\n\n# Demo\nHello\n`,
+      "software-development",
+    );
+    expect(skills.list().map((s) => s.name)).toEqual(["demo-skill"]);
+    skills.writeLinkedFile("demo-skill", "references/guide.md", "Guide body");
+    expect(skills.view("demo-skill", "references/guide.md").content).toBe("Guide body");
+    skills.patch("demo-skill", "Hello", "Updated");
+    expect(skills.view("demo-skill").content).toContain("Updated");
+  });
+
+  test("resolves multi-profile directories and parses .env files", () => {
+    const root = makeTempDir("nako-profiles-");
+    ensureProfileDirs(getProfileHome("default", root));
+    ensureProfileDirs(getProfileHome("personal", root));
+    expect(listProfiles(root)).toEqual(["default", "personal"]);
+    expect(parseEnvFile('FOO="bar"\nexport BAZ=123\n# comment\n')).toEqual({
+      FOO: "bar",
+      BAZ: "123",
+    });
+  });
+});

@@ -1,0 +1,382 @@
+/** The streaming agent turn: provider rounds, parallel tool execution, steering, cancellation, usage. */
+import type { SessionStore } from "../db/sessions.ts";
+import { contextWindowFor, type ModelRoute, streamWithFallback } from "../providers/registry.ts";
+import type { ChatMessage, StreamEvent, ToolCall, ToolContext, ToolSchemaSpec, UsageStats } from "../providers/types.ts";
+import { compactIfNeeded, rowToMessage, splitHistory, systemWithSummaries } from "./compaction.ts";
+
+export interface ToolExecutor {
+  execute(call: ToolCall, ctx: ToolContext): Promise<unknown>;
+}
+
+/** User messages typed while a turn runs; drained between tool rounds. */
+export class SteeringQueue {
+  #items: string[] = [];
+
+  push(text: string): void {
+    if (text.trim()) this.#items.push(text);
+  }
+
+  drain(): string[] {
+    const out = this.#items;
+    this.#items = [];
+    return out;
+  }
+
+  get size(): number {
+    return this.#items.length;
+  }
+}
+
+export type ToolOutcome = { content: string; isError: boolean; durationMs: number };
+
+export type TurnStatus = "completed" | "interrupted" | "paused" | "max-turns" | "repeated-errors" | "error";
+
+/** The abort reason when Nako is restarting, so a stopped tool says why. */
+export class RestartInterrupt extends Error {
+  constructor() {
+    super("Nako restarted before this finished");
+  }
+}
+
+export type TurnResult = {
+  status: TurnStatus;
+  /** Final assistant text of the last round. */
+  text: string;
+  rounds: number;
+  usage: UsageStats;
+  route?: { provider: string; model: string };
+  error?: string;
+};
+
+export type TurnCallbacks = {
+  onTextDelta?: (text: string) => void;
+  onReasoningDelta?: (text: string) => void;
+  onToolStart?: (call: ToolCall) => void;
+  onToolEnd?: (call: ToolCall, outcome: ToolOutcome) => void;
+  onSteer?: (text: string) => void;
+  onFallback?: (from: ModelRoute, error: unknown) => void;
+  onCompaction?: (summary: string) => void;
+  onTurnComplete?: (result: TurnResult) => void;
+};
+
+export type RunTurnOptions = {
+  store: SessionStore;
+  sessionId: string;
+  routes: ModelRoute[];
+  systemPrompt: string;
+  /** Appended to the session before the first round; omit to continue from stored history. */
+  userMessage?: string;
+  tools?: ToolSchemaSpec[];
+  executor?: ToolExecutor;
+  toolContext: Omit<ToolContext, "sessionId" | "signal">;
+  steering?: SteeringQueue;
+  signal?: AbortSignal;
+  /** True once the turn should stop before its next provider call; the transcript is left ready to continue. */
+  shouldPause?: () => boolean;
+  /** Provider calls allowed in one turn. */
+  maxTurns?: number;
+  /** Consecutive rounds failing with identical tool errors before giving up. */
+  maxRepeatedErrors?: number;
+  maxTokens?: number;
+  reasoningEffort?: string;
+  serviceTier?: string;
+  compaction?: false | { contextWindow?: number; thresholdRatio?: number; keepRatio?: number };
+  callbacks?: TurnCallbacks;
+};
+
+function isAbort(error: unknown, signal?: AbortSignal): boolean {
+  return Boolean(signal?.aborted) || (error instanceof DOMException && error.name === "AbortError");
+}
+
+function stringifyResult(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value === undefined) return "";
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function addUsage(total: UsageStats, u: UsageStats): void {
+  total.inputTokens += u.inputTokens;
+  total.outputTokens += u.outputTokens;
+  total.cacheReadTokens = (total.cacheReadTokens ?? 0) + (u.cacheReadTokens ?? 0);
+  total.cacheWriteTokens = (total.cacheWriteTokens ?? 0) + (u.cacheWriteTokens ?? 0);
+  total.reasoningTokens = (total.reasoningTokens ?? 0) + (u.reasoningTokens ?? 0);
+}
+
+async function executeSafely(executor: ToolExecutor, call: ToolCall, ctx: ToolContext): Promise<{ content: string; isError: boolean }> {
+  try {
+    return { content: stringifyResult(await executor.execute(call, ctx)), isError: false };
+  } catch (error) {
+    return { content: `Error: ${error instanceof Error ? error.message : String(error)}`, isError: true };
+  }
+}
+
+/** Runs one call; an abort resolves it at once as interrupted so the turn can stop without waiting. */
+async function runTool(executor: ToolExecutor | undefined, call: ToolCall, ctx: ToolContext, signal: AbortSignal | undefined): Promise<ToolOutcome> {
+  const started = performance.now();
+  const done = (r: { content: string; isError: boolean }): ToolOutcome => ({ ...r, durationMs: performance.now() - started });
+  if (!executor) return done({ content: `Error: no tool executor is configured for "${call.name}"`, isError: true });
+  if (signal?.aborted) return done({ content: "Error: interrupted before the tool ran", isError: true });
+  const { promise: aborted, resolve } = Promise.withResolvers<{ content: string; isError: boolean }>();
+  const onAbort = () => {
+    const why = signal?.reason instanceof RestartInterrupt ? "stopped because Nako restarted before it finished" : "interrupted by the user";
+    resolve({ content: `Error: ${why}`, isError: true });
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    return done(await Promise.race([executeSafely(executor, call, ctx), aborted]));
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+type RoundOutput = {
+  text: string;
+  reasoning: string;
+  signature: string;
+  finishReason: string;
+  calls: ToolCall[];
+};
+
+class TurnRunner {
+  readonly #opts: RunTurnOptions;
+  readonly #callbacks: TurnCallbacks;
+  readonly #usage: UsageStats = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 };
+  // Anthropic thinking signatures aren't stored in the DB; keep them for this turn's tool rounds.
+  readonly #signatures = new Map<number, string>();
+  #rounds = 0;
+  #lastText = "";
+  #lastRoute: ModelRoute | undefined;
+  #errorKey = "";
+  #errorCount = 0;
+  #error: string | undefined;
+  /** The round being streamed, kept so an abort can persist what arrived. */
+  #partial: RoundOutput | null = null;
+
+  constructor(opts: RunTurnOptions) {
+    this.#opts = opts;
+    this.#callbacks = opts.callbacks ?? {};
+  }
+
+  async run(): Promise<TurnResult> {
+    const { store, sessionId } = this.#opts;
+    if (this.#opts.userMessage !== undefined) {
+      await store.appendMessage({ sessionId, role: "user", content: this.#opts.userMessage });
+    }
+    const maxTurns = this.#opts.maxTurns ?? 60;
+    while (this.#rounds < maxTurns) {
+      const status = await this.#round();
+      if (status) return this.#finish(status);
+    }
+    return this.#finish("max-turns");
+  }
+
+  /** One provider call plus its tools. Returns a final status, or null to keep going. */
+  async #round(): Promise<TurnStatus | null> {
+    const signal = this.#opts.signal;
+    if (this.#opts.shouldPause?.()) {
+      await this.#injectSteering();
+      return "paused";
+    }
+    if (signal?.aborted || !(await this.#compact())) return "interrupted";
+    this.#rounds++;
+    let output: RoundOutput;
+    try {
+      output = await this.#stream();
+    } catch (error) {
+      return this.#streamFailed(error);
+    }
+    this.#lastText = output.text;
+    const assistant = await this.#opts.store.appendMessage({
+      sessionId: this.#opts.sessionId,
+      role: "assistant",
+      content: output.text,
+      toolCalls: output.calls.length > 0 ? JSON.stringify(output.calls) : null,
+      reasoning: output.reasoning || null,
+      finishReason: output.finishReason,
+    });
+    if (output.signature) this.#signatures.set(assistant.id, output.signature);
+
+    if (output.calls.length === 0) {
+      if (signal?.aborted) return "interrupted";
+      return (await this.#injectSteering()) ? null : "completed";
+    }
+    const outcomes = await this.#runTools(output.calls);
+    if (signal?.aborted) return "interrupted";
+    if (this.#repeatedErrors(output.calls, outcomes)) return "repeated-errors";
+    await this.#injectSteering();
+    return null;
+  }
+
+  /** False when compaction was interrupted. A failed summary leaves history intact and the turn goes on. */
+  async #compact(): Promise<boolean> {
+    const { compaction, routes } = this.#opts;
+    if (compaction === false || !routes[0]) return true;
+    const settings = compaction ?? {};
+    try {
+      const result = await compactIfNeeded({
+        store: this.#opts.store,
+        sessionId: this.#opts.sessionId,
+        routes,
+        systemPrompt: this.#opts.systemPrompt,
+        contextWindow: settings.contextWindow ?? contextWindowFor(routes[0].model),
+        thresholdRatio: settings.thresholdRatio,
+        keepRatio: settings.keepRatio,
+        signal: this.#opts.signal,
+      });
+      if (result.compacted) this.#callbacks.onCompaction?.(result.summary ?? "");
+      if (result.usage) addUsage(this.#usage, result.usage);
+      return true;
+    } catch (error) {
+      return !isAbort(error, this.#opts.signal);
+    }
+  }
+
+  async #history(): Promise<{ system: string; messages: ChatMessage[] }> {
+    const rows = await this.#opts.store.getMessages(this.#opts.sessionId, { activeOnly: true });
+    const { summaries, conversation } = splitHistory(rows);
+    let lastUserIdx = -1;
+    for (let i = conversation.length - 1; i >= 0; i -= 1) {
+      if (conversation[i]!.role === "user") {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    const messages = conversation.map((row, idx) => {
+      const msg = rowToMessage(row, { inlineImages: idx === lastUserIdx });
+      const signature = this.#signatures.get(row.id);
+      if (signature) msg.reasoningSignature = signature;
+      return msg;
+    });
+    return { system: systemWithSummaries(this.#opts.systemPrompt, summaries), messages };
+  }
+
+  async #stream(): Promise<RoundOutput> {
+    const { system, messages } = await this.#history();
+    const out: RoundOutput = { text: "", reasoning: "", signature: "", finishReason: "stop", calls: [] };
+    this.#partial = out;
+    const request = {
+      systemPrompt: system,
+      messages,
+      tools: this.#opts.tools,
+      maxTokens: this.#opts.maxTokens,
+      reasoningEffort: this.#opts.reasoningEffort,
+      serviceTier: this.#opts.serviceTier,
+      signal: this.#opts.signal,
+    };
+    for await (const { route, event } of streamWithFallback(this.#opts.routes, request, this.#callbacks.onFallback)) {
+      this.#lastRoute = route;
+      await this.#onEvent(route, event, out);
+    }
+    return out;
+  }
+
+  async #onEvent(route: ModelRoute, event: StreamEvent, out: RoundOutput): Promise<void> {
+    switch (event.type) {
+      case "text-delta":
+        out.text += event.text;
+        this.#callbacks.onTextDelta?.(event.text);
+        break;
+      case "reasoning-delta":
+        out.reasoning += event.text;
+        this.#callbacks.onReasoningDelta?.(event.text);
+        break;
+      case "reasoning-signature":
+        out.signature = event.signature;
+        break;
+      case "tool-call":
+        out.calls.push(event.call);
+        break;
+      case "usage":
+        addUsage(this.#usage, event.usage);
+        await this.#opts.store.recordUsage({ sessionId: this.#opts.sessionId, model: route.model, provider: route.provider, ...event.usage });
+        break;
+      default:
+        out.finishReason = event.finishReason;
+    }
+  }
+
+  /** On abort, keep whatever text streamed so the transcript shows where it stopped. */
+  async #streamFailed(error: unknown): Promise<TurnStatus> {
+    if (!isAbort(error, this.#opts.signal)) {
+      this.#error = error instanceof Error ? error.message : String(error);
+      return "error";
+    }
+    const partial = this.#partial;
+    if (partial && (partial.text || partial.reasoning)) {
+      this.#lastText = partial.text;
+      await this.#opts.store.appendMessage({
+        sessionId: this.#opts.sessionId,
+        role: "assistant",
+        content: partial.text,
+        reasoning: partial.reasoning || null,
+        finishReason: "interrupted",
+      });
+    }
+    return "interrupted";
+  }
+
+  async #runTools(calls: ToolCall[]): Promise<ToolOutcome[]> {
+    const ctx: ToolContext = { ...this.#opts.toolContext, sessionId: this.#opts.sessionId, signal: this.#opts.signal };
+    const outcomes = await Promise.all(
+      calls.map(async (call) => {
+        this.#callbacks.onToolStart?.(call);
+        const outcome = await runTool(this.#opts.executor, call, ctx, this.#opts.signal);
+        this.#callbacks.onToolEnd?.(call, outcome);
+        return outcome;
+      }),
+    );
+    // Results go in call order so every tool call has its result right after the assistant message.
+    for (const [i, call] of calls.entries()) {
+      await this.#opts.store.appendMessage({
+        sessionId: this.#opts.sessionId,
+        role: "tool",
+        content: outcomes[i]!.content,
+        toolCallId: call.id,
+        toolName: call.name,
+      });
+    }
+    return outcomes;
+  }
+
+  #repeatedErrors(calls: ToolCall[], outcomes: ToolOutcome[]): boolean {
+    if (!outcomes.every((o) => o.isError)) {
+      this.#errorKey = "";
+      this.#errorCount = 0;
+      return false;
+    }
+    const key = calls
+      .map((c, i) => `${c.name}:${JSON.stringify(c.arguments)}:${outcomes[i]!.content}`)
+      .toSorted()
+      .join("|");
+    this.#errorCount = key === this.#errorKey ? this.#errorCount + 1 : 1;
+    this.#errorKey = key;
+    if (this.#errorCount < (this.#opts.maxRepeatedErrors ?? 3)) return false;
+    this.#error = outcomes[0]!.content;
+    return true;
+  }
+
+  async #injectSteering(): Promise<boolean> {
+    const queued = this.#opts.steering?.drain() ?? [];
+    for (const text of queued) {
+      await this.#opts.store.appendMessage({ sessionId: this.#opts.sessionId, role: "user", content: text });
+      this.#callbacks.onSteer?.(text);
+    }
+    return queued.length > 0;
+  }
+
+  #finish(status: TurnStatus): TurnResult {
+    const result: TurnResult = { status, text: this.#lastText, rounds: this.#rounds, usage: this.#usage };
+    if (this.#lastRoute) result.route = { provider: this.#lastRoute.provider, model: this.#lastRoute.model };
+    if (this.#error) result.error = this.#error;
+    this.#callbacks.onTurnComplete?.(result);
+    return result;
+  }
+}
+
+export function runAgentTurn(opts: RunTurnOptions): Promise<TurnResult> {
+  return new TurnRunner(opts).run();
+}

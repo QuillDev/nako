@@ -1,0 +1,349 @@
+import { Database } from "bun:sqlite";
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { z } from "zod";
+import { openDatabase } from "../src/db/database.ts";
+import { SessionStore } from "../src/db/sessions.ts";
+import { MemoryStore } from "../src/memory/store.ts";
+import type { ToolContext } from "../src/providers/types.ts";
+import { SkillsStore } from "../src/skills/store.ts";
+import { nextCronRun } from "../src/tools/cron.ts";
+import { createBuiltinTools, defineTool, ToolRegistry } from "../src/tools/index.ts";
+import { SecretsVault } from "../src/vault/vault.ts";
+
+const cleanups: Array<() => unknown> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()!();
+});
+
+function tempDir(prefix = "nako-tools-"): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+type Any = Record<string, any>;
+
+function setup(options: { sessionId?: string } = {}) {
+  const home = tempDir();
+  const work = join(home, "work");
+  mkdirSync(work);
+  const vault = new SecretsVault(home);
+  const built = createBuiltinTools({ profileHome: home, vault, memory: new MemoryStore(home, { memory: 120 }), skills: new SkillsStore(home) });
+  cleanups.push(() => {
+    built.shutdown();
+    vault.close();
+  });
+  const ctx: ToolContext = { sessionId: options.sessionId ?? "s1", profileName: "default", profileHome: home, cwd: work };
+  const call = async (name: string, args: unknown, c: ToolContext = ctx) => (await built.registry.call(name, args, c)) as Any;
+  return { home, work, vault, registry: built.registry, ctx, call };
+}
+
+describe("files", () => {
+  test("write creates dirs; overwriting needs a fresh read in the same session", async () => {
+    const { work, ctx, call } = setup();
+    const path = join(work, "deep/dir/notes.txt");
+
+    expect(await call("write_file", { path: "deep/dir/notes.txt", content: "one\ntwo\n" })).toMatchObject({ path, dirs_created: true });
+    expect((await call("read_file", { path })).content).toBe("1|one\n2|two");
+
+    // Another session never read it, so it may not overwrite it.
+    const other = { ...ctx, sessionId: "s2" };
+    expect((await call("write_file", { path, content: "clobbered" }, other)).error).toContain("has not been read");
+    expect(readFileSync(path, "utf8")).toBe("one\ntwo\n");
+
+    // Changed on disk after our read: refused until re-read.
+    writeFileSync(path, "edited elsewhere\n");
+    utimesSync(path, new Date(), new Date(Date.now() + 5000));
+    expect((await call("write_file", { path, content: "mine" })).error).toContain("changed on disk");
+    expect(readFileSync(path, "utf8")).toBe("edited elsewhere\n");
+    await call("read_file", { path }, other);
+    expect((await call("write_file", { path, content: "mine" }, other)).error).toBeUndefined();
+    expect(readFileSync(path, "utf8")).toBe("mine");
+  });
+
+  test("read_file pages by line and describes SQLite databases", async () => {
+    const { work, call } = setup();
+    writeFileSync(join(work, "long.txt"), Array.from({ length: 10 }, (_, i) => `line ${i + 1}`).join("\n"));
+    const page = await call("read_file", { path: "long.txt", offset: 4, limit: 3 });
+    expect(page).toMatchObject({ content: "4|line 4\n5|line 5\n6|line 6", total_lines: 10, next_offset: 7 });
+
+    const db = new Database(join(work, "app.db"));
+    db.run("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)");
+    db.run("INSERT INTO users (name) VALUES ('quill'), ('nako')");
+    db.close();
+    const described = (await call("read_file", { path: "app.db" })).content as string;
+    expect(described).toContain("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)");
+    expect(described).toContain("2 rows");
+    expect(described).toContain('{"id":2,"name":"nako"}');
+
+    expect((await call("read_file", { path: "missing.txt" })).error).toContain("File not found");
+  });
+
+  test("patch replaces exact and whitespace-shifted text, refuses ambiguity, returns a diff", async () => {
+    const { work, call } = setup();
+    const path = join(work, "app.ts");
+    writeFileSync(path, "function a() {\n    return 1;\n}\nconst x = 1;\nconst y = 1;\n");
+
+    const exact = await call("patch", { path, old_string: "return 1;", new_string: "return 2;" });
+    expect(exact.diff).toContain("-    return 1;\n+    return 2;");
+
+    const fuzzy = await call("patch", { path, old_string: "function a() {\n  return 2;\n}", new_string: "function a() {\n  return 3;\n}" });
+    expect(fuzzy.strategy).toBe("whitespace-tolerant");
+    expect(readFileSync(path, "utf8")).toBe("function a() {\n  return 3;\n}\nconst x = 1;\nconst y = 1;\n");
+
+    expect((await call("patch", { path, old_string: "= 1;", new_string: "= 9;" })).error).toContain("matches 2 places");
+    expect(readFileSync(path, "utf8")).toContain("const x = 1;");
+    expect((await call("patch", { path, old_string: "= 1;", new_string: "= 9;", replace_all: true })).replacements).toBe(2);
+    expect(readFileSync(path, "utf8")).toEndWith("const x = 9;\nconst y = 9;\n");
+  });
+
+  test("search_files finds content matches and files by glob", async () => {
+    const { work, call } = setup();
+    mkdirSync(join(work, "src"));
+    writeFileSync(join(work, "src/a.ts"), "const needle = 1;\n");
+    writeFileSync(join(work, "src/b.md"), "no match here\nneedle in docs\n");
+    const content = await call("search_files", { pattern: "needle", file_glob: "*.ts" });
+    expect(content.matches).toEqual([`${join(work, "src/a.ts")}:1:const needle = 1;`]);
+    const files = await call("search_files", { pattern: "*.md", target: "files" });
+    expect(files.matches).toEqual([join(work, "src/b.md")]);
+  });
+});
+
+describe("terminal", () => {
+  test("keeps cwd and exports per session, truncates huge output to a spill file", async () => {
+    const { work, ctx, call } = setup();
+    mkdirSync(join(work, "sub"));
+    await call("terminal", { command: "cd sub && export GREETING=hi" });
+    expect(await call("terminal", { command: 'echo "$GREETING from $(basename $PWD)"' })).toMatchObject({ output: "hi from sub\n", exit_code: 0 });
+    // A different session starts fresh.
+    expect((await call("terminal", { command: 'echo "[$GREETING]"' }, { ...ctx, sessionId: "s2" })).output).toBe("[]\n");
+
+    expect(await call("terminal", { command: "echo boom >&2; exit 7" })).toMatchObject({ exit_code: 7, output: "boom\n" });
+
+    const big = await call("terminal", { command: "seq 1 30000" });
+    expect(big.output.length).toBeLessThan(60_000);
+    expect(big.output).toStartWith("1\n2\n");
+    expect(big.output).toEndWith("29999\n30000\n");
+    expect(readFileSync(big.output_file, "utf8").split("\n")[14_999]).toBe("15000");
+  });
+
+  test("background processes take input, report output, and get killed", async () => {
+    const { call } = setup();
+    const started = await call("terminal", { command: "while read line; do echo \"got $line\"; done", background: true });
+    const id = started.session_id as string;
+    await call("process_manage", { action: "submit", session_id: id, data: "ping" });
+    let seen = "";
+    for (let i = 0; i < 50 && !seen.includes("got ping"); i++) {
+      seen += (await call("process_manage", { action: "poll", session_id: id })).output;
+      await Bun.sleep(20);
+    }
+    expect(seen).toBe("got ping\n");
+    expect((await call("process_manage", { action: "list" })).processes).toHaveLength(1);
+    expect(await call("process_manage", { action: "kill", session_id: id })).toMatchObject({ status: "exited" });
+
+    const pty = await call("terminal", { command: "test -t 1 && echo tty", background: true, pty: true });
+    const done = await call("process_manage", { action: "wait", session_id: pty.session_id, timeout: 10 });
+    expect(done).toMatchObject({ status: "exited", exit_code: 0, timed_out: false });
+    expect(done.output.trim()).toBe("tty");
+  });
+
+  test("vault secrets never appear in foreground or background output, even printed in pieces", async () => {
+    const { vault, call } = setup();
+    vault.put("API_TOKEN", "sk-live-1234567890");
+    expect((await call("terminal", { command: "echo token=sk-live-1234567890" })).output).toBe("token=[REDACTED:API_TOKEN]\n");
+
+    const bg = await call("terminal", { command: "printf 'key: sk-live-12'; sleep 0.4; printf '34567890 done'", background: true });
+    let out = "";
+    let status = "running";
+    while (status === "running") {
+      const p = await call("process_manage", { action: "poll", session_id: bg.session_id });
+      out += p.output;
+      status = p.status;
+      await Bun.sleep(50);
+    }
+    out += (await call("process_manage", { action: "poll", session_id: bg.session_id })).output;
+    expect(out).toBe("key: [REDACTED:API_TOKEN] done");
+  });
+});
+
+describe("memory, skills, sessions, todo, cron", () => {
+  test("memory batches apply atomically against the char limit", async () => {
+    const { home, call } = setup();
+    expect(await call("memory", { target: "memory", operations: [{ action: "add", content: "uses bun" }, { action: "add", content: "UTC host" }] })).toMatchObject({
+      success: true,
+      entries: 2,
+    });
+    const tooBig = await call("memory", { target: "memory", operations: [{ action: "remove", old_text: "UTC" }, { action: "add", content: "x".repeat(200) }] });
+    expect(tooBig.error).toContain("exceed");
+    expect(new MemoryStore(home).readEntries("memory")).toEqual(["uses bun", "UTC host"]);
+    await call("memory", { target: "memory", operations: [{ action: "patch", old_text: "uses bun", content: "uses bun 1.4" }] });
+    expect(new MemoryStore(home).readEntries("memory")).toEqual(["uses bun 1.4", "UTC host"]);
+  });
+
+  test("skill_manage creates and edits skills, and rolls back a failing batch", async () => {
+    const { call } = setup();
+    const skill = "---\nname: deploy\ndescription: Use when deploying.\n---\n\n# Deploy\nRun the thing.\n";
+    expect((await call("skill_manage", { operations: [
+      { action: "create", name: "deploy", content: skill, category: "devops" },
+      { action: "write_file", name: "deploy", file_path: "references/steps.md", file_content: "step 1" },
+    ] })).success).toBe(true);
+
+    const failed = await call("skill_manage", { operations: [
+      { action: "patch", name: "deploy", old_string: "Run the thing.", new_string: "Run it carefully." },
+      { action: "create", name: "other", content: "---\nname: other\ndescription: x\n---\n" },
+      { action: "patch", name: "deploy", old_string: "not in the file", new_string: "y" },
+    ] });
+    expect(failed.error).toContain("Operation 3");
+
+    const listed = await call("skills_list", {});
+    expect(listed.skills).toEqual([{ name: "deploy", description: "Use when deploying.", category: "devops" }]);
+    const view = await call("skill_view", { name: "deploy" });
+    expect(view.content).toBe(skill);
+    expect(view.linked_files).toEqual(["references/steps.md"]);
+    expect((await call("skill_view", { name: "deploy", file_path: "references/steps.md" })).content).toBe("step 1");
+  });
+
+  test("session_search finds past messages and reads a session", async () => {
+    const home = tempDir();
+    const appDb = await openDatabase(":memory:");
+    cleanups.push(() => appDb.close());
+    const sessions = new SessionStore(appDb);
+    const s = await sessions.createSession({ source: "portal", title: "Kysely talk" });
+    await sessions.appendMessage({ sessionId: s.id, role: "user", content: "How do I migrate to Kysely?" });
+    await sessions.appendMessage({ sessionId: s.id, role: "assistant", content: "Start with the schema." });
+    const { registry } = createBuiltinTools({ profileHome: home, sessions });
+    const c = { sessionId: "now", profileName: "default", profileHome: home, cwd: home };
+
+    const hits = (await registry.call("session_search", { query: "migrate kysely" }, c)) as Any;
+    expect(hits.results).toHaveLength(1);
+    expect(hits.results[0]).toMatchObject({ session_id: s.id, title: "Kysely talk", role: "user" });
+    const read = (await registry.call("session_search", { session_id: s.id, limit: 1, offset: 1 }, c)) as Any;
+    expect(read.messages.map((m: Any) => m.content)).toEqual(["Start with the schema."]);
+  });
+
+  test("todo_list replaces and merges per session", async () => {
+    const { ctx, call } = setup();
+    await call("todo_list", { todos: [{ id: "1", content: "write code" }, { id: "2", content: "run tests" }] });
+    const merged = await call("todo_list", { merge: true, todos: [{ id: "1", status: "completed" }, { id: "3", content: "open PR", status: "in_progress" }] });
+    expect(merged.todos).toEqual([
+      { id: "1", content: "write code", status: "completed" },
+      { id: "2", content: "run tests", status: "pending" },
+      { id: "3", content: "open PR", status: "in_progress" },
+    ]);
+    expect((await call("todo_list", {}, { ...ctx, sessionId: "other" })).todos).toEqual([]);
+    expect((await call("todo_list", { todos: [{ id: "9", content: "fresh start" }] })).todos).toEqual([{ id: "9", content: "fresh start", status: "pending" }]);
+  });
+
+  test("cronjob_manage keeps jobs.json compatible and leaves other runtimes' fields alone", async () => {
+    const { home, call } = setup();
+    mkdirSync(join(home, "cron"), { recursive: true });
+    const legacy = { id: "19a3c3167e8a", name: "email-watch", prompt: "watch", schedule: { kind: "interval", minutes: 15, display: "every 15m" }, enabled: true, state: "scheduled", next_run_at: null, fire_claim: { by: "python" }, last_dispatch: { kind: "on_time" } };
+    writeFileSync(join(home, "cron/jobs.json"), JSON.stringify({ jobs: [legacy], updated_at: "2026-11-01T00:00:00+00:00" }));
+
+    const created = await call("cronjob_manage", { action: "create", name: "standup", prompt: "post standup", schedule: "0 17 * * 1-5", timezone: "America/Los_Angeles", deliver: "slack" });
+    expect(created.created).toMatchObject({ name: "standup", schedule: "0 17 * * 1-5", enabled: true, deliver: "slack" });
+    expect(new Date(created.created.next_run_at).getTime()).toBeGreaterThan(Date.now());
+
+    await call("cronjob_manage", { action: "edit", job_id: "email-watch", schedule: "every 2h" });
+    await call("cronjob_manage", { action: "pause", job_id: "19a3c3167e8a" });
+    const file = JSON.parse(readFileSync(join(home, "cron/jobs.json"), "utf8")) as { jobs: Any[] };
+    const watch = file.jobs.find((j) => j.id === "19a3c3167e8a")!;
+    expect(watch).toMatchObject({ schedule: { kind: "interval", minutes: 120, display: "every 2h" }, enabled: false, state: "paused", fire_claim: { by: "python" }, last_dispatch: { kind: "on_time" } });
+    expect(file.jobs.find((j) => j.name === "standup")).toMatchObject({ schedule: { kind: "cron", expr: "0 17 * * 1-5" }, timezone: "America/Los_Angeles", repeat: { times: null, completed: 0 } });
+
+    expect((await call("cronjob_manage", { action: "remove", job_id: created.created.id })).removed).toBe(created.created.id);
+    expect((await call("cronjob_manage", { action: "list" })).jobs.map((j: Any) => j.name)).toEqual(["email-watch"]);
+    expect((await call("cronjob_manage", { action: "create", prompt: "x", schedule: "whenever" })).error).toContain("Unrecognized schedule");
+  });
+
+  test("cron expressions fire on the next matching local time", () => {
+    // Friday 2026-11-27 12:00 PST → 17:00 PST the same day.
+    expect(nextCronRun("0 17 * * 1-5", new Date("2026-11-27T20:00:00Z"), "America/Los_Angeles").toISOString()).toBe("2026-11-28T01:00:00.000Z");
+    // Friday 18:00 PST → skips the weekend to Monday 17:00 PST.
+    expect(nextCronRun("0 17 * * 1-5", new Date("2026-11-28T02:00:00Z"), "America/Los_Angeles").toISOString()).toBe("2026-12-01T01:00:00.000Z");
+    expect(nextCronRun("*/15 * * * *", new Date("2026-11-27T10:07:30Z")).toISOString()).toBe("2026-11-27T10:15:00.000Z");
+  });
+});
+
+describe("execute_code", () => {
+  test("python and bun workers call registered tools, keep state, and stop at the call budget", async () => {
+    const { registry, ctx, work } = setup();
+    let counter = 0;
+    registry.register(defineTool({ name: "bump", description: "count", parameters: z.object({ by: z.number().default(1) }), execute: async ({ by }) => ({ value: (counter += by) }) }));
+    writeFileSync(join(work, "data.txt"), "alpha\nbeta\n");
+    const run = async (args: Any) => (await registry.call("execute_code", args, ctx)) as Any;
+
+    const first = await run({ code: "from nako_tools import read_file, bump\nr = read_file(path='data.txt')\nprint(r['content'])\nb = bump(5)" });
+    expect(first).toMatchObject({ stdout: "1|alpha\n2|beta\n", error: null, tool_calls: 2 });
+    expect((await run({ code: "print(b['value'] * 2)" })).stdout).toBe("10\n");
+
+    const budget = await run({ code: "from nako_tools import bump\nres = [bump() for _ in range(55)]\nprint(sum(1 for r in res if 'error' in r))" });
+    expect(budget.stdout).toBe("5\n");
+    expect(counter).toBe(55);
+
+    const broken = await run({ code: "raise ValueError('nope')" });
+    expect(broken.error).toContain("ValueError: nope");
+
+    const js = await run({ language: "bun", code: "state.hits = await tools.bump({ by: 100 }); console.log(state.hits.value)" });
+    expect(js).toMatchObject({ stdout: "155\n", error: null, tool_calls: 1 });
+    expect((await run({ language: "bun", code: "console.log(state.hits.value + 1)" })).stdout).toBe("156\n");
+  }, 30_000);
+});
+
+describe("deferred tools", () => {
+  test("deferred tools stay out of the model's list but are searchable, describable and callable", async () => {
+    const registry = new ToolRegistry();
+    registry.register(defineTool({ name: "eager_echo", description: "Echo text back", parameters: z.object({ text: z.string() }), execute: async ({ text }) => text }));
+    registry.register(
+      defineTool({
+        name: "slack_send",
+        description: "Send a Slack message to a channel",
+        deferred: true,
+        parameters: z.object({ channel: z.string(), text: z.string().min(1), urgent: z.boolean().default(false) }),
+        execute: async ({ channel, text, urgent }) => ({ sent: `${channel}:${text}:${urgent}` }),
+      }),
+    );
+    const c = { sessionId: "s", profileName: "default", profileHome: tmpdir(), cwd: tmpdir() };
+
+    const specs = registry.specs();
+    expect(specs.map((s) => s.name)).toEqual(["eager_echo", "tool_search", "tool_describe", "tool_call"]);
+    expect(specs.find((s) => s.name === "tool_search")!.description).toContain("- slack_send: Send a Slack message to a channel");
+
+    const search = (await registry.call("tool_search", { queries: ["slack send message", "github"] }, c)) as Any;
+    expect(search.results.map((r: Any) => r.tools.map((t: Any) => t.name))).toEqual([["slack_send"], []]);
+
+    const described = (await registry.call("tool_describe", { names: "slack_send" }, c)) as Any;
+    expect(described.tools[0].inputSchema).toMatchObject({ type: "object", required: ["channel", "text"], properties: { urgent: { type: "boolean", default: false } } });
+
+    const results = (await registry.call("tool_call", { calls: [
+      { name: "slack_send", arguments: { channel: "dev", text: "hi" } },
+      { name: "slack_send", arguments: { channel: "dev", text: "" } },
+    ] }, c)) as Any;
+    expect(results.results[0]).toEqual({ sent: "dev:hi:false" });
+    expect(results.results[1].error).toContain("Invalid arguments for slack_send");
+  });
+});
+
+describe("secrets", () => {
+  test("secret tools expose names and reveal lines, never values", async () => {
+    const home = tempDir();
+    const vault = new SecretsVault(home);
+    cleanups.push(() => vault.close());
+    vault.put("STRIPE_KEY", "sk_test_abcdefgh", { note: "test mode" });
+    const requests: Any[] = [];
+    const { registry } = createBuiltinTools({ profileHome: home, vault, onSecretRequest: (req) => void requests.push(req) });
+    const c = { sessionId: "s9", profileName: "default", profileHome: home, cwd: home };
+
+    const listed = await registry.call("secret_list", {}, c);
+    expect(JSON.stringify(listed)).not.toContain("sk_test_abcdefgh");
+    expect((listed as Any).secrets).toMatchObject([{ name: "STRIPE_KEY", note: "test mode", origin: "you" }]);
+    expect(await registry.call("secret_share", { name: "STRIPE_KEY" }, c)).toEqual({ line: "SECRET:STRIPE_KEY" });
+    expect(await registry.call("secret_request", { name: "OPENAI_KEY", note: "for images" }, c)).toMatchObject({ requested: true, status: "pending" });
+    expect(requests).toEqual([{ sessionId: "s9", name: "OPENAI_KEY", note: "for images", reason: "" }]);
+    expect(existsSync(join(home, "agent-secrets/vault.db"))).toBe(true);
+  });
+});

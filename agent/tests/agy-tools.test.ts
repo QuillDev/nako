@@ -59,7 +59,9 @@ for await(const line of createInterface({input:process.stdin})) {
   const {id,method,params,result} = JSON.parse(line);
   if(method==="initialize") emit({id,result:{agentCapabilities:{}}});
   if(method==="session/new") {
-    if(params.cwd!==process.cwd() || params.mcpServers[0].name!=="nako") process.exit(2);
+    const dir = process.argv[process.argv.indexOf("--gemini-dir") + 1];
+    const config = JSON.parse(require("node:fs").readFileSync(dir + "/config/mcp_config.json", "utf8"));
+    if(params.cwd!==process.cwd() || !config.mcpServers.nako) process.exit(2);
     emit({id,result:{sessionId:"s",models:{currentModelId:"test"}}});
   }
   if(method==="session/prompt") {
@@ -103,6 +105,45 @@ for await(const line of createInterface({input:process.stdin})) {
     expect(ends).toHaveLength(1);
     expect(ends[0]).toMatchObject({ call: starts[0]!.call, isError: true, content: "Permission denied" });
     expect(prompts).toEqual(["native shell"]);
+    expect(events.at(-1)).toEqual({ type: "done", finishReason: "stop" });
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a provider tool that stays quiet longer than the idle timeout still finishes the turn", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "nako-acp-test-"));
+  const fake = join(cwd, "agy");
+  writeFileSync(
+    fake,
+    `#!/usr/bin/env bun
+import {createInterface} from "node:readline";
+const emit = x => console.log(JSON.stringify(x));
+const update = data => emit({method:"session/update",params:{sessionId:"s", update:data}});
+for await(const line of createInterface({input:process.stdin})) {
+  const {id,method} = JSON.parse(line);
+  if(method==="initialize") emit({id,result:{agentCapabilities:{}}});
+  if(method==="session/new") emit({id,result:{sessionId:"s",models:{currentModelId:"test"}}});
+  if(method==="session/prompt") {
+    update({sessionUpdate:"tool_call",toolCallId:"1",kind:"execute",title:"long build",rawInput:{command:"build"}});
+    await Bun.sleep(1500);
+    update({sessionUpdate:"tool_call_update",toolCallId:"1",status:"completed",rawOutput:"built"});
+    update({sessionUpdate:"agent_message_chunk",content:{type:"text",text:"Build finished."}});
+    emit({id:4,result:{stopReason:"end_turn"}});
+  }
+}`,
+  );
+  chmodSync(fake, 0o755);
+  const host: AgentToolHost = { cwd, nativeTools: true, tools: [], execute: async () => null, approve: async () => true };
+  try {
+    const events: StreamEvent[] = [];
+    for await (const event of new AntigravityClient({ command: fake, timeoutMs: 500 }).stream({
+      model: "test",
+      agentHost: host,
+      messages: [{ role: "user", content: "Build it" }],
+    }))
+      events.push(event);
+    expect(events.find((e) => e.type === "provider-tool-end")).toMatchObject({ isError: false, content: "built" });
     expect(events.at(-1)).toEqual({ type: "done", finishReason: "stop" });
   } finally {
     rmSync(cwd, { recursive: true, force: true });

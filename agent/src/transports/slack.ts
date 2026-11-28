@@ -12,6 +12,8 @@ import { SLACK_NO_REPLY } from "./slack-silence.ts";
 
 const API = "https://slack.com/api";
 export const SLACK_LIMIT = 3900;
+/** The runtime and agent commands; other text starting with "/" is an ordinary message. */
+const SLACK_COMMANDS = new Set(["/stop", "/compact", "/status", "/model"]);
 
 const EnvelopeSchema = z.looseObject({
   type: z.string(),
@@ -48,6 +50,8 @@ export type SlackOptions = {
   homeThread?: string | null;
   /** Channels where every message reaches the agent and top-level chatter shares one chat per channel. */
   freeResponseChannels?: string[];
+  /** Slack user ids allowed to run slash commands; nobody else can. */
+  adminUsers?: string[];
   /** Accept messages from other bots; the bot's own messages are always dropped. */
   allowBots?: boolean;
   profile?: string;
@@ -322,7 +326,14 @@ export class SlackTransport {
     if (!said && files.length === 0) return;
     const opening = event.thread_ts && !(await this.runtime.findChat("slack", chatId, this.#options.profile ?? this.runtime.profile));
     const displayName = await this.#displayName(event);
-    const text = `${this.#origin(event, displayName)}${opening ? await this.#threadContext(event) : ""}${said}`;
+    const command = SLACK_COMMANDS.has(said.split(/\s+/)[0]!);
+    if (command && !(event.user && !event.bot_id && (this.#options.adminUsers ?? []).includes(event.user))) {
+      await this.post(event.channel, "only the owner can run commands here.", event.thread_ts ?? null)
+        .catch((error: unknown) => console.error("slack: sending failed", error));
+      return;
+    }
+    // Commands go through bare so the command handler sees them; everything else names its sender.
+    const text = command ? said : `${this.#origin(event, displayName)}${opening ? await this.#threadContext(event) : ""}${said}`;
     const isDm = event.channel_type === "im";
     const threadTs = event.thread_ts ?? null;
     try {

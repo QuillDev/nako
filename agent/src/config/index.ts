@@ -91,7 +91,13 @@ export type AppConfig = z.infer<typeof AppConfigSchema>;
 const SlackExtraSchema = z.looseObject({
   free_response_channels: z.union([z.string(), z.array(z.string())]).optional(),
   allow_bots: z.union([z.string(), z.boolean()]).optional(),
+  allow_admin_from: z.union([z.string(), z.array(z.string())]).optional(),
 });
+
+/** A config list given either as "a,b" or as a YAML list. */
+function idList(value: string | string[]): string[] {
+  return (typeof value === "string" ? value.split(",") : value).map((c) => c.trim()).filter(Boolean);
+}
 
 /** Slack settings in config.yaml; `platforms.slack.extra` wins over the top-level `slack` block. */
 export function slackSettings(config: AppConfig) {
@@ -99,7 +105,8 @@ export function slackSettings(config: AppConfig) {
   const extra = slack.success ? slack.data.extra ?? {} : {};
   const channels = extra.free_response_channels ?? config.slack?.free_response_channels ?? [];
   return {
-    freeResponseChannels: (typeof channels === "string" ? channels.split(",") : channels).map((c) => c.trim()).filter(Boolean),
+    freeResponseChannels: idList(channels),
+    adminUsers: idList(extra.allow_admin_from ?? []),
     allowBots: extra.allow_bots !== false && extra.allow_bots !== "none",
     channelPrompts: config.slack?.channel_prompts ?? {},
     append: config.platform_hints?.slack?.append ?? "",

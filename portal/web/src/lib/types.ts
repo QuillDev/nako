@@ -84,12 +84,17 @@ export type Mesh = { hub: boolean; name?: string; address?: string | null; plugi
 
 export type Sender = { session: string; title: string }
 
+export type MessageDelivery = "sending" | "queued" | "failed"
+
+export type QueuedMessage = { id: string; text: string; timestamp: number; images?: string[] }
+
 export type HistoryMessage =
   // images: local previews for a turn that is still being sent
   // steered: sent while a turn was running, so Hermes fed it into that turn
   // sender: the thread that sent it in (a report back, a brief), when it isn't the person's own
   // timestamp: when it was written, Unix seconds
-  | { role: "user"; text: string; row_id?: string | number; timestamp?: number; images?: string[]; steered?: boolean; sender?: Sender }
+  // delivery: client/server delivery state for messages still in flight, queued, or failed
+  | { role: "user"; text: string; row_id?: string | number; timestamp?: number; images?: string[]; steered?: boolean; sender?: Sender; delivery?: MessageDelivery; client_id?: string }
   // label: the cron job that posted it, when it's a cron post
   // post: a message no prompt asked for, in a chat posts land in (a review's status)
   // ended: the reply that ended its turn, counting turns the app never sees start
@@ -125,6 +130,8 @@ export type OpenSession = {
   requests: PortalRequest[]
   // What the running turn has shown so far, for a chat opened mid-turn.
   live?: Live
+  // User messages accepted while the turn runs and waiting in the steering queue.
+  queued?: QueuedMessage[]
 }
 
 // What the gateway has sent in a chat and not saved yet: a reply streaming in (each edit

@@ -12,23 +12,25 @@ export interface ToolExecutor {
   execute(call: ToolCall, ctx: ToolContext): Promise<unknown>;
 }
 
+export type QueuedSteer = { id?: string; content: string; promptImages: string | null; timestamp: number };
+
 /** User messages typed while a turn runs; drained between tool rounds. */
 export class SteeringQueue {
-  #items: { content: string; promptImages: string | null }[] = [];
-  #receiver?: (text: string, promptImages: string | null) => void;
+  #items: QueuedSteer[] = [];
+  #receiver?: (text: string, promptImages: string | null, id?: string, timestamp?: number) => void;
 
-  forward(receiver: (text: string, promptImages: string | null) => void): void {
+  forward(receiver: (text: string, promptImages: string | null, id?: string, timestamp?: number) => void): void {
     this.#receiver = receiver;
-    for (const item of this.drain()) receiver(item.content, item.promptImages);
+    for (const item of this.drain()) receiver(item.content, item.promptImages, item.id, item.timestamp);
   }
 
-  push(text: string, promptImages: string | null = null): void {
+  push(text: string, promptImages: string | null = null, id?: string, timestamp = Date.now() / 1000): void {
     if (!text.trim()) return;
-    if (this.#receiver) this.#receiver(text, promptImages);
-    else this.#items.push({ content: text, promptImages });
+    if (this.#receiver) this.#receiver(text, promptImages, id, timestamp);
+    else this.#items.push({ id, content: text, promptImages, timestamp });
   }
 
-  drain() {
+  drain(): QueuedSteer[] {
     const out = this.#items;
     this.#items = [];
     return out;
@@ -65,7 +67,7 @@ export type TurnCallbacks = {
   onReasoningDelta?: (text: string) => void;
   onToolStart?: (call: ToolCall) => void;
   onToolEnd?: (call: ToolCall, outcome: ToolOutcome) => void;
-  onSteer?: (text: string) => void;
+  onSteer?: (text: string, id?: string, rowId?: number) => void;
   onFallback?: (from: ModelRoute, error: unknown) => void;
   onCompaction?: (summary: string) => void;
   onTurnComplete?: (result: TurnResult) => void;
@@ -456,8 +458,15 @@ class TurnRunner {
   async #injectSteering(): Promise<boolean> {
     const queued = this.#opts.steering?.drain() ?? [];
     for (const message of queued) {
-      await this.#opts.store.appendMessage({ sessionId: this.#opts.sessionId, role: "user", ...message });
-      this.#callbacks.onSteer?.(message.content);
+      const row = await this.#opts.store.appendMessage({
+        sessionId: this.#opts.sessionId,
+        role: "user",
+        content: message.content,
+        promptImages: message.promptImages,
+        timestamp: message.timestamp,
+        displayKind: "steer",
+      });
+      this.#callbacks.onSteer?.(message.content, message.id, row.id);
     }
     return queued.length > 0;
   }

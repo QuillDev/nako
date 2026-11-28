@@ -1,4 +1,14 @@
-import type { HistoryMessage, Live, OpenSession } from "./types"
+import type { HistoryMessage, Live, OpenSession, QueuedMessage } from "./types"
+
+export type OutboxItem = {
+  id: string
+  session: string
+  text: string
+  images: string[]
+  timestamp: number
+  delivery: "sending" | "failed" | "sent"
+  row_id?: number
+}
 
 export type RequestGeneration = { request: number; turn: number }
 export const isCurrentRequest = (started: RequestGeneration, latest: RequestGeneration) =>
@@ -50,11 +60,88 @@ export function reconcileSession<T extends OpenSession & { loading: boolean; loa
   const kept = !current.loading && current.start < opened.start ? current.messages.slice(0, opened.start - current.start) : []
   const start = opened.start - kept.length
   const messages = current.loading ? opened.messages : current.start === start ? reuse(current.messages, [...kept, ...opened.messages]) : [...kept, ...opened.messages]
-  return { ...current, ...opened, start, messages, loading: false, loadingOlder: current.loadingOlder }
+  const previews = new Map((current.queued ?? []).filter(q => q.images?.length).map(q => [q.id, q.images]))
+  const queued = (opened.queued ?? []).map(q => {
+    const images = previews.get(q.id)
+    return !q.images?.length && images ? { id: q.id, text: q.text, timestamp: q.timestamp, images } : q
+  })
+  return { ...current, ...opened, start, messages, queued, loading: false, loadingOlder: current.loadingOlder }
 }
 
-export function sentMessage<T extends OpenSession>(current: T | null, session: string, message: HistoryMessage): T | null {
-  return current?.session === session ? { ...current, running: true, messages: [...current.messages, message] } : current
+export function upsertQueued(queued: QueuedMessage[] | undefined, item: QueuedMessage): QueuedMessage[] {
+  const list = queued ?? []
+  const at = list.findIndex(q => q.id === item.id)
+  if (at < 0) return [...list, item]
+  const existing = list[at]
+  const merged = !item.images?.length && existing.images?.length ? { ...item, images: existing.images } : item
+  return list.map((q, i) => (i === at ? merged : q))
+}
+
+export function removeQueued(queued: QueuedMessage[] | undefined, id: string): QueuedMessage[] {
+  return (queued ?? []).filter(q => q.id !== id)
+}
+
+export function pruneOutbox(items: OutboxItem[], messages: HistoryMessage[], queued: QueuedMessage[] = []): OutboxItem[] {
+  const queuedIds = new Set(queued.map(q => q.id))
+  const savedRowIds = new Set(messages.flatMap(m => (m.role === "user" && m.row_id !== undefined ? [m.row_id] : [])))
+  const recentUsers = messages.filter(m => m.role === "user").slice(-10)
+  return items.filter(item => {
+    if (queuedIds.has(item.id)) return false
+    if (item.delivery === "sending" || item.delivery === "failed") return true
+    if (item.row_id !== undefined) return !savedRowIds.has(item.row_id)
+    const trimmed = item.text.trim()
+    return !recentUsers.some(m => m.text.trim() === trimmed && (m.timestamp === undefined || m.timestamp >= item.timestamp - 5))
+  })
+}
+
+export function mergeHistoryWithSent(messages: HistoryMessage[], outbox: OutboxItem[]): HistoryMessage[] {
+  const sent = outbox.filter(item => item.delivery === "sent")
+  if (!sent.length) return messages
+  const savedRowIds = new Set(messages.flatMap(m => (m.role === "user" && m.row_id !== undefined ? [m.row_id] : [])))
+  const extra: HistoryMessage[] = []
+  for (const item of sent) {
+    if (item.row_id !== undefined && savedRowIds.has(item.row_id)) continue
+    extra.push({
+      role: "user",
+      text: item.text,
+      row_id: item.row_id ?? item.id,
+      timestamp: item.timestamp,
+      images: item.images.length ? item.images : undefined,
+    })
+  }
+  return extra.length ? [...messages, ...extra] : messages
+}
+
+export function pendingMessages(queued: QueuedMessage[] | undefined, outbox: OutboxItem[]): HistoryMessage[] {
+  const out: HistoryMessage[] = []
+  const seen = new Set<string>()
+  for (const q of queued ?? []) {
+    seen.add(q.id)
+    out.push({
+      role: "user",
+      text: q.text,
+      row_id: q.id,
+      client_id: q.id,
+      timestamp: q.timestamp,
+      images: q.images?.length ? q.images : undefined,
+      delivery: "queued",
+    })
+  }
+  for (const item of outbox) {
+    if (item.delivery !== "sending" && item.delivery !== "failed") continue
+    if (seen.has(item.id)) continue
+    seen.add(item.id)
+    out.push({
+      role: "user",
+      text: item.text,
+      row_id: item.id,
+      client_id: item.id,
+      timestamp: item.timestamp,
+      images: item.images.length ? item.images : undefined,
+      delivery: item.delivery,
+    })
+  }
+  return out
 }
 
 export const cachedLive = (opened: OpenSession) => opened.running ? opened.live ?? null : null

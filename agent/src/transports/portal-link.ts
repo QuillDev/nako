@@ -40,7 +40,7 @@ export const BACKEND_SYNC = [
 ] as const;
 export const BACKEND_ASYNC = ["restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "resolve", "set_session_model"] as const;
 export const HUB_CALLS = [
-  "turn_started", "turn_finished", "outgoing", "ask", "tool", "outside",
+  "turn_started", "turn_finished", "outgoing", "ask", "tool", "message_steered", "sync_turns", "outside",
   "sessions_changed", "secrets_changed", "providers_changed", "mcp_changed", "release_queued",
 ] as const;
 
@@ -129,6 +129,7 @@ export function projectThread(rows: readonly MessageRow[]): Record<string, unkno
         text: row.content,
         row_id: row.id,
         timestamp: row.timestamp,
+        ...(row.display_kind ? { display_kind: row.display_kind } : {}),
         ...(row.reasoning ? { reasoning: row.reasoning } : {}),
       });
     }
@@ -256,6 +257,8 @@ export class PortalLink {
       );
       if (this.#options.gatewayState) this.gatewayChanged(this.#options.gatewayState());
       if (this.#queued) this.tell("release_queued", this.#queued);
+      const active = this.runtime.activePortalTurns();
+      if (active.length) this.tell("sync_turns", active);
       for (const waiter of this.#connectedWaiters.splice(0)) waiter();
       void this.#openHomeChannels();
     });
@@ -343,6 +346,7 @@ export class PortalLink {
         }
         void this.#inOrder(chat, "tool", session.id, event.callId, event.name, event.context, event.state);
       },
+      steered: (_session, event) => void this.#inOrder(chat, "message_steered", chat, event.id ?? "", event.rowId ?? null),
       ask: (_session, request) =>
         this.#inOrder(chat, "ask", chat, { id: request.id, method: request.method, params: request.params, private: request.private ?? {} }),
       finished: (_session, result) => this.#inOrder(chat, "turn_finished", chat, result.outcome),
@@ -404,11 +408,20 @@ export class PortalLink {
     }));
   }
 
-  #startTurn(chat: string, text: string, files: InboundFile[]): void {
+  async #startTurn(chat: string, text: string, files: InboundFile[], id?: string): Promise<Record<string, unknown>> {
     const profile = this.runtime.profile;
-    void this.runtime
-      .handleInbound({ platform: "portal", chatId: chat, text, files, profile, userId: "owner", displayName: "you" }, this.sinkFor(chat))
-      .catch((error: unknown) => console.error(`portal: the turn in ${chat} failed`, error));
+    const { accepted, done } = await this.runtime.acceptInbound(
+      { platform: "portal", chatId: chat, text, id, files, profile, userId: "owner", displayName: "you" },
+      this.sinkFor(chat),
+    );
+    void done.catch((error: unknown) => console.error(`portal: the turn in ${chat} failed`, error));
+    return {
+      delivery: accepted.delivery,
+      id: accepted.id,
+      timestamp: accepted.timestamp,
+      ...(accepted.rowId !== undefined ? { row_id: accepted.rowId } : {}),
+      ...(accepted.text !== undefined ? { text: accepted.text } : {}),
+    };
   }
 
   /** The backend the hub calls: every name in BACKEND_SYNC and BACKEND_ASYNC. */
@@ -539,15 +552,14 @@ export class PortalLink {
         await db.updateTable("sessions").set({ source: "portal", chat_id: String(chat) }).where("id", "=", row.id).execute();
         return row.id;
       },
-      inbound: (chat: string, text: string, files?: PortalFile[] | null) => {
+      inbound: (chat: string, text: string, files?: PortalFile[] | null, clientId?: string | null) => {
         const decoded = (files ?? []).map((f) => ({
           filename: String(f.filename),
           content_type: f.content_type,
           data: Buffer.from(String(f.data), "base64"),
         }));
-        // Accepted here; the turn runs on and reports through the hub calls.
-        this.#startTurn(String(chat), String(text ?? ""), decoded);
-        return null;
+        // Accepted here; reports started vs queued immediately while the turn runs on through hub calls.
+        return this.#startTurn(String(chat), String(text ?? ""), decoded, clientId ? String(clientId) : undefined);
       },
       resolve: (request: { id?: unknown }, result: unknown) => {
         const id = typeof request?.id === "string" ? request.id : "";

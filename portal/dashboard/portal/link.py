@@ -95,7 +95,7 @@ BACKEND_ASYNC = ("restart_work", "restart_thread", "gateway_handoff", "new_threa
 # Reads the server answers itself from the session store while no gateway is connected.
 OFFLINE_READS = ("thread", "chat_of", "title_of", "search_sessions")
 # What the gateway tells the hub.
-HUB_CALLS = ("turn_started", "turn_finished", "outgoing", "ask", "tool", "outside", "sessions_changed", "secrets_changed", "providers_changed", "mcp_changed")
+HUB_CALLS = ("turn_started", "turn_finished", "outgoing", "ask", "tool", "message_steered", "sync_turns", "outside", "sessions_changed", "secrets_changed", "providers_changed", "mcp_changed")
 
 
 def _error(frame):
@@ -398,7 +398,9 @@ class GatewayLink:
             return lambda *args: self.call(name, *args)
         raise AttributeError(name)
 
-    async def inbound(self, chat, text, files):
+    async def inbound(self, chat, text, files, client_id=None):
+        if client_id is not None:
+            return await self.call("inbound", chat, text, encode_files(files), client_id)
         return await self.call("inbound", chat, text, encode_files(files))
 
 
@@ -438,7 +440,9 @@ class GatewayClient:
                 continue
             methods[name] = getattr(self.backend, name)
 
-        async def inbound(chat, text, files):
+        async def inbound(chat, text, files, client_id=None):
+            if client_id is not None:
+                return await self.backend.inbound(chat, text, decode_files(files), client_id)
             return await self.backend.inbound(chat, text, decode_files(files))
 
         methods["inbound"] = inbound

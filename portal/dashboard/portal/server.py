@@ -184,6 +184,7 @@ class Portal(AuthRoutes, LocalAPI):
         self.hub._turn_sessions.clear()
         self.hub._command_turns.clear()
         self.hub.progress.clear()
+        self.hub.queued.clear()
         self.hub.requests.clear()
         # Nothing says what runs elsewhere without a gateway; it says again once one is back.
         await self.hub.outside({"sources": self.hub.outside_now["sources"], "running": []})
@@ -785,6 +786,7 @@ class Portal(AuthRoutes, LocalAPI):
     async def _message(self, request):
         form = await request.post()
         text = str(form.get("text") or "")
+        client_id = str(form.get("id") or "").strip() or None
         files = []
         for part in form.getall("file", []):
             if not isinstance(part, web.FileField) or not part.filename:
@@ -794,12 +796,12 @@ class Portal(AuthRoutes, LocalAPI):
                 raise ValueError("Files must be under 25 MiB")
             content_type = part.content_type or mimetypes.guess_type(part.filename)[0]
             files.append({"filename": Path(part.filename).name, "content_type": content_type, "data": data})
-        return text, files
+        return text, files, client_id
 
     async def create(self, request):
         self._require(request)
         hub = await self._hub()
-        text, files = await self._message(request)
+        text, files, _ = await self._message(request)
         if not text.strip() and not files:
             raise ValueError("Write something first")
         form = await request.post()
@@ -811,7 +813,9 @@ class Portal(AuthRoutes, LocalAPI):
     async def send(self, request):
         self._require(request)
         hub, session = await self._target(self._session(request))
-        text, files = await self._message(request)
+        text, files, client_id = await self._message(request)
+        if client_id:
+            return web.json_response(await hub.send(session, text, files, None, client_id))
         return web.json_response(await hub.send(session, text, files))
 
     async def commands(self, request):

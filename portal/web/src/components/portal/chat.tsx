@@ -8,6 +8,7 @@ import { retryMarkdown, useMarkdown, useMarkdownError } from "@/lib/markdown"
 import { sourceName } from "@/lib/outside"
 import { inBubble } from "@/lib/bubble"
 import { useGroupOverview } from "@/lib/group-overview"
+import { mergeHistoryWithSent, pendingMessages } from "@/lib/portal-state"
 import { usePresence } from "@/lib/presence"
 import type { ChatGroup } from "@/lib/types"
 import { Composer } from "./composer"
@@ -316,6 +317,11 @@ function PortalChat({ portal, find }: { portal: Portal; find?: ReactNode }) {
   const session = c?.session
   const start = c?.start ?? 0
   const notes = useMemo(() => portal.notes.filter(n => n.session === session && n.at >= start).map(n => ({ ...n, at: n.at - start })), [portal.notes, session, start])
+  const sessionOutbox = useMemo(() => (session ? portal.outbox.filter(item => item.session === session) : []), [portal.outbox, session])
+  const shownMessages = useMemo(() => (c ? mergeHistoryWithSent(c.messages, sessionOutbox) : []), [c, sessionOutbox])
+  const pending = useMemo(() => pendingMessages(c?.queued, sessionOutbox), [c?.queued, sessionOutbox])
+  const { resend } = portal
+  const retryMessage = useMemo(() => (session ? (clientId: string) => resend(session, clientId) : undefined), [resend, session])
   const [dock, setDock] = useState(0)
   // Nako waits on a secret until it's answered, so the composer becomes its field until then.
   const secret = c?.requests.find(r => r.method === "secret")
@@ -365,8 +371,10 @@ function PortalChat({ portal, find }: { portal: Portal; find?: ReactNode }) {
           {!loading && <KeepBottom dock={dock} />}
           {!loading && <Transcript
               live={portal.live}
-              messages={c.messages}
+              messages={shownMessages}
               notes={notes}
+              onRetry={retryMessage}
+              pending={pending}
               running={c.running}
               session={c.session}
               quiet={presence}

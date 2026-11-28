@@ -30,6 +30,7 @@ async function serve() {
           shouldPause: () => pausing && request.session.source !== "cron" }, {
           text: text => notify("text", id, text),
           tool: event => notify("tool", id, event),
+          steer: event => notify("steer", id, event),
           ask: async (question, signal = controller.signal) => {
             signal.throwIfAborted();
             const askId = crypto.randomUUID();
@@ -41,7 +42,8 @@ async function serve() {
         });
       } finally { turns.delete(id); }
     },
-    steer: (id: string, text: string, images: string | null) => turns.get(id)?.steering.push(text, images),
+    steer: (id: string, text: string, images: string | null, steerId?: string, timestamp?: number) =>
+      turns.get(id)?.steering.push(text, images, steerId, timestamp),
     abort: (id: string, restart: boolean) => turns.get(id)?.controller.abort(restart ? new RestartInterrupt() : undefined),
     pause: () => { pausing = true; },
     admin: (name: string, args: unknown[]) => {

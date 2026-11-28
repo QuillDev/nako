@@ -51,6 +51,7 @@ export const MessageRowSchema = z.object({
   reasoning: z.string().nullable(),
   reasoning_signature: z.string().nullable().optional(),
   prompt_images: z.string().nullable().optional(),
+  display_kind: z.string().nullable().optional(),
   compacted: z.coerce.number(),
   active: z.coerce.number(),
   observed: z.coerce.number().default(0),

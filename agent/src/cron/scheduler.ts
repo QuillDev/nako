@@ -352,6 +352,8 @@ export type CronSchedulerOptions = {
   onAttachToSession?: (target: DeliveryTarget, text: string, job: CronJob) => Promise<void>;
   now?: () => Date;
   tickMs?: number;
+  /** Jobs another Nako is still running; the clock leaves them alone. */
+  skip?: (id: string) => boolean;
 };
 
 function iso(date: Date): string {
@@ -374,8 +376,11 @@ export class CronScheduler {
   readonly #onAttachToSession?: (target: DeliveryTarget, text: string, job: CronJob) => Promise<void>;
   readonly #now: () => Date;
   readonly #tickMs: number;
+  readonly #skip?: (id: string) => boolean;
   #timer: ReturnType<typeof setInterval> | null = null;
   #ticking: Promise<string[]> | null = null;
+  #stopped = false;
+  readonly #runningJobs = new Set<string>();
 
   constructor(options: CronSchedulerOptions) {
     this.#profileHome = options.profileHome;
@@ -386,17 +391,26 @@ export class CronScheduler {
     this.#onAttachToSession = options.onAttachToSession;
     this.#now = options.now ?? (() => new Date());
     this.#tickMs = options.tickMs ?? 30_000;
+    this.#skip = options.skip;
   }
 
   start(): void {
     if (this.#timer) return;
+    this.#stopped = false;
     this.#timer = setInterval(() => void this.tick(), this.#tickMs);
     void this.tick();
   }
 
+  /** Fires nothing more, including the rest of a tick already running. */
   stop(): void {
     if (this.#timer) clearInterval(this.#timer);
     this.#timer = null;
+    this.#stopped = true;
+  }
+
+  /** Ids of the jobs running now. */
+  running(): string[] {
+    return [...this.#runningJobs];
   }
 
   #readRaw(): { file: Record<string, unknown>; jobs: unknown[] } {
@@ -494,7 +508,8 @@ export class CronScheduler {
       } catch (error) {
         console.error(`cron: job ${job.id} has a bad schedule`, error);
       }
-      if (!due) continue;
+      if (!due || this.#skip?.(job.id)) continue;
+      if (this.#stopped) break;
       await this.runJob(job, now);
       fired.push(job.id);
     }
@@ -591,6 +606,12 @@ export class CronScheduler {
 
   /** Runs one job now, delivers its output, and records how it went. */
   async runJob(job: CronJob, now = this.#now()): Promise<CronRunResult> {
+    this.#runningJobs.add(job.id);
+    try { return await this.#runJob(job, now); }
+    finally { this.#runningJobs.delete(job.id); }
+  }
+
+  async #runJob(job: CronJob, now: Date): Promise<CronRunResult> {
     let result: CronRunResult;
     let monitorCommit: { hash: string; output: string } | null = null;
     try {

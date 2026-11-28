@@ -1,5 +1,5 @@
 [Unit]
-Description=Nako gateway supervisor
+Description=Nako agent
 After=network-online.target
 Wants=network-online.target
 
@@ -7,7 +7,11 @@ Wants=network-online.target
 Type=exec
 WorkingDirectory=%h
 EnvironmentFile=-%h/.config/nako/gateway.env
-ExecStart=%h/.bun/bin/bun %h/.local/share/nako/supervisor/agent/bin/nako-bun.ts serve --portal-dir %h/.nako/nako-portal --port 8650
+ExecStart=%h/.bun/bin/bun %h/.local/share/nako/current/agent/bin/nako-bun.ts serve --portal-dir %h/.nako/nako-portal --port 8650
+# A handover names the new release's process as the main one, and the old process exits once its
+# turns finish. Stopping asks the newest process, which stops the older ones the same way.
+NotifyAccess=all
+ExecStop=/bin/sh -c 'kill -TERM $MAINPID; while kill -0 $MAINPID 2>/dev/null; do sleep 0.5; done'
 Restart=on-failure
 RestartSec=3
 KillMode=mixed

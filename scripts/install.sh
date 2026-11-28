@@ -84,7 +84,6 @@ mv "$env_file.new" "$env_file"
 old=
 [[ -L $root/current ]] && old=$(readlink -f "$root/current")
 ln -sfn "$dest" "$root/current"
-[[ -e $root/supervisor ]] || ln -sfn "$dest" "$root/supervisor"
 
 portal_config=$HOME/.nako/nako-portal/server.json
 portal_changed() { [[ ! -d $old/portal ]] || ! diff -rq -x .venv -x __pycache__ "$old/portal" "$dest/portal" >/dev/null; }
@@ -93,7 +92,8 @@ refused() {
   die "$version refused the handoff; still on ${old##*/}"
 }
 
-# Services: the supervisor stays up while each release's gateway hands off to the next.
+# Services: on Linux each update hands Nako over to the new release beside the running one, so
+# running turns finish where they are. launchd tracks one process, so macOS restarts Nako instead.
 case $(uname -s) in
   Linux)
     systemctl --user show-environment >/dev/null 2>&1 || { say "installed. run 'nako serve' to start it; rerun this script to update."; exit 0; }
@@ -132,7 +132,7 @@ case $(uname -s) in
       fi
     done
     if [[ -n $old && $old != "$dest" ]]; then
-      (set -a; [[ -f $env_file ]] && . "$env_file"; "$bun" "$dest/agent/bin/nako-bun.ts" handoff >/dev/null) || refused
+      launchctl kickstart -k "$domain/bot.nako.supervisor" || refused
       [[ -f $portal_config ]] && portal_changed && launchctl kickstart -k "$domain/bot.nako.portal"
     fi
     ;;
@@ -150,7 +150,7 @@ fi
 in_use() { ps -axo command= | grep -qF -- "$1/"; }
 # Keep the three newest releases for rollback, plus any release a process still runs from.
 ls -1dt "$root"/releases/*/ | sed 's:/$::' | tail -n +4 | while read -r dir; do
-  [[ $dir == "$(readlink -f "$root/current")" || $dir == "$(readlink -f "$root/supervisor")" ]] && continue
+  [[ $dir == "$(readlink -f "$root/current")" ]] && continue
   in_use "$dir" && continue
   rm -rf -- "$dir"
 done

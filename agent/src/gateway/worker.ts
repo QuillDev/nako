@@ -6,7 +6,8 @@ import { RestartInterrupt, SteeringQueue } from "../agent/loop.ts";
 import { readBuildInfo } from "../build-info.ts";
 import { getRootHome, loadProfileConfig } from "../config/index.ts";
 import { openDatabase } from "../db/database.ts";
-import { NakoRuntime, type TurnRequest } from "../runtime.ts";
+import { NakoRuntime, saveTurnTrace, type TurnOutput, type TurnRequest } from "../runtime.ts";
+import { runTraced, span, TurnTrace } from "../trace.ts";
 import { Peer } from "../transports/portal-peer.ts";
 
 export type WireTurn = Omit<TurnRequest, "history" | "signal" | "steering" | "shouldPause">;
@@ -24,9 +25,11 @@ async function serve() {
       const controller = new AbortController();
       const steering = new SteeringQueue();
       turns.set(id, { controller, steering });
+      const trace = new TurnTrace();
+      let output: TurnOutput | undefined;
       try {
-        const history = await runtime.store.getMessages(id, { activeOnly: true });
-        return await runtime.facade.runTurn({ ...request, history, signal: controller.signal, steering,
+        output = await runTraced(trace, async () => runtime.facade.runTurn({ ...request,
+          history: await span("load session", () => runtime.store.getMessages(id, { activeOnly: true })), signal: controller.signal, steering,
           shouldPause: () => pausing && request.session.source !== "cron" }, {
           text: text => notify("text", id, text),
           tool: event => notify("tool", id, event),
@@ -39,8 +42,12 @@ async function serve() {
             try { return await peer.call("ask", id, askId, question); }
             finally { signal.removeEventListener("abort", cancel); }
           },
-        });
-      } finally { turns.delete(id); }
+        }));
+        return output;
+      } finally {
+        turns.delete(id);
+        await saveTurnTrace(runtime.store, trace, { sessionId: id, profile: request.profile, source: request.session.source }, output);
+      }
     },
     steer: (id: string, text: string, images: string | null, steerId?: string, timestamp?: number) =>
       turns.get(id)?.steering.push(text, images, steerId, timestamp),

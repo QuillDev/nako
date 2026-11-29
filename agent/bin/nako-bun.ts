@@ -26,7 +26,7 @@ import { describeTarget, migrate } from "../src/migrate/migrator.ts";
 import { type AgentRuntimeFacade, NakoRuntime } from "../src/runtime.ts";
 import { createApi } from "../src/server/api.ts";
 import { SkillsStore } from "../src/skills/store.ts";
-import { DiscordTransport, type DiscordSession } from "../src/transports/discord.ts";
+import { DiscordTransport, discordOwners, type DiscordSession } from "../src/transports/discord.ts";
 import { type BackendMethod, type HubCall, PortalLink } from "../src/transports/portal-link.ts";
 import { SlackTransport } from "../src/transports/slack.ts";
 import { SecretsVault } from "../src/vault/vault.ts";
@@ -200,6 +200,7 @@ function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
     const transport = new DiscordTransport(runtime, {
       token: env.DISCORD_BOT_TOKEN,
       allowedUsers: envList(env.DISCORD_ALLOWED_USERS),
+      ownerUsers: discordOwners(env),
       homeChannel: env.DISCORD_HOME_CHANNEL ?? null,
       profile,
     });

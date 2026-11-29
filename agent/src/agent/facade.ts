@@ -17,7 +17,7 @@ import type { AgentRuntimeFacade, CommandInfo, NakoRuntime, TurnCallbacks, TurnO
 import { SkillsStore } from "../skills/store.ts";
 import type { CronJob } from "../tools/cron.ts";
 import type { PortalApiCall } from "../tools/groups.ts";
-import { type BuiltinTools, createBuiltinTools, ToolRegistry } from "../tools/index.ts";
+import { type BuiltinToolDeps, type BuiltinTools, createBuiltinTools, ToolRegistry } from "../tools/index.ts";
 import type { SendMessageFn } from "../tools/messaging.ts";
 import { COMPACTION_THRESHOLD, compactIfNeeded, estimateTokens, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
 import { MACHINE_SOURCES } from "../providers/claude-cache-warmer.ts";
@@ -139,6 +139,7 @@ export type AgentFacadeOptions = {
   portalApiCall?: PortalApiCall;
   onSendMessage?: SendMessageFn;
   runCronJob?: (job: CronJob, ctx: ToolContext) => Promise<unknown>;
+  onProcessExit?: BuiltinToolDeps["onProcessExit"];
 };
 
 /** What a Discord guest may use: searching the web, and nothing that reads this machine or the network behind it. */
@@ -390,6 +391,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       portalApiCall: this.#options.portalApiCall,
       onSendMessage: this.#options.onSendMessage,
       runCronJob: this.#options.runCronJob,
+      onProcessExit: this.#options.onProcessExit,
       onSecretRequest: async (req) => {
         const ask = this.#activeAsks.get(req.sessionId);
         if (!ask) throw new Error("No portal client is attached to this turn");

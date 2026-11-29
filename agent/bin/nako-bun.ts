@@ -291,6 +291,14 @@ async function serve(argv: string[]): Promise<void> {
     portalDir,
     onSendMessage: sendMessage,
     runCronJob: (job, ctx) => (schedulers.get(ctx.profileName) ?? makeScheduler(ctx.profileName)).runJob(job as unknown as SchedulerCronJob),
+    // The chat hears about it as a message: it joins a running turn, or starts one. A chat with nowhere to reply (a cron run) is skipped.
+    onProcessExit: (exit) => {
+      const { platform, chatId, text } = exit;
+      const sink = platform && chatId ? resumeSink(platform, chatId) : undefined;
+      if (!platform || !chatId || !sink) return;
+      runtime.handleInbound({ platform, chatId, profile: exit.profile, text }, sink)
+        .catch((error: unknown) => console.error(`terminal: couldn't tell ${chatId} its process ended`, error));
+    },
   });
   runtime.facade = readProcessesFromOwner(facade, (session) => handover.ownerOf(session));
 

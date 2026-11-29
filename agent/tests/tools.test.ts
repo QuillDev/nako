@@ -14,6 +14,7 @@ import { SkillsStore } from "../src/skills/store.ts";
 import { nextCronRun } from "../src/tools/cron.ts";
 import { createBuiltinTools, defineTool, ToolRegistry } from "../src/tools/index.ts";
 import { which } from "../src/tools/shared.ts";
+import type { ProcessExit } from "../src/tools/terminal.ts";
 import { createVisionTools, MAX_IMAGE_BASE64_BYTES, sniffImageType } from "../src/tools/vision.ts";
 import { SecretsVault } from "../src/vault/vault.ts";
 
@@ -36,14 +37,15 @@ function setup(options: { sessionId?: string } = {}) {
   const work = join(home, "work");
   mkdirSync(work);
   const vault = new SecretsVault(home);
-  const built = createBuiltinTools({ profileHome: home, vault, memory: new MemoryStore(home, { memory: 120 }), skills: new SkillsStore(home) });
+  const exits: ProcessExit[] = [];
+  const built = createBuiltinTools({ profileHome: home, vault, memory: new MemoryStore(home, { memory: 120 }), skills: new SkillsStore(home), onProcessExit: (exit) => exits.push(exit) });
   cleanups.push(() => {
     built.shutdown();
     vault.close();
   });
   const ctx: ToolContext = { sessionId: options.sessionId ?? "s1", profileName: "default", profileHome: home, cwd: work };
   const call = async (name: string, args: unknown, c: ToolContext = ctx) => (await built.registry.call(name, args, c)) as Any;
-  return { home, work, vault, registry: built.registry, ctx, call };
+  return { home, work, vault, registry: built.registry, ctx, call, exits };
 }
 
 describe("files", () => {
@@ -145,6 +147,22 @@ describe("terminal", () => {
     expect(big.output).toStartWith("1\n2\n");
     expect(big.output).toEndWith("29999\n30000\n");
     expect(readFileSync(big.output_file, "utf8").split("\n")[14_999]).toBe("15000");
+  });
+
+  test("a background process started with notify tells its chat when it ends, unless the chat killed it", async () => {
+    const { vault, call, exits } = setup();
+    vault.put("API_TOKEN", "sk-live-1234567890");
+    const ran = await call("terminal", { command: "echo built sk-live-1234567890; exit 3", background: true, notify: true });
+    const quiet = await call("terminal", { command: "echo unwatched", background: true });
+    const killed = await call("terminal", { command: "sleep 30", background: true, notify: true });
+    await call("process_manage", { action: "kill", session_id: killed.session_id });
+    await call("process_manage", { action: "wait", session_id: quiet.session_id, timeout: 10 });
+    for (let i = 0; i < 100 && exits.length === 0; i++) await Bun.sleep(20);
+    await Bun.sleep(50);
+    expect(exits).toHaveLength(1);
+    expect(exits[0]).toMatchObject({ sessionId: "s1", profile: "default" });
+    expect(exits[0]!.text).toContain(`${ran.session_id} exited with code 3`);
+    expect(exits[0]!.text).toContain("built [REDACTED:API_TOKEN]");
   });
 
   test("background processes take input, report output, and get killed", async () => {

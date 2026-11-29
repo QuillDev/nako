@@ -25,8 +25,20 @@ switch ($Channel) {
   default { throw "unknown channel $Channel (use -Stable or -Nightly)" }
 }
 
-foreach ($Tool in "tar", "uv") {
-  if (-not (Get-Command $Tool -ErrorAction SilentlyContinue)) { throw "$Tool is required. Install it and try again." }
+if (-not (Get-Command tar -ErrorAction SilentlyContinue)) { throw "tar is required. Install it and try again." }
+function Find-Uv {
+  $Cmd = Get-Command uv -ErrorAction SilentlyContinue
+  if ($Cmd) { return $Cmd.Source }
+  $Fallback = Join-Path $HOME ".local\bin\uv.exe"
+  if (Test-Path $Fallback) { return $Fallback }
+  return $null
+}
+$Uv = Find-Uv
+if (-not $Uv) {
+  Say "installing uv..."
+  Invoke-RestMethod https://astral.sh/uv/install.ps1 | Invoke-Expression
+  $Uv = Find-Uv
+  if (-not $Uv) { throw "uv installed but could not be located." }
 }
 function Find-Bun {
   $Cmd = Get-Command bun -ErrorAction SilentlyContinue
@@ -76,14 +88,14 @@ if (Test-Path $Dest) {
     } finally { Pop-Location }
     Move-Item (Join-Path $Stage "app") $Dest
     # Build the venv at its final path: console entry points contain absolute paths.
-    & uv venv --python 3.14 (Join-Path $Dest "portal\.venv")
+    & $Uv venv --python 3.14 (Join-Path $Dest "portal\.venv")
     if ($LASTEXITCODE -ne 0) { throw "uv venv failed" }
     # Releases before 0.3.10 don't carry the requirements file; they pinned these two.
     $Requirements = Join-Path $Dest "scripts\release\portal-requirements.txt"
     if (-not (Test-Path $Requirements)) { Set-Content -Path $Requirements -Value "aiohttp==3.14.5", "cryptography==50.0.2" -Encoding Ascii }
     $Python = Join-Path $Dest "portal\.venv\Scripts\python.exe"
     if (-not (Test-Path $Python)) { $Python = Join-Path $Dest "portal/.venv/bin/python" }
-    & uv pip install --python $Python -r $Requirements
+    & $Uv pip install --python $Python -r $Requirements
     if ($LASTEXITCODE -ne 0) { throw "uv pip install failed" }
     Set-Content -Path (Join-Path $Dest "VERSION") -Value $Version -Encoding Ascii
   } catch {
@@ -116,7 +128,9 @@ $Entry = Join-Path $Current "agent\bin\nako-bun.ts"
 $Shim = Join-Path $BinDir "nako.cmd"
 if (-not (Test-Path $Shim) -or (Select-String -Path $Shim -Pattern "nako release shim" -Quiet)) {
   Set-Content -Path $Shim -Value "@echo off`r`nrem nako release shim`r`n`"$Bun`" `"$Entry`" %*" -Encoding Ascii
-  Set-Content -Path (Join-Path $BinDir "nako.ps1") -Value "# nako release shim`r`n& `"$Bun`" `"$Entry`" @args" -Encoding Utf8
+  # PowerShell would pick a nako.ps1 over nako.cmd, and a fresh Windows blocks running .ps1 files.
+  $PsShim = Join-Path $BinDir "nako.ps1"
+  if ((Test-Path $PsShim) -and (Select-String -Path $PsShim -Pattern "nako release shim" -Quiet)) { Remove-Item $PsShim }
 } else {
   Say "left the existing $Shim alone"
 }

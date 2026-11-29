@@ -85,7 +85,19 @@ old=
 [[ -L $root/current ]] && old=$(readlink -f "$root/current")
 ln -sfn "$dest" "$root/current"
 
-portal_config=$HOME/.nako/nako-portal/server.json
+# A first install runs the portal for this machine only, at http://localhost:8797.
+portal_data=$HOME/.nako/nako-portal
+portal_config=$portal_data/server.json
+portal_new=
+if [[ ! -f $portal_config ]]; then
+  portal_new=1
+  mkdir -p "$portal_data"
+  chmod 700 "$portal_data"
+  rm -f "$portal_data/setup-link"
+  [[ -s $portal_data/local-token ]] || (umask 077; od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$portal_data/local-token")
+  echo "http://127.0.0.1:8798" >"$portal_data/local-url"
+  (umask 077; PORTAL_DATA=$portal_data AGENT_HOME=${NAKO_BUN_HOME:-$HOME/.nako-bun} "$bun" -e 'const e = process.env; console.log(JSON.stringify({ data: e.PORTAL_DATA, home: e.AGENT_HOME, origin: "http://localhost:8797", port: 8797, contact: "mailto:owner@localhost", code: "local" }, null, 2))' >"$portal_config")
+fi
 portal_changed() { [[ ! -d $old/portal ]] || ! diff -rq -x .venv -x __pycache__ "$old/portal" "$dest/portal" >/dev/null; }
 refused() {
   ln -sfn "$old" "$root/current"
@@ -108,9 +120,16 @@ case $(uname -s) in
     systemctl --user enable -q nako-bun-supervisor.service nako-bun.service "${portal[@]}"
     if [[ -z $old ]]; then
       systemctl --user start nako-bun-supervisor.service nako-bun.service "${portal[@]}"
-    elif [[ $old != "$dest" ]]; then
-      systemctl --user restart nako-bun.service || refused
-      portal_changed && systemctl --user try-restart nako-portal.service
+    else
+      if [[ $old != "$dest" ]]; then
+        systemctl --user restart nako-bun.service || refused
+        portal_changed && systemctl --user try-restart nako-portal.service
+      fi
+      if [[ -n $portal_new ]]; then
+        systemctl --user start nako-portal.service
+        # A running agent only finds a portal when it starts; a handover above already started a new one.
+        [[ $old == "$dest" ]] && systemctl --user restart nako-bun-supervisor.service
+      fi
     fi
     ;;
   Darwin)
@@ -134,6 +153,8 @@ case $(uname -s) in
     if [[ -n $old && $old != "$dest" ]]; then
       launchctl kickstart -k "$domain/bot.nako.supervisor" || refused
       [[ -f $portal_config ]] && portal_changed && launchctl kickstart -k "$domain/bot.nako.portal"
+    elif [[ -n $old && -n $portal_new ]]; then
+      launchctl kickstart -k "$domain/bot.nako.supervisor"
     fi
     ;;
   *)
@@ -141,6 +162,15 @@ case $(uname -s) in
     exit 0
     ;;
 esac
+if [[ -n $portal_new ]]; then
+  for _ in {1..30}; do [[ -f $portal_data/setup-link ]] && break; sleep 1; done
+  if [[ -f $portal_data/setup-link ]]; then
+    say "open this link in Chrome or Edge to make your passkey and sign in (it works once, for an hour):"
+    say "$(cat "$portal_data/setup-link")"
+  else
+    say "the portal didn't start yet; once it does, its sign-in link is in $portal_data/setup-link"
+  fi
+fi
 if [[ -z $old ]]; then
   say "installed $version and started it. update it from its version in the portal, or rerun this script."
 elif [[ $old != "$dest" ]]; then

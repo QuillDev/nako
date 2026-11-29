@@ -140,8 +140,28 @@ function Refused {
   throw "$Version refused the handoff; still on $(Split-Path $Old -Leaf)"
 }
 
+# A first install runs the portal for this machine only, at http://localhost:8797.
+$PortalData = Join-Path $HOME ".nako\nako-portal"
+$PortalConfig = Join-Path $PortalData "server.json"
+$SetupLink = Join-Path $PortalData "setup-link"
+$PortalNew = -not (Test-Path $PortalConfig)
+if ($PortalNew) {
+  New-Item -ItemType Directory -Path $PortalData -Force | Out-Null
+  Remove-Item $SetupLink -ErrorAction SilentlyContinue
+  $Token = Join-Path $PortalData "local-token"
+  if (-not (Test-Path $Token)) {
+    $Bytes = New-Object byte[] 32
+    [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($Bytes)
+    [IO.File]::WriteAllText($Token, (($Bytes | ForEach-Object { $_.ToString("x2") }) -join ""))
+  }
+  [IO.File]::WriteAllText((Join-Path $PortalData "local-url"), "http://127.0.0.1:8798")
+  $Settings = [ordered]@{ data = $PortalData; home = (Join-Path $HOME ".nako-bun"); origin = "http://localhost:8797"; port = 8797; contact = "mailto:owner@localhost"; code = "local" }
+  if ($env:NAKO_BUN_HOME) { $Settings.home = $env:NAKO_BUN_HOME }
+  # Without a byte order mark: the portal's JSON reader rejects one.
+  [IO.File]::WriteAllText($PortalConfig, ($Settings | ConvertTo-Json))
+}
+
 # Background tasks. A scheduled task tracks one process, so an update restarts Nako on the new release.
-$PortalConfig = Join-Path $HOME ".nako\nako-portal\server.json"
 $Logs = Join-Path $Root "logs"
 New-Item -ItemType Directory -Path $Logs -Force | Out-Null
 $Ps = (Get-Process -Id $PID).Path
@@ -181,6 +201,11 @@ if (-not $Old) {
     if ($Changed) { Stop-ScheduledTask -TaskName "nako-portal"; Start-ScheduledTask -TaskName "nako-portal" }
   }
 }
+if ($Old -and $PortalNew) {
+  Start-ScheduledTask -TaskName "nako-portal"
+  # A running agent only finds a portal when it starts; an update above already restarted it.
+  if ($Old -eq $Dest) { Stop-ScheduledTask -TaskName "nako-supervisor"; Start-ScheduledTask -TaskName "nako-supervisor" }
+}
 
 # Keep the three newest releases for rollback, plus any release a process still runs from.
 $Keep = @($Dest)
@@ -190,6 +215,15 @@ Get-ChildItem (Join-Path $Root "releases") -Directory | Where-Object { $_.Name -
   Where-Object { $Keep -notcontains $_.FullName -and -not $Running.Contains($_.FullName) } |
   ForEach-Object { Remove-Item -Recurse -Force $_.FullName -ErrorAction SilentlyContinue }
 
+if ($PortalNew) {
+  for ($i = 0; $i -lt 30 -and -not (Test-Path $SetupLink); $i++) { Start-Sleep -Seconds 1 }
+  if (Test-Path $SetupLink) {
+    Say "open this link in Chrome or Edge to make your passkey and sign in (it works once, for an hour):"
+    Say (Get-Content $SetupLink -Raw).Trim()
+  } else {
+    Say "the portal didn't start yet; once it does, its sign-in link is in $SetupLink (log: $Logs\portal.log)"
+  }
+}
 if (-not $Old) {
   Say "installed $Version and started it. update it from its version in the portal, or rerun this script."
 } elseif ($Old -ne $Dest) {

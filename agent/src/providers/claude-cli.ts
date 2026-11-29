@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { createInterface } from "node:readline";
-import { AnthropicStreamDecoder, toAnthropicMessages } from "./anthropic.ts";
+import { AnthropicStreamDecoder, fitAnthropicImages, toAnthropicMessages } from "./anthropic.ts";
 import { ClaudePool, usageWindows } from "./claude-pool.ts";
 import { ProviderHttpError } from "./http.ts";
 import type { AuthLoader, Credential } from "./auth.ts";
@@ -201,7 +201,7 @@ export class ClaudeCliClient implements ProviderClient {
 
   private async *streamAccount(req: CompletionRequest, account: Credential): AsyncIterable<StreamEvent> {
     const env = loginEnvironment(account, req.maxTokens);
-    const history = toAnthropicMessages(req.messages, false);
+    const history = toAnthropicMessages(await fitAnthropicImages(req.messages), false);
     if (history.messages.at(-1)?.role !== "user") throw new Error("Claude needs a user message or a tool result");
     // The first request lets the CLI cache shared tools and system instructions.
     // For growing history, reserve the breakpoint slots for Nako’s transcript.

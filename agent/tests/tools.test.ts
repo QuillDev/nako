@@ -6,11 +6,15 @@ import { join } from "node:path";
 import { z } from "zod";
 import { openDatabase } from "../src/db/database.ts";
 import { SessionStore } from "../src/db/sessions.ts";
+import { hydrateUserImages } from "../src/agent/compaction.ts";
 import { MemoryStore } from "../src/memory/store.ts";
+import { fitAnthropicImages } from "../src/providers/anthropic.ts";
 import type { ToolContext } from "../src/providers/types.ts";
 import { SkillsStore } from "../src/skills/store.ts";
 import { nextCronRun } from "../src/tools/cron.ts";
 import { createBuiltinTools, defineTool, ToolRegistry } from "../src/tools/index.ts";
+import { which } from "../src/tools/shared.ts";
+import { createVisionTools, MAX_IMAGE_BASE64_BYTES, sniffImageType } from "../src/tools/vision.ts";
 import { SecretsVault } from "../src/vault/vault.ts";
 
 const cleanups: Array<() => unknown> = [];
@@ -359,5 +363,43 @@ describe("secrets", () => {
     expect(await registry.call("secret_request", { name: "OPENAI_KEY", note: "for images" }, c)).toMatchObject({ requested: true, status: "pending" });
     expect(requests).toEqual([{ sessionId: "s9", name: "OPENAI_KEY", note: "for images", reason: "" }]);
     expect(existsSync(join(home, "agent-secrets/vault.db"))).toBe(true);
+  });
+});
+
+describe("image size limits", () => {
+  test.if(Boolean(which("magick")))("vision_analyze, attachment hydration, and Anthropic history replay keep images under 5MB base64", async () => {
+    const dir = tempDir("nako-img-limit-");
+    const imgPath = join(dir, "dense.png");
+    // 1250x1250 8-bit random-noise PNG stays under MAX_SIDE (2000) and 10MB raw while exceeding 5MB base64.
+    const gen = Bun.spawnSync(["magick", "-size", "1250x1250", "-depth", "8", "xc:", "+noise", "Random", imgPath]);
+    expect(gen.exitCode).toBe(0);
+    const raw = readFileSync(imgPath);
+    const rawBase64 = raw.toString("base64");
+    expect(rawBase64.length).toBeGreaterThan(5_000_000);
+
+    const vision = createVisionTools()[0]!;
+    const ctx: ToolContext = { sessionId: "s10", profileName: "default", profileHome: dir, cwd: dir };
+    const visionOut = (await vision.execute({ image_url: imgPath, question: "check" }, ctx)) as Any;
+    const visionImg = visionOut.content.find((p: Any) => p.type === "image");
+    expect(visionImg.base64.length).toBeLessThanOrEqual(MAX_IMAGE_BASE64_BYTES);
+    expect(sniffImageType(Buffer.from(visionImg.base64, "base64"))).toBe(visionImg.mimeType);
+
+    const hydrated = hydrateUserImages(`see [Image attached at: ${imgPath}]`, dir);
+    expect(Array.isArray(hydrated)).toBe(true);
+    const hydratedImg = Array.isArray(hydrated) ? hydrated.find((p) => p.type === "image") : undefined;
+    expect(hydratedImg?.type).toBe("image");
+    if (hydratedImg?.type === "image") {
+      expect(hydratedImg.base64.length).toBeLessThanOrEqual(MAX_IMAGE_BASE64_BYTES);
+      expect(sniffImageType(Buffer.from(hydratedImg.base64, "base64"))).toBe(hydratedImg.mimeType);
+    }
+
+    const fitted = await fitAnthropicImages([
+      { role: "user", content: [{ type: "image", mimeType: "image/png", base64: rawBase64 }] },
+      { role: "tool", toolCallId: "t1", content: [{ type: "image", mimeType: "image/png", base64: "A".repeat(MAX_IMAGE_BASE64_BYTES + 4) }] },
+    ]);
+    const userImg = Array.isArray(fitted[0]?.content) ? fitted[0].content[0] : undefined;
+    expect(userImg?.type).toBe("image");
+    if (userImg?.type === "image") expect(userImg.base64.length).toBeLessThanOrEqual(MAX_IMAGE_BASE64_BYTES);
+    expect(fitted[1]?.content).toEqual([{ type: "text", text: "[Image omitted: exceeded 5MB API limit]" }]);
   });
 });

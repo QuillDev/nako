@@ -28,6 +28,56 @@ export function errorMessage(err: unknown): string {
 
 const META_TOOLS = new Set(["tool_search", "tool_describe", "tool_call"]);
 
+function schemaTypes(prop: unknown, out = new Set<string>()): Set<string> {
+  if (!prop || typeof prop !== "object") return out;
+  const p = prop as { type?: string | string[]; anyOf?: unknown[]; oneOf?: unknown[] };
+  if (typeof p.type === "string") out.add(p.type);
+  else if (Array.isArray(p.type)) for (const t of p.type) if (typeof t === "string") out.add(t);
+  for (const branch of [...(p.anyOf ?? []), ...(p.oneOf ?? [])]) schemaTypes(branch, out);
+  return out;
+}
+
+function parseJsonContainer(value: string, types: Set<string>): unknown {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (types.has("array") && Array.isArray(parsed)) return parsed;
+    if (types.has("object") && !Array.isArray(parsed) && parsed !== null && typeof parsed === "object") return parsed;
+  } catch {
+    /* Leave invalid JSON untouched so validation reports the original error. */
+  }
+  return value;
+}
+
+function coerceStringValue(value: string, types: Set<string>): unknown {
+  if (types.size === 0 || types.has("string")) return value;
+  if ((types.has("number") || types.has("integer")) && value.trim() !== "") {
+    const n = Number(value);
+    if (Number.isFinite(n) && (types.has("number") || Number.isInteger(n))) return n;
+  }
+  if (types.has("boolean") && (value === "true" || value === "false")) return value === "true";
+  if (types.has("object") || types.has("array")) return parseJsonContainer(value, types);
+  return value;
+}
+
+/** Coerces stringified scalar/JSON args when a deferred tool is called without its schema in the prompt. */
+function coerceArgs(args: unknown, schema: Record<string, unknown>): unknown {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return args;
+  const properties = schema.properties;
+  if (!properties || typeof properties !== "object") return args;
+  const props = properties as Record<string, unknown>;
+  let changed = false;
+  const next: Record<string, unknown> = { ...(args as Record<string, unknown>) };
+  for (const [key, value] of Object.entries(next)) {
+    if (typeof value !== "string" || !(key in props)) continue;
+    const coerced = coerceStringValue(value, schemaTypes(props[key]));
+    if (coerced !== value) {
+      next[key] = coerced;
+      changed = true;
+    }
+  }
+  return changed ? next : args;
+}
+
 function firstLine(text: string): string {
   const line = text.trim().split("\n")[0] ?? "";
   return line.length > 80 ? `${line.slice(0, 79)}…` : line;
@@ -124,7 +174,8 @@ export class ToolRegistry {
   async call(name: string, args: unknown, ctx: ToolContext): Promise<unknown> {
     const tool = this.#tools.get(name);
     if (!tool) return { error: `Unknown tool "${name}"` };
-    const parsed = tool.parameters.safeParse(args ?? {});
+    const coerced = coerceArgs(args ?? {}, this.jsonSchema(tool));
+    const parsed = tool.parameters.safeParse(coerced);
     if (!parsed.success) {
       return { error: `Invalid arguments for ${name}: ${z.prettifyError(parsed.error)}` };
     }

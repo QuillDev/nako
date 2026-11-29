@@ -83,13 +83,22 @@ function cliArguments(req: CompletionRequest, system: string[], directory: strin
   return args;
 }
 
+const NAKO_MCP_PREFIX = "mcp__nako__";
+
+function stripNakoPrefix(event: StreamEvent): StreamEvent {
+  if (event.type !== "tool-call" || !event.call.name.startsWith(NAKO_MCP_PREFIX)) return event;
+  return { ...event, call: { ...event.call, name: event.call.name.slice(NAKO_MCP_PREFIX.length) } };
+}
+
 async function replayHistory(messages: History["messages"], stdin: Writable, lines: AsyncIterableIterator<string>, cacheTranscript: boolean) {
   // An earlier user frame must be acknowledged as history before the next frame is submitted.
   const firstUser = messages.findIndex(message => message.role === "user");
   const previousUser = messages.findLastIndex((message, index) => message.role === "user" && index < messages.length - 1);
   for (const [index, message] of messages.entries()) {
     for (const block of message.content) {
-      if (block.type === "tool_use") block.name = `mcp__nako__${block.name}`;
+      if (block.type === "tool_use" && typeof block.name === "string" && !block.name.startsWith(NAKO_MCP_PREFIX)) {
+        block.name = `${NAKO_MCP_PREFIX}${block.name}`;
+      }
     }
     // Claude Code appends its own date reminder after the submitted turn. Cache the
     // first, previous and newest user/tool-result prefixes, all before that reminder.
@@ -132,8 +141,9 @@ async function* readReply(
     if (frame.type !== "stream_event" || !frame.event) continue;
     if (frame.event.type === "message_stop") completed = true;
     for (const event of decoder.handle(JSON.stringify(frame.event))) {
-      if (event.type === "tool-call") toolRequested = true;
-      yield event;
+      const normalized = stripNakoPrefix(event);
+      if (normalized.type === "tool-call") toolRequested = true;
+      yield normalized;
     }
   }
   const code = await exit;
@@ -142,7 +152,7 @@ async function* readReply(
   if (!completed || !result || (!toolBoundary && (code !== 0 || result.is_error || result.subtype !== "success"))) {
     throw new Error(result?.result || "Claude Code did not complete the request. Check the Claude subscription and CLI.");
   }
-  yield* decoder.finish();
+  for (const event of decoder.finish()) yield stripNakoPrefix(event);
 }
 
 function stopProcess(child: ClaudeProcess) {

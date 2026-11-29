@@ -214,7 +214,10 @@ for (const event of [
   {type:"message_start",message:{usage:{input_tokens:10}}},
   {type:"content_block_start",index:0,content_block:{type:"tool_use",name:"mcp__nako__get_weather",id:"next"}},
   {type:"content_block_delta",index:0,delta:{type:"input_json_delta",partial_json:'{"city":"Paris"}'}},
-  {type:"content_block_stop",index:0}, {type:"message_stop"}
+  {type:"content_block_stop",index:0},
+  {type:"content_block_start",index:1,content_block:{type:"tool_use",name:"mcp__nako__mcp__slack__conversations_history",id:"deferred"}},
+  {type:"content_block_delta",index:1,delta:{type:"input_json_delta",partial_json:'{"channel_id":"C1"}'}},
+  {type:"content_block_stop",index:1}, {type:"message_stop"}
 ]) console.log(JSON.stringify({type:"stream_event",event}));
 console.log(JSON.stringify({type:"result",subtype:"error_max_turns",is_error:true}));
 process.exitCode = 1;
@@ -225,6 +228,7 @@ process.exitCode = 1;
   expect(opening.at(-1)?.type).toBe("done");
   const events = await collect(client.stream({ sessionId: "existing-session", messages: TOOL_HISTORY, model: "claude-opus-5-5[1m]", tools: [WEATHER_TOOL] }));
   expect(events).toContainEqual({ type: "tool-call", call: { id: "next", name: "get_weather", arguments: { city: "Paris" } } });
+  expect(events).toContainEqual({ type: "tool-call", call: { id: "deferred", name: "mcp__slack__conversations_history", arguments: { channel_id: "C1" } } });
   expect(events.at(-1)?.type).toBe("done");
 });
 

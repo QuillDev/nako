@@ -343,6 +343,32 @@ describe("deferred tools", () => {
     ] }, c)) as Any;
     expect(results.results[0]).toEqual({ sent: "dev:hi:false" });
     expect(results.results[1].error).toContain("Invalid arguments for slack_send");
+
+    registry.register(defineTool({
+      name: "mcp__sentry__search_issues",
+      description: "Search Sentry issues",
+      deferred: true,
+      parameters: z.record(z.string(), z.unknown()),
+      jsonSchema: {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          limit: { type: "number" },
+          includeExplanation: { type: "boolean" },
+          arguments: { type: "object" },
+          tags: { type: "array" },
+        },
+      },
+      execute: async (args) => args,
+    }));
+    const coerced = await registry.call("mcp__sentry__search_issues", {
+      query: "50",
+      limit: "50",
+      includeExplanation: "true",
+      arguments: '{"org":"fragile"}',
+      tags: '["api"]',
+    }, c);
+    expect(coerced).toEqual({ query: "50", limit: 50, includeExplanation: true, arguments: { org: "fragile" }, tags: ["api"] });
   });
 });
 

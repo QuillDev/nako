@@ -6,7 +6,7 @@ import { RestartInterrupt, SteeringQueue } from "./agent/loop.ts";
 import { getProfileHome, listProfiles, loadSoulPrompt, validateProfileName } from "./config/index.ts";
 import type { AppDatabase } from "./db/database.ts";
 import type { MessageRow, SessionRow } from "./db/schemas.ts";
-import { sniffImageType } from "./tools/vision.ts";
+import { fitImageForModelSync, sniffImageType } from "./tools/vision.ts";
 import { SessionStore } from "./db/sessions.ts";
 import { readBuildInfo } from "./build-info.ts";
 import { runTraced, span, TurnTrace } from "./trace.ts";
@@ -195,7 +195,9 @@ function attachmentMessage(text: string, saved: { file: InboundFile; path: strin
   const images = saved.flatMap(({ file, path }) => {
     if (!imageAttachment(file, path) || file.data.length > 10 * 1024 * 1024) return [];
     const mimeType = sniffImageType(file.data);
-    return mimeType ? [{ type: "image", mimeType, base64: Buffer.from(file.data).toString("base64") }] : [];
+    if (!mimeType) return [];
+    const fitted = fitImageForModelSync(file.data, mimeType);
+    return fitted ? [{ type: "image", ...fitted }] : [];
   });
   // An empty array distinguishes a literal path in new user text from a legacy attachment.
   const promptImages = content.includes("[Image attached at:") ? JSON.stringify(images) : null;

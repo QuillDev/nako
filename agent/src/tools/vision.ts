@@ -4,6 +4,21 @@ import { defineTool, type ContentResult, type RegisteredTool } from "./registry.
 import { expandPath, which } from "./shared.ts";
 
 const MAX_SIDE = 2000;
+/** Safe ceiling below Anthropic's 5 MB base64 image limit (~3.37 MB raw). */
+export const MAX_IMAGE_BASE64_BYTES = 4_500_000;
+
+const FIT_ATTEMPTS: string[][] = [
+  ["-background", "white", "-alpha", "remove", "-alpha", "off", "-quality", "85", "jpeg:-"],
+  ["-resize", "1600x1600>", "-background", "white", "-alpha", "remove", "-alpha", "off", "-quality", "80", "jpeg:-"],
+  ["-resize", "1200x1200>", "-background", "white", "-alpha", "remove", "-alpha", "off", "-quality", "75", "jpeg:-"],
+  ["-resize", "800x800>", "-background", "white", "-alpha", "remove", "-alpha", "off", "-quality", "65", "jpeg:-"],
+];
+
+function base64Length(rawBytes: number): number {
+  return Math.ceil(rawBytes / 3) * 4;
+}
+
+export type FittedImage = { mimeType: string; base64: string };
 
 export function sniffImageType(bytes: Uint8Array): string | null {
   const b = bytes;
@@ -38,6 +53,44 @@ async function magick(args: string[], input: Uint8Array): Promise<Uint8Array> {
   const [out, err, code] = await Promise.all([new Response(proc.stdout).arrayBuffer(), new Response(proc.stderr).text(), proc.exited]);
   if (code !== 0) throw new Error(`ImageMagick failed: ${err.trim()}`);
   return new Uint8Array(out);
+}
+
+function magickSync(args: string[], input: Uint8Array): Uint8Array | null {
+  const proc = Bun.spawnSync(["magick", "-", ...args], { stdin: input, stdout: "pipe", stderr: "pipe" });
+  return proc.exitCode === 0 && proc.stdout.length > 0 ? new Uint8Array(proc.stdout) : null;
+}
+
+export async function fitImageForModel(bytes: Uint8Array, mimeType: string, maxBase64 = MAX_IMAGE_BASE64_BYTES): Promise<FittedImage | null> {
+  if (base64Length(bytes.length) <= maxBase64 && mimeType !== "image/bmp") {
+    return { mimeType, base64: Buffer.from(bytes).toString("base64") };
+  }
+  if (!which("magick")) return null;
+  for (const args of FIT_ATTEMPTS) {
+    try {
+      const out = await magick(args, bytes);
+      if (base64Length(out.length) <= maxBase64) {
+        return { mimeType: "image/jpeg", base64: Buffer.from(out).toString("base64") };
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function fitImageForModelSync(bytes: Uint8Array, mimeType: string, maxBase64 = MAX_IMAGE_BASE64_BYTES): FittedImage | null {
+  if (base64Length(bytes.length) <= maxBase64 && mimeType !== "image/bmp") {
+    return { mimeType, base64: Buffer.from(bytes).toString("base64") };
+  }
+  if (!which("magick")) return null;
+  for (const args of FIT_ATTEMPTS) {
+    const out = magickSync(args, bytes);
+    if (!out) return null;
+    if (base64Length(out.length) <= maxBase64) {
+      return { mimeType: "image/jpeg", base64: Buffer.from(out).toString("base64") };
+    }
+  }
+  return null;
 }
 
 async function dimensions(bytes: Uint8Array): Promise<{ width: number; height: number } | null> {
@@ -76,6 +129,8 @@ export function createVisionTools(deps: { fetch?: typeof fetch } = {}): Register
           bytes = await magick(["-resize", `${MAX_SIDE}x${MAX_SIDE}>`, "png:-"], bytes);
           mimeType = "image/png";
         }
+        const fitted = await fitImageForModel(bytes, mimeType);
+        if (!fitted) return { error: "Image exceeds the 5MB API limit and could not be resized to fit." };
         const meta = [`source: ${image_url}`];
         if (original) meta.push(`original size: ${original.width}x${original.height}`);
         if (region) meta.push(`cropped to region ${region.join(",")}`);
@@ -83,7 +138,7 @@ export function createVisionTools(deps: { fetch?: typeof fetch } = {}): Register
         return {
           content: [
             { type: "text", text: meta.join("\n") },
-            { type: "image", mimeType, base64: Buffer.from(bytes).toString("base64") },
+            { type: "image", mimeType: fitted.mimeType, base64: fitted.base64 },
           ],
         };
       },

@@ -8,7 +8,7 @@ import { messageText } from "../providers/http.ts";
 import { type ModelRoute, streamWithFallback } from "../providers/registry.ts";
 import type { ChatMessage, ContentPart, UsageStats } from "../providers/types.ts";
 import { isContentResult } from "../tools/registry.ts";
-import { sniffImageType } from "../tools/vision.ts";
+import { fitImageForModelSync, sniffImageType } from "../tools/vision.ts";
 
 export const COMPACTION_FINISH_REASON = "compaction";
 const SUMMARY_PREFIX = "[Compacted conversation summary]\n";
@@ -46,11 +46,13 @@ export function hydrateUserImages(text: string, attachmentDir: string): string |
       const bytes = readFileSync(filePath);
       const mimeType = sniffImageType(bytes);
       if (!mimeType) continue;
+      const fitted = fitImageForModelSync(bytes, mimeType);
+      if (!fitted) continue;
       if (!matched) {
         parts.push({ type: "text", text });
         matched = true;
       }
-      parts.push({ type: "image", mimeType, base64: Buffer.from(bytes).toString("base64") });
+      parts.push({ type: "image", ...fitted });
     } catch {
       // Unreadable image path; keep text as-is.
     }

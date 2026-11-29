@@ -141,6 +141,9 @@ export type AgentFacadeOptions = {
   runCronJob?: (job: CronJob, ctx: ToolContext) => Promise<unknown>;
 };
 
+/** What a Discord guest may use: searching the web, and nothing that reads this machine or the network behind it. */
+const GUEST_TOOLS = new Set(["web_search"]);
+
 const TOOLSET_BY_TOOL: Record<string, string> = {
   read_file: "file",
   write_file: "file",
@@ -531,9 +534,15 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     return request.session.source === "discord" && discordGuest(request.session.user_id, discordOwners(ctx.env));
   }
 
-  /** The turn as it runs: a guest's turn has every tool removed. */
+  /** The turn as it runs: a guest's turn has every toolset removed. */
   #scoped(turn: TurnRequest, ctx: ProfileContext): TurnRequest {
     return this.#guest(turn, ctx) ? { ...turn, enabledToolsets: [] } : turn;
+  }
+
+  /** The tools a turn may see and call: a guest gets only GUEST_TOOLS, by name. */
+  #toolSpecs(request: TurnRequest, ctx: ProfileContext, specs: ToolSchemaSpec[]): ToolSchemaSpec[] {
+    if (!this.#guest(request, ctx)) return filterToolsForToolsets(specs, request.enabledToolsets, Object.keys(ctx.config.mcp_servers ?? {}));
+    return specs.filter(spec => GUEST_TOOLS.has(spec.name));
   }
 
   #sessionPrompt(request: TurnRequest, ctx: ProfileContext): Promise<string> {
@@ -593,7 +602,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const nativeTools = request.enabledToolsets == null;
     const providerTools = new ToolRegistry();
     const all = ctx.tools.registry.list();
-    const enabled = filterToolsForToolsets(all.map(t => ctx.tools.registry.spec(t)), request.enabledToolsets, Object.keys(ctx.config.mcp_servers ?? {}));
+    const enabled = this.#toolSpecs(request, ctx, all.map(t => ctx.tools.registry.spec(t)));
     const names = new Set(enabled.map(t => t.name));
     const native = new Set(["file", "terminal", "web", "vision", "code_execution", "todo"]);
     providerTools.registerAll(all.filter(t => names.has(t.name) && !(nativeTools && native.has(TOOLSET_BY_TOOL[t.name] ?? ""))));
@@ -635,11 +644,8 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const systemPrompt = await span("build prompt", () => this.#sessionPrompt(request, ctx));
     const reasoningEffort = await span("read chat settings", () => this.#resolveEffort(request, ctx));
     const serviceTier = await span("read chat settings", () => this.#sessionTier(ctx, request.session.id, routes[0]!));
-    const specs = filterToolsForToolsets(
-      ctx.tools.registry.specs(),
-      request.enabledToolsets,
-      Object.keys(ctx.config.mcp_servers ?? {}),
-    );
+    const specs = this.#toolSpecs(request, ctx, ctx.tools.registry.specs());
+    const callable = new Set(specs.map(spec => spec.name));
 
     let roundText = "";
     this.#activeAsks.set(request.session.id, callbacks.ask);
@@ -652,7 +658,10 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         tools: specs,
         agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, cwd, callbacks) : undefined,
         executor: {
-          execute: (call: ToolCall, toolCtx) => ctx.tools.registry.call(call.name, call.arguments, toolCtx),
+          // A call to a tool the turn wasn't given never runs (tool_call reaches the rest through itself).
+          execute: (call: ToolCall, toolCtx) => callable.has(call.name) || !this.#guest(request, ctx)
+            ? ctx.tools.registry.call(call.name, call.arguments, toolCtx)
+            : Promise.resolve({ error: `"${call.name}" isn't available here` }),
         },
         toolContext: {
           profileName: request.profile,

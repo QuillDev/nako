@@ -9,6 +9,8 @@ import { AntigravityClient } from "../src/providers/gemini.ts";
 import type { AgentToolHost, StreamEvent } from "../src/providers/types.ts";
 
 const receipt = { name: "receipt", description: "Read receipt", inputSchema: { type: "object" } };
+const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]!.text;
+const long = Array.from({ length: 900 }, (_, i) => `line ${i}: 領収書 ${"é".repeat(i % 40)}`).join("\n") + "界".repeat(9000);
 test("the ACP stdio MCP server lists scoped tools and returns actual results, images and errors", async () => {
   const calls: string[] = [];
   const controller = new AbortController();
@@ -19,6 +21,7 @@ test("the ACP stdio MCP server lists scoped tools and returns actual results, im
     approve: async () => false,
     execute: async (name, args) => {
       calls.push(name);
+      if (args.long) return long;
       return args.fail
         ? { error: "receipt missing" }
         : { content: [{ type: "image", base64: "YWJj", mimeType: "image/png" }] };
@@ -30,13 +33,25 @@ test("the ACP stdio MCP server lists scoped tools and returns actual results, im
   try {
     expect((await fetch(env.NAKO_TOOL_ENDPOINT!)).status).toBe(403);
     await client.connect(new StdioClientTransport({ ...bridge.config, env }));
-    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(["receipt"]);
+    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(["receipt", "result_page"]);
     expect((await client.callTool({ name: "receipt", arguments: {} })).content).toEqual([
       { type: "image", data: "YWJj", mimeType: "image/png" },
     ]);
     expect((await client.callTool({ name: "receipt", arguments: { fail: true } })).isError).toBe(true);
     expect((await client.callTool({ name: "terminal" })).isError).toBe(true);
-    expect(calls).toEqual(["receipt", "receipt"]);
+    // agy keeps only the ends of a result over 10,240 bytes; a longer one must still arrive whole.
+    let page = textOf(await client.callTool({ name: "receipt", arguments: { long: true } }));
+    let whole = "";
+    for (;;) {
+      expect(Buffer.byteLength(page)).toBeLessThan(10_000);
+      const footer = /\n\n\[page \d+ of \d+\. (?:End of result\.|.*result_page with (\{.*\}) for the next page\.)\]$/.exec(page)!;
+      whole += page.slice(0, footer.index);
+      if (!footer[1]) break;
+      page = textOf(await client.callTool({ name: "result_page", arguments: JSON.parse(footer[1]) }));
+    }
+    expect(whole).toBe(long);
+    expect((await client.callTool({ name: "result_page", arguments: { id: "gone", page: 1 } })).isError).toBe(true);
+    expect(calls).toEqual(["receipt", "receipt", "receipt"]);
   } finally {
     controller.abort();
     await client.close();

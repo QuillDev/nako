@@ -456,7 +456,7 @@ export class PortalLink {
     const db = store.db;
 
     const methods: Record<BackendMethod, Method> = {
-      agent_errors: async (before?: number) => store.agentErrors(rt.profile, before ?? null),
+      agent_errors: async (before?: number, includeShell?: boolean) => store.agentErrors(rt.profile, before ?? null, includeShell ?? true),
       search_sessions: async (query: string) => {
         const hits = await store.searchMessages(String(query ?? ""), { limit: 100 });
         const portal = hits.filter((h) => h.source === "portal");

@@ -376,18 +376,40 @@ describe("runAgentTurn: fallback, compaction, guardrails", () => {
       toolContext, executor: tools({ read_file: async () => ({ error: "missing file" }) }),
       callbacks: { onToolEnd: (_call, result) => { states.push(result.isError); } } });
     expect(states).toEqual([true]);
-    for (const [name, value] of [
-      ["terminal", { exit_code: 7, output: "unrelated stdout" }], ["execute_code", { error: null }],
-      ["tool_call", { results: [{ error: "nested error" }] }],
-    ] as const) await store.appendMessage({ sessionId, role: "tool", toolName: name, content: JSON.stringify(value) });
+    await store.appendMessage({
+      sessionId, role: "assistant", finishReason: "tool_calls",
+      toolCalls: JSON.stringify([
+        { id: "sh1", name: "terminal", arguments: { command: "bun test failing.test.ts" } },
+        { id: "sh2", name: "terminal", arguments: { command: "sleep 300" } },
+        { id: "ag1", name: "agy_execute", arguments: { CommandLine: "python3 demo.py" } },
+      ]),
+    });
+    await store.appendMessage({ sessionId, role: "tool", toolName: "terminal", toolCallId: "sh1", content: JSON.stringify({ exit_code: 7, output: "AssertionError: boom" }) });
+    await store.appendMessage({ sessionId, role: "tool", toolName: "terminal", toolCallId: "sh2", content: JSON.stringify({ exit_code: 124, error: "Command timed out after 180s and was killed", output: "" }) });
+    await store.appendMessage({ sessionId, role: "tool", toolName: "agy_execute", toolCallId: "ag1", finishReason: "tool_error", content: JSON.stringify({ output: "" }) });
+    await store.appendMessage({ sessionId, role: "tool", toolName: "execute_code", content: JSON.stringify({ error: null }) });
+    await store.appendMessage({ sessionId, role: "tool", toolName: "tool_call", content: JSON.stringify({ results: [{ error: "nested error" }] }) });
     const other = await store.createSession({ source: "portal", profileName: "personal" });
     await store.appendMessage({ sessionId: other.id, role: "assistant", finishReason: "failure", content: "private failure" });
     for (let i = 0; i < 50; i++) await store.appendMessage({ sessionId, role: "assistant", finishReason: "failure", content: "provider failed" });
     const first = await store.agentErrors("default");
     expect(first.errors).toHaveLength(50);
     const older = await store.agentErrors("default", first.before);
-    expect(older.errors.map(e => e.detail)).toEqual(["Call 1: nested error", "Process exited with code 7", "missing file"]);
+    expect(older.errors.map(e => e.detail)).toEqual([
+      "Call 1: nested error",
+      "$ python3 demo.py\nTool failed with no output",
+      "$ sleep 300\nCommand timed out after 180s and was killed",
+      "$ bun test failing.test.ts\nProcess exited with code 7\nAssertionError: boom",
+      "missing file",
+    ]);
     expect(older.before).toBeNull();
+    const withoutShellExits = await store.agentErrors("default", first.before, false);
+    expect(withoutShellExits.errors.map(e => e.detail)).toEqual([
+      "Call 1: nested error",
+      "$ python3 demo.py\nTool failed with no output",
+      "$ sleep 300\nCommand timed out after 180s and was killed",
+      "missing file",
+    ]);
     expect((await store.agentErrors("personal")).errors.map(e => e.detail)).toEqual(["private failure"]);
   });
 
@@ -488,7 +510,7 @@ test("a provider tool failure survives graceful pause and appears in the Portal 
   expect(rows.map(r => r.role)).toEqual(["user", "assistant", "tool"]);
   expect(rows[1]!.content).toBe("Checking.");
   expect(rows[2]!.tool_call_id).toBe(native.id);
-  expect((await store.agentErrors("default")).errors[0]).toMatchObject({ tool: native.name, detail: "Permission denied" });
+  expect((await store.agentErrors("default")).errors[0]).toMatchObject({ tool: native.name, detail: "$ Native command\nPermission denied" });
 });
 
 test("sends an image tool result back to the model as an image, not as its base64 text", async () => {

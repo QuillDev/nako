@@ -24,6 +24,7 @@ type Frame = {
 };
 
 type ClaudeProcess = ChildProcessByStdio<Writable, Readable, null>;
+type CacheControl = { type: "ephemeral"; ttl?: "1h" };
 type History = ReturnType<typeof toAnthropicMessages>;
 
 function loginEnvironment(credential: Credential, maxTokens?: number): NodeJS.ProcessEnv {
@@ -60,6 +61,9 @@ async function probeUsage(command: string, account: Credential) {
 }
 
 const ACCOUNT_ERRORS: Record<string, number> = { authentication_failed: 401, billing_error: 402, rate_limit: 429 };
+// Scheduled work calls back to back and never outlives a 5 minute cache entry.
+const MACHINE_SOURCES = new Set(["cron", "oneshot", "tool"]);
+const FIVE_MINUTES_MS = 300_000;
 
 function cliArguments(req: CompletionRequest, system: string[], directory: string) {
   const systemFile = join(directory, "system.md");
@@ -90,21 +94,30 @@ function stripNakoPrefix(event: StreamEvent): StreamEvent {
   return { ...event, call: { ...event.call, name: event.call.name.slice(NAKO_MCP_PREFIX.length) } };
 }
 
-async function replayHistory(messages: History["messages"], stdin: Writable, lines: AsyncIterableIterator<string>, cacheTranscript: boolean) {
-  // An earlier user frame must be acknowledged as history before the next frame is submitted.
+function markCache(messages: History["messages"], cache: CacheControl) {
   const firstUser = messages.findIndex(message => message.role === "user");
   const previousUser = messages.findLastIndex((message, index) => message.role === "user" && index < messages.length - 1);
+  const newest = messages.at(-1)!;
+  // Claude Code writes its context reminder into a trailing tool result, so the next round
+  // no longer matches the cached block. A text block after it takes the reminder instead.
+  const padded = newest.content.at(-1)?.type === "tool_result";
+  if (padded) newest.content.push({ type: "text", text: "\u200b" });
+  // Cache the first, previous and newest user/tool-result prefixes, all before Claude Code's reminders.
+  for (const index of new Set([firstUser, previousUser, messages.length - 1])) {
+    const message = messages[index];
+    const block = message?.role === "user" ? message.content.at(padded && message === newest ? -2 : -1) : undefined;
+    if (block) block.cache_control = cache;
+  }
+}
+
+async function replayHistory(messages: History["messages"], stdin: Writable, lines: AsyncIterableIterator<string>, cache: CacheControl | undefined) {
+  // An earlier user frame must be acknowledged as history before the next frame is submitted.
+  if (cache) markCache(messages, cache);
   for (const [index, message] of messages.entries()) {
     for (const block of message.content) {
       if (block.type === "tool_use" && typeof block.name === "string" && !block.name.startsWith(NAKO_MCP_PREFIX)) {
         block.name = `${NAKO_MCP_PREFIX}${block.name}`;
       }
-    }
-    // Claude Code appends its own date reminder after the submitted turn. Cache the
-    // first, previous and newest user/tool-result prefixes, all before that reminder.
-    if (cacheTranscript && message.role === "user" && (index === firstUser || index === previousUser || index === messages.length - 1)) {
-      const last = message.content.at(-1);
-      if (last) last.cache_control = { type: "ephemeral" };
     }
     const replay = message.role === "user" && index < messages.length - 1;
     stdin.write(JSON.stringify({ type: message.role, message, ...(replay ? { shouldQuery: false } : {}) }) + "\n");
@@ -160,7 +173,7 @@ function stopProcess(child: ClaudeProcess) {
   try { process.kill(-child.pid, "SIGKILL"); } catch { /* Already exited. */ }
 }
 
-export type ClaudeAccountStore = Pick<SessionStore, "getKv" | "claimClaudeAccount">;
+export type ClaudeAccountStore = Pick<SessionStore, "getKv" | "setKv" | "claimClaudeAccount">;
 
 export class ClaudeCliClient implements ProviderClient {
   readonly id = "claude-subscription";
@@ -179,6 +192,22 @@ export class ClaudeCliClient implements ProviderClient {
     if (!first || !key || !this.accounts) return first;
     const source = await this.accounts.claimClaudeAccount(key, first.source, eligible.map(account => account.source));
     return eligible.find(account => account.source === source);
+  }
+
+  /**
+   * A chat someone types into starts on the 5 minute cache and moves to the 1 hour cache once a
+   * pause outlives the 5 minute entry, then stays there. Moving while the 5 minute entry is still
+   * warm would write the whole prompt again, so the move waits until it has expired.
+   */
+  private async cacheControl(req: CompletionRequest): Promise<CacheControl> {
+    if (!req.sessionId || !this.accounts) return { type: "ephemeral" };
+    const key = `claude_cache:${JSON.stringify([this.auth.profileHome, req.sessionId])}`;
+    const saved = JSON.parse(await this.accounts.getKv(key) ?? "null") as { ttl: "5m" | "1h"; at: number } | null;
+    const now = Date.now();
+    const paused = saved !== null && !MACHINE_SOURCES.has(req.source ?? "") && now - saved.at > FIVE_MINUTES_MS;
+    const ttl = saved?.ttl === "1h" || paused ? "1h" : "5m";
+    await this.accounts.setKv(key, JSON.stringify({ ttl, at: now }));
+    return ttl === "1h" ? { type: "ephemeral", ttl } : { type: "ephemeral" };
   }
 
   async *stream(req: CompletionRequest): AsyncIterable<StreamEvent> {
@@ -217,6 +246,7 @@ export class ClaudeCliClient implements ProviderClient {
     // For growing history, reserve the breakpoint slots for Nako’s transcript.
     const cacheTranscript = history.messages.length > 1;
     if (cacheTranscript) env.DISABLE_PROMPT_CACHING = "1";
+    const cache = await this.cacheControl(req);
     const toolNames = new Map((req.tools ?? []).map(tool => [`mcp__nako__${tool.name}`, tool.name]));
     const cwd = join(this.auth.profileHome, "cache", "claude-workspace");
     mkdirSync(cwd, { recursive: true, mode: 0o700 });
@@ -239,8 +269,8 @@ export class ClaudeCliClient implements ProviderClient {
       req.signal?.addEventListener("abort", stop, { once: true });
       try {
         req.signal?.throwIfAborted();
-        await span("claude startup and replay", () => replayHistory(history.messages, child.stdin, lines, cacheTranscript),
-          { messages: history.messages.length, cacheTranscript });
+        await span("claude startup and replay", () => replayHistory(history.messages, child.stdin, lines, cacheTranscript ? cache : undefined),
+          { messages: history.messages.length, cacheTranscript, cacheTtl: cache.ttl ?? "5m" });
         yield* readReply(lines, exit, toolNames, req.signal);
       } finally {
         req.signal?.removeEventListener("abort", stop);

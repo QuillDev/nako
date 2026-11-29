@@ -301,6 +301,7 @@ class TurnRunner {
     this.#providerRanTool = false;
     const request = {
       sessionId: this.#opts.sessionId,
+      source: this.#opts.toolContext.platform,
       systemPrompt: system,
       messages,
       tools: this.#opts.tools,

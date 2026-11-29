@@ -4,7 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
-import { type AgyToolTurn, serveAgyTools } from "./agy-mcp.ts";
+import { type AgyToolTurn, RESULT_PAGE_TOOL, serveAgyTools } from "./agy-mcp.ts";
 import { ProviderHttpError } from "./http.ts";
 import type { AgentToolHost, StreamEvent, ToolCall, ToolSchemaSpec } from "./types.ts";
 
@@ -30,7 +30,7 @@ function nakoTool(update: Update, host?: AgentToolHost): string | undefined {
       ? raw.ToolName
       : undefined;
   const name = direct ?? proxy;
-  return host?.tools.some((tool) => tool.name === name) ? name : undefined;
+  return host && [...host.tools, RESULT_PAGE_TOOL].some((tool) => tool.name === name) ? name : undefined;
 }
 
 type AcpResult = {
@@ -396,7 +396,7 @@ function privateGeminiDir(
     args: server.args,
     env: Object.fromEntries(server.env.map((e) => [e.name, e.value])),
     timeoutSeconds: -1,
-    tools: Object.fromEntries(tools.map((tool) => [tool.name, { eager: true }])),
+    tools: Object.fromEntries([...tools, RESULT_PAGE_TOOL].map((tool) => [tool.name, { eager: true }])),
   };
   writeFileSync(join(dir, "config", "mcp_config.json"), JSON.stringify({ mcpServers: { [server.name]: entry } }), { mode: 0o600 });
   return { args: ["--gemini-dir", dir], remove: () => rmSync(dir, { recursive: true, force: true }) };

@@ -1,12 +1,14 @@
 import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { createServer, request, type IncomingMessage } from "node:http";
+import type { AddressInfo } from "node:net";
 import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { GatewayState } from "./handover.ts";
 
-export type Endpoint = { socket: string; token: string };
+// Windows has no Unix sockets and Bun can't listen on a named pipe, so Nako listens on a loopback port there.
+export type Endpoint = { socket?: string; port?: number; token: string };
 type Method = (...args: never[]) => unknown;
 const endpointFile = (root: string) => join(root, "gateway-control.json");
 // A relayed message can carry 25 MiB of files, base64-encoded.
@@ -39,7 +41,7 @@ async function readBody(req: IncomingMessage, limit: number): Promise<string> {
  */
 export async function serveControl(root: string, handoff: (directory: string) => Promise<unknown>, methods: Record<string, Method>) {
   const id = randomUUID();
-  const socket = process.platform === "win32" ? "\\\\.\\pipe\\nako-" + id : join(root, "gateway-" + process.pid + ".sock");
+  const socket = process.platform === "win32" ? undefined : join(root, "gateway-" + process.pid + ".sock");
   const token = randomUUID();
   const server = createServer(async (req, res) => {
     if (req.method !== "POST" || (req.url !== "/handoff" && req.url !== "/call") || req.headers.authorization !== "Bearer " + token) {
@@ -56,10 +58,13 @@ export async function serveControl(root: string, handoff: (directory: string) =>
       res.end(JSON.stringify(result ?? null));
     } catch (error) { res.writeHead(400).end(error instanceof Error ? error.message : String(error)); }
   });
-  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(socket, resolve); });
-  if (process.platform !== "win32") chmodSync(socket, 0o600);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    if (socket) server.listen(socket, resolve); else server.listen(0, "127.0.0.1", resolve);
+  });
+  if (socket) chmodSync(socket, 0o600);
   const path = endpointFile(root);
-  const endpoint: Endpoint = { socket, token };
+  const endpoint: Endpoint = socket ? { socket, token } : { port: (server.address() as AddressInfo).port, token };
   return {
     endpoint,
     publish: () => {
@@ -93,7 +98,8 @@ async function waitEndpoint(root: string, wait: boolean): Promise<Endpoint> {
 
 function post(endpoint: Endpoint, path: string, body: string): Promise<{ status: number; body: string }> {
   return new Promise((resolve, reject) => {
-    const req = request({ socketPath: endpoint.socket, path, method: "POST",
+    const target = endpoint.socket ? { socketPath: endpoint.socket } : { host: "127.0.0.1", port: endpoint.port };
+    const req = request({ ...target, path, method: "POST",
       headers: { authorization: "Bearer " + endpoint.token } }, res => {
       let text = "";
       res.setEncoding("utf8");
@@ -118,7 +124,7 @@ export async function callEndpoint(endpoint: Endpoint, method: string, ...args: 
  * have. Point the release link it starts from at this release and restart its service once.
  */
 function restartLegacy(endpoint: Endpoint, directory: string): string {
-  const pid = /gateway-(\d+)\.sock$/.exec(endpoint.socket)?.[1];
+  const pid = /gateway-(\d+)\.sock$/.exec(endpoint.socket ?? "")?.[1];
   const unit = pid ? /\/([^/\n]+\.service)$/m.exec(readFileSync(`/proc/${pid}/cgroup`, "utf8"))?.[1] : undefined;
   if (!pid || !unit) throw new Error("The running Nako predates in-place handover. Restart it to update.");
   const entry = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0")[1] ?? "";

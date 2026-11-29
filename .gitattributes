@@ -1,0 +1,2 @@
+# Release archives unpack on Windows, where tar cannot create symlinks.
+CLAUDE.md export-ignore

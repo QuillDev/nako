@@ -19,11 +19,15 @@ import type { CronJob } from "../tools/cron.ts";
 import type { PortalApiCall } from "../tools/groups.ts";
 import { type BuiltinTools, createBuiltinTools, ToolRegistry } from "../tools/index.ts";
 import type { SendMessageFn } from "../tools/messaging.ts";
-import { compactIfNeeded, splitHistory } from "./compaction.ts";
+import { COMPACTION_THRESHOLD, compactIfNeeded, estimateTokens, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
+import { MACHINE_SOURCES } from "../providers/claude-cache-warmer.ts";
 import { runAgentTurn } from "./loop.ts";
 import { slackSenderHint, slackSilenceHint } from "../transports/slack-silence.ts";
 import { buildSystemPrompt } from "./prompt.ts";
 import { span } from "../trace.ts";
+
+/** A chat compacts at its cache edge once its context is at least this share of the compaction threshold. */
+const CACHE_EDGE_CONTEXT_SHARE = 0.5;
 
 const BUILTIN_COMMANDS: CommandInfo[] = [
   { name: "stop", description: "Stop the running turn", skill: false },
@@ -362,6 +366,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       fetch: this.#options.fetch,
       baseUrls: this.#options.baseUrls,
     });
+    registry.claude.warmer.onEdge = (sessionId) => void this.#runtime.whenIdle(sessionId, () => this.#compactAtCacheEdge(profile, sessionId));
     const memory = new MemoryStore(profileHome, {
       memory: config.memory?.memory_char_limit,
       user: config.memory?.user_char_limit,
@@ -540,6 +545,26 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     }));
   }
 
+  /**
+   * An idle chat whose cache keep-alives ran out compacts now, while its next message has to write the
+   * prompt again anyway. Only a chat someone types into, with at least half the compaction threshold
+   * in context, as Hermes does at its cache edge.
+   */
+  async #compactAtCacheEdge(profile: string, sessionId: string): Promise<void> {
+    const ctx = this.#getContext(profile);
+    const session = await this.#runtime.store.getSession(sessionId);
+    if (!session || MACHINE_SOURCES.has(session.source)) return;
+    const routes = this.#resolveRoutes(ctx, session.provider, session.model);
+    if (routes.length === 0) return;
+    const contextWindow = Math.min(...routes.map(route => contextWindowFor(route.model)));
+    const systemPrompt = await this.#runtime.store.getKv(`nako_prompt:${JSON.stringify([profile, sessionId])}`) ?? "";
+    const { summaries, conversation } = splitHistory(await this.#runtime.store.getMessages(sessionId, { activeOnly: true }));
+    const tokens = estimateTokens([...summaryMessages(summaries), ...conversation.map(row => rowToMessage(row))], systemPrompt);
+    if (tokens < contextWindow * COMPACTION_THRESHOLD * CACHE_EDGE_CONTEXT_SHARE) return;
+    await compactIfNeeded({ store: this.#runtime.store, sessionId, routes, systemPrompt, contextWindow, force: true, keepRatio: 0.25 })
+      .catch(() => undefined);
+  }
+
   async #resolveEffort(request: TurnRequest, ctx: ProfileContext): Promise<string | undefined> {
     if (request.reasoningEffort) return request.reasoningEffort;
     const saved = await this.#runtime.store.getKv(`session_effort:${request.session.id}`);
@@ -659,6 +684,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       return { text: result.text, outcome, persisted: true };
     } finally {
       this.#activeAsks.delete(request.session.id);
+      ctx.registry.claude.warmer.endTurn(request.session.id);
     }
   }
 

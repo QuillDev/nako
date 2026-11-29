@@ -47,6 +47,8 @@ export type AgentToolHost = {
 
 export type CompletionRequest = {
   sessionId?: string;
+  /** Where the chat lives (portal, slack, cron...). Providers use it to tell people from scheduled work. */
+  source?: string;
   agentHost?: AgentToolHost;
   model: string;
   systemPrompt?: string;

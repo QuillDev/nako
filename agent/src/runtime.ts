@@ -443,8 +443,14 @@ export class NakoRuntime {
     return done;
   }
 
+  /** Runs background work for an idle session; skipped while the session has a turn queued or running. */
+  async whenIdle(sessionId: string, work: () => Promise<unknown>): Promise<void> {
+    if (this.#draining || this.#queues.has(sessionId)) return;
+    await this.#enqueue(sessionId, work);
+  }
+
   /** Runs work for one session after whatever that session is already running. */
-  async #enqueue(sessionId: string, work: () => Promise<TurnOutput>): Promise<TurnOutput> {
+  async #enqueue<T>(sessionId: string, work: () => Promise<T>): Promise<T> {
     const previous = this.#queues.get(sessionId) ?? Promise.resolve();
     const run = previous.catch(() => undefined).then(work);
     this.#queues.set(sessionId, run);

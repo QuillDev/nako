@@ -189,7 +189,8 @@ if (Test-Path $PortalConfig) { $Tasks += "portal" }
 $Me = "$env:USERDOMAIN\$env:USERNAME"
 foreach ($Name in $Tasks) {
   $Launcher = Join-Path $Root "run-$Name.ps1"
-  $Body = "# Written by install.ps1`r`n`$ErrorActionPreference = 'Stop'`r`nforeach (`$Line in Get-Content `"$EnvFile`" -ErrorAction SilentlyContinue) { if (`$Line -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { Set-Item `"env:`$(`$Matches[1])`" `$Matches[2] } }`r`n$($Launchers[$Name])`r`n"
+  # Not Stop: Windows PowerShell 5.1 turns each stderr line of a redirected native command into an error, so Stop would end Nako at its first log line.
+  $Body = "# Written by install.ps1`r`n`$ErrorActionPreference = 'Continue'`r`nforeach (`$Line in Get-Content `"$EnvFile`" -ErrorAction SilentlyContinue) { if (`$Line -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { Set-Item `"env:`$(`$Matches[1])`" `$Matches[2] } }`r`n$($Launchers[$Name])`r`n"
   Set-Content -Path $Launcher -Value $Body -Encoding Utf8
   $Action = New-ScheduledTaskAction -Execute $Ps -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Launcher`""
   $Principal = New-ScheduledTaskPrincipal -UserId $Me -LogonType Interactive -RunLevel Limited

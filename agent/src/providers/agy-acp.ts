@@ -74,6 +74,21 @@ function* finishTurn(result: AcpResult, answer: string): Generator<StreamEvent> 
   yield { type: "done", finishReason: "stop" };
 }
 
+function toolEndContent(u: Update): string {
+  const raw = u.rawOutput;
+  if (u.status === "failed" && raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const out = (raw as Record<string, unknown>).output;
+    if (typeof out === "string") {
+      if (out.trim()) return out.trim();
+      if (Object.keys(raw).length === 1) return "Tool failed with no output";
+    }
+    if (Object.keys(raw).length === 0) return "Tool failed with no output";
+  }
+  const output = raw ?? u.content ?? u.status;
+  const text = typeof output === "string" ? output : JSON.stringify(output);
+  return u.status === "failed" && !text.trim() ? "Tool failed with no output" : text;
+}
+
 class AcpTranscript {
   answer = "";
   readonly running = new Map<string, { call: ToolCall; started: number }>();
@@ -122,11 +137,10 @@ class AcpTranscript {
     if (u.status === "completed" || u.status === "failed") {
       this.running.delete(id);
       this.seen.add(id);
-      const output = u.rawOutput ?? u.content ?? u.status;
       yield {
         type: "provider-tool-end",
         call: entry.call,
-        content: typeof output === "string" ? output : JSON.stringify(output),
+        content: toolEndContent(u),
         isError: u.status === "failed",
         durationMs: performance.now() - entry.started,
       };

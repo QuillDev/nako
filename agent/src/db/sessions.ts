@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { sql } from "kysely";
 import { toolFailure } from "../tools/failure.ts";
+import { storedToolCalls } from "./tool-calls.ts";
 import { z } from "zod";
 import { tally } from "../trace.ts";
 import { type AppDatabase, queryRows } from "./database.ts";
@@ -18,6 +19,38 @@ import {
 } from "./schemas.ts";
 
 const SIX_HOURS = 6 * 60 * 60;
+
+function isRoutineShellExit(toolName: string | null, value: unknown): boolean {
+  if (toolName !== "terminal" || !value || typeof value !== "object") return false;
+  const result = value as Record<string, unknown>;
+  return typeof result.exit_code === "number" && result.exit_code !== 0 && !(typeof result.error === "string" && result.error.trim());
+}
+
+function fallbackToolDetail(content: string, value: unknown): string {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const rec = value as Record<string, unknown>;
+    if (typeof rec.output === "string") {
+      if (rec.output.trim()) return rec.output.trim();
+      if (Object.keys(rec).length === 1) return "Tool failed with no output";
+    }
+    if (Object.keys(rec).length === 0) return "Tool failed with no output";
+  }
+  return content.trim() || "Tool failed";
+}
+
+function errorDetailForRow(
+  row: { role: string; content: string | null; tool_name: string | null; finish_reason: string | null },
+  includeShellExits: boolean,
+): string | null {
+  const content = row.content ?? "";
+  if (row.role !== "tool") return content || null;
+  let value: unknown = content;
+  if (content.startsWith("{")) {
+    try { value = JSON.parse(content); } catch { /* Older tools returned plain text. */ }
+  }
+  if (!includeShellExits && isRoutineShellExit(row.tool_name, value)) return null;
+  return toolFailure(row.tool_name ?? "", value) ?? (row.finish_reason === "tool_error" ? fallbackToolDetail(content, value) : null);
+}
 
 export type CreateSessionInput = {
   id?: string;
@@ -198,13 +231,18 @@ export class SessionStore {
     return rows.map((r) => SessionRowSchema.parse(r));
   }
 
-  async agentErrors(profile: string, before: number | null = null) {
+  async agentErrors(profile: string, before: number | null = null, includeShellExits = true) {
     // Old transcripts predate tool_error. Inspect likely candidates and confirm the actual result.
-    const errors = [];
+    type PendingError = {
+      id: number; session: string; title: string | null; source: string; at: number;
+      tool: string | null; kind: string; detail: string; callId: string | null;
+    };
+    const pending: PendingError[] = [];
     let cursor = before;
+    let nextBefore: number | null = null;
     for (;;) {
       let query = this.db.selectFrom("messages as m").innerJoin("sessions as s", "s.id", "m.session_id")
-        .select(["m.id", "m.timestamp", "m.session_id", "m.content", "m.tool_name", "m.role", "m.finish_reason", "s.title", "s.source"])
+        .select(["m.id", "m.timestamp", "m.session_id", "m.content", "m.tool_name", "m.tool_call_id", "m.role", "m.finish_reason", "s.title", "s.source"])
         .where(sql<string>`coalesce(s.profile_name, 'default')`, "=", profile)
         .where("s.hidden", "=", 0)
         .where(eb => eb.or([
@@ -222,22 +260,65 @@ export class SessionStore {
       const rows = await query.orderBy("m.id", "desc").limit(64).execute();
       for (const row of rows) {
         cursor = Number(row.id);
-        const content = row.content ?? "";
-        let detail: string | null = content;
-        if (row.role === "tool") {
-          let value: unknown = content;
-          if (content.startsWith("{")) {
-            try { value = JSON.parse(content); } catch { /* Older tools returned plain text. */ }
-          }
-          detail = toolFailure(row.tool_name ?? "", value) ?? (row.finish_reason === "tool_error" ? content || "Tool failed" : null);
-        }
+        const detail = errorDetailForRow(row, includeShellExits);
         if (!detail) continue;
-        if (errors.length === 50) return { errors, before: errors[49]!.id };
-        errors.push({ id: Number(row.id), session: row.session_id, title: row.title, source: row.source,
-          at: Number(row.timestamp), tool: row.tool_name, kind: row.role === "system" ? "Provider retry" : "Agent turn", detail: detail.slice(0, 1200) });
+        if (pending.length === 50) {
+          nextBefore = pending[49]!.id;
+          break;
+        }
+        pending.push({
+          id: Number(row.id), session: row.session_id, title: row.title, source: row.source,
+          at: Number(row.timestamp), tool: row.tool_name, kind: row.role === "system" ? "Provider retry" : "Agent turn",
+          detail, callId: row.tool_call_id,
+        });
       }
-      if (rows.length < 64) return { errors, before: null };
+      if (nextBefore !== null || rows.length < 64) break;
     }
+    const commands = await this.#shellCommandsFor(pending);
+    const errors = pending.map((item) => {
+      const cmd = item.callId ? commands.get(item.callId) : undefined;
+      const detail = cmd ? `$ ${cmd}\n${item.detail}` : item.detail;
+      return {
+        id: item.id,
+        session: item.session,
+        title: item.title,
+        source: item.source,
+        at: item.at,
+        tool: item.tool,
+        kind: item.kind,
+        detail: detail.slice(0, 1200),
+      };
+    });
+    return { errors, before: nextBefore };
+  }
+
+  async #shellCommandsFor(rows: Array<{ session: string; tool: string | null; callId: string | null }>): Promise<Map<string, string>> {
+    const needed = new Set<string>();
+    const sessions = new Set<string>();
+    for (const row of rows) {
+      if ((row.tool === "terminal" || row.tool === "agy_execute") && row.callId) {
+        needed.add(row.callId);
+        sessions.add(row.session);
+      }
+    }
+    const out = new Map<string, string>();
+    if (needed.size === 0) return out;
+    const callers = await this.db.selectFrom("messages")
+      .select(["tool_calls"])
+      .where("session_id", "in", [...sessions])
+      .where("role", "=", "assistant")
+      .where("tool_calls", "is not", null)
+      .execute();
+    for (const caller of callers) {
+      for (const call of storedToolCalls(caller.tool_calls)) {
+        if (!needed.has(call.id)) continue;
+        const raw = call.arguments.command ?? call.arguments.CommandLine ?? call.arguments.title;
+        if (typeof raw !== "string" || !raw.trim()) continue;
+        const first = raw.trim().split("\n")[0]!.trim();
+        out.set(call.id, first.length > 140 ? `${first.slice(0, 139)}…` : first);
+      }
+    }
+    return out;
   }
 
   async setTitle(id: string, title: string): Promise<void> {

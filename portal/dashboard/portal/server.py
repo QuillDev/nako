@@ -670,7 +670,11 @@ class Portal(AuthRoutes, LocalAPI):
         raw = request.query.get("before")
         if raw is not None and (not raw.isascii() or not raw.isdecimal() or len(raw) > 16 or not 0 < int(raw) < 2**53):
             raise web.HTTPBadRequest(text='{"error":"Invalid error cursor"}', content_type="application/json")
-        rows = await asyncio.to_thread(self.hub.backend.agent_errors, int(raw) if raw else None)
+        include_shell = request.query.get("shell") != "0"
+        before = int(raw) if raw else None
+        rows = await asyncio.to_thread(
+            self.hub.backend.agent_errors, before, include_shell
+        ) if not include_shell else await asyncio.to_thread(self.hub.backend.agent_errors, before)
         return web.json_response(rows)
 
     async def usage(self, request):

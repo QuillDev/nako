@@ -7,15 +7,19 @@ type ErrorPage = { errors: AgentError[]; before: number | null }
 
 export function AgentErrors() {
   const [data, setData] = useState<ErrorPage | null>(null)
-  const [request, setRequest] = useState<{ before: number | null }>({ before: null })
+  const [request, setRequest] = useState<{ before: number | null; shell: boolean }>({ before: null, shell: false })
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState("")
   useEffect(() => {
     const controller = new AbortController()
-    const cursor = request.before
+    const { before: cursor, shell } = request
     let timer: ReturnType<typeof setTimeout>
     function read() {
-      return api<ErrorPage>(cursor ? `/api/errors?before=${cursor}` : "/api/errors", { signal: controller.signal })
+      const params = new URLSearchParams()
+      if (cursor) params.set("before", String(cursor))
+      if (!shell) params.set("shell", "0")
+      const query = params.toString()
+      return api<ErrorPage>(query ? `/api/errors?${query}` : "/api/errors", { signal: controller.signal })
         .then(page => {
           if (controller.signal.aborted) return
           setError("")
@@ -32,16 +36,21 @@ export function AgentErrors() {
     void read()
     return () => { clearTimeout(timer); controller.abort() }
   }, [request])
-  function load(before: number | null) {
+  function load(before: number | null, shell = request.shell) {
     setBusy(true)
     setError("")
-    setRequest({ before })
+    setRequest({ before, shell })
   }
   return (
     <section aria-label="Agent errors" className="space-y-3 text-sm">
       <div className="flex items-center justify-between gap-2">
         <span className="text-muted-foreground">Tool failures, provider retries and failed turns for this profile</span>
-        <Button size="sm" variant="outline" disabled={busy} onClick={() => load(null)}>Refresh</Button>
+        <div className="flex items-center gap-2">
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => load(null, !request.shell)}>
+            {request.shell ? "Hide shell exits" : "Show shell exits"}
+          </Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => load(null)}>Refresh</Button>
+        </div>
       </div>
       {error && <p role="alert">{error}</p>}
       {busy && <output>Loading errors…</output>}

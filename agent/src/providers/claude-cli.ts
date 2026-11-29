@@ -7,10 +7,11 @@ import { basename, dirname, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { createInterface } from "node:readline";
 import { AnthropicStreamDecoder, fitAnthropicImages, toAnthropicMessages } from "./anthropic.ts";
+import { type CacheTtl, ClaudeCacheWarmer, MACHINE_SOURCES } from "./claude-cache-warmer.ts";
 import { ClaudePool, usageWindows } from "./claude-pool.ts";
 import { ProviderHttpError } from "./http.ts";
 import type { AuthLoader, Credential } from "./auth.ts";
-import type { CompletionRequest, ProviderClient, StreamEvent } from "./types.ts";
+import type { CompletionRequest, ProviderClient, StreamEvent, UsageStats } from "./types.ts";
 import { span, startSpan } from "../trace.ts";
 
 type Frame = {
@@ -61,8 +62,6 @@ async function probeUsage(command: string, account: Credential) {
 }
 
 const ACCOUNT_ERRORS: Record<string, number> = { authentication_failed: 401, billing_error: 402, rate_limit: 429 };
-// Scheduled work calls back to back and never outlives a 5 minute cache entry.
-const MACHINE_SOURCES = new Set(["cron", "oneshot", "tool"]);
 const FIVE_MINUTES_MS = 300_000;
 
 function cliArguments(req: CompletionRequest, system: string[], directory: string) {
@@ -168,6 +167,19 @@ async function* readReply(
   for (const event of decoder.finish()) yield stripNakoPrefix(event);
 }
 
+/** A keep-alive needs one reply's usage; Claude Code would answer its one-token cap with retries. */
+async function* readFirstReply(lines: AsyncIterableIterator<string>, toolNames: Map<string, string>): AsyncGenerator<StreamEvent> {
+  const decoder = new AnthropicStreamDecoder("claude-subscription", toolNames);
+  for await (const line of lines) {
+    const frame: Frame = JSON.parse(line);
+    checkAccountError(frame);
+    if (frame.type !== "stream_event" || !frame.event) continue;
+    decoder.handle(JSON.stringify(frame.event));
+    if (frame.event.type === "message_stop") return yield* decoder.finish();
+  }
+  throw new Error("Claude Code closed before the keep-alive reply finished");
+}
+
 function stopProcess(child: ClaudeProcess) {
   if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
   try { process.kill(-child.pid, "SIGKILL"); } catch { /* Already exited. */ }
@@ -178,6 +190,7 @@ export type ClaudeAccountStore = Pick<SessionStore, "getKv" | "setKv" | "claimCl
 export class ClaudeCliClient implements ProviderClient {
   readonly id = "claude-subscription";
   readonly pool: ClaudePool;
+  readonly warmer = new ClaudeCacheWarmer(req => this.keepAlive(req));
   constructor(readonly auth: AuthLoader, readonly command = "claude", private readonly accounts?: ClaudeAccountStore) {
     this.pool = new ClaudePool(account => probeUsage(command, account));
   }
@@ -199,33 +212,53 @@ export class ClaudeCliClient implements ProviderClient {
    * pause outlives the 5 minute entry, then stays there. Moving while the 5 minute entry is still
    * warm would write the whole prompt again, so the move waits until it has expired.
    */
-  private async cacheControl(req: CompletionRequest): Promise<CacheControl> {
-    if (!req.sessionId || !this.accounts) return { type: "ephemeral" };
+  private async cacheTtl(req: CompletionRequest): Promise<CacheTtl> {
+    // A request without tools (a summary, a title) is a one-off that leaves the chat's cache alone.
+    if (!req.sessionId || !this.accounts || !req.tools?.length) return "5m";
     const key = `claude_cache:${JSON.stringify([this.auth.profileHome, req.sessionId])}`;
-    const saved = JSON.parse(await this.accounts.getKv(key) ?? "null") as { ttl: "5m" | "1h"; at: number } | null;
+    const saved = JSON.parse(await this.accounts.getKv(key) ?? "null") as { ttl: CacheTtl; at: number } | null;
     const now = Date.now();
     const paused = saved !== null && !MACHINE_SOURCES.has(req.source ?? "") && now - saved.at > FIVE_MINUTES_MS;
     const ttl = saved?.ttl === "1h" || paused ? "1h" : "5m";
     await this.accounts.setKv(key, JSON.stringify({ ttl, at: now }));
-    return ttl === "1h" ? { type: "ephemeral", ttl } : { type: "ephemeral" };
+    return ttl;
+  }
+
+  /** Sends a chat's last request again for one token, on its login, and returns what it read from cache. */
+  private async keepAlive(req: CompletionRequest): Promise<UsageStats | undefined> {
+    const key = `claude_account:${JSON.stringify([this.auth.profileHome, req.sessionId])}`;
+    const account = await this.pickAccount(this.auth.claudeCredentials(), req.model, key);
+    if (!account) return undefined;
+    let usage: UsageStats | undefined;
+    for await (const event of this.streamAccount(req, account, await this.cacheTtl(req), true)) {
+      if (event.type === "usage") usage = event.usage;
+    }
+    return usage;
   }
 
   async *stream(req: CompletionRequest): AsyncIterable<StreamEvent> {
     req.signal?.throwIfAborted();
+    this.warmer.cancel(req.sessionId);
     let available = this.auth.claudeCredentials();
     if (!available.length) throw new Error("Sign in to a Claude subscription in Providers");
     const key = req.sessionId && `claude_account:${JSON.stringify([this.auth.profileHome, req.sessionId])}`;
+    const ttl = await this.cacheTtl(req);
     let lastError: ProviderHttpError | undefined;
     while (available.length) {
       const account = await span("claude pick account", () => this.pickAccount(available, req.model, key), { candidates: available.length });
       if (!account) break;
       req.signal?.throwIfAborted();
       let started = false;
+      let usage: UsageStats | undefined;
+      let toolCalled = false;
       try {
-        for await (const event of this.streamAccount(req, account)) {
+        for await (const event of this.streamAccount(req, account, ttl)) {
           started = true;
+          if (event.type === "usage") usage = event.usage;
+          if (event.type === "tool-call") toolCalled = true;
           yield event;
         }
+        this.warmer.after(req, ttl, usage, toolCalled);
         return;
       } catch (error) {
         if (!(error instanceof ProviderHttpError) || ![401, 402, 429].includes(error.status)) throw error;
@@ -238,7 +271,7 @@ export class ClaudeCliClient implements ProviderClient {
     throw lastError ?? new ProviderHttpError(this.id, 429, "All linked Claude accounts are at a limit for this model or temporarily unavailable");
   }
 
-  private async *streamAccount(req: CompletionRequest, account: Credential): AsyncIterable<StreamEvent> {
+  private async *streamAccount(req: CompletionRequest, account: Credential, ttl: CacheTtl, firstOnly = false): AsyncIterable<StreamEvent> {
     const env = loginEnvironment(account, req.maxTokens);
     const history = toAnthropicMessages(await fitAnthropicImages(req.messages), false);
     if (history.messages.at(-1)?.role !== "user") throw new Error("Claude needs a user message or a tool result");
@@ -246,7 +279,7 @@ export class ClaudeCliClient implements ProviderClient {
     // For growing history, reserve the breakpoint slots for Nako’s transcript.
     const cacheTranscript = history.messages.length > 1;
     if (cacheTranscript) env.DISABLE_PROMPT_CACHING = "1";
-    const cache = await this.cacheControl(req);
+    const cache: CacheControl = ttl === "1h" ? { type: "ephemeral", ttl } : { type: "ephemeral" };
     const toolNames = new Map((req.tools ?? []).map(tool => [`mcp__nako__${tool.name}`, tool.name]));
     const cwd = join(this.auth.profileHome, "cache", "claude-workspace");
     mkdirSync(cwd, { recursive: true, mode: 0o700 });
@@ -270,8 +303,8 @@ export class ClaudeCliClient implements ProviderClient {
       try {
         req.signal?.throwIfAborted();
         await span("claude startup and replay", () => replayHistory(history.messages, child.stdin, lines, cacheTranscript ? cache : undefined),
-          { messages: history.messages.length, cacheTranscript, cacheTtl: cache.ttl ?? "5m" });
-        yield* readReply(lines, exit, toolNames, req.signal);
+          { messages: history.messages.length, cacheTranscript, cacheTtl: ttl });
+        yield* firstOnly ? readFirstReply(lines, toolNames) : readReply(lines, exit, toolNames, req.signal);
       } finally {
         req.signal?.removeEventListener("abort", stop);
         stop();

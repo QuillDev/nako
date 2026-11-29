@@ -370,6 +370,23 @@ describe("deferred tools", () => {
     }, c);
     expect(coerced).toEqual({ query: "50", limit: 50, includeExplanation: true, arguments: { org: "fragile" }, tags: ["api"] });
   });
+
+  test("tool_search finds tools when some query words are missing and ranks full matches first", async () => {
+    const registry = new ToolRegistry();
+    const deferred = (name: string, description: string) =>
+      registry.register(defineTool({ name, description, deferred: true, parameters: z.object({}), execute: async () => null }));
+    deferred("secret_request", "Ask the user to store a secret in the vault through a secure card.");
+    deferred("user_input", "Ask a question and wait for the answer. Not for secrets.");
+    deferred("calendar_list", "List calendars");
+    const c = { sessionId: "s", profileName: "default", profileHome: tmpdir(), cwd: tmpdir() };
+
+    const search = (await registry.call("tool_search", { queries: ["vault secret prompt", "secret answer", "github"] }, c)) as Any;
+    expect(search.results.map((r: Any) => r.tools.map((t: Any) => t.name))).toEqual([
+      ["secret_request", "user_input"],
+      ["user_input", "secret_request"],
+      [],
+    ]);
+  });
 });
 
 describe("secrets", () => {

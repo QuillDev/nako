@@ -157,8 +157,11 @@ export class ToolRegistry {
     for (const tool of this.list({ deferred: true })) {
       const name = tool.name.toLowerCase().replaceAll(/[_-]+/g, " ");
       const haystack = `${name} ${tool.description.toLowerCase()} ${(tool.source ?? "").toLowerCase()}`;
-      if (!words.every((w) => haystack.includes(w))) continue;
-      const score = words.reduce((s, w) => s + (name.includes(w) ? 2 : 1), 0);
+      const matched = words.filter((w) => haystack.includes(w));
+      if (matched.length === 0) continue;
+      // A tool matching every word outranks any partial match; name hits count double.
+      const allBonus = matched.length === words.length ? words.length : 0;
+      const score = matched.reduce((s, w) => s + (name.includes(w) ? 2 : 1), allBonus);
       scored.push({ tool, score });
     }
     return scored
@@ -191,7 +194,7 @@ export class ToolRegistry {
       defineTool({
         name: "tool_search",
         description:
-          "Search the deferred tools by keyword. One query per capability (service + action + object keywords); every word must match tool text.",
+          "Search the deferred tools by keyword. One query per capability (service + action + object keywords); tools matching the most words rank first.",
         source: "core",
         parameters: z.object({
           queries: z.array(z.string()).min(1),

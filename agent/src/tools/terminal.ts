@@ -25,7 +25,13 @@ type BackgroundProcess = {
   startedAt: number;
   exitCode: number | null;
   done: Promise<void>;
+  killed?: boolean;
 };
+
+/** A background process started with notify=true ended on its own; `text` is what its chat should be told. */
+export type ProcessExit = { sessionId: string; profile: string; platform?: string; chatId?: string; text: string };
+
+const NOTICE_OUTPUT_LIMIT = 4_000;
 
 function baseEnv(): Record<string, string> {
   const env: Record<string, string> = {};
@@ -62,9 +68,11 @@ export class TerminalManager {
   readonly #defaultCwd: string | undefined;
   readonly #shells = new Map<string, ShellState>();
   readonly #procs = new Map<string, BackgroundProcess>();
+  readonly #onExit: ((exit: ProcessExit) => void) | undefined;
   #nextId = 1;
 
-  constructor(options: { profileHome: string; vault?: SecretsVault; defaultCwd?: string }) {
+  constructor(options: { profileHome: string; vault?: SecretsVault; defaultCwd?: string; onExit?: (exit: ProcessExit) => void }) {
+    this.#onExit = options.onExit;
     this.#profileHome = options.profileHome;
     this.#vault = options.vault;
     this.#defaultCwd = options.defaultCwd;
@@ -151,7 +159,7 @@ export class TerminalManager {
     return result;
   }
 
-  startBackground(ctx: ToolContext, command: string, options: { workdir?: string; pty: boolean }): BackgroundProcess {
+  startBackground(ctx: ToolContext, command: string, options: { workdir?: string; pty: boolean; notify?: boolean }): BackgroundProcess {
     const state = this.shell(ctx);
     const cwd = options.workdir ? expandPath(options.workdir, state.cwd) : state.cwd;
     const id = `proc_${this.#nextId++}`;
@@ -185,7 +193,21 @@ export class TerminalManager {
       })();
     }
     this.#procs.set(id, entry);
+    if (options.notify) void entry.done.then(() => this.#notify(entry, ctx));
     return entry;
+  }
+
+  /** Tells the chat a process it asked to hear about has ended. One it killed itself is not news. */
+  #notify(entry: BackgroundProcess, ctx: ToolContext): void {
+    if (entry.killed || !this.#onExit) return;
+    const output = this.takeNew(entry).trimEnd().slice(-NOTICE_OUTPUT_LIMIT);
+    const seconds = Math.round((Date.now() - entry.startedAt) / 1000);
+    const text = [
+      `[Background process ${entry.id} exited with code ${entry.exitCode} after ${seconds}s. This is not a message from the user.`,
+      `Command: ${entry.command.slice(0, 300)}`,
+      output ? `Last output:\n${output}` : "It printed nothing new.",
+    ].join("\n") + "]";
+    this.#onExit({ sessionId: entry.sessionId, profile: ctx.profileName, platform: ctx.platform, chatId: ctx.chatId, text });
   }
 
   get(id: string): BackgroundProcess | undefined {
@@ -230,7 +252,9 @@ export class TerminalManager {
   }
 
   kill(entry: BackgroundProcess): void {
-    if (entry.exitCode === null) killTree(entry.proc);
+    if (entry.exitCode !== null) return;
+    entry.killed = true;
+    killTree(entry.proc);
   }
 
   shutdown(): void {
@@ -262,17 +286,18 @@ export function createTerminalTools(manager: TerminalManager): RegisteredTool[] 
   const terminal = defineTool({
     name: "terminal",
     description:
-      "Run a shell command. The working directory and exported variables persist between calls in this session. Foreground output over 50K chars is head+tail truncated with the full text saved to a file. background=true starts a tracked process and returns its session_id for process_manage.",
+      "Run a shell command. The working directory and exported variables persist between calls in this session. Foreground output over 50K chars is head+tail truncated with the full text saved to a file. background=true starts a tracked process and returns its session_id for process_manage; add notify=true to be told in this chat when it exits, instead of waiting on it.",
     parameters: z.object({
       command: z.string().min(1),
       background: z.boolean().default(false),
+      notify: z.boolean().default(false),
       timeout: z.number().int().min(1).max(600).default(180),
       workdir: z.string().optional(),
       pty: z.boolean().default(false),
     }),
-    execute: async ({ command, background, timeout, workdir, pty }, ctx) => {
+    execute: async ({ command, background, notify, timeout, workdir, pty }, ctx) => {
       if (background) {
-        const entry = manager.startBackground(ctx, command, { workdir, pty });
+        const entry = manager.startBackground(ctx, command, { workdir, pty, notify });
         return describe(entry);
       }
       return manager.runForeground(ctx, command, { timeoutS: timeout, workdir });

@@ -23,6 +23,7 @@ import { COMPACTION_THRESHOLD, compactIfNeeded, estimateTokens, rowToMessage, sp
 import { MACHINE_SOURCES } from "../providers/claude-cache-warmer.ts";
 import { runAgentTurn } from "./loop.ts";
 import { slackSenderHint, slackSilenceHint } from "../transports/slack-silence.ts";
+import { discordGuest, discordGuestHint, discordOwners, discordSenderHint } from "../transports/discord.ts";
 import { buildSystemPrompt } from "./prompt.ts";
 import { span } from "../trace.ts";
 
@@ -525,20 +526,33 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     return null;
   }
 
+  /** A Discord chat a guest opened; it gets no tools, memory or skills. */
+  #guest(request: TurnRequest, ctx: ProfileContext): boolean {
+    return request.session.source === "discord" && discordGuest(request.session.user_id, discordOwners(ctx.env));
+  }
+
+  /** The turn as it runs: a guest's turn has every tool removed. */
+  #scoped(turn: TurnRequest, ctx: ProfileContext): TurnRequest {
+    return this.#guest(turn, ctx) ? { ...turn, enabledToolsets: [] } : turn;
+  }
+
   #sessionPrompt(request: TurnRequest, ctx: ProfileContext): Promise<string> {
     const slack = slackSettings(ctx.config);
     const channel = (request.session.chat_id ?? "").split(":")[0]!;
+    const guest = this.#guest(request, ctx);
     const extra =
       request.session.source === "portal"
         ? "You are chatting in the user's private Nako Portal app. End every reply with <signoff>...</signoff> on its own line: a 3-9 word lowercase aside about the specific thing you just did."
         : request.session.source === "slack"
           ? [slackSilenceHint, slackSenderHint, slack.append, slack.channelPrompts[channel]].filter(Boolean).join("\n\n")
-          : undefined;
+          : request.session.source === "discord"
+            ? [discordSenderHint, guest ? discordGuestHint : ""].filter(Boolean).join("\n\n")
+            : undefined;
     return this.#runtime.store.sessionPrompt(request.session.id, request.profile, () => buildSystemPrompt({
       profileHome: request.profileHome,
       soul: request.systemPrompt,
-      memory: ctx.memory,
-      skills: ctx.skills,
+      memory: guest ? undefined : ctx.memory,
+      skills: guest ? undefined : ctx.skills,
       memoryEnabled: ctx.config.memory?.memory_enabled,
       userProfileEnabled: ctx.config.memory?.user_profile_enabled,
       extra,
@@ -599,8 +613,9 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     };
   }
 
-  async runTurn(request: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
-    const ctx = this.#getContext(request.profile);
+  async runTurn(turn: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
+    const ctx = this.#getContext(turn.profile);
+    const request = this.#scoped(turn, ctx);
     const slash = await this.#handleSlashCommand(request, ctx);
     if (slash) return slash;
 

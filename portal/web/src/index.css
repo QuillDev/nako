@@ -270,4 +270,5 @@ html.bubble {
 .group:hover .copy-reply, .copy-reply:focus-visible { opacity: 1; }
 @media (pointer: coarse), (hover: none) { .copy-reply { opacity: 0.6; } }
 ::highlight(chat-find) { background-color: color-mix(in srgb, var(--primary) 25%, transparent); color: var(--foreground); }
+::highlight(read-aloud) { background-color: color-mix(in srgb, var(--primary) 45%, transparent); color: var(--foreground); }
 ::highlight(chat-find-current) { background-color: color-mix(in srgb, var(--primary) 50%, transparent); color: var(--foreground); }

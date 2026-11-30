@@ -1,5 +1,7 @@
 """Reading a reply aloud with the voice provider set up in Settings > Voice."""
 
+import base64
+
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from portal import voice
@@ -13,7 +15,7 @@ class FakeElevenLabs:
 
     def app(self):
         app = web.Application()
-        app.router.add_post("/v1/text-to-speech/{voice}", self.speak)
+        app.router.add_post("/v1/text-to-speech/{voice}/with-timestamps", self.speak)
         return app
 
     async def speak(self, request):
@@ -21,7 +23,16 @@ class FakeElevenLabs:
             return web.json_response({"detail": {"message": "invalid key"}}, status=401)
         body = await request.json()
         self.spoken.append({"voice": request.match_info["voice"], "model": body["model_id"], "text": body["text"]})
-        return web.Response(body=f"mp3:{body['text']}".encode(), content_type="audio/mpeg")
+        # Each character takes a tenth of a second.
+        text = body["text"]
+        return web.json_response({
+            "audio_base64": base64.b64encode(f"mp3:{text}".encode()).decode(),
+            "alignment": {
+                "characters": list(text),
+                "character_start_times_seconds": [i / 10 for i in range(len(text))],
+                "character_end_times_seconds": [(i + 1) / 10 for i in range(len(text))],
+            },
+        })
 
 
 async def test_a_reply_is_read_in_the_saved_voice_once_and_replayed_from_the_clip(world, monkeypatch):
@@ -45,6 +56,9 @@ async def test_a_reply_is_read_in_the_saved_voice_once_and_replayed_from_the_cli
 
         assert fake.spoken == [{"voice": "fiona-id", "model": "eleven_v3_conversational", "text": "Hey Quill, CI went green."}]
         assert again["clip"] == first["clip"]
+        assert first["words"] == again["words"] == [
+            ["Hey", 0.0, 0.3], ["Quill,", 0.4, 1.0], ["CI", 1.1, 1.3], ["went", 1.4, 1.8], ["green.", 1.9, 2.5],
+        ]
         clip = await world.http.get(world.url(f"/api/voice/clips/{first['clip']}"))
         assert clip.status == 200 and await clip.read() == b"mp3:Hey Quill, CI went green."
     finally:

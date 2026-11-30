@@ -13,7 +13,7 @@ import { SharedSecret } from "./secrets"
 import { markdownComponents } from "./markdown-link"
 import { copyReplyText, isHtml, isImage, splitReply, splitUserTurn } from "@/lib/media"
 import { type ReplyPart, splitSecrets } from "@/lib/secrets"
-import { speak, useVoice, voiceReady } from "@/lib/voice"
+import { speak, type SpokenWord, useVoice, voiceReady, wordRanges } from "@/lib/voice"
 import { CHAT_HREF, linkSessionRefs, useChatTitle } from "@/lib/session-refs"
 import { dayLabel, dayOf, fullTime, timeOf } from "@/lib/times"
 import type { HistoryMessage, Live, MessageDelivery, Sender } from "@/lib/types"
@@ -428,7 +428,22 @@ function ReadAloud({ text }: { text: string }) {
   const [at, setAt] = useState(0)
   const [length, setLength] = useState(0)
   const audio = useRef<HTMLAudioElement | null>(null)
-  useEffect(() => () => { audio.current?.pause() }, [])
+  const button = useRef<HTMLButtonElement | null>(null)
+  const spoken = useRef<{ words: SpokenWord[]; ranges: (Range | null)[] } | null>(null)
+  useEffect(() => () => {
+    audio.current?.pause()
+    if (spoken.current) CSS.highlights?.delete("read-aloud")
+  }, [])
+  // The word being said, lit in the reply while it plays.
+  const light = (time: number) => {
+    const registry = typeof CSS !== "undefined" ? CSS.highlights : undefined
+    const said = spoken.current
+    if (!registry || typeof Highlight === "undefined" || !said) return
+    const index = said.words.findIndex(([, start, end]) => time >= start && time < end)
+    const range = index >= 0 ? said.ranges[index] : null
+    if (range && audio.current && !audio.current.paused) registry.set("read-aloud", new Highlight(range))
+    else registry.delete("read-aloud")
+  }
   const click = async () => {
     if (state === "loading") return
     if (audio.current) {
@@ -439,9 +454,15 @@ function ReadAloud({ text }: { text: string }) {
     setFailed("")
     setState("loading")
     try {
-      const player = new Audio(await speak(text))
-      player.addEventListener("play", () => setState("playing"))
-      player.addEventListener("pause", () => setState("paused"))
+      const made = await speak(text)
+      const reply = button.current?.closest(".is-assistant")?.querySelector("[data-find-text]")
+      spoken.current = { words: made.words, ranges: reply ? wordRanges(reply, made.words) : [] }
+      const player = new Audio(made.url)
+      // timeupdate fires a few times a second; a frame loop keeps the lit word on the beat.
+      let frame = 0
+      const follow = () => { light(player.currentTime); frame = requestAnimationFrame(follow) }
+      player.addEventListener("play", () => { setState("playing"); cancelAnimationFrame(frame); follow() })
+      player.addEventListener("pause", () => { setState("paused"); cancelAnimationFrame(frame); light(player.currentTime) })
       player.addEventListener("ended", () => setState("paused"))
       player.addEventListener("timeupdate", () => setAt(player.currentTime))
       player.addEventListener("loadedmetadata", () => setLength(player.duration))
@@ -455,7 +476,7 @@ function ReadAloud({ text }: { text: string }) {
   }
   const label = state === "playing" ? "Pause" : state === "loading" ? "Making audio" : "Read aloud"
   return <>
-    <button type="button" className="copy-reply rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline focus-visible:outline-ring" aria-label={label} onClick={() => void click()}>
+    <button ref={button} type="button" className="copy-reply rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline focus-visible:outline-ring" aria-label={label} onClick={() => void click()}>
       {state === "loading" ? <LoaderCircleIcon className="size-3.5 animate-spin" /> : state === "playing" ? <PauseIcon className="size-3.5" /> : <Volume2Icon className="size-3.5" />}
     </button>
     {length > 0 && (

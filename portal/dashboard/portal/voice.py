@@ -8,6 +8,7 @@ turns text into MP3 bytes. Adding a provider later is one more entry there.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
@@ -46,12 +47,16 @@ class ElevenLabs:
         return [{"value": v["voice_id"], "label": v.get("name") or v["voice_id"]} for v in rows]
 
     async def speak(self, http, key, voice, model, text):
-        url = f"{self.base}/v1/text-to-speech/{voice}?output_format=mp3_44100_128"
+        """The MP3 bytes, and when each character of the text is said (start, end seconds)."""
+        url = f"{self.base}/v1/text-to-speech/{voice}/with-timestamps?output_format=mp3_44100_128"
         body = {"text": text, "model_id": model}
         async with http.post(url, json=body, headers={"xi-api-key": key}, timeout=TIMEOUT) as response:
             if response.status != 200:
                 raise ValueError(await _provider_error(self.label, response))
-            return await response.read()
+            data = await response.json()
+        timing = data.get("alignment") or {}
+        chars = list(zip(timing.get("characters") or [], timing.get("character_start_times_seconds") or [], timing.get("character_end_times_seconds") or [], strict=False))
+        return base64.b64decode(data["audio_base64"]), chars
 
 
 KINDS = {"elevenlabs": ElevenLabs()}
@@ -92,6 +97,22 @@ def speakable(text: str) -> str:
     text = _MARKS.sub("", text)
     paragraphs = [" ".join(p.split()) for p in re.split(r"\n\s*\n", text)]
     return "\n\n".join(p for p in paragraphs if p)
+
+
+def words(chars, offset=0.0):
+    """Characters with times grouped into words: [word, start, end], shifted by offset seconds."""
+    out, current = [], None
+    for char, start, end in chars:
+        if char.isspace():
+            current = None
+            continue
+        if current is None:
+            current = [char, start + offset, end + offset]
+            out.append(current)
+        else:
+            current[0] += char
+            current[2] = end + offset
+    return [[w, round(a, 3), round(b, 3)] for w, a, b in out]
 
 
 def pieces(text: str, size: int = PIECE_CHARS) -> list[str]:
@@ -191,7 +212,7 @@ class Voice:
         return {"models": await kind.models(self.http, key), "voices": await kind.voices(self.http, key)}
 
     async def speak(self, text, secret_of):
-        """A clip of the reply in the active voice, made once and kept: its id."""
+        """A clip of the reply in the active voice, made once and kept: its id and its word timings."""
         settings = self.settings()
         if settings["active"] is None:
             raise ValueError("No voice provider is on")
@@ -203,16 +224,23 @@ class Voice:
             raise ValueError("Nothing in that reply to read aloud")
         clip = hashlib.sha256(json.dumps([provider["kind"], provider["voice"], provider["model"], spoken]).encode()).hexdigest()
         path = self.clips / f"{clip}.mp3"
-        if path.exists():
-            return clip
+        timing = self.clips / f"{clip}.json"
+        if path.exists() and timing.exists():
+            return clip, json.loads(timing.read_text())
         kind = KINDS[provider["kind"]]
         key = await self._key(provider, secret_of)
-        audio = b"".join([await kind.speak(self.http, key, provider["voice"], provider["model"], piece) for piece in pieces(spoken)])
+        audio, said, offset = [], [], 0.0
+        for piece in pieces(spoken):
+            data, chars = await kind.speak(self.http, key, provider["voice"], provider["model"], piece)
+            audio.append(data)
+            said += words(chars, offset)
+            offset += max((end for _, _, end in chars), default=0.0)
         self.clips.mkdir(parents=True, exist_ok=True)
+        timing.write_text(json.dumps(said))
         partial = path.with_suffix(".part")
-        partial.write_bytes(audio)
+        partial.write_bytes(b"".join(audio))
         partial.replace(path)
-        return clip
+        return clip, said
 
     def clip_path(self, clip):
         path = self.clips / f"{clip}.mp3"

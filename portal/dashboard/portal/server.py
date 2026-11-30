@@ -667,10 +667,11 @@ class Portal(AuthRoutes, LocalAPI):
         return web.json_response(await self.voice.options(request.match_info["provider"], self._voice_secret))
 
     async def speak(self, request):
-        """Read a reply in the active voice; answers the clip's id, made once per text and voice."""
+        """Read a reply in the active voice; answers the clip's id and when each word is said."""
         self._require(request)
         text = str((await request.json()).get("text") or "")
-        return web.json_response({"clip": await self.voice.speak(text, self._voice_secret)})
+        clip, words = await self.voice.speak(text, self._voice_secret)
+        return web.json_response({"clip": clip, "words": words})
 
     async def voice_clip(self, request):
         self._require(request)

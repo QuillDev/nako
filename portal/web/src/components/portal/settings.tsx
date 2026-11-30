@@ -17,7 +17,6 @@ import { useMesh } from "@/lib/mesh"
 import { useMcp } from "@/lib/mcp"
 import { useProviders } from "@/lib/providers"
 import { useSecrets } from "@/lib/secrets"
-import { useVoice } from "@/lib/voice"
 import type { Passkey } from "@/lib/types"
 import { SettingsFrame, SettingsPlaceholder } from "./settings-frame"
 import { SettingsLoading } from "./settings-loading"
@@ -33,7 +32,7 @@ const EnvironmentsSettings = lazy(() => import("./environments").then(m => ({ de
 const MeshSettings = lazy(() => import("./mesh").then(m => ({ default: m.MeshSettings })))
 const UsageSettings = lazy(() => import("./usage-settings").then(m => ({ default: m.UsageSettings })))
 const ModelPresetSettings = lazy(() => import("./model-preset-settings").then(m => ({ default: m.ModelPresetSettings })))
-const VoiceSettings = lazy(() => import("./voice-settings").then(m => ({ default: m.VoiceSettings })))
+const VoiceRows = lazy(() => import("./voice-settings").then(m => ({ default: m.VoiceRows })))
 const SecretsSettings = lazy(() => import("./secrets-settings").then(m => ({ default: m.SecretsSettings })))
 
 const THEMES: Theme[] = ["system", "light", "dark"]
@@ -116,6 +115,7 @@ function ProfileRows({ onError }: { onError: (message: string) => void }) {
                 <div className="flex flex-col gap-2">
                   <Row label="Default model"><ModelPicker label="default model" named onPick={pickModel} value={choice} /></Row>
                   {state && model && <Suspense fallback={<SettingsLoading page="presets" rows={1} />}><ModelPresetSettings value={choice} /></Suspense>}
+                  {state && <Suspense fallback={null}><VoiceRows onError={onError} /></Suspense>}
                 </div>
               )}
             </Skullet>
@@ -173,7 +173,6 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
 
   const [usage, setUsage] = useUsage(setError)
   const secrets = useSecrets()
-  const voice = useVoice()
   const providers = useProviders()
   const mcp = useMcp()
   const mesh = useMesh(portal.machinesSeen)
@@ -256,7 +255,6 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
     usage: usage !== "unsupported" && usage !== "failed" && <UsageSettings state={usage} providers={providers || null} session={portal.route.view === "settings" ? portal.route.fromChat : undefined} onUpdate={setUsage} onError={setError} />,
     providers: <ProvidersSettings onError={setError} />,
     secrets: <SecretsSettings onError={setError} />,
-    voice: <VoiceSettings onError={setError} />,
     mcp: <McpSettings onError={setError} />,
     gateway: <GatewayRestart />,
     mesh: <MeshSettings portal={portal} />,
@@ -328,7 +326,7 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
 
   const shown = page ?? "general"
   return <SettingsFrame page={page} hasEnvironments={Boolean(portal.me?.environments)} environmentsTitle={environments?.title}
-    unavailable={{ usage: usage === "unsupported", providers: providers === false, secrets: secrets === false, voice: voice === false, mcp: mcp === false, mesh: mesh !== null && (!mesh || !mesh.hub) }}
+    unavailable={{ usage: usage === "unsupported", providers: providers === false, secrets: secrets === false, mcp: mcp === false, mesh: mesh !== null && (!mesh || !mesh.hub) }}
     error={error || portal.error}>
     <Suspense fallback={<SettingsPlaceholder page={page} />}>{pages[shown] ?? pages.general}</Suspense>
   </SettingsFrame>

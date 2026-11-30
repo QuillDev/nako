@@ -50,6 +50,7 @@ const dateFormat = new Intl.DateTimeFormat([], { weekday: "short", month: "short
 
 const hour = 3600_000
 function period(label: string) {
+  if (/^current month$/i.test(label.trim())) return { group: "", label: "Monthly", length: 30 * 24 * hour }
   const match = /^(?:(?!current\s)(.+?)\s+)?(current session|session|5[- ]?h(?:ours?)?|current week|weekly|week|7[- ]?d(?:ays?)?)$/i.exec(label.trim())
   if (!match) return null
   const weekly = /week|7/i.test(match[2])
@@ -62,6 +63,7 @@ const titles: Record<string, string> = {
   "claude-subscription-directsdk-experimental": "Claude",
   antigravity: "Google Antigravity",
   "antigravity-oauth": "Google Antigravity",
+  elevenlabs: "ElevenLabs",
 }
 
 // Share of the window already gone and where usage lands at reset if it keeps the same rate (both 0-100).
@@ -287,7 +289,7 @@ export function UsageSettings({ state, providers, session, onUpdate, onError }: 
             {accounts}
           </section> }]
         })
-        if (!sections.length) return <p className="text-muted-foreground text-sm">No five-hour or weekly limits reported.</p>
+        if (!sections.length) return <p className="text-muted-foreground text-sm">No usage limits reported.</p>
         return <div className="space-y-5">{sections.sort((a, b) => Number(b.slug === active) - Number(a.slug === active)).map(s => s.view)}</div>
       }}
     </Skullet>

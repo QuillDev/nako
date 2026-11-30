@@ -1,11 +1,11 @@
-// Reading replies aloud. The portal server keeps the voice providers (Settings > Voice) and the
+// Reading replies aloud. The portal server keeps each profile's voice (Settings > Model & profile) and the
 // clips they make; this file holds the shared copy of those settings so every reply's button
 // knows whether a voice is on, and makes one clip per reply on the first click.
 import { useSyncExternalStore } from "react"
 import { api } from "@/lib/api"
 
 export type VoiceProvider = { id: string; kind: string; secret: string; model: string; voice: string; voice_name: string; has_key: boolean | null }
-export type VoiceKind = { kind: string; label: string; secret: string; model: string }
+export type VoiceKind = { kind: string; label: string; secret: string; model: string; has_key: boolean | null }
 export type VoiceSettings = { active: string | null; providers: VoiceProvider[]; kinds: VoiceKind[]; speed: number }
 export type VoiceOption = { value: string; label: string }
 
@@ -46,7 +46,6 @@ async function save(path: string, body?: unknown) {
 }
 
 export const putVoiceProvider = (body: Partial<VoiceProvider>) => save("/api/voice/providers", body)
-export const removeVoiceProvider = (id: string) => save(`/api/voice/providers/${encodeURIComponent(id)}/remove`)
 export const setActiveVoice = (active: string | null) => save("/api/voice/active", { active })
 export const setVoiceSpeed = (speed: number) => save("/api/voice/speed", { speed })
 export const voiceOptions = (id: string) => api<{ models: VoiceOption[]; voices: VoiceOption[] }>(`/api/voice/providers/${encodeURIComponent(id)}/options`)

@@ -1,5 +1,5 @@
 import type { ReactNode } from "react"
-import { CircleAlertIcon, BellIcon, GaugeIcon, BoxesIcon, ChartLineIcon, ChevronRightIcon, KeyRoundIcon, AudioLinesIcon, type LucideIcon, BlocksIcon, NetworkIcon, PlugIcon, SlidersHorizontalIcon, SparklesIcon, UserIcon } from "lucide-react"
+import { CircleAlertIcon, BellIcon, GaugeIcon, BoxesIcon, ChartLineIcon, ChevronRightIcon, KeyRoundIcon, type LucideIcon, BlocksIcon, NetworkIcon, PlugIcon, SlidersHorizontalIcon, SparklesIcon, UserIcon } from "lucide-react"
 import { navigate } from "@/hooks/use-portal"
 import { cn } from "@/lib/utils"
 import { PageHeader } from "./header"
@@ -44,7 +44,7 @@ function SettingsMenu({ buckets, current }: { buckets: Bucket[]; current: string
 
 type FrameProps = {
   page: string | null; hasEnvironments: boolean; environmentsTitle?: string; error?: string; children: ReactNode
-  unavailable?: Partial<Record<"providers" | "usage" | "secrets" | "voice" | "mcp" | "mesh", boolean>>
+  unavailable?: Partial<Record<"providers" | "usage" | "secrets" | "mcp" | "mesh", boolean>>
 }
 export function SettingsFrame({ page, hasEnvironments, environmentsTitle, unavailable = {}, error, children }: FrameProps) {
   const buckets: Bucket[] = [
@@ -59,7 +59,6 @@ export function SettingsFrame({ page, hasEnvironments, environmentsTitle, unavai
         { id: "usage", label: "Usage", icon: ChartLineIcon, unavailable: unavailable.usage },
         { id: "providers", label: "Providers", icon: PlugIcon, unavailable: unavailable.providers },
         { id: "secrets", label: "Secrets", icon: KeyRoundIcon, unavailable: unavailable.secrets },
-        { id: "voice", label: "Voice", icon: AudioLinesIcon, unavailable: unavailable.voice },
         { id: "mcp", label: "MCP servers", icon: BlocksIcon, unavailable: unavailable.mcp },
       ],
     },

@@ -68,3 +68,18 @@ async def test_a_reply_is_read_in_the_saved_voice_once_and_replayed_from_the_cli
         assert clip.status == 200 and await clip.read() == b"mp3:Hey Quill, CI went green."
     finally:
         await server.close()
+
+
+async def test_each_profile_keeps_its_own_voice(world):
+    await world.sign_up()
+    await world.post("/api/voice/providers", {"kind": "elevenlabs", "voice": "fiona-id", "voice_name": "Fiona"})
+    await world.post("/api/voice/speed", {"speed": 2})
+
+    await world.post("/api/profile", {"profile": "work"})
+    work = await (await world.http.get(world.url("/api/voice"))).json()
+    assert (work["active"], work["providers"], work["speed"]) == (None, [], 1)
+    await world.post("/api/voice/providers", {"kind": "elevenlabs", "voice": "kai-id", "voice_name": "Kai"})
+
+    await world.post("/api/profile", {"profile": "default"})
+    home = await (await world.http.get(world.url("/api/voice"))).json()
+    assert [p["voice"] for p in home["providers"]] == ["fiona-id"] and home["speed"] == 2

@@ -8,7 +8,7 @@ import { MemoryStore } from "../memory/store.ts";
 import { accountSettings, claudeInfo } from "../providers/accounts.ts";
 import { ProviderSignIns } from "../providers/signin.ts";
 import { ClaudeResets, claudeResetLogin } from "../providers/claude-resets.ts";
-import { agyUsage, codexResetAccount, codexUsage, openRouterUsage, redeemCodexReset } from "../providers/usage.ts";
+import { agyUsage, codexResetAccount, codexUsage, elevenLabsUsage, openRouterUsage, redeemCodexReset } from "../providers/usage.ts";
 import { AuthLoader } from "../providers/auth.ts";
 import type { FetchLike } from "../providers/http.ts";
 import { canonicalProviderId, contextWindowFor, type ModelRoute, PROVIDERS, ProviderRegistry } from "../providers/registry.ts";
@@ -97,6 +97,18 @@ const PROVIDER_META: Record<
     signupUrl: "https://antigravity.google",
     command: "agy",
   },
+};
+
+/** ElevenLabs reads replies aloud; its key lives in the profile's vault, where the portal's voice reads it. */
+const ELEVENLABS = {
+  slug: "elevenlabs",
+  label: "ElevenLabs",
+  description: "ElevenLabs text to speech, for reading replies aloud",
+  kind: "key" as const,
+  command: "",
+  env_var: "ELEVENLABS_API_KEY",
+  env_vars: ["ELEVENLABS_API_KEY"],
+  signup_url: "https://elevenlabs.io/app/settings/api-keys",
 };
 
 const EFFORT_PROVIDERS = new Set(["anthropic", "claude-subscription", "openai", "openai-codex"]);
@@ -729,13 +741,16 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const antigravity = agy?.kind === "cli" ? agyUsage(agy.command) : Promise.resolve(null);
     const routerKey = ctx.auth.peek("openrouter");
     const router = routerKey ? openRouterUsage(routerKey, this.#options.fetch ?? fetch, this.#options.baseUrls?.openrouter) : null;
-    const [claudeAccounts, codexAccount, agyWindows, routerAccount] = await Promise.all([claude, codex, antigravity, router]);
+    const voiceKey = this.#runtime.vault(profile).get(ELEVENLABS.env_var);
+    const voice = voiceKey ? elevenLabsUsage(voiceKey, this.#options.fetch ?? fetch, this.#options.baseUrls?.elevenlabs) : null;
+    const [claudeAccounts, codexAccount, agyWindows, routerAccount, voiceAccount] = await Promise.all([claude, codex, antigravity, router, voice]);
     const rows = [];
     if (claudeAccounts.length) rows.push({ provider: "claude-subscription", label: "Claude subscription", accounts: claudeAccounts });
     if (codexAccount) rows.push({ provider: "openai-codex", label: "ChatGPT (Codex)", accounts: [{ label: "", ...codexAccount,
       note: codexAccount.windows.length ? null : "Usage could not be read from ChatGPT" }] });
     if (agyWindows?.length) rows.push({ provider: "antigravity", label: "Antigravity", accounts: [{ label: "", windows: agyWindows, note: null }] });
     if (routerAccount) rows.push({ provider: "openrouter", label: "OpenRouter", accounts: [routerAccount] });
+    if (voiceAccount) rows.push({ provider: "elevenlabs", label: "ElevenLabs", accounts: [voiceAccount] });
     return rows;
   }
 
@@ -764,8 +779,9 @@ class WiredAgentFacade implements AgentRuntimeFacade {
 
   providers(profile: string): Promise<unknown[]> {
     const ctx = this.#getContext(profile);
-    return Promise.resolve(
-      ctx.registry.status().map((s) => {
+    const voice = this.#runtime.vault(profile).about(ELEVENLABS.env_var) !== null;
+    return Promise.resolve([
+      ...ctx.registry.status().map((s) => {
         const meta = PROVIDER_META[s.id];
         return Object.assign({
           slug: s.id,
@@ -780,10 +796,18 @@ class WiredAgentFacade implements AgentRuntimeFacade {
           signup_url: meta?.signupUrl ?? "",
         }, accountSettings(ctx.profileHome, s.id));
       }),
-    );
+      { ...ELEVENLABS, connected: voice, source: voice ? ELEVENLABS.env_var : "" },
+    ]);
   }
 
   async setProviderKey(profile: string, slug: string, value: string): Promise<void> {
+    if (slug === ELEVENLABS.slug) {
+      if (!value.trim()) throw new Error("API key cannot be empty");
+      this.#runtime.vault(profile).put(ELEVENLABS.env_var, value.trim(), { note: "ElevenLabs key for reading replies aloud", origin: "you" });
+      this.#runtime.emit("secrets_changed");
+      this.#runtime.emit("providers_changed");
+      return;
+    }
     const canonical = canonicalProviderId(slug);
     const meta = PROVIDER_META[canonical];
     if (!meta || meta.kind !== "key" || !meta.envVar) {
@@ -796,6 +820,12 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   async removeProviderKey(profile: string, slug: string): Promise<void> {
+    if (slug === ELEVENLABS.slug) {
+      this.#runtime.vault(profile).remove(ELEVENLABS.env_var);
+      this.#runtime.emit("secrets_changed");
+      this.#runtime.emit("providers_changed");
+      return;
+    }
     const canonical = canonicalProviderId(slug);
     const meta = PROVIDER_META[canonical];
     if (!meta || meta.envVars.length === 0) {

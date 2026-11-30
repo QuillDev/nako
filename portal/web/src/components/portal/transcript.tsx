@@ -420,7 +420,7 @@ function CopyReply({ text }: { text: string }) {
   </>
 }
 
-// Read a reply aloud in the voice from Settings > Voice. The first click makes the clip on the
+// Read a reply aloud in the profile's voice (Settings > Model & profile). The first click makes the clip on the
 // server (kept there, so later plays cost nothing); after that the button plays and pauses it.
 // Clear the reading marks: on unmount, and when a clip finishes.
 function clearReadAloud() {

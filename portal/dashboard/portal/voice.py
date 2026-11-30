@@ -1,6 +1,6 @@
-"""Reading replies aloud: the owner's voice providers, which one is on, and the clips they made.
+"""Reading replies aloud: each profile's voice providers, which one is on, and the clips they made.
 
-Settings live in the store's meta (`voice`), the API keys in the agent's secrets, and each clip
+Settings live in the store's meta (`voice:<profile>`), the API keys in the agent's secrets, and each clip
 under `<data>/voice/<hash>.mp3`, so reading the same reply again costs nothing. A provider kind
 is an entry in KINDS: its label, its default secret name, and how it lists models and voices and
 turns text into MP3 bytes. Adding a provider later is one more entry there.
@@ -145,12 +145,21 @@ class Voice:
         yield
         await self.http.close()
 
+    def _profile(self):
+        """The profile on screen: voice settings are its own."""
+        return self.store.meta("profile", None) or "default"
+
     def settings(self):
-        saved = self.store.meta("voice", None) or {}
+        profile = self._profile()
+        saved = self.store.meta(f"voice:{profile}", None)
+        # Settings saved before voice was per profile belong to the default profile.
+        if saved is None and profile == "default":
+            saved = self.store.meta("voice", None)
+        saved = saved or {}
         return {"active": saved.get("active"), "providers": list(saved.get("providers") or []), "speed": float(saved.get("speed") or 1)}
 
     def _save(self, settings):
-        self.store.set_meta("voice", settings)
+        self.store.set_meta(f"voice:{self._profile()}", settings)
         return settings
 
     def _provider(self, provider_id):
@@ -212,7 +221,7 @@ class Voice:
     async def _key(self, provider, secret_of):
         key = await secret_of(provider["secret"])
         if not key:
-            raise ValueError(f"Add the {KINDS[provider['kind']].label} API key in Settings > Voice")
+            raise ValueError(f"Add {KINDS[provider['kind']].label} in Settings > Providers")
         return key
 
     async def options(self, provider_id, secret_of):
@@ -229,7 +238,7 @@ class Voice:
             raise ValueError("No voice provider is on")
         provider = self._provider(settings["active"])
         if not provider["voice"]:
-            raise ValueError("Pick a voice in Settings > Voice")
+            raise ValueError("Pick a voice in Settings > Model & profile")
         spoken = speakable(text)[:MAX_CHARS]
         if not spoken:
             raise ValueError("Nothing in that reply to read aloud")

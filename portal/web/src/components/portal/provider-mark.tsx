@@ -7,6 +7,7 @@ const marks: Record<string, string> = {
   antigravity: "antigravity-color",
   "antigravity-oauth": "antigravity-color",
   openrouter: "openrouter",
+  elevenlabs: "elevenlabs",
 }
 
 export function ProviderMark({ slug, className }: { slug: string; className?: string }) {

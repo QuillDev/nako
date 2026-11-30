@@ -629,7 +629,7 @@ class Portal(AuthRoutes, LocalAPI):
         self._require(request)
         return web.json_response(self.store.toggle_model_favorite(await request.json()))
 
-    # Reading replies aloud: the voice providers in Settings > Voice and the clips they make.
+    # Reading replies aloud: the shown profile's voice (Settings > Model & profile) and the clips it makes.
 
     async def _voice_secret(self, name):
         hub = await self._hub()
@@ -639,13 +639,14 @@ class Portal(AuthRoutes, LocalAPI):
         """The providers set up, which one reads, the kinds on offer, and whether each key is stored."""
         self._require(request)
         settings = self.voice.settings()
+        kinds = voice_kinds()
         stored = None
         if self.hub.connected:
             listed = await self.hub.secrets()
             stored = None if listed is None else {row["name"] for row in listed}
-        for row in settings["providers"]:
+        for row in [*settings["providers"], *kinds]:
             row["has_key"] = None if stored is None else row["secret"] in stored
-        return web.json_response({**settings, "kinds": voice_kinds()})
+        return web.json_response({**settings, "kinds": kinds})
 
     async def put_voice_provider(self, request):
         self._require(request)

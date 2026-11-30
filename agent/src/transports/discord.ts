@@ -8,6 +8,8 @@ import { z } from "zod";
 import type { NakoRuntime, TurnSink } from "../runtime.ts";
 
 export const DISCORD_LIMIT = 2000;
+/** What a shared chat sees when its turn failed; the error itself goes to the home channel. */
+export const TURN_FAILED_NOTE = "something went wrong on my end, try again in a minute.";
 const API = "https://discord.com/api/v10";
 const GATEWAY = "wss://gateway.discord.gg/?v=10&encoding=json";
 // GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT
@@ -360,7 +362,7 @@ export class DiscordTransport {
           displayName: message.author.username ?? null,
           chatType: inGuild ? "channel" : "dm",
         },
-        this.#sink(message.channel_id, message.id, !guest),
+        this.#sink(message.channel_id, message.id, !guest, !inGuild),
       );
     } catch (error) {
       console.error("discord: handling a message failed", error);
@@ -381,8 +383,12 @@ export class DiscordTransport {
     return this.#sink(channelId!, undefined, !guest);
   }
 
-  /** Streams a turn into one message that's edited as it grows, then splits the final reply. A guest's reply never uploads local files. */
-  #sink(channelId: string, replyTo?: string, uploads = true): TurnSink {
+  /**
+   * Streams a turn into one message that's edited as it grows, then splits the final reply. A guest's
+   * reply never uploads local files. In a server, a failed turn's error goes to the home channel and
+   * the asker gets a short note instead.
+   */
+  #sink(channelId: string, replyTo?: string, uploads = true, direct = true): TurnSink {
     let messageId: string | null = null;
     let lastEdit = 0;
     let pending: Promise<unknown> = Promise.resolve();
@@ -404,6 +410,14 @@ export class DiscordTransport {
       finished: (_session, result) =>
         void queue(async () => {
           if (!result.text) return;
+          if (result.outcome === "failure" && !direct) {
+            const home = this.#options.homeChannel;
+            if (home && home !== channelId) await this.send(home, `a turn in ${channelId} failed: ${result.text}`);
+            const note = home === channelId ? result.text : TURN_FAILED_NOTE;
+            if (messageId) await this.edit(channelId, messageId, note);
+            else await this.send(channelId, note, replyTo);
+            return;
+          }
           if (!messageId) {
             await this.send(channelId, result.text, replyTo, uploads);
             return;

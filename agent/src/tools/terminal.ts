@@ -8,6 +8,8 @@ import { defineTool, type RegisteredTool } from "./registry.ts";
 import { expandPath, headTail, scratchDir, spill, which } from "./shared.ts";
 
 const INLINE_LIMIT = 50_000;
+/** The longest a foreground command, or one wait on a background one, may hold a turn. */
+const FOREGROUND_LIMIT_S = 600;
 const BACKGROUND_BUFFER_LIMIT = 2_000_000;
 const SHELL_NOISE = new Set(["_", "SHLVL", "PWD", "OLDPWD", "NAKO_TERM_STATE"]);
 
@@ -286,12 +288,12 @@ export function createTerminalTools(manager: TerminalManager): RegisteredTool[] 
   const terminal = defineTool({
     name: "terminal",
     description:
-      "Run a shell command. The working directory and exported variables persist between calls in this session. Foreground output over 50K chars is head+tail truncated with the full text saved to a file. background=true starts a tracked process and returns its session_id for process_manage; add notify=true to be told in this chat when it exits. Never sleep or poll in the foreground for something slow (CI, a review, a deploy, a long job): run the waiting command itself with background=true and notify=true, then end the turn.",
+      "Run a shell command. The working directory and exported variables persist between calls in this session. Foreground output over 50K chars is head+tail truncated with the full text saved to a file. background=true starts a tracked process and returns its session_id for process_manage; add notify=true to be told in this chat when it exits. A timeout over 600 runs the command in the background with notify. Never sleep or poll in the foreground for something slow (CI, a review, a deploy, a long job): run the waiting command itself with background=true and notify=true, then end the turn.",
     parameters: z.object({
       command: z.string().min(1),
       background: z.boolean().default(false),
       notify: z.boolean().default(false),
-      timeout: z.number().int().min(1).max(600).default(180),
+      timeout: z.number().int().min(1).default(180),
       workdir: z.string().optional(),
       pty: z.boolean().default(false),
     }),
@@ -299,6 +301,10 @@ export function createTerminalTools(manager: TerminalManager): RegisteredTool[] 
       if (background) {
         const entry = manager.startBackground(ctx, command, { workdir, pty, notify });
         return describe(entry);
+      }
+      if (timeout > FOREGROUND_LIMIT_S) {
+        const entry = manager.startBackground(ctx, command, { workdir, pty, notify: true });
+        return { ...describe(entry), note: `A foreground command may run ${FOREGROUND_LIMIT_S}s at most, so this one runs in the background. This chat is told when it exits: end the turn instead of waiting on it.` };
       }
       return manager.runForeground(ctx, command, { timeoutS: timeout, workdir });
     },
@@ -312,7 +318,7 @@ export function createTerminalTools(manager: TerminalManager): RegisteredTool[] 
       action: z.enum(["list", "poll", "wait", "write", "submit", "kill"]),
       session_id: z.string().optional(),
       data: z.string().optional(),
-      timeout: z.number().min(0).max(600).default(30),
+      timeout: z.number().min(0).default(30),
     }),
     execute: async ({ action, session_id, data, timeout }) => {
       if (action === "list") return { processes: manager.list().map(describe) };
@@ -324,7 +330,7 @@ export function createTerminalTools(manager: TerminalManager): RegisteredTool[] 
           return { ...describe(entry), output: manager.takeNew(entry) };
         case "wait": {
           let timer: ReturnType<typeof setTimeout> | undefined;
-          await Promise.race([entry.done, new Promise((r) => (timer = setTimeout(r, timeout * 1000)))]);
+          await Promise.race([entry.done, new Promise((r) => (timer = setTimeout(r, Math.min(timeout, FOREGROUND_LIMIT_S) * 1000)))]);
           clearTimeout(timer);
           return { ...describe(entry), output: manager.takeNew(entry), timed_out: entry.exitCode === null };
         }

@@ -45,7 +45,9 @@ export function toolFailure(name: string, value: unknown): string | null {
   if (!value || typeof value !== "object") return null;
   const result = value as Record<string, unknown>;
   if (typeof result.error === "string" && result.error.trim()) return result.error;
-  if (typeof result.exit_code === "number" && result.exit_code !== 0) {
+  // A report on a background process: how the process ended is its content, the call itself worked.
+  const processReport = typeof result.session_id === "string" && typeof result.status === "string";
+  if (!processReport && typeof result.exit_code === "number" && result.exit_code !== 0) {
     const tail = outputTail(result.output);
     return tail ? `Process exited with code ${result.exit_code}\n${tail}` : `Process exited with code ${result.exit_code}`;
   }

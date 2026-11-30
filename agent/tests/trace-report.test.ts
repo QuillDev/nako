@@ -83,6 +83,19 @@ test("a failed tool result is filed under what caused it", () => {
   expect(kind({ error: "MCP error -32603: upstream said no" })).toBe("upstream");
   expect(kind({ error: "old_string not found in /tmp/a.ts" })).toBe("tool");
   expect(failureOf("tool_call", { results: [{ ok: true }, { error: "There was an HTTP 400 error with your request" }] })).toEqual({ kind: "upstream", reason: "Call 2: There was an HTTP 400 error with your request" });
+  // A report on a background job that itself failed is a working call; a missing job is not.
+  const report = { session_id: "proc_1", command: "bun test", status: "exited", exit_code: 1, output: "1 fail" };
+  expect(failureOf("process_manage", report)).toBeNull();
+  expect(failureOf("tool_call", { results: [report] })).toBeNull();
+  expect(failureOf("process_manage", { error: "No process proc_9" })?.kind).toBe("tool");
+});
+
+test("a slash command answered without the model is left out of the timings", () => {
+  const turns = [turn(1, 1000, 8_000), turn(2, 1100, 4, { rounds: 0, model: null, status: null }), turn(3, 1200, 2, { rounds: 0, model: null, outcome: "failure", status: "error" })];
+  const report = buildTraceReport(turns, [span(1, "model round", 0, 8_000)]);
+  expect(report.turns).toBe(2);
+  expect(report.turnTime).toMatchObject({ count: 2, p50: 8_000, total: 8_002 });
+  expect(report.tasks[0]).toMatchObject({ wall: { count: 2 } });
 });
 
 test("a turn's timeline splits each model round into starting, thinking and writing, and marks the tool that failed", () => {

@@ -251,7 +251,13 @@ function tasksOf(turns: TurnTraceRow[]): TraceReport["tasks"] {
     .toSorted((a, b) => b.wall.count - a.wall.count);
 }
 
-export function buildTraceReport(turns: TurnTraceRow[], spans: TurnSpanRow[]): TraceReport {
+/** Turns that reached the model or failed trying; a slash command answered on the spot is neither. */
+export function timedTurns(turns: TurnTraceRow[]): TurnTraceRow[] {
+  return turns.filter((turn) => turn.rounds > 0 || turn.outcome !== "success");
+}
+
+export function buildTraceReport(all: TurnTraceRow[], spans: TurnSpanRow[]): TraceReport {
+  const turns = timedTurns(all);
   const spansByTurn = groupBy(spans, (s) => s.turn_id);
   const perTurn = turns.map((turn) => phasesOf(turn, spansByTurn.get(turn.id) ?? []));
   const turnTime = spread(turns.map((t) => t.duration_ms));

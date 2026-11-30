@@ -4,6 +4,8 @@ import YAML from "yaml";
 import { z } from "zod";
 import { type AppConfig, type McpServerConfig, loadProfileConfig, loadProfileEnv, slackSettings } from "../config/index.ts";
 import { McpManager, type McpServerStatus } from "../mcp/manager.ts";
+import { McpTokenStore } from "../mcp/oauth.ts";
+import { McpSignIns } from "../mcp/signin.ts";
 import { MemoryStore } from "../memory/store.ts";
 import { accountSettings, claudeInfo } from "../providers/accounts.ts";
 import { ProviderSignIns } from "../providers/signin.ts";
@@ -357,6 +359,12 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     this.#runtime.emit("providers_changed");
   });
   readonly #activeAsks = new Map<string, TurnCallbacks["ask"]>();
+  #mcpSignIns: McpSignIns | null = null;
+
+  get #signInsMcp(): McpSignIns {
+    this.#mcpSignIns ??= new McpSignIns(this.#options.fetch);
+    return this.#mcpSignIns;
+  }
 
   constructor(runtime: NakoRuntime, options: AgentFacadeOptions = {}) {
     this.#runtime = runtime;
@@ -1037,6 +1045,33 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     });
     await this.#reloadProfile(profile);
     this.#runtime.emit("mcp_changed");
+  }
+
+  async mcpStartSignin(profile: string, name: string, redirectUri: string): Promise<unknown> {
+    const ctx = this.#getContext(profile);
+    const cfg = ctx.config.mcp_servers?.[name];
+    if (!cfg) throw new Error(`No MCP server named "${name}"`);
+    if (!cfg.url) throw new Error("Servers run by a command sign in with keys, not a browser");
+    const store = new McpTokenStore(join(ctx.profileHome, "mcp-tokens"), name);
+    return this.#signInsMcp.start(profile, name, cfg.url, store, redirectUri);
+  }
+
+  mcpSignin(flowId: string): unknown {
+    return this.#signInsMcp.poll(flowId);
+  }
+
+  mcpCancelSignin(flowId: string): void {
+    this.#signInsMcp.cancel(flowId);
+  }
+
+  async mcpOauthCallback(name: string, code: string | null, state: string | null, error: string | null, iss: string | null): Promise<string> {
+    const { outcome, flow } = await this.#signInsMcp.callback(name, { code, state, error, iss });
+    if (flow) {
+      // The new tokens are on disk: reconnect so its tools come back without a restart.
+      await this.#getContext(flow.profile).mcp.start(flow.name).catch(() => undefined);
+      this.#runtime.emit("mcp_changed");
+    }
+    return outcome;
   }
 
   commands(profile: string): Promise<CommandInfo[]> {

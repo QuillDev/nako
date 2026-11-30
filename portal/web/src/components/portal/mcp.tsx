@@ -8,6 +8,7 @@ import { Switch } from "@/components/ui/switch"
 import {
   addMcp,
   cancelMcpSignIn,
+  finishMcpSignIn,
   installMcp,
   mcpCatalog,
   type McpCatalogEntry,
@@ -86,14 +87,16 @@ function Checkbox({ on }: { on: boolean }) {
 
 /** A browser sign-in: open the server's page, then wait here until it says yes. */
 function SignIn({ server, onDone, onError }: { server: McpServer; onDone: () => void; onError: (m: string) => void }) {
-  const [flow, setFlow] = useState<{ id: string; url: string } | null>(null)
+  const [flow, setFlow] = useState<{ id: string; url: string; paste: boolean } | null>(null)
   const [busy, setBusy] = useState(false)
+  const [link, setLink] = useState("")
   const start = async () => {
     setBusy(true)
     try {
       const started = await startMcpSignIn(server.name)
       if (!started.authorization_url) throw new Error(started.error || "The server didn't give a sign-in page")
-      setFlow({ id: started.flow_id, url: started.authorization_url })
+      setLink("")
+      setFlow({ id: started.flow_id, url: started.authorization_url, paste: Boolean(started.paste) })
     } catch (e) {
       onError((e as Error).message)
     } finally {
@@ -128,13 +131,39 @@ function SignIn({ server, onDone, onError }: { server: McpServer; onDone: () => 
         {server.signed_in ? "Sign in again" : "Sign in"}
       </Button>
     )
-  return (
+  const open = (
     <Button asChild className="rounded-full" size="sm">
       <a href={flow.url} rel="noreferrer" target="_blank">
         Open sign-in page
         <ExternalLinkIcon />
       </a>
     </Button>
+  )
+  if (!flow.paste) return open
+  const finish = async () => {
+    setBusy(true)
+    try {
+      await finishMcpSignIn(server.name, link)
+    } catch (e) {
+      onError((e as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <form
+      className="flex min-w-0 flex-1 items-center gap-1"
+      onSubmit={e => {
+        e.preventDefault()
+        void finish()
+      }}
+    >
+      {open}
+      <input aria-label="Sign-in link" autoCapitalize="off" className={cn(FIELD, "h-8")} onChange={e => setLink(e.target.value)} placeholder="Paste the link" spellCheck={false} value={link} />
+      <Button className="rounded-full" disabled={busy || !link.trim()} size="sm" type="submit">
+        Done
+      </Button>
+    </form>
   )
 }
 

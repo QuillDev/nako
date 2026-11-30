@@ -24,6 +24,7 @@ import { type CronJob as SchedulerCronJob, CronScheduler, type Deliverer } from 
 import { openDatabase } from "../src/db/database.ts";
 import { describeTarget, migrate } from "../src/migrate/migrator.ts";
 import { type AgentRuntimeFacade, NakoRuntime } from "../src/runtime.ts";
+import { buildTraceReport, type TraceReport } from "../src/trace-report.ts";
 import { createApi } from "../src/server/api.ts";
 import { SkillsStore } from "../src/skills/store.ts";
 import { DiscordTransport, discordOwners, type DiscordSession } from "../src/transports/discord.ts";
@@ -42,6 +43,7 @@ const HELP = `nako-bun: the Nako Bun runtime
   trace [list] [--session <id>] [--limit <n>]   recent turns: time, rounds, history size
   trace show <turn>                              one turn step by step, with sizes and tokens
   trace summary [--session <id>] [--limit <n>]   each step's share of time across recent turns
+  trace report [--days <n>] [--source <s>] [--session <id>]   where turn time goes, why tools fail, time per task
   secret list | set <name> [--note <text>] | get <name> | remove <name> | run <name> -- <command...>   [--profile <name>]
   profile list | create <name>
   status
@@ -296,7 +298,7 @@ async function serve(argv: string[]): Promise<void> {
       const { platform, chatId, text } = exit;
       const sink = platform && chatId ? resumeSink(platform, chatId) : undefined;
       if (!platform || !chatId || !sink) return;
-      runtime.handleInbound({ platform, chatId, profile: exit.profile, text }, sink)
+      runtime.handleInbound({ platform, chatId, profile: exit.profile, text, trigger: "process" }, sink)
         .catch((error: unknown) => console.error(`terminal: couldn't tell ${chatId} its process ended`, error));
     },
   });
@@ -505,15 +507,50 @@ function attrText(attrs: string | null): string {
   return Object.entries(JSON.parse(attrs) as Record<string, unknown>).map(([k, v]) => `${k}=${String(v)}`).join(" ");
 }
 
+function pct(share: number): string {
+  return `${(share * 100).toFixed(1)}%`;
+}
+
+function printTraceReport(report: TraceReport, days: number): void {
+  console.log(`${report.turns} turns in the last ${days} day(s): ${ms(report.turnTime.p50)} median, ${ms(report.turnTime.p90)} p90, ${(report.turnTime.total / 3_600_000).toFixed(1)}h total`);
+  console.log("\nWHERE A TURN'S TIME GOES");
+  printTable([
+    ["PHASE", "SHARE", "TOTAL", "P50/TURN", "P90/TURN"],
+    ...report.phases.map((p) => [p.phase, pct(p.share), `${(p.total / 60_000).toFixed(1)}m`, ms(p.perTurn.p50), ms(p.perTurn.p90)]),
+  ]);
+  console.log("\nBY CHAT TYPE AND MODEL (first reply = turn start to the model's first output)");
+  printTable([
+    ["SOURCE", "MODEL", "TURNS", "TURN P50", "TURN P90", "FIRST REPLY P50", "FIRST REPLY P90"],
+    ...report.groups.map((g) => [g.source, g.model, String(g.turn.count), ms(g.turn.p50), ms(g.turn.p90), ms(g.firstToken.p50), ms(g.firstToken.p90)]),
+  ]);
+  console.log("\nTASKS (a request plus the turns that only continue it)");
+  printTable([
+    ["SOURCE", "TASKS", "START TO END P50", "P90", "WORKING P50", "P90", "TURNS P90"],
+    ...report.tasks.map((t) => [t.source, String(t.wall.count), ms(t.wall.p50), ms(t.wall.p90), ms(t.working.p50), ms(t.working.p90), String(t.turns.p90)]),
+  ]);
+  console.log("\nTOOL CALLS THAT FAILED (arguments = a badly formed call, exit = a command or script failed, upstream = an outside service, tool = the tool reported an error)");
+  for (const t of report.tools.filter((tool) => tool.failed > 0)) {
+    const kinds = Object.entries(t.kinds).toSorted((a, b) => b[1] - a[1]).map(([kind, n]) => `${kind} ${n}`).join(", ");
+    console.log(`${t.tool}: ${t.failed} of ${t.calls} (${pct(t.failed / t.calls)}): ${kinds}`);
+    for (const r of t.reasons) console.log(`    ${r.count}x ${r.reason}`);
+  }
+}
+
 async function traceCommand(argv: string[]): Promise<void> {
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,
-    options: { session: { type: "string" }, limit: { type: "string" } },
+    options: { session: { type: "string" }, limit: { type: "string" }, days: { type: "string" }, source: { type: "string" } },
   });
   const [sub = "list", id] = positionals;
   await withRuntime(undefined, async (runtime) => {
     const store = runtime.store;
+    if (sub === "report") {
+      const days = z.coerce.number().positive().parse(values.days ?? "7");
+      const turns = await store.listTraces({ sessionId: values.session, source: values.source, since: Date.now() / 1000 - days * 86_400, limit: 1_000_000 });
+      if (turns.length === 0) return console.log("no traced turns in that window");
+      return printTraceReport(buildTraceReport(turns, await store.traceSpans(turns.map((t) => t.id))), days);
+    }
     if (sub === "show") {
       const turnId = z.coerce.number().int().positive().parse(id);
       const turn = (await store.db.selectFrom("turn_traces").selectAll().where("id", "=", turnId).executeTakeFirst()) ?? fail(`No traced turn ${turnId}`);

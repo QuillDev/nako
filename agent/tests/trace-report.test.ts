@@ -1,0 +1,84 @@
+import { expect, test } from "bun:test";
+import type { TurnSpanRow, TurnTraceRow } from "../src/db/schemas.ts";
+import { failureOf } from "../src/tools/failure.ts";
+import { buildTraceReport } from "../src/trace-report.ts";
+
+function turn(id: number, at: number, durationMs: number, extra: Partial<TurnTraceRow> = {}): TurnTraceRow {
+  return {
+    id, session_id: "s1", profile: "default", source: "portal", started_by: "message", started_at: at, duration_ms: durationMs,
+    outcome: "success", status: "completed", provider: "claude-subscription", model: "opus", rounds: 1, history_messages: 1,
+    input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, max_loop_lag_ms: 0, version: null, error: null, ...extra,
+  };
+}
+
+function span(turnId: number, name: string, start: number, duration: number, attrs?: Record<string, unknown>): TurnSpanRow {
+  return { turn_id: turnId, seq: 0, round: 1, name, start_ms: start, duration_ms: duration, count: 1, max_ms: null, attrs: attrs ? JSON.stringify(attrs) : null };
+}
+
+test("a trace report splits each turn's time into phases, groups failures by cause, and joins a task's turns", () => {
+  const turns = [
+    // 9.5s turn: 1s queued, 0.5s setup, a 6s model round (1s starting, 2s thinking, 1s of its own tool, 2s writing), then nako tools that partly overlap and cover 2s.
+    turn(1, 1000, 9_500),
+    // The process that turn started ends a minute later and continues the same task for 4s.
+    turn(2, 1070, 4_000, { started_by: "process" }),
+    // A new request in the same chat is a new task.
+    turn(3, 2000, 2_000),
+  ];
+  const spans = [
+    span(1, "wait for earlier turn", 0, 1_000),
+    span(1, "load history", 1_000, 500),
+    span(1, "model round", 1_500, 6_000),
+    span(1, "time to first token", 1_500, 3_000),
+    span(1, "claude startup and replay", 1_500, 1_000),
+    span(1, "tool agy_read", 4_500, 1_000, { inProvider: true, isError: false }),
+    span(1, "tool terminal", 7_500, 1_500, { isError: true, errorKind: "exit", error: "Process exited with code 1" }),
+    span(1, "tool terminal", 8_000, 1_500, { isError: true, errorKind: "exit", error: "Process exited with code 2" }),
+    span(1, "tool read_file", 8_000, 500, { isError: false }),
+    span(2, "model round", 0, 4_000),
+    span(2, "time to first token", 0, 4_000),
+    span(3, "tool terminal", 0, 2_000, { isError: true, errorKind: "arguments", error: "Invalid arguments for terminal" }),
+  ];
+  const report = buildTraceReport(turns, spans);
+
+  const phase = Object.fromEntries(report.phases.map((p) => [p.phase, p.total]));
+  expect(phase).toEqual({
+    "waiting behind an earlier turn": 1_000,
+    "nako setup": 500,
+    "starting the model": 1_000,
+    "model before its first token": 2_000 + 4_000,
+    "model writing": 2_000,
+    "tools the model's own CLI ran": 1_000,
+    "tools nako ran": 2_000 + 2_000,
+    other: 0,
+  });
+  expect(report.phases.reduce((n, p) => n + p.total, 0)).toBe(15_500);
+
+  // First reply counts the queue and setup the person also sat through.
+  expect(report.groups).toEqual([expect.objectContaining({ source: "portal", model: "opus", firstToken: expect.objectContaining({ count: 2, p50: 4_500 }) })]);
+
+  expect(report.tools.find((t) => t.tool === "terminal")).toEqual({
+    tool: "terminal", calls: 3, failed: 3, kinds: { exit: 2, arguments: 1 },
+    reasons: [{ reason: "Process exited with code …", count: 2 }, { reason: "Invalid arguments for terminal", count: 1 }],
+  });
+  expect(report.tools.find((t) => t.tool === "read_file")).toMatchObject({ calls: 1, failed: 0 });
+
+  // Task one runs from turn 1's start to turn 2's end: 70s + 4s on the clock, 13.5s of it working.
+  const [tasks] = report.tasks;
+  expect(tasks).toMatchObject({ source: "portal", wall: { count: 2, p50: 74_000, total: 76_000 }, working: { total: 15_500 }, turns: { p90: 2 } });
+});
+
+function kind(value: unknown): string | null {
+  return failureOf("terminal", value)?.kind ?? null;
+}
+
+test("a failed tool result is filed under what caused it", () => {
+  expect(kind({ exit_code: 0, output: "fine" })).toBeNull();
+  expect(kind({ error: "Invalid arguments for terminal: expected string" })).toBe("arguments");
+  expect(kind({ error: 'Unknown tool "mcp__x__y"' })).toBe("arguments");
+  expect(kind({ exit_code: 2, output: "boom" })).toBe("exit");
+  expect(kind({ exit_code: 124, error: "Command timed out after 180s and was killed" })).toBe("timeout");
+  expect(kind("Error: interrupted by the user")).toBe("interrupted");
+  expect(kind({ error: "MCP error -32603: upstream said no" })).toBe("upstream");
+  expect(kind({ error: "old_string not found in /tmp/a.ts" })).toBe("tool");
+  expect(failureOf("tool_call", { results: [{ ok: true }, { error: "There was an HTTP 400 error with your request" }] })).toEqual({ kind: "upstream", reason: "Call 2: There was an HTTP 400 error with your request" });
+});

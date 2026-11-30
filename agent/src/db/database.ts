@@ -383,6 +383,7 @@ const SQLITE_MIGRATIONS: Array<{ table: string; column: string; ddl: string }> =
   { table: "messages", column: "reasoning_signature", ddl: "ALTER TABLE messages ADD COLUMN reasoning_signature TEXT" },
   { table: "messages", column: "prompt_images", ddl: "ALTER TABLE messages ADD COLUMN prompt_images TEXT" },
   { table: "messages", column: "display_kind", ddl: "ALTER TABLE messages ADD COLUMN display_kind TEXT" },
+  { table: "turn_traces", column: "started_by", ddl: "ALTER TABLE turn_traces ADD COLUMN started_by TEXT" },
 ];
 
 const POSTGRES_MIGRATIONS = [
@@ -393,6 +394,7 @@ const POSTGRES_MIGRATIONS = [
   "ALTER TABLE messages ADD COLUMN IF NOT EXISTS reasoning_signature TEXT",
   "ALTER TABLE messages ADD COLUMN IF NOT EXISTS prompt_images TEXT",
   "ALTER TABLE messages ADD COLUMN IF NOT EXISTS display_kind TEXT",
+  "ALTER TABLE turn_traces ADD COLUMN IF NOT EXISTS started_by TEXT",
 ];
 
 export async function openDatabase(target: string): Promise<AppDatabase> {

@@ -88,6 +88,7 @@ export const TurnTraceRowSchema = z.object({
   session_id: z.string(),
   profile: z.string(),
   source: z.string(),
+  started_by: z.string().nullable(),
   started_at: z.coerce.number(),
   duration_ms: z.coerce.number(),
   outcome: z.string(),

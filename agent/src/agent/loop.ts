@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { isContextOverflow, PromptByteLimitError } from "../providers/http.ts";
 /** The streaming agent turn: provider rounds, parallel tool execution, steering, cancellation, usage. */
-import { toolFailure } from "../tools/failure.ts";
+import { type Failure, failureOf, failureOfText } from "../tools/failure.ts";
 import type { SessionStore } from "../db/sessions.ts";
 import { contextWindowFor, type ModelRoute, streamWithFallback } from "../providers/registry.ts";
 import type { AgentToolHost, ChatMessage, StreamEvent, ToolCall, ToolContext, ToolSchemaSpec, UsageStats } from "../providers/types.ts";
@@ -41,7 +41,7 @@ export class SteeringQueue {
   }
 }
 
-export type ToolOutcome = { content: string; isError: boolean; durationMs: number };
+export type ToolOutcome = { content: string; isError: boolean; durationMs: number; failure?: Failure };
 
 export type TurnStatus = "completed" | "interrupted" | "paused" | "max-turns" | "repeated-errors" | "error";
 
@@ -126,25 +126,37 @@ function addUsage(total: UsageStats, u: UsageStats): void {
   total.reasoningTokens = (total.reasoningTokens ?? 0) + (u.reasoningTokens ?? 0);
 }
 
-async function executeSafely(executor: ToolExecutor, call: ToolCall, ctx: ToolContext): Promise<{ content: string; isError: boolean }> {
+type ToolResult = { content: string; isError: boolean; failure?: Failure };
+
+function failed(kind: Failure["kind"], content: string): ToolResult {
+  return { content, isError: true, failure: { kind, reason: content.slice(0, 160) } };
+}
+
+/** What a trace keeps about a failed call. */
+function failureAttrs(failure: Failure | undefined): { errorKind?: string; error?: string } {
+  return failure ? { errorKind: failure.kind, error: failure.reason } : {};
+}
+
+async function executeSafely(executor: ToolExecutor, call: ToolCall, ctx: ToolContext): Promise<ToolResult> {
   try {
     const value = await executor.execute(call, ctx);
-    return { content: stringifyResult(value), isError: toolFailure(call.name, value) !== null };
+    const failure = failureOf(call.name, value);
+    return { content: stringifyResult(value), isError: failure !== null, ...(failure ? { failure } : {}) };
   } catch (error) {
-    return { content: `Error: ${error instanceof Error ? error.message : String(error)}`, isError: true };
+    return failed("tool", `Error: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
 /** Runs one call; an abort resolves it at once as interrupted so the turn can stop without waiting. */
 async function runTool(executor: ToolExecutor | undefined, call: ToolCall, ctx: ToolContext, signal: AbortSignal | undefined): Promise<ToolOutcome> {
   const started = performance.now();
-  const done = (r: { content: string; isError: boolean }): ToolOutcome => ({ ...r, durationMs: performance.now() - started });
-  if (!executor) return done({ content: `Error: no tool executor is configured for "${call.name}"`, isError: true });
-  if (signal?.aborted) return done({ content: "Error: interrupted before the tool ran", isError: true });
-  const { promise: aborted, resolve } = Promise.withResolvers<{ content: string; isError: boolean }>();
+  const done = (r: ToolResult): ToolOutcome => ({ ...r, durationMs: performance.now() - started });
+  if (!executor) return done(failed("tool", `Error: no tool executor is configured for "${call.name}"`));
+  if (signal?.aborted) return done(failed("interrupted", "Error: interrupted before the tool ran"));
+  const { promise: aborted, resolve } = Promise.withResolvers<ToolResult>();
   const onAbort = () => {
     const why = signal?.reason instanceof RestartInterrupt ? "stopped because Nako restarted before it finished" : "interrupted by the user";
-    resolve({ content: `Error: ${why}`, isError: true });
+    resolve(failed("interrupted", `Error: ${why}`));
   };
   signal?.addEventListener("abort", onAbort, { once: true });
   try {
@@ -373,7 +385,8 @@ class TurnRunner {
         this.#callbacks.onToolStart?.(event.call);
         break;
       case "provider-tool-end": {
-        endedSpan(`tool ${event.call.name}`, event.durationMs, { inProvider: true, resultChars: event.content.length, isError: event.isError });
+        endedSpan(`tool ${event.call.name}`, event.durationMs, { inProvider: true, resultChars: event.content.length, isError: event.isError,
+          ...failureAttrs(event.isError ? failureOfText(event.call.name, event.content) : undefined) });
         const { sessionId, store } = this.#opts;
         await store.appendMessage({ sessionId, role: "assistant", content: this.#toolPreambles.get(event.call.id) ?? "", toolCalls: JSON.stringify([event.call]), finishReason: "tool_calls" });
         await store.appendMessage({ sessionId, role: "tool", toolCallId: event.call.id, toolName: event.call.name,
@@ -420,7 +433,7 @@ class TurnRunner {
         this.#callbacks.onToolStart?.(call);
         const end = startSpan(`tool ${call.name}`, { argsChars: JSON.stringify(call.arguments ?? {}).length });
         const outcome = await runTool(this.#opts.executor, call, ctx, this.#opts.signal);
-        end({ resultChars: outcome.content.length, isError: outcome.isError });
+        end({ resultChars: outcome.content.length, isError: outcome.isError, ...failureAttrs(outcome.failure) });
         this.#callbacks.onToolEnd?.(call, outcome);
         return outcome;
       }),

@@ -173,7 +173,12 @@ export type InboundMessage = {
   provider?: string | null;
   enabledToolsets?: string[] | null;
   reasoningEffort?: string | null;
+  /** What sent it when that wasn't a person typing: a background process ending. */
+  trigger?: TurnTrigger;
 };
+
+/** What started a turn: a message, a cron job, a background process ending, or a restart continuing one. */
+export type TurnTrigger = "message" | "cron" | "process" | "resume";
 
 /** What a turn runs with besides its transcript; saved with a paused turn so it resumes the same way. */
 type TurnSettings = Pick<InboundMessage, "platform" | "chatId" | "replyThread" | "workdir" | "model" | "provider" | "enabledToolsets" | "reasoningEffort">;
@@ -398,12 +403,16 @@ export class NakoRuntime {
       if (this.#turns.get(session.id) === entry) this.#turns.delete(session.id);
       throw error;
     }
+    const trigger = message.trigger ?? (message.platform === "cron" ? "cron" : "message");
+    const queuedAt = trace.elapsed();
     const done = this.#enqueue(session.id, () =>
-      runTraced(trace, () =>
-        this.#tracedTurn(trace, { sessionId: session.id, profile, source: message.platform }, () =>
+      runTraced(trace, () => {
+        // Time spent behind this chat's earlier work, before the turn could start.
+        trace.record("wait for earlier turn", queuedAt);
+        return this.#tracedTurn(trace, { sessionId: session.id, profile, source: message.platform, trigger }, () =>
           this.#runTurn(session.id, profile, message, sink, { text: message.text, attachments: saved.attachments }, entry),
-        ),
-      ),
+        );
+      }),
     );
     return {
       accepted: { delivery: "started", id: message.id || String(saved.row.id), rowId: saved.row.id, timestamp: saved.row.timestamp },
@@ -638,7 +647,7 @@ export class NakoRuntime {
           await this.store.appendMessage({ sessionId, role: "user", content: "[Nako restarted while you were replying. Continue where you left off.]" });
         }
         const trace = new TurnTrace();
-        return runTraced(trace, () => this.#tracedTurn(trace, { sessionId, profile: saved.profile, source: saved.platform }, () =>
+        return runTraced(trace, () => this.#tracedTurn(trace, { sessionId, profile: saved.profile, source: saved.platform, trigger: "resume" }, () =>
           this.#runTurn(sessionId, saved.profile, saved, sinkFor(saved.platform, saved.chatId, saved.replyThread) ?? {}, { text: "", attachments: [] })));
       }).catch((error: unknown) => console.error(`resume: the turn in ${sessionId} failed`, error));
     }
@@ -692,7 +701,7 @@ export class NakoRuntime {
   }
 }
 
-type TracedTurn = { sessionId: string; profile: string; source: string };
+type TracedTurn = { sessionId: string; profile: string; source: string; trigger: TurnTrigger };
 
 let build: string | undefined;
 
@@ -708,6 +717,7 @@ export async function saveTurnTrace(store: SessionStore, trace: TurnTrace, turn:
       session_id: turn.sessionId,
       profile: turn.profile,
       source: turn.source,
+      started_by: turn.trigger,
       started_at: trace.startedAt / 1000,
       duration_ms: trace.elapsed(),
       outcome: output?.outcome ?? "failure",

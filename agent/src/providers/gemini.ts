@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { span } from "../trace.ts";
 import type { CredentialSource } from "./anthropic.ts";
 import { type FetchLike, PromptByteLimitError, ProviderHttpError, messageText, parseJsonObject, postJson, readSse } from "./http.ts";
 import type { AgentToolHost, ChatMessage, CompletionRequest, ContentPart, ProviderClient, StreamEvent, ToolCall, UsageStats } from "./types.ts";
@@ -293,7 +294,7 @@ export class AntigravityClient implements ProviderClient {
     }
     if (current) this.#drop(req.sessionId, current);
     checkPromptBytes(this.id, formatAgyPrompt(req.messages), instructions);
-    const session = await AgySession.open({ ...options, cwd });
+    const session = await span("agy open session", () => AgySession.open({ ...options, cwd }));
     const fresh: WarmSession = { key, session, seen: [], images: [], ownCalls: new Set(), ownAnswer: "", busy: false };
     yield* this.#continue(req.sessionId, fresh, req.messages, prints, host, req.signal);
   }
@@ -344,7 +345,7 @@ export class AntigravityClient implements ProviderClient {
     const prompt = formatAgyPrompt(messages);
     checkPromptBytes(this.id, prompt, options.systemPrompt ?? "");
     const scratch = options.cwd ? undefined : mkdtempSync(join(tmpdir(), "nako-agy-"));
-    const session = await AgySession.open({ ...options, cwd: options.cwd ?? scratch! });
+    const session = await span("agy open session", () => AgySession.open({ ...options, cwd: options.cwd ?? scratch! }));
     try {
       yield* session.prompt(prompt, host, options.signal, options.timeoutMs);
     } finally {

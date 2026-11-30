@@ -1,4 +1,4 @@
-import { AlertCircleIcon, CheckIcon, ClockIcon, CopyIcon, CornerDownLeftIcon, FileIcon, ForwardIcon, ImageOffIcon, LoaderCircleIcon, LoaderIcon, XIcon } from "lucide-react"
+import { AlertCircleIcon, CheckIcon, ClockIcon, CopyIcon, CornerDownLeftIcon, FileIcon, ForwardIcon, ImageOffIcon, LoaderCircleIcon, LoaderIcon, PauseIcon, Volume2Icon, XIcon } from "lucide-react"
 import { createContext, memo, type MouseEvent, type ReactNode, useContext, useEffect, useMemo, useRef, useState } from "react"
 import { useStickToBottomContext } from "use-stick-to-bottom"
 import { ChainOfThought, ChainOfThoughtContent, ChainOfThoughtHeader, ChainOfThoughtStep } from "@/components/ai-elements/chain-of-thought"
@@ -13,6 +13,7 @@ import { SharedSecret } from "./secrets"
 import { markdownComponents } from "./markdown-link"
 import { copyReplyText, isHtml, isImage, splitReply, splitUserTurn } from "@/lib/media"
 import { type ReplyPart, splitSecrets } from "@/lib/secrets"
+import { speak, useVoice, voiceReady } from "@/lib/voice"
 import { CHAT_HREF, linkSessionRefs, useChatTitle } from "@/lib/session-refs"
 import { dayLabel, dayOf, fullTime, timeOf } from "@/lib/times"
 import type { HistoryMessage, Live, MessageDelivery, Sender } from "@/lib/types"
@@ -419,6 +420,44 @@ function CopyReply({ text }: { text: string }) {
   </>
 }
 
+// Read a reply aloud in the voice from Settings > Voice. The first click makes the clip on the
+// server (kept there, so later plays cost nothing); after that the button plays and pauses it.
+function ReadAloud({ text }: { text: string }) {
+  const [state, setState] = useState<"idle" | "loading" | "playing" | "paused">("idle")
+  const [failed, setFailed] = useState("")
+  const audio = useRef<HTMLAudioElement | null>(null)
+  useEffect(() => () => { audio.current?.pause() }, [])
+  const click = async () => {
+    if (state === "loading") return
+    if (audio.current) {
+      if (audio.current.paused) void audio.current.play()
+      else audio.current.pause()
+      return
+    }
+    setFailed("")
+    setState("loading")
+    try {
+      const player = new Audio(await speak(text))
+      player.addEventListener("play", () => setState("playing"))
+      player.addEventListener("pause", () => setState("paused"))
+      player.addEventListener("ended", () => { player.currentTime = 0; setState("idle") })
+      audio.current = player
+      await player.play()
+    } catch (e) {
+      audio.current = null
+      setState("idle")
+      setFailed(e instanceof Error ? e.message : String(e))
+    }
+  }
+  const label = state === "playing" ? "Pause" : state === "loading" ? "Making audio" : "Read aloud"
+  return <>
+    <button type="button" className="copy-reply rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline focus-visible:outline-ring" aria-label={label} onClick={() => void click()}>
+      {state === "loading" ? <LoaderCircleIcon className="size-3.5 animate-spin" /> : state === "playing" ? <PauseIcon className="size-3.5" /> : <Volume2Icon className="size-3.5" />}
+    </button>
+    {failed && <span role="status" className="text-xs text-muted-foreground">{failed}</span>}
+  </>
+}
+
 function assistantCompactClasses(compact: boolean) {
   return compact
     ? { message: "gap-1", content: "w-full text-[13px]" }
@@ -441,6 +480,7 @@ const Assistant = memo(function Assistant({
   const body = parts.length === 1 ? (parts[0].text ?? "") : raw
   const fileItems = useMemo(() => files.map(path => sessionFile(session, path)), [session, files])
   const copyable = useMemo(() => (streaming ? "" : copyReplyText(text)), [streaming, text])
+  const canRead = voiceReady(useVoice())
   const stopScroll = useContext(StopScroll)
   const cls = assistantCompactClasses(useContext(Compact))
   return (
@@ -478,6 +518,7 @@ const Assistant = memo(function Assistant({
       {(at !== undefined || (!streaming && copyable)) && <div className="flex min-h-6 items-center gap-2">
         {at !== undefined && <Stamp at={at} />}
         {!streaming && copyable && <CopyReply text={copyable} />}
+        {!streaming && copyable && canRead && <ReadAloud text={copyable} />}
       </div>}
     </Message>
   )

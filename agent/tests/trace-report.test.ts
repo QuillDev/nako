@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import type { TurnSpanRow, TurnTraceRow } from "../src/db/schemas.ts";
 import { failureOf } from "../src/tools/failure.ts";
-import { buildTraceReport, phasesOf, turnSteps } from "../src/trace-report.ts";
+import { callDetail, exitCodeOf } from "../src/tools/call-detail.ts";
+import { buildTraceReport, callGroups, callRows, phasesOf, turnSteps } from "../src/trace-report.ts";
 import { waitingOn } from "../src/tools/waiting.ts";
 
 function turn(id: number, at: number, durationMs: number, extra: Partial<TurnTraceRow> = {}): TurnTraceRow {
@@ -158,4 +159,35 @@ test("a call is named by what it waits on, and ordinary work is not a wait", () 
   expect(waitingOn("process_manage", { action: "wait", session_id: "proc_1" })).toBe("background job");
   expect(waitingOn("process_manage", { action: "poll", session_id: "proc_1" })).toBeNull();
   expect(waitingOn("tool_call", { calls: [{ name: "process_manage", arguments: { action: "wait", session_id: "proc_1" } }] })).toBe("background job");
+});
+
+test("a tool call is kept with what it ran, and the same command with different ids groups as one shape", () => {
+  expect(callDetail("terminal", { command: "gh pr checks 12", timeout: 600 })).toEqual({ detail: "gh pr checks 12", timeoutS: 600 });
+  expect(callDetail("terminal", { command: "bun run dev", background: true })).toEqual({ detail: "bun run dev", background: true });
+  expect(callDetail("skill_view", { name: "github", file_path: "references/auth.md" })).toEqual({ detail: "github/references/auth.md" });
+  expect(callDetail("read_file", { path: "/tmp/a.ts", limit: 20 })).toEqual({ detail: "/tmp/a.ts" });
+  expect(callDetail("tool_call", { calls: [{ name: "process_manage", arguments: { action: "wait", session_id: "proc_3" } }] })).toEqual({ detail: "process_manage: wait proc_3" });
+  expect(callDetail("terminal", { command: "x".repeat(900) }).detail).toHaveLength(500);
+  expect(exitCodeOf({ exit_code: 2, output: "boom" })).toBe(2);
+  expect(exitCodeOf("plain text")).toBeUndefined();
+
+  const spans = [
+    span(1, "model round", 0, 1_000),
+    span(1, "tool terminal", 1_000, 4_000, { callId: "c2", detail: "gh pr checks 9841 --watch", isError: true, errorKind: "exit", error: "Process exited with code 1", exitCode: 1 }),
+    span(1, "tool terminal", 5_000, 9_000, { callId: "c1", detail: "gh pr checks 12 --watch", isError: false, waitingOn: "ci watch", timeoutS: 600, exitCode: 0 }),
+    span(1, "tool read_file", 14_000, 5, { callId: "c3", detail: "/tmp/a.ts", isError: false, inProvider: true }),
+  ];
+  const rows = callRows([turn(1, 1000, 15_000)], spans);
+  expect(rows.map((r) => [r.callId, r.tool, r.ms, r.detail])).toEqual([
+    ["c1", "terminal", 9_000, "gh pr checks 12 --watch"],
+    ["c2", "terminal", 4_000, "gh pr checks 9841 --watch"],
+    ["c3", "read_file", 5, "/tmp/a.ts"],
+  ]);
+  expect(rows[0]).toMatchObject({ turn: 1, session: "s1", at: 1005, round: 1, failed: false, waitingOn: "ci watch", timeoutS: 600, exitCode: 0, inProvider: false });
+  expect(rows[1]).toMatchObject({ failed: true, errorKind: "exit", error: "Process exited with code 1", exitCode: 1 });
+  expect(rows[2]).toMatchObject({ inProvider: true });
+  expect(callGroups(rows)).toEqual([
+    { tool: "terminal", shape: "gh pr checks … --watch", calls: 2, failed: 1, time: { count: 2, p50: 9_000, p90: 9_000, total: 13_000 } },
+    { tool: "read_file", shape: "…", calls: 1, failed: 0, time: { count: 1, p50: 5, p90: 5, total: 5 } },
+  ]);
 });

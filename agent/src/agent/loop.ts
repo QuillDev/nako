@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { isContextOverflow, PromptByteLimitError } from "../providers/http.ts";
 /** The streaming agent turn: provider rounds, parallel tool execution, steering, cancellation, usage. */
 import { type Failure, failureOf, failureOfText } from "../tools/failure.ts";
+import { callDetail, exitCodeOf } from "../tools/call-detail.ts";
 import { waitingOn } from "../tools/waiting.ts";
 import type { SessionStore } from "../db/sessions.ts";
 import { contextWindowFor, type ModelRoute, streamWithFallback } from "../providers/registry.ts";
@@ -42,7 +43,7 @@ export class SteeringQueue {
   }
 }
 
-export type ToolOutcome = { content: string; isError: boolean; durationMs: number; failure?: Failure };
+export type ToolOutcome = { content: string; isError: boolean; durationMs: number; failure?: Failure; exitCode?: number };
 
 export type TurnStatus = "completed" | "interrupted" | "paused" | "max-turns" | "repeated-errors" | "error";
 
@@ -127,7 +128,7 @@ function addUsage(total: UsageStats, u: UsageStats): void {
   total.reasoningTokens = (total.reasoningTokens ?? 0) + (u.reasoningTokens ?? 0);
 }
 
-type ToolResult = { content: string; isError: boolean; failure?: Failure };
+type ToolResult = { content: string; isError: boolean; failure?: Failure; exitCode?: number };
 
 function failed(kind: Failure["kind"], content: string): ToolResult {
   return { content, isError: true, failure: { kind, reason: content.slice(0, 160) } };
@@ -142,7 +143,8 @@ async function executeSafely(executor: ToolExecutor, call: ToolCall, ctx: ToolCo
   try {
     const value = await executor.execute(call, ctx);
     const failure = failureOf(call.name, value);
-    return { content: stringifyResult(value), isError: failure !== null, ...(failure ? { failure } : {}) };
+    const exitCode = exitCodeOf(value);
+    return { content: stringifyResult(value), isError: failure !== null, ...(failure ? { failure } : {}), ...(exitCode === undefined ? {} : { exitCode }) };
   } catch (error) {
     return failed("tool", `Error: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -416,7 +418,7 @@ class TurnRunner {
         this.#callbacks.onToolStart?.(event.call);
         break;
       case "provider-tool-end": {
-        endedSpan(`tool ${event.call.name}`, event.durationMs, { inProvider: true, resultChars: event.content.length, isError: event.isError,
+        endedSpan(`tool ${event.call.name}`, event.durationMs, { inProvider: true, callId: event.call.id, ...callDetail(event.call.name, event.call.arguments), resultChars: event.content.length, isError: event.isError,
           ...failureAttrs(event.isError ? failureOfText(event.call.name, event.content) : undefined) });
         const { sessionId, store } = this.#opts;
         await store.appendMessage({ sessionId, role: "assistant", content: this.#toolPreambles.get(event.call.id) ?? "", toolCalls: JSON.stringify([event.call]), finishReason: "tool_calls" });
@@ -463,9 +465,9 @@ class TurnRunner {
       calls.map(async (call) => {
         this.#callbacks.onToolStart?.(call);
         const waiting = waitingOn(call.name, call.arguments);
-        const end = startSpan(`tool ${call.name}`, { argsChars: JSON.stringify(call.arguments ?? {}).length, ...(waiting ? { waitingOn: waiting } : {}) });
+        const end = startSpan(`tool ${call.name}`, { callId: call.id, ...callDetail(call.name, call.arguments), argsChars: JSON.stringify(call.arguments ?? {}).length, ...(waiting ? { waitingOn: waiting } : {}) });
         const outcome = await runTool(this.#opts.executor, call, ctx, this.#opts.signal);
-        end({ resultChars: outcome.content.length, isError: outcome.isError, ...failureAttrs(outcome.failure) });
+        end({ resultChars: outcome.content.length, isError: outcome.isError, ...(outcome.exitCode === undefined ? {} : { exitCode: outcome.exitCode }), ...failureAttrs(outcome.failure) });
         this.#callbacks.onToolEnd?.(call, outcome);
         return outcome;
       }),

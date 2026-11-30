@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { z } from "zod";
 import type { NakoRuntime, TurnSink } from "../runtime.ts";
-import { chunkText, extractMediaLines } from "./discord.ts";
+import { chunkText, extractMediaLines, TURN_FAILED_NOTE } from "./discord.ts";
 
 import { SLACK_NO_REPLY } from "./slack-silence.ts";
 
@@ -248,6 +248,11 @@ export class SlackTransport {
     return (this.#options.freeResponseChannels ?? []).includes(event.channel);
   }
 
+  /** Whether the message was for the bot, rather than chatter it overheard in a free-response channel. */
+  #addressed(event: SlackMessage): boolean {
+    return event.channel_type === "im" || !this.#freeResponse(event) || event.text.includes(`<@${this.#botUserId}>`);
+  }
+
   /** Accept only addressed conversations, and continue the original chat under a bot reply. */
   async #chatFor(event: SlackMessage): Promise<string | null> {
     if (!this.#newUserMessage(event)) return null;
@@ -380,7 +385,7 @@ export class SlackTransport {
           replyThread: threadTs,
           chatType: isDm ? "dm" : chatId === event.channel ? "channel" : "thread",
         },
-        this.#sink(event.channel, threadTs, chatId),
+        this.#sink(event.channel, threadTs, chatId, this.#addressed(event)),
       );
     } catch (error) {
       console.error("slack: handling a message failed", error);
@@ -393,12 +398,23 @@ export class SlackTransport {
     return this.#sink(channel!, replyThread === undefined ? legacyThread ?? null : replyThread, chatId);
   }
 
-  /** Posts a turn's reply once it's finished; Slack replies don't stream. */
-  #sink(channel: string, threadTs: string | null, chatId: string): TurnSink {
+  /**
+   * Posts a turn's reply once it's finished; Slack replies don't stream. A failed turn never shows
+   * its error where it was asked: the home channel gets the error, and the asker a short note when
+   * the message was for the bot.
+   */
+  #sink(channel: string, threadTs: string | null, chatId: string, addressed = true): TurnSink {
     return {
       finished: async (_session, result) => {
         if (!result.text || result.text.trim() === SLACK_NO_REPLY) return;
         try {
+          if (result.outcome === "failure") {
+            const home = this.#options.homeChannel;
+            if (home && home !== channel) await this.post(home, `a turn in ${chatId} failed: ${result.text}`, this.#options.homeThread ?? null);
+            if (home === channel) await this.post(channel, result.text, threadTs);
+            else if (addressed) await this.post(channel, TURN_FAILED_NOTE, threadTs);
+            return;
+          }
           const ids = await this.post(channel, result.text, threadTs);
           if (!threadTs) {
             for (const id of ids) await this.runtime.store.setKv(this.#replyKey(channel, id), chatId);

@@ -238,9 +238,13 @@ export class ProviderRegistry {
 
 export type RoutedEvent = { route: ModelRoute; event: StreamEvent };
 
+/** Waits before each retry of a route whose connection failed. */
+const CONNECTION_RETRY_MS = [1_000, 3_000];
+
 /**
- * Streams from the first route that answers. A retryable failure (429, 5xx, network) before any
- * event arrives moves to the next route; once output has started, errors propagate.
+ * Streams from the first route that answers. A connection failure before any event arrives is
+ * retried on the same route a few times; it and any other retryable failure (429, 5xx) then move
+ * to the next route. Once output has started, errors propagate.
  */
 export async function* streamWithFallback(
   routes: ModelRoute[],
@@ -250,18 +254,26 @@ export async function* streamWithFallback(
   if (routes.length === 0) throw new Error("No model routes configured");
   let lastError: unknown;
   for (const [i, route] of routes.entries()) {
-    let started = false;
-    try {
-      for await (const event of route.client.stream({ ...req, model: route.model })) {
-        started = true;
-        yield { route, event };
+    for (let attempt = 0; ; attempt++) {
+      let started = false;
+      try {
+        for await (const event of route.client.stream({ ...req, model: route.model })) {
+          started = true;
+          yield { route, event };
+        }
+        return;
+      } catch (error) {
+        lastError = error;
+        if (started || req.signal?.aborted || !isRetryableProviderError(error)) throw error;
+        // A dropped connection usually clears in a moment, so the same route gets another try first.
+        if (error instanceof TypeError && attempt < CONNECTION_RETRY_MS.length) {
+          await Bun.sleep(CONNECTION_RETRY_MS[attempt]!);
+          continue;
+        }
+        if (i === routes.length - 1) throw error;
+        await onFallback?.(route, error);
+        break;
       }
-      return;
-    } catch (error) {
-      lastError = error;
-      const isLast = i === routes.length - 1;
-      if (started || isLast || req.signal?.aborted || !isRetryableProviderError(error)) throw error;
-      await onFallback?.(route, error);
     }
   }
   throw lastError;

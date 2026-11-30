@@ -133,6 +133,26 @@ test("Slack stays silent on NO_REPLY and posts ordinary replies once they finish
   } finally { await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
+test("a failed turn never shows its error in the chat: the home DM gets it, the asker a short note", async () => {
+  const root = mkdtempSync(join(tmpdir(), "nako-failed-"));
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
+  const writes: Array<{ channel: string; text: string }> = [];
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(req) {
+    const body = await req.json();
+    writes.push({ channel: body.channel, text: body.text });
+    return Response.json({ ok: true, ts: "2.0" });
+  } });
+  try {
+    const slack = new SlackTransport(runtime, { botToken: "test", appToken: "test", homeChannel: "DHOME", apiUrl: `http://127.0.0.1:${server.port}` });
+    const session = await runtime.ensureChat("slack", "C1");
+    await slack.resumeSink("C1").finished?.(session, { text: "The turn failed: Unable to connect", outcome: "failure" });
+    expect(writes).toEqual([
+      { channel: "DHOME", text: "a turn in C1 failed: The turn failed: Unable to connect" },
+      { channel: "C1", text: "something went wrong on my end, try again in a minute." },
+    ]);
+  } finally { await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
 test("an untagged reply joins a thread the bot posted in, even when someone else started it", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-slack-joined-"));
   const prompts: string[] = [];

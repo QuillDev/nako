@@ -14,6 +14,7 @@ import { join, resolve } from "node:path";
 import { sql } from "kysely";
 import { z } from "zod";
 import type { MessageRow, SessionRow } from "../db/schemas.ts";
+import type { MessageSender } from "../db/sessions.ts";
 import type { GatewayState } from "../gateway/handover.ts";
 import type { InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
 import { startTally } from "../trace.ts";
@@ -134,6 +135,7 @@ export function projectThread(rows: readonly MessageRow[]): Record<string, unkno
         row_id: row.id,
         timestamp: row.timestamp,
         ...(row.display_kind ? { display_kind: row.display_kind } : {}),
+        ...(row.role === "user" && row.sender_type ? { origin: { type: row.sender_type, id: row.sender_id ?? null } } : {}),
         ...(row.reasoning ? { reasoning: row.reasoning } : {}),
       });
     }
@@ -442,10 +444,10 @@ export class PortalLink {
     }));
   }
 
-  async #startTurn(chat: string, text: string, files: InboundFile[], id?: string): Promise<Record<string, unknown>> {
+  async #startTurn(chat: string, text: string, files: InboundFile[], id?: string, sender?: MessageSender): Promise<Record<string, unknown>> {
     const profile = this.runtime.profile;
     const { accepted, done } = await this.runtime.acceptInbound(
-      { platform: "portal", chatId: chat, text, id, files, profile, userId: "owner", displayName: "you" },
+      { platform: "portal", chatId: chat, text, id, files, profile, userId: "owner", displayName: "you", sender },
       this.sinkFor(chat),
     );
     void done.catch((error: unknown) => console.error(`portal: the turn in ${chat} failed`, error));
@@ -606,14 +608,15 @@ export class PortalLink {
         await db.updateTable("sessions").set({ source: "portal", chat_id: String(chat) }).where("id", "=", row.id).execute();
         return row.id;
       },
-      inbound: (chat: string, text: string, files?: PortalFile[] | null, clientId?: string | null) => {
+      inbound: (chat: string, text: string, files?: PortalFile[] | null, clientId?: string | null, sender?: { type?: unknown; id?: unknown } | null) => {
         const decoded = (files ?? []).map((f) => ({
           filename: String(f.filename),
           content_type: f.content_type,
           data: Buffer.from(String(f.data), "base64"),
         }));
         // Accepted here; reports started vs queued immediately while the turn runs on through hub calls.
-        return this.#startTurn(String(chat), String(text ?? ""), decoded, clientId ? String(clientId) : undefined);
+        const from = sender?.type === "thread" && sender.id ? { type: "thread" as const, id: String(sender.id) } : undefined;
+        return this.#startTurn(String(chat), String(text ?? ""), decoded, clientId ? String(clientId) : undefined, from);
       },
       resolve: async (request: { id?: unknown }, result: unknown) => {
         const id = typeof request?.id === "string" ? request.id : "";

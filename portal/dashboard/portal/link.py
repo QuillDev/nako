@@ -402,7 +402,9 @@ class GatewayLink:
             return lambda *args: self.call(name, *args)
         raise AttributeError(name)
 
-    async def inbound(self, chat, text, files, client_id=None):
+    async def inbound(self, chat, text, files, client_id=None, sender=None):
+        if sender is not None:
+            return await self.call("inbound", chat, text, encode_files(files), client_id, sender)
         if client_id is not None:
             return await self.call("inbound", chat, text, encode_files(files), client_id)
         return await self.call("inbound", chat, text, encode_files(files))
@@ -444,7 +446,9 @@ class GatewayClient:
                 continue
             methods[name] = getattr(self.backend, name)
 
-        async def inbound(chat, text, files, client_id=None):
+        async def inbound(chat, text, files, client_id=None, sender=None):
+            if sender is not None:
+                return await self.backend.inbound(chat, text, decode_files(files), client_id, sender)
             if client_id is not None:
                 return await self.backend.inbound(chat, text, decode_files(files), client_id)
             return await self.backend.inbound(chat, text, decode_files(files))

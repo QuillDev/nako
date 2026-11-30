@@ -31,6 +31,7 @@ type Block =
   | { kind: "day"; key: string; at: number }
   | { kind: "tools"; key: string; steps: Step[] }
   | { kind: "note"; key: string; text: string }
+  | { kind: "system"; key: string; text: string; at?: number }
 
 // A command's output, placed after the message it followed (`at` counts from messages[0]).
 export type Note = { at: number; text: string; key: string }
@@ -85,7 +86,13 @@ function blocks(messages: HistoryMessage[], notes: Note[] = [], quiet = false): 
       out.push({ kind: "day", key: `day-${key}`, at })
     }
     // Another thread's message is Nako's own words, so it reads as hers, under that thread's name.
-    if (m.role === "user" && m.sender) out.push({ kind: "assistant", key, text: m.text, at, sender: m.sender, steered: m.steered })
+    // A background job's notice or Nako's own nudge isn't the person talking: a quiet line, not their bubble.
+    if (m.role === "user" && (m.origin?.type === "process" || m.origin?.type === "agent")) {
+      if (!quiet) out.push({ kind: "system", key, text: m.text, at })
+      return
+    }
+    if (m.role === "user" && m.origin?.type === "cron" && !m.sender) out.push({ kind: "assistant", key, text: m.text, at, label: m.origin.id || "cron" })
+    else if (m.role === "user" && m.sender) out.push({ kind: "assistant", key, text: m.text, at, sender: m.sender, steered: m.steered })
     else out.push(m.role === "user" ? { kind: "user", key, text: m.text, at, images: m.images, steered: m.steered } : { kind: "assistant", key, text: m.text, at, reasoning: quiet ? undefined : m.reasoning, label: m.label })
   })
   notesAt(messages.length)
@@ -109,6 +116,21 @@ function StopScrollProvider({ children }: { children: ReactNode }) {
 }
 
 // Shown in the chat like Desktop's command lines: the invocation, then what it printed.
+// A message the agent fed itself (a job finished, a restart): its first line, the rest on click.
+const SystemNote = memo(function SystemNote({ text, at }: { text: string; at?: number }) {
+  const [open, setOpen] = useState(false)
+  const [first, ...rest] = text.replace(/^\[|\]$/g, "").split("\n")
+  return (
+    <div className="flex flex-col gap-1 text-muted-foreground text-xs">
+      <button className="flex min-w-0 items-center gap-1.5 text-left" onClick={() => setOpen(o => !o)} type="button">
+        <span className="min-w-0 truncate">{first}</span>
+        {at !== undefined && <span className="shrink-0">· {timeOf(at)}</span>}
+      </button>
+      {open && rest.length > 0 && <pre className="whitespace-pre-wrap break-words font-sans">{rest.join("\n")}</pre>}
+    </div>
+  )
+})
+
 const CommandNote = memo(function CommandNote({ text }: { text: string }) {
   const [invocation, ...output] = text.split("\n")
   return (
@@ -621,6 +643,8 @@ const HistoryBlocks = memo(function HistoryBlocks({
           <Assistant at={b.at} key={b.key} label={b.label} reasoning={b.reasoning} sender={b.sender} session={session} steered={b.steered} text={b.text} />
         ) : b.kind === "note" ? (
           <CommandNote key={b.key} text={b.text} />
+        ) : b.kind === "system" ? (
+          <SystemNote at={b.at} key={b.key} text={b.text} />
         ) : (
           <Steps key={b.key} steps={b.steps} />
         ),

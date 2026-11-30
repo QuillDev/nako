@@ -31,7 +31,7 @@ type BackgroundProcess = {
 };
 
 /** A background process started with notify=true ended on its own; `text` is what its chat should be told. */
-export type ProcessExit = { sessionId: string; profile: string; platform?: string; chatId?: string; text: string };
+export type ProcessExit = { sessionId: string; processId: string; profile: string; platform?: string; chatId?: string; text: string };
 
 const NOTICE_OUTPUT_LIMIT = 4_000;
 
@@ -209,7 +209,7 @@ export class TerminalManager {
       `Command: ${entry.command.slice(0, 300)}`,
       output ? `Last output:\n${output}` : "It printed nothing new.",
     ].join("\n") + "]";
-    this.#onExit({ sessionId: entry.sessionId, profile: ctx.profileName, platform: ctx.platform, chatId: ctx.chatId, text });
+    this.#onExit({ sessionId: entry.sessionId, processId: entry.id, profile: ctx.profileName, platform: ctx.platform, chatId: ctx.chatId, text });
   }
 
   get(id: string): BackgroundProcess | undefined {

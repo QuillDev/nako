@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import socket
 import sys
 
@@ -205,9 +206,11 @@ async def test_the_standalone_server_serves_and_takes_a_gateway(tmp_path):
     config = tmp_path / "server.json"
     origin = f"http://127.0.0.1:{port}"
     config.write_text(json.dumps({"data": str(data), "origin": origin, "port": port, "contact": "mailto:owner@localhost", "code": SERVER_CODE}))
+    # Its own home, so a gh signed in on this machine doesn't send it fetching real PRs on shutdown.
     server = await asyncio.create_subprocess_exec(
         sys.executable, str(ROOT / "dashboard" / "serve.py"), str(config),
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        env={"HOME": str(tmp_path), "PATH": os.environ["PATH"], "LANG": "C.UTF-8"},
     )
     try:
         async with aiohttp.ClientSession() as http:

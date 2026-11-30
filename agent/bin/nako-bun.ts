@@ -23,8 +23,9 @@ import { type GatewayState, Handover } from "../src/gateway/handover.ts";
 import { type CronJob as SchedulerCronJob, CronScheduler, type Deliverer } from "../src/cron/scheduler.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { describeTarget, migrate } from "../src/migrate/migrator.ts";
+import type { SessionStore } from "../src/db/sessions.ts";
 import { type AgentRuntimeFacade, NakoRuntime } from "../src/runtime.ts";
-import { buildTraceReport, type TraceReport } from "../src/trace-report.ts";
+import { buildTraceReport, callGroups, type CallRow, callRows, type TraceReport } from "../src/trace-report.ts";
 import { createApi } from "../src/server/api.ts";
 import { SkillsStore } from "../src/skills/store.ts";
 import { DiscordTransport, discordOwners, type DiscordSession } from "../src/transports/discord.ts";
@@ -44,6 +45,7 @@ const HELP = `nako-bun: the Nako Bun runtime
   trace show <turn>                              one turn step by step, with sizes and tokens
   trace summary [--session <id>] [--limit <n>]   each step's share of time across recent turns
   trace report [--days <n>] [--source <s>] [--session <id>]   where turn time goes, why tools fail, time per task
+  trace calls [--days <n>] [--tool <name>] [--min-ms <n>] [--failed] [--waiting] [--group] [--json] [--limit <n>]   tool calls with what they ran
   secret list | set <name> [--note <text>] | get <name> | remove <name> | run <name> -- <command...>   [--profile <name>]
   profile list | create <name>
   status
@@ -511,6 +513,35 @@ function pct(share: number): string {
   return `${(share * 100).toFixed(1)}%`;
 }
 
+type CallFilters = { session?: string; source?: string; days?: string; tool?: string; "min-ms"?: string; failed?: boolean; waiting?: boolean };
+
+/** The tool calls of recent turns that pass the command's filters, slowest first. */
+async function selectCalls(store: SessionStore, filters: CallFilters): Promise<CallRow[]> {
+  const days = z.coerce.number().positive().parse(filters.days ?? "7");
+  const minMs = z.coerce.number().min(0).parse(filters["min-ms"] ?? "0");
+  const turns = await store.listTraces({ sessionId: filters.session, source: filters.source, since: Date.now() / 1000 - days * 86_400, limit: 1_000_000 });
+  const rows = callRows(turns, await store.traceSpans(turns.map((t) => t.id)));
+  return rows.filter((row) => row.ms >= minMs && (!filters.tool || row.tool === filters.tool) && (!filters.failed || row.failed) && (!filters.waiting || row.waitingOn !== undefined));
+}
+
+function printCalls(rows: CallRow[], options: { group: boolean; json: boolean; limit: number }): void {
+  if (options.group) {
+    const groups = callGroups(rows).slice(0, options.limit);
+    if (options.json) return console.log(JSON.stringify(groups));
+    return printTable([
+      ["TOOL", "CALLS", "FAILED", "TOTAL", "P50", "P90", "COMMAND SHAPE"],
+      ...groups.map((g) => [g.tool, String(g.calls), String(g.failed), `${(g.time.total / 60_000).toFixed(1)}m`, ms(g.time.p50), ms(g.time.p90), g.shape]),
+    ]);
+  }
+  const shown = rows.slice(0, options.limit);
+  if (options.json) return console.log(JSON.stringify(shown));
+  printTable([
+    ["TURN", "WHEN", "TOOL", "TIME", "RESULT", "WHAT IT RAN"],
+    ...shown.map((r) => [String(r.turn), when(r.at), r.tool, ms(r.ms),
+      [r.failed ? `failed${r.errorKind ? ` (${r.errorKind})` : ""}` : "ok", r.waitingOn ? `waited: ${r.waitingOn}` : ""].filter(Boolean).join(", "), r.detail.replaceAll(/\s+/g, " ").slice(0, 110)]),
+  ]);
+}
+
 function printTraceReport(report: TraceReport, days: number): void {
   console.log(`${report.turns} turns in the last ${days} day(s): ${ms(report.turnTime.p50)} median, ${ms(report.turnTime.p90)} p90, ${(report.turnTime.total / 3_600_000).toFixed(1)}h total`);
   console.log("\nWHERE A TURN'S TIME GOES");
@@ -547,7 +578,10 @@ async function traceCommand(argv: string[]): Promise<void> {
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,
-    options: { session: { type: "string" }, limit: { type: "string" }, days: { type: "string" }, source: { type: "string" } },
+    options: {
+      session: { type: "string" }, limit: { type: "string" }, days: { type: "string" }, source: { type: "string" }, tool: { type: "string" },
+      "min-ms": { type: "string" }, failed: { type: "boolean" }, waiting: { type: "boolean" }, group: { type: "boolean" }, json: { type: "boolean" },
+    },
   });
   const [sub = "list", id] = positionals;
   await withRuntime(undefined, async (runtime) => {
@@ -558,6 +592,7 @@ async function traceCommand(argv: string[]): Promise<void> {
       if (turns.length === 0) return console.log("no traced turns in that window");
       return printTraceReport(buildTraceReport(turns, await store.traceSpans(turns.map((t) => t.id))), days);
     }
+    if (sub === "calls") return printCalls(await selectCalls(store, values), { group: Boolean(values.group), json: Boolean(values.json), limit: z.coerce.number().int().positive().parse(values.limit ?? "40") });
     if (sub === "show") {
       const turnId = z.coerce.number().int().positive().parse(id);
       const turn = (await store.db.selectFrom("turn_traces").selectAll().where("id", "=", turnId).executeTakeFirst()) ?? fail(`No traced turn ${turnId}`);
@@ -581,7 +616,7 @@ async function traceCommand(argv: string[]): Promise<void> {
       ]);
       return;
     }
-    if (sub !== "summary") fail("trace [list|summary|show <turn>] [--session <id>] [--limit <n>]");
+    if (sub !== "summary") fail("trace [list|summary|report|calls|show <turn>] [--session <id>] [--limit <n>]");
     const spans = await store.traceSpans(turns.map((t) => t.id));
     const turnTime = turns.reduce((n, t) => n + t.duration_ms, 0);
     const steps = new Map<string, { durations: number[]; total: number; count: number }>();

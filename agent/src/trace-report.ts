@@ -124,6 +124,46 @@ export function phasesOf(turn: TurnTraceRow, spans: TurnSpanRow[]): Record<Phase
   return out;
 }
 
+/** One timed tool call with what it ran, flat enough to filter and sort. */
+export type CallRow = {
+  turn: number; session: string; at: number; round: number; tool: string; detail: string; ms: number; callId?: string;
+  failed: boolean; errorKind?: string; error?: string; exitCode?: number; waitingOn?: string; timeoutS?: number; inProvider: boolean; resultChars?: number;
+};
+
+/** Every tool call of the given turns, slowest first. */
+export function callRows(turns: TurnTraceRow[], spans: TurnSpanRow[]): CallRow[] {
+  const byId = new Map(turns.map((t) => [t.id, t]));
+  const rows: CallRow[] = [];
+  for (const s of spans) {
+    const turn = byId.get(s.turn_id);
+    if (!turn || !s.name.startsWith("tool ")) continue;
+    const a = attrsOf(s);
+    const text = (key: string) => (typeof a[key] === "string" ? { [key]: a[key] as string } : {});
+    const num = (key: string) => (typeof a[key] === "number" ? { [key]: a[key] as number } : {});
+    rows.push({
+      turn: turn.id, session: turn.session_id, at: turn.started_at + s.start_ms / 1000, round: s.round, tool: s.name.slice(5),
+      detail: typeof a.detail === "string" ? a.detail : "", ms: s.duration_ms, failed: a.isError === true, inProvider: a.inProvider === true,
+      ...text("callId"), ...text("errorKind"), ...text("error"), ...text("waitingOn"), ...num("exitCode"), ...num("timeoutS"), ...num("resultChars"),
+    });
+  }
+  return rows.toSorted((x, y) => y.ms - x.ms);
+}
+
+export type CallGroup = { tool: string; shape: string; calls: number; failed: number; time: Spread };
+
+/** The same command with different ids, paths and numbers is one shape. */
+function shapeOf(detail: string): string {
+  return detail.replaceAll(/\/[^\s"'|;&)]+|\b[0-9a-f]{7,}\b|\d+/g, "…").replaceAll(/\s+/g, " ").slice(0, 120);
+}
+
+/** Calls grouped by tool and command shape, most total time first. */
+export function callGroups(rows: CallRow[]): CallGroup[] {
+  const groups = groupBy(rows, (row) => `${row.tool}\0${shapeOf(row.detail)}`);
+  return [...groups.values()]
+    .map((list) => ({ tool: list[0]!.tool, shape: shapeOf(list[0]!.detail), calls: list.length, failed: list.filter((row) => row.failed).length, time: spread(list.map((row) => row.ms)) }))
+    .toSorted((x, y) => y.time.total - x.time.total);
+}
+
 /** Calls that slept or polled, grouped by what they waited on. */
 function waitsOf(spans: TurnSpanRow[]): Waits[] {
   const byKind = groupBy(spans.filter((s) => waitOf(s)), (s) => waitOf(s)!);

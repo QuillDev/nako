@@ -619,6 +619,10 @@ class Store:
             "linked_at": r[8],
         }
 
+    def set_session_pr_state(self, repo: str, number: int, state: str) -> None:
+        """Record where a linked PR ended up ("merged" or "closed") on every chat that links it."""
+        self._run("UPDATE session_prs SET state=? WHERE repo=? AND number=?", (state, repo, number))
+
     def detach_session_pr(self, session: str, repo: str, number: int) -> bool:
         with self.lock:
             cursor = self.db.execute(

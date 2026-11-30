@@ -388,7 +388,6 @@ export function attentionCount(data: PrsSnapshot | null): number {
 
 const CACHE_KEY = "portal:prs:v1"
 const FRESH_MS = 30_000
-const POLL_MS = 120_000
 
 function readCachedSnapshot(): PrsSnapshot | null {
   try {
@@ -418,16 +417,24 @@ type State = {
 let current: State = { data: readCachedSnapshot(), error: "", refreshing: false }
 const listeners = new Set<() => void>()
 let inflight: Promise<void> | null = null
+let inflightPassive = false
 let fetchSeq = 0
-let lastLoadedAt = 0
 let lastActiveLoadedAt = 0
 let loadedOlder = false
-let activePollers = 0
-let pollTimer: ReturnType<typeof setInterval> | null = null
+let watchers = 0
 
 function set(next: State) {
   current = next
   for (const listener of listeners) listener()
+}
+
+// A passive load can't stand in for an active one: only an active load asks the server to sync.
+function canJoinInflight(passive: boolean): boolean {
+  return inflight !== null && (passive || !inflightPassive)
+}
+
+function looksOutOfDate(): boolean {
+  return Boolean(current.data?.refreshing || current.data?.stale)
 }
 
 export function loadPrs(
@@ -437,7 +444,7 @@ export function loadPrs(
   const passive = Boolean(options?.passive) && !fresh
   const includeOlder = Boolean(options?.includeOlder) || loadedOlder
   if (options?.includeOlder) loadedOlder = true
-  if (!fresh && !options?.includeOlder && inflight) return inflight
+  if (!fresh && !options?.includeOlder && canJoinInflight(passive)) return inflight as Promise<void>
   const seq = ++fetchSeq
   const params = new URLSearchParams()
   if (fresh) params.set("refresh", "1")
@@ -445,7 +452,7 @@ export function loadPrs(
   if (includeOlder) params.set("include_older", "1")
   const qs = params.toString()
   const path = qs ? `/api/prs?${qs}` : "/api/prs"
-  if (fresh || (!passive && current.data?.refreshing)) {
+  if (fresh || (!passive && looksOutOfDate())) {
     set({ ...current, refreshing: true })
   }
   const run = async (): Promise<void> => {
@@ -454,7 +461,6 @@ export function loadPrs(
       if (seq >= fetchSeq) {
         const parsed = PrsSnapshot.parse(raw)
         const now = Date.now()
-        lastLoadedAt = now
         if (!passive) lastActiveLoadedAt = now
         if (parsed.window_days === 0 && parsed.prs.length > 0 && includeOlder) loadedOlder = true
         writeCachedSnapshot(parsed)
@@ -470,6 +476,7 @@ export function loadPrs(
   }
   const promise = run()
   inflight = promise
+  inflightPassive = passive
   return promise
 }
 
@@ -477,32 +484,23 @@ export function reloadPrs(): Promise<void> {
   return loadPrs(false, { passive: true })
 }
 
-function handleVisibility() {
-  if (document.visibilityState === "visible" && Date.now() - lastActiveLoadedAt > FRESH_MS) {
-    void loadPrs(false)
-  }
+// The server keeps the list fresh on its own and pushes "prs.changed" when a sync lands. A screen
+// that shows PRs only asks once when it opens (or comes back into view) so a stale copy starts a sync.
+function readIfOld() {
+  if (Date.now() - lastActiveLoadedAt > FRESH_MS) void loadPrs(false)
 }
 
-function retainPoller() {
-  activePollers += 1
-  if (activePollers === 1) {
-    pollTimer = setInterval(() => {
-      if (document.visibilityState === "visible") void loadPrs(false)
-    }, POLL_MS)
-    document.addEventListener("visibilitychange", handleVisibility)
-  }
-  if (lastActiveLoadedAt === 0 || Date.now() - lastActiveLoadedAt > FRESH_MS || current.data?.refreshing) {
-    void loadPrs(false)
-  }
+function handleVisibility() {
+  if (document.visibilityState === "visible") readIfOld()
+}
+
+function retainWatcher() {
+  watchers += 1
+  if (watchers === 1) document.addEventListener("visibilitychange", handleVisibility)
+  readIfOld()
   return () => {
-    activePollers = Math.max(0, activePollers - 1)
-    if (activePollers === 0) {
-      if (pollTimer) {
-        clearInterval(pollTimer)
-        pollTimer = null
-      }
-      document.removeEventListener("visibilitychange", handleVisibility)
-    }
+    watchers = Math.max(0, watchers - 1)
+    if (watchers === 0) document.removeEventListener("visibilitychange", handleVisibility)
   }
 }
 
@@ -527,9 +525,8 @@ export async function startReviewChat(
   return ReviewChatResult.parse(raw)
 }
 
-/** Cached + live PR snapshot. Pass `{ poll: true }` only on the PRs page so idle tabs never poll GitHub. */
-export function usePrs(enabled: boolean, options?: { poll?: boolean }): State {
-  const poll = Boolean(options?.poll)
+/** Cached + live PR snapshot. `enabled` screens ask for a sync when they open on an old copy. */
+export function usePrs(enabled: boolean): State {
   const state = useSyncExternalStore(
     listener => {
       listeners.add(listener)
@@ -538,11 +535,7 @@ export function usePrs(enabled: boolean, options?: { poll?: boolean }): State {
     () => current,
   )
   useEffect(() => {
-    if (!enabled) return
-    if (poll) return retainPoller()
-    if (lastLoadedAt === 0) {
-      void loadPrs(false, { passive: true })
-    }
-  }, [enabled, poll])
+    if (enabled) return retainWatcher()
+  }, [enabled])
   return state
 }

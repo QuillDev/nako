@@ -135,7 +135,7 @@ async def main(config_path):
         sites = [(portal.app(), "127.0.0.1", port), (portal.local_app(token, link), "127.0.0.1", port + 1)]
         tasks = [loop.create_task(ops.refresh())]
         if portal.prs is not None:
-            tasks.append(loop.create_task(portal.prs.warm()))
+            tasks.append(loop.create_task(portal.prs.run(lambda: bool(hub.clients))))
         if mesh.get("address"):
             # This portal is a hub: machines dial in on its own address (the public app serves
             # /mesh), and on `listen` too when one is set.

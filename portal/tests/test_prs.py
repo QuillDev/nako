@@ -621,3 +621,43 @@ async def test_pr_service_throttles_when_rate_limit_low(world):
     # Explicit manual refresh still works when the user asks for it.
     await svc.snapshot(refresh=True)
     assert calls == 2
+
+
+async def test_linked_pr_that_left_the_open_list_shows_where_it_ended_up(world):
+    # Chats link PRs that were open when linked. Since then one merged, one closed, one is still in
+    # the open list, and one is still open on GitHub but too old for the 30-day open list.
+    for number, title in ((700, "Merged one"), (701, "Closed one"), (702, "Still listed"), (703, "Old but open")):
+        world.store.attach_session_pr(
+            f"chat-{number}", repo="acme/api", number=number, url=f"https://github.com/acme/api/pull/{number}", title=title
+        )
+    github = {"acme/api#700": "merged", "acme/api#701": "closed", "acme/api#703": "open"}
+    asked: list[int] = []
+
+    def lookup(refs):
+        asked.extend(n for _, n in refs)
+        return {f"{r}#{n}": github[f"{r}#{n}"] for r, n in refs if f"{r}#{n}" in github}
+
+    now = [1000.0]
+    open_list = {"viewer": "alice", "taken_at": time.time(), "prs": [_pr(702, title="Still listed")], "merged": []}
+    svc = PRService(
+        world.store, viewer="alice", collector=lambda _v=None: open_list, link_lookup=lookup, clock=lambda: now[0]
+    )
+
+    view = await svc.snapshot(refresh=True)
+    by_num = {p["number"]: p for p in view["prs"]}
+    assert by_num[700]["status"] == "merged"
+    assert (by_num[701]["status_label"], by_num[701]["tone"]) == ("closed", "muted")
+    assert by_num[702]["status"] != "merged"
+    assert {s["number"]: s["state"] for s in world.store.session_prs()} == {700: "merged", 701: "closed", 702: "open", 703: "open"}
+    assert sorted(asked) == [700, 701, 703]
+
+    # Syncs a minute apart don't ask GitHub about any of them again.
+    asked.clear()
+    now[0] += 60.0
+    await svc.snapshot(refresh=True)
+    assert asked == []
+
+    # Much later, only the one GitHub still calls open is asked about; settled ones never are.
+    now[0] += 3600.0
+    await svc.snapshot(refresh=True)
+    assert asked == [703]

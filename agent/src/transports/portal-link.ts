@@ -17,6 +17,7 @@ import type { MessageRow, SessionRow } from "../db/schemas.ts";
 import type { GatewayState } from "../gateway/handover.ts";
 import type { InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
 import { startTally } from "../trace.ts";
+import { groupBy, phasesOf, turnSteps } from "../trace-report.ts";
 
 import { LinkConnectionError, Peer, ValueError } from "./portal-peer.ts";
 export { CALL_TIMEOUT_MS, LinkConnectionError, Peer, ValueError } from "./portal-peer.ts";
@@ -28,8 +29,11 @@ const OUTSIDE_PAGE = 50;
 const RESULT_CHARS = 2000;
 const CONTEXT_CHARS = 80;
 
+/** Turns sent per page of timings. */
+const TIMINGS_PAGE = 50;
+
 export const BACKEND_SYNC = [
-  "agent_errors", "search_sessions", "sessions", "outside_sessions", "archived_sessions", "thread", "chat_of", "title_of",
+  "agent_errors", "turn_timings", "turn_timeline", "search_sessions", "sessions", "outside_sessions", "archived_sessions", "thread", "chat_of", "title_of",
   "session_of", "set_title", "set_archived", "is_archived", "set_pinned", "set_yolo", "commands", "processes",
   "process_log", "sign_off", "sign_off_models", "sign_off_model", "set_sign_off_model", "profiles", "use_profile",
   "models", "model", "usage", "use_reset", "secrets", "secret", "set_secret", "remove_secret", "providers",
@@ -457,6 +461,25 @@ export class PortalLink {
 
     const methods: Record<BackendMethod, Method> = {
       agent_errors: async (before?: number, includeShell?: boolean) => store.agentErrors(rt.profile, before ?? null, includeShell ?? true),
+      // Recent turns of one chat, or of the whole profile, each with where its time went.
+      turn_timings: async (session?: string | null, before?: number | null) => {
+        const turns = await store.listTraces({ profile: rt.profile, sessionId: session || undefined, before: before ?? undefined, limit: TIMINGS_PAGE });
+        const spans = groupBy(await store.traceSpans(turns.map((t) => t.id)), (s) => s.turn_id);
+        const ids = [...new Set(turns.map((t) => t.session_id))];
+        const titles = new Map((ids.length ? await db.selectFrom("sessions").select(["id", "title"]).where("id", "in", ids).execute() : []).map((r) => [r.id, r.title]));
+        return {
+          turns: turns.map((t) => ({ id: t.id, session: t.session_id, title: titles.get(t.session_id) ?? null, source: t.source, at: t.started_at, ms: t.duration_ms,
+            model: t.model, rounds: t.rounds, outcome: t.outcome, phases: phasesOf(t, spans.get(t.id) ?? []) })),
+          before: turns.length === TIMINGS_PAGE ? turns.at(-1)!.started_at : null,
+        };
+      },
+      turn_timeline: async (id: number) => {
+        const turn = await db.selectFrom("turn_traces").selectAll().where("id", "=", Number(id)).where("profile", "=", rt.profile).executeTakeFirst();
+        if (!turn) return null;
+        const session = await store.getSession(turn.session_id);
+        return { id: Number(turn.id), session: turn.session_id, title: session?.title ?? null, at: Number(turn.started_at), ms: Number(turn.duration_ms),
+          model: turn.model, rounds: Number(turn.rounds), outcome: turn.outcome, error: turn.error, steps: turnSteps(await store.traceSpans([Number(turn.id)])) };
+      },
       search_sessions: async (query: string) => {
         const hits = await store.searchMessages(String(query ?? ""), { limit: 100 });
         const portal = hits.filter((h) => h.source === "portal");

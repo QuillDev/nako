@@ -222,6 +222,8 @@ class Portal(AuthRoutes, LocalAPI):
         r.add_get("/api/model", self.model)
         r.add_post("/api/model", self.set_model)
         r.add_get("/api/errors", self.agent_errors)
+        r.add_get("/api/timings", self.turn_timings)
+        r.add_get("/api/timings/{turn}", self.turn_timeline)
         r.add_get("/api/usage", self.usage)
         r.add_post("/api/usage/reset", self.use_reset)
         r.add_get("/api/model-picks", self.model_picks)
@@ -676,6 +678,37 @@ class Portal(AuthRoutes, LocalAPI):
             self.hub.backend.agent_errors, before, include_shell
         ) if not include_shell else await asyncio.to_thread(self.hub.backend.agent_errors, before)
         return web.json_response(rows)
+
+    async def turn_timings(self, request):
+        """Recent turns of one chat, or of the shown profile, each with where its time went."""
+        self._require(request)
+        session = request.query.get("session") or None
+        raw = request.query.get("before")
+        try:
+            before = float(raw) if raw else None
+        except ValueError:
+            before = -1
+        if (session and len(session) > 200) or (before is not None and not 0 < before < 2**53):
+            raise web.HTTPBadRequest(text='{"error":"Invalid timings request"}', content_type="application/json")
+        return web.json_response(await self._timings("turn_timings", session, before))
+
+    async def turn_timeline(self, request):
+        """One turn step by step."""
+        self._require(request)
+        raw = request.match_info["turn"]
+        if not raw.isascii() or not raw.isdecimal() or len(raw) > 16:
+            raise web.HTTPBadRequest(text='{"error":"Invalid turn"}', content_type="application/json")
+        turn = await self._timings("turn_timeline", int(raw))
+        if turn is None:
+            raise web.HTTPNotFound(text='{"error":"No timing saved for that turn"}', content_type="application/json")
+        return web.json_response(turn)
+
+    async def _timings(self, method, *args):
+        try:
+            return await asyncio.to_thread(getattr(self.hub.backend, method), *args)
+        except (AttributeError, LookupError, ValueError):
+            # A backend that records no turn timing, or a Nako from before it did.
+            raise web.HTTPNotFound(text='{"error":"This Nako records no turn timing"}', content_type="application/json") from None
 
     async def usage(self, request):
         """How much of each signed-in account's plan the shown profile has used."""

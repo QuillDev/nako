@@ -53,7 +53,7 @@ async def test_update_runs_only_for_a_newer_release_and_says_when_it_failed(tmp_
     assert channel.started == 1
     now[0] += 60
     done = await update.view()
-    assert done == {"installed": "0.4.0-nightly.2", "latest": "0.4.0-nightly.2", "available": False, "updating": False, "error": None}
+    assert done == {"installed": "0.4.0-nightly.2", "latest": "0.4.0-nightly.2", "available": False, "updating": False, "error": None, "changes": None}
 
     channel.newest = "0.4.0-nightly.3"
     channel.job_succeeds = False
@@ -77,3 +77,20 @@ async def test_release_routes_need_sign_in(world, tmp_path):
     assert (await (await world.http.get(world.url("/api/release"))).json())["available"] is True
     assert (await (await world.post("/api/release/update")).json())["updating"] is True
     assert channel.started == 1
+
+
+async def test_a_waiting_update_lists_the_commits_it_brings(tmp_path):
+    channel = FakeChannel(tmp_path, "0.4.0-nightly.1.aaaaaaa", "0.4.0-nightly.2.bbbbbbb")
+    scripts = tmp_path / "current" / "scripts"
+    scripts.mkdir()
+    (scripts / "install.sh").write_text("repo=https://github.com/example/nako/releases\n")
+    asked = []
+
+    def fetch(url):
+        asked.append(url)
+        return {"commits": [{"commit": {"message": "Fix the composer\n\nbody"}}, {"commit": {"message": "Merge branch x"}}, {"commit": {"message": "Add patch notes"}}]}
+
+    update = ReleaseUpdate(tmp_path, run=channel.run, fetch=fetch, platform="linux")
+    assert (await update.view())["changes"] == ["Add patch notes", "Fix the composer"]
+    await update.view(fresh=True)
+    assert asked == ["https://api.github.com/repos/example/nako/compare/aaaaaaa...bbbbbbb"]

@@ -8,6 +8,8 @@ export type ReleaseState = {
   available: boolean
   updating: boolean
   error: string | null
+  /** Commit titles from the installed release up to the newest, newest first; null when unknown. */
+  changes?: string[] | null
 }
 
 const CHECK_EVERY = 60_000

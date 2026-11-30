@@ -193,3 +193,29 @@ test("an untagged reply joins a thread the bot posted in, even when someone else
     expect(await runtime.findChat("slack", "C1:300.1", "default")).toBeNull();
   } finally { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
 });
+
+test("Slack posts markdown as mrkdwn: links, bold, headers and strikes convert, code and Slack tags stay", async () => {
+  const runtime = new NakoRuntime({ rootHome: mkdtempSync(join(tmpdir(), "nako-slack-")), database: await openDatabase(":memory:"), facade: createStubFacade() });
+  const posts: string[] = [];
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(req) {
+    posts.push(((await req.json()) as { text: string }).text);
+    return Response.json({ ok: true, ts: "1" });
+  } });
+  const slack = new SlackTransport(runtime, { botToken: "test", appToken: "test", homeChannel: "C1", apiUrl: `http://127.0.0.1:${server.port}` });
+  try {
+    await slack.deliver(null, [
+      "## Done **today**",
+      "**shipped** the fix, ~~not~~ *really* [open the thread](https://portal.nako.bot/#/c/abc) for <@U012345678>",
+      "`[x](y) **z**` and <https://a.b|kept>",
+      "```ts\n**raw** [a](b)\n```",
+    ].join("\n"));
+    expect(posts).toEqual([[
+      "*Done today*",
+      "*shipped* the fix, ~not~ _really_ <https://portal.nako.bot/#/c/abc|open the thread> for <@U012345678>",
+      "`[x](y) **z**` and <https://a.b|kept>",
+      "```\n**raw** [a](b)\n```",
+    ].join("\n")]);
+  } finally {
+    server.stop(true);
+  }
+});

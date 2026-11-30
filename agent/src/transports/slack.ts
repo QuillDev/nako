@@ -71,6 +71,30 @@ export function slackMentions(text: string, names: ReadonlyMap<string, string>):
       names.get(id)?.toLowerCase() === name.trim().toLowerCase() ? `<@${id}>` : tag);
 }
 
+/**
+ * Slack mrkdwn isn't markdown: links are `<url|label>`, bold is `*x*`, italic `_x_`, strike `~x~`,
+ * and it has no headers. Convert those, leaving code and existing `<...>` Slack tokens untouched.
+ */
+export function slackMrkdwn(text: string): string {
+  const kept: string[] = [];
+  const keep = (value: string) => `\u0000${kept.push(value) - 1}\u0000`;
+  const passes: Array<[RegExp, (m: string, ...groups: string[]) => string]> = [
+    [/```(?:[^\n]*\n)?[\s\S]*?```/g, (m) => keep(m.replace(/^```[^\s`]+[ \t]*(\r?\n)/, "```$1"))],
+    [/`[^`\n]+`/g, (m) => keep(m)],
+    [/(?<!!)\[([^\]]+)\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)/g, (_m, label, url) => keep(`<${url.replace(/^<(.*)>$/, "$1")}|${label}>`)],
+    [/<(?:[@#!]|(?:https?|mailto|tel):)[^>\n]+>/g, (m) => keep(m)],
+    [/^#{1,6}\s+(.+)$/gm, (_m, inner) => keep(`*${inner.trim().replace(/\*\*(.+?)\*\*/g, "$1")}*`)],
+    [/\*\*\*(.+?)\*\*\*/g, (_m, inner) => keep(`*_${inner}_*`)],
+    // Slack misses a closing `*` right after punctuation; a zero-width space before it fixes that.
+    [/\*\*(.+?)\*\*/g, (_m, inner) => keep(`*${inner}${/[\w]$/.test(inner) ? "" : "\u200b"}*`)],
+    [/(?<!\*)\*(\S(?:[^*\n]*?\S)?)\*(?!\*)/g, (_m, inner) => keep(`_${inner}_`)],
+    [/~~(.+?)~~/g, (_m, inner) => keep(`~${inner}~`)],
+  ];
+  for (const [pattern, convert] of passes) text = text.replace(pattern, convert);
+  for (let i = kept.length - 1; i >= 0; i -= 1) text = text.replace(`\u0000${i}\u0000`, () => kept[i]!);
+  return text;
+}
+
 /** The chat a Slack message belongs to: the DM itself, or the channel thread it sits in. */
 export function slackChatId(event: Pick<SlackMessage, "channel" | "channel_type" | "ts" | "thread_ts">): string {
   if (event.channel_type === "im") return event.channel;
@@ -151,7 +175,7 @@ export class SlackTransport {
     const { text, media } = extractMediaLines(rawText);
     const ids: string[] = [];
     if (text) {
-      for (const chunk of chunkText(slackMentions(text, this.#names), SLACK_LIMIT)) {
+      for (const chunk of chunkText(slackMrkdwn(slackMentions(text, this.#names)), SLACK_LIMIT)) {
         const sent = await this.#call("chat.postMessage", { channel, text: chunk, ...(threadTs ? { thread_ts: threadTs } : {}) });
         ids.push(String(sent.ts));
       }

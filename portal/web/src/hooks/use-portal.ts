@@ -8,6 +8,7 @@ import { desktopApp } from "@/lib/desktop-window"
 import { id as makeId } from "@/lib/id"
 import { reloadMcp } from "@/lib/mcp"
 import { reloadProviders } from "@/lib/providers"
+import { reloadVoice } from "@/lib/voice"
 import { reloadPrs } from "@/lib/prs"
 import { reloadSecrets } from "@/lib/secrets"
 import { cachedLive, caughtUp, isCurrentRequest, type OutboxItem, pruneOutbox, reconcileSession, removeQueued, upsertQueued } from "@/lib/portal-state"
@@ -260,9 +261,11 @@ export function usePortal() {
           return
         case "secrets.changed":
           void reloadSecrets()
+          void reloadVoice()
           return
         case "providers.changed":
           void reloadProviders()
+          void reloadVoice()
           return
         case "mcp.changed":
           void reloadMcp()
@@ -276,6 +279,7 @@ export function usePortal() {
           cacheRef.current.clear()
           loadSessions()
           void reloadMcp()
+          void reloadVoice()
           return
         case "backend.changed":
           applyBackend({ active: frame.active, backends: frame.backends })

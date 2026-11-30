@@ -109,6 +109,23 @@ export async function openRouterUsage(credential: Credential, fetchImpl: FetchLi
   return { label: "", windows: [], note: details.join(" · ") || "OpenRouter usage could not be read" };
 }
 
+const ELEVENLABS_BASE_URL = "https://api.elevenlabs.io";
+
+/** ElevenLabs counts characters per billing month: one window, used share of the limit and when it resets. */
+export async function elevenLabsUsage(apiKey: string, fetchImpl: FetchLike, baseUrl = ELEVENLABS_BASE_URL) {
+  const res = await fetchImpl(baseUrl.replace(/\/+$/, "") + "/v1/user/subscription", {
+    headers: { "xi-api-key": apiKey, accept: "application/json" }, signal: AbortSignal.timeout(10_000),
+  }).catch(() => null);
+  const body = res?.ok ? object(await res.json().catch(() => ({}))) : {};
+  const used = number(body.character_count), limit = number(body.character_limit), reset = number(body.next_character_count_reset_unix);
+  if (used === null || !limit) return { label: "", windows: [], note: "ElevenLabs usage could not be read" };
+  return {
+    label: "",
+    windows: [{ label: "Current month", used_percent: Math.min(100, (used / limit) * 100), resets_at: reset ? resetAt(new Date(reset * 1000)) : null }],
+    note: `${used.toLocaleString("en-US")} of ${limit.toLocaleString("en-US")} characters`,
+  };
+}
+
 /** "Gemini Models" → "Gemini", "Claude and GPT models" → "Claude/GPT". */
 function agyGroup(name: unknown): string {
   const words = String(name ?? "").split(/\s+/).filter(Boolean);

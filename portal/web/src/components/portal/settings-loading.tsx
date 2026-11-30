@@ -8,7 +8,7 @@ export function ProviderListHeader({ onAdd }: { onAdd?: () => void }) {
   </div>
 }
 
-const ROW_PAGES = new Set(["general", "notifications", "nako", "profile", "presets", "signoff", "voice", "account", "gateway"])
+const ROW_PAGES = new Set(["general", "notifications", "nako", "profile", "presets", "signoff", "account", "gateway"])
 const PAGE_IDS: Record<string, string> = {
   providers: "settings-providers",
   secrets: "settings-secrets",
@@ -19,7 +19,6 @@ const PAGE_IDS: Record<string, string> = {
   profile: "settings-profile",
   presets: "settings-presets",
   signoff: "settings-signoff",
-  voice: "settings-voice",
   account: "settings-passkeys",
 }
 

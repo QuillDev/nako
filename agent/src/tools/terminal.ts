@@ -286,7 +286,7 @@ export function createTerminalTools(manager: TerminalManager): RegisteredTool[] 
   const terminal = defineTool({
     name: "terminal",
     description:
-      "Run a shell command. The working directory and exported variables persist between calls in this session. Foreground output over 50K chars is head+tail truncated with the full text saved to a file. background=true starts a tracked process and returns its session_id for process_manage; add notify=true to be told in this chat when it exits, instead of waiting on it.",
+      "Run a shell command. The working directory and exported variables persist between calls in this session. Foreground output over 50K chars is head+tail truncated with the full text saved to a file. background=true starts a tracked process and returns its session_id for process_manage; add notify=true to be told in this chat when it exits. Never sleep or poll in the foreground for something slow (CI, a review, a deploy, a long job): run the waiting command itself with background=true and notify=true, then end the turn.",
     parameters: z.object({
       command: z.string().min(1),
       background: z.boolean().default(false),
@@ -307,7 +307,7 @@ export function createTerminalTools(manager: TerminalManager): RegisteredTool[] 
   const processManage = defineTool({
     name: "process_manage",
     description:
-      "Manage background processes started with terminal(background=true): list, poll (new output), wait (until exit or timeout), write (raw stdin), submit (stdin plus newline), kill.",
+      "Manage background processes started with terminal(background=true): list, poll (new output), wait (until exit or timeout; for a long job prefer notify=true on the terminal call and end the turn), write (raw stdin), submit (stdin plus newline), kill.",
     parameters: z.object({
       action: z.enum(["list", "poll", "wait", "write", "submit", "kill"]),
       session_id: z.string().optional(),

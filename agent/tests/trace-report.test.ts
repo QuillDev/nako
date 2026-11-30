@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import type { TurnSpanRow, TurnTraceRow } from "../src/db/schemas.ts";
 import { failureOf } from "../src/tools/failure.ts";
 import { buildTraceReport, phasesOf, turnSteps } from "../src/trace-report.ts";
+import { waitingOn } from "../src/tools/waiting.ts";
 
 function turn(id: number, at: number, durationMs: number, extra: Partial<TurnTraceRow> = {}): TurnTraceRow {
   return {
@@ -40,7 +41,7 @@ test("a trace report splits each turn's time into phases, groups failures by cau
   ];
   const report = buildTraceReport(turns, spans);
 
-  const phase = Object.fromEntries(report.phases.map((p) => [p.phase, p.total]));
+  const phase = Object.fromEntries(report.phases.filter((p) => p.total > 0 || p.phase === "other").map((p) => [p.phase, p.total]));
   expect(phase).toEqual({
     "waiting behind an earlier turn": 1_000,
     "nako setup": 500,
@@ -104,4 +105,57 @@ test("a turn's timeline splits each model round into starting, thinking and writ
   // The same turn as one bar: its parts add up to the whole turn.
   const parts = phasesOf(turn(1, 1000, 9_500), spans);
   expect(Object.values(parts).reduce((n, v) => n + v, 0)).toBe(9_500);
+});
+
+test("a reply timed part by part splits into answering, thinking and writing, and a call that only waited counts as sleeping", () => {
+  // 20s turn: a 9s round (1s starting, 2s until the model answered, 3s thinking, 2s writing a tool call, 1s text), then a 10s poll and a 1s command that overlap it by nothing.
+  const spans = [
+    span(1, "model round", 0, 9_000),
+    span(1, "time to first token", 0, 3_500),
+    span(1, "claude startup and replay", 0, 1_000),
+    span(1, "model first byte", 0, 3_000),
+    span(1, "model thinking", 3_000, 3_000),
+    span(1, "model tool call", 6_000, 2_000, { tool: "terminal" }),
+    span(1, "model text", 8_000, 1_000),
+    span(1, "tool terminal", 9_000, 10_000, { isError: false, waitingOn: "poll: ci or review" }),
+    span(1, "tool terminal", 19_000, 1_000, { isError: false }),
+  ];
+  const parts = phasesOf(turn(1, 1000, 20_000), spans);
+  expect(Object.fromEntries(Object.entries(parts).filter(([, ms]) => ms > 0))).toEqual({
+    "starting the model": 1_000,
+    "waiting for the model to answer": 2_000,
+    "model thinking": 3_000,
+    "model writing a tool call": 2_000,
+    "model writing text": 1_000,
+    "sleeping or polling": 10_000,
+    "tools nako ran": 1_000,
+  });
+  expect(turnSteps(spans).map((s) => [s.phase, s.start, s.ms, s.tool ?? s.waitingOn ?? ""])).toEqual([
+    ["starting the model", 0, 1_000, ""],
+    ["waiting for the model to answer", 1_000, 2_000, ""],
+    ["model thinking", 3_000, 3_000, ""],
+    ["model writing a tool call", 6_000, 2_000, "terminal"],
+    ["model writing text", 8_000, 1_000, ""],
+    ["sleeping or polling", 9_000, 10_000, "terminal"],
+    ["tools nako ran", 19_000, 1_000, "terminal"],
+  ]);
+  expect(buildTraceReport([turn(1, 1000, 20_000)], spans).waits).toEqual([{ on: "poll: ci or review", calls: 1, time: { count: 1, p50: 10_000, p90: 10_000, total: 10_000 } }]);
+});
+
+function shell(command: string, extra = {}): string | null {
+  return waitingOn("terminal", { command, ...extra });
+}
+
+test("a call is named by what it waits on, and ordinary work is not a wait", () => {
+  expect(shell("bun test tests/")).toBeNull();
+  expect(shell("sleep 30; gh pr checks 12")).toBe("fixed sleep");
+  expect(shell("for i in $(seq 1 20); do gh pr checks 12 | grep -q pending || break; sleep 30; done")).toBe("poll: ci or review");
+  expect(shell("while systemctl --user is-active -q job; do sleep 10; done")).toBe("poll: systemd unit");
+  expect(shell("until curl -fs localhost:3000/health; do sleep 2; done")).toBe("poll: server or port");
+  expect(shell("gh pr checks 12 --watch --interval 20")).toBe("ci watch");
+  // The same loop started in the background blocks nothing.
+  expect(shell("while true; do sleep 5; done", { background: true })).toBeNull();
+  expect(waitingOn("process_manage", { action: "wait", session_id: "proc_1" })).toBe("background job");
+  expect(waitingOn("process_manage", { action: "poll", session_id: "proc_1" })).toBeNull();
+  expect(waitingOn("tool_call", { calls: [{ name: "process_manage", arguments: { action: "wait", session_id: "proc_1" } }] })).toBe("background job");
 });

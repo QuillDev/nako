@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { isContextOverflow, PromptByteLimitError } from "../providers/http.ts";
 /** The streaming agent turn: provider rounds, parallel tool execution, steering, cancellation, usage. */
 import { type Failure, failureOf, failureOfText } from "../tools/failure.ts";
+import { waitingOn } from "../tools/waiting.ts";
 import type { SessionStore } from "../db/sessions.ts";
 import { contextWindowFor, type ModelRoute, streamWithFallback } from "../providers/registry.ts";
 import type { AgentToolHost, ChatMessage, StreamEvent, ToolCall, ToolContext, ToolSchemaSpec, UsageStats } from "../providers/types.ts";
@@ -163,6 +164,33 @@ async function runTool(executor: ToolExecutor | undefined, call: ToolCall, ctx: 
     return done(await Promise.race([executeSafely(executor, call, ctx), aborted]));
   } finally {
     signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+const BLOCK_SPAN = { thinking: "model thinking", text: "model text", tool: "model tool call" } as const;
+
+type TimingEvent = Extract<StreamEvent, { type: "request-accepted" | "block-start" | "block-end" }>;
+
+/** Finer than first token: when the provider answered at all, then each part of the reply as it was written. */
+class ReplyTiming {
+  readonly #firstByte = startSpan("model first byte");
+  #block: (() => void) | undefined;
+
+  /** True when the event only marked timing and carries nothing for the turn. */
+  saw(event: StreamEvent): event is TimingEvent {
+    if (event.type === "request-accepted") {
+      this.#firstByte();
+      return true;
+    }
+    if (event.type !== "block-start" && event.type !== "block-end") return false;
+    this.end();
+    if (event.type === "block-start") this.#block = startSpan(BLOCK_SPAN[event.kind], event.name ? { tool: event.name } : undefined);
+    return true;
+  }
+
+  end(): void {
+    this.#block?.();
+    this.#block = undefined;
   }
 }
 
@@ -334,11 +362,13 @@ class TurnRunner {
     const sent = { messages: messages.length, historyChars: messages.reduce((n, m) => n + messageChars(m), 0), systemChars: system.length, tools: this.#opts.tools?.length ?? 0 };
     const round = startSpan("model round", sent);
     const firstToken = startSpan("time to first token");
+    const parts = new ReplyTiming();
     const usageBefore = { ...this.#usage };
     let error = "";
     try {
       for await (const { route, event } of streamWithFallback(this.#opts.routes, request, onFallback)) {
         this.#lastRoute = route;
+        if (parts.saw(event)) continue;
         if (event.type === "text-delta" || event.type === "reasoning-delta" || event.type === "tool-call" || event.type === "provider-tool-start") firstToken();
         await this.#onEvent(route, event, out);
       }
@@ -347,6 +377,7 @@ class TurnRunner {
       throw caught;
     } finally {
       firstToken();
+      parts.end();
       const route = this.#lastRoute;
       round({
         ...(route ? { provider: route.provider, model: route.model } : {}),
@@ -362,7 +393,7 @@ class TurnRunner {
     return out;
   }
 
-  async #onEvent(route: ModelRoute, event: StreamEvent, out: RoundOutput): Promise<void> {
+  async #onEvent(route: ModelRoute, event: Exclude<StreamEvent, TimingEvent>, out: RoundOutput): Promise<void> {
     switch (event.type) {
       case "text-delta":
         out.text += event.text;
@@ -431,7 +462,8 @@ class TurnRunner {
     const outcomes = await Promise.all(
       calls.map(async (call) => {
         this.#callbacks.onToolStart?.(call);
-        const end = startSpan(`tool ${call.name}`, { argsChars: JSON.stringify(call.arguments ?? {}).length });
+        const waiting = waitingOn(call.name, call.arguments);
+        const end = startSpan(`tool ${call.name}`, { argsChars: JSON.stringify(call.arguments ?? {}).length, ...(waiting ? { waitingOn: waiting } : {}) });
         const outcome = await runTool(this.#opts.executor, call, ctx, this.#opts.signal);
         end({ resultChars: outcome.content.length, isError: outcome.isError, ...failureAttrs(outcome.failure) });
         this.#callbacks.onToolEnd?.(call, outcome);

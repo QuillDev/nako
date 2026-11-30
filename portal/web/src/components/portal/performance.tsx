@@ -11,7 +11,7 @@ import { api } from "@/lib/api"
 type Phases = Record<string, number>
 type Turn = { id: number; session: string; title: string | null; source: string; at: number; ms: number; model: string | null; rounds: number; outcome: string; phases: Phases }
 type TurnPage = { turns: Turn[]; before: number | null }
-type Step = { round: number; phase: string; start: number; ms: number; tool?: string; failed?: boolean; error?: string }
+type Step = { round: number; phase: string; start: number; ms: number; tool?: string; waitingOn?: string; failed?: boolean; error?: string }
 type Timeline = { id: number; session: string; title: string | null; at: number; ms: number; model: string | null; rounds: number; outcome: string; error: string | null; steps: Step[] }
 
 // What the agent records, folded into the few parts worth telling apart at a glance.
@@ -19,9 +19,14 @@ const PARTS = [
   { label: "Waiting for an earlier turn", color: "#b08968", phases: ["waiting behind an earlier turn"] },
   { label: "Nako overhead", color: "#475569", phases: ["nako setup", "other"] },
   { label: "Starting the model", color: "#64748b", phases: ["starting the model"] },
-  { label: "Thinking before first token", color: "#8b5cf6", phases: ["model before its first token"] },
-  { label: "Writing", color: "#38bdf8", phases: ["model writing"] },
+  { label: "Waiting for the model to answer", color: "#a78bfa", phases: ["waiting for the model to answer"] },
+  // Turns timed before replies were split part by part only know this much.
+  { label: "Before first token", color: "#8b5cf6", phases: ["model before its first token"] },
+  { label: "Thinking", color: "#7c3aed", phases: ["model thinking"] },
+  { label: "Writing a tool call", color: "#0ea5e9", phases: ["model writing a tool call"] },
+  { label: "Writing", color: "#38bdf8", phases: ["model writing", "model writing text"] },
   { label: "Running tools", color: "#2dd4bf", phases: ["tools the model's own CLI ran", "tools nako ran"] },
+  { label: "Sleeping or polling", color: "#f59e0b", phases: ["sleeping or polling"] },
 ]
 const PART_OF = new Map(PARTS.flatMap(part => part.phases.map(phase => [phase, part.label] as const)))
 const COLOR = { domain: PARTS.map(part => part.label), range: PARTS.map(part => part.color) }
@@ -94,7 +99,7 @@ function TurnList({ session, onOpen }: { session?: string; onOpen: (id: number) 
       turn: String(turn.id), part: part.label, ms: part.phases.reduce((n, phase) => n + (turn.phases[phase] ?? 0), 0),
     })).filter(row => row.ms > 0))
     return defineChart({
-      marks: [barX(rows, { x: "ms", y: "turn", color: "part", layout: stack({ order: COLOR.domain }), radius: 3, maxThickness: 12 })],
+      marks: [barX(rows, { x: "ms", y: "turn", color: "part", layout: stack({ order: COLOR.domain }), radius: { end: 3, stack: "outer" }, maxThickness: 12 })],
       scales: {
         x: { scale: scaleLinear().domain([0, end]), axis: { line: false, ticks: { count: 4, format: duration } }, grid: true },
         y: { scale: () => scaleBand<string>().padding(0.35), axis: { line: false, ticks: { line: false, format: (id: string) => labels.get(id) ?? "" } } },
@@ -130,9 +135,9 @@ function TurnTimeline({ id, onBack }: { id: number; onBack: () => void }) {
   const definition = useMemo(() => {
     const rows = (turn?.steps ?? []).map((step, index) => ({
       key: index, row: step.round ? String(step.round) : "Queued", part: PART_OF.get(step.phase) ?? step.phase,
-      start: step.start, end: step.start + step.ms, ms: step.ms, tool: step.tool, failed: Boolean(step.failed), error: step.error,
+      start: step.start, end: step.start + step.ms, ms: step.ms, tool: step.tool, waitingOn: step.waitingOn, failed: Boolean(step.failed), error: step.error,
     }))
-    const base = { x1: "start", x2: "end", y: "row", color: "part", radius: 2 } as const
+    const base = { x1: "start", x2: "end", y: "row", color: "part" } as const
     return defineChart({
       marks: [
         rect(rows.filter(row => !row.failed), base),
@@ -146,7 +151,7 @@ function TurnTimeline({ id, onBack }: { id: number; onBack: () => void }) {
       theme: THEME,
       tooltip: {
         use: tooltip,
-        format: point => [point.datum.tool ?? point.datum.part, duration(point.datum.ms), point.datum.failed ? `failed${point.datum.error ? `: ${point.datum.error}` : ""}` : ""].filter(Boolean).join(" · "),
+        format: point => [point.datum.tool ?? point.datum.part, point.datum.waitingOn ? `waiting on ${point.datum.waitingOn}` : "", duration(point.datum.ms), point.datum.failed ? `failed${point.datum.error ? `: ${point.datum.error}` : ""}` : ""].filter(Boolean).join(" · "),
       },
     })
   }, [turn])

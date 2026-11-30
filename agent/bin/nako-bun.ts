@@ -528,6 +528,13 @@ function printTraceReport(report: TraceReport, days: number): void {
     ["SOURCE", "TASKS", "START TO END P50", "P90", "WORKING P50", "P90", "TURNS P90"],
     ...report.tasks.map((t) => [t.source, String(t.wall.count), ms(t.wall.p50), ms(t.wall.p90), ms(t.working.p50), ms(t.working.p90), String(t.turns.p90)]),
   ]);
+  if (report.waits.length) {
+    console.log("\nSLEEPING AND POLLING (tool calls that only waited)");
+    printTable([
+      ["WAITED ON", "CALLS", "TOTAL", "P50", "P90"],
+      ...report.waits.map((w) => [w.on, String(w.calls), `${(w.time.total / 60_000).toFixed(1)}m`, ms(w.time.p50), ms(w.time.p90)]),
+    ]);
+  }
   console.log("\nTOOL CALLS THAT FAILED (arguments = a badly formed call, exit = a command or script failed, upstream = an outside service, tool = the tool reported an error)");
   for (const t of report.tools.filter((tool) => tool.failed > 0)) {
     const kinds = Object.entries(t.kinds).toSorted((a, b) => b[1] - a[1]).map(([kind, n]) => `${kind} ${n}`).join(", ");

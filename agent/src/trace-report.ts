@@ -6,9 +6,15 @@ export const PHASES = [
   "waiting behind an earlier turn",
   "nako setup",
   "starting the model",
+  "waiting for the model to answer",
+  "model thinking",
+  "model writing a tool call",
+  "model writing text",
+  // Turns traced before replies were timed part by part only have these two.
   "model before its first token",
   "model writing",
   "tools the model's own CLI ran",
+  "sleeping or polling",
   "tools nako ran",
   "other",
 ] as const;
@@ -19,7 +25,9 @@ const MODEL_START = new Set(["claude pick account", "claude spawn", "claude star
 
 export type Spread = { count: number; p50: number; p90: number; total: number };
 export type ToolFailures = { tool: string; calls: number; failed: number; kinds: Record<string, number>; reasons: Array<{ reason: string; count: number }> };
+export type Waits = { on: string; calls: number; time: Spread };
 export type TraceReport = {
+  waits: Waits[];
   turns: number;
   turnTime: Spread;
   phases: Array<{ phase: Phase; total: number; share: number; perTurn: Spread }>;
@@ -61,27 +69,65 @@ function attrsOf(span: TurnSpanRow): Record<string, unknown> {
   return span.attrs ? (JSON.parse(span.attrs) as Record<string, unknown>) : {};
 }
 
+const BLOCKS: Record<string, Phase> = { "model thinking": "model thinking", "model tool call": "model writing a tool call", "model text": "model writing text" };
+
+type Piece = { phase: Phase; start: number; ms: number; tool?: string };
+
+function inside(round: TurnSpanRow, s: TurnSpanRow): boolean {
+  return s !== round && s.round === round.round && s.start_ms >= round.start_ms - 1 && s.start_ms < round.start_ms + round.duration_ms + 1;
+}
+
+/** One model round cut into its parts in order, plus the time no part accounts for. */
+function roundPieces(round: TurnSpanRow, spans: TurnSpanRow[]): { pieces: Piece[]; rest: number; restStart?: number } {
+  const own = spans.filter((s) => inside(round, s));
+  const total = (pick: (name: string) => boolean) => own.filter((s) => pick(s.name)).reduce((n, s) => n + s.duration_ms, 0);
+  const firstToken = Math.min(round.duration_ms, total((name) => name === "time to first token"));
+  const starting = Math.min(firstToken, total((name) => MODEL_START.has(name)));
+  const pieces: Piece[] = [{ phase: "starting the model", start: round.start_ms, ms: starting }];
+  const firstByte = own.find((s) => s.name === "model first byte");
+  if (!firstByte) {
+    pieces.push({ phase: "model before its first token", start: round.start_ms + starting, ms: firstToken - starting });
+    return { pieces, rest: round.duration_ms - firstToken, restStart: round.start_ms + firstToken };
+  }
+  pieces.push({ phase: "waiting for the model to answer", start: round.start_ms + starting, ms: Math.max(0, firstByte.duration_ms - starting) });
+  for (const s of own) {
+    const phase = BLOCKS[s.name];
+    const tool = attrsOf(s).tool;
+    if (phase) pieces.push({ phase, start: s.start_ms, ms: s.duration_ms, ...(typeof tool === "string" ? { tool } : {}) });
+  }
+  return { pieces, rest: Math.max(0, round.duration_ms - pieces.reduce((n, piece) => n + piece.ms, 0)) };
+}
+
+function waitOf(span: TurnSpanRow): string | undefined {
+  const on = attrsOf(span).waitingOn;
+  return typeof on === "string" ? on : undefined;
+}
+
 /** How one turn's time splits across the phases; they add up to the turn. */
 export function phasesOf(turn: TurnTraceRow, spans: TurnSpanRow[]): Record<Phase, number> {
+  const out = Object.fromEntries(PHASES.map((phase) => [phase, 0])) as Record<Phase, number>;
   const sum = (pick: (s: TurnSpanRow) => boolean) => spans.filter(pick).reduce((n, s) => n + s.duration_ms, 0);
+  out["waiting behind an earlier turn"] = sum((s) => s.name === "wait for earlier turn");
+  out["nako setup"] = sum((s) => SETUP.has(s.name));
   const tools = spans.filter((s) => s.name.startsWith("tool "));
-  const inProvider = tools.filter((s) => attrsOf(s).inProvider === true);
-  const rounds = sum((s) => s.name === "model round");
-  const firstToken = sum((s) => s.name === "time to first token");
-  const starting = Math.min(firstToken, sum((s) => MODEL_START.has(s.name)));
-  const providerTools = Math.min(rounds - firstToken, covered(inProvider));
-  const out: Record<Phase, number> = {
-    "waiting behind an earlier turn": sum((s) => s.name === "wait for earlier turn"),
-    "nako setup": sum((s) => SETUP.has(s.name)),
-    "starting the model": starting,
-    "model before its first token": firstToken - starting,
-    "model writing": rounds - firstToken - providerTools,
-    "tools the model's own CLI ran": providerTools,
-    "tools nako ran": covered(tools.filter((s) => attrsOf(s).inProvider !== true)),
-    other: 0,
-  };
+  for (const round of spans.filter((s) => s.name === "model round")) {
+    const { pieces, rest } = roundPieces(round, spans);
+    for (const piece of pieces) out[piece.phase] += piece.ms;
+    const provider = Math.min(rest, covered(tools.filter((s) => attrsOf(s).inProvider === true && inside(round, s))));
+    out["tools the model's own CLI ran"] += provider;
+    out["model writing"] += rest - provider;
+  }
+  const ours = tools.filter((s) => attrsOf(s).inProvider !== true);
+  out["sleeping or polling"] = covered(ours.filter((s) => waitOf(s)));
+  out["tools nako ran"] = Math.max(0, covered(ours) - out["sleeping or polling"]);
   out.other = Math.max(0, turn.duration_ms - Object.values(out).reduce((n, v) => n + v, 0));
   return out;
+}
+
+/** Calls that slept or polled, grouped by what they waited on. */
+function waitsOf(spans: TurnSpanRow[]): Waits[] {
+  const byKind = groupBy(spans.filter((s) => waitOf(s)), (s) => waitOf(s)!);
+  return [...byKind].map(([on, calls]) => ({ on, calls: calls.length, time: spread(calls.map((s) => s.duration_ms)) })).toSorted((x, y) => y.time.total - x.time.total);
 }
 
 function toolFailures(spans: TurnSpanRow[]): ToolFailures[] {
@@ -111,29 +157,28 @@ function toolFailures(spans: TurnSpanRow[]): ToolFailures[] {
 }
 
 /** One stretch of a turn on its timeline, in milliseconds from the turn's start. */
-export type TurnStep = { round: number; phase: Phase; start: number; ms: number; tool?: string; failed?: boolean; error?: string };
+export type TurnStep = { round: number; phase: Phase; start: number; ms: number; tool?: string; waitingOn?: string; failed?: boolean; error?: string };
 
-/** A turn as a timeline: each model round split into starting, thinking and writing, with every tool call on top. */
+function toolStep(s: TurnSpanRow): TurnStep {
+  const attrs = attrsOf(s);
+  const waiting = waitOf(s);
+  const phase: Phase = attrs.inProvider === true ? "tools the model's own CLI ran" : waiting ? "sleeping or polling" : "tools nako ran";
+  return {
+    round: s.round, phase, start: s.start_ms, ms: s.duration_ms, tool: s.name.slice(5), ...(waiting ? { waitingOn: waiting } : {}),
+    ...(attrs.isError === true ? { failed: true, ...(typeof attrs.error === "string" ? { error: attrs.error } : {}) } : {}),
+  };
+}
+
+/** A turn as a timeline: each model round split into its parts, with every tool call on top. */
 export function turnSteps(spans: TurnSpanRow[]): TurnStep[] {
   const steps: TurnStep[] = [];
-  const inRound = groupBy(spans, (s) => s.round);
   for (const s of spans) {
-    if (s.name === "wait for earlier turn" && s.duration_ms > 0) steps.push({ round: 0, phase: "waiting behind an earlier turn", start: s.start_ms, ms: s.duration_ms });
-    if (s.name === "model round") {
-      const own = inRound.get(s.round) ?? [];
-      const firstToken = own.find((o) => o.name === "time to first token" && o.start_ms >= s.start_ms)?.duration_ms ?? 0;
-      const starting = Math.min(firstToken, own.filter((o) => MODEL_START.has(o.name) && o.start_ms >= s.start_ms).reduce((n, o) => n + o.duration_ms, 0));
-      steps.push({ round: s.round, phase: "starting the model", start: s.start_ms, ms: starting });
-      steps.push({ round: s.round, phase: "model before its first token", start: s.start_ms + starting, ms: firstToken - starting });
-      steps.push({ round: s.round, phase: "model writing", start: s.start_ms + firstToken, ms: s.duration_ms - firstToken });
-    }
-    if (s.name.startsWith("tool ")) {
-      const attrs = attrsOf(s);
-      steps.push({
-        round: s.round, phase: attrs.inProvider === true ? "tools the model's own CLI ran" : "tools nako ran", start: s.start_ms, ms: s.duration_ms, tool: s.name.slice(5),
-        ...(attrs.isError === true ? { failed: true, ...(typeof attrs.error === "string" ? { error: attrs.error } : {}) } : {}),
-      });
-    }
+    if (s.name === "wait for earlier turn") steps.push({ round: 0, phase: "waiting behind an earlier turn", start: s.start_ms, ms: s.duration_ms });
+    if (s.name.startsWith("tool ")) steps.push(toolStep(s));
+    if (s.name !== "model round") continue;
+    const { pieces, rest, restStart } = roundPieces(s, spans);
+    for (const piece of pieces) steps.push({ round: s.round, ...piece });
+    if (restStart !== undefined) steps.push({ round: s.round, phase: "model writing", start: restStart, ms: rest });
   }
   return steps.filter((step) => step.ms > 0).toSorted((a, b) => a.start - b.start);
 }
@@ -192,6 +237,7 @@ export function buildTraceReport(turns: TurnTraceRow[], spans: TurnSpanRow[]): T
       }))
       .toSorted((a, b) => b.turn.count - a.turn.count),
     tools: toolFailures(spans),
+    waits: waitsOf(spans),
     tasks: tasksOf(turns),
   };
 }

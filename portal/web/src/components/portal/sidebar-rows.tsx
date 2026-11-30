@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef } from "react";
-import { ArrowUpIcon, ChevronDownIcon, FolderMinusIcon, MessageSquareIcon, PencilIcon, type LucideIcon } from "lucide-react";
+import { ArchiveIcon, ArrowUpIcon, ChevronDownIcon, FolderMinusIcon, MessageSquareIcon, PencilIcon, type LucideIcon } from "lucide-react";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { type ChatGroup, GROUP_COLORS, type GroupColor, type SessionRow, type Status } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -132,6 +132,7 @@ export type GroupActions = {
   rename: (group: ChatGroup) => void;
   recolor: (group: string, color: GroupColor) => void;
   ungroup: (group: string) => void;
+  archive: (group: string) => void;
   setLead: (group: string, session: string | null) => void;
 };
 
@@ -205,6 +206,10 @@ function GroupRowMenu({
       <ContextMenuItem onSelect={() => groupActions.ungroup(group.id)}>
         <FolderMinusIcon className="size-4 text-muted-foreground" />
         Ungroup
+      </ContextMenuItem>
+      <ContextMenuItem onSelect={() => groupActions.archive(group.id)}>
+        <ArchiveIcon className="size-4 text-muted-foreground" />
+        Archive group
       </ContextMenuItem>
     </ContextMenuContent>
   );

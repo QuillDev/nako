@@ -1,6 +1,6 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, resolve, win32 } from "node:path";
 
 export function expandPath(path: string, cwd: string): string {
   const p = path.trim();
@@ -35,6 +35,28 @@ export function headTail(text: string, limit: number, footer = ""): { text: stri
 
 export function which(cmd: string): string | null {
   return Bun.which(cmd);
+}
+
+/**
+ * The bash that runs shell commands. On Windows, `bash` on PATH is WSL's launcher, which fails
+ * when the default distro has no bash (Docker Desktop's), so Git for Windows' bash runs them there.
+ */
+export function bashPath(
+  platform: string = process.platform,
+  env: Record<string, string | undefined> = process.env,
+  exists: (path: string) => boolean = existsSync,
+  find: (cmd: string) => string | null = which,
+): string {
+  if (platform !== "win32") return "bash";
+  const git = find("git");
+  const candidates = [
+    git && win32.join(win32.dirname(win32.dirname(git)), "bin", "bash.exe"),
+    env.ProgramFiles && win32.join(env.ProgramFiles, "Git", "bin", "bash.exe"),
+    env.LOCALAPPDATA && win32.join(env.LOCALAPPDATA, "Programs", "Git", "bin", "bash.exe"),
+  ];
+  const bash = candidates.find((path): path is string => Boolean(path) && exists(path as string));
+  if (!bash) throw new Error("Shell commands on Windows need Git for Windows (winget install Git.Git), then a Nako restart");
+  return bash;
 }
 
 export type RunResult = { stdout: string; stderr: string; exitCode: number };

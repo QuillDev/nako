@@ -425,6 +425,8 @@ function CopyReply({ text }: { text: string }) {
 function ReadAloud({ text }: { text: string }) {
   const [state, setState] = useState<"idle" | "loading" | "playing" | "paused">("idle")
   const [failed, setFailed] = useState("")
+  const [at, setAt] = useState(0)
+  const [length, setLength] = useState(0)
   const audio = useRef<HTMLAudioElement | null>(null)
   useEffect(() => () => { audio.current?.pause() }, [])
   const click = async () => {
@@ -440,7 +442,9 @@ function ReadAloud({ text }: { text: string }) {
       const player = new Audio(await speak(text))
       player.addEventListener("play", () => setState("playing"))
       player.addEventListener("pause", () => setState("paused"))
-      player.addEventListener("ended", () => { player.currentTime = 0; setState("idle") })
+      player.addEventListener("ended", () => setState("paused"))
+      player.addEventListener("timeupdate", () => setAt(player.currentTime))
+      player.addEventListener("loadedmetadata", () => setLength(player.duration))
       audio.current = player
       await player.play()
     } catch (e) {
@@ -454,6 +458,22 @@ function ReadAloud({ text }: { text: string }) {
     <button type="button" className="copy-reply rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline focus-visible:outline-ring" aria-label={label} onClick={() => void click()}>
       {state === "loading" ? <LoaderCircleIcon className="size-3.5 animate-spin" /> : state === "playing" ? <PauseIcon className="size-3.5" /> : <Volume2Icon className="size-3.5" />}
     </button>
+    {length > 0 && (
+      <input
+        aria-label="Seek"
+        className="h-1 w-32 cursor-pointer accent-primary sm:w-48"
+        max={length}
+        min={0}
+        onChange={e => {
+          if (!audio.current) return
+          audio.current.currentTime = Number(e.target.value)
+          setAt(audio.current.currentTime)
+        }}
+        step={0.1}
+        type="range"
+        value={at}
+      />
+    )}
     {failed && <span role="status" className="text-xs text-muted-foreground">{failed}</span>}
   </>
 }

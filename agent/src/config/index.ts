@@ -58,9 +58,7 @@ export const AppConfigSchema = z
       .optional(),
     memory: z
       .object({
-        memory_enabled: z.boolean().optional(),
         user_profile_enabled: z.boolean().optional(),
-        memory_char_limit: z.number().optional(),
         user_char_limit: z.number().optional(),
       })
       .passthrough()

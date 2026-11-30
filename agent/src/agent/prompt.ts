@@ -9,7 +9,6 @@ export type BuildSystemPromptOptions = {
   skills?: SkillsStore;
   /** Defaults to SOUL.md in the profile home. */
   soul?: string;
-  memoryEnabled?: boolean;
   userProfileEnabled?: boolean;
   /** Appended verbatim after everything else (platform hints, caller additions). */
   extra?: string;
@@ -49,13 +48,9 @@ export function buildSystemPrompt(opts: BuildSystemPromptOptions): string {
   const soul = opts.soul ?? loadSoulPrompt(opts.profileHome);
   if (soul) sections.push(soul);
 
-  if (opts.memory && opts.memoryEnabled !== false) {
-    const rendered = opts.memory.render("memory");
-    if (rendered.text) sections.push(memoryBlock("MEMORY (your personal notes)", rendered));
-  }
   if (opts.memory && opts.userProfileEnabled !== false) {
-    const rendered = opts.memory.render("user");
-    if (rendered.text) sections.push(memoryBlock("USER PROFILE (who the user is)", rendered));
+    const rendered = opts.memory.render();
+    if (rendered.text) sections.push(memoryBlock("USER PROFILE (who the user is and their standing rules)", rendered));
   }
   if (opts.skills) {
     const index = skillsIndex(opts.skills);

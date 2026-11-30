@@ -5,7 +5,7 @@ import { z } from "zod";
 import { type AppConfig, type McpServerConfig, loadProfileConfig, loadProfileEnv, slackSettings } from "../config/index.ts";
 import { McpManager, type McpServerStatus } from "../mcp/manager.ts";
 import { McpTokenStore } from "../mcp/oauth.ts";
-import { McpSignIns } from "../mcp/signin.ts";
+import { type McpSignInSnapshot, McpSignIns } from "../mcp/signin.ts";
 import { MemoryStore } from "../memory/store.ts";
 import { accountSettings, claudeInfo } from "../providers/accounts.ts";
 import { ProviderSignIns } from "../providers/signin.ts";
@@ -185,6 +185,7 @@ const TOOLSET_BY_TOOL: Record<string, string> = {
   secret_request: "secrets",
   secret_share: "secrets",
   send_message: "messaging",
+  mcp_signin: "connections",
   group_list: "groups",
   group_overview: "groups",
   group_create: "groups",
@@ -407,6 +408,11 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       portalDir: this.#options.portalDir,
       portalApiCall: this.#options.portalApiCall,
       onSendMessage: this.#options.onSendMessage,
+      mcpSignIn: {
+        // A pasted link finishes the sign-in, so a loopback address works for any server.
+        start: (p, server) => this.mcpStartSignin(p, server, "http://127.0.0.1:8765/mcp/oauth/callback") as Promise<McpSignInSnapshot>,
+        finish: (server, code, state, error, iss) => this.mcpOauthCallback(server, code, state, error, iss),
+      },
       runCronJob: this.#options.runCronJob,
       onProcessExit: this.#options.onProcessExit,
       onSecretRequest: async (req) => {

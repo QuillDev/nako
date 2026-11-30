@@ -4,6 +4,7 @@
 import type { ComponentProps } from "react"
 import { loadedMarkdown } from "@/lib/markdown"
 import { CHAT_HREF, useChatTitle } from "@/lib/session-refs"
+import { PrChip, prOf } from "./pr-chip"
 
 type LinkProps = ComponentProps<"a"> & { node?: unknown }
 
@@ -27,6 +28,10 @@ function chatOf(href: string | undefined) {
 export function MarkdownLink(props: LinkProps) {
   const session = chatOf(props.href)
   if (session) return <ChatLink session={session}>{props.children}</ChatLink>
+  // A PR link written as its address or number becomes a chip; one with its own words keeps them.
+  const pr = prOf(props.href)
+  const text = typeof props.children === "string" ? props.children.trim() : ""
+  if (pr && (text === props.href || /^(?:[\w.-]+\/[\w.-]+)?#\d+$/.test(text))) return <PrChip number={pr.number} repo={pr.repo} />
   // Streamdown is loaded by the time it renders a link.
   const Default = loadedMarkdown()!.defaultComponents.a as (props: LinkProps) => React.ReactNode
   return <Default {...props} />

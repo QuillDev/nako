@@ -17,6 +17,7 @@ import { speak, type SpokenWord, useVoice, voiceReady, wordRanges } from "@/lib/
 import { CHAT_HREF, linkSessionRefs, MENTION, shortId, useChatTitle, useGroupRef } from "@/lib/session-refs"
 import { GROUP_HEX } from "./groups"
 import { Chip } from "@/components/ui/chip"
+import { PR_URL, PrChip } from "./pr-chip"
 import type { GroupColor } from "@/lib/types"
 import { dayLabel, dayOf, fullTime, timeOf } from "@/lib/times"
 import type { HistoryMessage, Live, MessageDelivery, Sender } from "@/lib/types"
@@ -407,13 +408,16 @@ const User = memo(function User({
   )
 })
 
-// What you typed, with each `@` tag drawn as the chat or group it points at.
+// What you typed, with each `@` tag drawn as the chat or group it points at and each PR address as its chip.
 function Mentions({ text }: { text: string }) {
   const parts: ReactNode[] = []
   let last = 0
-  for (const m of text.matchAll(MENTION)) {
+  const found = [...text.matchAll(MENTION), ...text.matchAll(PR_URL)].sort((a, b) => a.index - b.index)
+  for (const m of found) {
+    if (m.index < last) continue
     parts.push(text.slice(last, m.index))
-    parts.push(m[1] === "group" ? <GroupMention id={m[2]} key={m.index} /> : <ChatMention key={m.index} session={m[2]} />)
+    if (m[0].startsWith("@")) parts.push(m[1] === "group" ? <GroupMention id={m[2]} key={m.index} /> : <ChatMention key={m.index} session={m[2]} />)
+    else parts.push(<PrChip key={m.index} number={Number(m[2])} repo={m[1]} />)
     last = m.index + m[0].length
   }
   if (!parts.length) return text

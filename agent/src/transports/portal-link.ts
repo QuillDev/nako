@@ -17,7 +17,7 @@ import type { MessageRow, SessionRow } from "../db/schemas.ts";
 import type { GatewayState } from "../gateway/handover.ts";
 import type { InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
 import { startTally } from "../trace.ts";
-import { groupBy, phasesOf, turnSteps } from "../trace-report.ts";
+import { groupBy, phasesOf, timedTurns, turnSteps } from "../trace-report.ts";
 
 import { LinkConnectionError, Peer, ValueError } from "./portal-peer.ts";
 export { CALL_TIMEOUT_MS, LinkConnectionError, Peer, ValueError } from "./portal-peer.ts";
@@ -463,14 +463,15 @@ export class PortalLink {
       agent_errors: async (before?: number, includeShell?: boolean) => store.agentErrors(rt.profile, before ?? null, includeShell ?? true),
       // Recent turns of one chat, or of the whole profile, each with where its time went.
       turn_timings: async (session?: string | null, before?: number | null) => {
-        const turns = await store.listTraces({ profile: rt.profile, sessionId: session || undefined, before: before ?? undefined, limit: TIMINGS_PAGE });
+        const page = await store.listTraces({ profile: rt.profile, sessionId: session || undefined, before: before ?? undefined, limit: TIMINGS_PAGE });
+        const turns = timedTurns(page);
         const spans = groupBy(await store.traceSpans(turns.map((t) => t.id)), (s) => s.turn_id);
         const ids = [...new Set(turns.map((t) => t.session_id))];
         const titles = new Map((ids.length ? await db.selectFrom("sessions").select(["id", "title"]).where("id", "in", ids).execute() : []).map((r) => [r.id, r.title]));
         return {
           turns: turns.map((t) => ({ id: t.id, session: t.session_id, title: titles.get(t.session_id) ?? null, source: t.source, at: t.started_at, ms: t.duration_ms,
             model: t.model, rounds: t.rounds, outcome: t.outcome, phases: phasesOf(t, spans.get(t.id) ?? []) })),
-          before: turns.length === TIMINGS_PAGE ? turns.at(-1)!.started_at : null,
+          before: page.length === TIMINGS_PAGE ? page.at(-1)!.started_at : null,
         };
       },
       turn_timeline: async (id: number) => {

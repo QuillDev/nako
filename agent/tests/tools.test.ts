@@ -12,6 +12,7 @@ import { fitAnthropicImages } from "../src/providers/anthropic.ts";
 import type { ToolContext } from "../src/providers/types.ts";
 import { SkillsStore } from "../src/skills/store.ts";
 import { nextCronRun } from "../src/tools/cron.ts";
+import { createImageGenTools } from "../src/tools/image_gen.ts";
 import { createBuiltinTools, defineTool, ToolRegistry } from "../src/tools/index.ts";
 import { which } from "../src/tools/shared.ts";
 import type { ProcessExit } from "../src/tools/terminal.ts";
@@ -163,6 +164,22 @@ describe("terminal", () => {
     expect(exits[0]).toMatchObject({ sessionId: "s1", profile: "default" });
     expect(exits[0]!.text).toContain(`${ran.session_id} exited with code 3`);
     expect(exits[0]!.text).toContain("built [REDACTED:API_TOKEN]");
+  });
+
+  test("a command asked to run longer than a foreground call may is started in the background and reports when it ends", async () => {
+    const { call, exits } = setup();
+    const started = await call("terminal", { command: "echo long job done", timeout: 3600 });
+    expect(started).toMatchObject({ status: "running", command: "echo long job done" });
+    expect(started.note).toContain("runs in the background");
+    for (let i = 0; i < 100 && exits.length === 0; i++) await Bun.sleep(20);
+    expect(exits).toHaveLength(1);
+    expect(exits[0]!.text).toContain(`${started.session_id} exited with code 0`);
+    expect(exits[0]!.text).toContain("long job done");
+    // A wait asked for past the limit is accepted and still returns as soon as the job is done.
+    const waited = await call("process_manage", { action: "wait", session_id: started.session_id, timeout: 3600 });
+    expect(waited).toMatchObject({ status: "exited", exit_code: 0, timed_out: false });
+    // An ordinary command still runs in the foreground.
+    expect(await call("terminal", { command: "echo quick", timeout: 600 })).toMatchObject({ exit_code: 0, output: "quick\n" });
   });
 
   test("background processes take input, report output, and get killed", async () => {
@@ -462,5 +479,46 @@ describe("image size limits", () => {
     expect(userImg?.type).toBe("image");
     if (userImg?.type === "image") expect(userImg.base64.length).toBeLessThanOrEqual(MAX_IMAGE_BASE64_BYTES);
     expect(fitted[1]?.content).toEqual([{ type: "text", text: "[Image omitted: exceeded 5MB API limit]" }]);
+  });
+});
+
+describe("image_generate", () => {
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
+  function imageTool(env: Record<string, string>, config: Record<string, unknown> = {}) {
+    const home = tempDir();
+    const asked: Array<{ host: string; model: string }> = [];
+    const fetch = async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+      asked.push({ host: url.host, model: body.model ?? url.pathname.split("/").at(-1)!.split(":")[0]! });
+      if (url.host === "openrouter.ai") return Response.json({ choices: [{ message: { images: [{ image_url: { url: `data:image/png;base64,${png.toString("base64")}` } }] } }] });
+      if (url.host === "api.openai.com") return Response.json({ data: [{ b64_json: png.toString("base64") }] });
+      return Response.json({ candidates: [{ content: { parts: [{ inlineData: { data: png.toString("base64") } }] } }] });
+    };
+    const [tool] = createImageGenTools({ profileHome: home, env, config, fetch });
+    const ctx: ToolContext = { sessionId: "s1", profileName: "default", profileHome: home, cwd: home };
+    const run = async (args: Record<string, unknown>) => (await tool!.execute(tool!.parameters.parse({ prompt: "a red square", ...args }), ctx)) as Any;
+    return { run, asked };
+  }
+
+  test("uses a provider that has a key when the asked-for or configured one has none", async () => {
+    // Only OpenRouter has a key, and the config names a chat provider this tool doesn't know.
+    const only = imageTool({ OPENROUTER_API_KEY: "or-key" }, { provider: "openai-codex", model: "codex-image" });
+    const plain = await only.run({});
+    expect(plain).toMatchObject({ provider: "openrouter", model: "google/gemini-2.5-flash-image" });
+    expect(plain.note).toBeUndefined();
+    expect(readFileSync(plain.path).equals(png)).toBe(true);
+
+    // Asking for OpenAI with its own model still gets an image, from OpenRouter's default model, and says so.
+    const asked = await only.run({ provider: "openai", model: "gpt-image-1" });
+    expect(asked).toMatchObject({ provider: "openrouter", model: "google/gemini-2.5-flash-image", note: "openai has no API key here, so openrouter made this image" });
+    expect(only.asked).toEqual([{ host: "openrouter.ai", model: "google/gemini-2.5-flash-image" }, { host: "openrouter.ai", model: "google/gemini-2.5-flash-image" }]);
+
+    // With both keys the asked-for provider and model are used as given.
+    const both = imageTool({ OPENROUTER_API_KEY: "or-key", OPENAI_API_KEY: "oa-key" });
+    expect(await both.run({ provider: "openai", model: "gpt-image-9" })).toMatchObject({ provider: "openai", model: "gpt-image-9" });
+    expect(both.asked).toEqual([{ host: "api.openai.com", model: "gpt-image-9" }]);
+
+    expect((await imageTool({}).run({ provider: "gemini" })).error).toContain("No image provider configured");
   });
 });

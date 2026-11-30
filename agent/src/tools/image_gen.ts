@@ -16,6 +16,12 @@ export type ImageGenDeps = {
   fetch?: Fetch;
 };
 
+const PROVIDERS = ["openai", "gemini", "openrouter"] as const;
+
+function known(value: unknown): value is Provider {
+  return PROVIDERS.includes(value as Provider);
+}
+
 const DEFAULT_MODELS: Record<Provider, string> = {
   openai: "gpt-image-1",
   gemini: "gemini-2.5-flash-image",
@@ -89,6 +95,29 @@ function slug(text: string): string {
   return text.toLowerCase().replaceAll(/[^a-z0-9]+/g, "-").replaceAll(/^-|-$/g, "").slice(0, 40) || "image";
 }
 
+type Pick = { provider: Provider; key: string; model: string; insteadOf?: Provider };
+
+/** The asked-for provider when it has a key here, otherwise one that does. */
+function pickProvider(deps: ImageGenDeps, args: { provider?: Provider; model?: string }): Pick | null {
+  const env = deps.env ?? process.env;
+  const cfg = deps.config ?? {};
+  const keys: Record<Provider, string | undefined> = {
+    openai: env.OPENAI_API_KEY,
+    gemini: env.GEMINI_API_KEY ?? env.GOOGLE_API_KEY,
+    openrouter: env.OPENROUTER_API_KEY,
+  };
+  // A configured name this tool doesn't know (a chat provider, say) is no preference at all.
+  const configured = known(cfg.provider) ? cfg.provider : undefined;
+  const wanted = args.provider ?? configured;
+  const provider = wanted && keys[wanted] ? wanted : PROVIDERS.find((p) => keys[p]);
+  const key = provider && keys[provider];
+  if (!provider || !key) return null;
+  const fellBack = wanted !== undefined && provider !== wanted;
+  // A model named for the provider that was asked for means nothing to another one.
+  const model = (fellBack ? undefined : args.model) ?? (provider === configured && typeof cfg.model === "string" ? cfg.model : DEFAULT_MODELS[provider]);
+  return { provider, key, model, ...(fellBack ? { insteadOf: wanted } : {}) };
+}
+
 export function createImageGenTools(deps: ImageGenDeps): RegisteredTool[] {
   const f: Fetch = deps.fetch ?? ((input, init) => fetch(input, init));
   return [
@@ -105,19 +134,9 @@ export function createImageGenTools(deps: ImageGenDeps): RegisteredTool[] {
         output_path: z.string().optional(),
       }),
       execute: async (args, ctx) => {
-        const env = deps.env ?? process.env;
-        const cfg = deps.config ?? {};
-        const keys: Record<Provider, string | undefined> = {
-          openai: env.OPENAI_API_KEY,
-          gemini: env.GEMINI_API_KEY ?? env.GOOGLE_API_KEY,
-          openrouter: env.OPENROUTER_API_KEY,
-        };
-        const configured = typeof cfg.provider === "string" ? (cfg.provider as Provider) : undefined;
-        const provider = args.provider ?? configured ?? (["openai", "gemini", "openrouter"] as const).find((p) => keys[p]);
-        if (!provider) return { error: "No image provider configured: set OPENAI_API_KEY, GEMINI_API_KEY or OPENROUTER_API_KEY" };
-        const key = keys[provider];
-        if (!key) return { error: `No API key for ${provider}` };
-        const model = args.model ?? (provider === configured && typeof cfg.model === "string" ? cfg.model : DEFAULT_MODELS[provider]);
+        const pick = pickProvider(deps, args);
+        if (!pick) return { error: "No image provider configured: set OPENAI_API_KEY, GEMINI_API_KEY or OPENROUTER_API_KEY" };
+        const { provider, key, model, insteadOf } = pick;
         const refs: Reference[] = [];
         for (const ref of args.reference_images) {
           const path = expandPath(ref, ctx.cwd);
@@ -136,7 +155,10 @@ export function createImageGenTools(deps: ImageGenDeps): RegisteredTool[] {
           : join(deps.profileHome, "images", `${new Date().toISOString().replaceAll(/[:.]/g, "-")}-${slug(args.prompt)}.png`);
         mkdirSync(join(out, ".."), { recursive: true });
         writeFileSync(out, png);
-        return { path: out, provider, model, bytes: png.length, mime_type: sniffImageType(png) ?? "application/octet-stream" };
+        return {
+          path: out, provider, model, bytes: png.length, mime_type: sniffImageType(png) ?? "application/octet-stream",
+          ...(insteadOf ? { note: `${insteadOf} has no API key here, so ${provider} made this image` } : {}),
+        };
       },
     }),
   ];

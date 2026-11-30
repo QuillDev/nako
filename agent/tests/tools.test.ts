@@ -6,11 +6,17 @@ import { join } from "node:path";
 import { z } from "zod";
 import { openDatabase } from "../src/db/database.ts";
 import { SessionStore } from "../src/db/sessions.ts";
+import { hydrateUserImages } from "../src/agent/compaction.ts";
 import { MemoryStore } from "../src/memory/store.ts";
+import { fitAnthropicImages } from "../src/providers/anthropic.ts";
 import type { ToolContext } from "../src/providers/types.ts";
 import { SkillsStore } from "../src/skills/store.ts";
 import { nextCronRun } from "../src/tools/cron.ts";
+import { createImageGenTools } from "../src/tools/image_gen.ts";
 import { createBuiltinTools, defineTool, ToolRegistry } from "../src/tools/index.ts";
+import { which } from "../src/tools/shared.ts";
+import type { ProcessExit } from "../src/tools/terminal.ts";
+import { createVisionTools, MAX_IMAGE_BASE64_BYTES, sniffImageType } from "../src/tools/vision.ts";
 import { SecretsVault } from "../src/vault/vault.ts";
 
 const cleanups: Array<() => unknown> = [];
@@ -32,14 +38,15 @@ function setup(options: { sessionId?: string } = {}) {
   const work = join(home, "work");
   mkdirSync(work);
   const vault = new SecretsVault(home);
-  const built = createBuiltinTools({ profileHome: home, vault, memory: new MemoryStore(home, { memory: 120 }), skills: new SkillsStore(home) });
+  const exits: ProcessExit[] = [];
+  const built = createBuiltinTools({ profileHome: home, vault, memory: new MemoryStore(home, 120), skills: new SkillsStore(home), onProcessExit: (exit) => exits.push(exit) });
   cleanups.push(() => {
     built.shutdown();
     vault.close();
   });
   const ctx: ToolContext = { sessionId: options.sessionId ?? "s1", profileName: "default", profileHome: home, cwd: work };
   const call = async (name: string, args: unknown, c: ToolContext = ctx) => (await built.registry.call(name, args, c)) as Any;
-  return { home, work, vault, registry: built.registry, ctx, call };
+  return { home, work, vault, registry: built.registry, ctx, call, exits };
 }
 
 describe("files", () => {
@@ -143,6 +150,38 @@ describe("terminal", () => {
     expect(readFileSync(big.output_file, "utf8").split("\n")[14_999]).toBe("15000");
   });
 
+  test("a background process started with notify tells its chat when it ends, unless the chat killed it", async () => {
+    const { vault, call, exits } = setup();
+    vault.put("API_TOKEN", "sk-live-1234567890");
+    const ran = await call("terminal", { command: "echo built sk-live-1234567890; exit 3", background: true, notify: true });
+    const quiet = await call("terminal", { command: "echo unwatched", background: true });
+    const killed = await call("terminal", { command: "sleep 30", background: true, notify: true });
+    await call("process_manage", { action: "kill", session_id: killed.session_id });
+    await call("process_manage", { action: "wait", session_id: quiet.session_id, timeout: 10 });
+    for (let i = 0; i < 100 && exits.length === 0; i++) await Bun.sleep(20);
+    await Bun.sleep(50);
+    expect(exits).toHaveLength(1);
+    expect(exits[0]).toMatchObject({ sessionId: "s1", profile: "default" });
+    expect(exits[0]!.text).toContain(`${ran.session_id} exited with code 3`);
+    expect(exits[0]!.text).toContain("built [REDACTED:API_TOKEN]");
+  });
+
+  test("a command asked to run longer than a foreground call may is started in the background and reports when it ends", async () => {
+    const { call, exits } = setup();
+    const started = await call("terminal", { command: "echo long job done", timeout: 3600 });
+    expect(started).toMatchObject({ status: "running", command: "echo long job done" });
+    expect(started.note).toContain("runs in the background");
+    for (let i = 0; i < 100 && exits.length === 0; i++) await Bun.sleep(20);
+    expect(exits).toHaveLength(1);
+    expect(exits[0]!.text).toContain(`${started.session_id} exited with code 0`);
+    expect(exits[0]!.text).toContain("long job done");
+    // A wait asked for past the limit is accepted and still returns as soon as the job is done.
+    const waited = await call("process_manage", { action: "wait", session_id: started.session_id, timeout: 3600 });
+    expect(waited).toMatchObject({ status: "exited", exit_code: 0, timed_out: false });
+    // An ordinary command still runs in the foreground.
+    expect(await call("terminal", { command: "echo quick", timeout: 600 })).toMatchObject({ exit_code: 0, output: "quick\n" });
+  });
+
   test("background processes take input, report output, and get killed", async () => {
     const { call } = setup();
     const started = await call("terminal", { command: "while read line; do echo \"got $line\"; done", background: true });
@@ -185,15 +224,15 @@ describe("terminal", () => {
 describe("memory, skills, sessions, todo, cron", () => {
   test("memory batches apply atomically against the char limit", async () => {
     const { home, call } = setup();
-    expect(await call("memory", { target: "memory", operations: [{ action: "add", content: "uses bun" }, { action: "add", content: "UTC host" }] })).toMatchObject({
+    expect(await call("memory", { operations: [{ action: "add", content: "uses bun" }, { action: "add", content: "UTC host" }] })).toMatchObject({
       success: true,
       entries: 2,
     });
-    const tooBig = await call("memory", { target: "memory", operations: [{ action: "remove", old_text: "UTC" }, { action: "add", content: "x".repeat(200) }] });
+    const tooBig = await call("memory", { operations: [{ action: "remove", old_text: "UTC" }, { action: "add", content: "x".repeat(200) }] });
     expect(tooBig.error).toContain("exceed");
-    expect(new MemoryStore(home).readEntries("memory")).toEqual(["uses bun", "UTC host"]);
-    await call("memory", { target: "memory", operations: [{ action: "patch", old_text: "uses bun", content: "uses bun 1.4" }] });
-    expect(new MemoryStore(home).readEntries("memory")).toEqual(["uses bun 1.4", "UTC host"]);
+    expect(new MemoryStore(home).readEntries()).toEqual(["uses bun", "UTC host"]);
+    await call("memory", { operations: [{ action: "patch", old_text: "uses bun", content: "uses bun 1.4" }] });
+    expect(new MemoryStore(home).readEntries()).toEqual(["uses bun 1.4", "UTC host"]);
   });
 
   test("skill_manage creates and edits skills, and rolls back a failing batch", async () => {
@@ -339,6 +378,49 @@ describe("deferred tools", () => {
     ] }, c)) as Any;
     expect(results.results[0]).toEqual({ sent: "dev:hi:false" });
     expect(results.results[1].error).toContain("Invalid arguments for slack_send");
+
+    registry.register(defineTool({
+      name: "mcp__sentry__search_issues",
+      description: "Search Sentry issues",
+      deferred: true,
+      parameters: z.record(z.string(), z.unknown()),
+      jsonSchema: {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          limit: { type: "number" },
+          includeExplanation: { type: "boolean" },
+          arguments: { type: "object" },
+          tags: { type: "array" },
+        },
+      },
+      execute: async (args) => args,
+    }));
+    const coerced = await registry.call("mcp__sentry__search_issues", {
+      query: "50",
+      limit: "50",
+      includeExplanation: "true",
+      arguments: '{"org":"fragile"}',
+      tags: '["api"]',
+    }, c);
+    expect(coerced).toEqual({ query: "50", limit: 50, includeExplanation: true, arguments: { org: "fragile" }, tags: ["api"] });
+  });
+
+  test("tool_search finds tools when some query words are missing and ranks full matches first", async () => {
+    const registry = new ToolRegistry();
+    const deferred = (name: string, description: string) =>
+      registry.register(defineTool({ name, description, deferred: true, parameters: z.object({}), execute: async () => null }));
+    deferred("secret_request", "Ask the user to store a secret in the vault through a secure card.");
+    deferred("user_input", "Ask a question and wait for the answer. Not for secrets.");
+    deferred("calendar_list", "List calendars");
+    const c = { sessionId: "s", profileName: "default", profileHome: tmpdir(), cwd: tmpdir() };
+
+    const search = (await registry.call("tool_search", { queries: ["vault secret prompt", "secret answer", "github"] }, c)) as Any;
+    expect(search.results.map((r: Any) => r.tools.map((t: Any) => t.name))).toEqual([
+      ["secret_request", "user_input"],
+      ["user_input", "secret_request"],
+      [],
+    ]);
   });
 });
 
@@ -359,5 +441,84 @@ describe("secrets", () => {
     expect(await registry.call("secret_request", { name: "OPENAI_KEY", note: "for images" }, c)).toMatchObject({ requested: true, status: "pending" });
     expect(requests).toEqual([{ sessionId: "s9", name: "OPENAI_KEY", note: "for images", reason: "" }]);
     expect(existsSync(join(home, "agent-secrets/vault.db"))).toBe(true);
+  });
+});
+
+describe("image size limits", () => {
+  test.if(Boolean(which("magick")))("vision_analyze, attachment hydration, and Anthropic history replay keep images under 5MB base64", async () => {
+    const dir = tempDir("nako-img-limit-");
+    const imgPath = join(dir, "dense.png");
+    // 1250x1250 8-bit random-noise PNG stays under MAX_SIDE (2000) and 10MB raw while exceeding 5MB base64.
+    const gen = Bun.spawnSync(["magick", "-size", "1250x1250", "-depth", "8", "xc:", "+noise", "Random", imgPath]);
+    expect(gen.exitCode).toBe(0);
+    const raw = readFileSync(imgPath);
+    const rawBase64 = raw.toString("base64");
+    expect(rawBase64.length).toBeGreaterThan(5_000_000);
+
+    const vision = createVisionTools()[0]!;
+    const ctx: ToolContext = { sessionId: "s10", profileName: "default", profileHome: dir, cwd: dir };
+    const visionOut = (await vision.execute({ image_url: imgPath, question: "check" }, ctx)) as Any;
+    const visionImg = visionOut.content.find((p: Any) => p.type === "image");
+    expect(visionImg.base64.length).toBeLessThanOrEqual(MAX_IMAGE_BASE64_BYTES);
+    expect(sniffImageType(Buffer.from(visionImg.base64, "base64"))).toBe(visionImg.mimeType);
+
+    const hydrated = hydrateUserImages(`see [Image attached at: ${imgPath}]`, dir);
+    expect(Array.isArray(hydrated)).toBe(true);
+    const hydratedImg = Array.isArray(hydrated) ? hydrated.find((p) => p.type === "image") : undefined;
+    expect(hydratedImg?.type).toBe("image");
+    if (hydratedImg?.type === "image") {
+      expect(hydratedImg.base64.length).toBeLessThanOrEqual(MAX_IMAGE_BASE64_BYTES);
+      expect(sniffImageType(Buffer.from(hydratedImg.base64, "base64"))).toBe(hydratedImg.mimeType);
+    }
+
+    const fitted = await fitAnthropicImages([
+      { role: "user", content: [{ type: "image", mimeType: "image/png", base64: rawBase64 }] },
+      { role: "tool", toolCallId: "t1", content: [{ type: "image", mimeType: "image/png", base64: "A".repeat(MAX_IMAGE_BASE64_BYTES + 4) }] },
+    ]);
+    const userImg = Array.isArray(fitted[0]?.content) ? fitted[0].content[0] : undefined;
+    expect(userImg?.type).toBe("image");
+    if (userImg?.type === "image") expect(userImg.base64.length).toBeLessThanOrEqual(MAX_IMAGE_BASE64_BYTES);
+    expect(fitted[1]?.content).toEqual([{ type: "text", text: "[Image omitted: exceeded 5MB API limit]" }]);
+  });
+});
+
+describe("image_generate", () => {
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
+  function imageTool(env: Record<string, string>, config: Record<string, unknown> = {}) {
+    const home = tempDir();
+    const asked: Array<{ host: string; model: string }> = [];
+    const fetch = async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+      asked.push({ host: url.host, model: body.model ?? url.pathname.split("/").at(-1)!.split(":")[0]! });
+      if (url.host === "openrouter.ai") return Response.json({ choices: [{ message: { images: [{ image_url: { url: `data:image/png;base64,${png.toString("base64")}` } }] } }] });
+      if (url.host === "api.openai.com") return Response.json({ data: [{ b64_json: png.toString("base64") }] });
+      return Response.json({ candidates: [{ content: { parts: [{ inlineData: { data: png.toString("base64") } }] } }] });
+    };
+    const [tool] = createImageGenTools({ profileHome: home, env, config, fetch });
+    const ctx: ToolContext = { sessionId: "s1", profileName: "default", profileHome: home, cwd: home };
+    const run = async (args: Record<string, unknown>) => (await tool!.execute(tool!.parameters.parse({ prompt: "a red square", ...args }), ctx)) as Any;
+    return { run, asked };
+  }
+
+  test("uses a provider that has a key when the asked-for or configured one has none", async () => {
+    // Only OpenRouter has a key, and the config names a chat provider this tool doesn't know.
+    const only = imageTool({ OPENROUTER_API_KEY: "or-key" }, { provider: "openai-codex", model: "codex-image" });
+    const plain = await only.run({});
+    expect(plain).toMatchObject({ provider: "openrouter", model: "google/gemini-2.5-flash-image" });
+    expect(plain.note).toBeUndefined();
+    expect(readFileSync(plain.path).equals(png)).toBe(true);
+
+    // Asking for OpenAI with its own model still gets an image, from OpenRouter's default model, and says so.
+    const asked = await only.run({ provider: "openai", model: "gpt-image-1" });
+    expect(asked).toMatchObject({ provider: "openrouter", model: "google/gemini-2.5-flash-image", note: "openai has no API key here, so openrouter made this image" });
+    expect(only.asked).toEqual([{ host: "openrouter.ai", model: "google/gemini-2.5-flash-image" }, { host: "openrouter.ai", model: "google/gemini-2.5-flash-image" }]);
+
+    // With both keys the asked-for provider and model are used as given.
+    const both = imageTool({ OPENROUTER_API_KEY: "or-key", OPENAI_API_KEY: "oa-key" });
+    expect(await both.run({ provider: "openai", model: "gpt-image-9" })).toMatchObject({ provider: "openai", model: "gpt-image-9" });
+    expect(both.asked).toEqual([{ host: "api.openai.com", model: "gpt-image-9" }]);
+
+    expect((await imageTool({}).run({ provider: "gemini" })).error).toContain("No image provider configured");
   });
 });

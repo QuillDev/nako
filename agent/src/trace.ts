@@ -26,8 +26,6 @@ export class TurnTrace {
   /** Turn-level facts the database keeps as columns (status, tokens, sizes). */
   readonly attrs: Attrs = {};
   round = 0;
-  /** Set when a gateway worker ran the turn; the worker saves the trace instead. */
-  handedOff = false;
   /** Worst event-loop stall seen during the turn: another turn's sync work blocks this one too. */
   maxLoopLag = 0;
   readonly #tallies = new Map<string, Span>();
@@ -84,12 +82,6 @@ export async function runTraced<T>(trace: TurnTrace, work: () => Promise<T>): Pr
 export function annotate(attrs: Attrs): void {
   const trace = active.getStore();
   if (trace) Object.assign(trace.attrs, attrs);
-}
-
-/** Marks the running turn as run by a gateway worker, which records its own trace. */
-export function handOff(): void {
-  const trace = active.getStore();
-  if (trace) trace.handedOff = true;
 }
 
 /** Marks the model round that later spans belong to. */

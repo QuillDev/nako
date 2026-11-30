@@ -18,7 +18,7 @@ import { type RegisteredTool, ToolRegistry } from "./registry.ts";
 import { createSecretTools, type SecretRequest } from "./secrets.ts";
 import { createSessionTools } from "./sessions.ts";
 import { createSkillTools } from "./skills.ts";
-import { TerminalManager, createTerminalTools } from "./terminal.ts";
+import { type ProcessExit, TerminalManager, createTerminalTools } from "./terminal.ts";
 import { createTodoTools } from "./todo.ts";
 import { createVisionTools } from "./vision.ts";
 import { createWebTools } from "./web.ts";
@@ -34,9 +34,6 @@ const DEFERRED = new Set([
   "session_search",
   "process_manage",
   "todo_list",
-  "secret_list",
-  "secret_request",
-  "secret_share",
   "send_message",
   "group_list",
   "group_overview",
@@ -64,6 +61,7 @@ export type BuiltinToolDeps = {
   onSecretRequest?: (req: SecretRequest, ctx: ToolContext) => void | Promise<void>;
   onSendMessage?: SendMessageFn;
   runCronJob?: (job: CronJob, ctx: ToolContext) => Promise<unknown>;
+  onProcessExit?: (exit: ProcessExit) => void;
 };
 
 export type BuiltinTools = {
@@ -90,7 +88,7 @@ function optionalTools(deps: BuiltinToolDeps): RegisteredTool[] {
 export function createBuiltinTools(deps: BuiltinToolDeps): BuiltinTools {
   const registry = new ToolRegistry();
   const env = deps.env ?? process.env;
-  const terminal = new TerminalManager({ profileHome: deps.profileHome, vault: deps.vault, defaultCwd: deps.config?.terminal?.cwd });
+  const terminal = new TerminalManager({ profileHome: deps.profileHome, vault: deps.vault, defaultCwd: deps.config?.terminal?.cwd, onExit: deps.onProcessExit });
   const pool = new CodeWorkerPool();
   const browserSessions = new BrowserSessions();
   const browserCfg = deps.config?.browser ?? {};

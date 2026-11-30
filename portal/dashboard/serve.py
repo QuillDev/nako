@@ -28,6 +28,7 @@ from portal.machine_ops import MachineOps
 from portal.mesh import Mesh, Node
 from portal.offline import Offline
 from portal.prs import PRService
+from portal.release_update import ReleaseUpdate
 from portal.server import Portal
 from portal.store import Store
 
@@ -125,6 +126,7 @@ async def main(config_path):
             )
             if shutil.which("gh")
             else None,
+            release_update=ReleaseUpdate(),
         )
         link.on_change = portal.gateway_changed
         portal.ops = ops

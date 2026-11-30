@@ -14,9 +14,10 @@ import { join, resolve } from "node:path";
 import { sql } from "kysely";
 import { z } from "zod";
 import type { MessageRow, SessionRow } from "../db/schemas.ts";
-import type { GatewayState } from "../gateway/pool.ts";
+import type { GatewayState } from "../gateway/handover.ts";
 import type { InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
 import { startTally } from "../trace.ts";
+import { groupBy, phasesOf, timedTurns, turnSteps } from "../trace-report.ts";
 
 import { LinkConnectionError, Peer, ValueError } from "./portal-peer.ts";
 export { CALL_TIMEOUT_MS, LinkConnectionError, Peer, ValueError } from "./portal-peer.ts";
@@ -28,8 +29,11 @@ const OUTSIDE_PAGE = 50;
 const RESULT_CHARS = 2000;
 const CONTEXT_CHARS = 80;
 
+/** Turns sent per page of timings. */
+const TIMINGS_PAGE = 50;
+
 export const BACKEND_SYNC = [
-  "agent_errors", "search_sessions", "sessions", "outside_sessions", "archived_sessions", "thread", "chat_of", "title_of",
+  "agent_errors", "turn_timings", "turn_timeline", "search_sessions", "sessions", "outside_sessions", "archived_sessions", "thread", "chat_of", "title_of",
   "session_of", "set_title", "set_archived", "is_archived", "set_pinned", "set_yolo", "commands", "processes",
   "process_log", "sign_off", "sign_off_models", "sign_off_model", "set_sign_off_model", "profiles", "use_profile",
   "models", "model", "usage", "use_reset", "secrets", "secret", "set_secret", "remove_secret", "providers",
@@ -168,6 +172,11 @@ export class PortalLink {
   #unsubscribe: (() => void) | null = null;
   readonly #booted = readBuildInfo();
   #queued: string | null = null;
+  #relay: { hub: (method: string, args: unknown[]) => Promise<unknown>; backend: (method: string, args: unknown[]) => Promise<unknown> } | null = null;
+
+  get relay() {
+    return this.#relay;
+  }
 
   gatewayChanged(state: GatewayState): void {
     if (this.connected) this.tell("release_queued", state);
@@ -226,6 +235,21 @@ export class PortalLink {
     }
   }
 
+  /**
+   * Hands this link over to a newer Nako: what this one tells the hub goes through `relay.hub`,
+   * hub calls still arriving here are answered by `relay.backend`, and the link isn't redialed once
+   * the portal moves to the newer one. With null it dials its own link again.
+   */
+  relayTo(relay: PortalLink["relay"]): void {
+    this.#relay = relay;
+    this.#running = relay === null;
+    if (this.#retryTimer) clearTimeout(this.#retryTimer);
+    this.#retryTimer = null;
+    // The open link stays up until the portal closes it for the newer one, so the portal never
+    // sees the agent leave and keeps showing this Nako's running turns.
+    if (!relay && !this.#ws) this.#dial();
+  }
+
   /** Resolves once the link is up. */
   waitConnected(): Promise<void> {
     if (this.connected) return Promise.resolve();
@@ -250,9 +274,13 @@ export class PortalLink {
     ws.addEventListener("open", () => {
       if (this.#ws !== ws) return;
       this.#attempt = 0;
+      const methods = this.methods();
+      // Once a newer Nako took over, it answers the calls that still reach this link.
+      const routed = Object.fromEntries(Object.entries(methods).map(([name, method]) =>
+        [name, (...args: unknown[]) => this.#relay ? this.#relay.backend(name, args) : (method as (...a: unknown[]) => unknown)(...args)]));
       this.#peer = new Peer(
         (frame) => ws.send(frame),
-        this.methods(),
+        routed,
         this.#options.callTimeoutMs,
       );
       if (this.#options.gatewayState) this.gatewayChanged(this.#options.gatewayState());
@@ -303,6 +331,7 @@ export class PortalLink {
   }
 
   call(method: HubCall, ...args: unknown[]): Promise<unknown> {
+    if (this.#relay && !this.#peer) return this.#relay.hub(method, args);
     const peer = this.#peer;
     if (!peer) return Promise.reject(new LinkConnectionError("the portal server isn't connected"));
     return peer.call(method, ...args);
@@ -431,7 +460,27 @@ export class PortalLink {
     const db = store.db;
 
     const methods: Record<BackendMethod, Method> = {
-      agent_errors: async (before?: number) => store.agentErrors(rt.profile, before ?? null),
+      agent_errors: async (before?: number, includeShell?: boolean) => store.agentErrors(rt.profile, before ?? null, includeShell ?? true),
+      // Recent turns of one chat, or of the whole profile, each with where its time went.
+      turn_timings: async (session?: string | null, before?: number | null) => {
+        const page = await store.listTraces({ profile: rt.profile, sessionId: session || undefined, before: before ?? undefined, limit: TIMINGS_PAGE });
+        const turns = timedTurns(page);
+        const spans = groupBy(await store.traceSpans(turns.map((t) => t.id)), (s) => s.turn_id);
+        const ids = [...new Set(turns.map((t) => t.session_id))];
+        const titles = new Map((ids.length ? await db.selectFrom("sessions").select(["id", "title"]).where("id", "in", ids).execute() : []).map((r) => [r.id, r.title]));
+        return {
+          turns: turns.map((t) => ({ id: t.id, session: t.session_id, title: titles.get(t.session_id) ?? null, source: t.source, at: t.started_at, ms: t.duration_ms,
+            model: t.model, rounds: t.rounds, outcome: t.outcome, phases: phasesOf(t, spans.get(t.id) ?? []) })),
+          before: page.length === TIMINGS_PAGE ? page.at(-1)!.started_at : null,
+        };
+      },
+      turn_timeline: async (id: number) => {
+        const turn = await db.selectFrom("turn_traces").selectAll().where("id", "=", Number(id)).where("profile", "=", rt.profile).executeTakeFirst();
+        if (!turn) return null;
+        const session = await store.getSession(turn.session_id);
+        return { id: Number(turn.id), session: turn.session_id, title: session?.title ?? null, at: Number(turn.started_at), ms: Number(turn.duration_ms),
+          model: turn.model, rounds: Number(turn.rounds), outcome: turn.outcome, error: turn.error, steps: turnSteps(await store.traceSpans([Number(turn.id)])) };
+      },
       search_sessions: async (query: string) => {
         const hits = await store.searchMessages(String(query ?? ""), { limit: 100 });
         const portal = hits.filter((h) => h.source === "portal");
@@ -561,9 +610,9 @@ export class PortalLink {
         // Accepted here; reports started vs queued immediately while the turn runs on through hub calls.
         return this.#startTurn(String(chat), String(text ?? ""), decoded, clientId ? String(clientId) : undefined);
       },
-      resolve: (request: { id?: unknown }, result: unknown) => {
+      resolve: async (request: { id?: unknown }, result: unknown) => {
         const id = typeof request?.id === "string" ? request.id : "";
-        if (!rt.resolveAsk(id, result)) throw new ValueError("That request is no longer open");
+        if (!(await rt.answerAsk(id, result))) throw new ValueError("That request is no longer open");
         return null;
       },
       set_session_model: (session: string, body: unknown) =>

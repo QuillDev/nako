@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { createAgentFacade } from "../src/agent/facade.ts";
-import { nextServiceRelease } from "../src/build-info.ts";
+import { nextServiceRelease, readBuildInfo } from "../src/build-info.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -18,23 +18,25 @@ import {
   slackSettings,
   validateProfileName,
 } from "../src/config/index.ts";
-import { GatewayPool, type GatewayOptions } from "../src/gateway/pool.ts";
-import { handoffCommand, lockSupervisor, serveHandoffs } from "../src/gateway/control.ts";
-import { CronScheduler, type Deliverer } from "../src/cron/scheduler.ts";
+import { callEndpoint, type Endpoint, handoffCommand, lockSupervisor, serveControl } from "../src/gateway/control.ts";
+import { type GatewayState, Handover } from "../src/gateway/handover.ts";
+import { type CronJob as SchedulerCronJob, CronScheduler, type Deliverer } from "../src/cron/scheduler.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { describeTarget, migrate } from "../src/migrate/migrator.ts";
-import { NakoRuntime } from "../src/runtime.ts";
+import type { SessionStore } from "../src/db/sessions.ts";
+import { type AgentRuntimeFacade, NakoRuntime } from "../src/runtime.ts";
+import { buildTraceReport, callGroups, type CallRow, callRows, type TraceReport } from "../src/trace-report.ts";
 import { createApi } from "../src/server/api.ts";
 import { SkillsStore } from "../src/skills/store.ts";
-import { DiscordTransport } from "../src/transports/discord.ts";
-import { PortalLink } from "../src/transports/portal-link.ts";
+import { DiscordTransport, discordOwners, type DiscordSession } from "../src/transports/discord.ts";
+import { type BackendMethod, type HubCall, PortalLink } from "../src/transports/portal-link.ts";
 import { SlackTransport } from "../src/transports/slack.ts";
 import { SecretsVault } from "../src/vault/vault.ts";
 
 const HELP = `nako-bun: the Nako Bun runtime
 
   serve [--profile <name>] [--port <n>] [--no-portal] [--no-cron] [--no-discord] [--no-slack] [--no-mcp] [--portal-dir <dir>]
-  handoff  Promote the gateway from this release on the running supervisor
+  handoff  Hand the running Nako over to this release; its running turns finish where they are
   migrate [--from <dir>] [--to <dir>] [--db <sqlite-path-or-pg-url>] [--days <n>] [--all]
   cron list | run <id-or-name> | pause <id-or-name> | resume <id-or-name>   [--profile <name>]
   sessions list [--archived] [--source <s>] [--limit <n>] [--profile <name>]
@@ -42,6 +44,8 @@ const HELP = `nako-bun: the Nako Bun runtime
   trace [list] [--session <id>] [--limit <n>]   recent turns: time, rounds, history size
   trace show <turn>                              one turn step by step, with sizes and tokens
   trace summary [--session <id>] [--limit <n>]   each step's share of time across recent turns
+  trace report [--days <n>] [--source <s>] [--session <id>]   where turn time goes, why tools fail, time per task
+  trace calls [--days <n>] [--tool <name>] [--min-ms <n>] [--failed] [--waiting] [--group] [--json] [--limit <n>]   tool calls with what they ran
   secret list | set <name> [--note <text>] | get <name> | remove <name> | run <name> -- <command...>   [--profile <name>]
   profile list | create <name>
   status
@@ -126,20 +130,107 @@ function forceStop(runtime: NakoRuntime): void {
   runtime.forceDrain();
 }
 
-async function startGateways(runtime: NakoRuntime, options: GatewayOptions) {
-  const installed = resolve(import.meta.dir, "..");
-  const pool = new GatewayPool({ ...options, selected: directory =>
-    runtime.store.setKv("gateway:selection", JSON.stringify({ supervisor: installed, directory })) });
-  const boot = await runtime.store.getKv("gateway:selection");
-  const selected = boot ? JSON.parse(boot) as { supervisor: string; directory: string } : null;
-  await pool.handoff(selected?.supervisor === installed ? selected.directory : installed);
-  const promote = (directory: string) => pool.handoff(directory);
-  runtime.acquireGateway = session => pool.acquire(session);
-  runtime.facade = pool.facade();
-  return { pool, promote };
+/** Sends a message to a platform's chat, as the send_message tool asks. */
+function messageSender(deliverers: Record<string, Deliverer>, portalLink: () => PortalLink | null) {
+  return async (args: { target: string; message: string; platform?: string; chatId?: string }) => {
+    const raw = args.target.trim();
+    const resolved = raw === "origin" && args.platform ? `${args.platform}${args.chatId ? `:${args.chatId}` : ""}` : raw;
+    const colon = resolved.indexOf(":");
+    const platform = colon === -1 ? resolved : resolved.slice(0, colon);
+    const rest = colon === -1 ? null : resolved.slice(colon + 1) || null;
+    const portal = portalLink();
+    if (platform === "portal") {
+      if (!portal) throw new Error("Portal isn't connected");
+      const chat = await portal.post(rest ?? "inbox", args.message);
+      return { ok: true, platform: "portal", chat_id: chat };
+    }
+    const deliver = deliverers[platform];
+    if (!deliver) throw new Error(`${platform} isn't connected`);
+    const threadColon = platform === "slack" && rest ? rest.indexOf(":") : -1;
+    const chatId = threadColon > 0 && rest ? rest.slice(0, threadColon) : rest;
+    const threadId = threadColon > 0 && rest ? rest.slice(threadColon + 1) : null;
+    await deliver({ platform, chatId, threadId }, args.message, {
+      id: "send_message",
+      schedule: { kind: "once", run_at: new Date().toISOString() },
+    });
+    return { ok: true, platform, chat_id: chatId };
+  };
 }
 
-async function serve(argv: string[], unlock: () => void): Promise<void> {
+/** A retiring Nako still runs the tools of the turns it kept, so their processes are read there. */
+function readProcessesFromOwner(facade: AgentRuntimeFacade, ownerOf: (session: string) => Endpoint | null): AgentRuntimeFacade {
+  const processes = facade.processes?.bind(facade);
+  const processLog = facade.processLog?.bind(facade);
+  facade.processes = async (profile, session) => {
+    const owner = ownerOf(session);
+    return owner ? (await callEndpoint(owner, "processes", profile, session)) as unknown[] : (processes?.(profile, session) ?? []);
+  };
+  facade.processLog = async (profile, session, proc, lines) => {
+    const owner = ownerOf(session);
+    return owner ? callEndpoint(owner, "processLog", profile, session, proc, lines) : (processLog?.(profile, session, proc, lines) ?? null);
+  };
+  return facade;
+}
+
+type TransportOptions = {
+  values: { "no-portal"?: boolean; "no-discord"?: boolean; "no-slack"?: boolean };
+  env: Record<string, string | undefined>;
+  profile: string;
+  profileHome: string;
+  portalDir: string;
+  deliverers: Record<string, Deliverer>;
+  gatewayState: () => GatewayState;
+  handoff: () => Promise<GatewayState>;
+};
+
+/** Builds the configured transports without connecting them; only the newest Nako connects. */
+function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
+  const { values, env, profile, profileHome, portalDir, deliverers } = options;
+  let portal: PortalLink | null = null;
+  if (!values["no-portal"]) {
+    const link = new PortalLink(runtime, { portalDir, gatewayState: options.gatewayState, handoff: options.handoff });
+    if (link.target()) {
+      portal = link;
+      deliverers.portal = async (to, text) => {
+        await link.post(to.chatId ?? "inbox", text);
+      };
+    } else {
+      console.log("portal: the portal dir has no local-url or local-token; not connecting");
+    }
+  }
+
+  let discord: DiscordTransport | null = null;
+  if (!values["no-discord"] && env.DISCORD_BOT_TOKEN) {
+    const transport = new DiscordTransport(runtime, {
+      token: env.DISCORD_BOT_TOKEN,
+      allowedUsers: envList(env.DISCORD_ALLOWED_USERS),
+      ownerUsers: discordOwners(env),
+      homeChannel: env.DISCORD_HOME_CHANNEL ?? null,
+      profile,
+    });
+    discord = transport;
+    deliverers.discord = (to, text) => transport.deliver(to.chatId, text);
+  }
+
+  let slack: SlackTransport | null = null;
+  if (!values["no-slack"] && env.SLACK_BOT_TOKEN && env.SLACK_APP_TOKEN) {
+    const transport = new SlackTransport(runtime, {
+      botToken: env.SLACK_BOT_TOKEN,
+      appToken: env.SLACK_APP_TOKEN,
+      allowedUsers: envList(env.SLACK_ALLOWED_USERS),
+      homeChannel: env.SLACK_HOME_CHANNEL ?? null,
+      homeThread: env.SLACK_HOME_CHANNEL_THREAD_ID ?? null,
+      profile,
+      ...slackSettings(loadProfileConfig(profileHome)),
+    });
+    slack = transport;
+    deliverers.slack = (to, text) => transport.deliver(to.chatId, text, to.threadId);
+  }
+
+  return { portal, discord, slack };
+}
+
+async function serve(argv: string[]): Promise<void> {
   const { values } = parseArgs({
     args: argv,
     options: {
@@ -163,30 +254,10 @@ async function serve(argv: string[], unlock: () => void): Promise<void> {
   const env: Record<string, string | undefined> = { ...loadProfileEnv(profileHome), ...process.env };
   const deliverers: Record<string, Deliverer> = {};
   const schedulers = new Map<string, CronScheduler>();
-  const stops: Array<() => unknown> = [];
+  const directory = resolve(import.meta.dir, "..");
+  const build = readBuildInfo();
 
-  const sendMessage = async (args: { target: string; message: string; platform?: string; chatId?: string }) => {
-    const raw = args.target.trim();
-    const resolved = raw === "origin" && args.platform ? `${args.platform}${args.chatId ? `:${args.chatId}` : ""}` : raw;
-    const colon = resolved.indexOf(":");
-    const platform = colon === -1 ? resolved : resolved.slice(0, colon);
-    const rest = colon === -1 ? null : resolved.slice(colon + 1) || null;
-    if (platform === "portal") {
-      if (!portal) throw new Error("Portal isn't connected");
-      const chat = await portal.post(rest ?? "inbox", args.message);
-      return { ok: true, platform: "portal", chat_id: chat };
-    }
-    const deliver = deliverers[platform];
-    if (!deliver) throw new Error(`${platform} isn't connected`);
-    const threadColon = platform === "slack" && rest ? rest.indexOf(":") : -1;
-    const chatId = threadColon > 0 && rest ? rest.slice(0, threadColon) : rest;
-    const threadId = threadColon > 0 && rest ? rest.slice(threadColon + 1) : null;
-    await deliver({ platform, chatId, threadId }, args.message, {
-      id: "send_message",
-      schedule: { kind: "once", run_at: new Date().toISOString() },
-    });
-    return { ok: true, platform, chat_id: chatId };
-  };
+  const sendMessage = messageSender(deliverers, () => portal);
 
   const makeScheduler = (prof: string): CronScheduler => {
     const home = runtime.profileHome(prof);
@@ -215,79 +286,85 @@ async function serve(argv: string[], unlock: () => void): Promise<void> {
         });
         return { text: out.text, ok: out.outcome === "success" };
       },
+      skip: (id) => handover.cronElsewhere(id),
     });
   };
 
-  let portal: PortalLink | null = null;
-  const { pool, promote } = await startGateways(runtime, {
-    root, portalDir, connectMcp: !values["no-mcp"], sendMessage,
-    runCron: (job, name) => (schedulers.get(name) ?? makeScheduler(name)).runJob(job),
-    event: event => runtime.emit(event),
-    changed: state => portal?.gatewayChanged(state),
+  const facade = createAgentFacade(runtime, {
+    connectMcp: !values["no-mcp"],
+    portalDir,
+    onSendMessage: sendMessage,
+    runCronJob: (job, ctx) => (schedulers.get(ctx.profileName) ?? makeScheduler(ctx.profileName)).runJob(job as unknown as SchedulerCronJob),
+    // The chat hears about it as a message: it joins a running turn, or starts one. A chat with nowhere to reply (a cron run) is skipped.
+    onProcessExit: (exit) => {
+      const { platform, chatId, text } = exit;
+      const sink = platform && chatId ? resumeSink(platform, chatId) : undefined;
+      if (!platform || !chatId || !sink) return;
+      runtime.handleInbound({ platform, chatId, profile: exit.profile, text, trigger: "process" }, sink)
+        .catch((error: unknown) => console.error(`terminal: couldn't tell ${chatId} its process ended`, error));
+    },
+  });
+  runtime.facade = readProcessesFromOwner(facade, (session) => handover.ownerOf(session));
+
+  // Network ingress and the cron clock belong to the newest Nako of a handover chain only.
+  let unlock: (() => void) | null = null;
+  let listening = false;
+  let dialed = false;
+  const takeIngress = async (session: DiscordSession | null) => {
+    unlock = lockSupervisor(root);
+    apiApp.listen({ hostname: "127.0.0.1", port });
+    listening = true;
+    console.log(`api: http://127.0.0.1:${apiApp.server?.port}/api (token in ${join(root, "api-token")})`);
+    for (const scheduler of schedulers.values()) scheduler.start();
+    if (schedulers.size) {
+      const enabled = [...schedulers.values()].reduce((n, s) => n + s.listJobs().filter((j) => j.enabled !== false).length, 0);
+      console.log(`cron: ${enabled} enabled jobs across ${schedulers.size} profile(s)`);
+    }
+    if (slack) {
+      slack.start().catch((error: unknown) => console.error("slack: couldn't start", error));
+      console.log("slack: connecting");
+    }
+    if (discord) {
+      discord.resume(session);
+      console.log(session ? "discord: resuming the session" : "discord: connecting");
+    }
+    if (portal) {
+      if (dialed) portal.relayTo(null);
+      else portal.start();
+      dialed = true;
+      console.log(`portal: dialing ${new URL(portal.target()!.url).origin}`);
+    }
+  };
+  const dropIngress = async (relay: NonNullable<PortalLink["relay"]>) => {
+    for (const scheduler of schedulers.values()) scheduler.stop();
+    if (listening) await apiApp.stop();
+    listening = false;
+    slack?.stop();
+    const session = discord?.suspend() ?? null;
+    portal?.relayTo(relay);
+    unlock?.();
+    unlock = null;
+    console.log("handover: the new release took over; finishing the turns still running here");
+    return session;
+  };
+
+  let shutdown: (code: number) => Promise<void>;
+  const handover = new Handover({
+    root, directory, build, runtime, takeIngress, dropIngress,
+    endpoint: () => control.endpoint,
+    publish: () => control.publish(),
+    cronRunning: () => [...schedulers.values()].flatMap((s) => s.running()),
+    changed: (state) => portal?.gatewayChanged(state),
+    stop: (code) => void shutdown(code),
+  });
+  const { portal, discord, slack } = makeTransports(runtime, {
+    values, env, profile, profileHome, portalDir, deliverers,
+    gatewayState: () => handover.state(), handoff: () => handover.handoff(directory, true),
   });
 
-  if (!values["no-portal"]) {
-    const link = new PortalLink(runtime, { portalDir, gatewayState: () => pool.state(), handoff: () => promote(pool.directory) });
-    const target = link.target();
-    if (target) {
-      link.start();
-      portal = link;
-      deliverers.portal = async (to, text) => {
-        await link.post(to.chatId ?? "inbox", text);
-      };
-      stops.push(() => link.stop());
-      console.log(`portal: dialing ${new URL(target.url).origin}`);
-    } else {
-      console.log("portal: the portal dir has no local-url or local-token; not connecting");
-    }
-  }
+  if (!values["no-cron"]) for (const prof of runtime.profiles()) schedulers.set(prof, makeScheduler(prof));
 
-  let discord: DiscordTransport | null = null;
-  if (!values["no-discord"] && env.DISCORD_BOT_TOKEN) {
-    const transport = new DiscordTransport(runtime, {
-      token: env.DISCORD_BOT_TOKEN,
-      allowedUsers: envList(env.DISCORD_ALLOWED_USERS),
-      homeChannel: env.DISCORD_HOME_CHANNEL ?? null,
-      profile,
-    });
-    transport.start();
-    discord = transport;
-    deliverers.discord = (to, text) => transport.deliver(to.chatId, text);
-    stops.push(() => transport.stop());
-    console.log("discord: connecting");
-  }
-
-  let slack: SlackTransport | null = null;
-  if (!values["no-slack"] && env.SLACK_BOT_TOKEN && env.SLACK_APP_TOKEN) {
-    const transport = new SlackTransport(runtime, {
-      botToken: env.SLACK_BOT_TOKEN,
-      appToken: env.SLACK_APP_TOKEN,
-      allowedUsers: envList(env.SLACK_ALLOWED_USERS),
-      homeChannel: env.SLACK_HOME_CHANNEL ?? null,
-      homeThread: env.SLACK_HOME_CHANNEL_THREAD_ID ?? null,
-      profile,
-      ...slackSettings(loadProfileConfig(profileHome)),
-    });
-    transport.start().catch((error: unknown) => console.error("slack: couldn't start", error));
-    slack = transport;
-    deliverers.slack = (to, text) => transport.deliver(to.chatId, text, to.threadId);
-    stops.push(() => transport.stop());
-    console.log("slack: connecting");
-  }
-
-  if (!values["no-cron"]) {
-    let totalEnabled = 0;
-    for (const prof of runtime.profiles()) {
-      const scheduler = makeScheduler(prof);
-      schedulers.set(prof, scheduler);
-      scheduler.start();
-      stops.push(() => scheduler.stop());
-      totalEnabled += scheduler.listJobs().filter((j) => j.enabled !== false).length;
-    }
-    console.log(`cron: ${totalEnabled} enabled jobs across ${schedulers.size} profile(s)`);
-  }
-
-  const api = createApi(runtime, {
+  const apiApp = createApi(runtime, {
     token: ensureApiToken(root),
     status: {
       portal: () => portal?.connected ?? false,
@@ -295,9 +372,24 @@ async function serve(argv: string[], unlock: () => void): Promise<void> {
       slack: () => slack !== null,
       cronJobs: () => [...schedulers.values()].reduce((sum, s) => sum + s.listJobs().length, 0),
     },
-  }).listen({ hostname: "127.0.0.1", port });
-  const control = await serveHandoffs(root, promote);
-  console.log(`api: http://127.0.0.1:${api.server?.port}/api (token in ${join(root, "api-token")})`);
+  });
+
+  const control = await serveControl(root, (dir) => handover.handoff(dir), {
+    // Portal calls an older Nako still received; this one answers them.
+    backend: (method: BackendMethod, args: unknown[]) => {
+      if (!portal) throw new Error("Portal isn't connected");
+      return (portal.methods()[method] as (...a: unknown[]) => unknown)(...args);
+    },
+    ...handover.methods(),
+    // A retiring Nako's Portal calls, sent through this one's link.
+    hub: async (method: HubCall, args: unknown[]) => {
+      if (!portal) throw new Error("Portal isn't connected");
+      await Promise.race([portal.waitConnected(), Bun.sleep(10_000)]);
+      return portal.call(method, ...args);
+    },
+  });
+  try { await handover.begin(); }
+  catch (error) { await control.close(); throw error; }
 
   const resumeSink = (platform: string, chatId: string, replyThread?: string | null) =>
     platform === "portal" ? portal?.sinkFor(chatId) : platform === "slack" ? slack?.resumeSink(chatId, replyThread) : platform === "discord" ? discord?.resumeSink(chatId) : undefined;
@@ -308,28 +400,29 @@ async function serve(argv: string[], unlock: () => void): Promise<void> {
   })();
 
   // A stop waits for running turns to finish their tool calls, then saves them to continue on the
-  // next start. A second signal stops the tools right away; they are still saved to continue.
+  // next start. A second signal stops the tools right away; they are still saved to continue. The
+  // newest Nako also stops the retiring ones the same way, since stopping the service stops it only.
   const drainMs = z.coerce.number().int().min(0).parse(env.NAKO_DRAIN_TIMEOUT_S ?? "1800") * 1000;
   let stopping = false;
-  const shutdown = async () => {
+  shutdown = async (code: number) => {
     if (stopping) return forceStop(runtime);
     stopping = true;
-    if (portal) portal.queueRelease(nextServiceRelease());
+    if (portal && !handover.retired) portal.queueRelease(nextServiceRelease());
     for (const scheduler of schedulers.values()) scheduler.stop();
     console.log("shutdown: waiting for running turns to finish their tool calls");
-    pool.pause();
-    await control.close();
-    const { paused, forced } = await runtime.drain(drainMs);
+    const [{ paused, forced }] = await Promise.all([runtime.drain(drainMs), handover.stopRetiring()]);
     console.log(`shutdown: ${paused} turn(s) saved to continue${forced > 0 ? `, ${forced} had tools stopped at the time limit` : ""}`);
-    for (const stop of stops.toReversed()) await stop();
-    await api.stop();
-    await pool.close();
+    await control.close();
+    await portal?.stop();
+    slack?.stop();
+    discord?.stop();
+    if (listening) await apiApp.stop();
     await runtime.close();
-    unlock();
-    process.exit(0);
+    unlock?.();
+    process.exit(code);
   };
-  process.on("SIGINT", () => void shutdown());
-  process.on("SIGTERM", () => void shutdown());
+  process.on("SIGINT", () => void shutdown(0));
+  process.on("SIGTERM", () => void shutdown(0));
 }
 
 async function migrateCommand(argv: string[]): Promise<void> {
@@ -416,15 +509,90 @@ function attrText(attrs: string | null): string {
   return Object.entries(JSON.parse(attrs) as Record<string, unknown>).map(([k, v]) => `${k}=${String(v)}`).join(" ");
 }
 
+function pct(share: number): string {
+  return `${(share * 100).toFixed(1)}%`;
+}
+
+type CallFilters = { session?: string; source?: string; days?: string; tool?: string; "min-ms"?: string; failed?: boolean; waiting?: boolean };
+
+/** The tool calls of recent turns that pass the command's filters, slowest first. */
+async function selectCalls(store: SessionStore, filters: CallFilters): Promise<CallRow[]> {
+  const days = z.coerce.number().positive().parse(filters.days ?? "7");
+  const minMs = z.coerce.number().min(0).parse(filters["min-ms"] ?? "0");
+  const turns = await store.listTraces({ sessionId: filters.session, source: filters.source, since: Date.now() / 1000 - days * 86_400, limit: 1_000_000 });
+  const rows = callRows(turns, await store.traceSpans(turns.map((t) => t.id)));
+  return rows.filter((row) => row.ms >= minMs && (!filters.tool || row.tool === filters.tool) && (!filters.failed || row.failed) && (!filters.waiting || row.waitingOn !== undefined));
+}
+
+function printCalls(rows: CallRow[], options: { group: boolean; json: boolean; limit: number }): void {
+  if (options.group) {
+    const groups = callGroups(rows).slice(0, options.limit);
+    if (options.json) return console.log(JSON.stringify(groups));
+    return printTable([
+      ["TOOL", "CALLS", "FAILED", "TOTAL", "P50", "P90", "COMMAND SHAPE"],
+      ...groups.map((g) => [g.tool, String(g.calls), String(g.failed), `${(g.time.total / 60_000).toFixed(1)}m`, ms(g.time.p50), ms(g.time.p90), g.shape]),
+    ]);
+  }
+  const shown = rows.slice(0, options.limit);
+  if (options.json) return console.log(JSON.stringify(shown));
+  printTable([
+    ["TURN", "WHEN", "TOOL", "TIME", "RESULT", "WHAT IT RAN"],
+    ...shown.map((r) => [String(r.turn), when(r.at), r.tool, ms(r.ms),
+      [r.failed ? `failed${r.errorKind ? ` (${r.errorKind})` : ""}` : "ok", r.waitingOn ? `waited: ${r.waitingOn}` : ""].filter(Boolean).join(", "), r.detail.replaceAll(/\s+/g, " ").slice(0, 110)]),
+  ]);
+}
+
+function printTraceReport(report: TraceReport, days: number): void {
+  console.log(`${report.turns} turns in the last ${days} day(s): ${ms(report.turnTime.p50)} median, ${ms(report.turnTime.p90)} p90, ${(report.turnTime.total / 3_600_000).toFixed(1)}h total`);
+  console.log("\nWHERE A TURN'S TIME GOES");
+  printTable([
+    ["PHASE", "SHARE", "TOTAL", "P50/TURN", "P90/TURN"],
+    ...report.phases.map((p) => [p.phase, pct(p.share), `${(p.total / 60_000).toFixed(1)}m`, ms(p.perTurn.p50), ms(p.perTurn.p90)]),
+  ]);
+  console.log("\nBY CHAT TYPE AND MODEL (first reply = turn start to the model's first output)");
+  printTable([
+    ["SOURCE", "MODEL", "TURNS", "TURN P50", "TURN P90", "FIRST REPLY P50", "FIRST REPLY P90"],
+    ...report.groups.map((g) => [g.source, g.model, String(g.turn.count), ms(g.turn.p50), ms(g.turn.p90), ms(g.firstToken.p50), ms(g.firstToken.p90)]),
+  ]);
+  console.log("\nTASKS (a request plus the turns that only continue it)");
+  printTable([
+    ["SOURCE", "TASKS", "START TO END P50", "P90", "WORKING P50", "P90", "TURNS P90"],
+    ...report.tasks.map((t) => [t.source, String(t.wall.count), ms(t.wall.p50), ms(t.wall.p90), ms(t.working.p50), ms(t.working.p90), String(t.turns.p90)]),
+  ]);
+  if (report.waits.length) {
+    console.log("\nSLEEPING AND POLLING (tool calls that only waited)");
+    printTable([
+      ["WAITED ON", "CALLS", "TOTAL", "P50", "P90"],
+      ...report.waits.map((w) => [w.on, String(w.calls), `${(w.time.total / 60_000).toFixed(1)}m`, ms(w.time.p50), ms(w.time.p90)]),
+    ]);
+  }
+  console.log("\nTOOL CALLS THAT FAILED (arguments = a badly formed call, exit = a command or script failed, upstream = an outside service, tool = the tool reported an error)");
+  for (const t of report.tools.filter((tool) => tool.failed > 0)) {
+    const kinds = Object.entries(t.kinds).toSorted((a, b) => b[1] - a[1]).map(([kind, n]) => `${kind} ${n}`).join(", ");
+    console.log(`${t.tool}: ${t.failed} of ${t.calls} (${pct(t.failed / t.calls)}): ${kinds}`);
+    for (const r of t.reasons) console.log(`    ${r.count}x ${r.reason}`);
+  }
+}
+
 async function traceCommand(argv: string[]): Promise<void> {
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,
-    options: { session: { type: "string" }, limit: { type: "string" } },
+    options: {
+      session: { type: "string" }, limit: { type: "string" }, days: { type: "string" }, source: { type: "string" }, tool: { type: "string" },
+      "min-ms": { type: "string" }, failed: { type: "boolean" }, waiting: { type: "boolean" }, group: { type: "boolean" }, json: { type: "boolean" },
+    },
   });
   const [sub = "list", id] = positionals;
   await withRuntime(undefined, async (runtime) => {
     const store = runtime.store;
+    if (sub === "report") {
+      const days = z.coerce.number().positive().parse(values.days ?? "7");
+      const turns = await store.listTraces({ sessionId: values.session, source: values.source, since: Date.now() / 1000 - days * 86_400, limit: 1_000_000 });
+      if (turns.length === 0) return console.log("no traced turns in that window");
+      return printTraceReport(buildTraceReport(turns, await store.traceSpans(turns.map((t) => t.id))), days);
+    }
+    if (sub === "calls") return printCalls(await selectCalls(store, values), { group: Boolean(values.group), json: Boolean(values.json), limit: z.coerce.number().int().positive().parse(values.limit ?? "40") });
     if (sub === "show") {
       const turnId = z.coerce.number().int().positive().parse(id);
       const turn = (await store.db.selectFrom("turn_traces").selectAll().where("id", "=", turnId).executeTakeFirst()) ?? fail(`No traced turn ${turnId}`);
@@ -448,7 +616,7 @@ async function traceCommand(argv: string[]): Promise<void> {
       ]);
       return;
     }
-    if (sub !== "summary") fail("trace [list|summary|show <turn>] [--session <id>] [--limit <n>]");
+    if (sub !== "summary") fail("trace [list|summary|report|calls|show <turn>] [--session <id>] [--limit <n>]");
     const spans = await store.traceSpans(turns.map((t) => t.id));
     const turnTime = turns.reduce((n, t) => n + t.duration_ms, 0);
     const steps = new Map<string, { durations: number[]; total: number; count: number }>();
@@ -654,11 +822,7 @@ export async function main(argv: string[]): Promise<number | null> {
           console.log(await handoffCommand(getRootHome(), resolve(import.meta.dir, ".."), true));
           return 0;
         }
-        {
-          const unlock = lockSupervisor(getRootHome());
-          try { await serve(rest, unlock); }
-          catch (error) { unlock(); throw error; }
-        }
+        await serve(rest);
         return null;
       case "handoff":
         console.log(await handoffCommand(getRootHome(), resolve(import.meta.dir, ".."), true));

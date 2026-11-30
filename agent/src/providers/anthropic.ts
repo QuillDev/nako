@@ -1,6 +1,7 @@
 /** Anthropic Messages API (/v1/messages) streaming client for API keys and Claude subscription OAuth. */
 import type { Credential } from "./auth.ts";
 import { type FetchLike, ProviderHttpError, parseJsonObject, postJson, readSse } from "./http.ts";
+import { fitImageForModel, MAX_IMAGE_BASE64_BYTES } from "../tools/vision.ts";
 import type { ChatMessage, CompletionRequest, ContentPart, ProviderClient, StreamEvent, UsageStats } from "./types.ts";
 
 export const ANTHROPIC_BASE_URL = "https://api.anthropic.com";
@@ -59,6 +60,24 @@ function contentBlocks(content: string | ContentPart[]): Block[] {
       ? { type: "text", text: part.text }
       : { type: "image", source: { type: "base64", media_type: part.mimeType, data: part.base64 } },
   );
+}
+
+function needsImageFit(part: ContentPart): boolean {
+  return part.type === "image" && (part.base64.length > MAX_IMAGE_BASE64_BYTES || part.mimeType === "image/bmp");
+}
+
+/** Shrinks any image part over Anthropic's 5 MB base64 ceiling (including older rows already in history). */
+export async function fitAnthropicImages(messages: ChatMessage[]): Promise<ChatMessage[]> {
+  if (!messages.some((m) => Array.isArray(m.content) && m.content.some(needsImageFit))) return messages;
+  return Promise.all(messages.map(async (msg) => {
+    if (!Array.isArray(msg.content) || !msg.content.some(needsImageFit)) return msg;
+    const content = await Promise.all(msg.content.map(async (part): Promise<ContentPart> => {
+      if (!needsImageFit(part) || part.type !== "image") return part;
+      const fitted = await fitImageForModel(Buffer.from(part.base64, "base64"), part.mimeType);
+      return fitted ? { type: "image", ...fitted } : { type: "text", text: "[Image omitted: exceeded 5MB API limit]" };
+    }));
+    return { ...msg, content };
+  }));
 }
 
 export function toAnthropicMessages(messages: ChatMessage[], oauth: boolean): { system: string[]; messages: WireMessage[] } {
@@ -168,11 +187,13 @@ export class AnthropicClient implements ProviderClient {
   }
 
   async #open(req: CompletionRequest): Promise<{ res: Response; oauth: boolean }> {
+    const messages = await fitAnthropicImages(req.messages);
+    const prepared = messages === req.messages ? req : { ...req, messages };
     let cred = await this.#credentials.get();
     for (let attempt = 0; ; attempt++) {
       const oauth = cred.kind === "oauth";
       try {
-        const res = await postJson(this.#fetch, this.id, `${this.#baseUrl}/v1/messages`, this.#headers(cred), this.buildBody(req, oauth), req.signal);
+        const res = await postJson(this.#fetch, this.id, `${this.#baseUrl}/v1/messages`, this.#headers(cred), this.buildBody(prepared, oauth), req.signal);
         return { res, oauth };
       } catch (error) {
         if (attempt === 0 && error instanceof ProviderHttpError && error.status === 401 && this.#credentials.refresh) {
@@ -214,10 +235,9 @@ export class AnthropicStreamDecoder {
     switch (data.type) {
       case "message_start":
         this.#start(((data.message as Block | undefined)?.usage ?? {}) as Num);
-        return [];
+        return [{ type: "request-accepted" }];
       case "content_block_start":
-        this.#blockStart(data.index as number, (data.content_block ?? {}) as Block);
-        return [];
+        return this.#blockStart(data.index as number, (data.content_block ?? {}) as Block);
       case "content_block_delta":
         return this.#delta(data.index as number, (data.delta ?? {}) as Record<string, string>);
       case "content_block_stop":
@@ -249,8 +269,13 @@ export class AnthropicStreamDecoder {
     this.#usage.outputTokens = u.output_tokens ?? 0;
   }
 
-  #blockStart(index: number, block: Block): void {
-    this.#blocks.set(index, { type: String(block.type), id: block.id as string | undefined, name: block.name as string | undefined, json: "" });
+  #blockStart(index: number, block: Block): StreamEvent[] {
+    const type = String(block.type);
+    const name = block.name as string | undefined;
+    this.#blocks.set(index, { type, id: block.id as string | undefined, name, json: "" });
+    if (type === "tool_use") return [{ type: "block-start", kind: "tool", name: this.#toolNames.get(name ?? "") ?? name }];
+    if (type === "text") return [{ type: "block-start", kind: "text" }];
+    return type.includes("thinking") ? [{ type: "block-start", kind: "thinking" }] : [];
   }
 
   #delta(index: number, delta: Record<string, string>): StreamEvent[] {
@@ -264,12 +289,13 @@ export class AnthropicStreamDecoder {
 
   #blockStop(index: number): StreamEvent[] {
     const block = this.#blocks.get(index);
+    const end: StreamEvent[] = block && (block.type === "tool_use" || block.type === "text" || block.type.includes("thinking")) ? [{ type: "block-end" }] : [];
     if (block?.type === "tool_use") {
       const name = block.name ?? "";
-      return [{ type: "tool-call", call: { id: block.id ?? "", name: this.#toolNames.get(name) ?? name, arguments: parseJsonObject(block.json) } }];
+      return [...end, { type: "tool-call", call: { id: block.id ?? "", name: this.#toolNames.get(name) ?? name, arguments: parseJsonObject(block.json) } }];
     }
-    if (block?.type === "thinking" && block.signature) return [{ type: "reasoning-signature", signature: block.signature }];
-    return [];
+    if (block?.type === "thinking" && block.signature) return [...end, { type: "reasoning-signature", signature: block.signature }];
+    return end;
   }
 
   #messageDelta(delta: Record<string, string | undefined>, u: Num): void {

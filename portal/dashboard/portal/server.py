@@ -38,6 +38,8 @@ from .media import media_paths, shown_files
 from .mesh import parse as remote
 from .prs import parse_pr_ref, review_chat_prompt
 from .restart_panel import RestartPanel
+from .voice import Voice
+from .voice import kinds as voice_kinds
 
 log = logging.getLogger("hermes.portal")
 
@@ -98,6 +100,7 @@ class Portal(AuthRoutes, LocalAPI):
         inspector=None,
         read_only=False,
         prs=None,
+        release_update=None,
         clock=time.time,
     ):
         self.vapid = vapid
@@ -115,6 +118,8 @@ class Portal(AuthRoutes, LocalAPI):
         self.read_only = bool(read_only)
         # GitHub PR tracker (`prs.PRService`), else None.
         self.prs = prs
+        # The installed Nako release and its update job (`release_update.ReleaseUpdate`), else None.
+        self.release_update = release_update
         # Desktop sign-ins the browser approved, waiting for the app: code -> challenge, passkey, expiry.
         self.handoffs = {}
         parsed = urlparse(origin)
@@ -122,6 +127,8 @@ class Portal(AuthRoutes, LocalAPI):
             raise ValueError("origin must be an http(s) URL")
         self.hub = hub
         self.store = store
+        # Reading replies aloud: providers and clips (`voice.Voice`), next to the portal's database.
+        self.voice = Voice(store, store.path.parent / "voice")
         hub.sign_off_on = store.meta("signoff", "on") != "off"
         self._scheme = parsed.scheme
         self.origin = f"{parsed.scheme}://{parsed.netloc}"
@@ -205,12 +212,21 @@ class Portal(AuthRoutes, LocalAPI):
         app = web.Application(client_max_size=MAX_BODY, middlewares=[self._guard])
         r = app.router
         app.cleanup_ctx.append(self.restart_panel.lifecycle)
+        app.cleanup_ctx.append(self.voice.lifecycle)
         r.add_get('/api/gateway/restart', self.gateway_restart)
         r.add_post('/api/gateway/restart', self.gateway_restart)
         r.add_get("/api/me", self.me)
         r.add_post("/api/me/name", self.set_name)
         r.add_get("/api/signoff", self.sign_off)
         r.add_post("/api/signoff", self.set_sign_off)
+        r.add_get("/api/voice", self.voice_settings)
+        r.add_post("/api/voice/providers", self.put_voice_provider)
+        r.add_post("/api/voice/providers/{provider}/remove", self.remove_voice_provider)
+        r.add_get("/api/voice/providers/{provider}/options", self.voice_options)
+        r.add_post("/api/voice/active", self.set_voice_active)
+        r.add_post("/api/voice/speed", self.set_voice_speed)
+        r.add_post("/api/voice/speak", self.speak)
+        r.add_get("/api/voice/clips/{clip}", self.voice_clip)
         r.add_get("/api/profile", self.profile)
         r.add_get("/api/backend", self.backend)
         r.add_post("/api/backend", self.set_backend)
@@ -219,6 +235,8 @@ class Portal(AuthRoutes, LocalAPI):
         r.add_get("/api/model", self.model)
         r.add_post("/api/model", self.set_model)
         r.add_get("/api/errors", self.agent_errors)
+        r.add_get("/api/timings", self.turn_timings)
+        r.add_get("/api/timings/{turn}", self.turn_timeline)
         r.add_get("/api/usage", self.usage)
         r.add_post("/api/usage/reset", self.use_reset)
         r.add_get("/api/model-picks", self.model_picks)
@@ -231,6 +249,8 @@ class Portal(AuthRoutes, LocalAPI):
         r.add_get("/api/sessions/{session}/prs", self._auth(self.session_prs))
         r.add_post("/api/prs/review-chat", self._auth(self.start_review_chat))
         r.add_get("/api/machine-load", self._auth(self.read_machine_load))
+        r.add_get("/api/release", self._auth(self.release))
+        r.add_post("/api/release/update", self._auth(self.update_release))
         r.add_post("/api/register/options", self.register_options)
         r.add_post("/api/register/finish", self.register_finish)
         r.add_post("/api/login/options", self.login_options)
@@ -546,6 +566,23 @@ class Portal(AuthRoutes, LocalAPI):
             raise web.HTTPNotFound(text=json.dumps({"error": "machine load isn't available here"}), content_type="application/json")
         return web.json_response(await asyncio.to_thread(self.machine_load.read))
 
+    async def release(self, request):
+        """The installed release, the newest one on its channel, and whether an update is running."""
+        fresh = request.query.get("check") == "1"
+        view = await self.release_update.view(fresh) if self.release_update is not None else None
+        if view is None:
+            raise web.HTTPNotFound(text=json.dumps({"error": "this portal doesn't run from an installed release"}), content_type="application/json")
+        return web.json_response(view)
+
+    async def update_release(self, request):
+        """Start the update job, which installs the newest release and hands over to it."""
+        if self.release_update is None:
+            raise web.HTTPNotFound(text=json.dumps({"error": "this portal doesn't run from an installed release"}), content_type="application/json")
+        try:
+            return web.json_response(await self.release_update.start())
+        except ValueError as error:
+            return web.json_response({"error": str(error)}, status=409)
+
     async def set_name(self, request):
         """The name the new-chat greeting uses, kept here so every device says the same thing."""
         self._require(request)
@@ -591,6 +628,66 @@ class Portal(AuthRoutes, LocalAPI):
     async def toggle_model_favorite(self, request):
         self._require(request)
         return web.json_response(self.store.toggle_model_favorite(await request.json()))
+
+    # Reading replies aloud: the voice providers in Settings > Voice and the clips they make.
+
+    async def _voice_secret(self, name):
+        hub = await self._hub()
+        return await hub.secret(name)
+
+    async def voice_settings(self, request):
+        """The providers set up, which one reads, the kinds on offer, and whether each key is stored."""
+        self._require(request)
+        settings = self.voice.settings()
+        stored = None
+        if self.hub.connected:
+            listed = await self.hub.secrets()
+            stored = None if listed is None else {row["name"] for row in listed}
+        for row in settings["providers"]:
+            row["has_key"] = None if stored is None else row["secret"] in stored
+        return web.json_response({**settings, "kinds": voice_kinds()})
+
+    async def put_voice_provider(self, request):
+        self._require(request)
+        self.voice.put_provider(await request.json())
+        return await self.voice_settings(request)
+
+    async def remove_voice_provider(self, request):
+        self._require(request)
+        self.voice.remove_provider(request.match_info["provider"])
+        return await self.voice_settings(request)
+
+    async def set_voice_active(self, request):
+        self._require(request)
+        active = (await request.json()).get("active")
+        self.voice.set_active(None if active is None else str(active))
+        return await self.voice_settings(request)
+
+    async def set_voice_speed(self, request):
+        self._require(request)
+        self.voice.set_speed((await request.json()).get("speed") or 0)
+        return await self.voice_settings(request)
+
+    async def voice_options(self, request):
+        self._require(request)
+        return web.json_response(await self.voice.options(request.match_info["provider"], self._voice_secret))
+
+    async def speak(self, request):
+        """Read a reply in the active voice; answers the clip's id and when each word is said."""
+        self._require(request)
+        text = str((await request.json()).get("text") or "")
+        clip, words = await self.voice.speak(text, self._voice_secret)
+        return web.json_response({"clip": clip, "words": words})
+
+    async def voice_clip(self, request):
+        self._require(request)
+        try:
+            path = self.voice.clip_path(request.match_info["clip"])
+        except LookupError:
+            raise web.HTTPNotFound(text=json.dumps({"error": "No such clip"}), content_type="application/json") from None
+        response = web.FileResponse(path, headers={"Content-Type": "audio/mpeg"})
+        response.headers["Cache-Control"] = "private, max-age=31536000, immutable"
+        return response
 
     async def profile(self, request):
         """The Hermes profile the portal shows, and the ones it could."""
@@ -648,8 +745,43 @@ class Portal(AuthRoutes, LocalAPI):
         raw = request.query.get("before")
         if raw is not None and (not raw.isascii() or not raw.isdecimal() or len(raw) > 16 or not 0 < int(raw) < 2**53):
             raise web.HTTPBadRequest(text='{"error":"Invalid error cursor"}', content_type="application/json")
-        rows = await asyncio.to_thread(self.hub.backend.agent_errors, int(raw) if raw else None)
+        include_shell = request.query.get("shell") != "0"
+        before = int(raw) if raw else None
+        rows = await asyncio.to_thread(
+            self.hub.backend.agent_errors, before, include_shell
+        ) if not include_shell else await asyncio.to_thread(self.hub.backend.agent_errors, before)
         return web.json_response(rows)
+
+    async def turn_timings(self, request):
+        """Recent turns of one chat, or of the shown profile, each with where its time went."""
+        self._require(request)
+        session = request.query.get("session") or None
+        raw = request.query.get("before")
+        try:
+            before = float(raw) if raw else None
+        except ValueError:
+            before = -1
+        if (session and len(session) > 200) or (before is not None and not 0 < before < 2**53):
+            raise web.HTTPBadRequest(text='{"error":"Invalid timings request"}', content_type="application/json")
+        return web.json_response(await self._timings("turn_timings", session, before))
+
+    async def turn_timeline(self, request):
+        """One turn step by step."""
+        self._require(request)
+        raw = request.match_info["turn"]
+        if not raw.isascii() or not raw.isdecimal() or len(raw) > 16:
+            raise web.HTTPBadRequest(text='{"error":"Invalid turn"}', content_type="application/json")
+        turn = await self._timings("turn_timeline", int(raw))
+        if turn is None:
+            raise web.HTTPNotFound(text='{"error":"No timing saved for that turn"}', content_type="application/json")
+        return web.json_response(turn)
+
+    async def _timings(self, method, *args):
+        try:
+            return await asyncio.to_thread(getattr(self.hub.backend, method), *args)
+        except (AttributeError, LookupError, ValueError):
+            # A backend that records no turn timing, or a Nako from before it did.
+            raise web.HTTPNotFound(text='{"error":"This Nako records no turn timing"}', content_type="application/json") from None
 
     async def usage(self, request):
         """How much of each signed-in account's plan the shown profile has used."""

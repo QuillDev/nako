@@ -17,13 +17,18 @@ import type { AgentRuntimeFacade, CommandInfo, NakoRuntime, TurnCallbacks, TurnO
 import { SkillsStore } from "../skills/store.ts";
 import type { CronJob } from "../tools/cron.ts";
 import type { PortalApiCall } from "../tools/groups.ts";
-import { type BuiltinTools, createBuiltinTools, ToolRegistry } from "../tools/index.ts";
+import { type BuiltinToolDeps, type BuiltinTools, createBuiltinTools, ToolRegistry } from "../tools/index.ts";
 import type { SendMessageFn } from "../tools/messaging.ts";
-import { compactIfNeeded, splitHistory } from "./compaction.ts";
+import { COMPACTION_THRESHOLD, compactIfNeeded, estimateTokens, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
+import { MACHINE_SOURCES } from "../providers/claude-cache-warmer.ts";
 import { runAgentTurn } from "./loop.ts";
 import { slackSenderHint, slackSilenceHint } from "../transports/slack-silence.ts";
+import { discordGuest, discordGuestHint, discordOwners, discordSenderHint } from "../transports/discord.ts";
 import { buildSystemPrompt } from "./prompt.ts";
 import { span } from "../trace.ts";
+
+/** A chat compacts at its cache edge once its context is at least this share of the compaction threshold. */
+const CACHE_EDGE_CONTEXT_SHARE = 0.5;
 
 const BUILTIN_COMMANDS: CommandInfo[] = [
   { name: "stop", description: "Stop the running turn", skill: false },
@@ -134,7 +139,11 @@ export type AgentFacadeOptions = {
   portalApiCall?: PortalApiCall;
   onSendMessage?: SendMessageFn;
   runCronJob?: (job: CronJob, ctx: ToolContext) => Promise<unknown>;
+  onProcessExit?: BuiltinToolDeps["onProcessExit"];
 };
+
+/** What a Discord guest may use: searching the web, and nothing that reads this machine or the network behind it. */
+const GUEST_TOOLS = new Set(["web_search"]);
 
 const TOOLSET_BY_TOOL: Record<string, string> = {
   read_file: "file",
@@ -362,10 +371,8 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       fetch: this.#options.fetch,
       baseUrls: this.#options.baseUrls,
     });
-    const memory = new MemoryStore(profileHome, {
-      memory: config.memory?.memory_char_limit,
-      user: config.memory?.user_char_limit,
-    });
+    registry.claude.warmer.onEdge = (sessionId) => void this.#runtime.whenIdle(sessionId, () => this.#compactAtCacheEdge(profile, sessionId));
+    const memory = new MemoryStore(profileHome, config.memory?.user_char_limit);
     const skills = new SkillsStore(profileHome);
     const vault = this.#runtime.vault(profile);
 
@@ -381,6 +388,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       portalApiCall: this.#options.portalApiCall,
       onSendMessage: this.#options.onSendMessage,
       runCronJob: this.#options.runCronJob,
+      onProcessExit: this.#options.onProcessExit,
       onSecretRequest: async (req) => {
         const ask = this.#activeAsks.get(req.sessionId);
         if (!ask) throw new Error("No portal client is attached to this turn");
@@ -425,6 +433,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     if (!existing) return;
     this.#contexts.delete(profile);
     existing.tools.shutdown();
+    await existing.registry.close().catch(() => undefined);
     await existing.mcp.shutdown().catch(() => undefined);
   }
 
@@ -519,24 +528,62 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     return null;
   }
 
+  /** A Discord chat a guest opened; it gets no tools, memory or skills. */
+  #guest(request: TurnRequest, ctx: ProfileContext): boolean {
+    return request.session.source === "discord" && discordGuest(request.session.user_id, discordOwners(ctx.env));
+  }
+
+  /** The turn as it runs: a guest's turn has every toolset removed. */
+  #scoped(turn: TurnRequest, ctx: ProfileContext): TurnRequest {
+    return this.#guest(turn, ctx) ? { ...turn, enabledToolsets: [] } : turn;
+  }
+
+  /** The tools a turn may see and call: a guest gets only GUEST_TOOLS, by name. */
+  #toolSpecs(request: TurnRequest, ctx: ProfileContext, specs: ToolSchemaSpec[]): ToolSchemaSpec[] {
+    if (!this.#guest(request, ctx)) return filterToolsForToolsets(specs, request.enabledToolsets, Object.keys(ctx.config.mcp_servers ?? {}));
+    return specs.filter(spec => GUEST_TOOLS.has(spec.name));
+  }
+
   #sessionPrompt(request: TurnRequest, ctx: ProfileContext): Promise<string> {
     const slack = slackSettings(ctx.config);
     const channel = (request.session.chat_id ?? "").split(":")[0]!;
+    const guest = this.#guest(request, ctx);
     const extra =
       request.session.source === "portal"
         ? "You are chatting in the user's private Nako Portal app. End every reply with <signoff>...</signoff> on its own line: a 3-9 word lowercase aside about the specific thing you just did."
         : request.session.source === "slack"
           ? [slackSilenceHint, slackSenderHint, slack.append, slack.channelPrompts[channel]].filter(Boolean).join("\n\n")
-          : undefined;
+          : request.session.source === "discord"
+            ? [discordSenderHint, guest ? discordGuestHint : ""].filter(Boolean).join("\n\n")
+            : undefined;
     return this.#runtime.store.sessionPrompt(request.session.id, request.profile, () => buildSystemPrompt({
       profileHome: request.profileHome,
       soul: request.systemPrompt,
-      memory: ctx.memory,
-      skills: ctx.skills,
-      memoryEnabled: ctx.config.memory?.memory_enabled,
+      memory: guest ? undefined : ctx.memory,
+      skills: guest ? undefined : ctx.skills,
       userProfileEnabled: ctx.config.memory?.user_profile_enabled,
       extra,
     }));
+  }
+
+  /**
+   * An idle chat whose cache keep-alives ran out compacts now, while its next message has to write the
+   * prompt again anyway. Only a chat someone types into, with at least half the compaction threshold
+   * in context, as Hermes does at its cache edge.
+   */
+  async #compactAtCacheEdge(profile: string, sessionId: string): Promise<void> {
+    const ctx = this.#getContext(profile);
+    const session = await this.#runtime.store.getSession(sessionId);
+    if (!session || MACHINE_SOURCES.has(session.source)) return;
+    const routes = this.#resolveRoutes(ctx, session.provider, session.model);
+    if (routes.length === 0) return;
+    const contextWindow = Math.min(...routes.map(route => contextWindowFor(route.model)));
+    const systemPrompt = await this.#runtime.store.getKv(`nako_prompt:${JSON.stringify([profile, sessionId])}`) ?? "";
+    const { summaries, conversation } = splitHistory(await this.#runtime.store.getMessages(sessionId, { activeOnly: true }));
+    const tokens = estimateTokens([...summaryMessages(summaries), ...conversation.map(row => rowToMessage(row))], systemPrompt);
+    if (tokens < contextWindow * COMPACTION_THRESHOLD * CACHE_EDGE_CONTEXT_SHARE) return;
+    await compactIfNeeded({ store: this.#runtime.store, sessionId, routes, systemPrompt, contextWindow, force: true, keepRatio: 0.25 })
+      .catch(() => undefined);
   }
 
   async #resolveEffort(request: TurnRequest, ctx: ProfileContext): Promise<string | undefined> {
@@ -553,7 +600,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const nativeTools = request.enabledToolsets == null;
     const providerTools = new ToolRegistry();
     const all = ctx.tools.registry.list();
-    const enabled = filterToolsForToolsets(all.map(t => ctx.tools.registry.spec(t)), request.enabledToolsets, Object.keys(ctx.config.mcp_servers ?? {}));
+    const enabled = this.#toolSpecs(request, ctx, all.map(t => ctx.tools.registry.spec(t)));
     const names = new Set(enabled.map(t => t.name));
     const native = new Set(["file", "terminal", "web", "vision", "code_execution", "todo"]);
     providerTools.registerAll(all.filter(t => names.has(t.name) && !(nativeTools && native.has(TOOLSET_BY_TOOL[t.name] ?? ""))));
@@ -573,8 +620,9 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     };
   }
 
-  async runTurn(request: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
-    const ctx = this.#getContext(request.profile);
+  async runTurn(turn: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
+    const ctx = this.#getContext(turn.profile);
+    const request = this.#scoped(turn, ctx);
     const slash = await this.#handleSlashCommand(request, ctx);
     if (slash) return slash;
 
@@ -594,11 +642,8 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const systemPrompt = await span("build prompt", () => this.#sessionPrompt(request, ctx));
     const reasoningEffort = await span("read chat settings", () => this.#resolveEffort(request, ctx));
     const serviceTier = await span("read chat settings", () => this.#sessionTier(ctx, request.session.id, routes[0]!));
-    const specs = filterToolsForToolsets(
-      ctx.tools.registry.specs(),
-      request.enabledToolsets,
-      Object.keys(ctx.config.mcp_servers ?? {}),
-    );
+    const specs = this.#toolSpecs(request, ctx, ctx.tools.registry.specs());
+    const callable = new Set(specs.map(spec => spec.name));
 
     let roundText = "";
     this.#activeAsks.set(request.session.id, callbacks.ask);
@@ -611,7 +656,10 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         tools: specs,
         agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, cwd, callbacks) : undefined,
         executor: {
-          execute: (call: ToolCall, toolCtx) => ctx.tools.registry.call(call.name, call.arguments, toolCtx),
+          // A call to a tool the turn wasn't given never runs (tool_call reaches the rest through itself).
+          execute: (call: ToolCall, toolCtx) => callable.has(call.name) || !this.#guest(request, ctx)
+            ? ctx.tools.registry.call(call.name, call.arguments, toolCtx)
+            : Promise.resolve({ error: `"${call.name}" isn't available here` }),
         },
         toolContext: {
           profileName: request.profile,
@@ -658,6 +706,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       return { text: result.text, outcome, persisted: true };
     } finally {
       this.#activeAsks.delete(request.session.id);
+      ctx.registry.claude.warmer.endTurn(request.session.id);
     }
   }
 
@@ -843,6 +892,12 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     };
   }
 
+  /** Keeps `model` when `provider` offers it, otherwise that provider's first model. */
+  async #modelOffered(profile: string, provider: string, model: string): Promise<string> {
+    const offered = (await this.models(profile)).find((row) => row.provider === provider)?.models ?? [];
+    return offered.length === 0 || offered.includes(model) ? model : offered[0]!;
+  }
+
   async setSessionModel(profile: string, sessionId: string, body: unknown): Promise<unknown> {
     const parsed = ModelBodySchema.parse(body ?? {});
     const session = await this.#runtime.store.getSession(sessionId);
@@ -855,7 +910,8 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       await this.#runtime.store.setKv(`session_speed:${sessionId}`, "");
     } else {
       const provider = parsed.provider ? canonicalProviderId(parsed.provider) : (session.provider ?? def.provider);
-      const model = parsed.model ?? session.model ?? def.model;
+      const kept = session.model ?? def.model;
+      const model = parsed.model ?? (parsed.provider ? await this.#modelOffered(profile, provider, kept) : kept);
       if (!model) throw new Error("Pick a model");
       await this.#runtime.store.setSessionModel(sessionId, model, provider);
       if (parsed.speed !== undefined) await this.#runtime.store.setKv(`session_speed:${sessionId}`, parsed.speed);
@@ -997,6 +1053,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     this.signIns.shutdown();
     for (const ctx of this.#contexts.values()) {
       ctx.tools.shutdown();
+      await ctx.registry.close().catch(() => undefined);
       await ctx.mcp.shutdown().catch(() => undefined);
     }
     this.#contexts.clear();

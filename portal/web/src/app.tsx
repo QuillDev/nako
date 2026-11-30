@@ -122,6 +122,7 @@ function AppContent() {
             createGroup={portal.createGroup}
             updateGroup={portal.updateGroup}
             deleteGroup={portal.deleteGroup}
+            archiveGroup={portal.archiveGroup}
             setError={portal.setError}
             rename={portal.rename}
             route={portal.route}

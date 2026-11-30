@@ -4,7 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
-import { type AgyToolTurn, serveAgyTools } from "./agy-mcp.ts";
+import { type AgyToolTurn, RESULT_PAGE_TOOL, serveAgyTools } from "./agy-mcp.ts";
 import { ProviderHttpError } from "./http.ts";
 import type { AgentToolHost, StreamEvent, ToolCall, ToolSchemaSpec } from "./types.ts";
 
@@ -30,7 +30,7 @@ function nakoTool(update: Update, host?: AgentToolHost): string | undefined {
       ? raw.ToolName
       : undefined;
   const name = direct ?? proxy;
-  return host?.tools.some((tool) => tool.name === name) ? name : undefined;
+  return host && [...host.tools, RESULT_PAGE_TOOL].some((tool) => tool.name === name) ? name : undefined;
 }
 
 type AcpResult = {
@@ -72,6 +72,21 @@ function* finishTurn(result: AcpResult, answer: string): Generator<StreamEvent> 
       },
     };
   yield { type: "done", finishReason: "stop" };
+}
+
+function toolEndContent(u: Update): string {
+  const raw = u.rawOutput;
+  if (u.status === "failed" && raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const out = (raw as Record<string, unknown>).output;
+    if (typeof out === "string") {
+      if (out.trim()) return out.trim();
+      if (Object.keys(raw).length === 1) return "Tool failed with no output";
+    }
+    if (Object.keys(raw).length === 0) return "Tool failed with no output";
+  }
+  const output = raw ?? u.content ?? u.status;
+  const text = typeof output === "string" ? output : JSON.stringify(output);
+  return u.status === "failed" && !text.trim() ? "Tool failed with no output" : text;
 }
 
 class AcpTranscript {
@@ -122,11 +137,10 @@ class AcpTranscript {
     if (u.status === "completed" || u.status === "failed") {
       this.running.delete(id);
       this.seen.add(id);
-      const output = u.rawOutput ?? u.content ?? u.status;
       yield {
         type: "provider-tool-end",
         call: entry.call,
-        content: typeof output === "string" ? output : JSON.stringify(output),
+        content: toolEndContent(u),
         isError: u.status === "failed",
         durationMs: performance.now() - entry.started,
       };
@@ -382,7 +396,7 @@ function privateGeminiDir(
     args: server.args,
     env: Object.fromEntries(server.env.map((e) => [e.name, e.value])),
     timeoutSeconds: -1,
-    tools: Object.fromEntries(tools.map((tool) => [tool.name, { eager: true }])),
+    tools: Object.fromEntries([...tools, RESULT_PAGE_TOOL].map((tool) => [tool.name, { eager: true }])),
   };
   writeFileSync(join(dir, "config", "mcp_config.json"), JSON.stringify({ mcpServers: { [server.name]: entry } }), { mode: 0o600 });
   return { args: ["--gemini-dir", dir], remove: () => rmSync(dir, { recursive: true, force: true }) };

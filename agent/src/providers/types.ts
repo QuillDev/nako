@@ -47,6 +47,8 @@ export type AgentToolHost = {
 
 export type CompletionRequest = {
   sessionId?: string;
+  /** Where the chat lives (portal, slack, cron...). Providers use it to tell people from scheduled work. */
+  source?: string;
   agentHost?: AgentToolHost;
   model: string;
   systemPrompt?: string;
@@ -64,6 +66,11 @@ export type StreamEvent =
   | { type: "text-delta"; text: string }
   | { type: "reasoning-delta"; text: string }
   | { type: "reasoning-signature"; signature: string }
+  /** The provider accepted the request and began its reply. */
+  | { type: "request-accepted" }
+  /** One part of the reply began or ended: hidden thinking, visible text, or a tool call being written. */
+  | { type: "block-start"; kind: "thinking" | "text" | "tool"; name?: string }
+  | { type: "block-end" }
   | { type: "tool-call"; call: ToolCall }
   | { type: "provider-tool-start"; call: ToolCall }
   | { type: "provider-tool-end"; call: ToolCall; content: string; isError: boolean; durationMs: number }

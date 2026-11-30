@@ -1,58 +1,67 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-export type MemoryTarget = "memory" | "user";
-
 export type MemoryOperation =
   | { action: "add"; content: string }
   | { action: "patch"; old_text: string; content: string }
   | { action: "remove"; old_text: string };
 
-export type MemoryResult = {
-  target: MemoryTarget;
-  entries: string[];
-  chars: number;
-  limit: number;
-};
+export type MemoryResult = { entries: string[]; chars: number; limit: number };
 
 const DELIMITER = "\n§\n";
 
+function parse(raw: string): string[] {
+  return raw.trim().split(/\n§\n/).map((entry) => entry.trim()).filter(Boolean);
+}
+
+/**
+ * The profile: standing rules and preferences sent with every conversation. It is one small file
+ * on purpose. Commands, paths and how-tos live in skills, which load only when a task needs them.
+ */
 export class MemoryStore {
   readonly #dir: string;
-  readonly #limits: Record<MemoryTarget, number>;
+  readonly #limit: number;
 
-  constructor(profileHome: string, limits?: { memory?: number; user?: number }) {
+  constructor(profileHome: string, limit = 2200) {
     this.#dir = join(profileHome, "memories");
     mkdirSync(this.#dir, { recursive: true, mode: 0o700 });
-    this.#limits = {
-      memory: limits?.memory ?? 2200,
-      user: limits?.user ?? 1375,
-    };
+    this.#limit = limit;
+    this.#foldNotes();
   }
 
-  #filePath(target: MemoryTarget): string {
-    return join(this.#dir, target === "memory" ? "MEMORY.md" : "USER.md");
+  get #path(): string {
+    return join(this.#dir, "USER.md");
   }
 
-  readEntries(target: MemoryTarget): string[] {
-    const path = this.#filePath(target);
-    if (!existsSync(path)) return [];
-    const raw = readFileSync(path, "utf8").trim();
-    if (!raw) return [];
-    return raw
-      .split(/\n§\n/)
-      .map((entry) => entry.trim())
-      .filter(Boolean);
+  /** Profiles used to keep a second file of the agent's own notes; its entries join the profile once. */
+  #foldNotes(): void {
+    const notes = join(this.#dir, "MEMORY.md");
+    if (!existsSync(notes)) return;
+    const kept = this.readEntries();
+    const added = parse(readFileSync(notes, "utf8")).filter((entry) => !kept.includes(entry));
+    if (added.length) this.#write([...kept, ...added]);
+    renameSync(notes, join(this.#dir, "MEMORY.md.folded"));
   }
 
-  render(target: MemoryTarget): { text: string; chars: number; limit: number } {
-    const entries = this.readEntries(target);
-    const text = entries.join(DELIMITER);
-    return { text, chars: text.length, limit: this.#limits[target] };
+  #write(entries: string[]): string {
+    const joined = entries.join(DELIMITER);
+    const tmp = `${this.#path}.tmp.${process.pid}`;
+    writeFileSync(tmp, joined ? `${joined}\n` : "", "utf8");
+    renameSync(tmp, this.#path);
+    return joined;
   }
 
-  apply(target: MemoryTarget, operations: readonly MemoryOperation[]): MemoryResult {
-    const entries = [...this.readEntries(target)];
+  readEntries(): string[] {
+    return existsSync(this.#path) ? parse(readFileSync(this.#path, "utf8")) : [];
+  }
+
+  render(): { text: string; chars: number; limit: number } {
+    const text = this.readEntries().join(DELIMITER);
+    return { text, chars: text.length, limit: this.#limit };
+  }
+
+  apply(operations: readonly MemoryOperation[]): MemoryResult {
+    const entries = this.readEntries();
 
     for (const op of operations) {
       if (op.action === "add") {
@@ -83,19 +92,12 @@ export class MemoryStore {
       }
     }
 
-    const joined = entries.join(DELIMITER);
-    const limit = this.#limits[target];
-    if (joined.length > limit) {
+    const size = entries.join(DELIMITER).length;
+    if (size > this.#limit) {
       throw new Error(
-        `Memory "${target}" would exceed character limit (${joined.length}/${limit}). Remove or shorten existing entries in the same batch.`,
+        `The profile would exceed its character limit (${size}/${this.#limit}). Remove or shorten entries in the same batch, or put commands, paths and how-tos in a skill instead.`,
       );
     }
-
-    const path = this.#filePath(target);
-    const tmp = `${path}.tmp.${process.pid}`;
-    writeFileSync(tmp, joined ? `${joined}\n` : "", "utf8");
-    renameSync(tmp, path);
-
-    return { target, entries, chars: joined.length, limit };
+    return { entries, chars: this.#write(entries).length, limit: this.#limit };
   }
 }

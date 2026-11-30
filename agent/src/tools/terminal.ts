@@ -8,6 +8,8 @@ import { defineTool, type RegisteredTool } from "./registry.ts";
 import { expandPath, headTail, scratchDir, spill, which } from "./shared.ts";
 
 const INLINE_LIMIT = 50_000;
+/** The longest a foreground command, or one wait on a background one, may hold a turn. */
+const FOREGROUND_LIMIT_S = 600;
 const BACKGROUND_BUFFER_LIMIT = 2_000_000;
 const SHELL_NOISE = new Set(["_", "SHLVL", "PWD", "OLDPWD", "NAKO_TERM_STATE"]);
 
@@ -25,7 +27,13 @@ type BackgroundProcess = {
   startedAt: number;
   exitCode: number | null;
   done: Promise<void>;
+  killed?: boolean;
 };
+
+/** A background process started with notify=true ended on its own; `text` is what its chat should be told. */
+export type ProcessExit = { sessionId: string; profile: string; platform?: string; chatId?: string; text: string };
+
+const NOTICE_OUTPUT_LIMIT = 4_000;
 
 function baseEnv(): Record<string, string> {
   const env: Record<string, string> = {};
@@ -62,9 +70,11 @@ export class TerminalManager {
   readonly #defaultCwd: string | undefined;
   readonly #shells = new Map<string, ShellState>();
   readonly #procs = new Map<string, BackgroundProcess>();
+  readonly #onExit: ((exit: ProcessExit) => void) | undefined;
   #nextId = 1;
 
-  constructor(options: { profileHome: string; vault?: SecretsVault; defaultCwd?: string }) {
+  constructor(options: { profileHome: string; vault?: SecretsVault; defaultCwd?: string; onExit?: (exit: ProcessExit) => void }) {
+    this.#onExit = options.onExit;
     this.#profileHome = options.profileHome;
     this.#vault = options.vault;
     this.#defaultCwd = options.defaultCwd;
@@ -151,7 +161,7 @@ export class TerminalManager {
     return result;
   }
 
-  startBackground(ctx: ToolContext, command: string, options: { workdir?: string; pty: boolean }): BackgroundProcess {
+  startBackground(ctx: ToolContext, command: string, options: { workdir?: string; pty: boolean; notify?: boolean }): BackgroundProcess {
     const state = this.shell(ctx);
     const cwd = options.workdir ? expandPath(options.workdir, state.cwd) : state.cwd;
     const id = `proc_${this.#nextId++}`;
@@ -185,7 +195,21 @@ export class TerminalManager {
       })();
     }
     this.#procs.set(id, entry);
+    if (options.notify) void entry.done.then(() => this.#notify(entry, ctx));
     return entry;
+  }
+
+  /** Tells the chat a process it asked to hear about has ended. One it killed itself is not news. */
+  #notify(entry: BackgroundProcess, ctx: ToolContext): void {
+    if (entry.killed || !this.#onExit) return;
+    const output = this.takeNew(entry).trimEnd().slice(-NOTICE_OUTPUT_LIMIT);
+    const seconds = Math.round((Date.now() - entry.startedAt) / 1000);
+    const text = [
+      `[Background process ${entry.id} exited with code ${entry.exitCode} after ${seconds}s. This is not a message from the user.`,
+      `Command: ${entry.command.slice(0, 300)}`,
+      output ? `Last output:\n${output}` : "It printed nothing new.",
+    ].join("\n") + "]";
+    this.#onExit({ sessionId: entry.sessionId, profile: ctx.profileName, platform: ctx.platform, chatId: ctx.chatId, text });
   }
 
   get(id: string): BackgroundProcess | undefined {
@@ -230,7 +254,9 @@ export class TerminalManager {
   }
 
   kill(entry: BackgroundProcess): void {
-    if (entry.exitCode === null) killTree(entry.proc);
+    if (entry.exitCode !== null) return;
+    entry.killed = true;
+    killTree(entry.proc);
   }
 
   shutdown(): void {
@@ -262,18 +288,23 @@ export function createTerminalTools(manager: TerminalManager): RegisteredTool[] 
   const terminal = defineTool({
     name: "terminal",
     description:
-      "Run a shell command. The working directory and exported variables persist between calls in this session. Foreground output over 50K chars is head+tail truncated with the full text saved to a file. background=true starts a tracked process and returns its session_id for process_manage.",
+      "Run a shell command. The working directory and exported variables persist between calls in this session. Foreground output over 50K chars is head+tail truncated with the full text saved to a file. background=true starts a tracked process and returns its session_id for process_manage; add notify=true to be told in this chat when it exits. A timeout over 600 runs the command in the background with notify. Never sleep or poll in the foreground for something slow (CI, a review, a deploy, a long job): run the waiting command itself with background=true and notify=true, then end the turn.",
     parameters: z.object({
       command: z.string().min(1),
       background: z.boolean().default(false),
-      timeout: z.number().int().min(1).max(600).default(180),
+      notify: z.boolean().default(false),
+      timeout: z.number().int().min(1).default(180),
       workdir: z.string().optional(),
       pty: z.boolean().default(false),
     }),
-    execute: async ({ command, background, timeout, workdir, pty }, ctx) => {
+    execute: async ({ command, background, notify, timeout, workdir, pty }, ctx) => {
       if (background) {
-        const entry = manager.startBackground(ctx, command, { workdir, pty });
+        const entry = manager.startBackground(ctx, command, { workdir, pty, notify });
         return describe(entry);
+      }
+      if (timeout > FOREGROUND_LIMIT_S) {
+        const entry = manager.startBackground(ctx, command, { workdir, pty, notify: true });
+        return { ...describe(entry), note: `A foreground command may run ${FOREGROUND_LIMIT_S}s at most, so this one runs in the background. This chat is told when it exits: end the turn instead of waiting on it.` };
       }
       return manager.runForeground(ctx, command, { timeoutS: timeout, workdir });
     },
@@ -282,12 +313,12 @@ export function createTerminalTools(manager: TerminalManager): RegisteredTool[] 
   const processManage = defineTool({
     name: "process_manage",
     description:
-      "Manage background processes started with terminal(background=true): list, poll (new output), wait (until exit or timeout), write (raw stdin), submit (stdin plus newline), kill.",
+      "Manage background processes started with terminal(background=true): list, poll (new output), wait (until exit or timeout; for a long job prefer notify=true on the terminal call and end the turn), write (raw stdin), submit (stdin plus newline), kill.",
     parameters: z.object({
       action: z.enum(["list", "poll", "wait", "write", "submit", "kill"]),
       session_id: z.string().optional(),
       data: z.string().optional(),
-      timeout: z.number().min(0).max(600).default(30),
+      timeout: z.number().min(0).default(30),
     }),
     execute: async ({ action, session_id, data, timeout }) => {
       if (action === "list") return { processes: manager.list().map(describe) };
@@ -299,7 +330,7 @@ export function createTerminalTools(manager: TerminalManager): RegisteredTool[] 
           return { ...describe(entry), output: manager.takeNew(entry) };
         case "wait": {
           let timer: ReturnType<typeof setTimeout> | undefined;
-          await Promise.race([entry.done, new Promise((r) => (timer = setTimeout(r, timeout * 1000)))]);
+          await Promise.race([entry.done, new Promise((r) => (timer = setTimeout(r, Math.min(timeout, FOREGROUND_LIMIT_S) * 1000)))]);
           clearTimeout(timer);
           return { ...describe(entry), output: manager.takeNew(entry), timed_out: entry.exitCode === null };
         }

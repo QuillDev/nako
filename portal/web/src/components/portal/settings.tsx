@@ -17,12 +17,14 @@ import { useMesh } from "@/lib/mesh"
 import { useMcp } from "@/lib/mcp"
 import { useProviders } from "@/lib/providers"
 import { useSecrets } from "@/lib/secrets"
+import { useVoice } from "@/lib/voice"
 import type { Passkey } from "@/lib/types"
 import { SettingsFrame, SettingsPlaceholder } from "./settings-frame"
 import { SettingsLoading } from "./settings-loading"
 import { useUsage } from "@/lib/usage"
 import { type ModelChoice, modelChoice, ModelPicker } from "./model-picker"
 
+const PerformanceSettings = lazy(() => import("./performance").then(m => ({ default: m.PerformanceSettings })))
 const AgentErrors = lazy(() => import("./agent-errors").then(m => ({ default: m.AgentErrors })))
 const McpSettings = lazy(() => import("./mcp").then(m => ({ default: m.McpSettings })))
 const ProvidersSettings = lazy(() => import("./providers").then(m => ({ default: m.ProvidersSettings })))
@@ -31,6 +33,7 @@ const EnvironmentsSettings = lazy(() => import("./environments").then(m => ({ de
 const MeshSettings = lazy(() => import("./mesh").then(m => ({ default: m.MeshSettings })))
 const UsageSettings = lazy(() => import("./usage-settings").then(m => ({ default: m.UsageSettings })))
 const ModelPresetSettings = lazy(() => import("./model-preset-settings").then(m => ({ default: m.ModelPresetSettings })))
+const VoiceSettings = lazy(() => import("./voice-settings").then(m => ({ default: m.VoiceSettings })))
 const SecretsSettings = lazy(() => import("./secrets-settings").then(m => ({ default: m.SecretsSettings })))
 
 const THEMES: Theme[] = ["system", "light", "dark"]
@@ -170,6 +173,7 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
 
   const [usage, setUsage] = useUsage(setError)
   const secrets = useSecrets()
+  const voice = useVoice()
   const providers = useProviders()
   const mcp = useMcp()
   const mesh = useMesh(portal.machinesSeen)
@@ -248,9 +252,11 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
       </>
     ),
     errors: <AgentErrors />,
+    performance: <PerformanceSettings session={portal.route.view === "settings" ? portal.route.fromChat : undefined} />,
     usage: usage !== "unsupported" && usage !== "failed" && <UsageSettings state={usage} providers={providers || null} session={portal.route.view === "settings" ? portal.route.fromChat : undefined} onUpdate={setUsage} onError={setError} />,
     providers: <ProvidersSettings onError={setError} />,
     secrets: <SecretsSettings onError={setError} />,
+    voice: <VoiceSettings onError={setError} />,
     mcp: <McpSettings onError={setError} />,
     gateway: <GatewayRestart />,
     mesh: <MeshSettings portal={portal} />,
@@ -322,7 +328,7 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
 
   const shown = page ?? "general"
   return <SettingsFrame page={page} hasEnvironments={Boolean(portal.me?.environments)} environmentsTitle={environments?.title}
-    unavailable={{ usage: usage === "unsupported", providers: providers === false, secrets: secrets === false, mcp: mcp === false, mesh: mesh !== null && (!mesh || !mesh.hub) }}
+    unavailable={{ usage: usage === "unsupported", providers: providers === false, secrets: secrets === false, voice: voice === false, mcp: mcp === false, mesh: mesh !== null && (!mesh || !mesh.hub) }}
     error={error || portal.error}>
     <Suspense fallback={<SettingsPlaceholder page={page} />}>{pages[shown] ?? pages.general}</Suspense>
   </SettingsFrame>

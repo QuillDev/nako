@@ -1,7 +1,9 @@
 import { join } from "node:path";
 import { isContextOverflow, PromptByteLimitError } from "../providers/http.ts";
 /** The streaming agent turn: provider rounds, parallel tool execution, steering, cancellation, usage. */
-import { toolFailure } from "../tools/failure.ts";
+import { type Failure, failureOf, failureOfText } from "../tools/failure.ts";
+import { callDetail, exitCodeOf } from "../tools/call-detail.ts";
+import { waitingOn } from "../tools/waiting.ts";
 import type { SessionStore } from "../db/sessions.ts";
 import { contextWindowFor, type ModelRoute, streamWithFallback } from "../providers/registry.ts";
 import type { AgentToolHost, ChatMessage, StreamEvent, ToolCall, ToolContext, ToolSchemaSpec, UsageStats } from "../providers/types.ts";
@@ -41,7 +43,7 @@ export class SteeringQueue {
   }
 }
 
-export type ToolOutcome = { content: string; isError: boolean; durationMs: number };
+export type ToolOutcome = { content: string; isError: boolean; durationMs: number; failure?: Failure; exitCode?: number };
 
 export type TurnStatus = "completed" | "interrupted" | "paused" | "max-turns" | "repeated-errors" | "error";
 
@@ -126,31 +128,71 @@ function addUsage(total: UsageStats, u: UsageStats): void {
   total.reasoningTokens = (total.reasoningTokens ?? 0) + (u.reasoningTokens ?? 0);
 }
 
-async function executeSafely(executor: ToolExecutor, call: ToolCall, ctx: ToolContext): Promise<{ content: string; isError: boolean }> {
+type ToolResult = { content: string; isError: boolean; failure?: Failure; exitCode?: number };
+
+function failed(kind: Failure["kind"], content: string): ToolResult {
+  return { content, isError: true, failure: { kind, reason: content.slice(0, 160) } };
+}
+
+/** What a trace keeps about a failed call. */
+function failureAttrs(failure: Failure | undefined): { errorKind?: string; error?: string } {
+  return failure ? { errorKind: failure.kind, error: failure.reason } : {};
+}
+
+async function executeSafely(executor: ToolExecutor, call: ToolCall, ctx: ToolContext): Promise<ToolResult> {
   try {
     const value = await executor.execute(call, ctx);
-    return { content: stringifyResult(value), isError: toolFailure(call.name, value) !== null };
+    const failure = failureOf(call.name, value);
+    const exitCode = exitCodeOf(value);
+    return { content: stringifyResult(value), isError: failure !== null, ...(failure ? { failure } : {}), ...(exitCode === undefined ? {} : { exitCode }) };
   } catch (error) {
-    return { content: `Error: ${error instanceof Error ? error.message : String(error)}`, isError: true };
+    return failed("tool", `Error: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
 /** Runs one call; an abort resolves it at once as interrupted so the turn can stop without waiting. */
 async function runTool(executor: ToolExecutor | undefined, call: ToolCall, ctx: ToolContext, signal: AbortSignal | undefined): Promise<ToolOutcome> {
   const started = performance.now();
-  const done = (r: { content: string; isError: boolean }): ToolOutcome => ({ ...r, durationMs: performance.now() - started });
-  if (!executor) return done({ content: `Error: no tool executor is configured for "${call.name}"`, isError: true });
-  if (signal?.aborted) return done({ content: "Error: interrupted before the tool ran", isError: true });
-  const { promise: aborted, resolve } = Promise.withResolvers<{ content: string; isError: boolean }>();
+  const done = (r: ToolResult): ToolOutcome => ({ ...r, durationMs: performance.now() - started });
+  if (!executor) return done(failed("tool", `Error: no tool executor is configured for "${call.name}"`));
+  if (signal?.aborted) return done(failed("interrupted", "Error: interrupted before the tool ran"));
+  const { promise: aborted, resolve } = Promise.withResolvers<ToolResult>();
   const onAbort = () => {
     const why = signal?.reason instanceof RestartInterrupt ? "stopped because Nako restarted before it finished" : "interrupted by the user";
-    resolve({ content: `Error: ${why}`, isError: true });
+    resolve(failed("interrupted", `Error: ${why}`));
   };
   signal?.addEventListener("abort", onAbort, { once: true });
   try {
     return done(await Promise.race([executeSafely(executor, call, ctx), aborted]));
   } finally {
     signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+const BLOCK_SPAN = { thinking: "model thinking", text: "model text", tool: "model tool call" } as const;
+
+type TimingEvent = Extract<StreamEvent, { type: "request-accepted" | "block-start" | "block-end" }>;
+
+/** Finer than first token: when the provider answered at all, then each part of the reply as it was written. */
+class ReplyTiming {
+  readonly #firstByte = startSpan("model first byte");
+  #block: (() => void) | undefined;
+
+  /** True when the event only marked timing and carries nothing for the turn. */
+  saw(event: StreamEvent): event is TimingEvent {
+    if (event.type === "request-accepted") {
+      this.#firstByte();
+      return true;
+    }
+    if (event.type !== "block-start" && event.type !== "block-end") return false;
+    this.end();
+    if (event.type === "block-start") this.#block = startSpan(BLOCK_SPAN[event.kind], event.name ? { tool: event.name } : undefined);
+    return true;
+  }
+
+  end(): void {
+    this.#block?.();
+    this.#block = undefined;
   }
 }
 
@@ -301,6 +343,7 @@ class TurnRunner {
     this.#providerRanTool = false;
     const request = {
       sessionId: this.#opts.sessionId,
+      source: this.#opts.toolContext.platform,
       systemPrompt: system,
       messages,
       tools: this.#opts.tools,
@@ -321,11 +364,13 @@ class TurnRunner {
     const sent = { messages: messages.length, historyChars: messages.reduce((n, m) => n + messageChars(m), 0), systemChars: system.length, tools: this.#opts.tools?.length ?? 0 };
     const round = startSpan("model round", sent);
     const firstToken = startSpan("time to first token");
+    const parts = new ReplyTiming();
     const usageBefore = { ...this.#usage };
     let error = "";
     try {
       for await (const { route, event } of streamWithFallback(this.#opts.routes, request, onFallback)) {
         this.#lastRoute = route;
+        if (parts.saw(event)) continue;
         if (event.type === "text-delta" || event.type === "reasoning-delta" || event.type === "tool-call" || event.type === "provider-tool-start") firstToken();
         await this.#onEvent(route, event, out);
       }
@@ -334,6 +379,7 @@ class TurnRunner {
       throw caught;
     } finally {
       firstToken();
+      parts.end();
       const route = this.#lastRoute;
       round({
         ...(route ? { provider: route.provider, model: route.model } : {}),
@@ -349,7 +395,7 @@ class TurnRunner {
     return out;
   }
 
-  async #onEvent(route: ModelRoute, event: StreamEvent, out: RoundOutput): Promise<void> {
+  async #onEvent(route: ModelRoute, event: Exclude<StreamEvent, TimingEvent>, out: RoundOutput): Promise<void> {
     switch (event.type) {
       case "text-delta":
         out.text += event.text;
@@ -372,7 +418,8 @@ class TurnRunner {
         this.#callbacks.onToolStart?.(event.call);
         break;
       case "provider-tool-end": {
-        endedSpan(`tool ${event.call.name}`, event.durationMs, { inProvider: true, resultChars: event.content.length, isError: event.isError });
+        endedSpan(`tool ${event.call.name}`, event.durationMs, { inProvider: true, callId: event.call.id, ...callDetail(event.call.name, event.call.arguments), resultChars: event.content.length, isError: event.isError,
+          ...failureAttrs(event.isError ? failureOfText(event.call.name, event.content) : undefined) });
         const { sessionId, store } = this.#opts;
         await store.appendMessage({ sessionId, role: "assistant", content: this.#toolPreambles.get(event.call.id) ?? "", toolCalls: JSON.stringify([event.call]), finishReason: "tool_calls" });
         await store.appendMessage({ sessionId, role: "tool", toolCallId: event.call.id, toolName: event.call.name,
@@ -417,9 +464,10 @@ class TurnRunner {
     const outcomes = await Promise.all(
       calls.map(async (call) => {
         this.#callbacks.onToolStart?.(call);
-        const end = startSpan(`tool ${call.name}`, { argsChars: JSON.stringify(call.arguments ?? {}).length });
+        const waiting = waitingOn(call.name, call.arguments);
+        const end = startSpan(`tool ${call.name}`, { callId: call.id, ...callDetail(call.name, call.arguments), argsChars: JSON.stringify(call.arguments ?? {}).length, ...(waiting ? { waitingOn: waiting } : {}) });
         const outcome = await runTool(this.#opts.executor, call, ctx, this.#opts.signal);
-        end({ resultChars: outcome.content.length, isError: outcome.isError });
+        end({ resultChars: outcome.content.length, isError: outcome.isError, ...(outcome.exitCode === undefined ? {} : { exitCode: outcome.exitCode }), ...failureAttrs(outcome.failure) });
         this.#callbacks.onToolEnd?.(call, outcome);
         return outcome;
       }),

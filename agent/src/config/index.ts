@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import YAML from "yaml";
@@ -58,9 +58,7 @@ export const AppConfigSchema = z
       .optional(),
     memory: z
       .object({
-        memory_enabled: z.boolean().optional(),
         user_profile_enabled: z.boolean().optional(),
-        memory_char_limit: z.number().optional(),
         user_char_limit: z.number().optional(),
       })
       .passthrough()
@@ -91,7 +89,13 @@ export type AppConfig = z.infer<typeof AppConfigSchema>;
 const SlackExtraSchema = z.looseObject({
   free_response_channels: z.union([z.string(), z.array(z.string())]).optional(),
   allow_bots: z.union([z.string(), z.boolean()]).optional(),
+  allow_admin_from: z.union([z.string(), z.array(z.string())]).optional(),
 });
+
+/** A config list given either as "a,b" or as a YAML list. */
+function idList(value: string | string[]): string[] {
+  return (typeof value === "string" ? value.split(",") : value).map((c) => c.trim()).filter(Boolean);
+}
 
 /** Slack settings in config.yaml; `platforms.slack.extra` wins over the top-level `slack` block. */
 export function slackSettings(config: AppConfig) {
@@ -99,7 +103,8 @@ export function slackSettings(config: AppConfig) {
   const extra = slack.success ? slack.data.extra ?? {} : {};
   const channels = extra.free_response_channels ?? config.slack?.free_response_channels ?? [];
   return {
-    freeResponseChannels: (typeof channels === "string" ? channels.split(",") : channels).map((c) => c.trim()).filter(Boolean),
+    freeResponseChannels: idList(channels),
+    adminUsers: idList(extra.allow_admin_from ?? []),
     allowBots: extra.allow_bots !== false && extra.allow_bots !== "none",
     channelPrompts: config.slack?.channel_prompts ?? {},
     append: config.platform_hints?.slack?.append ?? "",
@@ -145,10 +150,30 @@ export function listProfiles(rootHome?: string): string[] {
   return profiles.toSorted((a, b) => (a === "default" ? -1 : b === "default" ? 1 : a.localeCompare(b)));
 }
 
+/** Written to SOUL.md when a profile is first created. */
+export const DEFAULT_SOUL = `You are Nako, a personal assistant. Be direct and match the length of the reply to the ask. No filler, no restating the request, no narrating tool calls. Say so when unsure instead of guessing. Agree because it's right, not because the user said it. Ask before doing anything destructive or irreversible, or anything that touches other people.
+
+## Voice
+
+talk like a coworker texting. all lowercase, plain words, short sentences.
+
+no headers, no bold, no tables. no bullet lists unless i ask for one. code, commands, paths, IDs and URLs stay exact.
+
+a small fix is a line or two. a big task is a few plain sentences: what got done, what you checked, what's left.
+
+keep it short. caveats only if they change what i should do. give me the plain version by default; i'll ask for the deep one.
+
+lead with the answer. use active voice and concrete words. no puffery (crucial, robust, seamless) and no stock words (delve, leverage, foster).
+
+Edit this file to change how Nako talks and behaves.
+`;
+
 export function ensureProfileDirs(profileHome: string): void {
+  const isNew = !existsSync(join(profileHome, "memories"));
   for (const sub of ["", "memories", "skills", "cron", "agent-secrets", "mcp-tokens", "attachments", "cache/scratch"]) {
     mkdirSync(sub ? join(profileHome, sub) : profileHome, { recursive: true, mode: 0o700 });
   }
+  if (isNew) writeFileSync(join(profileHome, "SOUL.md"), DEFAULT_SOUL, { mode: 0o600 });
 }
 
 export function parseEnvFile(content: string): Record<string, string> {

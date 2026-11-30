@@ -2,6 +2,7 @@
 # Installs or updates Nako from a published release. Running it again updates in place.
 #   curl -fsSL https://nako.bot/install.sh | bash                  stable
 #   curl -fsSL https://nako.bot/install.sh | bash -s -- --nightly  nightly (every merge to develop)
+# --check prints the channel's newest version and changes nothing.
 set -euo pipefail
 
 # The channel comes from the flag, then NAKO_CHANNEL, then the one this machine was installed with.
@@ -10,11 +11,13 @@ env_file=$config/nako/gateway.env
 channel=${NAKO_CHANNEL:-}
 [[ -z $channel && -f $env_file ]] && channel=$(sed -n 's/^NAKO_CHANNEL=//p' "$env_file")
 channel=${channel:-stable}
+check=
 for arg in "$@"; do
   case $arg in
     --nightly) channel=nightly ;;
     --stable) channel=stable ;;
-    *) echo "usage: install.sh [--stable|--nightly]" >&2; exit 1 ;;
+    --check) check=1 ;;
+    *) echo "usage: install.sh [--stable|--nightly] [--check]" >&2; exit 1 ;;
   esac
 done
 
@@ -27,6 +30,12 @@ case $channel in
   stable) url=$repo/latest/download/install.sh ;;
   *) die "unknown channel $channel (use stable or nightly)" ;;
 esac
+if [[ -n $check ]]; then
+  version=$(curl --proto '=https' -fsSL --retry 3 "$url" | sed -n 's/^version=//p')
+  [[ -n $version ]] || die "couldn't read the $channel release"
+  echo "$version"
+  exit 0
+fi
 
 for tool in curl tar uv; do command -v "$tool" >/dev/null || die "$tool is required. install it and try again."; done
 if ! command -v bun >/dev/null; then
@@ -39,6 +48,11 @@ fi
 bun=$(command -v bun)
 
 root=${XDG_DATA_HOME:-$HOME/.local/share}/nako
+# Installers before the update button ran this every 15 minutes from a timer; updates now wait to be asked.
+if [[ $(uname -s) == Linux && -f $config/systemd/user/nako-update.timer ]]; then
+  systemctl --user disable --now -q nako-update.timer 2>/dev/null || true
+  rm -f "$config/systemd/user/nako-update.timer"
+fi
 installer=$(mktemp)
 trap 'rm -f "$installer"' EXIT
 curl --proto '=https' -fsSL --retry 3 "$url" -o "$installer"
@@ -70,34 +84,52 @@ mv "$env_file.new" "$env_file"
 old=
 [[ -L $root/current ]] && old=$(readlink -f "$root/current")
 ln -sfn "$dest" "$root/current"
-[[ -e $root/supervisor ]] || ln -sfn "$dest" "$root/supervisor"
 
-portal_config=$HOME/.nako/nako-portal/server.json
+# A first install runs the portal for this machine only, at http://localhost:8797.
+portal_data=$HOME/.nako/nako-portal
+portal_config=$portal_data/server.json
+portal_new=
+if [[ ! -f $portal_config ]]; then
+  portal_new=1
+  mkdir -p "$portal_data"
+  chmod 700 "$portal_data"
+  rm -f "$portal_data/setup-link"
+  [[ -s $portal_data/local-token ]] || (umask 077; od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$portal_data/local-token")
+  echo "http://127.0.0.1:8798" >"$portal_data/local-url"
+  (umask 077; PORTAL_DATA=$portal_data AGENT_HOME=${NAKO_BUN_HOME:-$HOME/.nako-bun} "$bun" -e 'const e = process.env; console.log(JSON.stringify({ data: e.PORTAL_DATA, home: e.AGENT_HOME, origin: "http://localhost:8797", port: 8797, contact: "mailto:owner@localhost", code: "local" }, null, 2))' >"$portal_config")
+fi
 portal_changed() { [[ ! -d $old/portal ]] || ! diff -rq -x .venv -x __pycache__ "$old/portal" "$dest/portal" >/dev/null; }
 refused() {
   ln -sfn "$old" "$root/current"
   die "$version refused the handoff; still on ${old##*/}"
 }
 
-# Services: the supervisor stays up while each release's gateway hands off to the next.
+# Services: on Linux each update hands Nako over to the new release beside the running one, so
+# running turns finish where they are. launchd tracks one process, so macOS restarts Nako instead.
 case $(uname -s) in
   Linux)
     systemctl --user show-environment >/dev/null 2>&1 || { say "installed. run 'nako serve' to start it; rerun this script to update."; exit 0; }
     units=$config/systemd/user
     mkdir -p "$units"
-    for unit in nako-bun-supervisor.service nako-bun.service nako-portal.service nako-update.service nako-update.timer; do
+    for unit in nako-bun-supervisor.service nako-bun.service nako-portal.service nako-update.service; do
       cp "$dest/scripts/systemd/$unit" "$units/$unit"
     done
     systemctl --user daemon-reload
     portal=()
     [[ -f $portal_config ]] && portal=(nako-portal.service)
-    systemctl --user enable -q nako-bun-supervisor.service nako-bun.service nako-update.timer "${portal[@]}"
-    systemctl --user start nako-update.timer
+    systemctl --user enable -q nako-bun-supervisor.service nako-bun.service "${portal[@]}"
     if [[ -z $old ]]; then
       systemctl --user start nako-bun-supervisor.service nako-bun.service "${portal[@]}"
-    elif [[ $old != "$dest" ]]; then
-      systemctl --user restart nako-bun.service || refused
-      portal_changed && systemctl --user try-restart nako-portal.service
+    else
+      if [[ $old != "$dest" ]]; then
+        systemctl --user restart nako-bun.service || refused
+        portal_changed && systemctl --user try-restart nako-portal.service
+      fi
+      if [[ -n $portal_new ]]; then
+        systemctl --user start nako-portal.service
+        # A running agent only finds a portal when it starts; a handover above already started a new one.
+        [[ $old == "$dest" ]] && systemctl --user restart nako-bun-supervisor.service
+      fi
     fi
     ;;
   Darwin)
@@ -119,8 +151,10 @@ case $(uname -s) in
       fi
     done
     if [[ -n $old && $old != "$dest" ]]; then
-      (set -a; [[ -f $env_file ]] && . "$env_file"; "$bun" "$dest/agent/bin/nako-bun.ts" handoff >/dev/null) || refused
+      launchctl kickstart -k "$domain/bot.nako.supervisor" || refused
       [[ -f $portal_config ]] && portal_changed && launchctl kickstart -k "$domain/bot.nako.portal"
+    elif [[ -n $old && -n $portal_new ]]; then
+      launchctl kickstart -k "$domain/bot.nako.supervisor"
     fi
     ;;
   *)
@@ -128,8 +162,17 @@ case $(uname -s) in
     exit 0
     ;;
 esac
+if [[ -n $portal_new ]]; then
+  for _ in {1..30}; do [[ -f $portal_data/setup-link ]] && break; sleep 1; done
+  if [[ -f $portal_data/setup-link ]]; then
+    say "open this link in Chrome or Edge to make your passkey and sign in (it works once, for an hour):"
+    say "$(cat "$portal_data/setup-link")"
+  else
+    say "the portal didn't start yet; once it does, its sign-in link is in $portal_data/setup-link"
+  fi
+fi
 if [[ -z $old ]]; then
-  say "installed $version and started it. it checks for $channel updates every 15 minutes."
+  say "installed $version and started it. update it from its version in the portal, or rerun this script."
 elif [[ $old != "$dest" ]]; then
   say "updated ${old##*/} -> $version"
 fi
@@ -137,7 +180,7 @@ fi
 in_use() { ps -axo command= | grep -qF -- "$1/"; }
 # Keep the three newest releases for rollback, plus any release a process still runs from.
 ls -1dt "$root"/releases/*/ | sed 's:/$::' | tail -n +4 | while read -r dir; do
-  [[ $dir == "$(readlink -f "$root/current")" || $dir == "$(readlink -f "$root/supervisor")" ]] && continue
+  [[ $dir == "$(readlink -f "$root/current")" ]] && continue
   in_use "$dir" && continue
   rm -rf -- "$dir"
 done

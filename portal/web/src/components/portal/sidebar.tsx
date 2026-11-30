@@ -14,9 +14,9 @@ import { useGroupPicker, useGroupRename } from "./groups";
 import { useRenameDialog } from "./session-actions";
 import { CHAT_DRAG, canDrag, type ChatDrag, sections, useFolded } from "./sidebar-utils";
 import { ChannelRow, ChatRow, DOT, GroupBlock } from "./sidebar-rows";
-import { AgentVersion, AppVersion, ConnectionDot } from "./sidebar-footer";
+import { AgentVersion, ConnectionDot } from "./sidebar-footer";
 
-type SidebarProps = Pick<Portal, "sessions" | "sessionsState" | "pin" | "archive" | "prefetch" | "setGroup" | "createGroup" | "updateGroup" | "deleteGroup" | "setError" | "rename" | "route" | "outside" | "connected" | "linked" | "agent" | "me"> & {
+type SidebarProps = Pick<Portal, "sessions" | "sessionsState" | "pin" | "archive" | "prefetch" | "setGroup" | "createGroup" | "updateGroup" | "deleteGroup" | "archiveGroup" | "setError" | "rename" | "route" | "outside" | "connected" | "linked" | "agent" | "me"> & {
   currentSession?: string;
   currentTitle?: string;
   currentSource?: string;
@@ -30,7 +30,7 @@ export const Sidebar = memo(function Sidebar({ className, currentSession, curren
   const picker = useGroupPicker(portal);
   const renameGroup = useGroupRename(portal);
   const [folded, fold] = useFolded();
-  const { sessions, pin, archive, prefetch, setGroup, updateGroup, deleteGroup } = portal;
+  const { sessions, pin, archive, prefetch, setGroup, updateGroup, deleteGroup, archiveGroup } = portal;
   const listed = useMemo(
     () =>
       sections(sessions.filter((s) => !s.notifications && !s.reviews)),
@@ -49,9 +49,10 @@ export const Sidebar = memo(function Sidebar({ className, currentSession, curren
       rename: renameGroup.start,
       recolor: (group: string, color: GroupColor) => updateGroup(group, { color }),
       ungroup: deleteGroup,
+      archive: archiveGroup,
       setLead,
     }),
-    [renameGroup.start, updateGroup, deleteGroup, setLead],
+    [renameGroup.start, updateGroup, deleteGroup, archiveGroup, setLead],
   );
   // The chat being dragged, and the group it's over ("" for out of its group).
   const dragged = useRef<SessionRow | null>(null);
@@ -259,7 +260,6 @@ export const Sidebar = memo(function Sidebar({ className, currentSession, curren
           <ConnectionDot connected={portal.connected} linked={portal.linked} />
           {portal.connected ? (
             <>
-              <AppVersion />
               {portal.linked && portal.agent && <AgentVersion version={portal.agent} sessions={sessions} />}
             </>
           ) : (

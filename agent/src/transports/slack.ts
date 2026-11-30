@@ -12,6 +12,8 @@ import { SLACK_NO_REPLY } from "./slack-silence.ts";
 
 const API = "https://slack.com/api";
 export const SLACK_LIMIT = 3900;
+/** The runtime and agent commands; other text starting with "/" is an ordinary message. */
+const SLACK_COMMANDS = new Set(["/stop", "/compact", "/status", "/model"]);
 
 const EnvelopeSchema = z.looseObject({
   type: z.string(),
@@ -48,12 +50,26 @@ export type SlackOptions = {
   homeThread?: string | null;
   /** Channels where every message reaches the agent and top-level chatter shares one chat per channel. */
   freeResponseChannels?: string[];
+  /** Slack user ids allowed to run slash commands; nobody else can. */
+  adminUsers?: string[];
   /** Accept messages from other bots; the bot's own messages are always dropped. */
   allowBots?: boolean;
   profile?: string;
   fetch?: typeof fetch;
   apiUrl?: string;
 };
+
+/**
+ * Slack only pings a raw `<@U…>`. Models also write "@Name (U…)", a bare "@U…", or keep the
+ * "(Name)" our inbound lines put after a tag; turn all of those into the bare tag.
+ */
+export function slackMentions(text: string, names: ReadonlyMap<string, string>): string {
+  return text
+    .replace(/@?[\w.-]+ \((?:<@)?([UW][A-Z0-9]{8,})>?\)/g, "<@$1>")
+    .replace(/(?<!<)@([UW][A-Z0-9]{8,})\b/g, "<@$1>")
+    .replace(/<@([UW][A-Z0-9]{8,})> \(@?([^()\n]+)\)/g, (tag, id: string, name: string) =>
+      names.get(id)?.toLowerCase() === name.trim().toLowerCase() ? `<@${id}>` : tag);
+}
 
 /** The chat a Slack message belongs to: the DM itself, or the channel thread it sits in. */
 export function slackChatId(event: Pick<SlackMessage, "channel" | "channel_type" | "ts" | "thread_ts">): string {
@@ -135,7 +151,7 @@ export class SlackTransport {
     const { text, media } = extractMediaLines(rawText);
     const ids: string[] = [];
     if (text) {
-      for (const chunk of chunkText(text, SLACK_LIMIT)) {
+      for (const chunk of chunkText(slackMentions(text, this.#names), SLACK_LIMIT)) {
         const sent = await this.#call("chat.postMessage", { channel, text: chunk, ...(threadTs ? { thread_ts: threadTs } : {}) });
         ids.push(String(sent.ts));
       }
@@ -245,8 +261,27 @@ export class SlackTransport {
       if (this.#botUserId && event.parent_user_id === this.#botUserId) return chat;
     }
     if (!(this.#options.requireMention ?? true) || this.#freeResponse(event) || (this.#botUserId && event.text.includes(`<@${this.#botUserId}>`))) return chat;
+    if (!event.thread_ts) return null;
     const profile = this.#options.profile ?? this.runtime.profile;
-    return event.thread_ts && await this.runtime.findChat("slack", chat, profile) ? chat : null;
+    return await this.runtime.findChat("slack", chat, profile) || await this.#postedIn(event) ? chat : null;
+  }
+
+  /** Whether the bot has a message in this thread, however it got there (a turn, a cron script, a send). */
+  async #postedIn(event: SlackMessage): Promise<boolean> {
+    try {
+      // conversations.replies rejects a JSON body.
+      const res = await this.#fetch(`${this.#api}/conversations.replies`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${this.#options.botToken}` },
+        body: new URLSearchParams({ channel: event.channel, ts: event.thread_ts!, limit: "200" }),
+      });
+      const json = z.looseObject({ messages: z.array(z.looseObject({ user: z.string().optional(), bot_id: z.string().optional() })).default([]) })
+        .parse(await res.json());
+      return json.messages.some((m) => (this.#botUserId && m.user === this.#botUserId) || (this.#botId && m.bot_id === this.#botId));
+    } catch (error) {
+      console.error("slack: couldn't read the thread to see whether the bot is in it", error);
+      return false;
+    }
   }
 
   async #download(files: SlackMessage["files"]) {
@@ -270,9 +305,13 @@ export class SlackTransport {
         body: new URLSearchParams({ channel: event.channel, ts: event.thread_ts!, limit: "50" }),
       });
       const json = z.looseObject({ ok: z.boolean(), messages: z.array(z.looseObject({ ts: z.string(), user: z.string().optional(), text: z.string().default("") })).default([]) }).parse(await res.json());
-      const lines = json.messages
+      const lines = await Promise.all(json.messages
         .filter((m) => Number(m.ts) < Number(event.ts) && m.text.trim())
-        .map((m) => `${m.user && m.user === this.#botUserId ? "you (bot)" : `<@${m.user ?? "unknown"}>`}: ${m.text.trim()}`);
+        .map(async (m) => {
+          if (m.user && m.user === this.#botUserId) return `you (bot): ${m.text.trim()}`;
+          const name = m.user ? await this.#displayName({ user: m.user }) : null;
+          return `<@${m.user ?? "unknown"}>${name ? ` (${name})` : ""}: ${m.text.trim()}`;
+        }));
       return lines.length ? `[Thread context: earlier messages in this Slack thread]\n${lines.join("\n")}\n[End of thread context]\n\n` : "";
     } catch (error) {
       console.error("slack: couldn't read the thread history", error);
@@ -280,7 +319,7 @@ export class SlackTransport {
     }
   }
 
-  async #displayName(event: SlackMessage): Promise<string | null> {
+  async #displayName(event: Pick<SlackMessage, "user" | "username">): Promise<string | null> {
     if (!event.user) return event.username ?? null;
     const cached = this.#names.get(event.user);
     if (cached) return cached;
@@ -318,7 +357,14 @@ export class SlackTransport {
     if (!said && files.length === 0) return;
     const opening = event.thread_ts && !(await this.runtime.findChat("slack", chatId, this.#options.profile ?? this.runtime.profile));
     const displayName = await this.#displayName(event);
-    const text = `${this.#origin(event, displayName)}${opening ? await this.#threadContext(event) : ""}${said}`;
+    const command = SLACK_COMMANDS.has(said.split(/\s+/)[0]!);
+    if (command && !(event.user && !event.bot_id && (this.#options.adminUsers ?? []).includes(event.user))) {
+      await this.post(event.channel, "only the owner can run commands here.", event.thread_ts ?? null)
+        .catch((error: unknown) => console.error("slack: sending failed", error));
+      return;
+    }
+    // Commands go through bare so the command handler sees them; everything else names its sender.
+    const text = command ? said : `${this.#origin(event, displayName)}${opening ? await this.#threadContext(event) : ""}${said}`;
     const isDm = event.channel_type === "im";
     const threadTs = event.thread_ts ?? null;
     try {

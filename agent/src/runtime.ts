@@ -6,10 +6,10 @@ import { RestartInterrupt, SteeringQueue } from "./agent/loop.ts";
 import { getProfileHome, listProfiles, loadSoulPrompt, validateProfileName } from "./config/index.ts";
 import type { AppDatabase } from "./db/database.ts";
 import type { MessageRow, SessionRow } from "./db/schemas.ts";
-import { sniffImageType } from "./tools/vision.ts";
+import { fitImageForModelSync, sniffImageType } from "./tools/vision.ts";
 import { SessionStore } from "./db/sessions.ts";
 import { readBuildInfo } from "./build-info.ts";
-import { handOff, runTraced, span, TurnTrace } from "./trace.ts";
+import { runTraced, span, TurnTrace } from "./trace.ts";
 import { SecretsVault } from "./vault/vault.ts";
 
 export type InboundFile = {
@@ -173,7 +173,12 @@ export type InboundMessage = {
   provider?: string | null;
   enabledToolsets?: string[] | null;
   reasoningEffort?: string | null;
+  /** What sent it when that wasn't a person typing: a background process ending. */
+  trigger?: TurnTrigger;
 };
+
+/** What started a turn: a message, a cron job, a background process ending, or a restart continuing one. */
+export type TurnTrigger = "message" | "cron" | "process" | "resume";
 
 /** What a turn runs with besides its transcript; saved with a paused turn so it resumes the same way. */
 type TurnSettings = Pick<InboundMessage, "platform" | "chatId" | "replyThread" | "workdir" | "model" | "provider" | "enabledToolsets" | "reasoningEffort">;
@@ -195,7 +200,9 @@ function attachmentMessage(text: string, saved: { file: InboundFile; path: strin
   const images = saved.flatMap(({ file, path }) => {
     if (!imageAttachment(file, path) || file.data.length > 10 * 1024 * 1024) return [];
     const mimeType = sniffImageType(file.data);
-    return mimeType ? [{ type: "image", mimeType, base64: Buffer.from(file.data).toString("base64") }] : [];
+    if (!mimeType) return [];
+    const fitted = fitImageForModelSync(file.data, mimeType);
+    return fitted ? [{ type: "image", ...fitted }] : [];
   });
   // An empty array distinguishes a literal path in new user text from a legacy attachment.
   const promptImages = content.includes("[Image attached at:") ? JSON.stringify(images) : null;
@@ -232,10 +239,11 @@ export type RuntimeOptions = {
   facade?: AgentRuntimeFacade;
 };
 
-export type GatewayLease = { runTurn: AgentRuntimeFacade["runTurn"]; release: () => void };
-
 export class NakoRuntime {
-  acquireGateway?: (session: SessionRow) => GatewayLease;
+  /** Hands a message to the older Nako still running this chat's turn; null when none is. */
+  relay?: (sessionId: string, message: InboundMessage) => Promise<InboundAccepted | null>;
+  /** Answers a request an older Nako's turn is waiting on; false when none has it open. */
+  relayAsk?: (id: string, result: unknown) => Promise<boolean>;
   readonly rootHome: string;
   readonly database: AppDatabase;
   readonly store: SessionStore;
@@ -341,6 +349,14 @@ export class NakoRuntime {
     return row ? this.store.getSession(row.id) : null;
   }
 
+  /** Every running turn, with the tools it is running now. */
+  turns(): { session: string; tools: string[] }[] {
+    return [...this.#turns].map(([session, entry]) => ({
+      session,
+      tools: [...entry.tools.values()].filter((tool) => tool.state === "running").map((tool) => tool.name),
+    }));
+  }
+
   /** Active portal turns with their live tools and queued steering messages, for reconnect sync. */
   activePortalTurns(): ActiveTurnSnapshot[] {
     const out: ActiveTurnSnapshot[] = [];
@@ -366,30 +382,10 @@ export class NakoRuntime {
       displayName: message.displayName,
       chatType: message.chatType,
     });
-    if (message.text.trim() === "/stop") {
-      // Stops the running turn; it finishes as cancelled and tells its own sink.
-      this.#turns.get(session.id)?.controller.abort();
-      return {
-        accepted: { delivery: "stopped", id: message.id ?? "", timestamp: Date.now() / 1000 },
-        done: Promise.resolve({ text: "", outcome: "cancelled" }),
-      };
-    }
-    const active = this.#turns.get(session.id);
-    if (active) {
-      const profileHome = this.profileHome(profile);
-      const attachments = (message.files ?? []).map((file) => ({ file, path: this.#saveAttachment(profileHome, file) }));
-      const steered = attachmentMessage(message.text, attachments);
-      const id = message.id || randomUUID();
-      const timestamp = Date.now() / 1000;
-      if (steered.content.trim()) {
-        active.queued.push({ id, text: steered.content, timestamp });
-        active.steering.push(steered.content, steered.promptImages, id, timestamp);
-      }
-      return {
-        accepted: { delivery: "queued", id, timestamp, text: steered.content },
-        done: Promise.resolve({ text: "", outcome: "success", persisted: true }),
-      };
-    }
+    const relayed = this.#turns.has(session.id) ? null : await this.relay?.(session.id, message);
+    if (relayed) return { accepted: relayed, done: Promise.resolve({ text: "", outcome: "success", persisted: true }) };
+    const joined = this.#joinTurn(session.id, profile, message);
+    if (joined) return { accepted: joined, done: Promise.resolve({ text: "", outcome: joined.delivery === "stopped" ? "cancelled" : "success", persisted: true }) };
     const entry: ActiveTurn = {
       controller: new AbortController(),
       steering: new SteeringQueue(),
@@ -407,17 +403,47 @@ export class NakoRuntime {
       if (this.#turns.get(session.id) === entry) this.#turns.delete(session.id);
       throw error;
     }
+    const trigger = message.trigger ?? (message.platform === "cron" ? "cron" : "message");
+    const queuedAt = trace.elapsed();
     const done = this.#enqueue(session.id, () =>
-      runTraced(trace, () =>
-        this.#tracedTurn(trace, { sessionId: session.id, profile, source: message.platform }, () =>
+      runTraced(trace, () => {
+        // Time spent behind this chat's earlier work, before the turn could start.
+        trace.record("wait for earlier turn", queuedAt);
+        return this.#tracedTurn(trace, { sessionId: session.id, profile, source: message.platform, trigger }, () =>
           this.#runTurn(session.id, profile, message, sink, { text: message.text, attachments: saved.attachments }, entry),
-        ),
-      ),
+        );
+      }),
     );
     return {
       accepted: { delivery: "started", id: message.id || String(saved.row.id), rowId: saved.row.id, timestamp: saved.row.timestamp },
       done,
     };
+  }
+
+  /** A stop, or a message for the turn already running in this chat; null when it starts a turn. */
+  #joinTurn(sessionId: string, profile: string, message: InboundMessage): InboundAccepted | null {
+    if (message.text.trim() === "/stop") {
+      // Stops the running turn; it finishes as cancelled and tells its own sink.
+      this.#turns.get(sessionId)?.controller.abort();
+      return { delivery: "stopped", id: message.id ?? "", timestamp: Date.now() / 1000 };
+    }
+    const active = this.#turns.get(sessionId);
+    if (!active) return null;
+    const profileHome = this.profileHome(profile);
+    const attachments = (message.files ?? []).map((file) => ({ file, path: this.#saveAttachment(profileHome, file) }));
+    const steered = attachmentMessage(message.text, attachments);
+    const id = message.id || randomUUID();
+    const timestamp = Date.now() / 1000;
+    if (steered.content.trim()) {
+      active.queued.push({ id, text: steered.content, timestamp });
+      active.steering.push(steered.content, steered.promptImages, id, timestamp);
+    }
+    return { delivery: "queued", id, timestamp, text: steered.content };
+  }
+
+  /** A message a newer Nako relayed here, for a turn this one runs; null once that turn is over. */
+  joinRunningTurn(sessionId: string, message: InboundMessage): InboundAccepted | null {
+    return this.#turns.has(sessionId) ? this.#joinTurn(sessionId, message.profile ?? this.#profile, message) : null;
   }
 
   /** Runs one message through the agent, one turn at a time per session. */
@@ -426,8 +452,14 @@ export class NakoRuntime {
     return done;
   }
 
+  /** Runs background work for an idle session; skipped while the session has a turn queued or running. */
+  async whenIdle(sessionId: string, work: () => Promise<unknown>): Promise<void> {
+    if (this.#draining || this.#queues.has(sessionId)) return;
+    await this.#enqueue(sessionId, work);
+  }
+
   /** Runs work for one session after whatever that session is already running. */
-  async #enqueue(sessionId: string, work: () => Promise<TurnOutput>): Promise<TurnOutput> {
+  async #enqueue<T>(sessionId: string, work: () => Promise<T>): Promise<T> {
     const previous = this.#queues.get(sessionId) ?? Promise.resolve();
     const run = previous.catch(() => undefined).then(work);
     this.#queues.set(sessionId, run);
@@ -445,7 +477,7 @@ export class NakoRuntime {
       output = await work();
       return output;
     } finally {
-      if (!trace.handedOff) await saveTurnTrace(this.store, trace, turn, output);
+      await saveTurnTrace(this.store, trace, turn, output);
     }
   }
 
@@ -472,21 +504,8 @@ export class NakoRuntime {
   ): Promise<TurnOutput> {
     try {
       const session = (await span("load session", () => this.store.getSession(sessionId)))!;
-      const lease = this.acquireGateway?.(session);
-      if (lease) handOff();
-      try {
-        const history = lease ? [] : await span("load session", () => this.store.getMessages(sessionId, { activeOnly: true }));
-        return await this.#executeTurn(
-          session,
-          history,
-          profile,
-          settings,
-          sink,
-          input,
-          lease?.runTurn ?? this.facade.runTurn.bind(this.facade),
-          existing,
-        );
-      } finally { lease?.release(); }
+      const history = await span("load session", () => this.store.getMessages(sessionId, { activeOnly: true }));
+      return await this.#executeTurn(session, history, profile, settings, sink, input, existing);
     } catch (error) {
       if (existing && this.#turns.get(sessionId) === existing) this.#turns.delete(sessionId);
       throw error;
@@ -494,8 +513,7 @@ export class NakoRuntime {
   }
 
   async #executeTurn(session: SessionRow, history: MessageRow[], profile: string, settings: TurnSettings,
-    sink: TurnSink, input: { text: string; attachments: string[] }, execute: AgentRuntimeFacade["runTurn"],
-    existing?: ActiveTurn): Promise<TurnOutput> {
+    sink: TurnSink, input: { text: string; attachments: string[] }, existing?: ActiveTurn): Promise<TurnOutput> {
     const sessionId = session.id;
     const profileHome = this.profileHome(profile);
     const entry: ActiveTurn = existing ?? {
@@ -512,7 +530,7 @@ export class NakoRuntime {
     let output: TurnOutput;
     try {
       await span("tell turn started", async () => sink.started?.(session));
-      output = await execute(
+      output = await this.facade.runTurn(
         {
           session,
           profile,
@@ -596,6 +614,11 @@ export class NakoRuntime {
     while (this.#queues.size > 0) await Promise.all([...this.#queues.values()].map((run) => run.catch(() => undefined)));
   }
 
+  /** True while any session has work queued or running. */
+  get busy(): boolean {
+    return this.#queues.size > 0;
+  }
+
   /** Stops every running turn's tools right away; they are saved to resume like a drained turn. */
   forceDrain(): void {
     this.#draining = true;
@@ -624,7 +647,7 @@ export class NakoRuntime {
           await this.store.appendMessage({ sessionId, role: "user", content: "[Nako restarted while you were replying. Continue where you left off.]" });
         }
         const trace = new TurnTrace();
-        return runTraced(trace, () => this.#tracedTurn(trace, { sessionId, profile: saved.profile, source: saved.platform }, () =>
+        return runTraced(trace, () => this.#tracedTurn(trace, { sessionId, profile: saved.profile, source: saved.platform, trigger: "resume" }, () =>
           this.#runTurn(sessionId, saved.profile, saved, sinkFor(saved.platform, saved.chatId, saved.replyThread) ?? {}, { text: "", attachments: [] })));
       }).catch((error: unknown) => console.error(`resume: the turn in ${sessionId} failed`, error));
     }
@@ -646,6 +669,11 @@ export class NakoRuntime {
       signal.removeEventListener("abort", cancel);
       this.#asks.delete(id);
     }
+  }
+
+  /** Answers an open `ask` here or in an older Nako still running its turn. */
+  async answerAsk(id: string, result: unknown): Promise<boolean> {
+    return this.resolveAsk(id, result) || ((await this.relayAsk?.(id, result)) ?? false);
   }
 
   /** Answers an open `ask`; false when that request is no longer open. */
@@ -673,7 +701,7 @@ export class NakoRuntime {
   }
 }
 
-type TracedTurn = { sessionId: string; profile: string; source: string };
+type TracedTurn = { sessionId: string; profile: string; source: string; trigger: TurnTrigger };
 
 let build: string | undefined;
 
@@ -689,6 +717,7 @@ export async function saveTurnTrace(store: SessionStore, trace: TurnTrace, turn:
       session_id: turn.sessionId,
       profile: turn.profile,
       source: turn.source,
+      started_by: turn.trigger,
       started_at: trace.startedAt / 1000,
       duration_ms: trace.elapsed(),
       outcome: output?.outcome ?? "failure",

@@ -1,4 +1,4 @@
-import { AlertCircleIcon, CheckIcon, ClockIcon, CopyIcon, CornerDownLeftIcon, FileIcon, ForwardIcon, ImageOffIcon, LoaderCircleIcon, LoaderIcon, XIcon } from "lucide-react"
+import { AlertCircleIcon, CheckIcon, ClockIcon, CopyIcon, CornerDownLeftIcon, FileIcon, ForwardIcon, ImageOffIcon, LoaderCircleIcon, LoaderIcon, PauseIcon, Volume2Icon, XIcon } from "lucide-react"
 import { createContext, memo, type MouseEvent, type ReactNode, useContext, useEffect, useMemo, useRef, useState } from "react"
 import { useStickToBottomContext } from "use-stick-to-bottom"
 import { ChainOfThought, ChainOfThoughtContent, ChainOfThoughtHeader, ChainOfThoughtStep } from "@/components/ai-elements/chain-of-thought"
@@ -13,6 +13,7 @@ import { SharedSecret } from "./secrets"
 import { markdownComponents } from "./markdown-link"
 import { copyReplyText, isHtml, isImage, splitReply, splitUserTurn } from "@/lib/media"
 import { type ReplyPart, splitSecrets } from "@/lib/secrets"
+import { speak, type SpokenWord, useVoice, voiceReady, wordRanges } from "@/lib/voice"
 import { CHAT_HREF, linkSessionRefs, useChatTitle } from "@/lib/session-refs"
 import { dayLabel, dayOf, fullTime, timeOf } from "@/lib/times"
 import type { HistoryMessage, Live, MessageDelivery, Sender } from "@/lib/types"
@@ -419,6 +420,111 @@ function CopyReply({ text }: { text: string }) {
   </>
 }
 
+// Read a reply aloud in the voice from Settings > Voice. The first click makes the clip on the
+// server (kept there, so later plays cost nothing); after that the button plays and pauses it.
+// Clear the reading marks: on unmount, and when a clip finishes.
+function clearReadAloud() {
+  if (typeof CSS === "undefined" || !CSS.highlights) return
+  CSS.highlights.delete("read-aloud")
+  CSS.highlights.delete("read-aloud-ahead")
+}
+
+function ReadAloud({ text }: { text: string }) {
+  const [state, setState] = useState<"idle" | "loading" | "playing" | "paused">("idle")
+  const [failed, setFailed] = useState("")
+  const [at, setAt] = useState(0)
+  const [length, setLength] = useState(0)
+  const audio = useRef<HTMLAudioElement | null>(null)
+  const button = useRef<HTMLButtonElement | null>(null)
+  const spoken = useRef<{ words: SpokenWord[]; ranges: (Range | null)[]; root: Element } | null>(null)
+  const shown = useRef("")
+  const clear = () => {
+    shown.current = ""
+    clearReadAloud()
+  }
+  useEffect(() => () => { audio.current?.pause(); if (spoken.current) clearReadAloud() }, [])
+  // While she reads: the word being said is lit, and everything after it is greyed out, so the
+  // reply fills in as she moves through it. Paused keeps the marks, so you can see where she is.
+  const light = (time: number) => {
+    const registry = typeof CSS !== "undefined" ? CSS.highlights : undefined
+    const said = spoken.current
+    if (!registry || typeof Highlight === "undefined" || !said) return
+    let last = -1
+    for (let i = 0; i < said.words.length; i++) {
+      if (said.words[i][1] > time) break
+      if (said.ranges[i]) last = i
+    }
+    const speaking = last >= 0 && time < said.words[last][2]
+    const key = `${last}:${speaking}`
+    if (key === shown.current) return
+    shown.current = key
+    const ahead = document.createRange()
+    ahead.selectNodeContents(said.root)
+    const reached = last >= 0 ? said.ranges[last] : null
+    if (reached) ahead.setStart(reached.endContainer, reached.endOffset)
+    registry.set("read-aloud-ahead", new Highlight(ahead))
+    if (speaking && reached) {
+      const now = new Highlight(reached)
+      now.priority = 1
+      registry.set("read-aloud", now)
+    } else registry.delete("read-aloud")
+  }
+  const click = async () => {
+    if (state === "loading") return
+    if (audio.current) {
+      if (audio.current.paused) void audio.current.play()
+      else audio.current.pause()
+      return
+    }
+    setFailed("")
+    setState("loading")
+    try {
+      const made = await speak(text)
+      const reply = button.current?.closest(".is-assistant")?.querySelector("[data-find-text]")
+      spoken.current = reply ? { words: made.words, ranges: wordRanges(reply, made.words), root: reply } : null
+      const player = new Audio(made.url)
+      // timeupdate fires a few times a second; a frame loop keeps the lit word on the beat.
+      let frame = 0
+      const follow = () => { light(player.currentTime); frame = requestAnimationFrame(follow) }
+      player.addEventListener("play", () => { setState("playing"); cancelAnimationFrame(frame); follow() })
+      player.addEventListener("pause", () => { setState("paused"); cancelAnimationFrame(frame); light(player.currentTime) })
+      player.addEventListener("ended", () => { setState("paused"); clear() })
+      player.addEventListener("seeked", () => { if (player.paused && player.currentTime < player.duration) light(player.currentTime) })
+      player.addEventListener("timeupdate", () => setAt(player.currentTime))
+      player.addEventListener("loadedmetadata", () => setLength(player.duration))
+      audio.current = player
+      await player.play()
+    } catch (e) {
+      audio.current = null
+      setState("idle")
+      setFailed(e instanceof Error ? e.message : String(e))
+    }
+  }
+  const label = state === "playing" ? "Pause" : state === "loading" ? "Making audio" : "Read aloud"
+  return <>
+    <button ref={button} type="button" className="copy-reply rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline focus-visible:outline-ring" aria-label={label} onClick={() => void click()}>
+      {state === "loading" ? <LoaderCircleIcon className="size-3.5 animate-spin" /> : state === "playing" ? <PauseIcon className="size-3.5" /> : <Volume2Icon className="size-3.5" />}
+    </button>
+    {length > 0 && (
+      <input
+        aria-label="Seek"
+        className="h-1 w-32 cursor-pointer accent-primary sm:w-48"
+        max={length}
+        min={0}
+        onChange={e => {
+          if (!audio.current) return
+          audio.current.currentTime = Number(e.target.value)
+          setAt(audio.current.currentTime)
+        }}
+        step={0.1}
+        type="range"
+        value={at}
+      />
+    )}
+    {failed && <span role="status" className="text-xs text-muted-foreground">{failed}</span>}
+  </>
+}
+
 function assistantCompactClasses(compact: boolean) {
   return compact
     ? { message: "gap-1", content: "w-full text-[13px]" }
@@ -441,6 +547,7 @@ const Assistant = memo(function Assistant({
   const body = parts.length === 1 ? (parts[0].text ?? "") : raw
   const fileItems = useMemo(() => files.map(path => sessionFile(session, path)), [session, files])
   const copyable = useMemo(() => (streaming ? "" : copyReplyText(text)), [streaming, text])
+  const canRead = voiceReady(useVoice())
   const stopScroll = useContext(StopScroll)
   const cls = assistantCompactClasses(useContext(Compact))
   return (
@@ -478,6 +585,7 @@ const Assistant = memo(function Assistant({
       {(at !== undefined || (!streaming && copyable)) && <div className="flex min-h-6 items-center gap-2">
         {at !== undefined && <Stamp at={at} />}
         {!streaming && copyable && <CopyReply text={copyable} />}
+        {!streaming && copyable && canRead && <ReadAloud text={copyable} />}
       </div>}
     </Message>
   )

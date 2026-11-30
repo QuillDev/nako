@@ -117,6 +117,14 @@ function UpdateDialog({ open, onOpenChange, release, rows }: {
             </div>
           ))}
         </div>
+        {rows.some(row => row.name === "Nako") && release?.changes && release.changes.length > 0 && (
+          <div className="max-h-56 overflow-y-auto text-xs">
+            <p className="mb-1 font-medium">What's new</p>
+            <ul className="list-disc space-y-1 pl-4 text-muted-foreground">
+              {release.changes.map((change, index) => <li key={index}>{change}</li>)}
+            </ul>
+          </div>
+        )}
         {release?.error && <p className="text-destructive text-xs" role="alert">Last try: {release.error}</p>}
         {phone ? (
           <SlideToConfirm key={String(open)} label="Slide to update" disabled={!rows.length} onConfirm={update} />

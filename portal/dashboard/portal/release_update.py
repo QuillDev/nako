@@ -9,8 +9,11 @@ update that restarts the portal still finishes.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import re
 import subprocess
+import urllib.request
 import sys
 import time
 from pathlib import Path
@@ -27,6 +30,18 @@ def release_root():
     return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "nako"
 
 
+def _ref(version):
+    """The git ref a release version was built from: a nightly's commit, else its tag."""
+    nightly = re.search(r"\.([0-9a-f]{7,40})$", version)
+    return nightly.group(1) if nightly else f"v{version}"
+
+
+def _fetch(url):
+    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return json.load(response)
+
+
 def _run(argv):
     try:
         done = subprocess.run(argv, check=False, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
@@ -38,9 +53,12 @@ def _run(argv):
 class ReleaseUpdate:
     """`run(argv)` returns (exit code, stdout); tests pass a fake service manager."""
 
-    def __init__(self, root=None, *, run=_run, platform=sys.platform, clock=time.monotonic):
+    def __init__(self, root=None, *, run=_run, fetch=_fetch, platform=sys.platform, clock=time.monotonic):
         self.root = Path(root) if root else release_root()
         self.run = run
+        self.fetch = fetch
+        # (installed, latest) -> commit titles between them, so each pair asks GitHub once.
+        self.notes = {}
         self.platform = platform
         self.clock = clock
         self.lock = asyncio.Lock()
@@ -55,6 +73,30 @@ class ReleaseUpdate:
             return (self.root / "current" / "VERSION").read_text(encoding="utf-8").strip() or None
         except OSError:
             return None
+
+    def _repo(self):
+        """The GitHub repo releases come from, as the installed install script names it."""
+        try:
+            script = (self.root / "current" / "scripts" / "install.sh").read_text(encoding="utf-8")
+        except OSError:
+            return None
+        found = re.search(r"^repo=https://github\.com/([^/\s]+/[^/\s]+)/releases", script, re.M)
+        return found.group(1) if found else None
+
+    async def _changes(self, installed, latest):
+        """Commit titles from the installed release up to the newest one, newest first; None if unknown."""
+        if (installed, latest) not in self.notes:
+            repo = self._repo()
+            if repo is None:
+                return None
+            url = f"https://api.github.com/repos/{repo}/compare/{_ref(installed)}...{_ref(latest)}"
+            try:
+                commits = (await asyncio.to_thread(self.fetch, url)).get("commits", [])
+            except (OSError, ValueError):
+                return None
+            titles = [c["commit"]["message"].split("\n", 1)[0] for c in commits]
+            self.notes[(installed, latest)] = [t for t in reversed(titles) if not t.startswith("Merge ")]
+        return self.notes[(installed, latest)]
 
     def _commands(self):
         script = self.root / "current" / "scripts"
@@ -91,14 +133,16 @@ class ReleaseUpdate:
             self.latest = version
         self.checked = self.clock()
 
-    def _view(self, updating):
+    async def _view(self, updating):
         installed = self.installed()
+        available = bool(self.latest and self.latest != installed)
         return {
             "installed": installed,
             "latest": self.target if updating else self.latest,
-            "available": bool(self.latest and self.latest != installed),
+            "available": available,
             "updating": updating,
             "error": self.error,
+            "changes": await self._changes(installed, self.latest) if available and not updating else None,
         }
 
     async def view(self, fresh=False):
@@ -109,7 +153,7 @@ class ReleaseUpdate:
             finished = False
             if self.target is not None:
                 if self.clock() - self.started < START_GRACE or await self._job_running():
-                    return self._view(True)
+                    return await self._view(True)
                 finished = True
             if fresh or self.checked is None or self.clock() - self.checked >= CHECK_EVERY:
                 await self._check()
@@ -118,7 +162,7 @@ class ReleaseUpdate:
                 if installed != self.target:
                     self.error = f"The update to {self.target} didn't finish. Still on {installed}."
                 self.target = None
-            return self._view(False)
+            return await self._view(False)
 
     async def start(self):
         if self.installed() is None:
@@ -134,4 +178,4 @@ class ReleaseUpdate:
             if code != 0:
                 raise ValueError(f"Couldn't start the update{': ' + out.strip() if out.strip() else ''}")
             self.target, self.started, self.error = self.latest, self.clock(), None
-            return self._view(True)
+            return await self._view(True)

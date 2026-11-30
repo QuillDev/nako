@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { TurnSpanRow, TurnTraceRow } from "../src/db/schemas.ts";
 import { failureOf } from "../src/tools/failure.ts";
-import { buildTraceReport } from "../src/trace-report.ts";
+import { buildTraceReport, phasesOf, turnSteps } from "../src/trace-report.ts";
 
 function turn(id: number, at: number, durationMs: number, extra: Partial<TurnTraceRow> = {}): TurnTraceRow {
   return {
@@ -81,4 +81,27 @@ test("a failed tool result is filed under what caused it", () => {
   expect(kind({ error: "MCP error -32603: upstream said no" })).toBe("upstream");
   expect(kind({ error: "old_string not found in /tmp/a.ts" })).toBe("tool");
   expect(failureOf("tool_call", { results: [{ ok: true }, { error: "There was an HTTP 400 error with your request" }] })).toEqual({ kind: "upstream", reason: "Call 2: There was an HTTP 400 error with your request" });
+});
+
+test("a turn's timeline splits each model round into starting, thinking and writing, and marks the tool that failed", () => {
+  const spans = [
+    span(1, "wait for earlier turn", 0, 400),
+    span(1, "model round", 1_000, 6_000),
+    span(1, "time to first token", 1_000, 3_000),
+    span(1, "claude startup and replay", 1_000, 1_000),
+    span(1, "tool terminal", 7_000, 2_000, { isError: true, errorKind: "exit", error: "Process exited with code 1" }),
+    { ...span(1, "model round", 9_000, 500), round: 2 },
+    { ...span(1, "time to first token", 9_000, 500), round: 2 },
+  ];
+  expect(turnSteps(spans)).toEqual([
+    { round: 0, phase: "waiting behind an earlier turn", start: 0, ms: 400 },
+    { round: 1, phase: "starting the model", start: 1_000, ms: 1_000 },
+    { round: 1, phase: "model before its first token", start: 2_000, ms: 2_000 },
+    { round: 1, phase: "model writing", start: 4_000, ms: 3_000 },
+    { round: 1, phase: "tools nako ran", start: 7_000, ms: 2_000, tool: "terminal", failed: true, error: "Process exited with code 1" },
+    { round: 2, phase: "model before its first token", start: 9_000, ms: 500 },
+  ]);
+  // The same turn as one bar: its parts add up to the whole turn.
+  const parts = phasesOf(turn(1, 1000, 9_500), spans);
+  expect(Object.values(parts).reduce((n, v) => n + v, 0)).toBe(9_500);
 });

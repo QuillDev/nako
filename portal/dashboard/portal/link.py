@@ -34,6 +34,8 @@ HEARTBEAT = 20
 # The hub's backend, as calls over the link. These block (the hub runs them in a thread).
 BACKEND_SYNC = (
     "agent_errors",
+    "turn_timings",
+    "turn_timeline",
     "search_sessions",
     "sessions",
     "outside_sessions",
@@ -91,6 +93,8 @@ BACKEND_SYNC = (
     "session_model",
 )
 # These are awaited.
+# Calls only some backends answer; the others leave them out.
+OPTIONAL_SYNC = ("agent_errors", "turn_timings", "turn_timeline")
 BACKEND_ASYNC = ("restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "resolve", "set_session_model")
 # Reads the server answers itself from the session store while no gateway is connected.
 OFFLINE_READS = ("thread", "chat_of", "title_of", "search_sessions")
@@ -427,7 +431,7 @@ class GatewayClient:
     def _methods(self):
         methods = {}
         for name in BACKEND_SYNC:
-            if name == "agent_errors" and not hasattr(self.backend, name):
+            if name in OPTIONAL_SYNC and not hasattr(self.backend, name):
                 continue
             fn = getattr(self.backend, name)
 

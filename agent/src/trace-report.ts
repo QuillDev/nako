@@ -34,7 +34,7 @@ export function spread(values: number[]): Spread {
   return { count: sorted.length, p50: at(0.5), p90: at(0.9), total: sorted.reduce((n, v) => n + v, 0) };
 }
 
-function groupBy<T, K>(items: T[], key: (item: T) => K): Map<K, T[]> {
+export function groupBy<T, K>(items: T[], key: (item: T) => K): Map<K, T[]> {
   const out = new Map<K, T[]>();
   for (const item of items) {
     const list = out.get(key(item));
@@ -61,7 +61,8 @@ function attrsOf(span: TurnSpanRow): Record<string, unknown> {
   return span.attrs ? (JSON.parse(span.attrs) as Record<string, unknown>) : {};
 }
 
-function phasesOf(turn: TurnTraceRow, spans: TurnSpanRow[]): Record<Phase, number> {
+/** How one turn's time splits across the phases; they add up to the turn. */
+export function phasesOf(turn: TurnTraceRow, spans: TurnSpanRow[]): Record<Phase, number> {
   const sum = (pick: (s: TurnSpanRow) => boolean) => spans.filter(pick).reduce((n, s) => n + s.duration_ms, 0);
   const tools = spans.filter((s) => s.name.startsWith("tool "));
   const inProvider = tools.filter((s) => attrsOf(s).inProvider === true);
@@ -107,6 +108,34 @@ function toolFailures(spans: TurnSpanRow[]): ToolFailures[] {
     rows.push({ tool, calls, failed, kinds, reasons });
   }
   return rows.toSorted((a, b) => b.failed - a.failed || b.calls - a.calls);
+}
+
+/** One stretch of a turn on its timeline, in milliseconds from the turn's start. */
+export type TurnStep = { round: number; phase: Phase; start: number; ms: number; tool?: string; failed?: boolean; error?: string };
+
+/** A turn as a timeline: each model round split into starting, thinking and writing, with every tool call on top. */
+export function turnSteps(spans: TurnSpanRow[]): TurnStep[] {
+  const steps: TurnStep[] = [];
+  const inRound = groupBy(spans, (s) => s.round);
+  for (const s of spans) {
+    if (s.name === "wait for earlier turn" && s.duration_ms > 0) steps.push({ round: 0, phase: "waiting behind an earlier turn", start: s.start_ms, ms: s.duration_ms });
+    if (s.name === "model round") {
+      const own = inRound.get(s.round) ?? [];
+      const firstToken = own.find((o) => o.name === "time to first token" && o.start_ms >= s.start_ms)?.duration_ms ?? 0;
+      const starting = Math.min(firstToken, own.filter((o) => MODEL_START.has(o.name) && o.start_ms >= s.start_ms).reduce((n, o) => n + o.duration_ms, 0));
+      steps.push({ round: s.round, phase: "starting the model", start: s.start_ms, ms: starting });
+      steps.push({ round: s.round, phase: "model before its first token", start: s.start_ms + starting, ms: firstToken - starting });
+      steps.push({ round: s.round, phase: "model writing", start: s.start_ms + firstToken, ms: s.duration_ms - firstToken });
+    }
+    if (s.name.startsWith("tool ")) {
+      const attrs = attrsOf(s);
+      steps.push({
+        round: s.round, phase: attrs.inProvider === true ? "tools the model's own CLI ran" : "tools nako ran", start: s.start_ms, ms: s.duration_ms, tool: s.name.slice(5),
+        ...(attrs.isError === true ? { failed: true, ...(typeof attrs.error === "string" ? { error: attrs.error } : {}) } : {}),
+      });
+    }
+  }
+  return steps.filter((step) => step.ms > 0).toSorted((a, b) => a.start - b.start);
 }
 
 /** A task is a turn someone or something asked for, plus the turns that only continue it (a process ending, a restart). */

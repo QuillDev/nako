@@ -630,9 +630,11 @@ export class SessionStore {
     });
   }
 
-  async listTraces(options?: { sessionId?: string; limit?: number; since?: number; source?: string }): Promise<TurnTraceRow[]> {
+  async listTraces(options?: { sessionId?: string; limit?: number; since?: number; source?: string; profile?: string; before?: number }): Promise<TurnTraceRow[]> {
     let q = this.#appDb.db.selectFrom("turn_traces").selectAll();
     if (options?.sessionId) q = q.where("session_id", "=", options.sessionId);
+    if (options?.profile) q = q.where("profile", "=", options.profile);
+    if (options?.before) q = q.where("started_at", "<", options.before);
     if (options?.since) q = q.where("started_at", ">=", options.since);
     if (options?.source) q = q.where("source", "=", options.source);
     const rows = await q.orderBy("started_at", "desc").limit(options?.limit ?? 20).execute();

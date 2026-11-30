@@ -689,6 +689,19 @@ export function usePortal() {
     [act, loadSessions],
   )
 
+  // Every chat still in the list that belongs to the group, archived in one go.
+  const archiveGroup = useCallback(
+    (group: string) =>
+      act(async () => {
+        const ids = sessionsRef.current.filter(r => r.group?.id === group).map(r => r.id)
+        await api(`/api/groups/${encodeURIComponent(group)}/archive-idle`, { method: "POST", body: { sessions: ids } })
+        for (const id of ids) cacheRef.current.delete(id)
+        if (currentRef.current && ids.includes(currentRef.current.session)) navigate("#/")
+        await loadSessions()
+      }),
+    [act, loadSessions],
+  )
+
   // Back into the list from Cmd+K's archived results, then open it.
   const unarchive = useCallback(
     (session: string) =>
@@ -738,7 +751,7 @@ export function usePortal() {
     }
   }, [current, live])
 
-  return { me, setName, boot, refresh, sessions, sessionsState, outside, route, current, live, outbox, connected, agent, backend, linked, error, setError, send, resend, stop, answer, rename, pin, archive, unarchive, setGroup, createGroup, updateGroup, deleteGroup, loadOlder, prefetch, commands, command, notes, signOff, machinesSeen }
+  return { me, setName, boot, refresh, sessions, sessionsState, outside, route, current, live, outbox, connected, agent, backend, linked, error, setError, send, resend, stop, answer, rename, pin, archive, unarchive, archiveGroup, setGroup, createGroup, updateGroup, deleteGroup, loadOlder, prefetch, commands, command, notes, signOff, machinesSeen }
 }
 
 export type Portal = ReturnType<typeof usePortal>

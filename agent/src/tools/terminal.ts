@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { ToolContext } from "../providers/types.ts";
 import type { SecretsVault } from "../vault/vault.ts";
 import { defineTool, type RegisteredTool } from "./registry.ts";
-import { expandPath, headTail, scratchDir, spill, which } from "./shared.ts";
+import { bashPath, expandPath, headTail, scratchDir, spill, which } from "./shared.ts";
 
 const INLINE_LIMIT = 50_000;
 /** The longest a foreground command, or one wait on a background one, may hold a turn. */
@@ -101,10 +101,10 @@ export class TerminalManager {
     const state = this.shell(ctx);
     const cwd = options.workdir ? expandPath(options.workdir, state.cwd) : state.cwd;
     if (!existsSync(cwd) || !statSync(cwd).isDirectory()) return { error: `Working directory not found: ${cwd}` };
-    const stateDir = mkdtempSync(join(scratchDir(this.#profileHome), "term-"));
     // The EXIT trap records cwd and env even when the command itself calls `exit`.
     const script = `trap '__nako_s=$?; pwd -P > "$NAKO_TERM_STATE/cwd"; env -0 > "$NAKO_TERM_STATE/env"; exit $__nako_s' EXIT\n${command}`;
-    const argv = which("setsid") ? ["setsid", "bash", "-c", script] : ["bash", "-c", script];
+    const argv = which("setsid") ? ["setsid", "bash", "-c", script] : [bashPath(), "-c", script];
+    const stateDir = mkdtempSync(join(scratchDir(this.#profileHome), "term-"));
     const proc = Bun.spawn(argv, {
       cwd,
       env: {
@@ -165,7 +165,7 @@ export class TerminalManager {
     const state = this.shell(ctx);
     const cwd = options.workdir ? expandPath(options.workdir, state.cwd) : state.cwd;
     const id = `proc_${this.#nextId++}`;
-    const argv = which("setsid") && !options.pty ? ["setsid", "bash", "-c", command] : ["bash", "-c", command];
+    const argv = which("setsid") && !options.pty ? ["setsid", "bash", "-c", command] : [bashPath(), "-c", command];
     const entry = { id, sessionId: ctx.sessionId, command, cwd, pty: options.pty, output: "", delivered: 0, startedAt: Date.now(), exitCode: null } as BackgroundProcess;
     const append = (t: string) => {
       entry.output += t;

@@ -12,6 +12,7 @@ import { createFileTools } from "./files.ts";
 import { createGroupTools, type PortalApiCall } from "./groups.ts";
 import { createImageGenTools } from "./image_gen.ts";
 import { createMemoryTools } from "./memory.ts";
+import { createMcpSignInTools, type McpSignInHost } from "./mcp-signin.ts";
 import { createMessagingTools, type SendMessageFn } from "./messaging.ts";
 import { createPrTools } from "./prs.ts";
 import { type RegisteredTool, ToolRegistry } from "./registry.ts";
@@ -35,6 +36,7 @@ const DEFERRED = new Set([
   "process_manage",
   "todo_list",
   "send_message",
+  "mcp_signin",
   "group_list",
   "group_overview",
   "group_create",
@@ -60,6 +62,7 @@ export type BuiltinToolDeps = {
   portalApiCall?: PortalApiCall;
   onSecretRequest?: (req: SecretRequest, ctx: ToolContext) => void | Promise<void>;
   onSendMessage?: SendMessageFn;
+  mcpSignIn?: McpSignInHost;
   runCronJob?: (job: CronJob, ctx: ToolContext) => Promise<unknown>;
   onProcessExit?: (exit: ProcessExit) => void;
 };
@@ -78,6 +81,7 @@ function optionalTools(deps: BuiltinToolDeps): RegisteredTool[] {
   if (deps.sessions) out.push(...createSessionTools(deps.sessions));
   if (deps.vault) out.push(...createSecretTools({ vault: deps.vault, onSecretRequest: deps.onSecretRequest }));
   if (deps.onSendMessage) out.push(...createMessagingTools(deps.onSendMessage));
+  if (deps.mcpSignIn) out.push(...createMcpSignInTools(deps.mcpSignIn));
   if (deps.portalDir || deps.portalApiCall) {
     const portalDeps = { portalDir: deps.portalDir ?? "", call: deps.portalApiCall };
     out.push(...createGroupTools(portalDeps), ...createPrTools(portalDeps));

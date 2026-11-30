@@ -12,7 +12,7 @@ import { reloadVoice } from "@/lib/voice"
 import { reloadPrs } from "@/lib/prs"
 import { reloadSecrets } from "@/lib/secrets"
 import { cachedLive, caughtUp, isCurrentRequest, type OutboxItem, pruneOutbox, reconcileSession, removeQueued, upsertQueued } from "@/lib/portal-state"
-import { rememberTitles } from "@/lib/session-refs"
+import { rememberGroups, rememberTitles } from "@/lib/session-refs"
 import { type Backends, ChatGroup, type Command, type CommandNote, type Frame, type GroupColor, type Live, type Me, type OpenSession, type Outside, type SessionRow } from "@/lib/types"
 
 /** Whether this page is on screen and focused, i.e. you'd see a reply land without an alert. */
@@ -173,6 +173,7 @@ export function usePortal() {
       setSessions(shown => (JSON.stringify(shown) === JSON.stringify(rows) ? shown : rows))
       setSessionsState("ready")
       rememberTitles(rows)
+      rememberGroups(rows.flatMap(r => (r.group ? [r.group] : [])))
       setConnected(true)
     } catch (e) {
       setSessionsState(state => state === "ready" ? state : "failed")

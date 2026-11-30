@@ -17,7 +17,9 @@ import { navigate, type Portal } from "@/hooks/use-portal"
 import { onComposerPrompt } from "@/lib/composer-prompt"
 import { burstHearts, saysThanks } from "@/lib/hearts"
 import type { GroupColor } from "@/lib/types"
-import { GroupSwatch } from "./groups"
+import { Chip } from "@/components/ui/chip"
+import { GROUP_HEX } from "./groups"
+import { MentionMenu, placeCaret, useMentionMenu } from "./mention-menu"
 import { isCommand, SlashMenu, useSlashMenu } from "./slash-menu"
 import { ComposerCacheRate, type ModelSelection, useComposerModel } from "./model-picker"
 
@@ -166,13 +168,9 @@ function ComposerStartAddon({
     <InputGroupAddon align="inline-start" className={`relative min-w-0 self-end pb-1.5 ${TALL.start}`}>
       <AttachButton />
       {attachedTarget ? (
-        <span
-          className="inline-flex h-6 max-w-[15rem] items-center gap-1.5 rounded-full bg-muted/75 px-2 text-[11px] font-normal text-muted-foreground"
-          data-composer-target
-        >
-          <GroupSwatch className="size-1.5 rounded-full" color={attachedTarget.color} />
-          <span className="truncate">to {attachedTarget.title}</span>
-        </span>
+        <Chip className="max-w-[15rem]" color={GROUP_HEX[attachedTarget.color]} data-composer-target variant="quiet">
+          to {attachedTarget.title}
+        </Chip>
       ) : picker}
     </InputGroupAddon>
   )
@@ -192,6 +190,7 @@ function ComposerBody({ session, placeholder, running, inChat, attached, attache
   const targeted = Boolean(attachedTarget)
   const { textInput } = usePromptInputController()
   const slash = useSlashMenu(inChat && !targeted ? commands : NO_COMMANDS)
+  const mention = useMentionMenu(!slash.options.length, session)
   useTuneFit(box)
   useEffect(() => {
     if (!session) return
@@ -207,7 +206,10 @@ function ComposerBody({ session, placeholder, running, inChat, attached, attache
     : `[&>[data-slot=input-group]]:items-end [&>[data-slot=input-group]]:rounded-3xl [&>[data-slot=input-group]]:bg-card ${TALL.group}`
 
   const slashMenu = (
-    <SlashMenu active={slash.active} onPicked={() => box.current?.querySelector("textarea")?.focus()} options={slash.options} pick={slash.pick} />
+    <>
+      <SlashMenu active={slash.active} onPicked={() => box.current?.querySelector("textarea")?.focus()} options={slash.options} pick={slash.pick} />
+      <MentionMenu active={mention.active} onPicked={at => placeCaret(box.current?.querySelector("textarea"), at)} options={mention.options} pick={mention.pick} />
+    </>
   )
 
   return (
@@ -249,7 +251,12 @@ function ComposerBody({ session, placeholder, running, inChat, attached, attache
         <PromptInputTextarea
           className={TALL.text}
           enterKeyHint="send"
-          onKeyDownCapture={slash.onKeyDownCapture}
+          onKeyDownCapture={e => {
+            slash.onKeyDownCapture(e)
+            if (!e.isPropagationStopped()) mention.onKeyDownCapture(e)
+          }}
+          onChange={mention.track}
+          onSelect={mention.track}
           placeholder={composerPlaceholder(attachedTarget, running, placeholder)}
           rows={1}
         />

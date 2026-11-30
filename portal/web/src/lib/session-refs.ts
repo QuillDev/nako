@@ -71,3 +71,26 @@ const subscribe = (listener: () => void) => {
 
 /** The chat's title, or an empty string while the list doesn't have it. */
 export const useChatTitle = (session: string) => useSyncExternalStore(subscribe, () => titles.get(session) ?? "")
+
+// Group names and colors, from the chat list (each row carries its group) and the `@` menu's read.
+let groups = new Map<string, { name: string; color: string }>()
+const groupListeners = new Set<() => void>()
+
+export function rememberGroups(rows: { id: string; name: string; color: string }[]) {
+  const next = new Map(groups)
+  for (const row of rows) next.set(row.id, { name: row.name, color: row.color })
+  if (next.size === groups.size && [...next].every(([id, g]) => groups.get(id)?.name === g.name && groups.get(id)?.color === g.color)) return
+  groups = next
+  for (const listener of groupListeners) listener()
+}
+
+const subscribeGroups = (listener: () => void) => {
+  groupListeners.add(listener)
+  return () => groupListeners.delete(listener)
+}
+
+/** The group's name and color, or undefined while no list has carried it. */
+export const useGroupRef = (id: string) => useSyncExternalStore(subscribeGroups, () => groups.get(id))
+
+// `@session:<id>` and `@group:<id>` as the `@` menu writes them into a message.
+export const MENTION = /(?<![\w/])@(session|group):([\w.-]+)/g

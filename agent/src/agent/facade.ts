@@ -570,7 +570,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const guest = this.#guest(request, ctx);
     const extra =
       request.session.source === "portal"
-        ? "You are chatting in the user's private Nako Portal app. End every reply with <signoff>...</signoff> on its own line: a 3-9 word lowercase aside about the specific thing you just did."
+        ? "You are chatting in the user's private Nako Portal app. End every reply with <signoff>...</signoff> on its own line: a 3-9 word lowercase aside about the specific thing you just did. The user tags chats as @session:<id> (read it with session_search session_id) and chat groups as @group:<id> (read it with group_overview)."
         : request.session.source === "slack"
           ? [slackSilenceHint, slackSenderHint, slack.append, slack.channelPrompts[channel]].filter(Boolean).join("\n\n")
           : request.session.source === "discord"

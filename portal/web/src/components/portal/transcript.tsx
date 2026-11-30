@@ -14,7 +14,10 @@ import { markdownComponents } from "./markdown-link"
 import { copyReplyText, isHtml, isImage, splitReply, splitUserTurn } from "@/lib/media"
 import { type ReplyPart, splitSecrets } from "@/lib/secrets"
 import { speak, type SpokenWord, useVoice, voiceReady, wordRanges } from "@/lib/voice"
-import { CHAT_HREF, linkSessionRefs, useChatTitle } from "@/lib/session-refs"
+import { CHAT_HREF, linkSessionRefs, MENTION, shortId, useChatTitle, useGroupRef } from "@/lib/session-refs"
+import { GROUP_HEX } from "./groups"
+import { Chip } from "@/components/ui/chip"
+import type { GroupColor } from "@/lib/types"
 import { dayLabel, dayOf, fullTime, timeOf } from "@/lib/times"
 import type { HistoryMessage, Live, MessageDelivery, Sender } from "@/lib/types"
 
@@ -397,12 +400,46 @@ const User = memo(function User({
     <Message className={compact ? "gap-1" : undefined} from="user">
       <MessageContent className={contentClass} data-find-text onClick={retryOnBubble}>
         <Files urls={shown} />
-        {turn.body}
+        <Mentions text={turn.body} />
       </MessageContent>
       <UserStamp at={at} delivery={delivery} onRetry={onRetry} steered={steered} />
     </Message>
   )
 })
+
+// What you typed, with each `@` tag drawn as the chat or group it points at.
+function Mentions({ text }: { text: string }) {
+  const parts: ReactNode[] = []
+  let last = 0
+  for (const m of text.matchAll(MENTION)) {
+    parts.push(text.slice(last, m.index))
+    parts.push(m[1] === "group" ? <GroupMention id={m[2]} key={m.index} /> : <ChatMention key={m.index} session={m[2]} />)
+    last = m.index + m[0].length
+  }
+  if (!parts.length) return text
+  parts.push(text.slice(last))
+  // One span, so the bubble's column layout keeps the tags inline with the words around them.
+  return <span>{parts}</span>
+}
+
+function ChatMention({ session }: { session: string }) {
+  const title = useChatTitle(session)
+  return (
+    <a className="font-medium text-primary underline decoration-primary/45 underline-offset-2" data-chat-link={session} href={`${CHAT_HREF}${session}`}>
+      {title || shortId(session)}
+    </a>
+  )
+}
+
+function GroupMention({ id }: { id: string }) {
+  const group = useGroupRef(id)
+  const color = group ? GROUP_HEX[group.color as GroupColor] : undefined
+  return (
+    <Chip color={color ?? ""} data-group-mention={id}>
+      {group?.name || shortId(id)}
+    </Chip>
+  )
+}
 
 // Which thread a message came from, as a break in the chat that links to it; the chat list's
 // title once it has one. The message under it carries a pink rule down its side.

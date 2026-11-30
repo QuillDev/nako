@@ -429,7 +429,7 @@ function clearReadAloud() {
   CSS.highlights.delete("read-aloud-ahead")
 }
 
-function ReadAloud({ text }: { text: string }) {
+function ReadAloud({ text, speed }: { text: string; speed: number }) {
   const [state, setState] = useState<"idle" | "loading" | "playing" | "paused">("idle")
   const [failed, setFailed] = useState("")
   const [at, setAt] = useState(0)
@@ -443,6 +443,8 @@ function ReadAloud({ text }: { text: string }) {
     clearReadAloud()
   }
   useEffect(() => () => { audio.current?.pause(); if (spoken.current) clearReadAloud() }, [])
+  // A speed changed in Settings applies to a clip that's already playing too.
+  useEffect(() => { if (audio.current) audio.current.playbackRate = speed }, [speed])
   // While she reads: the word being said is lit, and everything after it is greyed out, so the
   // reply fills in as she moves through it. Paused keeps the marks, so you can see where she is.
   const light = (time: number) => {
@@ -478,11 +480,18 @@ function ReadAloud({ text }: { text: string }) {
     }
     setFailed("")
     setState("loading")
+    // Phones only let audio start from a tap, and making the clip outlasts the tap. So the player
+    // starts here, on a moment of silence, and the same player then takes the clip.
+    const player = new Audio("/silence.mp3")
+    const unlocked = player.play().catch(() => undefined)
     try {
       const made = await speak(text)
+      await unlocked
       const reply = button.current?.closest(".is-assistant")?.querySelector("[data-find-text]")
       spoken.current = reply ? { words: made.words, ranges: wordRanges(reply, made.words), root: reply } : null
-      const player = new Audio(made.url)
+      player.pause()
+      player.src = made.url
+      player.playbackRate = speed
       // timeupdate fires a few times a second; a frame loop keeps the lit word on the beat.
       let frame = 0
       const follow = () => { light(player.currentTime); frame = requestAnimationFrame(follow) }
@@ -547,7 +556,9 @@ const Assistant = memo(function Assistant({
   const body = parts.length === 1 ? (parts[0].text ?? "") : raw
   const fileItems = useMemo(() => files.map(path => sessionFile(session, path)), [session, files])
   const copyable = useMemo(() => (streaming ? "" : copyReplyText(text)), [streaming, text])
-  const canRead = voiceReady(useVoice())
+  const voice = useVoice()
+  const canRead = voiceReady(voice)
+  const readSpeed = voice ? voice.speed : 1
   const stopScroll = useContext(StopScroll)
   const cls = assistantCompactClasses(useContext(Compact))
   return (
@@ -585,7 +596,7 @@ const Assistant = memo(function Assistant({
       {(at !== undefined || (!streaming && copyable)) && <div className="flex min-h-6 items-center gap-2">
         {at !== undefined && <Stamp at={at} />}
         {!streaming && copyable && <CopyReply text={copyable} />}
-        {!streaming && copyable && canRead && <ReadAloud text={copyable} />}
+        {!streaming && copyable && canRead && <ReadAloud speed={readSpeed} text={copyable} />}
       </div>}
     </Message>
   )

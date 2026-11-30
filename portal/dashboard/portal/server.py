@@ -224,6 +224,7 @@ class Portal(AuthRoutes, LocalAPI):
         r.add_post("/api/voice/providers/{provider}/remove", self.remove_voice_provider)
         r.add_get("/api/voice/providers/{provider}/options", self.voice_options)
         r.add_post("/api/voice/active", self.set_voice_active)
+        r.add_post("/api/voice/speed", self.set_voice_speed)
         r.add_post("/api/voice/speak", self.speak)
         r.add_get("/api/voice/clips/{clip}", self.voice_clip)
         r.add_get("/api/profile", self.profile)
@@ -660,6 +661,11 @@ class Portal(AuthRoutes, LocalAPI):
         self._require(request)
         active = (await request.json()).get("active")
         self.voice.set_active(None if active is None else str(active))
+        return await self.voice_settings(request)
+
+    async def set_voice_speed(self, request):
+        self._require(request)
+        self.voice.set_speed((await request.json()).get("speed") or 0)
         return await self.voice_settings(request)
 
     async def voice_options(self, request):

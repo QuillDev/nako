@@ -29,6 +29,7 @@ import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useSta
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import { Skullet } from "@/components/ui/skeleton"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { navigate, type Portal } from "@/hooks/use-portal"
 import { api, sessionPath } from "@/lib/api"
@@ -606,6 +607,7 @@ const RepoPrRow = memo(function RepoPrRow({
   expanded,
   selected,
   starting,
+  syncing,
   onToggleExpand,
   onPrefetch,
   onOpenChat,
@@ -618,6 +620,7 @@ const RepoPrRow = memo(function RepoPrRow({
   expanded: boolean
   selected: boolean
   starting: boolean
+  syncing: boolean
   onToggleExpand: (key: string) => void
   onPrefetch: (session: string) => void
   onOpenChat: (session: string) => void
@@ -662,7 +665,9 @@ const RepoPrRow = memo(function RepoPrRow({
                 className={cn("inline-flex h-5 w-[18px] shrink-0 items-center justify-center", badge.tone)}
                 data-pr-status-badge={pr.status}
               >
-                <StatusIcon className="size-[15px]" kind={badge.kind} />
+                <Skullet className="inline-flex" loading={syncing}>
+                  <StatusIcon className="size-[15px]" kind={badge.kind} />
+                </Skullet>
               </span>
             </TooltipTrigger>
             <TooltipContent className="max-w-72" side="top" sideOffset={6}>
@@ -680,7 +685,9 @@ const RepoPrRow = memo(function RepoPrRow({
               </span>
               <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">{pr.title}</span>
             </span>
-            <PrRowMeta badge={badge} note={note} pr={pr} />
+            <Skullet loading={syncing}>
+              <PrRowMeta badge={badge} note={note} pr={pr} />
+            </Skullet>
           </span>
         </button>
         {age && <span className="w-8 shrink-0 text-right text-xs text-muted-foreground/75 tabular-nums">{age}</span>}
@@ -711,6 +718,7 @@ const RepoSection = memo(function RepoSection({
   expandedKey,
   selectedKey,
   startingKey,
+  syncing,
   onToggleCollapse,
   onToggleExpand,
   onPrefetch,
@@ -726,6 +734,7 @@ const RepoSection = memo(function RepoSection({
   expandedKey: string | null
   selectedKey: string | null
   startingKey: string | null
+  syncing: boolean
   onToggleCollapse: (repo: string) => void
   onToggleExpand: (key: string) => void
   onPrefetch: (session: string) => void
@@ -766,6 +775,7 @@ const RepoSection = memo(function RepoSection({
                 selected={selectedKey === pr.key}
                 sessionsById={sessionsById}
                 starting={startingKey === pr.key}
+                syncing={syncing}
               />
             )),
           )}
@@ -1124,6 +1134,7 @@ function PrsRepoBody({
   includeOld,
   windowDays,
   refreshing,
+  syncing,
   onToggleCollapse,
   onToggleExpand,
   onToggleIncludeOld,
@@ -1146,6 +1157,7 @@ function PrsRepoBody({
   includeOld: boolean
   windowDays: number
   refreshing: boolean
+  syncing: boolean
   onToggleCollapse: (repo: string) => void
   onToggleExpand: (key: string) => void
   onToggleIncludeOld: () => void
@@ -1194,6 +1206,7 @@ function PrsRepoBody({
             selectedKey={selectedKey}
             sessionsById={sessionsById}
             startingKey={startingKey}
+            syncing={syncing}
           />
         ))}
       </div>
@@ -1279,7 +1292,7 @@ function buildTabs(
 
 export function PrsView({ portal }: { portal: Portal }) {
   const { go } = useDrawer()
-  const { data, error, refreshing } = usePrs(true, { poll: true })
+  const { data, error, refreshing } = usePrs(true)
   const [tab, setTab] = useState<PrTab>("mine")
   const [statusFilter, setStatusFilter] = useState<PrStatusFilter>("all")
   const [query, setQuery] = useState("")
@@ -1446,6 +1459,7 @@ export function PrsView({ portal }: { portal: Portal }) {
                 onToggleIncludeOld={() => setIncludeOld(v => !v)}
                 quietReview={tab === "reviewing"}
                 refreshing={refreshing}
+                syncing={refreshing && Boolean(data?.stale)}
                 selectedKey={selectedKey}
                 sessionsById={sessionsById}
                 startingKey={startingKey}

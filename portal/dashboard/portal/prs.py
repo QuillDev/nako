@@ -111,7 +111,14 @@ MERGED_CACHE_TTL_S = 900.0
 CONDITIONAL_MAX_AGE_S = 900.0
 LOW_RATE_LIMIT_THRESHOLD = 500
 ACTIVE_CI_TTL_S = 90.0
-DEFAULT_PR_TTL_S = 300.0
+# A read older than this starts a sync, and so does the timer while someone has the portal open.
+DEFAULT_PR_TTL_S = 60.0
+# The timer's pace while a portal screen is open, and while none is.
+WATCHED_SYNC_S = 120.0
+IDLE_SYNC_S = 600.0
+SYNC_TICK_S = 15.0
+# A linked PR that left the open list but GitHub still calls open is asked about again after this.
+LINK_RECHECK_S = 900.0
 
 
 class ReadOnlyViolation(RuntimeError):
@@ -682,6 +689,26 @@ def collect_live(
         "rate_limit": rate_limit,
         "errors": errors,
     }
+
+
+def lookup_pr_states(refs: Sequence[tuple[str, int]]) -> dict[str, str]:
+    """Current state ("open", "merged" or "closed") of specific PRs, one GraphQL call per 50."""
+    out: dict[str, str] = {}
+    for start in range(0, len(refs), 50):
+        chunk = refs[start : start + 50]
+        fields = []
+        for i, (repo, number) in enumerate(chunk):
+            owner, name = repo.split("/", 1)
+            fields.append(
+                f"p{i}: repository(owner:{json.dumps(owner)}, name:{json.dumps(name)})"
+                f"{{ pullRequest(number:{int(number)}){{ state }} }}"
+            )
+        data = graphql("query{ " + " ".join(fields) + " }")
+        for i, (repo, number) in enumerate(chunk):
+            state = str((((data.get(f"p{i}") or {}).get("pullRequest")) or {}).get("state") or "").lower()
+            if state:
+                out[f"{repo}#{number}"] = state
+    return out
 
 
 def _try(fn, *args):
@@ -1357,7 +1384,7 @@ def assemble_view(
         link = links[0]
         state = (link.get("state") or "open").lower()
         status = "merged" if state == "merged" else "pending"
-        tone = "merged" if state == "merged" else "pending"
+        tone = "merged" if state == "merged" else "muted" if state == "closed" else "pending"
         label = "merged" if state == "merged" else state
         sid = link["session"]
         title, archived, _ = meta.get(sid, ("", False, ""))
@@ -1493,6 +1520,7 @@ class PRService:
         ttl: float = DEFAULT_PR_TTL_S,
         readonly: bool = False,
         collector=None,
+        link_lookup=None,
         on_update=None,
         clock=time.monotonic,
     ):
@@ -1504,6 +1532,7 @@ class PRService:
         self.ttl = ttl
         self.readonly = readonly
         self.collector = collector or collect_live
+        self.link_lookup = link_lookup or lookup_pr_states
         self.on_update = on_update
         self.clock = clock
         self._raw: dict | None = None
@@ -1517,6 +1546,8 @@ class PRService:
         self._include_older = False
         self._rate_limit_strikes = 0
         self._backoff_until = 0.0
+        self._tried_at = float("-inf")
+        self._link_checked: dict[str, float] = {}
 
     @property
     def home(self) -> Path | None:
@@ -1532,8 +1563,8 @@ class PRService:
         self._inferred_db = None
         self._inferred_mtime = None
 
-    def _effective_ttl(self, now: float) -> float:
-        ttl = self.ttl
+    def _effective_ttl(self, now: float, base: float | None = None) -> float:
+        ttl = self.ttl if base is None else base
         if self._backoff_until > now:
             return max(ttl, self._backoff_until - self._at)
         rl = (self._raw or {}).get("rate_limit")
@@ -1610,11 +1641,48 @@ class PRService:
                 return True
         return False
 
-    async def warm(self) -> None:
-        """Preload disk cache on startup; only hit GitHub if no cached snapshot exists yet."""
+    async def run(self, watched=lambda: True) -> None:
+        """Keep the snapshot fresh on its own: every WATCHED_SYNC_S while `watched()` (someone has the
+        portal open), every IDLE_SYNC_S otherwise. Each finished sync tells the open screens through on_update."""
         await self._hydrate_from_disk()
-        if self._raw is None:
-            self._start_collect(manual=False)
+        while True:
+            now = self.clock()
+            every = self._effective_ttl(now, WATCHED_SYNC_S if watched() else IDLE_SYNC_S)
+            if self._raw is None or now - max(self._at, self._tried_at) >= every:
+                self._tried_at = now
+                try:
+                    await asyncio.shield(self._start_collect())
+                except Exception:  # noqa: BLE001
+                    pass  # _on_collect_done logged it; the next try waits a full interval
+            await asyncio.sleep(SYNC_TICK_S)
+
+    async def _settle_links(self, raw: dict) -> None:
+        """Chats keep the state a PR had when it was linked. Once one leaves the open list, ask GitHub
+        whether it merged or closed and store that, so the chat stops showing it as open."""
+        open_keys = {p["key"] for p in raw.get("prs") or []}
+        now = self.clock()
+        due: dict[str, tuple[str, int]] = {}
+        for link in await asyncio.to_thread(self.store.session_prs):
+            key = f"{link['repo']}#{link['number']}"
+            if link.get("state") != "open" or key in open_keys or key in due:
+                continue
+            checked = self._link_checked.get(key)
+            if checked is not None and now - checked < LINK_RECHECK_S:
+                continue
+            due[key] = (link["repo"], int(link["number"]))
+        if not due:
+            return
+        for key in due:
+            self._link_checked[key] = now
+        try:
+            states = await asyncio.to_thread(self.link_lookup, list(due.values()))
+        except Exception as error:  # noqa: BLE001
+            log.warning("prs: could not look up linked PRs: %s", error)
+            return
+        for key, state in states.items():
+            if state in ("merged", "closed") and key in due:
+                repo, number = due[key]
+                await asyncio.to_thread(self.store.set_session_pr_state, repo, number, state)
 
     async def snapshot(self, *, refresh: bool = False, passive: bool = False, include_older: bool = False) -> dict:
         if include_older:
@@ -1729,6 +1797,7 @@ class PRService:
             self._backoff_until = 0.0
         if self.cache_path is not None:
             await asyncio.to_thread(_save_disk_cache, self.cache_path, raw, inferred, state_db)
+        await self._settle_links(raw)
         if self.on_update is not None:
             try:
                 res = self.on_update()

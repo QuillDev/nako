@@ -122,6 +122,8 @@ function setup() {
   const env: Record<string, string | undefined> = { ...process.env, NAKO_BUN_HOME: home, NAKO_DRAIN_TIMEOUT_S: "30" };
   delete env.INVOCATION_ID;
   delete env.NOTIFY_SOCKET;
+  // Never hand a test gateway the live chat platform logins from the shell that runs the tests.
+  for (const key of Object.keys(env)) if (/^(SLACK|DISCORD)_/.test(key)) delete env[key];
   const serve = (agent: string): ChildProcess => {
     const child = spawn(process.execPath, [join(agent, "bin", "nako-bun.ts"), "serve", "--port", "0", "--portal-dir", portalDir, "--no-mcp"],
       { env, stdio: "ignore" });
@@ -137,6 +139,12 @@ function setup() {
   });
   // The process launchers find: the one serving now.
   const newest = () => Number(/gateway-(\d+)\.sock/.exec(readFileSync(join(home, "gateway-control.json"), "utf8"))?.[1]);
+  // A handover starts the release that takes over itself, so the test has no child handle to kill.
+  cleanups.push(() => {
+    if (!existsSync(join(home, "gateway-control.json"))) return;
+    const pid = newest();
+    if (alive(pid)) process.kill(pid, "SIGKILL");
+  });
   return { root, home, portal, release, serve, handoff, newest };
 }
 

@@ -422,6 +422,13 @@ function CopyReply({ text }: { text: string }) {
 
 // Read a reply aloud in the voice from Settings > Voice. The first click makes the clip on the
 // server (kept there, so later plays cost nothing); after that the button plays and pauses it.
+// Clear the reading marks: on unmount, and when a clip finishes.
+function clearReadAloud() {
+  if (typeof CSS === "undefined" || !CSS.highlights) return
+  CSS.highlights.delete("read-aloud")
+  CSS.highlights.delete("read-aloud-ahead")
+}
+
 function ReadAloud({ text }: { text: string }) {
   const [state, setState] = useState<"idle" | "loading" | "playing" | "paused">("idle")
   const [failed, setFailed] = useState("")
@@ -429,20 +436,38 @@ function ReadAloud({ text }: { text: string }) {
   const [length, setLength] = useState(0)
   const audio = useRef<HTMLAudioElement | null>(null)
   const button = useRef<HTMLButtonElement | null>(null)
-  const spoken = useRef<{ words: SpokenWord[]; ranges: (Range | null)[] } | null>(null)
-  useEffect(() => () => {
-    audio.current?.pause()
-    if (spoken.current) CSS.highlights?.delete("read-aloud")
-  }, [])
-  // The word being said, lit in the reply while it plays.
+  const spoken = useRef<{ words: SpokenWord[]; ranges: (Range | null)[]; root: Element } | null>(null)
+  const shown = useRef("")
+  const clear = () => {
+    shown.current = ""
+    clearReadAloud()
+  }
+  useEffect(() => () => { audio.current?.pause(); if (spoken.current) clearReadAloud() }, [])
+  // While she reads: the word being said is lit, and everything after it is greyed out, so the
+  // reply fills in as she moves through it. Paused keeps the marks, so you can see where she is.
   const light = (time: number) => {
     const registry = typeof CSS !== "undefined" ? CSS.highlights : undefined
     const said = spoken.current
     if (!registry || typeof Highlight === "undefined" || !said) return
-    const index = said.words.findIndex(([, start, end]) => time >= start && time < end)
-    const range = index >= 0 ? said.ranges[index] : null
-    if (range && audio.current && !audio.current.paused) registry.set("read-aloud", new Highlight(range))
-    else registry.delete("read-aloud")
+    let last = -1
+    for (let i = 0; i < said.words.length; i++) {
+      if (said.words[i][1] > time) break
+      if (said.ranges[i]) last = i
+    }
+    const speaking = last >= 0 && time < said.words[last][2]
+    const key = `${last}:${speaking}`
+    if (key === shown.current) return
+    shown.current = key
+    const ahead = document.createRange()
+    ahead.selectNodeContents(said.root)
+    const reached = last >= 0 ? said.ranges[last] : null
+    if (reached) ahead.setStart(reached.endContainer, reached.endOffset)
+    registry.set("read-aloud-ahead", new Highlight(ahead))
+    if (speaking && reached) {
+      const now = new Highlight(reached)
+      now.priority = 1
+      registry.set("read-aloud", now)
+    } else registry.delete("read-aloud")
   }
   const click = async () => {
     if (state === "loading") return
@@ -456,14 +481,15 @@ function ReadAloud({ text }: { text: string }) {
     try {
       const made = await speak(text)
       const reply = button.current?.closest(".is-assistant")?.querySelector("[data-find-text]")
-      spoken.current = { words: made.words, ranges: reply ? wordRanges(reply, made.words) : [] }
+      spoken.current = reply ? { words: made.words, ranges: wordRanges(reply, made.words), root: reply } : null
       const player = new Audio(made.url)
       // timeupdate fires a few times a second; a frame loop keeps the lit word on the beat.
       let frame = 0
       const follow = () => { light(player.currentTime); frame = requestAnimationFrame(follow) }
       player.addEventListener("play", () => { setState("playing"); cancelAnimationFrame(frame); follow() })
       player.addEventListener("pause", () => { setState("paused"); cancelAnimationFrame(frame); light(player.currentTime) })
-      player.addEventListener("ended", () => setState("paused"))
+      player.addEventListener("ended", () => { setState("paused"); clear() })
+      player.addEventListener("seeked", () => { if (player.paused && player.currentTime < player.duration) light(player.currentTime) })
       player.addEventListener("timeupdate", () => setAt(player.currentTime))
       player.addEventListener("loadedmetadata", () => setLength(player.duration))
       audio.current = player

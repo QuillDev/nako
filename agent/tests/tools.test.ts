@@ -39,7 +39,7 @@ function setup(options: { sessionId?: string } = {}) {
   mkdirSync(work);
   const vault = new SecretsVault(home);
   const exits: ProcessExit[] = [];
-  const built = createBuiltinTools({ profileHome: home, vault, memory: new MemoryStore(home, { memory: 120 }), skills: new SkillsStore(home), onProcessExit: (exit) => exits.push(exit) });
+  const built = createBuiltinTools({ profileHome: home, vault, memory: new MemoryStore(home, 120), skills: new SkillsStore(home), onProcessExit: (exit) => exits.push(exit) });
   cleanups.push(() => {
     built.shutdown();
     vault.close();
@@ -224,15 +224,15 @@ describe("terminal", () => {
 describe("memory, skills, sessions, todo, cron", () => {
   test("memory batches apply atomically against the char limit", async () => {
     const { home, call } = setup();
-    expect(await call("memory", { target: "memory", operations: [{ action: "add", content: "uses bun" }, { action: "add", content: "UTC host" }] })).toMatchObject({
+    expect(await call("memory", { operations: [{ action: "add", content: "uses bun" }, { action: "add", content: "UTC host" }] })).toMatchObject({
       success: true,
       entries: 2,
     });
-    const tooBig = await call("memory", { target: "memory", operations: [{ action: "remove", old_text: "UTC" }, { action: "add", content: "x".repeat(200) }] });
+    const tooBig = await call("memory", { operations: [{ action: "remove", old_text: "UTC" }, { action: "add", content: "x".repeat(200) }] });
     expect(tooBig.error).toContain("exceed");
-    expect(new MemoryStore(home).readEntries("memory")).toEqual(["uses bun", "UTC host"]);
-    await call("memory", { target: "memory", operations: [{ action: "patch", old_text: "uses bun", content: "uses bun 1.4" }] });
-    expect(new MemoryStore(home).readEntries("memory")).toEqual(["uses bun 1.4", "UTC host"]);
+    expect(new MemoryStore(home).readEntries()).toEqual(["uses bun", "UTC host"]);
+    await call("memory", { operations: [{ action: "patch", old_text: "uses bun", content: "uses bun 1.4" }] });
+    expect(new MemoryStore(home).readEntries()).toEqual(["uses bun 1.4", "UTC host"]);
   });
 
   test("skill_manage creates and edits skills, and rolls back a failing batch", async () => {

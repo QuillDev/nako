@@ -372,10 +372,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       baseUrls: this.#options.baseUrls,
     });
     registry.claude.warmer.onEdge = (sessionId) => void this.#runtime.whenIdle(sessionId, () => this.#compactAtCacheEdge(profile, sessionId));
-    const memory = new MemoryStore(profileHome, {
-      memory: config.memory?.memory_char_limit,
-      user: config.memory?.user_char_limit,
-    });
+    const memory = new MemoryStore(profileHome, config.memory?.user_char_limit);
     const skills = new SkillsStore(profileHome);
     const vault = this.#runtime.vault(profile);
 
@@ -564,7 +561,6 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       soul: request.systemPrompt,
       memory: guest ? undefined : ctx.memory,
       skills: guest ? undefined : ctx.skills,
-      memoryEnabled: ctx.config.memory?.memory_enabled,
       userProfileEnabled: ctx.config.memory?.user_profile_enabled,
       extra,
     }));

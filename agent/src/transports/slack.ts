@@ -261,8 +261,27 @@ export class SlackTransport {
       if (this.#botUserId && event.parent_user_id === this.#botUserId) return chat;
     }
     if (!(this.#options.requireMention ?? true) || this.#freeResponse(event) || (this.#botUserId && event.text.includes(`<@${this.#botUserId}>`))) return chat;
+    if (!event.thread_ts) return null;
     const profile = this.#options.profile ?? this.runtime.profile;
-    return event.thread_ts && await this.runtime.findChat("slack", chat, profile) ? chat : null;
+    return await this.runtime.findChat("slack", chat, profile) || await this.#postedIn(event) ? chat : null;
+  }
+
+  /** Whether the bot has a message in this thread, however it got there (a turn, a cron script, a send). */
+  async #postedIn(event: SlackMessage): Promise<boolean> {
+    try {
+      // conversations.replies rejects a JSON body.
+      const res = await this.#fetch(`${this.#api}/conversations.replies`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${this.#options.botToken}` },
+        body: new URLSearchParams({ channel: event.channel, ts: event.thread_ts!, limit: "200" }),
+      });
+      const json = z.looseObject({ messages: z.array(z.looseObject({ user: z.string().optional(), bot_id: z.string().optional() })).default([]) })
+        .parse(await res.json());
+      return json.messages.some((m) => (this.#botUserId && m.user === this.#botUserId) || (this.#botId && m.bot_id === this.#botId));
+    } catch (error) {
+      console.error("slack: couldn't read the thread to see whether the bot is in it", error);
+      return false;
+    }
   }
 
   async #download(files: SlackMessage["files"]) {

@@ -1,14 +1,17 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type SyntheticEvent } from "react"
 import { usePromptInputController } from "@/components/ai-elements/prompt-input"
 import { api } from "@/lib/api"
+import { type PrItem, PR_TEXT, updatedMs, usePrs } from "@/lib/prs"
 import { rememberGroups } from "@/lib/session-refs"
 import { ChatGroup, type SessionRow } from "@/lib/types"
 import { cn } from "@/lib/utils"
+import { GitMergeIcon, GitPullRequestIcon } from "lucide-react"
 import { GroupSwatch } from "./groups"
 
 // A chat or a group the `@` menu can point at. Picking one writes the reference Nako reads:
 // `@session:<id>` (the form chat links already use) or `@group:<id>`.
-type Mention = { key: string; label: string; ref: string; group?: ChatGroup }
+// A PR the tracker knows writes its GitHub address, which messages draw as the PR's chip.
+type Mention = { key: string; label: string; ref: string; group?: ChatGroup; pr?: PrItem }
 
 // The `@search` before the caret, when the `@` starts the text or follows whitespace. The search
 // can hold spaces ("p ref"); the menu closes once nothing matches it. A picked tag isn't a search.
@@ -27,7 +30,7 @@ function matching(options: Mention[], typed: string) {
   return [...found.filter(starts), ...found.filter(m => !starts(m))].slice(0, 30)
 }
 
-// The `@` menu above the composer: groups first, then chats newest first. Same keys as the `/` menu.
+// The `@` menu above the composer: groups first, then chats newest first, then PRs (yours first). Same keys as the `/` menu.
 export function useMentionMenu(enabled: boolean, session?: string) {
   const { textInput } = usePromptInputController()
   const typed = textInput.value
@@ -35,8 +38,12 @@ export function useMentionMenu(enabled: boolean, session?: string) {
   const [active, setActive] = useState(0)
   const [dismissed, setDismissed] = useState<string | null>(null)
   const [all, setAll] = useState<Mention[] | null>(null)
+  const { data: prData } = usePrs(false)
   const at = enabled && dismissed !== typed ? mentionAt(typed, caret) : null
-  const options = at && all ? matching(all, at.typed) : []
+  const prs = (prData?.prs ?? [])
+    .toSorted((a, b) => Number(b.mine) - Number(a.mine) || updatedMs(b) - updatedMs(a))
+    .map(pr => ({ key: `p:${pr.key}`, label: `#${pr.number} ${pr.title}`, ref: pr.url, pr }))
+  const options = at && all ? matching([...all, ...prs], at.typed) : []
 
   useEffect(() => setActive(0), [typed])
 
@@ -121,7 +128,13 @@ export function MentionMenu({ options, active, pick, onPicked }: { options: Ment
           role="option"
           type="button"
         >
-          {o.group ? <GroupSwatch color={o.group.color} /> : <span className="size-2.5 shrink-0" />}
+          {o.group ? (
+            <GroupSwatch color={o.group.color} />
+          ) : o.pr ? (
+            (o.pr.status === "merged" ? <GitMergeIcon className={cn("size-3.5 shrink-0", PR_TEXT[o.pr.status])} /> : <GitPullRequestIcon className={cn("size-3.5 shrink-0", PR_TEXT[o.pr.status])} />)
+          ) : (
+            <span className="size-2.5 shrink-0" />
+          )}
           <span className="min-w-0 truncate">{o.label}</span>
         </button>
       ))}

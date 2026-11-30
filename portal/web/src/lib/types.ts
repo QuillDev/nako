@@ -84,6 +84,10 @@ export type Mesh = { hub: boolean; name?: string; address?: string | null; plugi
 
 export type Sender = { session: string; title: string }
 
+// Who sent a user-role row, as the agent saved it: the person, another thread, a cron job, a
+// background process, or Nako herself. Rows saved before this existed have none.
+export type Origin = { type: "user" | "thread" | "cron" | "process" | "agent"; id: string | null }
+
 export type MessageDelivery = "sending" | "queued" | "failed"
 
 export type QueuedMessage = { id: string; text: string; timestamp: number; images?: string[] }
@@ -94,7 +98,7 @@ export type HistoryMessage =
   // sender: the thread that sent it in (a report back, a brief), when it isn't the person's own
   // timestamp: when it was written, Unix seconds
   // delivery: client/server delivery state for messages still in flight, queued, or failed
-  | { role: "user"; text: string; row_id?: string | number; timestamp?: number; images?: string[]; steered?: boolean; sender?: Sender; delivery?: MessageDelivery; client_id?: string }
+  | { role: "user"; text: string; row_id?: string | number; timestamp?: number; images?: string[]; steered?: boolean; sender?: Sender; origin?: Origin; delivery?: MessageDelivery; client_id?: string }
   // label: the cron job that posted it, when it's a cron post
   // post: a message no prompt asked for, in a chat posts land in (a review's status)
   // ended: the reply that ended its turn, counting turns the app never sees start

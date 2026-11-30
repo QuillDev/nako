@@ -92,7 +92,7 @@ SESSION_ID = re.compile(r"^[\w.-]{1,120}$")
 PAGE_MESSAGES = 30
 # What the app draws from a transcript row. Hermes's rows also carry reasoning signatures, full
 # tool arguments and display metadata, which made a page of a long chat ~170 KB instead of ~10 KB.
-SHOWN_FIELDS = ("role", "text", "row_id", "timestamp", "reasoning", "label", "post", "ended", "steered", "sender", "name", "context", "tool_call_id")
+SHOWN_FIELDS = ("role", "text", "row_id", "timestamp", "reasoning", "label", "post", "ended", "steered", "sender", "origin", "name", "context", "tool_call_id")
 # Nako's own one-liner for the end of a reply: the model writes it in the reply, the app shows it
 # beside her and hides the tag. A tag still streaming in (`<sign`, `<signoff>proud of`) is hidden too.
 # A reply that mentions the tag in prose (`<signoff>`) isn't one: a tag holds no other tag.
@@ -467,7 +467,9 @@ class Hub:
                 raise ValueError("The sending thread's id isn't a session id")
             title = await asyncio.to_thread(self.backend.title_of, str(sender))
             text = from_thread_line(str(sender), title) + text
-        if client_id is not None:
+        if sender is not None and not text.startswith("/"):
+            ack = await self.backend.inbound(chat, text, files, client_id, {"type": "thread", "id": str(sender)})
+        elif client_id is not None:
             ack = await self.backend.inbound(chat, text, files, client_id)
         else:
             ack = await self.backend.inbound(chat, text, files)

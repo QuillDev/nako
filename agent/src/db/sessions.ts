@@ -67,6 +67,9 @@ export type CreateSessionInput = {
   archived?: boolean;
 };
 
+/** Who sent a user-role message: the person, another thread, a cron job, a background process, or Nako herself. */
+export type MessageSender = { type: "user" | "thread" | "cron" | "process" | "agent"; id: string | null };
+
 export type AppendMessageInput = {
   sessionId: string;
   role: string;
@@ -81,6 +84,7 @@ export type AppendMessageInput = {
   reasoningSignature?: string | null;
   promptImages?: string | null;
   displayKind?: string | null;
+  sender?: MessageSender;
   active?: boolean;
 };
 
@@ -370,6 +374,8 @@ export class SessionStore {
           reasoning_signature: input.reasoningSignature ?? null,
           prompt_images: input.promptImages ?? null,
           display_kind: input.displayKind ?? null,
+          sender_type: input.sender?.type ?? null,
+          sender_id: input.sender?.id ?? null,
           compacted: 0,
           active: input.active === false ? 0 : 1,
           observed: 0,

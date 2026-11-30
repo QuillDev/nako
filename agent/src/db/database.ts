@@ -17,6 +17,7 @@ import {
 import { Pool } from "pg";
 import type { z } from "zod";
 import type { Database } from "./schemas.ts";
+import { backfillMessageSenders } from "./message-senders.ts";
 
 export type DbDialectKind = "sqlite" | "postgres";
 
@@ -183,6 +184,8 @@ const SQLITE_SCHEMA_STATEMENTS = [
     reasoning_signature TEXT,
     prompt_images TEXT,
     display_kind TEXT,
+    sender_type TEXT,
+    sender_id TEXT,
     compacted INTEGER NOT NULL DEFAULT 0,
     active INTEGER NOT NULL DEFAULT 1,
     observed INTEGER NOT NULL DEFAULT 0
@@ -308,6 +311,8 @@ const POSTGRES_SCHEMA_STATEMENTS = [
     reasoning_signature TEXT,
     prompt_images TEXT,
     display_kind TEXT,
+    sender_type TEXT,
+    sender_id TEXT,
     compacted INTEGER NOT NULL DEFAULT 0,
     active INTEGER NOT NULL DEFAULT 1,
     observed INTEGER NOT NULL DEFAULT 0
@@ -383,6 +388,8 @@ const SQLITE_MIGRATIONS: Array<{ table: string; column: string; ddl: string }> =
   { table: "messages", column: "reasoning_signature", ddl: "ALTER TABLE messages ADD COLUMN reasoning_signature TEXT" },
   { table: "messages", column: "prompt_images", ddl: "ALTER TABLE messages ADD COLUMN prompt_images TEXT" },
   { table: "messages", column: "display_kind", ddl: "ALTER TABLE messages ADD COLUMN display_kind TEXT" },
+  { table: "messages", column: "sender_type", ddl: "ALTER TABLE messages ADD COLUMN sender_type TEXT" },
+  { table: "messages", column: "sender_id", ddl: "ALTER TABLE messages ADD COLUMN sender_id TEXT" },
   { table: "turn_traces", column: "started_by", ddl: "ALTER TABLE turn_traces ADD COLUMN started_by TEXT" },
 ];
 
@@ -394,6 +401,8 @@ const POSTGRES_MIGRATIONS = [
   "ALTER TABLE messages ADD COLUMN IF NOT EXISTS reasoning_signature TEXT",
   "ALTER TABLE messages ADD COLUMN IF NOT EXISTS prompt_images TEXT",
   "ALTER TABLE messages ADD COLUMN IF NOT EXISTS display_kind TEXT",
+  "ALTER TABLE messages ADD COLUMN IF NOT EXISTS sender_type TEXT",
+  "ALTER TABLE messages ADD COLUMN IF NOT EXISTS sender_id TEXT",
   "ALTER TABLE turn_traces ADD COLUMN IF NOT EXISTS started_by TEXT",
 ];
 
@@ -409,6 +418,7 @@ export async function openDatabase(target: string): Promise<AppDatabase> {
     for (const stmt of POSTGRES_MIGRATIONS) {
       await sql.raw(stmt).execute(db);
     }
+    await backfillMessageSenders(db);
     return {
       kind: "postgres",
       db,
@@ -442,6 +452,7 @@ export async function openDatabase(target: string): Promise<AppDatabase> {
       cols.add(mig.column);
     }
   }
+  await backfillMessageSenders(db);
   return {
     kind: "sqlite",
     db,

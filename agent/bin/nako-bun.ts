@@ -275,6 +275,7 @@ async function serve(argv: string[]): Promise<void> {
         const out = await runtime.handleInbound({
           platform: "cron",
           chatId: `${job.id}:${Date.now()}`,
+          sender: { type: "cron", id: job.id },
           title: job.name ?? job.id,
           text: prompt,
           profile: prof,
@@ -300,7 +301,7 @@ async function serve(argv: string[]): Promise<void> {
       const { platform, chatId, text } = exit;
       const sink = platform && chatId ? resumeSink(platform, chatId) : undefined;
       if (!platform || !chatId || !sink) return;
-      runtime.handleInbound({ platform, chatId, profile: exit.profile, text, trigger: "process" }, sink)
+      runtime.handleInbound({ platform, chatId, profile: exit.profile, text, trigger: "process", sender: { type: "process", id: exit.processId } }, sink)
         .catch((error: unknown) => console.error(`terminal: couldn't tell ${chatId} its process ended`, error));
     },
   });
@@ -785,6 +786,7 @@ async function cronCommand(argv: string[]): Promise<void> {
           const out = await runtime.handleInbound({
             platform: "cron",
             chatId: `${job.id}:${Date.now()}`,
+            sender: { type: "cron", id: job.id },
             title: job.name ?? job.id,
             text: prompt,
             profile,

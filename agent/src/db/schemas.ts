@@ -52,6 +52,9 @@ export const MessageRowSchema = z.object({
   reasoning_signature: z.string().nullable().optional(),
   prompt_images: z.string().nullable().optional(),
   display_kind: z.string().nullable().optional(),
+  /** Who sent a user-role row: user, thread, cron, process or agent; `sender_id` names which one. */
+  sender_type: z.string().nullable().optional(),
+  sender_id: z.string().nullable().optional(),
   compacted: z.coerce.number(),
   active: z.coerce.number(),
   observed: z.coerce.number().default(0),

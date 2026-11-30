@@ -1114,7 +1114,7 @@ class HermesBackend(_providers.ProviderBackend, _mcp.MCPBackend):
         self.owner[chat] = profile
         return session
 
-    async def inbound(self, chat, text, files, client_id=None):
+    async def inbound(self, chat, text, files, client_id=None, sender=None):
         return await self._inbound_event(chat, text, files, message_id=client_id)
 
     async def _inbound_event(self, chat, text, files, *, message_id=None):

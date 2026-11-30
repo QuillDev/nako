@@ -4,7 +4,7 @@ import { isContextOverflow, PromptByteLimitError } from "../providers/http.ts";
 import { type Failure, failureOf, failureOfText } from "../tools/failure.ts";
 import { callDetail, exitCodeOf } from "../tools/call-detail.ts";
 import { waitingOn } from "../tools/waiting.ts";
-import type { SessionStore } from "../db/sessions.ts";
+import type { MessageSender, SessionStore } from "../db/sessions.ts";
 import { contextWindowFor, type ModelRoute, streamWithFallback } from "../providers/registry.ts";
 import type { AgentToolHost, ChatMessage, StreamEvent, ToolCall, ToolContext, ToolSchemaSpec, UsageStats } from "../providers/types.ts";
 import { compactIfNeeded, hydrateUserImages, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
@@ -14,22 +14,22 @@ export interface ToolExecutor {
   execute(call: ToolCall, ctx: ToolContext): Promise<unknown>;
 }
 
-export type QueuedSteer = { id?: string; content: string; promptImages: string | null; timestamp: number };
+export type QueuedSteer = { id?: string; content: string; promptImages: string | null; timestamp: number; sender?: MessageSender };
 
 /** User messages typed while a turn runs; drained between tool rounds. */
 export class SteeringQueue {
   #items: QueuedSteer[] = [];
-  #receiver?: (text: string, promptImages: string | null, id?: string, timestamp?: number) => void;
+  #receiver?: (text: string, promptImages: string | null, id?: string, timestamp?: number, sender?: MessageSender) => void;
 
-  forward(receiver: (text: string, promptImages: string | null, id?: string, timestamp?: number) => void): void {
+  forward(receiver: (text: string, promptImages: string | null, id?: string, timestamp?: number, sender?: MessageSender) => void): void {
     this.#receiver = receiver;
-    for (const item of this.drain()) receiver(item.content, item.promptImages, item.id, item.timestamp);
+    for (const item of this.drain()) receiver(item.content, item.promptImages, item.id, item.timestamp, item.sender);
   }
 
-  push(text: string, promptImages: string | null = null, id?: string, timestamp = Date.now() / 1000): void {
+  push(text: string, promptImages: string | null = null, id?: string, timestamp = Date.now() / 1000, sender?: MessageSender): void {
     if (!text.trim()) return;
-    if (this.#receiver) this.#receiver(text, promptImages, id, timestamp);
-    else this.#items.push({ id, content: text, promptImages, timestamp });
+    if (this.#receiver) this.#receiver(text, promptImages, id, timestamp, sender);
+    else this.#items.push({ id, content: text, promptImages, timestamp, sender });
   }
 
   drain(): QueuedSteer[] {
@@ -513,6 +513,7 @@ class TurnRunner {
         promptImages: message.promptImages,
         timestamp: message.timestamp,
         displayKind: "steer",
+        sender: message.sender,
       });
       this.#callbacks.onSteer?.(message.content, message.id, row.id);
     }

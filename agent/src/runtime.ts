@@ -7,7 +7,7 @@ import { getProfileHome, listProfiles, loadSoulPrompt, validateProfileName } fro
 import type { AppDatabase } from "./db/database.ts";
 import type { MessageRow, SessionRow } from "./db/schemas.ts";
 import { fitImageForModelSync, sniffImageType } from "./tools/vision.ts";
-import { SessionStore } from "./db/sessions.ts";
+import { type MessageSender, SessionStore } from "./db/sessions.ts";
 import { readBuildInfo } from "./build-info.ts";
 import { runTraced, span, TurnTrace } from "./trace.ts";
 import { SecretsVault } from "./vault/vault.ts";
@@ -179,7 +179,13 @@ export type InboundMessage = {
   reasoningEffort?: string | null;
   /** What sent it when that wasn't a person typing: a background process ending. */
   trigger?: TurnTrigger;
+  /** Who sent it, saved on its row; a person (`userId`) when unset. */
+  sender?: MessageSender;
 };
+
+function senderOf(message: InboundMessage): MessageSender {
+  return message.sender ?? { type: "user", id: message.userId ?? null };
+}
 
 /** What started a turn: a message, a cron job, a background process ending, or a restart continuing one. */
 export type TurnTrigger = "message" | "cron" | "process" | "resume";
@@ -440,7 +446,7 @@ export class NakoRuntime {
     const timestamp = Date.now() / 1000;
     if (steered.content.trim()) {
       active.queued.push({ id, text: steered.content, timestamp });
-      active.steering.push(steered.content, steered.promptImages, id, timestamp);
+      active.steering.push(steered.content, steered.promptImages, id, timestamp, senderOf(message));
     }
     return { delivery: "queued", id, timestamp, text: steered.content };
   }
@@ -488,7 +494,7 @@ export class NakoRuntime {
   async #saveUserMessage(sessionId: string, profile: string, message: InboundMessage): Promise<{ row: MessageRow; attachments: string[] }> {
     const profileHome = this.profileHome(profile);
     const saved = (message.files ?? []).map((file) => ({ file, path: this.#saveAttachment(profileHome, file) }));
-    const row = await this.store.appendMessage({ sessionId, role: "user", ...attachmentMessage(message.text, saved) });
+    const row = await this.store.appendMessage({ sessionId, role: "user", ...attachmentMessage(message.text, saved), sender: senderOf(message) });
     return { row, attachments: saved.map((a) => a.path) };
   }
 
@@ -648,7 +654,7 @@ export class NakoRuntime {
         const history = await this.store.getMessages(sessionId, { activeOnly: true });
         if (history.at(-1)?.role === "assistant") {
           // Stopped while the model was replying: nothing to answer yet, so say what happened.
-          await this.store.appendMessage({ sessionId, role: "user", content: "[Nako restarted while you were replying. Continue where you left off.]" });
+          await this.store.appendMessage({ sessionId, role: "user", content: "[Nako restarted while you were replying. Continue where you left off.]", sender: { type: "agent", id: null } });
         }
         const trace = new TurnTrace();
         return runTraced(trace, () => this.#tracedTurn(trace, { sessionId, profile: saved.profile, source: saved.platform, trigger: "resume" }, () =>

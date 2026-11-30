@@ -5,7 +5,12 @@ import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import YAML from "yaml";
+import { createAgentFacade } from "../src/agent/facade.ts";
+import { ensureProfileDirs } from "../src/config/index.ts";
+import { openDatabase } from "../src/db/database.ts";
 import { McpManager } from "../src/mcp/manager.ts";
+import { NakoRuntime } from "../src/runtime.ts";
+import { PortalLink } from "../src/transports/portal-link.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 
 const cleanups: Array<() => unknown> = [];
@@ -191,5 +196,123 @@ describe("MCP Streamable HTTP servers with OAuth", () => {
     // deferred: false puts the tool straight into the model's tool list.
     expect(registry.specs().map((s) => s.name)).toContain("mcp__remote__whoami");
     expect(await registry.call("mcp__remote__whoami", {}, ctx(home))).toBe("quill");
+  }, 30_000);
+});
+
+/** An OAuth-protected MCP server that signs in through the browser, like the ERP. */
+function oauthServer() {
+  const codes = new Map<string, { challenge: string; redirect: string }>();
+  const refreshed: string[] = [];
+  let issued = 0;
+  const server = Bun.serve({
+    port: 0,
+    fetch: async (req) => {
+      const url = new URL(req.url);
+      const origin = url.origin;
+      if (url.pathname === "/.well-known/oauth-protected-resource/mcp") return Response.json({ resource: `${origin}/mcp`, authorization_servers: [origin] });
+      if (url.pathname === "/.well-known/oauth-authorization-server") {
+        return Response.json({
+          issuer: origin,
+          authorization_endpoint: `${origin}/authorize`,
+          token_endpoint: `${origin}/token`,
+          registration_endpoint: `${origin}/register`,
+          response_types_supported: ["code"],
+          code_challenge_methods_supported: ["S256"],
+        });
+      }
+      if (url.pathname === "/register") {
+        const body = (await req.json()) as { redirect_uris: string[] };
+        return Response.json({ client_id: "nako-client", redirect_uris: body.redirect_uris }, { status: 201 });
+      }
+      if (url.pathname === "/authorize") {
+        const code = `code-${codes.size + 1}`;
+        codes.set(code, { challenge: url.searchParams.get("code_challenge")!, redirect: url.searchParams.get("redirect_uri")! });
+        const back = new URL(url.searchParams.get("redirect_uri")!);
+        back.searchParams.set("code", code);
+        back.searchParams.set("state", url.searchParams.get("state")!);
+        return Response.redirect(back.toString(), 302);
+      }
+      if (url.pathname === "/token") {
+        const form = new URLSearchParams(await req.text());
+        if (form.get("grant_type") === "refresh_token") refreshed.push(form.get("refresh_token")!);
+        else {
+          const pending = codes.get(form.get("code") ?? "");
+          codes.delete(form.get("code") ?? "");
+          const challenge = new Bun.CryptoHasher("sha256").update(form.get("code_verifier") ?? "").digest("base64url");
+          if (!pending || pending.challenge !== challenge || pending.redirect !== form.get("redirect_uri")) {
+            return Response.json({ error: "invalid_grant" }, { status: 400 });
+          }
+        }
+        issued += 1;
+        return Response.json({ access_token: `session-${issued}`, token_type: "Bearer", expires_in: 3600, refresh_token: `session-${issued}` });
+      }
+      if (url.pathname === "/mcp") {
+        if (!req.headers.get("authorization")?.startsWith("Bearer session-")) return new Response("unauthorized", { status: 401 });
+        const mcp = new McpServer({ name: "erp", version: "0.0.1" });
+        mcp.registerTool("whoami", { description: "Who is signed in", inputSchema: {} }, async () => ({ content: [{ type: "text", text: "quill" }] }));
+        const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+        await mcp.connect(transport);
+        return transport.handleRequest(req);
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+  cleanups.push(() => server.stop(true));
+  return { origin: `http://127.0.0.1:${server.port}`, refreshed };
+}
+
+describe("MCP sign-in from the Portal", () => {
+  test("a browser sign-in saves tokens, brings the server's tools back, and its link works once", async () => {
+    const root = tempDir();
+    ensureProfileDirs(root);
+    const { origin } = oauthServer();
+    writeFileSync(join(root, "config.yaml"), YAML.stringify({ mcp_servers: { erp: { url: `${origin}/mcp`, auth: "oauth", deferred: false } } }));
+    const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), profile: "default" });
+    runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null });
+    cleanups.push(() => runtime.close());
+    const portal = new PortalLink(runtime).methods() as Record<string, (...args: unknown[]) => Promise<unknown>>;
+    const callback = "https://portal.example.test/api/mcp/oauth/callback/erp";
+
+    const started = (await portal.mcp_start_signin!("erp", callback)) as { flow_id: string; status: string; authorization_url: string };
+    expect(started.status).toBe("authorization_required");
+    expect(await portal.mcp_start_signin!("erp", callback).catch((e: Error) => e.message)).toContain("already open");
+
+    // The user signs in; the server sends the browser back to the Portal's callback.
+    const back = new URL((await fetch(started.authorization_url, { redirect: "manual" })).headers.get("location")!);
+    expect(`${back.origin}${back.pathname}`).toBe(callback);
+    const code = back.searchParams.get("code");
+    expect(await portal.mcp_oauth_callback!("erp", code, "forged-state", null, null)).toBe("expired");
+    expect(await portal.mcp_oauth_callback!("erp", code, back.searchParams.get("state"), null, null)).toBe("ok");
+    expect(await portal.mcp_oauth_callback!("erp", code, back.searchParams.get("state"), null, null)).toBe("rejected");
+
+    expect(await portal.mcp_signin!(started.flow_id)).toMatchObject({ status: "approved" });
+    const listed = (await portal.mcp_servers!()) as { servers: Array<{ name: string; status: string; signed_in: boolean }> };
+    expect(listed.servers.find((s) => s.name === "erp")).toMatchObject({ status: "connected", signed_in: true });
+    const saved = JSON.parse(readFileSync(join(root, "mcp-tokens", "erp.json"), "utf8")) as { access_token: string };
+    expect(saved.access_token).toBe("session-1");
+  }, 30_000);
+
+  test("a signed-in server renews its session before it ends, with no tool call in between", async () => {
+    const home = tempDir();
+    const { origin, refreshed } = oauthServer();
+    const tokens = join(home, "mcp-tokens");
+    mkdirSync(tokens, { recursive: true });
+    // Due for refresh in a moment: the session still has 61 seconds, refresh opens a minute before the end.
+    writeFileSync(join(tokens, "erp.json"), JSON.stringify({ access_token: "session-0", token_type: "Bearer", refresh_token: "session-0", expires_at: Date.now() / 1000 + 61 }));
+    writeFileSync(join(tokens, "erp.client.json"), JSON.stringify({ client_id: "nako-client", redirect_uris: ["http://127.0.0.1:41265/callback"] }));
+    writeFileSync(
+      join(tokens, "erp.meta.json"),
+      JSON.stringify({ issuer: origin, authorization_endpoint: `${origin}/authorize`, token_endpoint: `${origin}/token`, response_types_supported: ["code"] }),
+    );
+    const manager = new McpManager({ registry: new ToolRegistry(), profileHome: home, servers: { erp: { url: `${origin}/mcp`, auth: "oauth" } } });
+    cleanups.push(() => manager.shutdown());
+
+    expect(await manager.start("erp")).toMatchObject({ state: "connected" });
+    expect(refreshed).toEqual([]);
+    await Bun.sleep(1500);
+
+    expect(refreshed).toEqual(["session-0"]);
+    const saved = JSON.parse(readFileSync(join(tokens, "erp.json"), "utf8")) as { access_token: string };
+    expect(saved.access_token).toBe("session-1");
   }, 30_000);
 });

@@ -133,6 +133,10 @@ export interface AgentRuntimeFacade {
   mcpRemove?: (profile: string, name: string) => Promise<void>;
   mcpTest?: (profile: string, name: string) => Promise<unknown>;
   mcpSetTools?: (profile: string, name: string, tools: string[], on: string[]) => Promise<void>;
+  mcpStartSignin?: (profile: string, name: string, redirectUri: string) => Promise<unknown>;
+  mcpSignin?: (flowId: string) => unknown;
+  mcpCancelSignin?: (flowId: string) => void;
+  mcpOauthCallback?: (name: string, code: string | null, state: string | null, error: string | null, iss: string | null) => Promise<string>;
   commands: (profile: string) => Promise<CommandInfo[]>;
   processes?: (profile: string, sessionId: string) => Promise<unknown[]>;
   processLog?: (profile: string, sessionId: string, procId: string, lines?: number) => Promise<unknown>;

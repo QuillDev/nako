@@ -38,7 +38,7 @@ export type McpCatalogEntry = {
 
 export type McpTool = { name: string; description: string; on: boolean }
 export type McpTest = { ok: boolean; error: string; tools: McpTool[] }
-export type McpSignIn = { flow_id: string; status: string; authorization_url: string | null; error: string | null }
+export type McpSignIn = { flow_id: string; status: string; authorization_url: string | null; error: string | null; paste?: boolean }
 
 export type McpCustom = { name: string; url?: string; command?: string; args?: string[]; env?: Record<string, string>; auth?: "oauth"; token?: string }
 
@@ -89,5 +89,13 @@ export const setMcpTools = (name: string, tools: string[], on: string[]) => api(
 export const startMcpSignIn = (name: string) => api<McpSignIn>(`${serverPath(name)}/signin`, { method: "POST" })
 
 export const pollMcpSignIn = (flow: string) => api<McpSignIn>(`/api/mcp/signin/${encodeURIComponent(flow)}`)
+
+/** Hands a sign-in link pasted from the server's page to the same callback a redirect would reach. */
+export async function finishMcpSignIn(name: string, link: string) {
+  const query = URL.parse(link.trim())?.search
+  if (!query) throw new Error("Paste the whole link from the sign-in page")
+  const response = await fetch(`/api/mcp/oauth/callback/${encodeURIComponent(name)}${query}`, { credentials: "same-origin" })
+  if (!response.ok) throw new Error("That link didn't work. Start the sign-in again")
+}
 
 export const cancelMcpSignIn = (flow: string) => api(`/api/mcp/signin/${encodeURIComponent(flow)}/cancel`, { method: "POST" })

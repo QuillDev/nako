@@ -151,6 +151,11 @@ async function refusing<T>(work: () => T | Promise<T>): Promise<T> {
   }
 }
 
+/** A query value the portal passed through, or null when it was missing or blank. */
+function queryValue(v: unknown): string | null {
+  return typeof v === "string" && v ? v : null;
+}
+
 function unsupported(what: string): () => never {
   return () => {
     throw new ValueError(`${what} isn't available in nako-bun yet`);
@@ -706,10 +711,26 @@ export class PortalLink {
           if (!rt.facade.mcpSetTools) throw new ValueError("Choosing MCP tools isn't available here");
           return rt.facade.mcpSetTools(rt.profile, String(name), Array.isArray(tools) ? tools.map(String) : [], Array.isArray(on) ? on.map(String) : []);
         }),
-      mcp_start_signin: unsupported("MCP sign-in"),
-      mcp_signin: unsupported("MCP sign-in"),
-      mcp_cancel_signin: unsupported("MCP sign-in"),
-      mcp_oauth_callback: unsupported("MCP sign-in"),
+      mcp_start_signin: (name: string, redirectUri: string) =>
+        refusing(() => {
+          if (!rt.facade.mcpStartSignin) throw new ValueError("MCP sign-in isn't available here");
+          return rt.facade.mcpStartSignin(rt.profile, String(name), String(redirectUri));
+        }),
+      mcp_signin: (flow: string) =>
+        refusing(() => {
+          if (!rt.facade.mcpSignin) throw new ValueError("MCP sign-in isn't available here");
+          return rt.facade.mcpSignin(String(flow));
+        }),
+      mcp_cancel_signin: (flow: string) =>
+        refusing(() => {
+          if (!rt.facade.mcpCancelSignin) throw new ValueError("MCP sign-in isn't available here");
+          rt.facade.mcpCancelSignin(String(flow));
+        }),
+      mcp_oauth_callback: (name: string, code: unknown, state: unknown, error: unknown, iss: unknown) =>
+        refusing(() => {
+          if (!rt.facade.mcpOauthCallback) return "expired";
+          return rt.facade.mcpOauthCallback(String(name), queryValue(code), queryValue(state), queryValue(error), queryValue(iss));
+        }),
       model_options: (provider: string, model: string) =>
         refusing(() => {
           if (!rt.facade.modelOptions) throw new ValueError("Model options aren't available here");

@@ -21,6 +21,8 @@ import aiohttp
 PIECE_CHARS = 4500
 # Longest reply read aloud, so one click can't spend a month of credits.
 MAX_CHARS = 20000
+# Playback speeds on offer. The player speeds the clip up, so it costs nothing and keeps the pitch.
+SPEEDS = (1.0, 1.25, 1.5, 2.0, 2.5, 3.0)
 CLIP = re.compile(r"^[0-9a-f]{64}$")
 SECRET_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 TIMEOUT = aiohttp.ClientTimeout(total=120)
@@ -145,7 +147,7 @@ class Voice:
 
     def settings(self):
         saved = self.store.meta("voice", None) or {}
-        return {"active": saved.get("active"), "providers": list(saved.get("providers") or [])}
+        return {"active": saved.get("active"), "providers": list(saved.get("providers") or []), "speed": float(saved.get("speed") or 1)}
 
     def _save(self, settings):
         self.store.set_meta("voice", settings)
@@ -196,6 +198,15 @@ class Voice:
         if provider_id is not None:
             self._provider(provider_id)
         settings["active"] = provider_id
+        return self._save(settings)
+
+    def set_speed(self, speed):
+        """How fast clips play, as a multiple of the voice's own pace."""
+        speed = float(speed)
+        if speed not in SPEEDS:
+            raise ValueError("Pick one of the listed speeds")
+        settings = self.settings()
+        settings["speed"] = speed
         return self._save(settings)
 
     async def _key(self, provider, secret_of):

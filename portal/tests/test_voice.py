@@ -59,7 +59,12 @@ async def test_a_reply_is_read_in_the_saved_voice_once_and_replayed_from_the_cli
         assert first["words"] == again["words"] == [
             ["Hey", 0.0, 0.3], ["Quill,", 0.4, 1.0], ["CI", 1.1, 1.3], ["went", 1.4, 1.8], ["green.", 1.9, 2.5],
         ]
+        faster = await (await world.post("/api/voice/speed", {"speed": 2.5})).json()
+        assert faster["speed"] == 2.5
+        assert (await (await world.http.get(world.url("/api/voice"))).json())["speed"] == 2.5
+        assert (await world.post("/api/voice/speed", {"speed": 9})).status == 400
         clip = await world.http.get(world.url(f"/api/voice/clips/{first['clip']}"))
+
         assert clip.status == 200 and await clip.read() == b"mp3:Hey Quill, CI went green."
     finally:
         await server.close()

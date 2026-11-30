@@ -6,7 +6,7 @@ import { api } from "@/lib/api"
 
 export type VoiceProvider = { id: string; kind: string; secret: string; model: string; voice: string; voice_name: string; has_key: boolean | null }
 export type VoiceKind = { kind: string; label: string; secret: string; model: string }
-export type VoiceSettings = { active: string | null; providers: VoiceProvider[]; kinds: VoiceKind[] }
+export type VoiceSettings = { active: string | null; providers: VoiceProvider[]; kinds: VoiceKind[]; speed: number }
 export type VoiceOption = { value: string; label: string }
 
 let settings: VoiceSettings | false | null = null
@@ -48,6 +48,7 @@ async function save(path: string, body?: unknown) {
 export const putVoiceProvider = (body: Partial<VoiceProvider>) => save("/api/voice/providers", body)
 export const removeVoiceProvider = (id: string) => save(`/api/voice/providers/${encodeURIComponent(id)}/remove`)
 export const setActiveVoice = (active: string | null) => save("/api/voice/active", { active })
+export const setVoiceSpeed = (speed: number) => save("/api/voice/speed", { speed })
 export const voiceOptions = (id: string) => api<{ models: VoiceOption[]; voices: VoiceOption[] }>(`/api/voice/providers/${encodeURIComponent(id)}/options`)
 
 /** A spoken word and when it's said: [word, start, end] in seconds. */

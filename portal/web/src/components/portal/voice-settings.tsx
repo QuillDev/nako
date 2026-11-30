@@ -4,14 +4,17 @@ import { Button } from "@/components/ui/button"
 import { Skullet } from "@/components/ui/skeleton"
 import { SearchableDropdown } from "@/components/ui/searchable-dropdown"
 import { Switch } from "@/components/ui/switch"
-import { putVoiceProvider, removeVoiceProvider, setActiveVoice, useVoice, type VoiceOption, voiceOptions, type VoiceProvider, type VoiceSettings } from "@/lib/voice"
+import { putVoiceProvider, removeVoiceProvider, setActiveVoice, setVoiceSpeed, useVoice, type VoiceOption, voiceOptions, type VoiceProvider, type VoiceSettings } from "@/lib/voice"
 import { Row } from "./settings"
 
 const SAMPLE: VoiceSettings = {
   active: "sample",
   providers: [{ id: "sample", kind: "elevenlabs", secret: "ELEVENLABS_API_KEY", model: "eleven_v3_conversational", voice: "voice", voice_name: "Voice", has_key: true }],
   kinds: [{ kind: "elevenlabs", label: "ElevenLabs", secret: "ELEVENLABS_API_KEY", model: "eleven_v3_conversational" }],
+  speed: 1,
 }
+
+const SPEEDS = ["1", "1.25", "1.5", "2", "2.5", "3"].map(value => ({ value, label: `${value}×` }))
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
@@ -76,6 +79,12 @@ export function VoiceSettings({ onError }: { onError: (message: string) => void 
             {data.providers.map(p => (
               <ProviderRows active={data.active === p.id} key={p.id} label={data.kinds.find(k => k.kind === p.kind)?.label ?? p.kind} onError={onError} provider={p} />
             ))}
+            {data.providers.length > 0 && (
+              <Row label="Speed">
+                <SearchableDropdown className="h-9 w-48" label="Speed" options={SPEEDS} value={String(data.speed)}
+                  onPick={speed => void setVoiceSpeed(Number(speed)).catch(e => onError(message(e)))} />
+              </Row>
+            )}
             {unused.length > 0 && (
               <div className="flex flex-wrap gap-2">
                 {unused.map(k => (

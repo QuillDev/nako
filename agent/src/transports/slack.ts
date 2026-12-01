@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { z } from "zod";
-import type { NakoRuntime, TurnSink } from "../runtime.ts";
+import type { InboundMessage, NakoRuntime, TurnSink } from "../runtime.ts";
 import { chunkText, extractMediaLines, TURN_FAILED_NOTE } from "./discord.ts";
 
 import { SLACK_NO_REPLY } from "./slack-silence.ts";
@@ -211,6 +211,8 @@ export class SlackTransport {
   #botId: string | null = null;
   readonly #seen = new Set<string>();
   readonly #names = new Map<string, string>();
+  /** The turn running in each chat, so a message queued into it keeps its reaction until that turn ends. */
+  readonly #turns = new Map<string, Promise<unknown>>();
 
   constructor(runtime: NakoRuntime, options: SlackOptions) {
     this.runtime = runtime;
@@ -282,6 +284,19 @@ export class SlackTransport {
       await this.#uploadFile(channel, filePath, threadTs);
     }
     return ids;
+  }
+
+  /** Marks a message as seen with :eyes: and returns how to clear it; neither step ever fails the turn. */
+  #markSeen(event: SlackMessage): () => Promise<void> {
+    const reaction = { channel: event.channel, timestamp: event.ts, name: "eyes" };
+    const added = this.#call("reactions.add", reaction).then(() => true, (error: unknown) => {
+      console.error("slack: marking a message as seen failed", error);
+      return false;
+    });
+    return async () => {
+      if (!(await added)) return;
+      await this.#call("reactions.remove", reaction).catch((error: unknown) => console.error("slack: clearing the seen mark failed", error));
+    };
   }
 
   /** Delivers text (cron, notifications) to `channel` or `channel:thread`, or the home channel. */
@@ -495,7 +510,8 @@ export class SlackTransport {
     const isDm = event.channel_type === "im";
     const threadTs = event.thread_ts ?? null;
     try {
-      await this.runtime.handleInbound(
+      await this.#settled(
+        event,
         {
           platform: "slack",
           chatId,
@@ -511,6 +527,28 @@ export class SlackTransport {
       );
     } catch (error) {
       console.error("slack: handling a message failed", error);
+    }
+  }
+
+  /**
+   * Hands a message to the runtime and waits for the turn that answers it, whether it started that
+   * turn or joined it. A message for the bot wears :eyes: for that long; overheard chatter may get
+   * no reply, so it is never marked.
+   */
+  async #settled(event: SlackMessage, message: InboundMessage, sink: TurnSink): Promise<void> {
+    const clearSeen = this.#addressed(event) ? this.#markSeen(event) : null;
+    try {
+      const { accepted, done } = await this.runtime.acceptInbound(message, sink);
+      if (accepted.delivery === "queued") await this.#turns.get(message.chatId)?.catch(() => undefined);
+      if (accepted.delivery !== "started") return;
+      this.#turns.set(message.chatId, done);
+      try {
+        await done;
+      } finally {
+        if (this.#turns.get(message.chatId) === done) this.#turns.delete(message.chatId);
+      }
+    } finally {
+      await clearSeen?.();
     }
   }
 

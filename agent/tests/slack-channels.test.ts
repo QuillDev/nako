@@ -15,18 +15,20 @@ async function until(check: () => boolean) {
   throw new Error("timed out waiting");
 }
 
-type ModelCall = { instructions: string; said: string; history: string };
+type ModelCall = { instructions: string; said: string; history: string; model: string; effort?: string; tier?: string };
 type SlackEvent = { user?: string; bot_id?: string; subtype?: string; channel: string; text: string; thread_ts?: string; parent_user_id?: string };
 
 /** The real transport and agent wired as nako-bun does, against a fake Slack and a fake model that says NO_REPLY to lunch talk. */
-async function slackWorld(extra: string) {
+async function slackWorld(extra: string, slackExtra = "") {
   const root = mkdtempSync(join(tmpdir(), "nako-slack-channels-"));
   writeFileSync(join(root, ".env"), "OPENAI_API_KEY=sk-test\n");
+  writeFileSync(join(root, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens: { access_token: "x.e30.y", refresh_token: "r" } } } }));
   writeFileSync(join(root, "config.yaml"), [
     "model: { provider: openai, default: gpt-5.4 }",
     "slack:",
     "  free_response_channels: CWORK",
     "  channel_prompts: { CFREE: FREE-CHANNEL-RULES, CWORK: WORK-CHANNEL-RULES }",
+    slackExtra,
     "platform_hints: { slack: { append: GLOBAL-SLACK-RULES } }",
     "platforms:",
     "  slack:",
@@ -40,7 +42,7 @@ async function slackWorld(extra: string) {
     const body = JSON.parse(String(init?.body));
     const last = JSON.stringify(body.input.at(-1));
     const said = JSON.parse(last).content?.[0]?.text ?? last;
-    calls.push({ instructions: body.instructions, said, history: JSON.stringify(body.input) });
+    calls.push({ instructions: body.instructions, said, history: JSON.stringify(body.input), model: body.model, effort: body.reasoning?.effort, tier: body.service_tier });
     const reply = said.includes("lunch") ? "NO_REPLY" : `heard ${calls.length}`;
     return new Response([
       `data: ${JSON.stringify({ type: "response.output_text.delta", delta: reply })}`,
@@ -137,4 +139,23 @@ test("other bots are heard unless allow_bots is off, and the bot's own messages 
       if (heard) expect(world.calls[1]!.said).toContain("from <@UOTHERBOT>");
     } finally { await world.stop(); }
   }
+});
+
+test("a channel with a pinned model runs its chats on that model, effort and speed unless the chat picks its own", async () => {
+  const world = await slackWorld("      allow_admin_from: UQUILL", "  channel_models: { CFREE: { provider: openai-codex, model: gpt-6.2-astra, effort: medium, speed: ultrafast } }");
+  try {
+    world.send({ user: "UQUILL", channel: "CFREE", text: "is the deploy green?" });
+    await until(() => world.calls.length === 1);
+    expect(world.calls[0]).toMatchObject({ model: "gpt-6.2-astra", effort: "medium", tier: "ultrafast" });
+
+    world.send({ user: "UQUILL", channel: "CWORK", text: "<@UBOT> is the deploy green?" });
+    await until(() => world.calls.length === 2);
+    expect(world.calls[1]).toMatchObject({ model: "gpt-5.4", effort: undefined, tier: undefined });
+
+    world.send({ user: "UQUILL", channel: "CFREE", text: "/model openai/gpt-5.4", thread_ts: "900.1", parent_user_id: "UBOT" });
+    await until(() => world.posts.length === 3);
+    world.send({ user: "UQUILL", channel: "CFREE", text: "and staging?", thread_ts: "900.1", parent_user_id: "UBOT" });
+    await until(() => world.calls.length === 3);
+    expect(world.calls[2]).toMatchObject({ model: "gpt-5.4", effort: undefined, tier: undefined });
+  } finally { await world.stop(); }
 });

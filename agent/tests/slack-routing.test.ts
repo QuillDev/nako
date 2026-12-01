@@ -219,3 +219,49 @@ test("Slack posts markdown as mrkdwn: links, bold, headers and strikes convert, 
     server.stop(true);
   }
 });
+
+const cell = (text: string) => ({ type: "raw_text", text });
+
+test("Slack posts markdown tables as table blocks between the prose, numbers right-aligned", async () => {
+  const runtime = new NakoRuntime({ rootHome: mkdtempSync(join(tmpdir(), "nako-slack-")), database: await openDatabase(":memory:"), facade: createStubFacade() });
+  const posts: unknown[] = [];
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(req) {
+    posts.push(await req.json());
+    return Response.json({ ok: true, ts: "1" });
+  } });
+  const slack = new SlackTransport(runtime, { botToken: "test", appToken: "test", homeChannel: "C1", apiUrl: `http://127.0.0.1:${server.port}` });
+  const empty = { type: "rich_text", elements: [{ type: "rich_text_section", elements: [] }] };
+  try {
+    await slack.deliver(null, [
+      "the **entry**:",
+      "| account | debit | credit |",
+      "|---|---|---|",
+      "| Cash | 1,200.00 | |",
+      "| `Revenue` | | (1,200.00) |",
+      "",
+      "```",
+      "| not | a table |",
+      "|---|---|",
+      "```",
+    ].join("\n"));
+    expect(posts).toEqual([{
+      channel: "C1",
+      text: "the *entry*:\n| account | debit | credit |\n|---|---|---|\n| Cash | 1,200.00 | |\n| `Revenue` | | (1,200.00) |\n```\n| not | a table |\n|---|---|\n```",
+      blocks: [
+        { type: "section", text: { type: "mrkdwn", text: "the *entry*:" } },
+        {
+          type: "table",
+          column_settings: [{ align: "left" }, { align: "right" }, { align: "right" }],
+          rows: [
+            [cell("account"), cell("debit"), cell("credit")],
+            [cell("Cash"), cell("1,200.00"), empty],
+            [cell("Revenue"), empty, cell("(1,200.00)")],
+          ],
+        },
+        { type: "section", text: { type: "mrkdwn", text: "```\n| not | a table |\n|---|---|\n```" } },
+      ],
+    }]);
+  } finally {
+    server.stop(true);
+  }
+});

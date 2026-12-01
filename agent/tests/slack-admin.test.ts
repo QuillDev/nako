@@ -47,17 +47,23 @@ test("only the owner's Slack commands run; anyone else's are refused before the 
     await send({ user: "UCOWORKER", channel: "D2", channel_type: "im", text: "/model openai/gpt-5" });
     await send({ user: "UCOWORKER", channel: "C1", channel_type: "channel", text: "<@UBOT> /status" });
     await send({ bot_id: "BOTHER", username: "other bot", subtype: "bot_message", channel: "C1", channel_type: "channel", text: "<@UBOT> /compact" });
+    await send({ user: "UCOWORKER", channel: "D2", channel_type: "im", text: "!model" });
+    await send({ bot_id: "BOTHER", username: "other bot", subtype: "bot_message", channel: "C1", channel_type: "channel", text: "<@UBOT> !model reset" });
     await send({ user: "UCOWORKER", channel: "D2", channel_type: "im", text: "/etc/hosts looks off" });
     await send({ user: "UOWNER", channel: "D1", channel_type: "im", text: "/status" });
     await send({ user: "UOWNER", channel: "C1", channel_type: "channel", text: "<@UBOT> /model openai/gpt-5" });
-    expect(ran).toEqual(["/status", "/model openai/gpt-5"]);
+    await send({ user: "UOWNER", channel: "C1", channel_type: "channel", text: "<@UBOT> !model reset" });
+    expect(ran).toEqual(["/status", "/model openai/gpt-5", "/model reset"]);
     expect(posts).toEqual([
       { channel: "D2", text: "only the owner can run commands here." },
       { channel: "C1", text: "only the owner can run commands here." },
       { channel: "C1", text: "only the owner can run commands here." },
+      { channel: "D2", text: "only the owner can run commands here." },
+      { channel: "C1", text: "only the owner can run commands here." },
       { channel: "D2", text: "chat reply" },
       { channel: "D1", text: "ran /status" },
       { channel: "C1", text: "ran /model openai/gpt-5" },
+      { channel: "C1", text: "ran /model reset" },
     ]);
   } finally { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
 });

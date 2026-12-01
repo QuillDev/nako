@@ -15,6 +15,14 @@ const API = "https://slack.com/api";
 export const SLACK_LIMIT = 3900;
 /** The runtime and agent commands; other text starting with "/" is an ordinary message. */
 const SLACK_COMMANDS = new Set(["/stop", "/compact", "/status", "/model"]);
+/** Slack eats a leading "/" as its own slash command, so "!model" stands in for "/model". */
+const SLACK_ALIASES = new Map([["!model", "/model"]]);
+
+/** The text with a leading alias swapped for the command it stands for, arguments kept. */
+function unalias(text: string): string {
+  const alias = SLACK_ALIASES.get(text.split(/\s+/)[0]!);
+  return alias ? `${alias}${text.slice(text.search(/\s|$/))}` : text;
+}
 
 const EnvelopeSchema = z.looseObject({
   type: z.string(),
@@ -539,7 +547,7 @@ export class SlackTransport {
   async #onMessage(event: SlackMessage): Promise<void> {
     const chatId = await this.#chatFor(event);
     if (!chatId) return;
-    const said = (this.#botUserId ? event.text.replaceAll(`<@${this.#botUserId}>`, "") : event.text).trim();
+    const said = unalias((this.#botUserId ? event.text.replaceAll(`<@${this.#botUserId}>`, "") : event.text).trim());
     const files = await this.#download(event.files);
     if (!said && files.length === 0) return;
     const opening = event.thread_ts && !(await this.runtime.findChat("slack", chatId, this.#options.profile ?? this.runtime.profile));

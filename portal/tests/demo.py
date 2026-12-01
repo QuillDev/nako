@@ -422,6 +422,10 @@ async def main(port):
         group = store.create_group(name, color)
         for sid in sids:
             store.set_chat_group(hermes.sessions[sid]["chat"], group["id"])
+        if name == "Shop refunds":
+            # A reply tagging a group, which renders as the group's chip.
+            hermes._row("20261024_080000_bbbbbb", "user", "and the refunds work?")
+            hermes._row("20261024_080000_bbbbbb", "assistant", f"that's all in @group:{group['id']}, with the ci thread as its lead.")
     store.create_group("Garden", "orange")
     # Sessions that came in other ways (Slack, Discord, cron, the CLI): Elsewhere lists them and opens them read-only.
     hour = 3600

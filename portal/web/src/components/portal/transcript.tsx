@@ -10,15 +10,12 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { downloadUrl, fileUrl } from "@/lib/api"
 import { SharedSecret } from "./secrets"
-import { markdownComponents } from "./markdown-link"
+import { GroupMention, markdownComponents } from "./markdown-link"
 import { copyReplyText, isHtml, isImage, splitReply, splitUserTurn } from "@/lib/media"
 import { type ReplyPart, splitSecrets } from "@/lib/secrets"
 import { speak, type SpokenWord, useVoice, voiceReady, wordRanges } from "@/lib/voice"
-import { CHAT_HREF, linkSessionRefs, MENTION, shortId, useChatTitle, useGroupRef } from "@/lib/session-refs"
-import { GROUP_HEX } from "./groups"
-import { Chip } from "@/components/ui/chip"
+import { CHAT_HREF, linkSessionRefs, MENTION, shortId, useChatTitle } from "@/lib/session-refs"
 import { PR_URL, PrChip } from "./pr-chip"
-import type { GroupColor } from "@/lib/types"
 import { dayLabel, dayOf, fullTime, timeOf } from "@/lib/times"
 import type { HistoryMessage, Live, MessageDelivery, Sender } from "@/lib/types"
 
@@ -432,16 +429,6 @@ function ChatMention({ session }: { session: string }) {
     <a className="font-medium text-primary underline decoration-primary/45 underline-offset-2" data-chat-link={session} href={`${CHAT_HREF}${session}`}>
       {title || shortId(session)}
     </a>
-  )
-}
-
-function GroupMention({ id }: { id: string }) {
-  const group = useGroupRef(id)
-  const color = group ? GROUP_HEX[group.color as GroupColor] : undefined
-  return (
-    <Chip color={color ?? ""} data-group-mention={id}>
-      {group?.name || shortId(id)}
-    </Chip>
   )
 }
 

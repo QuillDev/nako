@@ -1,14 +1,11 @@
+import { subscriptions } from "./subscriptions"
 /** Multiple views of a group or chat share one read in flight per id and the last good value. */
 export function pollingCache<T>(empty: T, read: (id: string) => Promise<T>, failed: (previous: T, error: Error) => T) {
   const entries = new Map<string, T>()
   const inflight = new Map<string, Promise<void>>()
-  const listeners = new Set<() => void>()
+  const changes = subscriptions()
   const get = (id: string | null) => id ? entries.get(id) ?? empty : empty
-  const emit = () => { for (const listener of listeners) listener() }
-  const subscribe = (listener: () => void) => {
-    listeners.add(listener)
-    return () => listeners.delete(listener)
-  }
+  const emit = changes.notify
   function load(id: string): Promise<void> {
     const pending = inflight.get(id)
     if (pending) return pending
@@ -25,7 +22,7 @@ export function pollingCache<T>(empty: T, read: (id: string) => Promise<T>, fail
     inflight.set(id, task)
     return task
   }
-  return { get, subscribe, emit, load }
+  return { get, subscribe: changes.subscribe, emit, load }
 }
 
 /** Poll only in a visible tab. Some views also refresh immediately on returning to the tab. */

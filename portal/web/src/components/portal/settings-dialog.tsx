@@ -1,6 +1,6 @@
 import { ArrowUpIcon, EyeIcon, EyeOffIcon, XIcon } from "lucide-react"
-import { Button, DialogClose } from "nakomponents"
-import { useState } from "react"
+import { Button, DialogClose, DialogHeader, DialogTitle } from "nakomponents"
+import { useState, type ReactNode } from "react"
 import { SavedCheck } from "./secrets"
 
 export const SETTINGS_PANEL =
@@ -13,6 +13,17 @@ export function CloseButton() {
         <XIcon />
       </Button>
     </DialogClose>
+  )
+}
+
+export function SettingsHeading({ title, icon, mono, children }: { title: string; icon?: ReactNode; mono?: boolean; children?: ReactNode }) {
+  return (
+    <DialogHeader className="flex-row items-center gap-2 text-left">
+      {icon}
+      <DialogTitle className={`min-w-0 flex-1 truncate font-medium text-sm leading-8 ${mono ? "font-mono" : ""}`}>{title}</DialogTitle>
+      {children}
+      <CloseButton />
+    </DialogHeader>
   )
 }
 

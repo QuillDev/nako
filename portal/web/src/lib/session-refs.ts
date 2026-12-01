@@ -1,3 +1,4 @@
+import { subscriptions } from "./subscriptions"
 // `@session:<profile>/<id>` references, the form Hermes's session search tells Nako to cite a past
 // chat in. Hermes Desktop draws them as links to the chat; here they become links to the chat's
 // page in the portal, labelled with its title once the chat list knows it.
@@ -47,7 +48,7 @@ export function linkSessionRefs(text: string): string {
 
 // Chat titles from the sidebar's list, so a link can read as the chat's name.
 let titles = new Map<string, string>()
-const listeners = new Set<() => void>()
+const changes = subscriptions()
 
 export function rememberTitles(rows: { id: string; title: string }[]) {
   const next = new Map<string, string>()
@@ -63,36 +64,26 @@ export function rememberTitles(rows: { id: string; title: string }[]) {
     if (same) return
   }
   titles = next
-  for (const listener of listeners) listener()
-}
-
-const subscribe = (listener: () => void) => {
-  listeners.add(listener)
-  return () => listeners.delete(listener)
+  changes.notify()
 }
 
 /** The chat's title, or an empty string while the list doesn't have it. */
-export const useChatTitle = (session: string) => useSyncExternalStore(subscribe, () => titles.get(session) ?? "")
+export const useChatTitle = (session: string) => useSyncExternalStore(changes.subscribe, () => titles.get(session) ?? "")
 
 // Group names and colors, from the chat list (each row carries its group) and the `@` menu's read.
 let groups = new Map<string, { name: string; color: string }>()
-const groupListeners = new Set<() => void>()
+const groupChanges = subscriptions()
 
 export function rememberGroups(rows: { id: string; name: string; color: string }[]) {
   const next = new Map(groups)
   for (const row of rows) next.set(row.id, { name: row.name, color: row.color })
   if (next.size === groups.size && [...next].every(([id, g]) => groups.get(id)?.name === g.name && groups.get(id)?.color === g.color)) return
   groups = next
-  for (const listener of groupListeners) listener()
-}
-
-const subscribeGroups = (listener: () => void) => {
-  groupListeners.add(listener)
-  return () => groupListeners.delete(listener)
+  groupChanges.notify()
 }
 
 /** The group's name and color, or undefined while no list has carried it. */
-export const useGroupRef = (id: string) => useSyncExternalStore(subscribeGroups, () => groups.get(id))
+export const useGroupRef = (id: string) => useSyncExternalStore(groupChanges.subscribe, () => groups.get(id))
 
 // `@session:<id>` and `@group:<id>` as the `@` menu writes them into a message.
 export const MENTION = /(?<![\w/])@(session|group):([\w.-]+)/g

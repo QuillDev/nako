@@ -112,11 +112,9 @@ def _context(args):
     """A one-line preview of a call's arguments, like the one the app shows beside the tool's name."""
     if not isinstance(args, dict):
         return ""
-    for key in ("command", "path", "query", "url", "code", "name", "action", "text"):
+    preferred = ("command", "path", "query", "url", "code", "name", "action", "text")
+    for key in (*preferred, *args):
         value = args.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip().splitlines()[0][:CONTEXT_CHARS]
-    for value in args.values():
         if isinstance(value, str) and value.strip():
             return value.strip().splitlines()[0][:CONTEXT_CHARS]
     return ""
@@ -185,43 +183,61 @@ def raw_thread(home, session):
     return {"title": (title[0][0] or "") if title else "", "messages": with_results(messages, history)}
 
 
-def messages_from_store(home, session, store):
-    from persistence.conversation.messages import ConversationRequest, TranscriptView
-    from tui_gateway.server import _history_to_messages
+class DisplayReader:
+    """Read the same display history from today's Hermes store or the older SessionDB."""
 
-    request = ConversationRequest(view=TranscriptView.DISPLAY, include_lineage=True, include_row_ids=True)
-    history = [row.as_openai_message() for row in store.messages.read_conversation(session, request)]
-    messages = _history_to_messages(original_user_messages(home, history), profile_home=Path(home))
-    return with_results(messages, history)
+    def __init__(self, home, session, *, store=None, db=None):
+        self.home = Path(home)
+        self.session = session
+        self.store = store
+        self.db = db
+
+    def revision(self):
+        if self.store is not None:
+            return self.store.messages.conversation_revision(self.session, include_lineage=True)
+        if hasattr(self.db, "conversation_revision"):
+            return self.db.conversation_revision(self.session, include_ancestors=True)
+        return None
+
+    def title(self):
+        if self.store is None:
+            return self.db.get_session_title(self.session) or ""
+        record = self.store.sessions.get(self.session)
+        return (record.title or "") if record is not None else ""
+
+    def messages(self):
+        from tui_gateway.server import _history_to_messages
+
+        if self.store is None:
+            read = self.db.get_messages_as_conversation
+            try:
+                history = read(self.session, include_ancestors=True, include_row_ids=True, include_compacted=True)
+            except TypeError:  # older Hermes has no include_compacted option
+                history = read(self.session, include_ancestors=True, include_row_ids=True)
+        else:
+            from persistence.conversation.messages import ConversationRequest, TranscriptView
+
+            request = ConversationRequest(view=TranscriptView.DISPLAY, include_lineage=True, include_row_ids=True)
+            history = [row.as_openai_message() for row in self.store.messages.read_conversation(self.session, request)]
+        messages = _history_to_messages(original_user_messages(self.home, history), profile_home=self.home)
+        return with_results(messages, history)
 
 
 def hermes_thread(home, session, agent="hermes"):
-    """The transcript in the agent's own display projection, as the gateway would read it.
-    The agent reads its home from a variable named after itself."""
+    """Open Hermes read-only in the projection child, never in the server process."""
     os.environ[f"{agent.upper()}_HOME"] = str(home)
-    from tui_gateway.server import _history_to_messages
-
     try:
         from persistence_assembly import open_persistence_reader
-    except ImportError:  # Hermes before the storage interface
+    except ImportError:
         from hermes_state import SessionDB
 
-        db = SessionDB(Path(home) / "state.db", read_only=True)
-        try:
-            try:
-                history = db.get_messages_as_conversation(session, include_ancestors=True, include_row_ids=True, include_compacted=True)
-            except TypeError:  # a Hermes from before display reads
-                history = db.get_messages_as_conversation(session, include_ancestors=True, include_row_ids=True)
-            title = db.get_session_title(session)
-        finally:
-            db.close()
-    else:
-        with open_persistence_reader(Path(home)) as store:
-            record = store.sessions.get(session)
-            return {"title": (record.title or "") if record is not None else "",
-                    "messages": messages_from_store(home, session, store)}
-    messages = _history_to_messages(original_user_messages(home, history), profile_home=Path(home))
-    return {"title": title or "", "messages": with_results(messages, history)}
+        with closing(SessionDB(Path(home) / "state.db", read_only=True)) as db:
+            reader = DisplayReader(home, session, db=db)
+            messages = reader.messages()
+            return {"title": reader.title(), "messages": messages}
+    with open_persistence_reader(Path(home)) as store:
+        reader = DisplayReader(home, session, store=store)
+        return {"title": reader.title(), "messages": reader.messages()}
 
 
 class Offline:

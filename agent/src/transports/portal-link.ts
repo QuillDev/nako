@@ -17,6 +17,7 @@ import type { MessageRow, SessionRow } from "../db/schemas.ts";
 import type { MessageSender } from "../db/sessions.ts";
 import type { GatewayState } from "../gateway/handover.ts";
 import type { InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
+import { toolSummary } from "../tools/call-detail.ts";
 import { startTally } from "../trace.ts";
 import { groupBy, phasesOf, timedTurns, turnSteps } from "../trace-report.ts";
 
@@ -28,7 +29,6 @@ export const CHANNELS: Record<string, string> = { inbox: "Notifications", review
 const NOT_OUTSIDE = ["portal", "tool"];
 const OUTSIDE_PAGE = 50;
 const RESULT_CHARS = 2000;
-const CONTEXT_CHARS = 80;
 
 /** Turns sent per page of timings. */
 const TIMINGS_PAGE = 50;
@@ -90,15 +90,6 @@ function readServerCode(portalDir: string): string | null {
   }
 }
 
-function toolContext(args: Record<string, unknown>): string {
-  for (const key of ["command", "path", "url", "query", "pattern", "name", "code"]) {
-    const value = args[key];
-    if (typeof value === "string" && value.trim()) return value.trim().split("\n")[0]!.slice(0, CONTEXT_CHARS);
-  }
-  const first = Object.values(args).find((v): v is string => typeof v === "string" && v.trim() !== "");
-  return (first ?? "").trim().split("\n")[0]!.slice(0, CONTEXT_CHARS);
-}
-
 type CallInfo = { name: string | null; args: Record<string, unknown> };
 
 function collectCalls(toolCalls: string, calls: Map<string, CallInfo>): void {
@@ -112,7 +103,7 @@ function toolMessage(row: MessageRow, call: CallInfo | undefined): Record<string
   return {
     role: "tool",
     name: call?.name ?? row.tool_name ?? "tool",
-    context: toolContext(args),
+    context: toolSummary(args),
     timestamp: row.timestamp,
     ...(row.tool_call_id ? { tool_call_id: row.tool_call_id } : {}),
     ...(Object.keys(args).length > 0 ? { args } : {}),

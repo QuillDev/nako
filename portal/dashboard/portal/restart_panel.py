@@ -29,6 +29,22 @@ class RestartPanel:
             return None
         return await self.portal.hub.backend.restart_work()
 
+    async def handoff(self, previous):
+        try:
+            await self.portal.hub.backend.gateway_handoff()
+            return await self.snapshot()
+        except ConnectionError:
+            # The successor replaces the socket carrying this request. Never retry the handoff:
+            # confirm a different rolling instance actually serves, or report the lost link.
+            deadline = asyncio.get_running_loop().time() + 8
+            while asyncio.get_running_loop().time() < deadline:
+                with suppress(ConnectionError):
+                    live = await self.snapshot()
+                    if live and live.get('rolling') and live['instance'] != previous:
+                        return live
+                await asyncio.sleep(0.1)
+            raise
+
     async def request(self, body):
         async with self.lock:
             plan = self.plan()
@@ -40,8 +56,7 @@ class RestartPanel:
                     raise ValueError('Invalid action')
                 action = body.get('action')
                 if action == 'start' and live and live.get('rolling'):
-                    await self.portal.hub.backend.gateway_handoff()
-                    live = await self.snapshot()
+                    live = await self.handoff(live['instance'])
                     plan = {'phase': 'done', 'threads': {}}
                 elif action == 'start' and plan['phase'] in ('idle', 'done', 'failed') and live:
                     if self.portal.ops.running():

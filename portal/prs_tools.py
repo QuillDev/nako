@@ -7,10 +7,16 @@ and stack status without manual dashboard triage.
 
 from __future__ import annotations
 
-import json
-import os
 import re
 import urllib.parse
+
+try:
+    from nako_portal_runtime import toolset  # installed plugin, loaded by file path
+except ModuleNotFoundError:
+    from pathlib import Path
+    from runpy import run_path
+
+    toolset = run_path(str(Path(__file__).with_name("plugin_runtime.py")))["toolset"]
 
 TOOLSET = "prs"
 PR_URL_RE = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
@@ -101,30 +107,4 @@ TOOLS = [
 ]
 
 
-def _wrap(fn):
-    def handler(args, **kwargs):
-        try:
-            return json.dumps(fn(args or {}, kwargs.get("session_id") or os.environ.get("HERMES_SESSION_ID") or None))
-        except Exception as error:  # noqa: BLE001 - Tool failures are returned to the agent as JSON.
-            return json.dumps({"error": str(error)})
-
-    return handler
-
-
-TOOL_HANDLERS = {name: _wrap(fn) for name, fn, *_ in TOOLS}
-
-
-def register(ctx):
-    for name, _fn, description, properties, required in TOOLS:
-        ctx.register_tool(
-            name=name,
-            toolset=TOOLSET,
-            schema={
-                "name": name,
-                "description": description,
-                "parameters": {"type": "object", "properties": properties, "required": required},
-            },
-            handler=TOOL_HANDLERS[name],
-            description=description,
-            emoji="🔀",
-        )
+TOOL_HANDLERS, register = toolset(TOOLSET, TOOLS, "🔀")

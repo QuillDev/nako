@@ -1,3 +1,4 @@
+import { subscriptions } from "./subscriptions"
 import { pollVisible } from "./polling-cache"
 import { useEffect, useSyncExternalStore } from "react"
 import { d, type Infer } from "@/lib/decode"
@@ -15,7 +16,7 @@ export type MachineLoad = Infer<typeof MachineLoad>
 export const CRITICAL_AT = 90
 
 let current: MachineLoad | null = null
-const listeners = new Set<() => void>()
+const changes = subscriptions()
 let loading: Promise<void> | null = null
 
 function load(): Promise<void> {
@@ -23,7 +24,7 @@ function load(): Promise<void> {
     .then(
       raw => {
         current = MachineLoad.parse(raw)
-        for (const listener of listeners) listener()
+        changes.notify()
       },
       () => {},
     )
@@ -35,13 +36,7 @@ function load(): Promise<void> {
 
 /** The latest reading, refreshed every `every` ms while the page is visible. */
 export function useMachineLoad(enabled: boolean, every = 15_000): MachineLoad | null {
-  const state = useSyncExternalStore(
-    listener => {
-      listeners.add(listener)
-      return () => listeners.delete(listener)
-    },
-    () => current,
-  )
+  const state = useSyncExternalStore(changes.subscribe, () => current)
   useEffect(() => {
     if (!enabled) return
     void load()

@@ -82,6 +82,11 @@ def smoke():
         agent = subprocess.Popen([shutil.which('bun'), ROOT / 'agent/bin/nako-bun.ts', 'serve', '--port', str(api),
                                   '--portal-dir', data, '--no-cron', '--no-mcp', '--no-discord', '--no-slack'], env=env)
         cleanup.callback(stop, agent)
+        # Handovers detach the successor. Stop whichever gateway now owns this disposable home.
+        control = ROOT / 'agent/src/gateway/control.ts'
+        cleanup.callback(subprocess.run, [shutil.which('bun'), '-e',
+            f'import {{ readEndpoint, callEndpoint }} from {json.dumps(str(control))}; '
+            'await callEndpoint(readEndpoint(process.env.NAKO_BUN_HOME), "stop")'], env=env, timeout=5)
         wait(lambda: request(f'http://127.0.0.1:{api}/api/status', (home / 'agent/api-token').read_text().strip())['transports']['portal'], agent)
         session = request(local + '/sessions', token, {'title': 'sandbox', 'text': '/status'})['session']
         transcript = local + '/sessions/' + session
@@ -104,7 +109,7 @@ def smoke():
             raise AssertionError('errors accessible without sign-in')
         with urlopen(Request(url, headers={'Cookie': 'portal=' + login}), timeout=3) as res:
             row = json.load(res)['errors'][0]
-            assert row['session'] == session and row['detail'] == 'Process exited with code 7'
+            assert row['session'] == session and row['detail'] == 'Process exited with code 7\ntest'
         def signed(path, body=None):
             req = Request(origin + path, data=json.dumps(body).encode() if body else None,
                           headers={'Cookie': 'portal=' + login, 'Origin': origin, 'Content-Type': 'application/json'})
@@ -120,7 +125,7 @@ def smoke():
         assert signed('/api/backend')['active'] == 'bun'
         request(transcript + '/messages', token, {'text': '/status'})
         wait(lambda: len([m for m in request(transcript + '?last=10', token)['messages']
-                          if m['role'] == 'assistant' and 'profile: default' in m['text']]) == 2, agent)
+                          if m['role'] == 'assistant' and 'profile: default' in m['text']]) == 2, portal)
         print('Portal and release CLI each promoted a new gateway; the original chat answered again')
         print('signed-in Portal found the historical tool failure through the agent gateway')
         print('portal created a chat, bun answered /status, and portal read the reply')

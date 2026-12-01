@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type SyntheticEvent } from "react"
+import { placeCaret, optionKeys, useOptionCursor } from "@/lib/composer-options"
+import { ComposerOptions } from "./composer-options"
+import { useEffect, useState, type SyntheticEvent } from "react"
 import { usePromptInputController } from "@/components/ai-elements/prompt-input"
 import { api } from "@/lib/api"
 import { type PrItem, PR_TEXT, updatedMs, usePrs } from "@/lib/prs"
@@ -35,7 +37,7 @@ export function useMentionMenu(enabled: boolean, session?: string) {
   const { textInput } = usePromptInputController()
   const typed = textInput.value
   const [caret, setCaret] = useState(0)
-  const [active, setActive] = useState(0)
+  const cursor = useOptionCursor(typed)
   const [dismissed, setDismissed] = useState<string | null>(null)
   const [all, setAll] = useState<Mention[] | null>(null)
   const { data: prData } = usePrs(false)
@@ -44,8 +46,6 @@ export function useMentionMenu(enabled: boolean, session?: string) {
     .toSorted((a, b) => Number(b.mine) - Number(a.mine) || updatedMs(b) - updatedMs(a))
     .map(pr => ({ key: `p:${pr.key}`, label: `#${pr.number} ${pr.title}`, ref: pr.url, pr }))
   const options = at && all ? matching([...all, ...prs], at.typed) : []
-
-  useEffect(() => setActive(0), [typed])
 
   // Read the lists once a menu opens, so the composer doesn't redraw on every sidebar change.
   const open = Boolean(at)
@@ -58,11 +58,11 @@ export function useMentionMenu(enabled: boolean, session?: string) {
         const known = ChatGroup.array().parse(groups)
         rememberGroups(known)
         const g = known.map(group => ({ key: `g:${group.id}`, label: group.name, ref: `@group:${group.id}`, group }))
-        const s = [...sessions]
+        const s = sessions
           .filter(r => r.id !== session && !r.notifications && !r.reviews && !r.machine)
-          .sort((a, b) => b.started_at - a.started_at)
+          .toSorted((a, b) => b.started_at - a.started_at)
           .map(r => ({ key: `s:${r.id}`, label: r.title || r.id, ref: `@session:${r.id}` }))
-        setAll([...g, ...s])
+        return setAll([...g, ...s])
       })
       .catch(() => {})
     return () => { live = false }
@@ -81,63 +81,21 @@ export function useMentionMenu(enabled: boolean, session?: string) {
     return after
   }
 
-  const onKeyDownCapture = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (!options.length || e.nativeEvent.isComposing) return
-    const handled = (run: () => void) => {
-      e.preventDefault()
-      e.stopPropagation()
-      run()
-    }
-    if (e.key === "ArrowDown") handled(() => setActive(i => (i + 1) % options.length))
-    else if (e.key === "ArrowUp") handled(() => setActive(i => (i - 1 + options.length) % options.length))
-    else if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
-      const textarea = e.currentTarget
-      handled(() => placeCaret(textarea, pick(options[Math.min(active, options.length - 1)])))
-    } else if (e.key === "Escape") handled(() => setDismissed(typed))
-  }
-
-  return { options, active, pick, track, onKeyDownCapture }
-}
-
-// Puts the caret after the inserted reference once React has written the new text.
-export function placeCaret(textarea: HTMLTextAreaElement | null | undefined, at: number) {
-  requestAnimationFrame(() => {
-    textarea?.focus()
-    textarea?.setSelectionRange(at, at)
-  })
+  const onKeyDownCapture = optionKeys(options, cursor, (m, box) => placeCaret(box, pick(m)), () => setDismissed(typed))
+  return { options, active: cursor.active, pick, track, onKeyDownCapture }
 }
 
 export function MentionMenu({ options, active, pick, onPicked }: { options: Mention[]; active: number; pick: (m: Mention) => number; onPicked: (caret: number) => void }) {
-  const list = useRef<HTMLDivElement>(null)
-
-  useEffect(() => {
-    list.current?.querySelector<HTMLElement>(`[data-index="${active}"]`)?.scrollIntoView({ block: "nearest" })
-  }, [active])
-
-  if (!options.length) return null
-  return (
-    <div className="mb-2 max-h-64 overflow-y-auto rounded-xl border bg-popover p-1 text-sm shadow-md" ref={list} role="listbox">
-      {options.map((o, i) => (
-        <button
-          aria-selected={i === active}
-          className={cn("flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left", i === active && "bg-accent")}
-          data-index={i}
-          key={o.key}
-          onMouseDown={e => e.preventDefault()}
-          onClick={() => onPicked(pick(o))}
-          role="option"
-          type="button"
-        >
-          {o.group ? (
-            <GroupSwatch color={o.group.color} />
-          ) : o.pr ? (
-            (o.pr.status === "merged" ? <GitMergeIcon className={cn("size-3.5 shrink-0", PR_TEXT[o.pr.status])} /> : <GitPullRequestIcon className={cn("size-3.5 shrink-0", PR_TEXT[o.pr.status])} />)
-          ) : (
-            <span className="size-2.5 shrink-0" />
-          )}
-          <span className="min-w-0 truncate">{o.label}</span>
-        </button>
-      ))}
-    </div>
-  )
+  return <ComposerOptions active={active} options={options} keyOf={o => o.key} rowClass="items-center gap-2" pick={o => onPicked(pick(o))}>
+    {o => <>
+      {o.group ? (
+        <GroupSwatch color={o.group.color} />
+      ) : o.pr ? (
+        (o.pr.status === "merged" ? <GitMergeIcon className={cn("size-3.5 shrink-0", PR_TEXT[o.pr.status])} /> : <GitPullRequestIcon className={cn("size-3.5 shrink-0", PR_TEXT[o.pr.status])} />)
+      ) : (
+        <span className="size-2.5 shrink-0" />
+      )}
+      <span className="min-w-0 truncate">{o.label}</span>
+    </>}
+  </ComposerOptions>
 }

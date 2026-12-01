@@ -405,11 +405,8 @@ class Hub:
         title = thread.get("title") or ""
         messages = thread["messages"]
         stamps = [m["timestamp"] for m in messages if isinstance(m.get("timestamp"), (int, float))]
-        if not results:
-            messages = [{k: v for k, v in m.items() if k != "result"} if "result" in m else m for m in messages]
-        if (session in self.inboxes) if self.inboxes is not None else (await self.backend.chat_of(session)) in CHANNELS:
-            messages = _mark_posts(messages)
-        messages = _mark_turn_ends(_without_quiet_replies(messages))
+        inbox = session in self.inboxes if self.inboxes is not None else (await self.backend.chat_of(session)) in CHANNELS
+        messages = display_messages(messages, inbox, results)
         # Hermes names a chat after its first exchange; a list fetched before that still says untitled.
         renamed = session in self.titles and self.titles[session] != title
         self.titles[session] = title
@@ -420,7 +417,7 @@ class Hub:
             # Where it came in; anything but the portal opens read-only.
             "source": thread.get("source") or "portal",
             "title": self.titles[session],
-            "messages": _without_restated([_without_sign_off(_as_notification(_from_thread(_without_steer_origin(m)))) for m in messages if _is_shown(m)]),
+            "messages": messages,
             "queued": list(self.queued.get(session, ())),
             "running": session in self.running,
             **({"live": _progress_view(self.progress[session])} if session in self.running and session in self.progress else {}),
@@ -962,19 +959,26 @@ def _without_steer_origin(message):
     return {**message, "text": text.strip()} if notes else message
 
 
-def _without_restated(messages):
-    """Drop Hermes's mid-turn restatement of a request after a compaction: the person's own
-    message is already in the transcript above it. Without that original (an older Hermes that
-    doesn't hand back compacted rows), show the message as they sent it, without the header."""
+def display_messages(messages, inbox, results):
+    """Mark turn boundaries before hiding host traffic. Keep the last displayed prompt to
+    suppress Hermes's compaction restatement, but not a genuinely new prompt."""
+    if inbox:
+        messages = _mark_posts(messages)
     out = []
-    for message in messages:
-        match = RESTATED.match(message.get("text") or "") if message.get("role") == "user" else None
-        if match:
-            message = _from_thread({**message, "text": message["text"][match.end():].strip()})
-            text = message["text"]
-            sent = next((m for m in reversed(out) if m.get("role") == "user"), None)
-            if sent is not None and (sent.get("text") or "").strip() == text:
-                continue
+    last_user = None
+    for message in _mark_turn_ends(_without_quiet_replies(messages)):
+        if not _is_shown(message):
+            continue
+        if not results and "result" in message:
+            message = {k: v for k, v in message.items() if k != "result"}
+        message = _without_sign_off(_as_notification(_from_thread(_without_steer_origin(message))))
+        if message.get("role") == "user":
+            match = RESTATED.match(message.get("text") or "")
+            if match:
+                message = _from_thread({**message, "text": message["text"][match.end():].strip()})
+                if message["text"] == last_user:
+                    continue
+            last_user = (message.get("text") or "").strip()
         out.append(message)
     return out
 

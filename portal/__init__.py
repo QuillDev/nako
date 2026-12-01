@@ -895,10 +895,6 @@ class HermesBackend(_providers.ProviderBackend, _mcp.MCPBackend):
         return sorted(sid for (sid,) in rows)
 
     def thread(self, session, cache=True):
-        from tui_gateway.server import (
-            _history_to_messages,  # bound copy; the session_history original lacks server globals
-        )
-
         home = self._home()
         found = self._read_home(home, "SELECT source FROM sessions WHERE id=?", (session,))
         # Any session reads (one from Slack or cron opens read-only); a turn's tool sessions don't.
@@ -908,42 +904,23 @@ class HermesBackend(_providers.ProviderBackend, _mcp.MCPBackend):
 
         def read():
             store = self._persistence()
-            db = self.db if store is None else None
-            # Reading and projecting a long transcript takes the better part of a second, and every
-            # open, refresh and older page reads it again. Hermes's revision moves on any append,
-            # undo, compaction or in-place rewrite, so the last projection stands while it holds.
-            if store is not None:
-                revision = store.messages.conversation_revision(session, include_lineage=True)
-            else:
-                revision = db.conversation_revision(session, include_ancestors=True) if hasattr(db, "conversation_revision") else None
+            reader = _portal("offline").DisplayReader(home, session, store=store, db=self.db if store is None else None)
+            # A revision changes on append, undo, compaction or in-place rewrite.
+            revision = reader.revision()
             key = (str(home), session)
             with self.threads_lock:
                 cached = self.threads.get(key)
             if revision is not None and cached is not None and cached[0] == revision:
                 messages = cached[1]
             else:
-                if store is not None:
-                    messages = _portal("offline").messages_from_store(home, session, store)
-                else:
-                    # Display reads include the turns that compaction summarized.
-                    try:
-                        history = db.get_messages_as_conversation(session, include_ancestors=True, include_row_ids=True, include_compacted=True)
-                    except TypeError:  # a Hermes from before display reads
-                        history = db.get_messages_as_conversation(session, include_ancestors=True, include_row_ids=True)
-                    offline = _portal("offline")
-                    messages = offline.with_results(_history_to_messages(offline.original_user_messages(home, history), profile_home=home), history)
+                messages = reader.messages()
                 if cache and revision is not None:
                     with self.threads_lock:
                         self.threads.pop(key, None)
                         self.threads[key] = (revision, messages)
                         while len(self.threads) > CACHED_THREADS:
                             self.threads.pop(next(iter(self.threads)))
-            if store is not None:
-                record = store.sessions.get(session)
-                title = record.title if record is not None else None
-            else:
-                title = db.get_session_title(session)
-            return {"title": title or "", "messages": list(messages), "source": source}
+            return {"title": reader.title(), "messages": list(messages), "source": source}
 
         return self._scoped(read, home=home)
 
@@ -1550,28 +1527,21 @@ def _mesh_tools():
     return sys.modules[name]
 
 
-def _groups_tools():
-    """The chat-group tools (groups_tools.py), loaded once under a private name."""
-    name = "nako_portal_groups_tools"
+def _loopback_tools(kind, missing):
+    name = f"nako_portal_{kind}_tools"
     if name not in sys.modules:
-        loaded = _load_sibling(name, "groups_tools.py")
+        loaded = _load_sibling(name, f"{kind}_tools.py")
         mesh = _mesh_tools()
-        loaded.CALL = lambda method, path, body=None: mesh._call(
-            method, path, body, missing="the portal server isn't running here, so chat groups can't be changed"
-        )
+        loaded.CALL = lambda method, path, body=None: mesh._call(method, path, body, missing=missing)
     return sys.modules[name]
+
+
+def _groups_tools():
+    return _loopback_tools("groups", "the portal server isn't running here, so chat groups can't be changed")
 
 
 def _prs_tools():
-    """The PR-linking tools (prs_tools.py), loaded once under a private name."""
-    name = "nako_portal_prs_tools"
-    if name not in sys.modules:
-        loaded = _load_sibling(name, "prs_tools.py")
-        mesh = _mesh_tools()
-        loaded.CALL = lambda method, path, body=None: mesh._call(
-            method, path, body, missing="the portal server isn't running here, so PR links can't be changed"
-        )
-    return sys.modules[name]
+    return _loopback_tools("prs", "the portal server isn't running here, so PR links can't be changed")
 
 
 def _adapter(config):

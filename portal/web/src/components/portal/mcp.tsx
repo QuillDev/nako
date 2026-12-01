@@ -1,4 +1,4 @@
-import { CloseButton, SETTINGS_PANEL } from "./settings-dialog"
+import { SettingsHeading, SETTINGS_PANEL } from "./settings-dialog"
 import { CheckIcon, ChevronRightIcon, ExternalLinkIcon, EyeIcon, EyeOffIcon, PlusIcon, SearchIcon } from "lucide-react"
 import { useCallback, useEffect, useState } from "react"
 import { LoadingRows } from "./screen-loading"
@@ -8,8 +8,6 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
-  DialogHeader,
-  DialogTitle,
   Switch,
 } from "nakomponents"
 import {
@@ -210,13 +208,11 @@ function ServerPanel({ server, onClose, onError }: { server: McpServer; onClose:
   }, [run])
   return (
     <>
-      <DialogHeader className="flex-row items-center gap-2 text-left">
-        <DialogTitle className="min-w-0 flex-1 truncate font-medium font-mono text-sm leading-8">{server.name}</DialogTitle>
+      <SettingsHeading title={server.name} mono>
         {own && !server.installing && (
           <Switch checked={server.enabled} label={`Use ${server.name}`} onCheckedChange={on => void setMcpEnabled(server.name, on).then(reloadMcp, e => onError((e as Error).message))} />
         )}
-        <CloseButton />
-      </DialogHeader>
+      </SettingsHeading>
       {(server.url || server.command) && (
         <div className="truncate rounded-[22px] border bg-background px-4 py-2.5 font-mono text-muted-foreground text-xs" title={runs(server)}>
           {runs(server)}
@@ -342,10 +338,7 @@ function InstallPanel({ entry, onBack, onDone, onError }: { entry: McpCatalogEnt
   }
   return (
     <>
-      <DialogHeader className="flex-row items-center gap-2 text-left">
-        <DialogTitle className="min-w-0 flex-1 truncate font-medium font-mono text-sm leading-8">{entry.name}</DialogTitle>
-        <CloseButton />
-      </DialogHeader>
+      <SettingsHeading title={entry.name} mono />
       {entry.description && <DialogDescription className="px-1 text-foreground">{entry.description}</DialogDescription>}
       <div className="truncate rounded-[22px] border bg-background px-4 py-2.5 font-mono text-muted-foreground text-xs" title={runs(entry)}>
         {runs(entry)}
@@ -489,10 +482,7 @@ function AddPanel({ onAdded, onClose, onError }: { onAdded: (name: string) => vo
   if (picked) return <InstallPanel entry={picked} onBack={() => setPicked(null)} onDone={onClose} onError={onError} />
   return (
     <>
-      <DialogHeader className="flex-row items-center gap-2 text-left">
-        <DialogTitle className="min-w-0 flex-1 font-medium text-sm leading-8">Add server</DialogTitle>
-        <CloseButton />
-      </DialogHeader>
+      <SettingsHeading title="Add server" />
       <Tabs label="Add from" onChange={setTab} options={[["catalog", "Catalog"], ["custom", "Custom"]]} value={tab} />
       {tab === "catalog" ? <CatalogList onError={onError} onPick={setPicked} /> : <CustomForm onAdded={onAdded} onError={onError} />}
     </>

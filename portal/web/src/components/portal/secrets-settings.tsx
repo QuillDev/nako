@@ -1,4 +1,4 @@
-import { CloseButton, MaskedValueField, SETTINGS_PANEL, useSettingsSave } from "./settings-dialog"
+import { SettingsHeading, CloseButton, MaskedValueField, SETTINGS_PANEL, useSettingsSave } from "./settings-dialog"
 import { CheckIcon, ChevronRightIcon, CopyIcon, EyeIcon, EyeOffIcon, KeyRoundIcon, PlusIcon, SearchIcon, Trash2Icon } from "lucide-react"
 import { useState } from "react"
 import { Skullet } from "@/components/ui/skeleton"
@@ -42,11 +42,7 @@ function SecretPanel({ secret, onClose, onError }: { secret: SecretInfo; onClose
   }
   return (
     <>
-      <DialogHeader className="flex-row items-center gap-2 text-left">
-        <KeyRoundIcon className="size-4 shrink-0 text-primary" />
-        <DialogTitle className="min-w-0 flex-1 truncate font-medium font-mono text-sm leading-8">{secret.name}</DialogTitle>
-        <CloseButton />
-      </DialogHeader>
+      <SettingsHeading title={secret.name} mono icon={<KeyRoundIcon className="size-4 shrink-0 text-primary" />} />
       {replacing ? (
         <MaskedValueField busy={busy} done={done} label={`New value for ${secret.name}`} onSave={replace} />
       ) : (

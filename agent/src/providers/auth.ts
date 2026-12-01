@@ -6,6 +6,7 @@
  */
 import { chmodSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { providerSettings } from "./settings.ts";
 import { claudeDirectories } from "./claude-logins.ts";
 import { type AppConfig, loadProfileConfig, loadProfileEnv } from "../config/index.ts";
 import type { FetchLike } from "./http.ts";
@@ -157,19 +158,13 @@ export class AuthLoader {
 
   /** The credential for a provider id as it sits on disk, without refreshing. */
   peek(provider: string): Credential | null {
+    const keys = providerSettings(provider)?.env_vars;
+    if (keys?.length) return this.#envKey(keys);
     switch (provider) {
-      case "anthropic":
-        return this.#envKey(["ANTHROPIC_API_KEY"]);
       case "claude-subscription":
         return this.claudeCredentials()[0] ?? null;
-      case "openai":
-        return this.#envKey(["OPENAI_API_KEY"]);
       case "openai-codex":
         return this.#peekCodex();
-      case "openrouter":
-        return this.#envKey(["OPENROUTER_API_KEY"]);
-      case "gemini":
-        return this.#envKey(["GEMINI_API_KEY", "GOOGLE_API_KEY"]);
       case "antigravity": {
         const command = this.#agyOverride === undefined ? Bun.which("agy") : this.#agyOverride;
         return command ? { kind: "cli", command, source: command } : null;

@@ -1,3 +1,4 @@
+import { subscriptions } from "./subscriptions"
 import { useSyncExternalStore } from "react"
 import { api, ApiError } from "./api"
 
@@ -5,10 +6,10 @@ import { api, ApiError } from "./api"
 export function settingsList<T>(path: string, { hideOn404 = false } = {}) {
   let snapshot: T | false | null = null
   let started = false
-  const listeners = new Set<() => void>()
+  const changes = subscriptions()
   function publish(next: T | false) {
     snapshot = next
-    for (const listener of listeners) listener()
+    changes.notify()
   }
   function reload() {
     started = true
@@ -17,9 +18,9 @@ export function settingsList<T>(path: string, { hideOn404 = false } = {}) {
     })
   }
   const subscribe = (listener: () => void) => {
-    listeners.add(listener)
+    const unsubscribe = changes.subscribe(listener)
     if (!started) void reload()
-    return () => listeners.delete(listener)
+    return unsubscribe
   }
   const useList = () => useSyncExternalStore(subscribe, () => snapshot)
   return { publish, reload, useList }

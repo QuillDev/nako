@@ -1,3 +1,4 @@
+import { subscriptions } from "./subscriptions"
 import { pollVisible } from "./polling-cache"
 import { useEffect, useSyncExternalStore } from "react"
 import { d, type Infer } from "@/lib/decode"
@@ -37,13 +38,13 @@ type State = {
 }
 
 let current: State = { data: null, error: "", stopping: new Set(), stopErrors: {} }
-const listeners = new Set<() => void>()
+const changes = subscriptions()
 let loading: Promise<void> | null = null
 let fetchSeq = 0
 
 function set(next: State) {
   current = next
-  for (const listener of listeners) listener()
+  changes.notify()
 }
 
 export function loadEnvironments(fresh = false): Promise<void> {
@@ -93,13 +94,7 @@ export async function stopEnvironment(name: string): Promise<void> {
 
 /** The last read, refreshed on mount and every `every` ms while something shows it. */
 export function useEnvironments(enabled: boolean, every = 30_000): State {
-  const state = useSyncExternalStore(
-    listener => {
-      listeners.add(listener)
-      return () => listeners.delete(listener)
-    },
-    () => current,
-  )
+  const state = useSyncExternalStore(changes.subscribe, () => current)
   useEffect(() => {
     if (!enabled) return
     void loadEnvironments()

@@ -1,11 +1,11 @@
 import { CHECK_MS } from "./secrets"
-import { CloseButton, MaskedValueField, SETTINGS_PANEL, useSettingsSave } from "./settings-dialog"
+import { SettingsHeading, MaskedValueField, SETTINGS_PANEL, useSettingsSave } from "./settings-dialog"
 import { CheckIcon, ChevronRightIcon, CopyIcon, ExternalLinkIcon, KeyRoundIcon, PlusIcon, UserRoundIcon, SearchIcon, TerminalIcon, Trash2Icon } from "lucide-react"
 import { memo, useEffect, useRef, useState } from "react"
 import { ProviderListHeader } from "./settings-loading"
 import { Skullet } from "@/components/ui/skeleton"
 import { ProviderMark } from "./provider-mark"
-import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "nakomponents"
+import { Button, Dialog, DialogContent, DialogDescription } from "nakomponents"
 import { cn } from "@/lib/utils"
 import {
   type Account,
@@ -106,11 +106,7 @@ const SignInPanel = memo(function SignInPanel({ provider, onDone, onError }: { p
 
   return (
     <>
-      <DialogHeader className="flex-row items-center gap-2 text-left">
-        <KeyRoundIcon className="size-4 shrink-0 text-primary" />
-        <DialogTitle className="min-w-0 flex-1 truncate font-medium text-sm leading-8">{provider.label}</DialogTitle>
-        <CloseButton />
-      </DialogHeader>
+      <SettingsHeading title={provider.label} icon={<KeyRoundIcon className="size-4 shrink-0 text-primary" />} />
       {status === "pending" && started ? (
         <>
           <DialogDescription className="px-1 text-foreground">Enter this code on the sign-in page. The account is shared by every profile.</DialogDescription>
@@ -154,11 +150,7 @@ const SignInPanel = memo(function SignInPanel({ provider, onDone, onError }: { p
 function CommandPanel({ provider }: { provider: Provider }) {
   return (
     <>
-      <DialogHeader className="flex-row items-center gap-2 text-left">
-        <TerminalIcon className="size-4 shrink-0 text-primary" />
-        <DialogTitle className="min-w-0 flex-1 truncate font-medium text-sm leading-8">{provider.label}</DialogTitle>
-        <CloseButton />
-      </DialogHeader>
+      <SettingsHeading title={provider.label} icon={<TerminalIcon className="size-4 shrink-0 text-primary" />} />
       <DialogDescription className="px-1 text-foreground">{provider.label} signs in from a terminal on this machine.</DialogDescription>
       <div className="flex items-center gap-1 rounded-[22px] border bg-background py-1.5 pr-1.5 pl-4">
         <code className="min-w-0 flex-1 truncate font-mono text-sm">{provider.command}</code>
@@ -188,11 +180,7 @@ function KeyPanel({ provider, onClose, onError }: { provider: Provider; onClose:
   }
   return (
     <>
-      <DialogHeader className="flex-row items-center gap-2 text-left">
-        <KeyRoundIcon className="size-4 shrink-0 text-primary" />
-        <DialogTitle className="min-w-0 flex-1 truncate font-medium text-sm leading-8">{provider.label}</DialogTitle>
-        <CloseButton />
-      </DialogHeader>
+      <SettingsHeading title={provider.label} icon={<KeyRoundIcon className="size-4 shrink-0 text-primary" />} />
       {replacing ? (
         <MaskedValueField trim placeholder="Paste your API key" busy={busy} done={done} label={`New key for ${provider.label}`} onSave={replace} />
       ) : (
@@ -228,11 +216,7 @@ function NewKeyPanel({ provider, onClose, onError }: { provider: Provider; onClo
   }
   return (
     <>
-      <DialogHeader className="flex-row items-center gap-2 text-left">
-        <KeyRoundIcon className="size-4 shrink-0 text-primary" />
-        <DialogTitle className="min-w-0 flex-1 truncate font-medium text-sm leading-8">{provider.label}</DialogTitle>
-        <CloseButton />
-      </DialogHeader>
+      <SettingsHeading title={provider.label} icon={<KeyRoundIcon className="size-4 shrink-0 text-primary" />} />
       <DialogDescription className="px-1 text-foreground">
         {done ? "Saved." : "Paste your API key. It's saved to the profile you're using."}
       </DialogDescription>
@@ -275,11 +259,7 @@ function AccountsPanel({ provider, onError }: { provider: Provider; onError: (me
   }
   return (
     <>
-      <DialogHeader className="flex-row items-center gap-2 text-left">
-        <UserRoundIcon className="size-4 shrink-0 text-primary" />
-        <DialogTitle className="min-w-0 flex-1 truncate font-medium text-sm leading-8">{provider.label}</DialogTitle>
-        <CloseButton />
-      </DialogHeader>
+      <SettingsHeading title={provider.label} icon={<UserRoundIcon className="size-4 shrink-0 text-primary" />} />
       {view.kind === "signin" ? (
         <AccountSignInFlow
           key={view.target ?? "new"}
@@ -493,10 +473,7 @@ function AddPanel({ rows, onPick }: { rows: Provider[]; onPick: (provider: Provi
   )
   return (
     <>
-      <DialogHeader className="flex-row items-center gap-2 text-left">
-        <DialogTitle className="min-w-0 flex-1 font-medium text-sm leading-8">Add a provider</DialogTitle>
-        <CloseButton />
-      </DialogHeader>
+      <SettingsHeading title="Add a provider" />
       <label className="flex h-10 items-center gap-2 rounded-full border border-input bg-background px-3.5">
         <SearchIcon className="size-4 shrink-0 text-muted-foreground" />
         <input

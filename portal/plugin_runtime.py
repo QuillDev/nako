@@ -7,6 +7,8 @@ names keep sibling imports independent of that directory's Python package name.
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import sys
 from pathlib import Path
 
@@ -53,3 +55,28 @@ def _need_secrets():
 
 
 AGENT = _agent_name()
+
+
+def _wrap(fn):
+    def handler(args, **kwargs):
+        try:
+            return json.dumps(fn(args or {}, kwargs.get("session_id") or os.environ.get("HERMES_SESSION_ID") or None))
+        except Exception as error:  # noqa: BLE001 - Tool failures are returned to the agent as JSON.
+            return json.dumps({"error": str(error)})
+
+    return handler
+
+
+def toolset(name, tools, emoji):
+    """The agent calls each tool with JSON arguments and receives a JSON result or error."""
+    handlers = {key: _wrap(fn) for key, fn, *_ in tools}
+
+    def register(ctx):
+        for key, _, description, properties, required in tools:
+            ctx.register_tool(
+                name=key, toolset=name, handler=handlers[key], emoji=emoji, description=description,
+                schema={"name": key, "description": description,
+                        "parameters": {"type": "object", "properties": properties, "required": required}},
+            )
+
+    return handlers, register

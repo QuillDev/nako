@@ -38,3 +38,13 @@ export function exitCodeOf(value: unknown): number | undefined {
   const code = value && typeof value === "object" ? (value as { exit_code?: unknown }).exit_code : undefined;
   return typeof code === "number" ? code : undefined;
 }
+
+/** Short context shown alongside live and saved tool calls in Portal. */
+export function toolSummary(args: Record<string, unknown>): string {
+  for (const key of ["command", "path", "url", "query", "pattern", "name", "code"]) {
+    const val = args[key];
+    if (typeof val === "string" && val.trim()) return val.trim().split("\n")[0]!.slice(0, 80);
+  }
+  const first = Object.values(args).find((v): v is string => typeof v === "string" && v.trim() !== "");
+  return (first ?? "").trim().split("\n")[0]!.slice(0, 80);
+}

@@ -1,10 +1,11 @@
+import { subscriptions } from "./subscriptions"
 import { useEffect, useSyncExternalStore } from "react"
 import { api } from "@/lib/api"
 import type { Machine, Mesh } from "@/lib/types"
 
 // The mesh as this portal last read it, shared by the sidebar row and the Mesh page.
 let current: Mesh | false | null = null
-const listeners = new Set<() => void>()
+const changes = subscriptions()
 let loading: Promise<void> | null = null
 
 export function loadMesh(): Promise<void> {
@@ -12,11 +13,11 @@ export function loadMesh(): Promise<void> {
     .then(
       mesh => {
         current = mesh
-        for (const listener of listeners) listener()
+        changes.notify()
       },
       () => {
         current = current || false
-        for (const listener of listeners) listener()
+        changes.notify()
       },
     )
     .finally(() => {
@@ -27,13 +28,7 @@ export function loadMesh(): Promise<void> {
 
 /** The mesh, reread whenever `seen` changes (the socket's `machines.changed`). Null until the first read. */
 export function useMesh(seen: number): Mesh | false | null {
-  const mesh = useSyncExternalStore(
-    listener => {
-      listeners.add(listener)
-      return () => listeners.delete(listener)
-    },
-    () => current,
-  )
+  const mesh = useSyncExternalStore(changes.subscribe, () => current)
   useEffect(() => void loadMesh(), [seen])
   return mesh
 }

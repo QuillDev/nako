@@ -1,3 +1,4 @@
+import { placeCaret } from "@/lib/composer-options"
 import { CornerDownLeftIcon, Loader2Icon, PaperclipIcon, SquareIcon } from "lucide-react"
 import { memo, type ReactNode, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
@@ -16,7 +17,7 @@ import { burstHearts, saysThanks } from "@/lib/hearts"
 import type { GroupColor } from "@/lib/types"
 import { Chip } from "@/components/ui/chip"
 import { GROUP_HEX } from "./groups"
-import { MentionMenu, placeCaret, useMentionMenu } from "./mention-menu"
+import { MentionMenu, useMentionMenu } from "./mention-menu"
 import { isCommand, SlashMenu, useSlashMenu } from "./slash-menu"
 import { ComposerCacheRate, type ModelSelection, useComposerModel } from "./model-picker"
 

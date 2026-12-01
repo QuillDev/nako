@@ -1,3 +1,4 @@
+import { subscriptions } from "./subscriptions"
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react"
 import { api, ApiError } from "./api"
 
@@ -22,10 +23,10 @@ export type CheckState = "checking" | "latest" | "error"
 /** The update this page started or saw running. Kept outside React so the Updating screen outlives the sidebar while Nako restarts. */
 type Running = { from: string; to: string | null }
 let running: Running | null = null
-const listeners = new Set<() => void>()
+const changes = subscriptions()
 function setRunning(next: Running | null) {
   running = next
-  for (const listener of listeners) listener()
+  changes.notify()
 }
 
 function noteRelease(release: ReleaseState) {
@@ -40,10 +41,7 @@ function noteRelease(release: ReleaseState) {
  */
 export function useRunningUpdate() {
   const update = useSyncExternalStore(
-    changed => {
-      listeners.add(changed)
-      return () => listeners.delete(changed)
-    },
+    changes.subscribe,
     () => running,
     () => null,
   )

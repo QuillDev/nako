@@ -6,9 +6,15 @@ the same ones. These tools reach it over the loopback API, like the mesh tools.
 
 from __future__ import annotations
 
-import json
-import os
 import urllib.parse
+
+try:
+    from nako_portal_runtime import toolset  # installed plugin, loaded by file path
+except ModuleNotFoundError:
+    from pathlib import Path
+    from runpy import run_path
+
+    toolset = run_path(str(Path(__file__).with_name("plugin_runtime.py")))["toolset"]
 
 TOOLSET = "groups"
 COLORS = ["blue", "green", "yellow", "orange", "red", "teal", "purple", "grey"]
@@ -36,22 +42,16 @@ def group_list(args, current):
     return {"groups": groups, "this_chat": current}
 
 
+def _group_fields(args, name):
+    return {"name": name, "color": args.get("color"), **{k: args[k] for k in ("goal", "lead_session") if k in args}}
+
+
 def group_create(args, current):
-    body = {"name": args.get("name"), "color": args.get("color")}
-    if "goal" in args:
-        body["goal"] = args.get("goal")
-    if "lead_session" in args:
-        body["lead_session"] = args.get("lead_session")
-    return CALL("POST", "/groups", body)
+    return CALL("POST", "/groups", _group_fields(args, args.get("name")))
 
 
 def group_update(args, current):
-    body = {"name": args.get("name"), "color": args.get("color")}
-    if "goal" in args:
-        body["goal"] = args.get("goal")
-    if "lead_session" in args:
-        body["lead_session"] = args.get("lead_session")
-    return CALL("POST", f"/groups/{_q(args.get('group'))}", body)
+    return CALL("POST", f"/groups/{_q(args.get('group'))}", _group_fields(args, args.get("name")))
 
 
 def group_overview(args, current):
@@ -83,12 +83,7 @@ def group_add(args, current):
     if args.get("create"):
         known = CALL("GET", "/groups")
         if str(group).lower() not in {g["name"].lower() for g in known} | {g["id"] for g in known}:
-            create_body = {"name": group, "color": args.get("color")}
-            if "goal" in args:
-                create_body["goal"] = args.get("goal")
-            if "lead_session" in args:
-                create_body["lead_session"] = args.get("lead_session")
-            CALL("POST", "/groups", create_body)
+            CALL("POST", "/groups", _group_fields(args, group))
     return {"added": [CALL("POST", f"/sessions/{_q(s)}/group", {"group": group}) for s in _sessions(args, current)]}
 
 
@@ -200,30 +195,4 @@ TOOLS = [
 ]
 
 
-def _wrap(fn):
-    def handler(args, **kwargs):
-        try:
-            return json.dumps(fn(args or {}, kwargs.get("session_id") or os.environ.get("HERMES_SESSION_ID") or None))
-        except Exception as error:  # noqa: BLE001 - Tool failures are returned to the agent as JSON.
-            return json.dumps({"error": str(error)})
-
-    return handler
-
-
-TOOL_HANDLERS = {name: _wrap(fn) for name, fn, *_ in TOOLS}
-
-
-def register(ctx):
-    for name, _fn, description, properties, required in TOOLS:
-        ctx.register_tool(
-            name=name,
-            toolset=TOOLSET,
-            schema={
-                "name": name,
-                "description": description,
-                "parameters": {"type": "object", "properties": properties, "required": required},
-            },
-            handler=TOOL_HANDLERS[name],
-            description=description,
-            emoji="🗂️",
-        )
+TOOL_HANDLERS, register = toolset(TOOLSET, TOOLS, "🗂️")

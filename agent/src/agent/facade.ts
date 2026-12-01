@@ -11,6 +11,8 @@ import { accountSettings, claudeInfo } from "../providers/accounts.ts";
 import { ProviderSignIns } from "../providers/signin.ts";
 import { ClaudeResets, claudeResetLogin } from "../providers/claude-resets.ts";
 import { agyUsage, codexResetAccount, codexUsage, elevenLabsUsage, openRouterUsage, redeemCodexReset } from "../providers/usage.ts";
+import { toolSummary } from "../tools/call-detail.ts";
+import { providerSettings } from "../providers/settings.ts";
 import { AuthLoader } from "../providers/auth.ts";
 import type { FetchLike } from "../providers/http.ts";
 import { canonicalProviderId, contextWindowFor, type ModelRoute, PROVIDERS, ProviderRegistry } from "../providers/registry.ts";
@@ -38,68 +40,6 @@ const BUILTIN_COMMANDS: CommandInfo[] = [
   { name: "status", description: "Show profile, active model, and connected MCP servers", skill: false },
   { name: "model", description: "Switch this chat's model (/model provider/model or /model reset)", skill: false },
 ];
-
-const PROVIDER_META: Record<
-  string,
-  { description: string; kind: "key" | "signin" | "cli"; envVar: string; envVars: string[]; signupUrl: string; command: string }
-> = {
-  "claude-subscription": {
-    description: "Claude Max / Pro subscription OAuth credentials",
-    kind: "signin",
-    envVar: "",
-    envVars: [],
-    signupUrl: "https://claude.ai",
-    command: "claude login",
-  },
-  anthropic: {
-    description: "Anthropic Messages API",
-    kind: "key",
-    envVar: "ANTHROPIC_API_KEY",
-    envVars: ["ANTHROPIC_API_KEY"],
-    signupUrl: "https://console.anthropic.com",
-    command: "",
-  },
-  "openai-codex": {
-    description: "ChatGPT / Codex subscription OAuth",
-    kind: "signin",
-    envVar: "",
-    envVars: [],
-    signupUrl: "https://chatgpt.com",
-    command: "codex login",
-  },
-  openai: {
-    description: "OpenAI Responses API",
-    kind: "key",
-    envVar: "OPENAI_API_KEY",
-    envVars: ["OPENAI_API_KEY"],
-    signupUrl: "https://platform.openai.com/api-keys",
-    command: "",
-  },
-  openrouter: {
-    description: "OpenRouter unified model gateway",
-    kind: "key",
-    envVar: "OPENROUTER_API_KEY",
-    envVars: ["OPENROUTER_API_KEY"],
-    signupUrl: "https://openrouter.ai/keys",
-    command: "",
-  },
-  gemini: {
-    description: "Google Gemini API",
-    kind: "key",
-    envVar: "GEMINI_API_KEY",
-    envVars: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-    signupUrl: "https://aistudio.google.com/apikey",
-    command: "",
-  },
-  antigravity: {
-    description: "Google Antigravity CLI (agy)",
-    kind: "cli",
-    envVar: "",
-    envVars: [],
-    signupUrl: "https://antigravity.google",
-    command: "agy",
-  },
-};
 
 /** ElevenLabs reads replies aloud; its key lives in the profile's vault, where the portal's voice reads it. */
 const ELEVENLABS = {
@@ -245,15 +185,6 @@ function optionsFor(provider: string, model: string): { efforts: string[]; speed
   };
 }
 
-function toolSummary(args: Record<string, unknown>): string {
-  for (const key of ["command", "path", "url", "query", "pattern", "name", "code"]) {
-    const val = args[key];
-    if (typeof val === "string" && val.trim()) return val.trim().split("\n")[0]!.slice(0, 80);
-  }
-  const first = Object.values(args).find((v): v is string => typeof v === "string" && v.trim() !== "");
-  return (first ?? "").trim().split("\n")[0]!.slice(0, 80);
-}
-
 function updateDotEnv(envPath: string, key: string, value: string | null): void {
   const existing = existsSync(envPath) ? readFileSync(envPath, "utf8").split(/\r?\n/) : [];
   const matcher = new RegExp(`^\\s*(?:export\\s+)?${key}=`);
@@ -270,21 +201,18 @@ function updateDotEnv(envPath: string, key: string, value: string | null): void 
 }
 
 function updateConfigModel(profileHome: string, provider: string, model: string, effort?: string, speed?: string): void {
-  const cfgPath = join(profileHome, "config.yaml");
-  const doc = existsSync(cfgPath) ? YAML.parseDocument(readFileSync(cfgPath, "utf8")) : new YAML.Document({});
-  doc.setIn(["model", "provider"], provider);
-  doc.setIn(["model", "default"], model);
-  if (effort !== undefined) {
-    if (effort) doc.setIn(["model", "reasoning_effort"], effort);
-    else doc.deleteIn(["model", "reasoning_effort"]);
-  }
-  if (speed !== undefined) {
-    if (speed) doc.setIn(["model", "service_tier"], speed === "fast" ? "priority" : speed);
-    else doc.deleteIn(["model", "service_tier"]);
-  }
-  const tmp = `${cfgPath}.tmp.${process.pid}.${Date.now()}`;
-  writeFileSync(tmp, doc.toString(), "utf8");
-  renameSync(tmp, cfgPath);
+  editProfileConfig(profileHome, doc => {
+    doc.setIn(["model", "provider"], provider);
+    doc.setIn(["model", "default"], model);
+    if (effort !== undefined) {
+      if (effort) doc.setIn(["model", "reasoning_effort"], effort);
+      else doc.deleteIn(["model", "reasoning_effort"]);
+    }
+    if (speed !== undefined) {
+      if (speed) doc.setIn(["model", "service_tier"], speed === "fast" ? "priority" : speed);
+      else doc.deleteIn(["model", "service_tier"]);
+    }
+  });
 }
 
 function editProfileConfig(profileHome: string, mutate: (doc: YAML.Document) => void): void {
@@ -796,19 +724,9 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const voice = this.#runtime.vault(profile).about(ELEVENLABS.env_var) !== null;
     return Promise.resolve([
       ...ctx.registry.status().map((s) => {
-        const meta = PROVIDER_META[s.id];
-        return Object.assign({
-          slug: s.id,
-          label: s.label,
-          description: meta?.description ?? s.label,
-          kind: meta?.kind ?? "key",
-          command: meta?.command ?? "",
-          connected: s.configured,
-          source: s.source ?? "",
-          env_var: meta?.envVar ?? "",
-          env_vars: meta?.envVars ?? [],
-          signup_url: meta?.signupUrl ?? "",
-        }, accountSettings(ctx.profileHome, s.id));
+        const meta = providerSettings(s.id);
+        return Object.assign({ slug: s.id, label: s.label, connected: s.configured, source: s.source ?? "",
+          env_var: meta?.env_vars[0] ?? "" }, meta, accountSettings(ctx.profileHome, s.id));
       }),
       { ...ELEVENLABS, connected: voice, source: voice ? ELEVENLABS.env_var : "" },
     ]);
@@ -823,12 +741,12 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       return;
     }
     const canonical = canonicalProviderId(slug);
-    const meta = PROVIDER_META[canonical];
-    if (!meta || meta.kind !== "key" || !meta.envVar) {
+    const vars = providerSettings(canonical)?.env_vars;
+    if (!vars?.[0]) {
       throw new Error(`Provider "${slug}" does not take an API key`);
     }
     if (!value.trim()) throw new Error("API key cannot be empty");
-    updateDotEnv(join(this.#runtime.profileHome(profile), ".env"), meta.envVar, value.trim());
+    updateDotEnv(join(this.#runtime.profileHome(profile), ".env"), vars[0], value.trim());
     await this.#reloadProfile(profile);
     this.#runtime.emit("providers_changed");
   }
@@ -841,12 +759,12 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       return;
     }
     const canonical = canonicalProviderId(slug);
-    const meta = PROVIDER_META[canonical];
-    if (!meta || meta.envVars.length === 0) {
+    const vars = providerSettings(canonical)?.env_vars;
+    if (!vars?.length) {
       throw new Error(`Provider "${slug}" does not store an API key`);
     }
     const envPath = join(this.#runtime.profileHome(profile), ".env");
-    for (const envVar of meta.envVars) updateDotEnv(envPath, envVar, null);
+    for (const envVar of vars) updateDotEnv(envPath, envVar, null);
     await this.#reloadProfile(profile);
     this.#runtime.emit("providers_changed");
   }

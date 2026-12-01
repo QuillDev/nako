@@ -280,27 +280,27 @@ class Portal(AuthRoutes, LocalAPI):
         r.add_get("/api/secrets/{name}", self.secret)
         r.add_post("/api/secrets/{name}", self.set_secret)
         r.add_post("/api/secrets/{name}/remove", self.remove_secret)
-        r.add_get("/api/providers", self.providers)
+        r.add_get("/api/providers", self._settings_route("providers"))
         r.add_post("/api/providers/{slug}/key", self.set_provider_key)
-        r.add_post("/api/providers/{slug}/remove", self.remove_provider_key)
+        r.add_post("/api/providers/{slug}/remove", self._settings_route("remove_provider_key", "slug", changed="providers_changed", ok=True))
         r.add_post("/api/providers/{slug}/signin", self.start_provider_signin)
         r.add_get("/api/providers/{slug}/signin/{session}", self.provider_signin)
         r.add_post("/api/providers/{slug}/accounts/signin", self.start_account_signin)
         r.add_get("/api/providers/{slug}/accounts/signin/{attempt}", self.account_signin)
         r.add_post("/api/providers/{slug}/accounts/signin/{attempt}/code", self.finish_account_signin)
-        r.add_post("/api/providers/{slug}/accounts/signin/{attempt}/cancel", self.cancel_account_signin)
-        r.add_post("/api/providers/{slug}/accounts/{account}/remove", self.remove_account)
+        r.add_post("/api/providers/{slug}/accounts/signin/{attempt}/cancel", self._settings_route("cancel_account_signin", "slug", "attempt", ok=True))
+        r.add_post("/api/providers/{slug}/accounts/{account}/remove", self._settings_route("remove_account", "slug", "account", changed="providers_changed", ok=True))
         r.add_get("/api/mcp", self.mcp_servers)
-        r.add_get("/api/mcp/catalog", self.mcp_catalog)
+        r.add_get("/api/mcp/catalog", self._settings_route("mcp_catalog"))
         r.add_post("/api/mcp/catalog/{name}/install", self.mcp_install)
         r.add_post("/api/mcp/servers", self.mcp_add)
         r.add_post("/api/mcp/servers/{name}/enabled", self.mcp_set_enabled)
-        r.add_post("/api/mcp/servers/{name}/remove", self.mcp_remove)
-        r.add_post("/api/mcp/servers/{name}/test", self.mcp_test)
+        r.add_post("/api/mcp/servers/{name}/remove", self._settings_route("mcp_remove", "name", changed="mcp_changed", ok=True))
+        r.add_post("/api/mcp/servers/{name}/test", self._settings_route("mcp_test", "name"))
         r.add_post("/api/mcp/servers/{name}/tools", self.mcp_set_tools)
         r.add_post("/api/mcp/servers/{name}/signin", self.mcp_start_signin)
         r.add_get("/api/mcp/signin/{flow}", self.mcp_signin)
-        r.add_post("/api/mcp/signin/{flow}/cancel", self.mcp_cancel_signin)
+        r.add_post("/api/mcp/signin/{flow}/cancel", self._settings_route("mcp_cancel_signin", "flow", changed="mcp_changed", ok=True))
         r.add_get("/api/mcp/oauth/callback/{name}", self.mcp_oauth_callback)
         r.add_get("/api/file", self.file)
         r.add_get("/api/inbox", self.inbox)
@@ -1369,25 +1369,25 @@ class Portal(AuthRoutes, LocalAPI):
         hub = await self._secrets()
         return web.json_response({"removed": await hub.settings_call("remove_secret", request.match_info["name"], changed=hub.secrets_changed)})
 
-    # Providers: the same list `hermes model` offers, read and changed here.
+    def _settings_route(self, method, *path_keys, changed=None, ok=False):
+        """An authenticated gateway call with path arguments and no request body."""
+        async def handle(request):
+            self._require(request)
+            hub = await self._hub()
+            args = [request.match_info[key] for key in path_keys]
+            notify = getattr(hub, changed) if changed else None
+            result = await hub.settings_call(method, *args, changed=notify)
+            return web.json_response({"ok": True} if ok else result)
 
-    async def providers(self, request):
-        """Accounts already signed in and API keys already saved, grouped as Hermes lists them."""
-        self._require(request)
-        hub = await self._hub()
-        return web.json_response(await hub.backend.providers())
+        return handle
+
+    # Providers: the same list `hermes model` offers, read and changed here.
 
     async def set_provider_key(self, request):
         self._require(request)
         hub = await self._hub()
         body = await request.json()
         await hub.settings_call("set_provider_key", request.match_info["slug"], body.get("value"), changed=hub.providers_changed)
-        return web.json_response({"ok": True})
-
-    async def remove_provider_key(self, request):
-        self._require(request)
-        hub = await self._hub()
-        await hub.settings_call("remove_provider_key", request.match_info["slug"], changed=hub.providers_changed)
         return web.json_response({"ok": True})
 
     async def start_provider_signin(self, request):
@@ -1442,18 +1442,6 @@ class Portal(AuthRoutes, LocalAPI):
         except ValueError as error:
             return web.json_response({"error": str(error)}, status=404)
 
-    async def cancel_account_signin(self, request):
-        self._require(request)
-        hub = await self._hub()
-        await hub.backend.cancel_account_signin(request.match_info["slug"], request.match_info["attempt"])
-        return web.json_response({"ok": True})
-
-    async def remove_account(self, request):
-        self._require(request)
-        hub = await self._hub()
-        await hub.settings_call("remove_account", request.match_info["slug"], request.match_info["account"], changed=hub.providers_changed)
-        return web.json_response({"ok": True})
-
     # MCP servers: the list `hermes mcp` keeps for the shown profile, read and changed here.
 
     async def mcp_servers(self, request):
@@ -1462,10 +1450,6 @@ class Portal(AuthRoutes, LocalAPI):
         if listed is None:
             return web.json_response({"error": "This Hermes can't run MCP servers"}, status=404)
         return web.json_response(listed)
-
-    async def mcp_catalog(self, request):
-        self._require(request)
-        return web.json_response(await (await self._hub()).backend.mcp_catalog())
 
     async def _mcp_change(self, method, *args):
         hub = await self._hub()
@@ -1490,15 +1474,6 @@ class Portal(AuthRoutes, LocalAPI):
         await self._mcp_change("mcp_set_enabled", request.match_info["name"], bool(body.get("enabled")))
         return web.json_response({"ok": True})
 
-    async def mcp_remove(self, request):
-        self._require(request)
-        await self._mcp_change("mcp_remove", request.match_info["name"])
-        return web.json_response({"ok": True})
-
-    async def mcp_test(self, request):
-        self._require(request)
-        return web.json_response(await (await self._hub()).backend.mcp_test(request.match_info["name"]))
-
     async def mcp_set_tools(self, request):
         self._require(request)
         body = await request.json()
@@ -1520,11 +1495,6 @@ class Portal(AuthRoutes, LocalAPI):
         hub = await self._hub()
         result = await hub.settings_call("mcp_signin", request.match_info["flow"], changed=hub.mcp_changed, when="approved")
         return web.json_response(result)
-
-    async def mcp_cancel_signin(self, request):
-        self._require(request)
-        await self._mcp_change("mcp_cancel_signin", request.match_info["flow"])
-        return web.json_response({"ok": True})
 
     async def mcp_oauth_callback(self, request):
         """Where a server's sign-in page sends the browser back. It arrives from another site, so

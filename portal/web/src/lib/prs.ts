@@ -1,3 +1,4 @@
+import { subscriptions } from "./subscriptions"
 import { useEffect, useSyncExternalStore } from "react"
 import { api } from "@/lib/api"
 import { d, Decoder, type Infer } from "@/lib/decode"
@@ -394,7 +395,7 @@ type State = {
 }
 
 let current: State = { data: readCachedSnapshot(), error: "", refreshing: false }
-const listeners = new Set<() => void>()
+const changes = subscriptions()
 let inflight: Promise<void> | null = null
 let inflightPassive = false
 let fetchSeq = 0
@@ -404,7 +405,7 @@ let watchers = 0
 
 function set(next: State) {
   current = next
-  for (const listener of listeners) listener()
+  changes.notify()
 }
 
 // A passive load can't stand in for an active one: only an active load asks the server to sync.
@@ -506,13 +507,7 @@ export async function startReviewChat(
 
 /** Cached + live PR snapshot. `enabled` screens ask for a sync when they open on an old copy. */
 export function usePrs(enabled: boolean): State {
-  const state = useSyncExternalStore(
-    listener => {
-      listeners.add(listener)
-      return () => listeners.delete(listener)
-    },
-    () => current,
-  )
+  const state = useSyncExternalStore(changes.subscribe, () => current)
   useEffect(() => {
     if (enabled) return retainWatcher()
   }, [enabled])

@@ -123,31 +123,14 @@ export function mergeHistoryWithSent(messages: HistoryMessage[], outbox: OutboxI
 export function pendingMessages(queued: QueuedMessage[] | undefined, outbox: OutboxItem[]): HistoryMessage[] {
   const out: HistoryMessage[] = []
   const seen = new Set<string>()
-  for (const q of queued ?? []) {
-    seen.add(q.id)
-    out.push({
-      role: "user",
-      text: q.text,
-      row_id: q.id,
-      client_id: q.id,
-      timestamp: q.timestamp,
-      images: q.images?.length ? q.images : undefined,
-      delivery: "queued",
-    })
-  }
-  for (const item of outbox) {
-    if (item.delivery !== "sending" && item.delivery !== "failed") continue
-    if (seen.has(item.id)) continue
+  const add = (item: QueuedMessage, delivery: "queued" | "sending" | "failed") => {
     seen.add(item.id)
-    out.push({
-      role: "user",
-      text: item.text,
-      row_id: item.id,
-      client_id: item.id,
-      timestamp: item.timestamp,
-      images: item.images.length ? item.images : undefined,
-      delivery: item.delivery,
-    })
+    out.push({ role: "user", text: item.text, row_id: item.id, client_id: item.id,
+      timestamp: item.timestamp, images: item.images?.length ? item.images : undefined, delivery })
+  }
+  for (const item of queued ?? []) add(item, "queued")
+  for (const item of outbox) {
+    if (!seen.has(item.id) && (item.delivery === "sending" || item.delivery === "failed")) add(item, item.delivery)
   }
   return out
 }

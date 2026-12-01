@@ -1,29 +1,29 @@
 import { AlertCircleIcon, CheckIcon, ClockIcon, CopyIcon, CornerDownLeftIcon, FileIcon, ForwardIcon, ImageOffIcon, LoaderCircleIcon, LoaderIcon, PauseIcon, Volume2Icon, XIcon } from "lucide-react"
 import { createContext, memo, type MouseEvent, type ReactNode, useContext, useEffect, useMemo, useRef, useState } from "react"
 import { useStickToBottomContext } from "use-stick-to-bottom"
-import { ThoughtHeader, Reasoning } from "@/components/ai-elements/reasoning"
-import { Message, MessageContent, MessageResponse } from "@/components/ai-elements/message"
-import { Shimmer } from "@/components/ai-elements/shimmer"
 import { Collapsible, CollapsibleContent, Dialog, DialogContent, DialogTitle, Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "nakomponents"
+import { Message, MessageContent, MessageResponse } from "@/components/ai-elements/message"
+import { Reasoning, ThoughtHeader } from "@/components/ai-elements/reasoning"
+import { Shimmer } from "@/components/ai-elements/shimmer"
 import { Skeleton } from "@/components/ui/skeleton"
 import { downloadUrl, fileUrl } from "@/lib/api"
-import { SharedSecret } from "./secrets"
-import { GroupMention, markdownComponents } from "./markdown-link"
 import { copyReplyText, isHtml, isImage, splitReply, splitUserTurn } from "@/lib/media"
 import { type ReplyPart, splitSecrets } from "@/lib/secrets"
-import { speak, type SpokenWord, useVoice, voiceReady, wordRanges } from "@/lib/voice"
 import { CHAT_HREF, linkSessionRefs, MENTION, shortId, useChatTitle } from "@/lib/session-refs"
-import { PR_URL, PrChip } from "./pr-chip"
 import { dayLabel, dayOf, fullTime, timeOf } from "@/lib/times"
 import type { HistoryMessage, Live, MessageDelivery, Sender } from "@/lib/types"
-
+import { speak, type SpokenWord, useVoice, voiceReady, wordRanges } from "@/lib/voice"
 import { HtmlThumb, HtmlViewer } from "./html-viewer"
 import { ImageViewer } from "./image-viewer"
+import { GroupMention, markdownComponents } from "./markdown-link"
+import { PR_URL, PrChip } from "./pr-chip"
+import { SharedSecret } from "./secrets"
 
 const LINK_SAFETY = { enabled: false }
+const ACTION_BTN = "copy-reply rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline focus-visible:outline-ring"
+const FULL_DIALOG = "top-0 left-0 block h-dvh w-screen max-w-none translate-x-0 translate-y-0 rounded-none border-0 bg-transparent p-0 shadow-none sm:max-w-none"
 
 type Step = { key: string; name: string; context: string; state: "done" | "running" | "failed"; summary?: string }
-
 type Block =
   | { kind: "user"; key: string; text: string; at?: number; images?: string[]; steered?: boolean }
   | { kind: "assistant"; key: string; text: string; at?: number; reasoning?: string; label?: string; sender?: Sender; steered?: boolean }
@@ -32,12 +32,13 @@ type Block =
   | { kind: "note"; key: string; text: string }
   | { kind: "system"; key: string; text: string; at?: number }
 
-// A command's output, placed after the message it followed (`at` counts from messages[0]).
 export type Note = { at: number; text: string; key: string }
+type Item = { url: string; name: string; path: string; download?: string }
 
-// For each row, whether it ended its turn: nothing she did follows it before the next prompt.
-// Rows a tool call or another message came after were her working along the way. The hub marks
-// `ended` too, from rows the app never gets (a background job's notice also starts a turn).
+const oneLine = (text?: string) => String(text || "").replace(/\s+/g, " ").trim()
+const named = (path: string) => path.split(/[\\/]/).pop() || path
+const sessionFile = (session: string, path: string): Item => ({ url: fileUrl(session, path), name: named(path), path, download: downloadUrl(session, path) })
+
 function turnEnds(messages: HistoryMessage[]) {
   const ends: boolean[] = new Array(messages.length)
   let clear = true
@@ -50,17 +51,23 @@ function turnEnds(messages: HistoryMessage[]) {
   return ends
 }
 
-// quiet: Nako's presence shows the work as it happens, so the chat keeps only prompts and the
-// replies that ended each turn (and posts), not tool calls, thoughts or messages along the way.
+function rowToBlock(m: Exclude<HistoryMessage, { role: "tool" }>, key: string, quiet: boolean): Block | null {
+  const at = m.timestamp
+  if (m.role === "user") {
+    if (m.origin?.type === "process" || m.origin?.type === "agent") return quiet ? null : { kind: "system", key, text: m.text, at }
+    if (m.origin?.type === "cron" && !m.sender) return { kind: "assistant", key, text: m.text, at, label: m.origin.id || "cron" }
+    if (m.sender) return { kind: "assistant", key, text: m.text, at, sender: m.sender, steered: m.steered }
+    return { kind: "user", key, text: m.text, at, images: m.images, steered: m.steered }
+  }
+  return { kind: "assistant", key, text: m.text, at, reasoning: quiet ? undefined : m.reasoning, label: m.label }
+}
+
 function blocks(messages: HistoryMessage[], notes: Note[] = [], quiet = false): Block[] {
   const out: Block[] = []
   const ends = quiet ? turnEnds(messages) : []
   let steps: Step[] = []
   let day: number | undefined
-  const flush = () => {
-    if (steps.length) out.push({ kind: "tools", key: `tools-${out.length}`, steps })
-    steps = []
-  }
+  const flush = () => { if (steps.length) out.push({ kind: "tools", key: `tools-${out.length}`, steps }); steps = [] }
   const notesAt = (i: number) => {
     const here = notes.filter(n => (i < messages.length ? n.at === i : n.at >= i))
     if (!here.length) return
@@ -70,40 +77,25 @@ function blocks(messages: HistoryMessage[], notes: Note[] = [], quiet = false): 
   messages.forEach((m, i) => {
     notesAt(i)
     if (m.role === "tool") {
-      if (quiet) return
-      steps.push({ key: m.tool_call_id || String(i), name: m.name || "tool", context: oneLine(m.context), state: "done" })
+      if (!quiet) steps.push({ key: m.tool_call_id || String(i), name: m.name || "tool", context: oneLine(m.context), state: "done" })
       return
     }
-    if (m.role === "assistant" && !m.text.trim() && !m.reasoning) return
-    if (quiet && m.role === "assistant" && (!m.text.trim() || (!m.label && !m.post && !m.ended && !ends[i]))) return
+    if (m.role === "assistant" && ((!m.text.trim() && !m.reasoning) || (quiet && (!m.text.trim() || (!m.label && !m.post && !m.ended && !ends[i]))))) return
     flush()
     const key = String(m.row_id ?? i)
-    const at = m.timestamp
-    // A line where a new day starts.
-    if (at !== undefined && dayOf(at) !== day) {
-      day = dayOf(at)
-      out.push({ kind: "day", key: `day-${key}`, at })
+    if (m.timestamp !== undefined && dayOf(m.timestamp) !== day) {
+      day = dayOf(m.timestamp)
+      out.push({ kind: "day", key: `day-${key}`, at: m.timestamp })
     }
-    // Another thread's message is Nako's own words, so it reads as hers, under that thread's name.
-    // A background job's notice or Nako's own nudge isn't the person talking: a quiet line, not their bubble.
-    if (m.role === "user" && (m.origin?.type === "process" || m.origin?.type === "agent")) {
-      if (!quiet) out.push({ kind: "system", key, text: m.text, at })
-      return
-    }
-    if (m.role === "user" && m.origin?.type === "cron" && !m.sender) out.push({ kind: "assistant", key, text: m.text, at, label: m.origin.id || "cron" })
-    else if (m.role === "user" && m.sender) out.push({ kind: "assistant", key, text: m.text, at, sender: m.sender, steered: m.steered })
-    else out.push(m.role === "user" ? { kind: "user", key, text: m.text, at, images: m.images, steered: m.steered } : { kind: "assistant", key, text: m.text, at, reasoning: quiet ? undefined : m.reasoning, label: m.label })
+    const block = rowToBlock(m, key, quiet)
+    if (block) out.push(block)
   })
   notesAt(messages.length)
   flush()
   return out
 }
 
-// Stops following the bottom while a disclosure opens, so its header stays under the finger. The
-// scroller's own context changes as it scrolls; keeping the subscription in this tiny wrapper
-// prevents scroll updates from re-rendering the transcript rows below it.
 const StopScroll = createContext<() => void>(() => {})
-// Compact: tighter typography and thumbnail sizing when Transcript is embedded in a mini chat.
 const Compact = createContext(false)
 
 function StopScrollProvider({ children }: { children: ReactNode }) {
@@ -114,8 +106,6 @@ function StopScrollProvider({ children }: { children: ReactNode }) {
   return <StopScroll.Provider value={stop}>{children}</StopScroll.Provider>
 }
 
-// Shown in the chat like Desktop's command lines: the invocation, then what it printed.
-// A message the agent fed itself (a job finished, a restart): its first line, the rest on click.
 const SystemNote = memo(function SystemNote({ text, at }: { text: string; at?: number }) {
   const [open, setOpen] = useState(false)
   const [first, ...rest] = text.replace(/^\[|\]$/g, "").split("\n")
@@ -140,17 +130,26 @@ const CommandNote = memo(function CommandNote({ text }: { text: string }) {
   )
 })
 
-function oneLine(text?: string) {
-  return String(text || "").replace(/\s+/g, " ").trim()
-}
+const ToolStep = memo(function ToolStep({ step }: { step: Step }) {
+  const running = step.state === "running"
+  const Icon = running ? LoaderIcon : step.state === "failed" ? XIcon : CheckIcon
+  return (
+    <div className={`flex gap-2 text-sm ${running ? "text-foreground" : "text-muted-foreground"} fade-in-0 animate-in`}>
+      <div className="relative mt-0.5"><Icon className="size-4" /><div className="-mx-px absolute top-7 bottom-0 left-1/2 w-px bg-border" /></div>
+      <div className="flex-1 space-y-2 overflow-hidden">
+        <div><span className="break-words"><span className="font-medium">{step.name}</span>{step.context && <span className="text-muted-foreground"> {step.context}</span>}</span></div>
+        {step.summary && <div className="text-muted-foreground text-xs">{step.summary}</div>}
+      </div>
+    </div>
+  )
+})
 
 const Steps = memo(function Steps({ steps }: { steps: Step[] }) {
   const stopScroll = useContext(StopScroll)
-  const label = `${steps.length} tool ${steps.length === 1 ? "call" : "calls"}`
   return (
     <Collapsible>
       <div className="not-prose flex max-w-prose flex-col -my-2">
-        <ThoughtHeader className="w-fit" onClick={stopScroll}><span className="flex-1 text-left">{label}</span></ThoughtHeader>
+        <ThoughtHeader className="w-fit" onClick={stopScroll}><span className="flex-1 text-left">{`${steps.length} tool ${steps.length === 1 ? "call" : "calls"}`}</span></ThoughtHeader>
         <CollapsibleContent className="space-y-3 pt-2 overflow-hidden data-[state=closed]:animate-collapsible-up data-[state=open]:animate-collapsible-down text-popover-foreground outline-none">
           {steps.map(step => <ToolStep key={step.key} step={step} />)}
         </CollapsibleContent>
@@ -159,38 +158,45 @@ const Steps = memo(function Steps({ steps }: { steps: Step[] }) {
   )
 })
 
-const ToolStep = memo(function ToolStep({ step }: { step: Step }) {
-  const running = step.state === "running"
-  const Icon = running ? LoaderIcon : step.state === "failed" ? XIcon : CheckIcon
-  return (
-    <div className={`flex gap-2 text-sm ${running ? "text-foreground" : "text-muted-foreground"} fade-in-0 animate-in`}>
-      <div className="relative mt-0.5">
-        <Icon className="size-4" />
-        <div className="-mx-px absolute top-7 bottom-0 left-1/2 w-px bg-border" />
-      </div>
-      <div className="flex-1 space-y-2 overflow-hidden">
-        <div><span className="break-words">
-          <span className="font-medium">{step.name}</span>
-          {step.context && <span className="text-muted-foreground"> {step.context}</span>}
-        </span></div>
-        {step.summary && <div className="text-muted-foreground text-xs">{step.summary}</div>}
-      </div>
-    </div>
-  )
-})
-
-// `download` is missing for a picture that is still being sent: it isn't on the server yet.
-type Item = { url: string; name: string; path: string; download?: string }
-
 function Thumb({ item, onOpen, onBroken }: { item: Item; onOpen: () => void; onBroken: () => void }) {
   const [ready, setReady] = useState(false)
   const compact = useContext(Compact)
   return (
     <button aria-label={`Open ${item.name}`} className={compact ? "relative h-28 w-40 max-w-full cursor-zoom-in rounded-md outline-none" : "relative h-48 w-64 max-w-full cursor-zoom-in rounded-md outline-none"} onClick={onOpen} type="button">
-      <img alt={item.name} className="size-full rounded-md border object-contain" loading="lazy" onLoad={() => setReady(true)} onError={onBroken} src={item.url} />
-      {!ready && <Skeleton role="status" aria-label="Loading image" className="absolute inset-0" />}
+      <img alt={item.name} className="size-full rounded-md border object-contain" loading="lazy" onError={onBroken} onLoad={() => setReady(true)} src={item.url} />
+      {!ready && <Skeleton aria-label="Loading image" className="absolute inset-0" role="status" />}
     </button>
   )
+}
+
+function FullDialog({ title, open, onClose, children }: { title?: string; open: boolean; onClose: () => void; children: ReactNode }) {
+  return (
+    <Dialog onOpenChange={o => !o && onClose()} open={open}>
+      <DialogContent className={FULL_DIALOG} showCloseButton={false}>
+        {title && <DialogTitle className="sr-only">{title}</DialogTitle>}
+        {children}
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function FileTile({ item, broken, compact, onBroken, onOpenImage, onOpenHtml }: {
+  item: Item; broken: boolean; compact: boolean; onBroken: () => void; onOpenImage: () => void; onOpenHtml: () => void
+}) {
+  const { url, name, path } = item
+  if (isImage(path)) {
+    return broken
+      ? <span className={`inline-flex ${compact ? "h-28 w-40" : "h-48 w-64"} max-w-full items-center justify-center gap-2 rounded-md border border-dashed px-3 py-2 text-muted-foreground text-xs`}><ImageOffIcon className="size-4" />{name} is no longer on disk</span>
+      : <Thumb item={item} onBroken={onBroken} onOpen={onOpenImage} />
+  }
+  if (isHtml(path)) {
+    return broken
+      ? <span className="inline-flex h-60 w-96 max-w-full items-center justify-center gap-2 rounded-md border border-dashed px-3 py-2 text-muted-foreground text-xs"><FileIcon className="size-4" />{name} is no longer on disk</span>
+      : <HtmlThumb item={item} onBroken={onBroken} onOpen={onOpenHtml} />
+  }
+  if (/\.(mp3|m4a|ogg|wav|opus|flac)$/i.test(path)) return <audio className="w-full" controls src={url} />
+  if (/\.(mp4|webm|mov)$/i.test(path)) return <video className="aspect-video w-full max-w-xl rounded-md object-contain" controls src={url} />
+  return <a className="inline-flex items-center gap-2 text-sm underline" download={name} href={item.download ?? url}><FileIcon className="size-4" />{name}</a>
 }
 
 function Files({ urls }: { urls: Item[] }) {
@@ -199,102 +205,35 @@ function Files({ urls }: { urls: Item[] }) {
   const [htmlOpen, setHtmlOpen] = useState<Item | null>(null)
   const compact = useContext(Compact)
   if (!urls.length) return null
-  // One viewer per message: swiping and the arrows move between this message's images that still load.
   const pictures = urls.filter(u => isImage(u.path) && !broken.has(u.url))
   const shown = open === null ? null : pictures[Math.min(open, pictures.length - 1)]
   const step = (by: number) => setOpen(i => (i === null ? i : Math.min(pictures.length - 1, Math.max(0, i + by))))
   return (
     <div className="flex flex-wrap items-start gap-2">
-      {urls.map(item => {
-        const { url, name, path } = item
-        if (isImage(path)) {
-          if (broken.has(url))
-            return (
-              <span className={`inline-flex ${compact ? "h-28 w-40" : "h-48 w-64"} max-w-full items-center justify-center gap-2 rounded-md border border-dashed px-3 py-2 text-muted-foreground text-xs`} key={url}>
-                <ImageOffIcon className="size-4" />
-                {name} is no longer on disk
-              </span>
-            )
-          return <Thumb item={item} key={url} onBroken={() => setBroken(b => new Set(b).add(url))} onOpen={() => setOpen(pictures.indexOf(item))} />
-        }
-        if (isHtml(path)) {
-          if (broken.has(url))
-            return (
-              <span className="inline-flex h-60 w-96 max-w-full items-center justify-center gap-2 rounded-md border border-dashed px-3 py-2 text-muted-foreground text-xs" key={url}>
-                <FileIcon className="size-4" />
-                {name} is no longer on disk
-              </span>
-            )
-          return <HtmlThumb item={item} key={url} onBroken={() => setBroken(b => new Set(b).add(url))} onOpen={() => setHtmlOpen(item)} />
-        }
-        if (/\.(mp3|m4a|ogg|wav|opus|flac)$/i.test(path)) return <audio className="w-full" controls key={url} src={url} />
-        if (/\.(mp4|webm|mov)$/i.test(path)) return <video className="aspect-video w-full max-w-xl rounded-md object-contain" controls key={url} src={url} />
-        return (
-          <a className="inline-flex items-center gap-2 text-sm underline" download={name} href={item.download ?? url} key={url}>
-            <FileIcon className="size-4" />
-            {name}
-          </a>
-        )
-      })}
-      <Dialog onOpenChange={o => !o && setOpen(null)} open={shown != null}>
-        <DialogContent
-          className="top-0 left-0 block h-dvh w-screen max-w-none translate-x-0 translate-y-0 rounded-none border-0 bg-transparent p-0 shadow-none sm:max-w-none"
-          showCloseButton={false}
-        >
-          {shown && (
-            <>
-              <DialogTitle className="sr-only">{shown.name}</DialogTitle>
-              <ImageViewer
-                download={shown.download}
-                key={shown.url}
-                name={shown.name}
-                onNext={open! < pictures.length - 1 ? () => step(1) : undefined}
-                onPrev={open! > 0 ? () => step(-1) : undefined}
-                src={shown.url}
-              />
-            </>
-          )}
-        </DialogContent>
-      </Dialog>
-      <Dialog onOpenChange={o => !o && setHtmlOpen(null)} open={htmlOpen != null}>
-        <DialogContent
-          className="top-0 left-0 block h-dvh w-screen max-w-none translate-x-0 translate-y-0 rounded-none border-0 bg-transparent p-0 shadow-none sm:max-w-none"
-          showCloseButton={false}
-        >
-          {htmlOpen && (
-            <>
-              <DialogTitle className="sr-only">{htmlOpen.name}</DialogTitle>
-              <HtmlViewer download={htmlOpen.download} key={htmlOpen.url} name={htmlOpen.name} src={htmlOpen.url} />
-            </>
-          )}
-        </DialogContent>
-      </Dialog>
+      {urls.map(item => (
+        <FileTile
+          broken={broken.has(item.url)} compact={compact} item={item} key={item.url}
+          onBroken={() => setBroken(b => new Set(b).add(item.url))}
+          onOpenHtml={() => setHtmlOpen(item)} onOpenImage={() => setOpen(pictures.indexOf(item))}
+        />
+      ))}
+      <FullDialog onClose={() => setOpen(null)} open={shown != null} title={shown?.name}>
+        {shown && <ImageViewer download={shown.download} key={shown.url} name={shown.name} onNext={open! < pictures.length - 1 ? () => step(1) : undefined} onPrev={open! > 0 ? () => step(-1) : undefined} src={shown.url} />}
+      </FullDialog>
+      <FullDialog onClose={() => setHtmlOpen(null)} open={htmlOpen != null} title={htmlOpen?.name}>
+        {htmlOpen && <HtmlViewer download={htmlOpen.download} key={htmlOpen.url} name={htmlOpen.name} src={htmlOpen.url} />}
+      </FullDialog>
     </div>
   )
 }
 
-const named = (path: string) => path.split(/[\\/]/).pop() || path
-
-const sessionFile = (session: string, path: string): Item => ({ url: fileUrl(session, path), name: named(path), path, download: downloadUrl(session, path) })
-
-// The time under a message; hovering (or tapping, on a phone) shows the day too, beside it so
-// it covers no text. Shares the single TooltipProvider mounted by Transcript.
 function Stamp({ at, children, state }: { at: number; children?: ReactNode; state?: string }) {
   const [open, setOpen] = useState(false)
   return (
     <Tooltip onOpenChange={setOpen} open={open}>
       <TooltipTrigger asChild>
-        <button
-          className="flex w-fit items-center gap-1 text-muted-foreground text-xs group-[.is-user]:ml-auto"
-          data-message-state={state}
-          onClick={e => {
-            e.preventDefault()
-            setOpen(o => !o)
-          }}
-          type="button"
-        >
-          {children}
-          {timeOf(at)}
+        <button className="flex w-fit items-center gap-1 text-muted-foreground text-xs group-[.is-user]:ml-auto" data-message-state={state} onClick={e => { e.preventDefault(); setOpen(o => !o) }} type="button">
+          {children}{timeOf(at)}
         </button>
       </TooltipTrigger>
       <TooltipContent side="right" sideOffset={6}>{fullTime(at)}</TooltipContent>
@@ -303,104 +242,61 @@ function Stamp({ at, children, state }: { at: number; children?: ReactNode; stat
 }
 
 const Day = memo(function Day({ at }: { at: number }) {
-  return (
-    <p className="flex items-center gap-3 text-muted-foreground text-xs before:h-px before:flex-1 before:bg-border after:h-px after:flex-1 after:bg-border">{dayLabel(at)}</p>
-  )
+  return <p className="flex items-center gap-3 text-muted-foreground text-xs before:h-px before:flex-1 before:bg-border after:h-px after:flex-1 after:bg-border">{dayLabel(at)}</p>
 })
 
 function UserStamp({ at, steered, delivery, onRetry }: { at?: number; steered?: boolean; delivery?: MessageDelivery; onRetry?: () => void }) {
-  if (delivery === "sending") {
-    return (
-      <p className="ml-auto flex items-center gap-1 text-muted-foreground text-xs" data-message-state="sending">
-        <LoaderCircleIcon aria-hidden className="size-3 animate-spin" />
-        sending
-      </p>
-    )
-  }
+  if (delivery === "sending") return <p className="ml-auto flex items-center gap-1 text-muted-foreground text-xs" data-message-state="sending"><LoaderCircleIcon aria-hidden className="size-3 animate-spin" />sending</p>
   if (delivery === "failed") {
     return (
-      <button
-        className="ml-auto flex cursor-pointer items-center gap-1 text-destructive text-xs"
-        data-message-state="failed"
-        onClick={onRetry}
-        type="button"
-      >
-        <AlertCircleIcon aria-hidden className="size-3" />
-        <span>didn&apos;t send</span>
-        <span className="text-muted-foreground">· tap to resend</span>
+      <button className="ml-auto flex cursor-pointer items-center gap-1 text-destructive text-xs" data-message-state="failed" onClick={onRetry} type="button">
+        <AlertCircleIcon aria-hidden className="size-3" /><span>didn&apos;t send</span><span className="text-muted-foreground">· tap to resend</span>
       </button>
     )
   }
   if (delivery === "queued") {
-    if (at !== undefined) {
-      return (
-        <Stamp at={at} state="queued">
-          <ClockIcon aria-hidden className="size-3" />
-          <span>queued</span>
-          <span aria-hidden>·</span>
-        </Stamp>
-      )
-    }
-    return (
-      <p className="ml-auto flex items-center gap-1 text-muted-foreground text-xs" data-message-state="queued">
-        <ClockIcon aria-hidden className="size-3" />
-        queued
-      </p>
-    )
+    return at !== undefined
+      ? <Stamp at={at} state="queued"><ClockIcon aria-hidden className="size-3" /><span>queued</span><span aria-hidden>·</span></Stamp>
+      : <p className="ml-auto flex items-center gap-1 text-muted-foreground text-xs" data-message-state="queued"><ClockIcon aria-hidden className="size-3" />queued</p>
   }
   if (at !== undefined) {
-    return (
-      <Stamp at={at}>
-        {steered && (
-          <>
-            <CornerDownLeftIcon aria-hidden className="size-3" />
-            <span>steered</span>
-            <span aria-hidden>·</span>
-          </>
-        )}
-      </Stamp>
-    )
+    return <Stamp at={at}>{steered && <><CornerDownLeftIcon aria-hidden className="size-3" /><span>steered</span><span aria-hidden>·</span></>}</Stamp>
   }
-  if (!steered) return null
-  return (
-    <p className="text-muted-foreground ml-auto flex items-center gap-1 text-xs">
-      <CornerDownLeftIcon aria-hidden className="size-3" />
-      steered
-    </p>
-  )
+  return steered ? <p className="text-muted-foreground ml-auto flex items-center gap-1 text-xs"><CornerDownLeftIcon aria-hidden className="size-3" />steered</p> : null
 }
 
-const User = memo(function User({
-  session,
-  text,
-  at,
-  images,
-  steered,
-  delivery,
-  onRetry,
-}: {
-  session: string
-  text: string
-  at?: number
-  images?: string[]
-  steered?: boolean
-  delivery?: MessageDelivery
-  onRetry?: () => void
+function ChatMention({ session }: { session: string }) {
+  const title = useChatTitle(session)
+  return <a className="font-medium text-primary underline decoration-primary/45 underline-offset-2" data-chat-link={session} href={`${CHAT_HREF}${session}`}>{title || shortId(session)}</a>
+}
+
+function Mentions({ text }: { text: string }) {
+  const parts: ReactNode[] = []
+  let last = 0
+  for (const m of [...text.matchAll(MENTION), ...text.matchAll(PR_URL)].toSorted((a, b) => a.index - b.index)) {
+    if (m.index < last) continue
+    parts.push(text.slice(last, m.index))
+    parts.push(m[0].startsWith("@") ? (m[1] === "group" ? <GroupMention id={m[2]} key={m.index} /> : <ChatMention key={m.index} session={m[2]} />) : <PrChip key={m.index} number={Number(m[2])} repo={m[1]} />)
+    last = m.index + m[0].length
+  }
+  if (!parts.length) return text
+  parts.push(text.slice(last))
+  return <span>{parts}</span>
+}
+
+const User = memo(function User({ session, text, at, images, steered, delivery, onRetry }: {
+  session: string; text: string; at?: number; images?: string[]; steered?: boolean; delivery?: MessageDelivery; onRetry?: () => void
 }) {
   const compact = useContext(Compact)
   const turn = splitUserTurn(text)
   const shown = [...(images || []).map(url => ({ url, name: "image", path: "image.png" })), ...turn.images.map(path => sessionFile(session, path))]
-  const dimmed = delivery === "sending" || delivery === "queued"
   const failed = delivery === "failed"
   const contentClass = [
     compact ? "whitespace-pre-wrap text-[13px] group-[.is-user]:px-3 group-[.is-user]:py-2" : "whitespace-pre-wrap",
-    dimmed ? "opacity-60" : "",
+    delivery === "sending" || delivery === "queued" ? "opacity-60" : "",
     failed ? "ring-1 ring-inset ring-destructive/45 cursor-pointer" : "",
   ].filter(Boolean).join(" ")
-  const retryOnBubble = failed && onRetry ? (e: MouseEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest("button, a")) return
-    onRetry()
-  } : undefined
+  const retryOnBubble = failed && onRetry ? (e: MouseEvent<HTMLDivElement>) => { if (!(e.target as HTMLElement).closest("button, a")) onRetry() } : undefined
   return (
     <Message className={compact ? "gap-1" : undefined} from="user">
       <MessageContent className={contentClass} data-find-text onClick={retryOnBubble}>
@@ -412,44 +308,13 @@ const User = memo(function User({
   )
 })
 
-// What you typed, with each `@` tag drawn as the chat or group it points at and each PR address as its chip.
-function Mentions({ text }: { text: string }) {
-  const parts: ReactNode[] = []
-  let last = 0
-  const found = [...text.matchAll(MENTION), ...text.matchAll(PR_URL)].toSorted((a, b) => a.index - b.index)
-  for (const m of found) {
-    if (m.index < last) continue
-    parts.push(text.slice(last, m.index))
-    if (m[0].startsWith("@")) parts.push(m[1] === "group" ? <GroupMention id={m[2]} key={m.index} /> : <ChatMention key={m.index} session={m[2]} />)
-    else parts.push(<PrChip key={m.index} number={Number(m[2])} repo={m[1]} />)
-    last = m.index + m[0].length
-  }
-  if (!parts.length) return text
-  parts.push(text.slice(last))
-  // One span, so the bubble's column layout keeps the tags inline with the words around them.
-  return <span>{parts}</span>
-}
-
-function ChatMention({ session }: { session: string }) {
-  const title = useChatTitle(session)
-  return (
-    <a className="font-medium text-primary underline decoration-primary/45 underline-offset-2" data-chat-link={session} href={`${CHAT_HREF}${session}`}>
-      {title || shortId(session)}
-    </a>
-  )
-}
-
-// Which thread a message came from, as a break in the chat that links to it; the chat list's
-// title once it has one. The message under it carries a pink rule down its side.
 function From({ sender, steered }: { sender: Sender; steered?: boolean }) {
   const title = useChatTitle(sender.session) || sender.title || "another thread"
   return (
     <p className="flex min-w-0 items-center gap-1.5 font-medium text-primary text-xs">
       <ForwardIcon aria-hidden className="size-3.5 shrink-0" />
       <span className="shrink-0">from</span>
-      <a className="min-w-0 truncate underline decoration-primary/45 underline-offset-2" data-chat-link={sender.session} href={`${CHAT_HREF}${sender.session}`}>
-        {title}
-      </a>
+      <a className="min-w-0 truncate underline decoration-primary/45 underline-offset-2" data-chat-link={sender.session} href={`${CHAT_HREF}${sender.session}`}>{title}</a>
       {steered && <span className="shrink-0">· steered</span>}
       <span aria-hidden className="ml-1 h-px min-w-6 flex-1 bg-primary/35" />
     </p>
@@ -461,29 +326,50 @@ function CopyReply({ text }: { text: string }) {
   const [failed, setFailed] = useState(false)
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   useEffect(() => () => clearTimeout(timer.current), [])
-  return <>
-    <button type="button" className="copy-reply rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline focus-visible:outline-ring" aria-label={copied ? "Copied" : "Copy reply"} onClick={async () => {
-      try {
-        await navigator.clipboard.writeText(text)
-        setFailed(false)
-        setCopied(true)
-        clearTimeout(timer.current)
-        timer.current = setTimeout(() => setCopied(false), 1500)
-      } catch { setFailed(true) }
-    }}>
-      {copied ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
-    </button>
-    {failed && <span role="status" className="text-xs text-muted-foreground">Couldn’t copy. Select the reply to copy it.</span>}
-  </>
+  return (
+    <>
+      <button aria-label={copied ? "Copied" : "Copy reply"} className={ACTION_BTN} type="button" onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(text)
+          setFailed(false); setCopied(true)
+          clearTimeout(timer.current)
+          timer.current = setTimeout(() => setCopied(false), 1500)
+        } catch { setFailed(true) }
+      }}>
+        {copied ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
+      </button>
+      {failed && <span className="text-xs text-muted-foreground" role="status">Couldn’t copy. Select the reply to copy it.</span>}
+    </>
+  )
 }
 
-// Read a reply aloud in the profile's voice (Settings > Model & profile). The first click makes the clip on the
-// server (kept there, so later plays cost nothing); after that the button plays and pauses it.
-// Clear the reading marks: on unmount, and when a clip finishes.
 function clearReadAloud() {
   if (typeof CSS === "undefined" || !CSS.highlights) return
   CSS.highlights.delete("read-aloud")
   CSS.highlights.delete("read-aloud-ahead")
+}
+
+function highlightSpokenWord(said: { words: SpokenWord[]; ranges: (Range | null)[]; root: Element }, time: number, prevKey: string): string {
+  const registry = typeof CSS !== "undefined" ? CSS.highlights : undefined
+  if (!registry || typeof Highlight === "undefined") return prevKey
+  let last = -1
+  for (let i = 0; i < said.words.length && said.words[i][1] <= time; i++) {
+    if (said.ranges[i]) last = i
+  }
+  const speaking = last >= 0 && time < said.words[last][2]
+  const key = `${last}:${speaking}`
+  if (key === prevKey) return prevKey
+  const ahead = document.createRange()
+  ahead.selectNodeContents(said.root)
+  const reached = last >= 0 ? said.ranges[last] : null
+  if (reached) ahead.setStart(reached.endContainer, reached.endOffset)
+  registry.set("read-aloud-ahead", new Highlight(ahead))
+  if (speaking && reached) {
+    const now = new Highlight(reached)
+    now.priority = 1
+    registry.set("read-aloud", now)
+  } else registry.delete("read-aloud")
+  return key
 }
 
 function ReadAloud({ text, speed }: { text: string; speed: number }) {
@@ -495,50 +381,14 @@ function ReadAloud({ text, speed }: { text: string; speed: number }) {
   const button = useRef<HTMLButtonElement | null>(null)
   const spoken = useRef<{ words: SpokenWord[]; ranges: (Range | null)[]; root: Element } | null>(null)
   const shown = useRef("")
-  const clear = () => {
-    shown.current = ""
-    clearReadAloud()
-  }
+  const light = (time: number) => { if (spoken.current) shown.current = highlightSpokenWord(spoken.current, time, shown.current) }
   useEffect(() => () => { audio.current?.pause(); if (spoken.current) clearReadAloud() }, [])
-  // A speed changed in Settings applies to a clip that's already playing too.
   useEffect(() => { if (audio.current) audio.current.playbackRate = speed }, [speed])
-  // While she reads: the word being said is lit, and everything after it is greyed out, so the
-  // reply fills in as she moves through it. Paused keeps the marks, so you can see where she is.
-  const light = (time: number) => {
-    const registry = typeof CSS !== "undefined" ? CSS.highlights : undefined
-    const said = spoken.current
-    if (!registry || typeof Highlight === "undefined" || !said) return
-    let last = -1
-    for (let i = 0; i < said.words.length; i++) {
-      if (said.words[i][1] > time) break
-      if (said.ranges[i]) last = i
-    }
-    const speaking = last >= 0 && time < said.words[last][2]
-    const key = `${last}:${speaking}`
-    if (key === shown.current) return
-    shown.current = key
-    const ahead = document.createRange()
-    ahead.selectNodeContents(said.root)
-    const reached = last >= 0 ? said.ranges[last] : null
-    if (reached) ahead.setStart(reached.endContainer, reached.endOffset)
-    registry.set("read-aloud-ahead", new Highlight(ahead))
-    if (speaking && reached) {
-      const now = new Highlight(reached)
-      now.priority = 1
-      registry.set("read-aloud", now)
-    } else registry.delete("read-aloud")
-  }
+
   const click = async () => {
     if (state === "loading") return
-    if (audio.current) {
-      if (audio.current.paused) void audio.current.play()
-      else audio.current.pause()
-      return
-    }
-    setFailed("")
-    setState("loading")
-    // Phones only let audio start from a tap, and making the clip outlasts the tap. So the player
-    // starts here, on a moment of silence, and the same player then takes the clip.
+    if (audio.current) { if (audio.current.paused) void audio.current.play(); else audio.current.pause(); return }
+    setFailed(""); setState("loading")
     const player = new Audio("/silence.mp3")
     const unlocked = player.play().catch(() => undefined)
     try {
@@ -546,220 +396,123 @@ function ReadAloud({ text, speed }: { text: string; speed: number }) {
       await unlocked
       const reply = button.current?.closest(".is-assistant")?.querySelector("[data-find-text]")
       spoken.current = reply ? { words: made.words, ranges: wordRanges(reply, made.words), root: reply } : null
-      player.pause()
-      player.src = made.url
-      player.playbackRate = speed
-      // timeupdate fires a few times a second; a frame loop keeps the lit word on the beat.
+      player.pause(); player.src = made.url; player.playbackRate = speed
       let frame = 0
       const follow = () => { light(player.currentTime); frame = requestAnimationFrame(follow) }
       player.addEventListener("play", () => { setState("playing"); cancelAnimationFrame(frame); follow() })
       player.addEventListener("pause", () => { setState("paused"); cancelAnimationFrame(frame); light(player.currentTime) })
-      player.addEventListener("ended", () => { setState("paused"); clear() })
+      player.addEventListener("ended", () => { setState("paused"); shown.current = ""; clearReadAloud() })
       player.addEventListener("seeked", () => { if (player.paused && player.currentTime < player.duration) light(player.currentTime) })
       player.addEventListener("timeupdate", () => setAt(player.currentTime))
       player.addEventListener("loadedmetadata", () => setLength(player.duration))
       audio.current = player
       await player.play()
     } catch (e) {
-      audio.current = null
-      setState("idle")
-      setFailed(e instanceof Error ? e.message : String(e))
+      audio.current = null; setState("idle"); setFailed(e instanceof Error ? e.message : String(e))
     }
   }
   const label = state === "playing" ? "Pause" : state === "loading" ? "Making audio" : "Read aloud"
-  return <>
-    <button ref={button} type="button" className="copy-reply rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline focus-visible:outline-ring" aria-label={label} onClick={() => void click()}>
-      {state === "loading" ? <LoaderCircleIcon className="size-3.5 animate-spin" /> : state === "playing" ? <PauseIcon className="size-3.5" /> : <Volume2Icon className="size-3.5" />}
-    </button>
-    {length > 0 && (
-      <input
-        aria-label="Seek"
-        className="h-1 w-32 cursor-pointer accent-primary sm:w-48"
-        max={length}
-        min={0}
-        onChange={e => {
+  return (
+    <>
+      <button aria-label={label} className={ACTION_BTN} onClick={() => void click()} ref={button} type="button">
+        {state === "loading" ? <LoaderCircleIcon className="size-3.5 animate-spin" /> : state === "playing" ? <PauseIcon className="size-3.5" /> : <Volume2Icon className="size-3.5" />}
+      </button>
+      {length > 0 && (
+        <input aria-label="Seek" className="h-1 w-32 cursor-pointer accent-primary sm:w-48" max={length} min={0} step={0.1} type="range" value={at} onChange={e => {
           if (!audio.current) return
           audio.current.currentTime = Number(e.target.value)
           setAt(audio.current.currentTime)
-        }}
-        step={0.1}
-        type="range"
-        value={at}
-      />
-    )}
-    {failed && <span role="status" className="text-xs text-muted-foreground">{failed}</span>}
-  </>
+        }} />
+      )}
+      {failed && <span className="text-xs text-muted-foreground" role="status">{failed}</span>}
+    </>
+  )
 }
 
-function assistantCompactClasses(compact: boolean) {
-  return compact
-    ? { message: "gap-1", content: "w-full text-[13px]" }
-    : { message: undefined, content: "w-full" }
-}
-
-const Assistant = memo(function Assistant({
-  session,
-  text,
-  at,
-  reasoning,
-  label,
-  sender,
-  steered,
-  streaming,
-}: { session: string; text: string; at?: number; reasoning?: string; label?: string; sender?: Sender; steered?: boolean; streaming?: boolean }) {
+const Assistant = memo(function Assistant({ session, text, at, reasoning, label, sender, steered, streaming }: {
+  session: string; text: string; at?: number; reasoning?: string; label?: string; sender?: Sender; steered?: boolean; streaming?: boolean
+}) {
   const { body: raw, files } = useMemo(() => splitReply(text), [text])
-  // A shared secret's card sits where its SECRET: line was, between the text around it.
   const parts = useMemo(() => splitSecrets(raw, streaming).map((p): ReplyPart => (p.text === undefined ? p : { text: linkSessionRefs(p.text) })), [raw, streaming])
   const body = parts.length === 1 ? (parts[0].text ?? "") : raw
   const fileItems = useMemo(() => files.map(path => sessionFile(session, path)), [session, files])
   const copyable = useMemo(() => (streaming ? "" : copyReplyText(text)), [streaming, text])
   const voice = useVoice()
-  const canRead = voiceReady(voice)
-  const readSpeed = voice ? voice.speed : 1
   const stopScroll = useContext(StopScroll)
-  const cls = assistantCompactClasses(useContext(Compact))
+  const compact = useContext(Compact)
   return (
-    <Message className={cls.message} from="assistant">
-      <MessageContent className={cls.content} data-find-text>
+    <Message className={compact ? "gap-1" : undefined} from="assistant">
+      <MessageContent className={compact ? "w-full text-[13px]" : "w-full"} data-find-text>
         {label && <p className="text-muted-foreground text-xs">{label}</p>}
         {sender && <From sender={sender} steered={steered} />}
-        {/* Another thread's message: a pink rule down its side, however long it runs. */}
         <div className={sender ? "flex min-w-0 flex-col gap-2 border-primary border-l-2 pl-3.5" : "contents"}>
           {reasoning && <Reasoning isStreaming={streaming && !body} onToggle={stopScroll}>{reasoning}</Reasoning>}
-          {body &&
-            parts.map((part, i) =>
-              part.secret !== undefined ? (
-                <div data-find-ignore key={`${i}:${part.secret}`}><SharedSecret name={part.secret} /></div>
-              ) : (
-                <MessageResponse
-                  components={markdownComponents}
-                  isAnimating={streaming && i === parts.length - 1}
-                  key={i}
-                  linkSafety={LINK_SAFETY}
-                  mode={streaming ? "streaming" : "static"}
-                >
-                  {part.text}
-                </MessageResponse>
-              ),
-            )}
+          {body && parts.map((part, i) =>
+            part.secret !== undefined
+              ? <div data-find-ignore key={`s:${part.secret}:${i}`}><SharedSecret name={part.secret} /></div>
+              : <MessageResponse components={markdownComponents} isAnimating={streaming && i === parts.length - 1} key={`t:${i}`} linkSafety={LINK_SAFETY} mode={streaming ? "streaming" : "static"}>{part.text}</MessageResponse>,
+          )}
           <Files urls={fileItems} />
         </div>
       </MessageContent>
-      {(at !== undefined || (!streaming && copyable)) && <div className="flex min-h-6 items-center gap-2">
-        {at !== undefined && <Stamp at={at} />}
-        {!streaming && copyable && <CopyReply text={copyable} />}
-        {!streaming && copyable && canRead && <ReadAloud speed={readSpeed} text={copyable} />}
-      </div>}
+      {(at !== undefined || (!streaming && copyable)) && (
+        <div className="flex min-h-6 items-center gap-2">
+          {at !== undefined && <Stamp at={at} />}
+          {!streaming && copyable && <CopyReply text={copyable} />}
+          {!streaming && copyable && voiceReady(voice) && <ReadAloud speed={voice ? voice.speed : 1} text={copyable} />}
+        </div>
+      )}
     </Message>
   )
 })
 
-// Historical turns stay untouched while live streaming chunks arrive below them.
-const HistoryBlocks = memo(function HistoryBlocks({
-  session,
-  messages,
-  notes,
-  quiet,
-}: { session: string; messages: HistoryMessage[]; notes?: Note[]; quiet: boolean }) {
+const HistoryBlocks = memo(function HistoryBlocks({ session, messages, notes, quiet }: { session: string; messages: HistoryMessage[]; notes?: Note[]; quiet: boolean }) {
   const shown = useMemo(() => blocks(messages, notes, quiet), [messages, notes, quiet])
   return (
     <>
       {shown.map(b =>
-        b.kind === "user" ? (
-          <User at={b.at} images={b.images} key={b.key} session={session} steered={b.steered} text={b.text} />
-        ) : b.kind === "day" ? (
-          <Day at={b.at} key={b.key} />
-        ) : b.kind === "assistant" ? (
-          <Assistant at={b.at} key={b.key} label={b.label} reasoning={b.reasoning} sender={b.sender} session={session} steered={b.steered} text={b.text} />
-        ) : b.kind === "note" ? (
-          <CommandNote key={b.key} text={b.text} />
-        ) : b.kind === "system" ? (
-          <SystemNote at={b.at} key={b.key} text={b.text} />
-        ) : (
-          <Steps key={b.key} steps={b.steps} />
-        ),
+        b.kind === "user" ? <User at={b.at} images={b.images} key={b.key} session={session} steered={b.steered} text={b.text} />
+          : b.kind === "day" ? <Day at={b.at} key={b.key} />
+            : b.kind === "assistant" ? <Assistant at={b.at} key={b.key} label={b.label} reasoning={b.reasoning} sender={b.sender} session={session} steered={b.steered} text={b.text} />
+              : b.kind === "note" ? <CommandNote key={b.key} text={b.text} />
+                : b.kind === "system" ? <SystemNote at={b.at} key={b.key} text={b.text} />
+                  : <Steps key={b.key} steps={b.steps} />,
       )}
     </>
   )
 })
 
-const LiveTail = memo(function LiveTail({
-  session,
-  messages,
-  live,
-  running,
-  quiet,
-}: { session: string; messages: HistoryMessage[]; live: Live | null; running: boolean; quiet: boolean }) {
-  // A message the turn already saved is in the transcript; a chat reread mid-turn has both.
+const LiveTail = memo(function LiveTail({ session, messages, live, running, quiet }: { session: string; messages: HistoryMessage[]; live: Live | null; running: boolean; quiet: boolean }) {
   const saved = useMemo(() => {
     const turn = messages.slice(messages.findLastIndex(m => m.role === "user") + 1)
     return new Set(turn.filter(m => m.role === "assistant").map(m => m.text.trim()))
   }, [messages])
   const written = live?.messages.filter(m => m.text.trim() && !saved.has(m.text.trim())) ?? []
-  // Quiet: only text she's written since her last tool call, which may be the reply.
   const pending = quiet ? written.filter(m => (m.after ?? 0) >= (live?.tools.length ?? 0)).slice(-1) : written
   return (
     <>
-      {pending.map((m, i) => (
-        <Assistant key={m.id} session={session} streaming={running && i === pending.length - 1} text={m.text} />
-      ))}
+      {pending.map((m, i) => <Assistant key={m.id} session={session} streaming={running && i === pending.length - 1} text={m.text} />)}
       {!quiet && running && !pending.length && <Shimmer className="text-sm">working…</Shimmer>}
     </>
   )
 })
 
-const PendingTail = memo(function PendingTail({
-  session,
-  pending,
-  onRetry,
-}: {
-  session: string
-  pending?: HistoryMessage[]
-  onRetry?: (clientId: string) => void
-}) {
+const PendingTail = memo(function PendingTail({ session, pending, onRetry }: { session: string; pending?: HistoryMessage[]; onRetry?: (clientId: string) => void }) {
   if (!pending?.length) return null
   return (
     <>
       {pending.map((m, i) => {
         if (m.role !== "user") return null
         const id = m.client_id ?? String(m.row_id ?? i)
-        return (
-          <User
-            at={m.timestamp}
-            delivery={m.delivery}
-            images={m.images}
-            key={`pending:${id}`}
-            onRetry={m.delivery === "failed" && onRetry ? () => onRetry(id) : undefined}
-            session={session}
-            steered={m.steered}
-            text={m.text}
-          />
-        )
+        return <User at={m.timestamp} delivery={m.delivery} images={m.images} key={`pending:${id}`} onRetry={m.delivery === "failed" && onRetry ? () => onRetry(id) : undefined} session={session} steered={m.steered} text={m.text} />
       })}
     </>
   )
 })
 
-export const Transcript = memo(function Transcript({
-  session,
-  messages,
-  pending,
-  live,
-  running,
-  notes,
-  quiet = false,
-  compact = false,
-  onRetry,
-}: {
-  session: string
-  messages: HistoryMessage[]
-  pending?: HistoryMessage[]
-  live: Live | null
-  running: boolean
-  notes?: Note[]
-  quiet?: boolean
-  compact?: boolean
-  onRetry?: (clientId: string) => void
+export const Transcript = memo(function Transcript({ session, messages, pending, live, running, notes, quiet = false, compact = false, onRetry }: {
+  session: string; messages: HistoryMessage[]; pending?: HistoryMessage[]; live: Live | null; running: boolean
+  notes?: Note[]; quiet?: boolean; compact?: boolean; onRetry?: (clientId: string) => void
 }) {
   return (
     <Compact.Provider value={compact}>

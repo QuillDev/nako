@@ -1,26 +1,25 @@
 "use client";
 
+import { PaperclipIcon, XIcon } from "lucide-react";
 import { Button, HoverCard, HoverCardContent, HoverCardTrigger } from "nakomponents";
+import {
+  type ChangeEventHandler, type ClipboardEventHandler, type ComponentProps, createContext,
+  type FormEvent, type FormEventHandler, Fragment, type HTMLAttributes, type KeyboardEventHandler,
+  type PropsWithChildren, type ReactNode, useCallback, useContext, useEffect, useLayoutEffect,
+  useMemo, useRef, useState,
+} from "react";
 import { InputGroup, InputGroupTextarea } from "@/components/ui/input-group";
+import { attachmentDataUrl, validateAttachments, type AttachmentFile, type AttachmentLimits } from "@/lib/attachments";
 import { editDraft, remainingAttachments, submittedDraftIsCurrent, type Draft } from "@/lib/draft-state";
+import { id } from "@/lib/id";
 import { holdReload } from "@/lib/reload-state";
 import { cn } from "@/lib/utils";
-import { attachmentDataUrl, validateAttachments, type AttachmentFile, type AttachmentLimits } from "@/lib/attachments";
-import { PaperclipIcon, XIcon } from "lucide-react";
-import { id } from "@/lib/id";
-import {
-  type ChangeEventHandler, type ClipboardEventHandler,
-  type ComponentProps, createContext, type FormEvent, type FormEventHandler, Fragment,
-  type HTMLAttributes, type KeyboardEventHandler, type PropsWithChildren, type ReactNode,
-  useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState,
-} from "react";
 
-type FileUIPart = AttachmentFile;
 type AttachedFile = AttachmentFile & { id: string; file: File };
-type AttachmentsContext = ReturnType<typeof useAttachmentController>;
 type TextInputContext = { value: string; setInput: (value: string) => void; snapshot: () => Draft; clearSubmitted: (submitted: Draft) => boolean };
-type PromptInputControllerProps = { textInput: TextInputContext; attachments: AttachmentsContext };
+type PromptInputControllerProps = { textInput: TextInputContext; attachments: ReturnType<typeof useAttachmentController> };
 const PromptInputController = createContext<PromptInputControllerProps | null>(null);
+
 export const usePromptInputController = () => {
   const controller = useContext(PromptInputController);
   if (!controller) throw new Error("Wrap your component inside <PromptInputProvider>.");
@@ -36,25 +35,21 @@ function useAttachmentController() {
   const add = useCallback((incoming: File[] | FileList) => {
     const accepted = validateAttachments(Array.from(incoming), current.current.length, limits.current);
     if (!accepted.length) return;
-    const added = accepted.map(file => ({
-      id: id(), type: "file" as const, file, url: URL.createObjectURL(file),
-      mediaType: file.type, filename: file.name,
-    }));
-    current.current = [...current.current, ...added];
+    current.current = [
+      ...current.current,
+      ...accepted.map(file => ({ id: id(), type: "file" as const, file, url: URL.createObjectURL(file), mediaType: file.type, filename: file.name })),
+    ];
     setFiles(current.current);
   }, []);
-  const remove = useCallback((id: string) => {
-    const removed = current.current.find(file => file.id === id);
+  const remove = useCallback((fileId: string) => {
+    const removed = current.current.find(file => file.id === fileId);
     if (removed) URL.revokeObjectURL(removed.url);
-    current.current = remainingAttachments(current.current, [{ id }]);
+    current.current = remainingAttachments(current.current, [{ id: fileId }]);
     setFiles(current.current);
   }, []);
   const openFileDialog = useCallback(() => fileInputRef.current?.click(), []);
-  useEffect(() => () => {
-    for (const file of current.current) URL.revokeObjectURL(file.url);
-  }, []);
-  return useMemo(() => ({ files, add, remove, openFileDialog, fileInputRef, configure }),
-    [files, add, remove, openFileDialog, configure]);
+  useEffect(() => () => { for (const file of current.current) URL.revokeObjectURL(file.url); }, []);
+  return useMemo(() => ({ files, add, remove, openFileDialog, fileInputRef, configure }), [files, add, remove, openFileDialog, configure]);
 }
 
 export type PromptInputProviderProps = PropsWithChildren<{ initialInput?: string; onInputChange?: (value: string) => void }>;
@@ -75,99 +70,52 @@ export function PromptInputProvider({ initialInput = "", onInputChange, children
     return true;
   }, [setInput]);
   const attachments = useAttachmentController();
-  useLayoutEffect(() => attachments.files.length ? holdReload() : undefined, [attachments.files.length]);
+  useLayoutEffect(() => (attachments.files.length ? holdReload() : undefined), [attachments.files.length]);
   const controller = useMemo(() => ({ textInput: { value, setInput, snapshot, clearSubmitted }, attachments }), [value, setInput, snapshot, clearSubmitted, attachments]);
   return <PromptInputController.Provider value={controller}>{children}</PromptInputController.Provider>;
 }
 
-export type PromptInputAttachmentProps = HTMLAttributes<HTMLDivElement> & {
-  data: FileUIPart & { id: string };
-  className?: string;
-};
-
-export function PromptInputAttachment({
-  data,
-  className,
-  ...props
-}: PromptInputAttachmentProps) {
+export function PromptInputAttachment({ data, className, ...props }: HTMLAttributes<HTMLDivElement> & { data: AttachmentFile & { id: string } }) {
   const { attachments } = usePromptInputController();
-
   const filename = data.filename || "";
-
-  const mediaType =
-    data.mediaType?.startsWith("image/") && data.url ? "image" : "file";
-  const isImage = mediaType === "image";
-
-  const attachmentLabel = filename || (isImage ? "Image" : "Attachment");
+  const isImage = Boolean(data.mediaType?.startsWith("image/") && data.url);
+  const label = filename || (isImage ? "Image" : "Attachment");
 
   return (
-    <HoverCard openDelay={0} closeDelay={0}>
+    <HoverCard closeDelay={0} openDelay={0}>
       <HoverCardTrigger asChild>
         <div
-          className={cn(
-            "group relative flex h-8 cursor-pointer select-none items-center gap-1.5 rounded-md border border-border px-1.5 font-medium text-sm transition-all hover:bg-accent hover:text-accent-foreground dark:hover:bg-accent/50",
-            className
-          )}
-          key={data.id}
-          {...props}
+          className={cn("group relative flex h-8 cursor-pointer select-none items-center gap-1.5 rounded-md border border-border px-1.5 font-medium text-sm transition-all hover:bg-accent hover:text-accent-foreground dark:hover:bg-accent/50", className)}
+          key={data.id} {...props}
         >
           <div className="relative size-5 shrink-0">
             <div className="absolute inset-0 flex size-5 items-center justify-center overflow-hidden rounded bg-background transition-opacity group-hover:opacity-0">
-              {isImage ? (
-                <img
-                  alt={filename || "attachment"}
-                  className="size-5 object-cover"
-                  height={20}
-                  src={data.url}
-                  width={20}
-                />
-              ) : (
-                <div className="flex size-5 items-center justify-center text-muted-foreground">
-                  <PaperclipIcon className="size-3" />
-                </div>
-              )}
+              {isImage
+                ? <img alt={filename || "attachment"} className="size-5 object-cover" height={20} src={data.url} width={20} />
+                : <div className="flex size-5 items-center justify-center text-muted-foreground"><PaperclipIcon className="size-3" /></div>}
             </div>
             <Button
               aria-label="Remove attachment"
               className="absolute inset-0 size-5 cursor-pointer rounded p-0 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:opacity-100 [&>svg]:size-2.5"
-              onClick={(e) => {
-                e.stopPropagation();
-                attachments.remove(data.id);
-              }}
-              type="button"
-              variant="ghost"
+              onClick={e => { e.stopPropagation(); attachments.remove(data.id); }} type="button" variant="ghost"
             >
-              <XIcon />
-              <span className="sr-only">Remove</span>
+              <XIcon /><span className="sr-only">Remove</span>
             </Button>
           </div>
-
-          <span className="flex-1 truncate">{attachmentLabel}</span>
+          <span className="flex-1 truncate">{label}</span>
         </div>
       </HoverCardTrigger>
       <HoverCardContent align="start" className="w-auto p-2">
         <div className="w-auto space-y-3">
           {isImage && (
             <div className="flex max-h-96 w-96 max-w-[calc(100vw-2rem)] items-center justify-center overflow-hidden rounded-md border">
-              <img
-                alt={filename || "attachment preview"}
-                className="max-h-full max-w-full object-contain"
-                height={384}
-                src={data.url}
-                width={448}
-              />
+              <img alt={filename || "attachment preview"} className="max-h-full max-w-full object-contain" height={384} src={data.url} width={448} />
             </div>
           )}
           <div className="flex items-center gap-2.5">
             <div className="min-w-0 flex-1 space-y-1 px-0.5">
-              <h4 className="truncate font-semibold text-sm leading-none">
-                {filename || (isImage ? "Image" : "Attachment")}
-              </h4>
-              {data.mediaType && (
-                <p className="truncate font-mono text-muted-foreground text-xs">
-                  {data.mediaType}
-                </p>
-              )}
+              <h4 className="truncate font-semibold text-sm leading-none">{label}</h4>
+              {data.mediaType && <p className="truncate font-mono text-muted-foreground text-xs">{data.mediaType}</p>}
             </div>
           </div>
         </div>
@@ -176,32 +124,12 @@ export function PromptInputAttachment({
   );
 }
 
-export type PromptInputAttachmentsProps = Omit<
-  HTMLAttributes<HTMLDivElement>,
-  "children"
-> & {
-  children: (attachment: FileUIPart & { id: string }) => ReactNode;
-};
-
-export function PromptInputAttachments({
-  children,
-  className,
-  ...props
-}: PromptInputAttachmentsProps) {
+export function PromptInputAttachments({ children, className, ...props }: Omit<HTMLAttributes<HTMLDivElement>, "children"> & { children: (attachment: AttachmentFile & { id: string }) => ReactNode }) {
   const { attachments } = usePromptInputController();
-
-  if (!attachments.files.length) {
-    return null;
-  }
-
+  if (!attachments.files.length) return null;
   return (
-    <div
-      className={cn("flex flex-wrap items-center gap-2 p-3 w-full", className)}
-      {...props}
-    >
-      {attachments.files.map((file) => (
-        <Fragment key={file.id}>{children(file)}</Fragment>
-      ))}
+    <div className={cn("flex flex-wrap items-center gap-2 p-3 w-full", className)} {...props}>
+      {attachments.files.map(file => <Fragment key={file.id}>{children(file)}</Fragment>)}
     </div>
   );
 }
@@ -215,9 +143,7 @@ export type PromptInputProps = Omit<HTMLAttributes<HTMLFormElement>, "onSubmit" 
 export const PromptInput = ({ className, accept, multiple, maxFiles, maxFileSize, onError, onSubmit, children, ...props }: PromptInputProps) => {
   const { attachments: { files, add, remove, fileInputRef, configure }, textInput } = usePromptInputController();
   const submitting = useRef(false);
-  // Configure the shared controller before any picker, paste, drop or external add can run.
-  useLayoutEffect(() => configure({ accept, maxFiles, maxFileSize, onError }),
-    [configure, accept, maxFiles, maxFileSize, onError]);
+  useLayoutEffect(() => configure({ accept, maxFiles, maxFileSize, onError }), [configure, accept, maxFiles, maxFileSize, onError]);
 
   const handleChange: ChangeEventHandler<HTMLInputElement> = event => {
     if (event.currentTarget.files) add(event.currentTarget.files);
@@ -232,15 +158,12 @@ export const PromptInput = ({ className, accept, multiple, maxFiles, maxFileSize
     try {
       let converted: AttachmentFile[];
       try {
-        converted = await Promise.all(files.map(async ({ id: _id, file, ...item }) => ({
-          ...item, url: await attachmentDataUrl(file),
-        })));
+        converted = await Promise.all(files.map(async ({ id: _id, file, ...item }) => ({ ...item, url: await attachmentDataUrl(file) })));
       } catch (error) {
         onError?.({ code: "file_read", message: (error as Error).message });
         return;
       }
       const prefill = await onSubmit({ text: submitted.value, files: converted }, event);
-      // Remove only what was sent; edits and new attachments made while waiting survive.
       for (const file of files) remove(file.id);
       if (textInput.clearSubmitted(submitted) && prefill) textInput.setInput(prefill);
     } catch {
@@ -252,8 +175,7 @@ export const PromptInput = ({ className, accept, multiple, maxFiles, maxFileSize
   };
   return (
     <>
-      <input accept={accept} aria-label="Upload files" className="hidden" multiple={multiple}
-        onChange={handleChange} ref={fileInputRef} title="Upload files" type="file" />
+      <input accept={accept} aria-label="Upload files" className="hidden" multiple={multiple} onChange={handleChange} ref={fileInputRef} title="Upload files" type="file" />
       <form className={cn("w-full", className)} onSubmit={handleSubmit} {...props}>
         <InputGroup className="overflow-hidden">{children}</InputGroup>
       </form>
@@ -261,98 +183,39 @@ export const PromptInput = ({ className, accept, multiple, maxFiles, maxFileSize
   );
 };
 
-export type PromptInputTextareaProps = ComponentProps<
-  typeof InputGroupTextarea
->;
-
-export const PromptInputTextarea = ({
-  onChange,
-  className,
-  placeholder = "What would you like to know?",
-  ...props
-}: PromptInputTextareaProps) => {
+export const PromptInputTextarea = ({ onChange, className, placeholder = "What would you like to know?", ...props }: ComponentProps<typeof InputGroupTextarea>) => {
   const { attachments, textInput } = usePromptInputController();
   const [isComposing, setIsComposing] = useState(false);
 
-  const handleKeyDown: KeyboardEventHandler<HTMLTextAreaElement> = (e) => {
+  const handleKeyDown: KeyboardEventHandler<HTMLTextAreaElement> = e => {
     if (e.key === "Enter") {
-      if (isComposing || e.nativeEvent.isComposing) {
-        return;
-      }
-      if (e.shiftKey) {
-        return;
-      }
-      // Portal: on a touch keyboard Enter is a newline; the send button sends.
-      if (window.matchMedia("(pointer: coarse)").matches) {
-        return;
-      }
+      if (isComposing || e.nativeEvent.isComposing || e.shiftKey || window.matchMedia("(pointer: coarse)").matches) return;
       e.preventDefault();
-
-      // Check if the submit button is disabled before submitting
       const form = e.currentTarget.form;
-      const submitButton = form?.querySelector(
-        'button[type="submit"]'
-      ) as HTMLButtonElement | null;
-      if (submitButton?.disabled) {
-        return;
-      }
-
-      form?.requestSubmit();
-    }
-
-    // Remove last attachment when Backspace is pressed and textarea is empty
-    if (
-      e.key === "Backspace" &&
-      e.currentTarget.value === "" &&
-      attachments.files.length > 0
-    ) {
+      const submit = form?.querySelector('button[type="submit"]') as HTMLButtonElement | null;
+      if (!submit?.disabled) form?.requestSubmit();
+    } else if (e.key === "Backspace" && e.currentTarget.value === "" && attachments.files.length > 0) {
       e.preventDefault();
-      const lastAttachment = attachments.files.at(-1);
-      if (lastAttachment) {
-        attachments.remove(lastAttachment.id);
-      }
+      const last = attachments.files.at(-1);
+      if (last) attachments.remove(last.id);
     }
   };
 
-  const handlePaste: ClipboardEventHandler<HTMLTextAreaElement> = (event) => {
-    const items = event.clipboardData?.items;
-
-    if (!items) {
-      return;
-    }
-
-    const files: File[] = [];
-
-    for (const item of items) {
-      if (item.kind === "file") {
-        const file = item.getAsFile();
-        if (file) {
-          files.push(file);
-        }
-      }
-    }
-
-    if (files.length > 0) {
-      event.preventDefault();
-      attachments.add(files);
-    }
+  const handlePaste: ClipboardEventHandler<HTMLTextAreaElement> = event => {
+    const pasted = Array.from(event.clipboardData?.items ?? [])
+      .filter(item => item.kind === "file")
+      .map(item => item.getAsFile())
+      .filter((f): f is File => f !== null);
+    if (pasted.length) { event.preventDefault(); attachments.add(pasted); }
   };
 
   return (
     <InputGroupTextarea
-      className={cn("field-sizing-content max-h-48 min-h-16", className)}
-      name="message"
-      onCompositionEnd={() => setIsComposing(false)}
-      onCompositionStart={() => setIsComposing(true)}
-      onKeyDown={handleKeyDown}
-      onPaste={handlePaste}
-      placeholder={placeholder}
-      {...props}
+      className={cn("field-sizing-content max-h-48 min-h-16", className)} name="message"
+      onCompositionEnd={() => setIsComposing(false)} onCompositionStart={() => setIsComposing(true)}
+      onKeyDown={handleKeyDown} onPaste={handlePaste} placeholder={placeholder} {...props}
       value={textInput.value}
-      onChange={event => {
-        textInput.setInput(event.currentTarget.value);
-        onChange?.(event);
-      }}
+      onChange={event => { textInput.setInput(event.currentTarget.value); onChange?.(event); }}
     />
   );
 };

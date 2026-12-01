@@ -409,7 +409,7 @@ const User = memo(function User({
 function Mentions({ text }: { text: string }) {
   const parts: ReactNode[] = []
   let last = 0
-  const found = [...text.matchAll(MENTION), ...text.matchAll(PR_URL)].sort((a, b) => a.index - b.index)
+  const found = [...text.matchAll(MENTION), ...text.matchAll(PR_URL)].toSorted((a, b) => a.index - b.index)
   for (const m of found) {
     if (m.index < last) continue
     parts.push(text.slice(last, m.index))
@@ -492,7 +492,13 @@ function ReadAloud({ text, speed }: { text: string; speed: number }) {
     shown.current = ""
     clearReadAloud()
   }
-  useEffect(() => () => { audio.current?.pause(); if (spoken.current) clearReadAloud() }, [])
+  // Ends the player's listeners and frame loop on unmount.
+  const mounted = useRef<AbortController | null>(null)
+  useEffect(() => {
+    const life = new AbortController()
+    mounted.current = life
+    return () => { life.abort(); audio.current?.pause(); if (spoken.current) clearReadAloud() }
+  }, [])
   // A speed changed in Settings applies to a clip that's already playing too.
   useEffect(() => { if (audio.current) audio.current.playbackRate = speed }, [speed])
   // While she reads: the word being said is lit, and everything after it is greyed out, so the
@@ -537,6 +543,8 @@ function ReadAloud({ text, speed }: { text: string; speed: number }) {
     try {
       const made = await speak(text)
       await unlocked
+      const signal = mounted.current?.signal
+      if (!signal || signal.aborted) return
       const reply = button.current?.closest(".is-assistant")?.querySelector("[data-find-text]")
       spoken.current = reply ? { words: made.words, ranges: wordRanges(reply, made.words), root: reply } : null
       player.pause()
@@ -544,13 +552,13 @@ function ReadAloud({ text, speed }: { text: string; speed: number }) {
       player.playbackRate = speed
       // timeupdate fires a few times a second; a frame loop keeps the lit word on the beat.
       let frame = 0
-      const follow = () => { light(player.currentTime); frame = requestAnimationFrame(follow) }
-      player.addEventListener("play", () => { setState("playing"); cancelAnimationFrame(frame); follow() })
-      player.addEventListener("pause", () => { setState("paused"); cancelAnimationFrame(frame); light(player.currentTime) })
-      player.addEventListener("ended", () => { setState("paused"); clear() })
-      player.addEventListener("seeked", () => { if (player.paused && player.currentTime < player.duration) light(player.currentTime) })
-      player.addEventListener("timeupdate", () => setAt(player.currentTime))
-      player.addEventListener("loadedmetadata", () => setLength(player.duration))
+      const follow = () => { if (signal.aborted) return; light(player.currentTime); frame = requestAnimationFrame(follow) }
+      player.addEventListener("play", () => { setState("playing"); cancelAnimationFrame(frame); follow() }, { signal })
+      player.addEventListener("pause", () => { setState("paused"); cancelAnimationFrame(frame); light(player.currentTime) }, { signal })
+      player.addEventListener("ended", () => { setState("paused"); clear() }, { signal })
+      player.addEventListener("seeked", () => { if (player.paused && player.currentTime < player.duration) light(player.currentTime) }, { signal })
+      player.addEventListener("timeupdate", () => setAt(player.currentTime), { signal })
+      player.addEventListener("loadedmetadata", () => setLength(player.duration), { signal })
       audio.current = player
       await player.play()
     } catch (e) {

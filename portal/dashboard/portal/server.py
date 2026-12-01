@@ -233,10 +233,10 @@ class Portal(AuthRoutes, LocalAPI):
             ("/api/gateway/restart", self.gateway_restart),
             ("/api/signoff", self.sign_off),
             ("/api/voice", self.voice_settings),
-            ("/api/voice/providers/{provider}/options", self.voice_options),
+            ("/api/voice/providers/{provider}/options", self._async_json(lambda r: self.voice.options(r.match_info["provider"], self._voice_secret))),
             ("/api/voice/clips/{clip}", self.voice_clip),
-            ("/api/profile", self.profile),
-            ("/api/backend", self.backend),
+            ("/api/profile", self._async_json(lambda _: self.hub.backend.profiles())),
+            ("/api/backend", self._json_get(lambda _: self._backends().backend_state())),
             ("/api/model/options", self.model_options),
             ("/api/model", self.model),
             ("/api/errors", self.agent_errors),
@@ -250,21 +250,21 @@ class Portal(AuthRoutes, LocalAPI):
             ("/api/machine-load", self.read_machine_load),
             ("/api/release", self.release),
             ("/api/sessions", self.sessions),
-            ("/api/search", self.search),
+            ("/api/search", self._async_json(lambda r: self.hub.search_sessions(r.query.get("q", "")))),
             ("/api/sessions/{session}", self.open),
             ("/api/outside", self.outside),
             ("/api/sessions/{session}/model", self.session_model),
-            ("/api/sessions/{session}/processes", self.processes),
+            ("/api/sessions/{session}/processes", self._session_route("processes")),
             ("/api/sessions/{session}/processes/{process}/log", self.process_log),
-            ("/api/commands", self.commands),
-            ("/api/secrets", self.secrets),
+            ("/api/commands", self._async_json(lambda _: self._call_hub("commands"))),
+            ("/api/secrets", self._settings_route("secrets", not_found="The agent-secrets plugin isn't installed")),
             ("/api/secrets/{name}", self.secret),
             ("/api/providers", self._settings_route("providers")),
             ("/api/providers/{slug}/signin/{session}", self._signin_poll("provider_signin", "slug", "session", "approved")),
             ("/api/providers/{slug}/accounts/signin/{attempt}", self._signin_poll("account_signin", "slug", "attempt", "done")),
-            ("/api/mcp", self.mcp_servers),
+            ("/api/mcp", self._settings_route("mcp_servers", not_found="This Hermes can't run MCP servers")),
             ("/api/mcp/catalog", self._settings_route("mcp_catalog")),
-            ("/api/mcp/signin/{flow}", self.mcp_signin),
+            ("/api/mcp/signin/{flow}", self._settings_route("mcp_signin", "flow", changed="mcp_changed", when="approved")),
             ("/api/file", self.file),
             ("/api/inbox", self._json_get(lambda _: self.store.inbox())),
             ("/api/mesh", self.machines),
@@ -298,23 +298,23 @@ class Portal(AuthRoutes, LocalAPI):
             ("/api/sessions/{session}/model", self.set_session_model),
             ("/api/sessions/{session}/messages", self.send),
             ("/api/sessions/{session}/stop", self.stop),
-            ("/api/sessions/{session}/command", self.command),
-            ("/api/sessions/{session}/archive", self.archive),
-            ("/api/sessions/{session}/pin", self.pin),
+            ("/api/sessions/{session}/command", self._session_route("command", body=lambda b: (str(b.get("text") or ""),))),
+            ("/api/sessions/{session}/archive", self._session_route("archive", body=lambda b: (bool(b.get("archived", True)),))),
+            ("/api/sessions/{session}/pin", self._session_route("pin", body=lambda b: (bool(b.get("pinned", True)),), ok=True)),
             ("/api/sessions/{session}/title", self.title),
             ("/api/requests/{request}", self.answer),
             ("/api/secrets/{name}", self.set_secret),
             ("/api/secrets/{name}/remove", self.remove_secret),
-            ("/api/providers/{slug}/key", self.set_provider_key),
+            ("/api/providers/{slug}/key", self._settings_route("set_provider_key", "slug", body=lambda b: (b.get("value"),), changed="providers_changed", ok=True)),
             ("/api/providers/{slug}/remove", self._settings_route("remove_provider_key", "slug", changed="providers_changed", ok=True)),
             ("/api/providers/{slug}/signin", self.start_provider_signin),
             ("/api/providers/{slug}/accounts/signin", self.start_account_signin),
             ("/api/providers/{slug}/accounts/signin/{attempt}/code", self.finish_account_signin),
             ("/api/providers/{slug}/accounts/signin/{attempt}/cancel", self._settings_route("cancel_account_signin", "slug", "attempt", ok=True)),
             ("/api/providers/{slug}/accounts/{account}/remove", self._settings_route("remove_account", "slug", "account", changed="providers_changed", ok=True)),
-            ("/api/mcp/catalog/{name}/install", self.mcp_install),
+            ("/api/mcp/catalog/{name}/install", self._settings_route("mcp_install", "name", body=lambda b: (b.get("env") if isinstance(b.get("env"), dict) else {},), changed="mcp_changed")),
             ("/api/mcp/servers", self.mcp_add),
-            ("/api/mcp/servers/{name}/enabled", self.mcp_set_enabled),
+            ("/api/mcp/servers/{name}/enabled", self._settings_route("mcp_set_enabled", "name", body=lambda b: (bool(b.get("enabled")),), changed="mcp_changed", ok=True)),
             ("/api/mcp/servers/{name}/remove", self._settings_route("mcp_remove", "name", changed="mcp_changed", ok=True)),
             ("/api/mcp/servers/{name}/test", self._settings_route("mcp_test", "name")),
             ("/api/mcp/servers/{name}/tools", self.mcp_set_tools),
@@ -322,7 +322,7 @@ class Portal(AuthRoutes, LocalAPI):
             ("/api/mcp/signin/{flow}/cancel", self._settings_route("mcp_cancel_signin", "flow", changed="mcp_changed", ok=True)),
             ("/api/mesh/machines", self.add_machine),
             ("/api/mesh/plugin-source", self._json_post(lambda b: self._mesh().set_source(b.get("source")))),
-            ("/api/mesh/machines/{machine}/remove", self.remove_machine),
+            ("/api/mesh/machines/{machine}/remove", self._async_json(lambda r: self._mesh().remove(r.match_info["machine"]))),
             ("/api/push/subscribe", self.push_subscribe),
         ):
             app.router.add_post(path, self._auth(handler))
@@ -361,6 +361,25 @@ class Portal(AuthRoutes, LocalAPI):
     def _json_post(fn):
         async def handle(request):
             return web.json_response(fn(await request.json()))
+
+        return handle
+
+    @staticmethod
+    def _async_json(fn):
+        async def handle(request):
+            return web.json_response(await fn(request))
+
+        return handle
+
+    async def _call_hub(self, method, *args):
+        return await getattr(await self._hub(), method)(*args)
+
+    def _session_route(self, method, *, body=None, ok=False):
+        async def handle(request):
+            hub, session = await self._target(self._session(request))
+            args = body(await request.json()) if body is not None else ()
+            result = await getattr(hub, method)(session, *args)
+            return web.json_response({"ok": True} if ok else result)
 
         return handle
 
@@ -630,9 +649,6 @@ class Portal(AuthRoutes, LocalAPI):
             row["has_key"] = None if stored is None else row["secret"] in stored
         return web.json_response({**settings, "kinds": kinds})
 
-    async def voice_options(self, request):
-        return web.json_response(await self.voice.options(request.match_info["provider"], self._voice_secret))
-
     async def speak(self, request):
         """Read a reply in the active voice; answers the clip's id and when each word is said."""
         clip, words = await self.voice.speak(str((await request.json()).get("text") or ""), self._voice_secret)
@@ -646,10 +662,6 @@ class Portal(AuthRoutes, LocalAPI):
         return web.FileResponse(
             path, headers={"Content-Type": "audio/mpeg", "Cache-Control": "private, max-age=31536000, immutable"}
         )
-
-    async def profile(self, request):
-        """The Hermes profile the portal shows, and the ones it could."""
-        return web.json_response(await self.hub.backend.profiles())
 
     async def set_profile(self, request):
         """Show another profile: every chat, history and new thread is that profile's from now on."""
@@ -668,10 +680,6 @@ class Portal(AuthRoutes, LocalAPI):
         if not hasattr(self.hub.backend, "backend_state"):
             raise _not_found("this portal has one backend")
         return self.hub.backend
-
-    async def backend(self, request):
-        """The agent the portal talks to now, and every agent that could be connected."""
-        return web.json_response(self._backends().backend_state())
 
     async def set_backend(self, request):
         """Talk to another connected agent from now on; every app reloads its chats."""
@@ -770,9 +778,6 @@ class Portal(AuthRoutes, LocalAPI):
         return web.json_response(await hub.set_session_model(session, await request.json()))
 
 
-    async def search(self, request):
-        return web.json_response(await self.hub.search_sessions(request.query.get("q", "")))
-
     async def _grouped_status(self, rows, member):
         grouped_chats = {row.get("chat") for row in rows if row.get("chat") in member}
         if not grouped_chats:
@@ -855,14 +860,6 @@ class Portal(AuthRoutes, LocalAPI):
             return web.json_response(await hub.send(session, text, files, None, client_id))
         return web.json_response(await hub.send(session, text, files))
 
-    async def commands(self, request):
-        hub = await self._hub()
-        return web.json_response(await hub.commands())
-
-    async def processes(self, request):
-        hub, session = await self._target(self._session(request))
-        return web.json_response(await hub.processes(session))
-
     async def process_log(self, request):
         hub, session = await self._target(self._session(request))
         proc = request.match_info["process"]
@@ -873,25 +870,9 @@ class Portal(AuthRoutes, LocalAPI):
             raise web.HTTPNotFound()
         return web.json_response(log)
 
-    async def command(self, request):
-        hub, session = await self._target(self._session(request))
-        body = await request.json()
-        return web.json_response(await hub.command(session, str(body.get("text") or "")))
-
     async def stop(self, request):
         hub, session = await self._target(self._session(request))
         return web.json_response(await hub.interrupt(session))
-
-    async def archive(self, request):
-        hub, session = await self._target(self._session(request))
-        body = await request.json()
-        return web.json_response(await hub.archive(session, bool(body.get("archived", True))))
-
-    async def pin(self, request):
-        hub, session = await self._target(self._session(request))
-        body = await request.json()
-        await hub.pin(session, bool(body.get("pinned", True)))
-        return web.json_response({"ok": True})
 
     async def title(self, request):
         hub, session = await self._target(self._session(request))
@@ -1213,13 +1194,6 @@ class Portal(AuthRoutes, LocalAPI):
             raise _not_found("The agent-secrets plugin isn't installed")
         return hub
 
-    async def secrets(self, request):
-        """The stored secrets' names, notes and dates; values only come one at a time."""
-        listed = await (await self._hub()).backend.secrets()
-        if listed is None:
-            raise _not_found("The agent-secrets plugin isn't installed")
-        return web.json_response(listed)
-
     async def secret(self, request):
         hub = await self._secrets()
         name = request.match_info["name"]
@@ -1238,12 +1212,16 @@ class Portal(AuthRoutes, LocalAPI):
         hub = await self._secrets()
         return web.json_response({"removed": await hub.settings_call("remove_secret", request.match_info["name"], changed=hub.secrets_changed)})
 
-    def _settings_route(self, method, *path_keys, changed=None, ok=False):
-        """An authenticated gateway call with path arguments and no request body."""
+    def _settings_route(self, method, *path_keys, changed=None, when=None, body=None, ok=False, not_found=None):
+        """An authenticated gateway call with path/body arguments."""
         async def handle(request):
             hub = await self._hub()
             args = [request.match_info[key] for key in path_keys]
-            result = await hub.settings_call(method, *args, changed=getattr(hub, changed) if changed else None)
+            if body is not None:
+                args.extend(body(await request.json()))
+            result = await hub.settings_call(method, *args, changed=getattr(hub, changed) if changed else None, when=when)
+            if not_found and result is None:
+                raise _not_found(not_found)
             return web.json_response({"ok": True} if ok else result)
 
         return handle
@@ -1270,11 +1248,6 @@ class Portal(AuthRoutes, LocalAPI):
                 return web.json_response({"error": str(error)}, status=404)
 
         return handle
-
-    async def set_provider_key(self, request):
-        hub = await self._hub()
-        await hub.settings_call("set_provider_key", request.match_info["slug"], (await request.json()).get("value"), changed=hub.providers_changed)
-        return web.json_response({"ok": True})
 
     async def start_provider_signin(self, request):
         hub = await self._hub()
@@ -1305,30 +1278,15 @@ class Portal(AuthRoutes, LocalAPI):
 
     # MCP servers: the list `hermes mcp` keeps for the shown profile, read and changed here.
 
-    async def mcp_servers(self, request):
-        listed = await (await self._hub()).backend.mcp_servers()
-        if listed is None:
-            raise _not_found("This Hermes can't run MCP servers")
-        return web.json_response(listed)
-
     async def _mcp_change(self, method, *args):
         hub = await self._hub()
         return await hub.settings_call(method, *args, changed=hub.mcp_changed)
-
-    async def mcp_install(self, request):
-        body = await request.json()
-        env = body.get("env") if isinstance(body.get("env"), dict) else {}
-        return web.json_response(await self._mcp_change("mcp_install", request.match_info["name"], env))
 
     async def mcp_add(self, request):
         body = await request.json()
         if not isinstance(body, dict):
             raise ValueError("bad server")  # noqa: TRY004 - The request guard maps validation ValueError to HTTP 400.
         return web.json_response(await self._mcp_change("mcp_add", body))
-
-    async def mcp_set_enabled(self, request):
-        await self._mcp_change("mcp_set_enabled", request.match_info["name"], bool((await request.json()).get("enabled")))
-        return web.json_response({"ok": True})
 
     async def mcp_set_tools(self, request):
         body = await request.json()
@@ -1342,10 +1300,6 @@ class Portal(AuthRoutes, LocalAPI):
         """Begin a server's browser sign-in; the provider comes back to `mcp_oauth_callback`."""
         name = request.match_info["name"]
         return web.json_response(await self._mcp_change("mcp_start_signin", name, f"{self.origin}/api/mcp/oauth/callback/{quote(name, safe='')}"))
-
-    async def mcp_signin(self, request):
-        hub = await self._hub()
-        return web.json_response(await hub.settings_call("mcp_signin", request.match_info["flow"], changed=hub.mcp_changed, when="approved"))
 
     async def mcp_oauth_callback(self, request):
         """Where a server's sign-in page sends the browser back. It arrives from another site, so
@@ -1469,9 +1423,6 @@ class Portal(AuthRoutes, LocalAPI):
         if name in {m["name"] for m in self._mesh().machines()}:
             raise ValueError(f"There's already a machine called {name}")
         return web.json_response(self._mesh().add(name))
-
-    async def remove_machine(self, request):
-        return web.json_response(await self._mesh().remove(request.match_info["machine"]))
 
     async def push_subscribe(self, request):
         body = await request.json()

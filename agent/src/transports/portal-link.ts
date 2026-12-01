@@ -155,6 +155,11 @@ function unsupported(what: string): () => never {
   };
 }
 
+function need<T>(fn: T | undefined, what: string): T {
+  if (!fn) throw new ValueError(`${what} isn't available here`);
+  return fn;
+}
+
 /** Dials the portal server, answers its backend calls, and tells its hub what portal threads do. */
 export class PortalLink {
   readonly runtime: NakoRuntime;
@@ -645,21 +650,13 @@ export class PortalLink {
       secrets: () => rt.vault().list(),
       secret: (name: string) => refusing(() => rt.vault().get(String(name))),
       set_secret: (name: string, value: string, note?: string | null) =>
-        refusing(() => {
-          rt.vault().put(String(name), String(value ?? ""), { note: note ?? undefined, origin: "you" });
-        }),
+        refusing(() => { rt.vault().put(String(name), String(value ?? ""), { note: note ?? undefined, origin: "you" }); }),
       remove_secret: (name: string) => refusing(() => rt.vault().remove(String(name))),
       providers: () => rt.facade.providers(rt.profile),
       set_provider_key: (slug: string, value: string) =>
-        refusing(() => {
-          if (!rt.facade.setProviderKey) throw new ValueError("Saving provider keys isn't available here");
-          return rt.facade.setProviderKey(rt.profile, String(slug), String(value ?? ""));
-        }),
+        refusing(() => need(rt.facade.setProviderKey, "Saving provider keys").call(rt.facade, rt.profile, String(slug), String(value ?? ""))),
       remove_provider_key: (slug: string) =>
-        refusing(() => {
-          if (!rt.facade.removeProviderKey) throw new ValueError("Removing provider keys isn't available here");
-          return rt.facade.removeProviderKey(rt.profile, String(slug));
-        }),
+        refusing(() => need(rt.facade.removeProviderKey, "Removing provider keys").call(rt.facade, rt.profile, String(slug))),
       start_provider_signin: (slug: string) => refusing(async () => {
         if (slug !== "openai-codex") throw new ValueError("Open the provider's account panel to sign in");
         const prompt = await signIns().start(rt.profileHome(rt.profile), slug);
@@ -680,61 +677,25 @@ export class PortalLink {
       mcp_servers: () => rt.facade.mcpServers(rt.profile),
       mcp_catalog: () => [],
       mcp_install: unsupported("Installing MCP servers"),
-      mcp_add: (body: unknown) =>
-        refusing(() => {
-          if (!rt.facade.mcpAdd) throw new ValueError("Adding MCP servers isn't available here");
-          return rt.facade.mcpAdd(rt.profile, body);
-        }),
+      mcp_add: (body: unknown) => refusing(() => need(rt.facade.mcpAdd, "Adding MCP servers").call(rt.facade, rt.profile, body)),
       mcp_set_enabled: (name: string, enabled: boolean) =>
-        refusing(() => {
-          if (!rt.facade.mcpSetEnabled) throw new ValueError("Turning MCP servers on and off isn't available here");
-          return rt.facade.mcpSetEnabled(rt.profile, String(name), Boolean(enabled));
-        }),
-      mcp_remove: (name: string) =>
-        refusing(() => {
-          if (!rt.facade.mcpRemove) throw new ValueError("Removing MCP servers isn't available here");
-          return rt.facade.mcpRemove(rt.profile, String(name));
-        }),
-      mcp_test: (name: string) =>
-        refusing(() => {
-          if (!rt.facade.mcpTest) throw new ValueError("Testing MCP servers isn't available here");
-          return rt.facade.mcpTest(rt.profile, String(name));
-        }),
+        refusing(() => need(rt.facade.mcpSetEnabled, "Turning MCP servers on and off").call(rt.facade, rt.profile, String(name), Boolean(enabled))),
+      mcp_remove: (name: string) => refusing(() => need(rt.facade.mcpRemove, "Removing MCP servers").call(rt.facade, rt.profile, String(name))),
+      mcp_test: (name: string) => refusing(() => need(rt.facade.mcpTest, "Testing MCP servers").call(rt.facade, rt.profile, String(name))),
       mcp_set_tools: (name: string, tools: string[], on: string[]) =>
-        refusing(() => {
-          if (!rt.facade.mcpSetTools) throw new ValueError("Choosing MCP tools isn't available here");
-          return rt.facade.mcpSetTools(rt.profile, String(name), Array.isArray(tools) ? tools.map(String) : [], Array.isArray(on) ? on.map(String) : []);
-        }),
+        refusing(() => need(rt.facade.mcpSetTools, "Choosing MCP tools").call(
+          rt.facade, rt.profile, String(name), Array.isArray(tools) ? tools.map(String) : [], Array.isArray(on) ? on.map(String) : [],
+        )),
       mcp_start_signin: (name: string, redirectUri: string) =>
-        refusing(() => {
-          if (!rt.facade.mcpStartSignin) throw new ValueError("MCP sign-in isn't available here");
-          return rt.facade.mcpStartSignin(rt.profile, String(name), String(redirectUri));
-        }),
-      mcp_signin: (flow: string) =>
-        refusing(() => {
-          if (!rt.facade.mcpSignin) throw new ValueError("MCP sign-in isn't available here");
-          return rt.facade.mcpSignin(String(flow));
-        }),
-      mcp_cancel_signin: (flow: string) =>
-        refusing(() => {
-          if (!rt.facade.mcpCancelSignin) throw new ValueError("MCP sign-in isn't available here");
-          rt.facade.mcpCancelSignin(String(flow));
-        }),
+        refusing(() => need(rt.facade.mcpStartSignin, "MCP sign-in").call(rt.facade, rt.profile, String(name), String(redirectUri))),
+      mcp_signin: (flow: string) => refusing(() => need(rt.facade.mcpSignin, "MCP sign-in").call(rt.facade, String(flow))),
+      mcp_cancel_signin: (flow: string) => refusing(() => { need(rt.facade.mcpCancelSignin, "MCP sign-in").call(rt.facade, String(flow)); }),
       mcp_oauth_callback: (name: string, code: unknown, state: unknown, error: unknown, iss: unknown) =>
-        refusing(() => {
-          if (!rt.facade.mcpOauthCallback) return "expired";
-          return rt.facade.mcpOauthCallback(String(name), queryValue(code), queryValue(state), queryValue(error), queryValue(iss));
-        }),
+        refusing(() => rt.facade.mcpOauthCallback?.(String(name), queryValue(code), queryValue(state), queryValue(error), queryValue(iss)) ?? "expired"),
       model_options: (provider: string, model: string) =>
-        refusing(() => {
-          if (!rt.facade.modelOptions) throw new ValueError("Model options aren't available here");
-          return rt.facade.modelOptions(rt.profile, String(provider), String(model));
-        }),
+        refusing(() => need(rt.facade.modelOptions, "Model options").call(rt.facade, rt.profile, String(provider), String(model))),
       set_model_options: (body: unknown) =>
-        refusing(() => {
-          if (!rt.facade.setModelOptions) throw new ValueError("Model options aren't available here");
-          return rt.facade.setModelOptions(rt.profile, body);
-        }),
+        refusing(() => need(rt.facade.setModelOptions, "Model options").call(rt.facade, rt.profile, body)),
       session_model: (session: string) => rt.facade.sessionModel(rt.profile, String(session)),
     };
   }

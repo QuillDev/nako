@@ -1225,27 +1225,27 @@ class HermesBackend(_providers.ProviderBackend, _mcp.MCPBackend):
             session_chat=self.chat_of, source=lambda chat: _source(chat, profile),
             active=getattr(self.adapter, "_active_sessions", {}))
 
-    def model(self):
-        if sys.modules.get("model_controls") is None:
+    def _optional_model_client(self, method=None, profile=None):
+        api = sys.modules.get("model_controls")
+        if api is None or (method and not hasattr(api.Client, method)):
             return None
-        return self._model_client().model()
+        return self._model_client(profile)
+
+    def model(self):
+        client = self._optional_model_client()
+        return None if client is None else client.model()
 
     def usage(self):
         """Plan limits by provider and account; None when model-controls can't report them."""
-        api = sys.modules.get("model_controls")
-        if api is None or not hasattr(api.Client, "usage"):
-            return None
-        return self._model_client().usage()
+        client = self._optional_model_client("usage")
+        return None if client is None else client.usage()
 
     def use_reset(self, provider, account="", force=False, grant=""):
         """Redeem a banked usage reset through model-controls; None when unsupported."""
-        api = sys.modules.get("model_controls")
-        if api is None or not hasattr(api.Client, "use_reset"):
+        client = self._optional_model_client("use_reset")
+        if client is None:
             return None
-        client = self._model_client()
-        if grant:
-            return client.use_reset(provider, account=account, force=force, grant=grant)
-        return client.use_reset(provider, account=account, force=force)
+        return client.use_reset(provider, account=account, force=force, **({"grant": grant} if grant else {}))
 
     def model_options(self, provider, model):
         from hermes_cli.config import get_compatible_custom_providers, load_config
@@ -1269,14 +1269,13 @@ class HermesBackend(_providers.ProviderBackend, _mcp.MCPBackend):
         return self._model_client().set_model_options(body)
 
     def restore_model_options(self, source):
-        api = sys.modules.get("model_controls")
-        if api is not None:
-            self._model_client(source.profile).restore_model_options(source)
+        client = self._optional_model_client(profile=source.profile)
+        if client is not None:
+            client.restore_model_options(source)
 
     def session_model(self, session):
-        if sys.modules.get("model_controls") is None:
-            return None
-        return self._model_client().session_model(session)
+        client = self._optional_model_client()
+        return None if client is None else client.session_model(session)
 
     async def set_session_model(self, session, body):
         return await self._model_client().set_session_model(session, body)
@@ -1412,14 +1411,6 @@ async def _forward_inbox(store, adapter):
             await asyncio.to_thread(store.set_meta, "inbox_pushed", last)
 
 
-def _check():
-    return True
-
-
-def _validate(config):
-    return True
-
-
 def _env_enablement():
     return {"home_channel": {"chat_id": HOME_CHANNEL, "name": CHAT_TITLE}}
 
@@ -1502,20 +1493,15 @@ def _forward_tool(state):
         if link is None or loop is None or link.peer is None or not session_id:
             return
         ended = "failed" if status == "error" else "done"
-        payload = (session_id, str(tool_call_id or ""), tool_name, _tool_context(tool_name, args), state or ended)
         # The hub keeps only calls in a portal turn it shows as running.
-        loop.call_soon_threadsafe(link.tell, "tool", *payload)
-        return
+        loop.call_soon_threadsafe(link.tell, "tool", session_id, str(tool_call_id or ""), tool_name, _tool_context(tool_name, args), state or ended)
 
     return hook
 
 
 def _secrets_changed():
-    """agent-secrets stored or deleted one in this process (an agent sharing, a request answered):
-    the app's Settings and shared cards reread their list."""
-    link, loop = _LIVE_TOOLS.get("link"), _LIVE_TOOLS.get("loop")
-    if link is not None and loop is not None and link.peer is not None:
-        loop.call_soon_threadsafe(link.tell, "secrets_changed")
+    """agent-secrets stored or deleted one in this process: Settings and shared cards reread their list."""
+    _hub_tell("secrets_changed")
 
 
 def _mesh_tools():
@@ -1601,8 +1587,8 @@ def register(ctx):
         name="portal",
         label="Nako",
         adapter_factory=_adapter,
-        check_fn=_check,
-        validate_config=_validate,
+        check_fn=lambda: True,
+        validate_config=lambda _config: True,
         env_enablement_fn=_env_enablement,
         standalone_sender_fn=_standalone_send,
         parse_target_ref_fn=_parse_target,

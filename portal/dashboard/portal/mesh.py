@@ -36,6 +36,7 @@ from .hub import FROM_THREAD
 from .link import HEARTBEAT, MAX_FRAME, Peer, decode_files, encode_files
 from .media import media_paths, shown_files
 from .mesh_setup import powershell_script, shell_script
+from .store import _hash as _digest
 
 log = logging.getLogger("hermes.portal")
 
@@ -121,10 +122,6 @@ def _rewrite(value, machine):
 # Tokens
 
 
-def _digest(token):
-    return hashlib.sha256(token.encode()).hexdigest()
-
-
 def load_nodes(data):
     path = Path(data) / NODES_FILE
     try:
@@ -132,6 +129,10 @@ def load_nodes(data):
     except (OSError, ValueError):
         return {}
     return nodes if isinstance(nodes, dict) else {}
+
+
+def _save_nodes(data, nodes):
+    _write_private(Path(data) / NODES_FILE, json.dumps(nodes, indent=2) + "\n")
 
 
 def add_node(data, name):
@@ -143,12 +144,8 @@ def add_node(data, name):
     nodes = load_nodes(data)
     token = secrets.token_urlsafe(32)
     nodes[name] = {"token_sha256": _digest(token), "added": int(time.time())}
-    _write_private(data / NODES_FILE, json.dumps(nodes, indent=2) + "\n")
+    _save_nodes(data, nodes)
     return token
-
-
-def _save_nodes(data, nodes):
-    _write_private(Path(data) / NODES_FILE, json.dumps(nodes, indent=2) + "\n")
 
 
 def start_setup(data, name, token, now=None):
@@ -220,7 +217,7 @@ def remove_node(data, name):
     nodes = load_nodes(data)
     if nodes.pop(name, None) is None:
         return False
-    _write_private(Path(data) / NODES_FILE, json.dumps(nodes, indent=2) + "\n")
+    _save_nodes(data, nodes)
     return True
 
 

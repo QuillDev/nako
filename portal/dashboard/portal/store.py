@@ -320,9 +320,12 @@ class Store:
     # Chat groups: named, colored sets of chats, kept by each chat's thread id (it outlives a
     # session rotating under it). A chat is in at most one group.
 
+    @staticmethod
+    def _group_row(row):
+        return {"id": row[0], "name": row[1], "color": row[2], "goal": row[3] or "", "lead_session": row[4] or None}
+
     def groups(self):
-        rows = self._run("SELECT id, name, color, goal, lead_session FROM chat_groups ORDER BY created_at")
-        return [{"id": r[0], "name": r[1], "color": r[2], "goal": r[3] or "", "lead_session": r[4] or None} for r in rows]
+        return [self._group_row(r) for r in self._run("SELECT id, name, color, goal, lead_session FROM chat_groups ORDER BY created_at")]
 
     def _group_locked(self, ref):
         ref = str(ref or "").strip()
@@ -332,7 +335,7 @@ class Store:
         ).fetchone()
         if not row:
             raise ValueError(f"No group called {ref!r}")
-        return {"id": row[0], "name": row[1], "color": row[2], "goal": row[3] or "", "lead_session": row[4] or None}
+        return self._group_row(row)
 
     def group(self, ref):
         """A group by id, or by name ignoring case."""
@@ -459,10 +462,7 @@ class Store:
         rows = self._run(
             "SELECT m.chat, g.id, g.name, g.color, g.goal, g.lead_session FROM chat_group_members m JOIN chat_groups g ON g.id=m.group_id"
         )
-        return {
-            chat: {"id": gid, "name": name, "color": color, "goal": goal or "", "lead_session": lead_session or None}
-            for chat, gid, name, color, goal, lead_session in rows
-        }
+        return {row[0]: self._group_row(row[1:]) for row in rows}
 
     def group_chats(self, group_id):
         """All chat ids belonging to a group (including archived chats)."""
@@ -562,16 +562,15 @@ class Store:
             )
             return int(cursor.lastrowid or 0)
 
+    def _inbox_rows(self, sql, args):
+        return [{"id": r[0], "chat": r[1], "text": r[2], "created_at": r[3]} for r in self._run(sql, args)]
+
     def inbox(self, limit=200):
-        rows = self._run("SELECT id, chat, text, created_at FROM inbox ORDER BY id DESC LIMIT ?", (limit,))
-        return [{"id": r[0], "chat": r[1], "text": r[2], "created_at": r[3]} for r in rows]
+        return self._inbox_rows("SELECT id, chat, text, created_at FROM inbox ORDER BY id DESC LIMIT ?", (limit,))
 
     def inbox_after(self, cursor=0, limit=50):
         """The next replay batch, oldest first, without skipping an older backlog."""
-        rows = self._run(
-            "SELECT id, chat, text, created_at FROM inbox WHERE id>? ORDER BY id ASC LIMIT ?", (cursor, limit)
-        )
-        return [{"id": r[0], "chat": r[1], "text": r[2], "created_at": r[3]} for r in rows]
+        return self._inbox_rows("SELECT id, chat, text, created_at FROM inbox WHERE id>? ORDER BY id ASC LIMIT ?", (cursor, limit))
 
     # Session PR links: explicit chat <-> GitHub PR attachments registered by agents.
 

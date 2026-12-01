@@ -7,7 +7,6 @@ browser vendor's push service sees ciphertext, never the conversation.
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import logging
 import os
@@ -23,17 +22,12 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from .webauthn import b64url as _b64
+from .webauthn import unb64url as _unb64
+
 log = logging.getLogger("hermes.portal")
 RECORD_SIZE = 4096
 PUSH_TIMEOUT = 15
-
-
-def _b64(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
-
-
-def _unb64(text: str) -> bytes:
-    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
 
 
 def _raw_public(key) -> bytes:

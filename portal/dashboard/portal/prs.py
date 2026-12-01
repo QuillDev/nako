@@ -237,22 +237,29 @@ def is_pullfrog(login: str | None) -> bool:
     return (login or "").lower().startswith("pullfrog")
 
 
+_STATUS_BUCKET = {"SUCCESS": "pass", "FAILURE": "fail", "ERROR": "fail"}
+_CONCLUSION_BUCKET = {
+    "SUCCESS": "pass", "NEUTRAL": "pass", "SKIPPED": "skip",
+    "FAILURE": "fail", "TIMED_OUT": "fail", "CANCELLED": "fail",
+    "ACTION_REQUIRED": "fail", "STARTUP_FAILURE": "fail", "STALE": "pending",
+}
+_RATE_LIMIT_NEEDLES = ("rate limit", "secondary rate", "abuse detection", "http 429", "http 403", "api rate limit exceeded")
+
+
 def check_bucket(node: dict) -> str:
     if node.get("__typename") == "StatusContext":
-        return {"SUCCESS": "pass", "FAILURE": "fail", "ERROR": "fail"}.get(str(node.get("state") or ""), "pending")
+        return _STATUS_BUCKET.get(str(node.get("state") or ""), "pending")
     if node.get("status") != "COMPLETED":
         return "pending"
-    return {
-        "SUCCESS": "pass",
-        "NEUTRAL": "pass",
-        "SKIPPED": "skip",
-        "FAILURE": "fail",
-        "TIMED_OUT": "fail",
-        "CANCELLED": "fail",
-        "ACTION_REQUIRED": "fail",
-        "STARTUP_FAILURE": "fail",
-        "STALE": "pending",
-    }.get(str(node.get("conclusion") or ""), "pending")
+    return _CONCLUSION_BUCKET.get(str(node.get("conclusion") or ""), "pending")
+
+
+def _has_pending_ci(raw: dict | None) -> bool:
+    return any(c.get("state") == "pending" for pr in ((raw or {}).get("prs") or []) for c in (pr.get("checks") or []))
+
+
+def _empty_raw(viewer: str | None) -> dict:
+    return {"viewer": viewer or "", "taken_at": time.time(), "prs": [], "merged": []}
 
 
 def normalize_pr(node: dict, source: str) -> dict:
@@ -265,78 +272,49 @@ def normalize_pr(node: dict, source: str) -> dict:
         order = "~" if state == "pending" else (c.get("completedAt") or "")
         if name not in latest or order >= latest[name][0]:
             latest[name] = (order, {"name": name, "state": state, "url": c.get("detailsUrl") or c.get("targetUrl")})
-    checks = [row for _, row in latest.values()]
-    requested = []
-    for r in (node.get("reviewRequests") or {}).get("nodes") or []:
-        who = r.get("requestedReviewer") or {}
-        name = who.get("login") or who.get("slug")
-        if name:
-            requested.append(name)
-    reviews = []
-    for r in (node.get("reviews") or {}).get("nodes") or []:
-        reviews.append({
-            "author": (r.get("author") or {}).get("login") or "",
-            "state": r.get("state") or "",
-            "at": r.get("submittedAt") or "",
-            "commit": (r.get("commit") or {}).get("oid") or "",
-            "body": (r.get("body") or "")[:400],
-            "url": r.get("url") or "",
-        })
-    threads = []
-    for t in (node.get("reviewThreads") or {}).get("nodes") or []:
-        first = ((t.get("comments") or {}).get("nodes") or [{}])[0]
-        threads.append({
-            "resolved": bool(t.get("isResolved")),
-            "outdated": bool(t.get("isOutdated")),
-            "path": t.get("path") or "",
-            "line": t.get("line"),
+    requested = [
+        name for r in (node.get("reviewRequests") or {}).get("nodes") or []
+        if (name := ((r.get("requestedReviewer") or {}).get("login") or (r.get("requestedReviewer") or {}).get("slug")))
+    ]
+    reviews = [
+        {
+            "author": (r.get("author") or {}).get("login") or "", "state": r.get("state") or "",
+            "at": r.get("submittedAt") or "", "commit": (r.get("commit") or {}).get("oid") or "",
+            "body": (r.get("body") or "")[:400], "url": r.get("url") or "",
+        }
+        for r in (node.get("reviews") or {}).get("nodes") or []
+    ]
+    threads = [
+        {
+            "resolved": bool(t.get("isResolved")), "outdated": bool(t.get("isOutdated")),
+            "path": t.get("path") or "", "line": t.get("line"),
             "author": (first.get("author") or {}).get("login") or "",
-            "body": (first.get("body") or "")[:240],
-            "url": first.get("url") or "",
-        })
-    base_changes = []
-    for ev in (node.get("timelineItems") or {}).get("nodes") or []:
-        if ev.get("previousRefName"):
-            base_changes.append({
-                "from": ev.get("previousRefName"),
-                "to": ev.get("currentRefName"),
-                "at": ev.get("createdAt"),
-            })
+            "body": (first.get("body") or "")[:240], "url": first.get("url") or "",
+        }
+        for t in (node.get("reviewThreads") or {}).get("nodes") or []
+        for first in [((t.get("comments") or {}).get("nodes") or [{}])[0]]
+    ]
+    base_changes = [
+        {"from": ev["previousRefName"], "to": ev.get("currentRefName"), "at": ev.get("createdAt")}
+        for ev in (node.get("timelineItems") or {}).get("nodes") or []
+        if ev.get("previousRefName")
+    ]
     repo = node["repository"]["nameWithOwner"]
     trunk = ((node["repository"].get("defaultBranchRef") or {}).get("name")) or "main"
     return {
-        "node_id": node.get("id") or "",
-        "key": f"{repo}#{node['number']}",
-        "repo": repo,
-        "number": node["number"],
-        "title": node["title"],
-        "url": node["url"],
-        "body": (node.get("body") or "")[:4000],
-        "author": (node.get("author") or {}).get("login") or "",
-        "draft": bool(node.get("isDraft")),
-        "created_at": node.get("createdAt") or "",
-        "updated_at": node.get("updatedAt") or "",
-        "trunk": trunk,
-        "base": node.get("baseRefName") or trunk,
-        "head": node.get("headRefName") or "",
+        "node_id": node.get("id") or "", "key": f"{repo}#{node['number']}", "repo": repo, "number": node["number"],
+        "title": node["title"], "url": node["url"], "body": (node.get("body") or "")[:4000],
+        "author": (node.get("author") or {}).get("login") or "", "draft": bool(node.get("isDraft")),
+        "created_at": node.get("createdAt") or "", "updated_at": node.get("updatedAt") or "",
+        "trunk": trunk, "base": node.get("baseRefName") or trunk, "head": node.get("headRefName") or "",
         "base_oid": ((node.get("baseRef") or {}).get("target") or {}).get("oid") or node.get("baseRefOid") or "",
-        "head_oid": node.get("headRefOid") or commit.get("oid") or "",
-        "rollup_state": rollup.get("state") or "",
-        "last_commit_at": commit.get("committedDate") or "",
-        "mergeable": node.get("mergeable") or "UNKNOWN",
-        "merge_state": node.get("mergeStateStatus") or "UNKNOWN",
-        "review_decision": node.get("reviewDecision") or "",
-        "additions": int(node.get("additions") or 0),
-        "deletions": int(node.get("deletions") or 0),
-        "changed_files": int(node.get("changedFiles") or 0),
-        "review_requested": requested,
-        "source": source,
-        "checks": checks,
-        "reviews": reviews,
-        "threads": threads,
-        "base_changes": base_changes,
-        "ahead_by": 0,
-        "behind_by": 0,
+        "head_oid": node.get("headRefOid") or commit.get("oid") or "", "rollup_state": rollup.get("state") or "",
+        "last_commit_at": commit.get("committedDate") or "", "mergeable": node.get("mergeable") or "UNKNOWN",
+        "merge_state": node.get("mergeStateStatus") or "UNKNOWN", "review_decision": node.get("reviewDecision") or "",
+        "additions": int(node.get("additions") or 0), "deletions": int(node.get("deletions") or 0),
+        "changed_files": int(node.get("changedFiles") or 0), "review_requested": requested, "source": source,
+        "checks": [row for _, row in latest.values()], "reviews": reviews, "threads": threads,
+        "base_changes": base_changes, "ahead_by": 0, "behind_by": 0,
     }
 
 
@@ -351,29 +329,14 @@ def _parse_iso_ts(iso: str | None) -> float:
 
 def _is_rate_limit_error(message: str | None) -> bool:
     text = (message or "").lower()
-    return any(
-        needle in text
-        for needle in (
-            "rate limit",
-            "secondary rate",
-            "abuse detection",
-            "http 429",
-            "http 403",
-            "api rate limit exceeded",
-        )
-    )
+    return any(needle in text for needle in _RATE_LIMIT_NEEDLES)
 
 
 def _merge_rate_limit(cur: dict | None, sample: dict | None) -> dict | None:
     if not isinstance(sample, dict):
         return cur
     points = (cur.get("points_used", 0) if cur else 0) + int(sample.get("points_used") or sample.get("cost") or 0)
-    return {
-        "remaining": sample.get("remaining"),
-        "limit": sample.get("limit"),
-        "resetAt": sample.get("resetAt"),
-        "points_used": points,
-    }
+    return {"remaining": sample.get("remaining"), "limit": sample.get("limit"), "resetAt": sample.get("resetAt"), "points_used": points}
 
 
 def _index_entry(node: dict, source: str) -> dict | None:
@@ -381,49 +344,34 @@ def _index_entry(node: dict, source: str) -> dict | None:
         return None
     repo = node["repository"]["nameWithOwner"]
     commit = (node.get("commits", {}).get("nodes") or [{}])[0].get("commit") or {}
-    rollup = commit.get("statusCheckRollup") or {}
     return {
-        "node_id": node.get("id") or "",
-        "key": f"{repo}#{node['number']}",
-        "repo": repo,
-        "number": node["number"],
-        "updated_at": node.get("updatedAt") or "",
-        "draft": bool(node.get("isDraft")),
-        "head_oid": node.get("headRefOid") or commit.get("oid") or "",
-        "base": node.get("baseRefName") or "",
+        "node_id": node.get("id") or "", "key": f"{repo}#{node['number']}", "repo": repo, "number": node["number"],
+        "updated_at": node.get("updatedAt") or "", "draft": bool(node.get("isDraft")),
+        "head_oid": node.get("headRefOid") or commit.get("oid") or "", "base": node.get("baseRefName") or "",
         "base_oid": ((node.get("baseRef") or {}).get("target") or {}).get("oid") or "",
-        "rollup_state": rollup.get("state") or "",
-        "source": source,
+        "rollup_state": (commit.get("statusCheckRollup") or {}).get("state") or "", "source": source,
     }
 
 
 def _needs_rehydrate(prev: dict | None, entry: dict, *, now: float) -> bool:
-    if prev is None:
-        return True
-    if prev.get("updated_at") != entry["updated_at"]:
-        return True
-    if bool(prev.get("draft")) != entry["draft"]:
-        return True
-    if prev.get("head_oid") != entry["head_oid"]:
-        return True
-    if entry["base"] and prev.get("base") != entry["base"]:
-        return True
-    if prev.get("index_rollup_state", prev.get("rollup_state")) != entry["rollup_state"]:
-        return True
-    if prev.get("mergeable") in (None, "", "UNKNOWN"):
-        return True
-    if any(c.get("state") == "pending" for c in (prev.get("checks") or [])):
+    if (
+        prev is None
+        or prev.get("updated_at") != entry["updated_at"]
+        or bool(prev.get("draft")) != entry["draft"]
+        or prev.get("head_oid") != entry["head_oid"]
+        or (entry["base"] and prev.get("base") != entry["base"])
+        or prev.get("index_rollup_state", prev.get("rollup_state")) != entry["rollup_state"]
+        or prev.get("mergeable") in (None, "", "UNKNOWN")
+        or any(c.get("state") == "pending" for c in (prev.get("checks") or []))
+    ):
         return True
     # When the base branch advances on an active, non-conflicting PR, re-check mergeability.
     if (
-        entry["source"] == "mine"
-        and prev.get("mergeable") != "CONFLICTING"
-        and entry["base_oid"]
-        and prev.get("base_oid") != entry["base_oid"]
+        entry["source"] == "mine" and prev.get("mergeable") != "CONFLICTING"
+        and entry["base_oid"] and prev.get("base_oid") != entry["base_oid"]
     ):
         updated_ts = _parse_iso_ts(entry["updated_at"])
-        if updated_ts and (now - updated_ts) <= RECENT_CONFLICT_WINDOW_S:
-            return True
+        return bool(updated_ts and (now - updated_ts) <= RECENT_CONFLICT_WINDOW_S)
     return False
 
 
@@ -524,36 +472,23 @@ def collect_live(
     prev_etags = (previous or {}).get("etags") if isinstance(previous, dict) else None
     etags: dict[str, str] = dict(prev_etags) if isinstance(prev_etags, dict) else {}
     etags_probed = False
-    has_pending_ci = any(
-        c.get("state") == "pending"
-        for pr in ((previous or {}).get("prs") or [])
-        for c in (pr.get("checks") or [])
-    )
     prev_indexed_at = float((previous or {}).get("indexed_at") or (previous or {}).get("taken_at") or 0.0)
     prev_window_days = int((previous or {}).get("window_days") or 0) if previous else -1
     if (
-        allow_conditional
-        and previous is not None
-        and prev_window_days == window_days
-        and not has_pending_ci
-        and (started - prev_indexed_at) < CONDITIONAL_MAX_AGE_S
-        and etags.get("notifications")
-        and etags.get("events")
+        allow_conditional and previous is not None and prev_window_days == window_days
+        and not _has_pending_ci(previous) and (started - prev_indexed_at) < CONDITIONAL_MAX_AGE_S
+        and etags.get("notifications") and etags.get("events")
     ):
         unchanged, etags = _check_activity_etags(me, etags)
         etags_probed = True
         if unchanged:
-            out = dict(previous)
-            out["taken_at"] = time.time()
-            out["took_s"] = round(time.time() - started, 2)
-            out["etags"] = etags
-            out["skipped_304"] = True
-            out["hydrated"] = 0
-            out["reused"] = len(out.get("prs") or [])
-            prev_rl = out.get("rate_limit")
-            if isinstance(prev_rl, dict):
-                out["rate_limit"] = {**prev_rl, "points_used": 0}
-            return out
+            prev_rl = previous.get("rate_limit")
+            return {
+                **previous,
+                "taken_at": time.time(), "took_s": round(time.time() - started, 2),
+                "etags": etags, "skipped_304": True, "hydrated": 0, "reused": len(previous.get("prs") or []),
+                **({"rate_limit": {**prev_rl, "points_used": 0}} if isinstance(prev_rl, dict) else {}),
+            }
 
     date_clause = ""
     if window_days > 0:
@@ -1224,6 +1159,37 @@ def _attach_group_lead(
     }
 
 
+def _empty_review() -> dict:
+    return {
+        "uses_pullfrog": False, "pullfrog": "none", "pullfrog_running": False,
+        "pullfrog_approved_on_head": False, "pullfrog_open_threads": 0,
+        "approved_by": [], "changes_requested_by": [], "unresolved_threads": 0,
+    }
+
+
+def _resolve_owner(
+    key: str,
+    pr: dict,
+    explicit_by_pr: dict[str, list[dict]],
+    inferred_owners: dict[str, dict | None] | None,
+    meta: dict[str, tuple[str, bool, str]],
+    chat_groups: dict[str, dict] | None,
+) -> dict | None:
+    """Resolve owning chat: explicit link > inferred owner > precomputed link in seed snapshot."""
+    owner = None
+    if exp := explicit_by_pr.get(key):
+        sid = exp[0]["session"]
+        title, archived, _ = meta.get(sid, ("", False, ""))
+        owner = {"session": sid, "title": title, "source": "portal", "archived": archived, "explicit": True}
+    elif inferred_owners is not None and key in inferred_owners:
+        owner = inferred_owners[key]
+    elif (pre := (pr.get("link") or {}).get("owner")) and pre.get("session"):
+        sid = pre["session"]
+        title, archived, _ = meta.get(sid, (pre.get("title") or "", bool(pre.get("archived")), ""))
+        owner = {"session": sid, "title": title, "source": pre.get("source") or "portal", "archived": archived, "explicit": False}
+    return _attach_group_lead(owner, meta, chat_groups)
+
+
 def assemble_view(
     raw: dict,
     *,
@@ -1249,17 +1215,14 @@ def assemble_view(
     # Explicit links by PR key (newest link wins as primary owner, while keeping every linked session).
     explicit_by_pr: dict[str, list[dict]] = {}
     for link in sorted(explicit_links, key=lambda item: item.get("linked_at") or 0, reverse=True):
-        key = f"{link['repo']}#{link['number']}"
-        explicit_by_pr.setdefault(key, []).append(link)
+        explicit_by_pr.setdefault(f"{link['repo']}#{link['number']}", []).append(link)
 
     groups, rel = build_stacks(raw_prs, merged)
     uses_pullfrog = {
-        p["repo"]
-        for p in raw_prs
+        p["repo"] for p in raw_prs
         if any(is_pullfrog(r.get("author")) for r in p.get("reviews") or [])
         or any((c.get("name") or "").lower() == "pullfrog" for c in p.get("checks") or [])
     }
-
     depth_of = {m["key"]: m["depth"] for g in groups for m in g["members"]}
     group_of = {m["key"]: g["id"] for g in groups for m in g["members"]}
 
@@ -1268,55 +1231,16 @@ def assemble_view(
         key = pr["key"]
         relation = rel[key]
         ev = evaluate_pr(pr, relation, me, pr["repo"] in uses_pullfrog)
-
-        # Resolve owning chat: explicit link > inferred owner > precomputed link in seed snapshot.
-        owner = None
-        exp = explicit_by_pr.get(key)
-        if exp:
-            sid = exp[0]["session"]
-            title, archived, _ = meta.get(sid, ("", False, ""))
-            owner = {"session": sid, "title": title, "source": "portal", "archived": archived, "explicit": True}
-        elif inferred_owners is not None and key in inferred_owners:
-            owner = inferred_owners[key]
-        else:
-            pre = (pr.get("link") or {}).get("owner")
-            if pre and pre.get("session"):
-                sid = pre["session"]
-                title, archived, _ = meta.get(sid, (pre.get("title") or "", bool(pre.get("archived")), ""))
-                owner = {
-                    "session": sid,
-                    "title": title,
-                    "source": pre.get("source") or "portal",
-                    "archived": archived,
-                    "explicit": False,
-                }
-        owner = _attach_group_lead(owner, meta, chat_groups)
-
         items[key] = {
-            "key": key,
-            "repo": pr["repo"],
-            "number": pr["number"],
-            "title": pr["title"],
-            "url": pr["url"],
-            "author": pr["author"],
-            "mine": (pr.get("author") or "").lower() == me.lower(),
-            "draft": bool(pr.get("draft")),
-            "base": pr.get("base") or pr.get("trunk") or "main",
-            "head": pr.get("head") or "",
-            "trunk": pr.get("trunk") or "main",
-            "updated_at": pr.get("updated_at") or "",
-            "status": ev["status"],
-            "status_label": ev["label"],
-            "tone": ev["tone"],
-            "reason": ev["reason"],
-            "checks": ev["ci"],
-            "review": ev["review"],
-            "owner": owner,
-            "stack_id": group_of[key],
-            "depth": depth_of[key],
-            "parent_key": relation["parent"],
-            "child_keys": list(relation["children"]),
-            "merged_parent": relation["merged_parent"],
+            "key": key, "repo": pr["repo"], "number": pr["number"], "title": pr["title"],
+            "url": pr["url"], "author": pr["author"], "mine": (pr.get("author") or "").lower() == me.lower(),
+            "draft": bool(pr.get("draft")), "base": pr.get("base") or pr.get("trunk") or "main",
+            "head": pr.get("head") or "", "trunk": pr.get("trunk") or "main",
+            "updated_at": pr.get("updated_at") or "", "status": ev["status"], "status_label": ev["label"],
+            "tone": ev["tone"], "reason": ev["reason"], "checks": ev["ci"], "review": ev["review"],
+            "owner": _resolve_owner(key, pr, explicit_by_pr, inferred_owners, meta, chat_groups),
+            "stack_id": group_of[key], "depth": depth_of[key], "parent_key": relation["parent"],
+            "child_keys": list(relation["children"]), "merged_parent": relation["merged_parent"],
             "quick_actions": quick_actions_for(pr, ev, relation),
         }
 
@@ -1326,70 +1250,34 @@ def assemble_view(
             continue
         link = links[0]
         state = (link.get("state") or "open").lower()
-        status = "merged" if state == "merged" else "pending"
-        tone = "merged" if state == "merged" else "muted" if state == "closed" else "pending"
-        label = "merged" if state == "merged" else state
-        sid = link["session"]
-        title, archived, _ = meta.get(sid, ("", False, ""))
-        merged_owner = _attach_group_lead(
-            {"session": sid, "title": title, "source": "portal", "archived": archived, "explicit": True},
-            meta,
-            chat_groups,
-        )
+        base = link.get("base") or "main"
         items[key] = {
-            "key": key,
-            "repo": link["repo"],
-            "number": link["number"],
-            "title": link.get("title") or f"{link['repo']}#{link['number']}",
-            "url": link["url"],
-            "author": me,
-            "mine": True,
-            "draft": False,
-            "base": link.get("base") or "main",
-            "head": link.get("branch") or "",
-            "trunk": link.get("base") or "main",
-            "updated_at": "",
-            "status": status,
-            "status_label": label,
-            "tone": tone,
+            "key": key, "repo": link["repo"], "number": link["number"],
+            "title": link.get("title") or key, "url": link["url"], "author": me, "mine": True,
+            "draft": False, "base": base, "head": link.get("branch") or "", "trunk": base, "updated_at": "",
+            "status": "merged" if state == "merged" else "pending",
+            "status_label": "merged" if state == "merged" else state,
+            "tone": "merged" if state == "merged" else "muted" if state == "closed" else "pending",
             "reason": "merged" if state == "merged" else "linked to this chat",
             "checks": {"state": "none", "failing": [], "pending": [], "total": 0},
-            "review": {
-                "uses_pullfrog": False,
-                "pullfrog": "none",
-                "pullfrog_running": False,
-                "pullfrog_approved_on_head": False,
-                "pullfrog_open_threads": 0,
-                "approved_by": [],
-                "changes_requested_by": [],
-                "unresolved_threads": 0,
-            },
-            "owner": merged_owner,
-            "stack_id": key,
-            "depth": 0,
-            "parent_key": None,
-            "child_keys": [],
-            "merged_parent": None,
-            "quick_actions": [],
+            "review": _empty_review(),
+            "owner": _resolve_owner(key, {}, explicit_by_pr, None, meta, chat_groups),
+            "stack_id": key, "depth": 0, "parent_key": None, "child_keys": [],
+            "merged_parent": None, "quick_actions": [],
         }
 
     # Attach compact stack-node summaries so any popover can jump across parent -> self -> children.
     def node_ref(k: str) -> dict:
         p = items[k]
         owner = p["owner"]
+        is_portal = bool(owner and owner["source"] == "portal")
         return {
-            "key": p["key"],
-            "number": p["number"],
-            "repo": p["repo"],
-            "title": p["title"],
-            "url": p["url"],
-            "status": p["status"],
-            "status_label": p["status_label"],
-            "tone": p["tone"],
-            "depth": p["depth"],
-            "session": owner["session"] if owner and owner["source"] == "portal" else None,
+            "key": p["key"], "number": p["number"], "repo": p["repo"], "title": p["title"],
+            "url": p["url"], "status": p["status"], "status_label": p["status_label"],
+            "tone": p["tone"], "depth": p["depth"],
+            "session": owner["session"] if is_portal else None,
             "session_title": owner["title"] if owner else "",
-            "lead_session": owner.get("lead_session") if owner and owner["source"] == "portal" else None,
+            "lead_session": owner.get("lead_session") if is_portal else None,
             "lead_title": owner.get("lead_title") or "" if owner else "",
             "group_name": owner.get("group_name") or "" if owner else "",
         }
@@ -1412,16 +1300,10 @@ def assemble_view(
                 lst.append(key)
 
     return {
-        "viewer": me,
-        "taken_at": raw.get("taken_at") or time.time(),
-        "stale": stale,
-        "refreshing": refreshing,
-        "readonly": readonly,
-        "window_days": int(raw.get("window_days") or 0),
+        "viewer": me, "taken_at": raw.get("taken_at") or time.time(), "stale": stale,
+        "refreshing": refreshing, "readonly": readonly, "window_days": int(raw.get("window_days") or 0),
         "error": error or (raw.get("errors") or [None])[0],
-        "prs": list(items.values()),
-        "stacks": groups,
-        "by_session": by_session,
+        "prs": list(items.values()), "stacks": groups, "by_session": by_session,
     }
 
 
@@ -1506,12 +1388,7 @@ class PRService:
             reset_ts = _parse_iso_ts(rl.get("resetAt")) if isinstance(rl, dict) else 0.0
             until_reset = max(0.0, reset_ts - time.time()) if reset_ts else 900.0
             return max(ttl, min(until_reset + 15.0, 3600.0))
-        has_pending_ci = any(
-            c.get("state") == "pending"
-            for pr in ((self._raw or {}).get("prs") or [])
-            for c in (pr.get("checks") or [])
-        )
-        if has_pending_ci and (remaining is None or remaining >= 1000):
+        if _has_pending_ci(self._raw) and (remaining is None or remaining >= 1000):
             return min(ttl, ACTIVE_CI_TTL_S)
         return ttl
 
@@ -1660,12 +1537,7 @@ class PRService:
         if passive and not refresh:
             if self._raw is not None:
                 return self._raw, False, self._is_refreshing(), self._last_error
-            return (
-                {"viewer": self.viewer or "", "taken_at": time.time(), "prs": [], "merged": []},
-                True,
-                self._is_refreshing(),
-                self._last_error,
-            )
+            return _empty_raw(self.viewer), True, self._is_refreshing(), self._last_error
 
         now = self.clock()
         if not refresh and self._raw is not None:
@@ -1681,15 +1553,8 @@ class PRService:
         except Exception as error:  # noqa: BLE001
             self._last_error = str(error)
             self._note_rate_limit_error(self._last_error)
-            if self._raw is not None:
-                return self._raw, True, False, self._last_error
-            return {"viewer": self.viewer or "", "taken_at": time.time(), "prs": [], "merged": []}, True, False, self._last_error
-        return (
-            self._raw or {"viewer": self.viewer or "", "taken_at": time.time(), "prs": [], "merged": []},
-            False,
-            False,
-            self._last_error,
-        )
+            return (self._raw if self._raw is not None else _empty_raw(self.viewer)), True, False, self._last_error
+        return self._raw or _empty_raw(self.viewer), False, False, self._last_error
 
     async def _collect(self, *, manual: bool = False):
         viewer = self.viewer or (self._raw.get("viewer") if self._raw else None) or None

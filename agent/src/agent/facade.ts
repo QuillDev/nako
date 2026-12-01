@@ -343,13 +343,17 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     return ctx;
   }
 
+  async #closeContext(ctx: ProfileContext): Promise<void> {
+    ctx.tools.shutdown();
+    await ctx.registry.close().catch(() => undefined);
+    await ctx.mcp.shutdown().catch(() => undefined);
+  }
+
   async #reloadProfile(profile: string): Promise<void> {
     const existing = this.#contexts.get(profile);
     if (!existing) return;
     this.#contexts.delete(profile);
-    existing.tools.shutdown();
-    await existing.registry.close().catch(() => undefined);
-    await existing.mcp.shutdown().catch(() => undefined);
+    await this.#closeContext(existing);
   }
 
   #resolveRoutes(ctx: ProfileContext, overrideProvider?: string | null, overrideModel?: string | null): ModelRoute[] {
@@ -794,7 +798,9 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     this.#runtime.emit("providers_changed");
   }
 
-  async sessionModel(profile: string, sessionId: string): Promise<unknown> {
+  async #sessionModelView(profile: string, sessionId: string): Promise<{
+    provider: string; model: string; effort?: string; overridden: boolean; speed: string; efforts: string[]; speeds: string[];
+  }> {
     const ctx = this.#getContext(profile);
     const session = await this.#runtime.store.getSession(sessionId);
     if (!session) throw new Error("No chat with that id");
@@ -803,16 +809,20 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const model = session.model ?? def.model;
     const savedEffort = await this.#runtime.store.getKv(`session_effort:${sessionId}`);
     const defaultEffort = typeof ctx.config.model?.reasoning_effort === "string" ? ctx.config.model.reasoning_effort : "";
-    const effort = savedEffort ?? defaultEffort;
+    const effort = savedEffort || defaultEffort;
     return {
       provider,
       model,
       ...(effort ? { effort } : {}),
-      cacheRates6h: await this.#runtime.store.portalCacheRates(profile),
       overridden: Boolean(session.model || session.provider || savedEffort),
       speed: await this.#sessionSpeed(ctx, sessionId),
       ...optionsFor(provider, model),
     };
+  }
+
+  async sessionModel(profile: string, sessionId: string): Promise<unknown> {
+    const view = await this.#sessionModelView(profile, sessionId);
+    return { ...view, cacheRates6h: await this.#runtime.store.portalCacheRates(profile) };
   }
 
   /** Keeps `model` when `provider` offers it, otherwise that provider's first model. */
@@ -838,26 +848,16 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       if (!model) throw new Error("Pick a model");
       await this.#runtime.store.setSessionModel(sessionId, model, provider);
       if (parsed.speed !== undefined) await this.#runtime.store.setKv(`session_speed:${sessionId}`, parsed.speed);
-      if (parsed.effort !== undefined) {
-        await this.#runtime.store.setKv(`session_effort:${sessionId}`, parsed.effort);
-      }
+      if (parsed.effort !== undefined) await this.#runtime.store.setKv(`session_effort:${sessionId}`, parsed.effort);
     }
-    const providers = await this.models(profile);
-    const updated = (await this.#runtime.store.getSession(sessionId))!;
-    const provider = updated.provider ? canonicalProviderId(updated.provider) : def.provider;
-    const model = updated.model ?? def.model;
-    const savedEffort = await this.#runtime.store.getKv(`session_effort:${sessionId}`);
-    const defaultEffort = typeof ctx.config.model?.reasoning_effort === "string" ? ctx.config.model.reasoning_effort : "";
-    const effort = savedEffort || defaultEffort;
-    return {
-      provider,
-      model,
-      ...(effort ? { effort } : {}),
-      providers,
-      overridden: Boolean(updated.model || updated.provider || savedEffort),
-      speed: await this.#sessionSpeed(ctx, sessionId),
-      ...optionsFor(provider, model),
-    };
+    const [providers, view] = await Promise.all([this.models(profile), this.#sessionModelView(profile, sessionId)]);
+    return { ...view, providers };
+  }
+
+  async #editMcp(profile: string, mutate: (doc: YAML.Document) => void): Promise<void> {
+    editProfileConfig(this.#runtime.profileHome(profile), mutate);
+    await this.#reloadProfile(profile);
+    this.#runtime.emit("mcp_changed");
   }
 
   mcpServers(profile: string): Promise<unknown> {
@@ -879,15 +879,11 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const entry: Record<string, unknown> = { enabled: true };
     if (parsed.url) entry.url = parsed.url.trim();
     if (parsed.command) entry.command = parsed.command.trim();
-    if (parsed.args && parsed.args.length > 0) entry.args = parsed.args;
+    if (parsed.args?.length) entry.args = parsed.args;
     if (parsed.env && Object.keys(parsed.env).length > 0) entry.env = parsed.env;
     if (parsed.auth) entry.auth = parsed.auth;
     if (parsed.token) entry.headers = { Authorization: `Bearer ${parsed.token}` };
-    editProfileConfig(this.#runtime.profileHome(profile), (doc) => {
-      doc.setIn(["mcp_servers", name], entry);
-    });
-    await this.#reloadProfile(profile);
-    this.#runtime.emit("mcp_changed");
+    await this.#editMcp(profile, (doc) => doc.setIn(["mcp_servers", name], entry));
     return { name };
   }
 
@@ -899,13 +895,8 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   async mcpRemove(profile: string, name: string): Promise<void> {
-    const ctx = this.#getContext(profile);
-    if (!ctx.config.mcp_servers?.[name]) throw new Error(`No MCP server named "${name}"`);
-    editProfileConfig(ctx.profileHome, (doc) => {
-      doc.deleteIn(["mcp_servers", name]);
-    });
-    await this.#reloadProfile(profile);
-    this.#runtime.emit("mcp_changed");
+    if (!this.#getContext(profile).config.mcp_servers?.[name]) throw new Error(`No MCP server named "${name}"`);
+    await this.#editMcp(profile, (doc) => doc.deleteIn(["mcp_servers", name]));
   }
 
   async mcpTest(profile: string, name: string): Promise<unknown> {
@@ -920,16 +911,13 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   async mcpSetTools(profile: string, name: string, tools: string[], on: string[]): Promise<void> {
-    const ctx = this.#getContext(profile);
-    if (!ctx.config.mcp_servers?.[name]) throw new Error(`No MCP server named "${name}"`);
+    if (!this.#getContext(profile).config.mcp_servers?.[name]) throw new Error(`No MCP server named "${name}"`);
     const onSet = new Set(on);
     const disabled = tools.filter((t) => !onSet.has(t));
-    editProfileConfig(ctx.profileHome, (doc) => {
+    await this.#editMcp(profile, (doc) => {
       if (disabled.length > 0) doc.setIn(["mcp_servers", name, "disabled_tools"], disabled);
       else doc.deleteIn(["mcp_servers", name, "disabled_tools"]);
     });
-    await this.#reloadProfile(profile);
-    this.#runtime.emit("mcp_changed");
   }
 
   async mcpStartSignin(profile: string, name: string, redirectUri: string): Promise<unknown> {
@@ -1001,11 +989,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
 
   async shutdown(): Promise<void> {
     this.signIns.shutdown();
-    for (const ctx of this.#contexts.values()) {
-      ctx.tools.shutdown();
-      await ctx.registry.close().catch(() => undefined);
-      await ctx.mcp.shutdown().catch(() => undefined);
-    }
+    for (const ctx of this.#contexts.values()) await this.#closeContext(ctx);
     this.#contexts.clear();
   }
 }

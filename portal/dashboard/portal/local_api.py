@@ -100,10 +100,6 @@ class LocalAPI:
                 }
             )
 
-        async def stop(request):
-            hub, session = await self._target(self._session(request))
-            return web.json_response(await hub.interrupt(session))
-
         async def machines(request):
             if self.node is not None:
                 return web.json_response(await self.node.call("machines"))
@@ -118,15 +114,14 @@ class LocalAPI:
                 raise ValueError("This machine isn't in a mesh")
             return web.json_response(await self.mesh.machine_op(machine, op, *args))
 
-        async def restart_gateway(request):
-            return await machine_op(request, "restart_gateway")
+        def op_route(op):
+            async def run(request):
+                return await machine_op(request, op)
+            return run
 
         async def update(request):
             body = await request.json() if request.can_read_body else {}
             return await machine_op(request, "update_hermes", body.get("channel") or None)
-
-        async def job(request):
-            return await machine_op(request, "job")
 
         async def threads(request):
             """Another machine's chats, so an agent can pick one up."""
@@ -161,22 +156,25 @@ class LocalAPI:
             return web.json_response(await self.mesh.machine_hub(machine).create(signed, [], title, cwd, yolo))
 
         app = web.Application(client_max_size=MAX_BODY, middlewares=[guard])
-        app.router.add_post("/sessions", start)
-        app.router.add_get("/sessions/{session}", read)
-        app.router.add_post("/sessions/{session}/messages", send)
-        app.router.add_post("/sessions/{session}/stop", stop)
-        app.router.add_post("/sessions/{session}/handoff", handoff)
-        app.router.add_get("/mesh/machines", machines)
-        app.router.add_get("/mesh/machines/{machine}/sessions", threads)
-        app.router.add_post("/sessions/{session}/answer", answer)
-        app.router.add_post("/mesh/machines/{machine}/sessions", start_on)
-        app.router.add_post("/mesh/machines/{machine}/gateway/restart", restart_gateway)
-        app.router.add_post("/mesh/machines/{machine}/update", update)
-        app.router.add_get("/mesh/machines/{machine}/job", job)
+        for method, path, handler in (
+            ("POST", "/sessions", start),
+            ("GET", "/sessions/{session}", read),
+            ("POST", "/sessions/{session}/messages", send),
+            ("POST", "/sessions/{session}/stop", self.stop),
+            ("POST", "/sessions/{session}/handoff", handoff),
+            ("GET", "/mesh/machines", machines),
+            ("GET", "/mesh/machines/{machine}/sessions", threads),
+            ("POST", "/sessions/{session}/answer", answer),
+            ("POST", "/mesh/machines/{machine}/sessions", start_on),
+            ("POST", "/mesh/machines/{machine}/gateway/restart", op_route("restart_gateway")),
+            ("POST", "/mesh/machines/{machine}/update", update),
+            ("GET", "/mesh/machines/{machine}/job", op_route("job")),
+            ("GET", "/sessions/{session}/prs", self.local_session_prs),
+            ("POST", "/sessions/{session}/prs", self.local_attach_pr),
+            ("DELETE", "/sessions/{session}/prs/{owner}/{repo}/{number}", self.local_detach_pr),
+        ):
+            app.router.add_route(method, path, handler)
         self._group_routes(app.router)
-        app.router.add_get("/sessions/{session}/prs", self.local_session_prs)
-        app.router.add_post("/sessions/{session}/prs", self.local_attach_pr)
-        app.router.add_delete("/sessions/{session}/prs/{owner}/{repo}/{number}", self.local_detach_pr)
         if link is not None:
             app.router.add_get(GATEWAY_PATH, link.handle)
         return app
@@ -184,17 +182,20 @@ class LocalAPI:
 
     def _group_routes(self, router, prefix="", authorize=lambda handler: handler):
         """Identical group operations on the browser and authenticated loopback APIs."""
-        router.add_post(prefix + "/sessions/{session}/group", authorize(self.set_group))
-        router.add_post(prefix + "/sessions/{session}/meta", authorize(self.set_thread_meta))
-        router.add_get(prefix + "/groups", authorize(self.groups))
-        router.add_post(prefix + "/groups", authorize(self.create_group))
-        router.add_get(prefix + "/groups/{group}", authorize(self.group_overview))
-        router.add_get(prefix + "/groups/{group}/overview", authorize(self.group_overview))
-        router.add_post(prefix + "/groups/{group}/spawn", authorize(self.group_spawn))
-        router.add_post(prefix + "/groups/{group}/broadcast", authorize(self.group_broadcast))
-        router.add_post(prefix + "/groups/{group}/archive-idle", authorize(self.group_archive_idle))
-        router.add_post(prefix + "/groups/{group}", authorize(self.update_group))
-        router.add_post(prefix + "/groups/{group}/remove", authorize(self.delete_group))
+        for method, path, handler in (
+            ("POST", "/sessions/{session}/group", self.set_group),
+            ("POST", "/sessions/{session}/meta", self.set_thread_meta),
+            ("GET", "/groups", self.groups),
+            ("POST", "/groups", self.create_group),
+            ("GET", "/groups/{group}", self.group_overview),
+            ("GET", "/groups/{group}/overview", self.group_overview),
+            ("POST", "/groups/{group}/spawn", self.group_spawn),
+            ("POST", "/groups/{group}/broadcast", self.group_broadcast),
+            ("POST", "/groups/{group}/archive-idle", self.group_archive_idle),
+            ("POST", "/groups/{group}", self.update_group),
+            ("POST", "/groups/{group}/remove", self.delete_group),
+        ):
+            router.add_route(method, prefix + path, authorize(handler))
 
     async def _signed(self, text, sender):
         """A message from a thread here, going to another machine: it opens with the line saying

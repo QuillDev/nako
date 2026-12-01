@@ -3,6 +3,14 @@ import { api } from "@/lib/api"
 import { d, Decoder, type Infer } from "@/lib/decode"
 import { subscriptions } from "./subscriptions"
 
+export const PR_URL = /https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)(?:[/?#][^\s)\]]*)?/g
+
+export function prOf(href: string | undefined) {
+  if (!href) return null
+  const match = new RegExp(PR_URL.source).exec(href)
+  return match && match.index === 0 ? { repo: match[1], number: Number(match[2]) } : null
+}
+
 const PrTone = d.enum(["ready", "pending", "failing", "merged", "muted"])
 const PrStatus = d.enum(["conflict", "ci_failed", "changes_requested", "needs_your_review", "ready_to_merge", "draft", "pending", "merged"])
 
@@ -250,12 +258,14 @@ export function loadPrs(fresh = false, options?: { passive?: boolean; includeOld
   if (fresh || (!passive && (current.data?.refreshing || current.data?.stale))) set({ ...current, refreshing: true })
   const run = async () => {
     try {
-      const parsed = PrsSnapshot.parse(await api<unknown>(path))
-      if (seq < fetchSeq) return
-      if (!passive) lastActiveLoadedAt = Date.now()
-      if (parsed.window_days === 0 && parsed.prs.length > 0 && includeOlder) loadedOlder = true
-      try { localStorage.setItem(CACHE_KEY, JSON.stringify(parsed)) } catch { /* ignore storage errors */ }
-      set({ data: parsed, error: "", refreshing: parsed.refreshing })
+      const raw = await api<unknown>(path)
+      if (seq === fetchSeq) {
+        const parsed = PrsSnapshot.parse(raw)
+        if (!passive) lastActiveLoadedAt = Date.now()
+        if (parsed.window_days === 0 && parsed.prs.length > 0 && includeOlder) loadedOlder = true
+        try { localStorage.setItem(CACHE_KEY, JSON.stringify(parsed)) } catch { /* ignore storage errors */ }
+        set({ data: parsed, error: "", refreshing: parsed.refreshing })
+      }
     } catch (error: unknown) {
       if (seq >= fetchSeq) set({ ...current, error: error instanceof Error ? error.message : String(error), refreshing: false })
     } finally {

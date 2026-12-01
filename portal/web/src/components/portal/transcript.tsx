@@ -15,8 +15,9 @@ import type { HistoryMessage, Live, MessageDelivery, Sender } from "@/lib/types"
 import { speak, type SpokenWord, useVoice, voiceReady, wordRanges } from "@/lib/voice"
 import { HtmlThumb, HtmlViewer } from "./html-viewer"
 import { ImageViewer } from "./image-viewer"
+import { PR_URL } from "@/lib/prs"
 import { GroupMention, markdownComponents } from "./markdown-link"
-import { PR_URL, PrChip } from "./pr-chip"
+import { PrChip } from "./pr-chip"
 import { SharedSecret } from "./secrets"
 
 const LINK_SAFETY = { enabled: false }
@@ -372,17 +373,36 @@ function highlightSpokenWord(said: { words: SpokenWord[]; ranges: (Range | null)
   return key
 }
 
+function attachReadAloud(
+  player: HTMLAudioElement,
+  handlers: { onState: (s: "playing" | "paused") => void; onLight: (t: number) => void; onEnd: () => void; onAt: (t: number) => void; onLength: (d: number) => void },
+) {
+  let frame = 0
+  const stop = () => { cancelAnimationFrame(frame); frame = 0 }
+  const follow = () => { handlers.onLight(player.currentTime); frame = requestAnimationFrame(follow) }
+  const ac = new AbortController()
+  const opts = { signal: ac.signal }
+  player.addEventListener("play", () => { handlers.onState("playing"); stop(); follow() }, opts)
+  player.addEventListener("pause", () => { handlers.onState("paused"); stop(); handlers.onLight(player.currentTime) }, opts)
+  player.addEventListener("ended", () => { handlers.onState("paused"); stop(); handlers.onEnd() }, opts)
+  player.addEventListener("seeked", () => { if (player.paused && player.currentTime < player.duration) handlers.onLight(player.currentTime) }, opts)
+  player.addEventListener("timeupdate", () => handlers.onAt(player.currentTime), opts)
+  player.addEventListener("loadedmetadata", () => handlers.onLength(player.duration), opts)
+  return () => { stop(); ac.abort() }
+}
+
 function ReadAloud({ text, speed }: { text: string; speed: number }) {
   const [state, setState] = useState<"idle" | "loading" | "playing" | "paused">("idle")
   const [failed, setFailed] = useState("")
   const [at, setAt] = useState(0)
   const [length, setLength] = useState(0)
   const audio = useRef<HTMLAudioElement | null>(null)
+  const detach = useRef<(() => void) | null>(null)
   const button = useRef<HTMLButtonElement | null>(null)
   const spoken = useRef<{ words: SpokenWord[]; ranges: (Range | null)[]; root: Element } | null>(null)
   const shown = useRef("")
   const light = (time: number) => { if (spoken.current) shown.current = highlightSpokenWord(spoken.current, time, shown.current) }
-  useEffect(() => () => { audio.current?.pause(); if (spoken.current) clearReadAloud() }, [])
+  useEffect(() => () => { detach.current?.(); audio.current?.pause(); if (spoken.current) clearReadAloud() }, [])
   useEffect(() => { if (audio.current) audio.current.playbackRate = speed }, [speed])
 
   const click = async () => {
@@ -397,17 +417,14 @@ function ReadAloud({ text, speed }: { text: string; speed: number }) {
       const reply = button.current?.closest(".is-assistant")?.querySelector("[data-find-text]")
       spoken.current = reply ? { words: made.words, ranges: wordRanges(reply, made.words), root: reply } : null
       player.pause(); player.src = made.url; player.playbackRate = speed
-      let frame = 0
-      const follow = () => { light(player.currentTime); frame = requestAnimationFrame(follow) }
-      player.addEventListener("play", () => { setState("playing"); cancelAnimationFrame(frame); follow() })
-      player.addEventListener("pause", () => { setState("paused"); cancelAnimationFrame(frame); light(player.currentTime) })
-      player.addEventListener("ended", () => { setState("paused"); shown.current = ""; clearReadAloud() })
-      player.addEventListener("seeked", () => { if (player.paused && player.currentTime < player.duration) light(player.currentTime) })
-      player.addEventListener("timeupdate", () => setAt(player.currentTime))
-      player.addEventListener("loadedmetadata", () => setLength(player.duration))
+      detach.current = attachReadAloud(player, {
+        onState: setState, onLight: light, onAt: setAt, onLength: setLength,
+        onEnd: () => { shown.current = ""; clearReadAloud() },
+      })
       audio.current = player
       await player.play()
     } catch (e) {
+      detach.current?.(); detach.current = null
       audio.current = null; setState("idle"); setFailed(e instanceof Error ? e.message : String(e))
     }
   }
@@ -429,6 +446,19 @@ function ReadAloud({ text, speed }: { text: string; speed: number }) {
   )
 }
 
+function AssistantFooter({ at, copyable, streaming }: { at?: number; copyable: string; streaming?: boolean }) {
+  const voice = useVoice()
+  const showCopy = !streaming && Boolean(copyable)
+  if (at === undefined && !showCopy) return null
+  return (
+    <div className="flex min-h-6 items-center gap-2">
+      {at !== undefined && <Stamp at={at} />}
+      {showCopy && <CopyReply text={copyable} />}
+      {showCopy && voiceReady(voice) && <ReadAloud speed={voice ? voice.speed : 1} text={copyable} />}
+    </div>
+  )
+}
+
 const Assistant = memo(function Assistant({ session, text, at, reasoning, label, sender, steered, streaming }: {
   session: string; text: string; at?: number; reasoning?: string; label?: string; sender?: Sender; steered?: boolean; streaming?: boolean
 }) {
@@ -437,7 +467,6 @@ const Assistant = memo(function Assistant({ session, text, at, reasoning, label,
   const body = parts.length === 1 ? (parts[0].text ?? "") : raw
   const fileItems = useMemo(() => files.map(path => sessionFile(session, path)), [session, files])
   const copyable = useMemo(() => (streaming ? "" : copyReplyText(text)), [streaming, text])
-  const voice = useVoice()
   const stopScroll = useContext(StopScroll)
   const compact = useContext(Compact)
   return (
@@ -455,13 +484,7 @@ const Assistant = memo(function Assistant({ session, text, at, reasoning, label,
           <Files urls={fileItems} />
         </div>
       </MessageContent>
-      {(at !== undefined || (!streaming && copyable)) && (
-        <div className="flex min-h-6 items-center gap-2">
-          {at !== undefined && <Stamp at={at} />}
-          {!streaming && copyable && <CopyReply text={copyable} />}
-          {!streaming && copyable && voiceReady(voice) && <ReadAloud speed={voice ? voice.speed : 1} text={copyable} />}
-        </div>
-      )}
+      <AssistantFooter at={at} copyable={copyable} streaming={streaming} />
     </Message>
   )
 })

@@ -126,11 +126,19 @@ function GroupRowMenu({ group, leadId, targetId, firstRowId, go, groupActions }:
   );
 }
 
-function splitGroupRows(group: ChatGroup, rows: SessionRow[], open: string | null) {
+function splitGroupRows(group: ChatGroup, rows: SessionRow[], open: string | null, folded: boolean) {
   const leadId = group.lead_session ?? null;
   const leadRow = leadId ? rows.find(r => r.id === leadId) ?? null : null;
   const childRows = leadId ? rows.filter(r => r.id !== leadId) : rows;
-  return { leadId, leadRow, childRows, targetId: leadId ?? rows[0]?.id ?? null, isLeadOpen: Boolean(leadId && open === leadId), holdsOpen: rows.some(r => r.id === open) };
+  const isLeadOpen = Boolean(leadId && open === leadId);
+  return {
+    leadId, leadRow, childRows, targetId: leadId ?? rows[0]?.id ?? null, isLeadOpen,
+    highlighted: isLeadOpen || (folded && rows.some(r => r.id === open)),
+    headerTitle: leadRow ? `${group.name} — ${leadRow.title}` : group.name,
+    childCount: leadId ? childRows.length : rows.length,
+    expandLabel: folded ? `Expand ${group.name}` : `Collapse ${group.name}`,
+    expandTitle: folded ? "Expand threads" : "Collapse threads",
+  };
 }
 
 export const GroupBlock = memo(function GroupBlock({ group, rows, folded, open, fold, go, prefetch, actions, groupActions, drag, target }: {
@@ -138,21 +146,21 @@ export const GroupBlock = memo(function GroupBlock({ group, rows, folded, open, 
   go: (hash: string) => void; prefetch: (session: string) => void; actions: ChatActions; groupActions: GroupActions
   drag?: ChatDrag; target: boolean;
 }) {
-  const { leadId, leadRow, childRows, targetId, isLeadOpen, holdsOpen } = splitGroupRows(group, rows, open);
+  const { leadId, leadRow, childRows, targetId, isLeadOpen, highlighted, headerTitle, childCount, expandLabel, expandTitle } = splitGroupRows(group, rows, open, folded);
   const hover = useHoverPrefetch(targetId, prefetch);
 
   return (
     <div className={cn("rounded-md", target && "bg-accent/50 ring-1 ring-inset ring-ring")} onDragOver={e => drag?.over(e, group.id)} onDrop={e => drag?.drop(e, group.id)}>
       <ContextMenu>
         <ContextMenuTrigger asChild>
-          <div className={cn("flex w-full select-none items-center rounded-md text-sm hover:bg-accent data-[state=open]:bg-accent", (isLeadOpen || (folded && holdsOpen)) && "bg-accent")}>
-            <button className="flex min-w-0 flex-1 items-center gap-2 py-2 pr-1 pl-2 text-left" onClick={() => targetId && go(`#/c/${targetId}`)} title={leadRow ? `${group.name} — ${leadRow.title}` : group.name} type="button" {...hover}>
+          <div className={cn("flex w-full select-none items-center rounded-md text-sm hover:bg-accent data-[state=open]:bg-accent", highlighted && "bg-accent")}>
+            <button className="flex min-w-0 flex-1 items-center gap-2 py-2 pr-1 pl-2 text-left" onClick={() => targetId && go(`#/c/${targetId}`)} title={headerTitle} type="button" {...hover}>
               <GroupSwatch color={group.color} />
               <span className="min-w-0 flex-1 truncate font-medium">{group.name}</span>
-              {folded ? <FoldedRollup childCount={leadId ? childRows.length : rows.length} open={open} rows={rows} /> : leadRow && <StatusDot row={leadRow} selected={isLeadOpen} />}
+              {folded ? <FoldedRollup childCount={childCount} open={open} rows={rows} /> : leadRow && <StatusDot row={leadRow} selected={isLeadOpen} />}
             </button>
             {childRows.length > 0 && (
-              <button aria-expanded={!folded} aria-label={folded ? `Expand ${group.name}` : `Collapse ${group.name}`} className="grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground hover:text-foreground" onClick={() => fold(group.id)} title={folded ? "Expand threads" : "Collapse threads"} type="button">
+              <button aria-expanded={!folded} aria-label={expandLabel} className="grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground hover:text-foreground" onClick={() => fold(group.id)} title={expandTitle} type="button">
                 <ChevronDownIcon className={cn("size-4 shrink-0 transition-transform", folded && "-rotate-90")} />
               </button>
             )}

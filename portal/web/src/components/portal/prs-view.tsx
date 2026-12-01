@@ -17,7 +17,7 @@ import { api, sessionPath } from "@/lib/api"
 import { sendToComposer } from "@/lib/composer-prompt"
 import {
   loadPrs, needsAttention, PR_DOT, type PrGroupRow, type PrItem, type PrQuickAction,
-  type PrStackNode, type PrStatusFilter, type PrTab, type ReviewChatResult,
+  type PrsSnapshot, type PrStackNode, type PrStatusFilter, type PrTab, type ReviewChatResult,
   shortAge, shortRepo, startReviewChat, usePrs, visiblePrGroups,
 } from "@/lib/prs"
 import type { HistoryMessage, OpenSession, SessionRow } from "@/lib/types"
@@ -192,13 +192,19 @@ function PrStackDetail({ pr, sessionsById, onOpenChat }: { pr: PrItem; sessionsB
   )
 }
 
+function resolvedChatLabel(chat: ResolvedChat | null) {
+  if (!chat) return ""
+  return chat.isGroupLead && chat.groupName ? `${chat.groupName} · ${chat.title || "Primary"}` : chat.title || chat.groupName || ""
+}
+
 function PrInlineDetail({ pr, badge, detail, chat, sessionsById, starting, onOpenChat, onRunAction }: {
   pr: PrItem; badge: StatusLabel; detail: string; chat: ResolvedChat | null
   sessionsById: Map<string, SessionRow>; starting: boolean
   onOpenChat: (session: string) => void; onRunAction: (pr: PrItem, action: PrQuickAction) => void
 }) {
   const [copied, setCopied] = useState(false)
-  const chatLabel = !chat ? "" : chat.isGroupLead && chat.groupName ? `${chat.groupName} · ${chat.title || "Primary"}` : chat.title || chat.groupName || ""
+  const chatLabel = resolvedChatLabel(chat)
+  const showDetail = Boolean(detail) && !(badge.kind === "ci_failed" && pr.checks.failing.length > 0)
   const copyUrl = async () => {
     try {
       await navigator.clipboard?.writeText(pr.url)
@@ -213,9 +219,7 @@ function PrInlineDetail({ pr, badge, detail, chat, sessionsById, starting, onOpe
           <StatusIcon kind={badge.kind} />
           <span>{badge.label}</span>
         </span>
-        {detail && !(badge.kind === "ci_failed" && pr.checks.failing.length > 0) && (
-          <span className="text-[11px] text-muted-foreground">{detail}</span>
-        )}
+        {showDetail && <span className="text-[11px] text-muted-foreground">{detail}</span>}
         <button aria-label="Copy PR link" className="ml-auto inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-background hover:text-foreground" onClick={copyUrl} type="button">
           {copied ? <CheckIcon className="size-3 text-emerald-500" /> : <CopyIcon className="size-3" />}
           <span>{copied ? "Copied" : "Copy link"}</span>
@@ -263,22 +267,38 @@ type PrRowControls = {
   onRunAction: (pr: PrItem, action: PrQuickAction) => void
 }
 
-function RowMeta({ pr, badge }: { pr: PrItem; badge: StatusLabel }) {
+function rowMetaInfo(pr: PrItem, badge: StatusLabel) {
   const note = pr.review.approved_by.length ? `Approved by ${pr.review.approved_by[0]}` : pr.review.uses_pullfrog && pr.review.pullfrog === "approved" ? "Pullfrog approved" : ""
   const threads = pr.review.unresolved_threads
-  if (pr.checks.state === "none" && !threads && pr.mine && !note) return null
-  const ciIcon = pr.checks.state === "green" ? <CheckCircle2Icon className="size-3 text-emerald-500" /> : pr.checks.state === "red" ? <XCircleIcon className="size-3 text-destructive" /> : <CircleDashedIcon className="size-3 text-amber-500" />
+  const empty = pr.checks.state === "none" && !threads && pr.mine && !note
+  return {
+    empty, note, threadsLabel: threads > 0 ? `${threads} ${threads === 1 ? "thread" : "threads"}` : "",
+    showCi: pr.checks.state !== "none", ciRed: pr.checks.state === "red" && badge.kind !== "ci_failed",
+    ciState: pr.checks.state,
+  }
+}
+
+const CI_ICONS = {
+  green: <CheckCircle2Icon className="size-3 text-emerald-500" />,
+  red: <XCircleIcon className="size-3 text-destructive" />,
+  pending: <CircleDashedIcon className="size-3 text-amber-500" />,
+  none: null,
+}
+
+function RowMeta({ pr, badge }: { pr: PrItem; badge: StatusLabel }) {
+  const meta = rowMetaInfo(pr, badge)
+  if (meta.empty) return null
   return (
     <span className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
-      {pr.checks.state !== "none" && (
-        <span className={cn("inline-flex shrink-0 items-center gap-1", pr.checks.state === "red" && badge.kind !== "ci_failed" && "text-destructive")}>
-          {ciIcon}
+      {meta.showCi && (
+        <span className={cn("inline-flex shrink-0 items-center gap-1", meta.ciRed && "text-destructive")}>
+          {CI_ICONS[meta.ciState]}
           <span className="tabular-nums">{ciSummary(pr)}</span>
         </span>
       )}
-      {threads > 0 && <span className="shrink-0 tabular-nums">{threads} {threads === 1 ? "thread" : "threads"}</span>}
+      {meta.threadsLabel && <span className="shrink-0 tabular-nums">{meta.threadsLabel}</span>}
       {!pr.mine && <span className="shrink-0">@{pr.author}</span>}
-      {note && <span className="truncate">{note}</span>}
+      {meta.note && <span className="truncate">{meta.note}</span>}
     </span>
   )
 }
@@ -586,6 +606,28 @@ function PrsRepoBody({ data, error, refreshing, byRepo, filtering, collapsedRepo
   )
 }
 
+function computeTabStats(data: PrsSnapshot | null, tab: PrTab) {
+  const prs = data?.prs ?? []
+  const mine = prs.filter(p => p.mine)
+  const reviewing = prs.filter(p => !p.mine)
+  const active = tab === "mine" ? mine : tab === "reviewing" ? reviewing : tab === "all" ? prs : []
+  return {
+    mineCount: mine.length, reviewingCount: reviewing.length,
+    attentionInTab: active.filter(p => !p.draft && needsAttention(p)).length,
+    readyInTab: active.filter(p => p.status === "ready_to_merge").length,
+  }
+}
+
+function buildPrTabs(data: PrsSnapshot | null, stats: ReturnType<typeof computeTabStats>, reviewsSession?: SessionRow) {
+  const tabs: { id: PrTab; label: string; count?: number; unread?: boolean }[] = [
+    { id: "mine", label: "Mine", count: data ? stats.mineCount : undefined },
+    { id: "reviewing", label: "Reviewing", count: data ? stats.reviewingCount : undefined },
+    { id: "all", label: "All", count: data ? data.prs.length : undefined },
+  ]
+  if (reviewsSession) tabs.push({ id: "feed", label: "Feed", unread: Boolean(reviewsSession.unread) })
+  return tabs
+}
+
 export function PrsView({ portal }: { portal: Portal }) {
   const { data, error, refreshing } = usePrs(true)
   const { go } = useDrawer()
@@ -622,18 +664,7 @@ export function PrsView({ portal }: { portal: Portal }) {
 
   const reviewsSession = portal.sessions.find(s => s.reviews)
   const sessionsById = useMemo(() => new Map(portal.sessions.map(s => [s.id, s])), [portal.sessions])
-  const tabStats = useMemo(() => {
-    const prs = data?.prs ?? []
-    const mine = prs.filter(p => p.mine)
-    const reviewing = prs.filter(p => !p.mine)
-    const active = tab === "mine" ? mine : tab === "reviewing" ? reviewing : tab === "all" ? prs : []
-    return {
-      mineCount: mine.length, reviewingCount: reviewing.length,
-      attentionInTab: active.filter(p => !p.draft && needsAttention(p)).length,
-      readyInTab: active.filter(p => p.status === "ready_to_merge").length,
-    }
-  }, [data, tab])
-
+  const tabStats = useMemo(() => computeTabStats(data, tab), [data, tab])
   const filtering = Boolean(deferredQuery.trim()) || statusFilter !== "all"
   const groups = useMemo(() => visiblePrGroups(data, tab, deferredQuery, statusFilter), [data, tab, deferredQuery, statusFilter])
   const hiddenCount = useMemo(() => (filtering ? 0 : groups.filter(g => g.staleOrDraft).reduce((s, g) => s + g.members.length, 0)), [groups, filtering])
@@ -649,8 +680,7 @@ export function PrsView({ portal }: { portal: Portal }) {
   }, [])
   const openChat = useCallback((session: string) => { portal.prefetch(session); go(`#/c/${session}`) }, [portal, go])
   const startChatForPr = useCallback(async (pr: PrItem, options?: { prompt?: string; actionLabel?: string }) => {
-    setStartingKey(pr.key)
-    setActionError("")
+    setStartingKey(pr.key); setActionError("")
     try {
       const result = await startReviewChat(pr, options)
       if (result.preview) setPreviewPlan(result)
@@ -702,12 +732,7 @@ export function PrsView({ portal }: { portal: Portal }) {
     return () => window.removeEventListener("keydown", handleNavKey)
   }, [keyboardEnabled])
 
-  const tabs: { id: PrTab; label: string; count?: number; unread?: boolean }[] = [
-    { id: "mine", label: "Mine", count: data ? tabStats.mineCount : undefined },
-    { id: "reviewing", label: "Reviewing", count: data ? tabStats.reviewingCount : undefined },
-    { id: "all", label: "All", count: data ? data.prs.length : undefined },
-    ...(reviewsSession ? [{ id: "feed" as const, label: "Feed", unread: Boolean(reviewsSession.unread) }] : []),
-  ]
+  const tabs = buildPrTabs(data, tabStats, reviewsSession)
   const shownError = actionError || error || data?.error || ""
 
   return (

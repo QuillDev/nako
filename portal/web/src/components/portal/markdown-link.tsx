@@ -6,8 +6,9 @@ import { loadedMarkdown } from "@/lib/markdown"
 import { Chip } from "@/components/ui/chip"
 import { CHAT_HREF, GROUP_HREF, shortId, useChatTitle, useGroupRef } from "@/lib/session-refs"
 import type { GroupColor } from "@/lib/types"
+import { prOf } from "@/lib/prs"
 import { GROUP_HEX } from "./groups"
-import { PrChip, prOf } from "./pr-chip"
+import { PrChip } from "./pr-chip"
 
 type LinkProps = ComponentProps<"a"> & { node?: unknown }
 

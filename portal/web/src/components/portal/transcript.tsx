@@ -1,5 +1,5 @@
-import { AlertCircleIcon, CheckIcon, ClockIcon, CopyIcon, CornerDownLeftIcon, FileIcon, ForwardIcon, ImageOffIcon, LoaderCircleIcon, LoaderIcon, PauseIcon, Volume2Icon, XIcon } from "lucide-react"
-import { createContext, memo, type MouseEvent, type ReactNode, useContext, useEffect, useMemo, useRef, useState } from "react"
+import { AlertCircleIcon, CheckIcon, ClockIcon, CopyIcon, CornerDownLeftIcon, FileIcon, ForwardIcon, ImageOffIcon, LoaderCircleIcon, LoaderIcon, PauseIcon, ThumbsDownIcon, ThumbsUpIcon, Volume2Icon, XIcon } from "lucide-react"
+import { createContext, memo, type MouseEvent, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react"
 import { useStickToBottomContext } from "use-stick-to-bottom"
 import { ChainOfThought, ChainOfThoughtContent, ChainOfThoughtHeader, ChainOfThoughtStep } from "@/components/ai-elements/chain-of-thought"
 import { Message, MessageContent, MessageResponse } from "@/components/ai-elements/message"
@@ -8,7 +8,7 @@ import { Shimmer } from "@/components/ai-elements/shimmer"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
-import { downloadUrl, fileUrl } from "@/lib/api"
+import { api, downloadUrl, fileUrl } from "@/lib/api"
 import { SharedSecret } from "./secrets"
 import { GroupMention, markdownComponents } from "./markdown-link"
 import { copyReplyText, isHtml, isImage, splitReply, splitUserTurn } from "@/lib/media"
@@ -28,7 +28,7 @@ type Step = { key: string; name: string; context: string; state: "done" | "runni
 
 type Block =
   | { kind: "user"; key: string; text: string; at?: number; images?: string[]; steered?: boolean }
-  | { kind: "assistant"; key: string; text: string; at?: number; reasoning?: string; label?: string; sender?: Sender; steered?: boolean }
+  | { kind: "assistant"; key: string; text: string; at?: number; reasoning?: string; label?: string; sender?: Sender; steered?: boolean; rowId?: number }
   | { kind: "day"; key: string; at: number }
   | { kind: "tools"; key: string; steps: Step[] }
   | { kind: "note"; key: string; text: string }
@@ -94,7 +94,7 @@ function blocks(messages: HistoryMessage[], notes: Note[] = [], quiet = false): 
     }
     if (m.role === "user" && m.origin?.type === "cron" && !m.sender) out.push({ kind: "assistant", key, text: m.text, at, label: m.origin.id || "cron" })
     else if (m.role === "user" && m.sender) out.push({ kind: "assistant", key, text: m.text, at, sender: m.sender, steered: m.steered })
-    else out.push(m.role === "user" ? { kind: "user", key, text: m.text, at, images: m.images, steered: m.steered } : { kind: "assistant", key, text: m.text, at, reasoning: quiet ? undefined : m.reasoning, label: m.label })
+    else out.push(m.role === "user" ? { kind: "user", key, text: m.text, at, images: m.images, steered: m.steered } : { kind: "assistant", key, text: m.text, at, reasoning: quiet ? undefined : m.reasoning, label: m.label, rowId: typeof m.row_id === "number" ? m.row_id : undefined })
   })
   notesAt(messages.length)
   flush()
@@ -470,6 +470,52 @@ function CopyReply({ text }: { text: string }) {
   </>
 }
 
+// Your thumbs in this chat by reply row, and how to change one. Null where votes aren't kept
+// (a mini chat, or a Nako from before votes).
+type Votes = { mine: Record<string, number>; set: (row: number, vote: number) => void }
+const VotesContext = createContext<Votes | null>(null)
+
+function useChatVotes(session: string, on: boolean): Votes | null {
+  // Kept with the chat it was read for, so another chat never shows this one's thumbs.
+  const [state, setState] = useState<{ session: string; mine: Record<string, number> } | null>(null)
+  useEffect(() => {
+    if (!on) return
+    const controller = new AbortController()
+    api<Record<string, number>>(`/api/sessions/${session}/votes`, { signal: controller.signal }).then(mine => setState({ session, mine }), () => {})
+    return () => controller.abort()
+  }, [session, on])
+  // The vote shown before a click, so a failed save puts it back.
+  const shown = useRef(state)
+  useEffect(() => { shown.current = state }, [state])
+  const set = useCallback((row: number, vote: number) => {
+    const current = shown.current
+    const before = current?.session === session ? current.mine[row] ?? 0 : 0
+    const change = (value: number) => setState(old => (old?.session === session ? { session, mine: { ...old.mine, [row]: value } } : old))
+    change(vote)
+    api(`/api/sessions/${session}/votes`, { method: "POST", body: { row_id: row, vote } }).catch(() => change(before))
+  }, [session])
+  const mine = on && state?.session === session ? state.mine : null
+  return useMemo(() => (mine ? { mine, set } : null), [mine, set])
+}
+
+function VoteButtons({ row }: { row: number }) {
+  const votes = useContext(VotesContext)
+  if (!votes) return null
+  const mine = votes.mine[row] ?? 0
+  const button = (vote: 1 | -1, label: string, Icon: typeof ThumbsUpIcon) => (
+    <button
+      type="button"
+      aria-label={label}
+      aria-pressed={mine === vote}
+      className="copy-reply rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground aria-pressed:bg-accent aria-pressed:text-foreground aria-pressed:opacity-100 focus-visible:opacity-100 focus-visible:outline focus-visible:outline-ring"
+      onClick={() => votes.set(row, mine === vote ? 0 : vote)}
+    >
+      <Icon className="size-3.5" />
+    </button>
+  )
+  return <>{button(1, "Good reply", ThumbsUpIcon)}{button(-1, "Bad reply", ThumbsDownIcon)}</>
+}
+
 // Read a reply aloud in the profile's voice (Settings > Model & profile). The first click makes the clip on the
 // server (kept there, so later plays cost nothing); after that the button plays and pauses it.
 // Clear the reading marks: on unmount, and when a clip finishes.
@@ -607,7 +653,8 @@ const Assistant = memo(function Assistant({
   sender,
   steered,
   streaming,
-}: { session: string; text: string; at?: number; reasoning?: string; label?: string; sender?: Sender; steered?: boolean; streaming?: boolean }) {
+  rowId,
+}: { session: string; text: string; at?: number; reasoning?: string; label?: string; sender?: Sender; steered?: boolean; streaming?: boolean; rowId?: number }) {
   const { body: raw, files } = useMemo(() => splitReply(text), [text])
   // A shared secret's card sits where its SECRET: line was, between the text around it.
   const parts = useMemo(() => splitSecrets(raw, streaming).map((p): ReplyPart => (p.text === undefined ? p : { text: linkSessionRefs(p.text) })), [raw, streaming])
@@ -655,6 +702,7 @@ const Assistant = memo(function Assistant({
         {at !== undefined && <Stamp at={at} />}
         {!streaming && copyable && <CopyReply text={copyable} />}
         {!streaming && copyable && canRead && <ReadAloud speed={readSpeed} text={copyable} />}
+        {!streaming && rowId !== undefined && <VoteButtons row={rowId} />}
       </div>}
     </Message>
   )
@@ -676,7 +724,7 @@ const HistoryBlocks = memo(function HistoryBlocks({
         ) : b.kind === "day" ? (
           <Day at={b.at} key={b.key} />
         ) : b.kind === "assistant" ? (
-          <Assistant at={b.at} key={b.key} label={b.label} reasoning={b.reasoning} sender={b.sender} session={session} steered={b.steered} text={b.text} />
+          <Assistant at={b.at} key={b.key} label={b.label} reasoning={b.reasoning} rowId={b.rowId} sender={b.sender} session={session} steered={b.steered} text={b.text} />
         ) : b.kind === "note" ? (
           <CommandNote key={b.key} text={b.text} />
         ) : b.kind === "system" ? (
@@ -767,15 +815,18 @@ export const Transcript = memo(function Transcript({
   compact?: boolean
   onRetry?: (clientId: string) => void
 }) {
+  const votes = useChatVotes(session, !compact)
   return (
     <Compact.Provider value={compact}>
-      <TooltipProvider delayDuration={300}>
-        <StopScrollProvider>
-          <HistoryBlocks messages={messages} notes={notes} quiet={quiet} session={session} />
-          <LiveTail live={live} messages={messages} quiet={quiet} running={running} session={session} />
-          <PendingTail onRetry={onRetry} pending={pending} session={session} />
-        </StopScrollProvider>
-      </TooltipProvider>
+      <VotesContext.Provider value={votes}>
+        <TooltipProvider delayDuration={300}>
+          <StopScrollProvider>
+            <HistoryBlocks messages={messages} notes={notes} quiet={quiet} session={session} />
+            <LiveTail live={live} messages={messages} quiet={quiet} running={running} session={session} />
+            <PendingTail onRetry={onRetry} pending={pending} session={session} />
+          </StopScrollProvider>
+        </TooltipProvider>
+      </VotesContext.Provider>
     </Compact.Provider>
   )
 })

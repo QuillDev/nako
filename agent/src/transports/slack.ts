@@ -8,6 +8,7 @@ import { z } from "zod";
 import type { InboundMessage, NakoRuntime, TurnSink } from "../runtime.ts";
 import { chunkText, extractMediaLines, TURN_FAILED_NOTE } from "./discord.ts";
 
+import { voteOf } from "../db/votes.ts";
 import { SLACK_NO_REPLY } from "./slack-silence.ts";
 
 const API = "https://slack.com/api";
@@ -39,6 +40,14 @@ const MessageEventSchema = z.looseObject({
 });
 
 type SlackMessage = z.infer<typeof MessageEventSchema>;
+
+const ReactionEventSchema = z.looseObject({
+  type: z.enum(["reaction_added", "reaction_removed"]),
+  user: z.string(),
+  reaction: z.string(),
+  item_user: z.string().optional(),
+  item: z.looseObject({ type: z.string(), channel: z.string(), ts: z.string() }),
+});
 
 export type SlackOptions = {
   botToken: string;
@@ -353,8 +362,44 @@ export class SlackTransport {
     }
     if (envelope.type !== "events_api") return;
     const event = z.looseObject({ event: z.unknown() }).safeParse(envelope.payload);
+    const reaction = event.success ? ReactionEventSchema.safeParse(event.data.event) : null;
+    if (reaction?.success) {
+      void this.#onReaction(reaction.data).catch((error: unknown) => console.error("slack: saving a vote failed", error));
+      return;
+    }
     const message = event.success ? MessageEventSchema.safeParse(event.data.event) : null;
     if (message?.success) void this.#onMessage(message.data);
+  }
+
+  /** A 👍 or 👎 on one of the bot's messages is a vote on that reply; taking it off takes the vote back. */
+  async #onReaction(event: z.infer<typeof ReactionEventSchema>): Promise<void> {
+    const vote = voteOf(event.reaction);
+    if (!vote || event.item.type !== "message" || !this.#botUserId || event.item_user !== this.#botUserId) return;
+    const { channel, ts } = event.item;
+    const votes = this.runtime.votes;
+    if (event.type === "reaction_removed") {
+      await votes.retract("slack", channel, ts, event.user, vote);
+      return;
+    }
+    await votes.cast({ platform: "slack", channel, messageId: ts, voter: event.user, voterName: await this.#displayName({ user: event.user }),
+      profile: this.#options.profile ?? this.runtime.profile, vote, text: await this.#messageText(channel, ts) });
+  }
+
+  /** One message's text, top-level or in a thread; null when Slack won't say. */
+  async #messageText(channel: string, ts: string): Promise<string | null> {
+    try {
+      // conversations.replies finds a message in a thread too, and rejects a JSON body.
+      const res = await this.#fetch(`${this.#api}/conversations.replies`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${this.#options.botToken}` },
+        body: new URLSearchParams({ channel, ts, limit: "1", inclusive: "true" }),
+      });
+      const json = z.looseObject({ messages: z.array(z.looseObject({ ts: z.string(), text: z.string().default("") })).default([]) }).parse(await res.json());
+      return json.messages.find((m) => m.ts === ts)?.text ?? null;
+    } catch (error) {
+      console.error("slack: couldn't read the voted message", error);
+      return null;
+    }
   }
 
   /** A mention arrives as both `message` and `app_mention`; only the first counts. */
@@ -565,7 +610,7 @@ export class SlackTransport {
    */
   #sink(channel: string, threadTs: string | null, chatId: string, addressed = true): TurnSink {
     return {
-      finished: async (_session, result) => {
+      finished: async (session, result) => {
         if (!result.text || result.text.trim() === SLACK_NO_REPLY) return;
         try {
           if (result.outcome === "failure") {
@@ -576,6 +621,7 @@ export class SlackTransport {
             return;
           }
           const ids = await this.post(channel, result.text, threadTs);
+          await this.runtime.votes.rememberSent("slack", channel, ids, session.id);
           if (!threadTs) {
             for (const id of ids) await this.runtime.store.setKv(this.#replyKey(channel, id), chatId);
           }

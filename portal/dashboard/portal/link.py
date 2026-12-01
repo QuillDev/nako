@@ -91,10 +91,13 @@ BACKEND_SYNC = (
     "model_options",
     "set_model_options",
     "session_model",
+    "votes",
+    "chat_votes",
+    "set_vote",
 )
 # These are awaited.
 # Calls only some backends answer; the others leave them out.
-OPTIONAL_SYNC = ("agent_errors", "turn_timings", "turn_timeline")
+OPTIONAL_SYNC = ("agent_errors", "turn_timings", "turn_timeline", "votes", "chat_votes", "set_vote")
 BACKEND_ASYNC = ("restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "resolve", "set_session_model")
 # Reads the server answers itself from the session store while no gateway is connected.
 OFFLINE_READS = ("thread", "chat_of", "title_of", "search_sessions")

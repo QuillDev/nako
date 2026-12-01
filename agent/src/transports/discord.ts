@@ -5,6 +5,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { z } from "zod";
+import { voteOf } from "../db/votes.ts";
 import type { NakoRuntime, TurnSink } from "../runtime.ts";
 
 export const DISCORD_LIMIT = 2000;
@@ -12,8 +13,8 @@ export const DISCORD_LIMIT = 2000;
 export const TURN_FAILED_NOTE = "something went wrong on my end, try again in a minute.";
 const API = "https://discord.com/api/v10";
 const GATEWAY = "wss://gateway.discord.gg/?v=10&encoding=json";
-// GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT
-const INTENTS = 1 | (1 << 9) | (1 << 12) | (1 << 15);
+// GUILDS | GUILD_MESSAGES | GUILD_MESSAGE_REACTIONS | DIRECT_MESSAGES | DIRECT_MESSAGE_REACTIONS | MESSAGE_CONTENT
+const INTENTS = 1 | (1 << 9) | (1 << 10) | (1 << 12) | (1 << 13) | (1 << 15);
 const EDIT_EVERY_MS = 1500;
 const MEDIA_LINE_RE = /^\s*MEDIA:\s*(.+?)\s*$/;
 
@@ -78,6 +79,15 @@ const MessageCreateSchema = z.looseObject({
   author: z.looseObject({ id: z.string(), username: z.string().optional(), bot: z.boolean().optional() }),
   mentions: z.array(z.looseObject({ id: z.string() })).default([]),
   attachments: z.array(z.looseObject({ url: z.string(), filename: z.string(), content_type: z.string().optional() })).default([]),
+});
+
+const ReactionSchema = z.looseObject({
+  user_id: z.string(),
+  channel_id: z.string(),
+  message_id: z.string(),
+  message_author_id: z.string().optional(),
+  emoji: z.looseObject({ name: z.string().nullish() }),
+  member: z.looseObject({ user: z.looseObject({ username: z.string().optional() }).optional() }).optional(),
 });
 
 /** A Gateway session another process can resume, so Discord replays what it sent in between. */
@@ -330,6 +340,32 @@ export class DiscordTransport {
       const message = MessageCreateSchema.safeParse(data);
       if (message.success) void this.#onMessage(message.data);
     }
+    if (type === "MESSAGE_REACTION_ADD" || type === "MESSAGE_REACTION_REMOVE") {
+      const reaction = ReactionSchema.safeParse(data);
+      if (reaction.success) void this.#onReaction(type === "MESSAGE_REACTION_ADD", reaction.data).catch((error: unknown) => console.error("discord: saving a vote failed", error));
+    }
+  }
+
+  /**
+   * A 👍 or 👎 on one of the bot's messages is a vote on that reply; taking it off takes the vote
+   * back. A removal doesn't say whose message it was, but only the bot's messages hold votes.
+   */
+  async #onReaction(added: boolean, reaction: z.infer<typeof ReactionSchema>): Promise<void> {
+    const vote = voteOf(reaction.emoji.name ?? "");
+    if (!vote || reaction.user_id === this.#botId) return;
+    const { channel_id: channel, message_id: messageId, user_id: voter } = reaction;
+    if (!added) {
+      await this.runtime.votes.retract("discord", channel, messageId, voter, vote);
+      return;
+    }
+    if (!this.#botId || reaction.message_author_id !== this.#botId) return;
+    const sent = await this.#rest("GET", `/channels/${channel}/messages/${messageId}`)
+      .then((m) => z.looseObject({ content: z.string().default("") }).parse(m).content, (error: unknown) => {
+        console.error("discord: couldn't read the voted message", error);
+        return null;
+      });
+    await this.runtime.votes.cast({ platform: "discord", channel, messageId, voter, voterName: reaction.member?.user?.username ?? null,
+      profile: this.#options.profile ?? this.runtime.profile, vote, text: sent });
   }
 
   async #onMessage(message: z.infer<typeof MessageCreateSchema>): Promise<void> {
@@ -407,7 +443,7 @@ export class DiscordTransport {
           else messageId = (await this.send(channelId, text, replyTo))[0] ?? null;
         });
       },
-      finished: (_session, result) =>
+      finished: (session, result) =>
         void queue(async () => {
           if (!result.text) return;
           if (result.outcome === "failure" && !direct) {
@@ -418,17 +454,20 @@ export class DiscordTransport {
             else await this.send(channelId, note, replyTo);
             return;
           }
+          const ids: string[] = [];
           if (!messageId) {
-            await this.send(channelId, result.text, replyTo, uploads);
-            return;
+            ids.push(...await this.send(channelId, result.text, replyTo, uploads));
+          } else {
+            const { text, media } = uploads ? extractMediaLines(result.text) : { text: result.text, media: [] };
+            if (text) {
+              const [first, ...rest] = chunkText(text, DISCORD_LIMIT);
+              await this.edit(channelId, messageId, first!);
+              ids.push(messageId);
+              for (const chunk of rest) ids.push(...await this.send(channelId, chunk));
+            }
+            if (media.length > 0) ids.push(await this.#uploadFiles(channelId, "", media));
           }
-          const { text, media } = uploads ? extractMediaLines(result.text) : { text: result.text, media: [] };
-          if (text) {
-            const [first, ...rest] = chunkText(text, DISCORD_LIMIT);
-            await this.edit(channelId, messageId, first!);
-            for (const chunk of rest) await this.send(channelId, chunk);
-          }
-          if (media.length > 0) await this.#uploadFiles(channelId, "", media);
+          await this.runtime.votes.rememberSent("discord", channelId, ids, session.id);
         }),
     };
   }

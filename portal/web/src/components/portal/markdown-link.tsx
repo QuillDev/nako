@@ -3,7 +3,10 @@
 // Android shell all just switch chats. Every other link renders as Streamdown draws it.
 import type { ComponentProps } from "react"
 import { loadedMarkdown } from "@/lib/markdown"
-import { CHAT_HREF, useChatTitle } from "@/lib/session-refs"
+import { Chip } from "@/components/ui/chip"
+import { CHAT_HREF, GROUP_HREF, shortId, useChatTitle, useGroupRef } from "@/lib/session-refs"
+import type { GroupColor } from "@/lib/types"
+import { GROUP_HEX } from "./groups"
 import { PrChip, prOf } from "./pr-chip"
 
 type LinkProps = ComponentProps<"a"> & { node?: unknown }
@@ -14,6 +17,17 @@ function ChatLink({ session, children }: { session: string; children: React.Reac
     <a className="wrap-anywhere text-primary font-medium underline" data-chat-link={session} href={`${CHAT_HREF}${session}`}>
       {title || children}
     </a>
+  )
+}
+
+/** A tagged group, as its colored chip with the group's name. */
+export function GroupMention({ id }: { id: string }) {
+  const group = useGroupRef(id)
+  const color = group ? GROUP_HEX[group.color as GroupColor] : undefined
+  return (
+    <Chip color={color ?? ""} data-group-mention={id}>
+      {group?.name || shortId(id)}
+    </Chip>
   )
 }
 
@@ -28,6 +42,7 @@ function chatOf(href: string | undefined) {
 export function MarkdownLink(props: LinkProps) {
   const session = chatOf(props.href)
   if (session) return <ChatLink session={session}>{props.children}</ChatLink>
+  if (props.href?.startsWith(GROUP_HREF)) return <GroupMention id={props.href.slice(GROUP_HREF.length)} />
   // A PR link written as its address or number becomes a chip; one with its own words keeps them.
   const pr = prOf(props.href)
   const text = typeof props.children === "string" ? props.children.trim() : ""

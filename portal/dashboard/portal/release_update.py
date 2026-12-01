@@ -13,9 +13,9 @@ import json
 import os
 import re
 import subprocess
-import urllib.request
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 # The app asks once a minute; a check this recent answers for every open tab.
@@ -80,7 +80,7 @@ class ReleaseUpdate:
             script = (self.root / "current" / "scripts" / "install.sh").read_text(encoding="utf-8")
         except OSError:
             return None
-        found = re.search(r"^repo=https://github\.com/([^/\s]+/[^/\s]+)/releases", script, re.M)
+        found = re.search(r"^repo=https://github\.com/([^/\s]+/[^/\s]+)/releases", script, re.MULTILINE)
         return found.group(1) if found else None
 
     async def _changes(self, installed, latest):

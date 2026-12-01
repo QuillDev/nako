@@ -58,9 +58,9 @@ export function useMentionMenu(enabled: boolean, session?: string) {
         const known = ChatGroup.array().parse(groups)
         rememberGroups(known)
         const g = known.map(group => ({ key: `g:${group.id}`, label: group.name, ref: `@group:${group.id}`, group }))
-        const s = [...sessions]
+        const s = sessions
           .filter(r => r.id !== session && !r.notifications && !r.reviews && !r.machine)
-          .sort((a, b) => b.started_at - a.started_at)
+          .toSorted((a, b) => b.started_at - a.started_at)
           .map(r => ({ key: `s:${r.id}`, label: r.title || r.id, ref: `@session:${r.id}` }))
         setAll([...g, ...s])
       })

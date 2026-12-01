@@ -104,7 +104,7 @@ def smoke():
             raise AssertionError('errors accessible without sign-in')
         with urlopen(Request(url, headers={'Cookie': 'portal=' + login}), timeout=3) as res:
             row = json.load(res)['errors'][0]
-            assert row['session'] == session and row['detail'] == 'Process exited with code 7'
+            assert row['session'] == session and row['detail'] == 'Process exited with code 7\ntest'
         def signed(path, body=None):
             req = Request(origin + path, data=json.dumps(body).encode() if body else None,
                           headers={'Cookie': 'portal=' + login, 'Origin': origin, 'Content-Type': 'application/json'})

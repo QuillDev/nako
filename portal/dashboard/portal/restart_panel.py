@@ -29,6 +29,17 @@ class RestartPanel:
             return None
         return await self.portal.hub.backend.restart_work()
 
+    async def reconnected(self, timeout=30):
+        """The new gateway's work once it has linked back, or None if it never does."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with suppress(ConnectionError):
+                live = await self.snapshot()
+                if live is not None:
+                    return live
+            await asyncio.sleep(0.25)
+        return None
+
     async def request(self, body):
         async with self.lock:
             plan = self.plan()
@@ -40,8 +51,12 @@ class RestartPanel:
                     raise ValueError('Invalid action')
                 action = body.get('action')
                 if action == 'start' and live and live.get('rolling'):
-                    await self.portal.hub.backend.gateway_handoff()
-                    live = await self.snapshot()
+                    try:
+                        await self.portal.hub.backend.gateway_handoff()
+                    except ConnectionError:
+                        # The old gateway drops its link once the new one serves, often before it answers.
+                        pass
+                    live = await self.reconnected()
                     plan = {'phase': 'done', 'threads': {}}
                 elif action == 'start' and plan['phase'] in ('idle', 'done', 'failed') and live:
                     if self.portal.ops.running():

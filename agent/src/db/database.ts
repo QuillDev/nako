@@ -1,19 +1,7 @@
 import { Database as BunSqlite, type SQLQueryBindings } from "bun:sqlite";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import {
-  CompiledQuery,
-  type DatabaseConnection,
-  type Driver,
-  Kysely,
-  PostgresDialect,
-  type QueryResult,
-  type RawBuilder,
-  SqliteAdapter,
-  SqliteIntrospector,
-  SqliteQueryCompiler,
-  sql,
-} from "kysely";
+import { Kysely, PostgresDialect, type RawBuilder, sql, type SqliteDatabase, SqliteDialect } from "kysely";
 import { Pool } from "pg";
 import type { z } from "zod";
 import type { Database } from "./schemas.ts";
@@ -27,96 +15,27 @@ export type AppDatabase = {
   close: () => Promise<void>;
 };
 
-class BunSqliteConnection implements DatabaseConnection {
-  readonly #db: BunSqlite;
-
-  constructor(db: BunSqlite) {
-    this.#db = db;
-  }
-
-  executeQuery<R>(compiledQuery: CompiledQuery): Promise<QueryResult<R>> {
-    const stmt = this.#db.query(compiledQuery.sql);
-    const params = compiledQuery.parameters as SQLQueryBindings[];
-    if (stmt.columnNames.length > 0) {
-      const rows = stmt.all(...params) as R[];
-      return Promise.resolve({ rows });
-    }
-    const result = stmt.run(...params);
-    return Promise.resolve({
-      numAffectedRows: BigInt(result.changes),
-      insertId: BigInt(result.lastInsertRowid),
-      rows: [],
-    });
-  }
-
-  async *streamQuery<R>(compiledQuery: CompiledQuery): AsyncIterableIterator<QueryResult<R>> {
-    const stmt = this.#db.query(compiledQuery.sql);
-    const params = compiledQuery.parameters as SQLQueryBindings[];
-    for (const row of stmt.iterate(...params)) {
-      yield { rows: [row as R] };
-    }
-  }
-}
-
-class BunSqliteDriver implements Driver {
-  readonly #db: BunSqlite;
-  readonly #connection: BunSqliteConnection;
-  #lock: Promise<void> = Promise.resolve();
-  #releaseLock: (() => void) | null = null;
-
-  constructor(path: string) {
-    if (path !== ":memory:") {
-      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    }
-    this.#db = new BunSqlite(path, { create: true });
-    if (path !== ":memory:" && existsSync(path)) {
-      chmodSync(path, 0o600);
-    }
-    this.#db.run("PRAGMA journal_mode = WAL");
-    this.#db.run("PRAGMA synchronous = NORMAL");
-    this.#db.run("PRAGMA busy_timeout = 5000");
-    this.#db.run("PRAGMA foreign_keys = ON");
-    this.#connection = new BunSqliteConnection(this.#db);
-  }
-
-  init(): Promise<void> {
-    return Promise.resolve();
-  }
-
-  async acquireConnection(): Promise<DatabaseConnection> {
-    const previous = this.#lock;
-    let release!: () => void;
-    this.#lock = new Promise<void>((res) => {
-      release = res;
-    });
-    await previous;
-    this.#releaseLock = release;
-    return this.#connection;
-  }
-
-  async beginTransaction(connection: DatabaseConnection): Promise<void> {
-    await connection.executeQuery(CompiledQuery.raw("begin"));
-  }
-
-  async commitTransaction(connection: DatabaseConnection): Promise<void> {
-    await connection.executeQuery(CompiledQuery.raw("commit"));
-  }
-
-  async rollbackTransaction(connection: DatabaseConnection): Promise<void> {
-    await connection.executeQuery(CompiledQuery.raw("rollback"));
-  }
-
-  releaseConnection(): Promise<void> {
-    const release = this.#releaseLock;
-    this.#releaseLock = null;
-    release?.();
-    return Promise.resolve();
-  }
-
-  destroy(): Promise<void> {
-    this.#db.close();
-    return Promise.resolve();
-  }
+/** Adapt Bun statements to Kysely's SQLite dialect; it owns transactions and connection locking. */
+function openSqlite(path: string): SqliteDatabase {
+  if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const db = new BunSqlite(path, { create: true });
+  if (path !== ":memory:" && existsSync(path)) chmodSync(path, 0o600);
+  db.run("PRAGMA journal_mode = WAL");
+  db.run("PRAGMA synchronous = NORMAL");
+  db.run("PRAGMA busy_timeout = 5000");
+  db.run("PRAGMA foreign_keys = ON");
+  return {
+    close: () => db.close(),
+    prepare(query) {
+      const stmt = db.query(query);
+      return {
+        reader: stmt.columnNames.length > 0,
+        all: args => stmt.all(...args as SQLQueryBindings[]),
+        run: args => stmt.run(...args as SQLQueryBindings[]),
+        iterate: args => stmt.iterate(...args as SQLQueryBindings[]),
+      };
+    },
+  };
 }
 
 // A short-lived sample per reported Portal request. Both engines support these types.
@@ -290,40 +209,18 @@ const COLUMN_MIGRATIONS = [
 ] as const;
 
 export async function openDatabase(target: string): Promise<AppDatabase> {
-  if (isPostgresUrl(target)) {
-    const pool = new Pool({ connectionString: target });
-    const db = new Kysely<Database>({
-      dialect: new PostgresDialect({ pool }),
-    });
-    for (const stmt of schemaStatements("postgres")) {
-      await sql.raw(stmt).execute(db);
-    }
-    for (const [table, column, type] of COLUMN_MIGRATIONS) {
-      await sql.raw(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${column} ${type}`).execute(db);
-    }
-    await backfillMessageSenders(db);
-    return {
-      kind: "postgres",
-      db,
-      close: async () => {
-        await db.destroy();
-      },
-    };
-  }
-
-  const db = new Kysely<Database>({
-    dialect: {
-      createAdapter: () => new SqliteAdapter(),
-      createDriver: () => new BunSqliteDriver(target),
-      createIntrospector: (instance) => new SqliteIntrospector(instance),
-      createQueryCompiler: () => new SqliteQueryCompiler(),
-    },
-  });
-  for (const stmt of schemaStatements("sqlite")) {
-    await sql.raw(stmt).execute(db);
-  }
+  const kind = isPostgresUrl(target) ? "postgres" : "sqlite";
+  const dialect = kind === "postgres"
+    ? new PostgresDialect({ pool: new Pool({ connectionString: target }) })
+    : new SqliteDialect({ database: openSqlite(target) });
+  const db = new Kysely<Database>({ dialect });
+  for (const stmt of schemaStatements(kind)) await sql.raw(stmt).execute(db);
   const colsByTable = new Map<string, Set<string>>();
   for (const [table, column, type] of COLUMN_MIGRATIONS) {
+    if (kind === "postgres") {
+      await sql.raw(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${column} ${type}`).execute(db);
+      continue;
+    }
     let cols = colsByTable.get(table);
     if (!cols) {
       const res = await sql.raw(`PRAGMA table_info(${table})`).execute(db);
@@ -336,13 +233,7 @@ export async function openDatabase(target: string): Promise<AppDatabase> {
     }
   }
   await backfillMessageSenders(db);
-  return {
-    kind: "sqlite",
-    db,
-    close: async () => {
-      await db.destroy();
-    },
-  };
+  return { kind, db, close: () => db.destroy() };
 }
 
 export async function queryRows<T extends z.ZodType>(

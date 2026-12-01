@@ -966,7 +966,7 @@ class Node:
     async def _opened(self, session, results=False, cache=True):
         opened = await self.hub.open(session, results, cache=cache)
         try:
-            opened["archived"] = await asyncio.to_thread(self.hub.backend.is_archived, session)
+            opened["archived"] = await self.hub.backend.is_archived(session)
         except ConnectionError:
             pass  # The gateway is down; keep the hub's last known archive flag.
         return opened

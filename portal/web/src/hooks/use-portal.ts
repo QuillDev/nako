@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import type { ModelSelection } from "@/components/portal/model-picker"
 import { d } from "@/lib/decode"
-import { api, dataUrlToFile, sessionPath, whenOriginMoved, whenSignedOut } from "@/lib/api"
+import { api, messageForm, sessionPath, whenOriginMoved, whenSignedOut } from "@/lib/api"
 import { desktopApp } from "@/lib/desktop-window"
 import { id as makeId } from "@/lib/id"
 import { reloadMcp } from "@/lib/mcp"
@@ -523,13 +523,8 @@ export function usePortal() {
 
   const deliver = useCallback(
     async (session: string, clientId: string, text: string, attachments: Attachment[], images: string[]) => {
-      const form = new FormData()
-      form.set("text", text)
+      const form = messageForm(text, attachments)
       form.set("id", clientId)
-      for (const a of attachments) {
-        const name = a.filename || "file"
-        form.append("file", dataUrlToFile(a.url, name, a.mediaType), name)
-      }
       try {
         const ack = await api<{ status?: string; id?: string; row_id?: number; timestamp?: number }>(sessionPath(session, "/messages"), { method: "POST", form })
         generation.current.turn += 1
@@ -568,13 +563,8 @@ export function usePortal() {
         void deliver(open.session, clientId, text, attachments, images)
         return
       }
-      const form = new FormData()
-      form.set("text", text)
+      const form = messageForm(text, attachments)
       if (model) form.set("model", JSON.stringify(model))
-      for (const a of attachments) {
-        const name = a.filename || "file"
-        form.append("file", dataUrlToFile(a.url, name, a.mediaType), name)
-      }
       try {
         const created = d.object({ session: d.string(), confirmation: d.string().optional(), message: d.string().optional() }).parse(await api<unknown>("/api/sessions", { method: "POST", form }))
         if (created.confirmation) {

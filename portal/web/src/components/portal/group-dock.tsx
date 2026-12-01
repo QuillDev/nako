@@ -189,100 +189,39 @@ function ThreadListRow({
   )
 }
 
-function AddonDrawerHeader({
-  group,
-  session,
-  leadSession,
-  expanded,
-  activeThreads,
-  archivedCount,
-  archivableCount,
-  showArchived,
-  archiveBusy,
-  onToggle,
-  onSetLead,
-  onToggleArchived,
-  onPreviewArchive,
-}: {
-  group: ChatGroup
-  session: string
-  leadSession: string | null
-  expanded: boolean
+function DrawerThreads({ activeThreads, archivedThreads, ...controls }: Omit<Parameters<typeof ThreadListRow>[0], "thread"> & {
   activeThreads: GroupThread[]
-  archivedCount: number
-  archivableCount: number
-  showArchived: boolean
-  archiveBusy: boolean
-  onToggle: () => void
-  onSetLead: (groupId: string, session: string | null) => void
-  onToggleArchived: () => void
-  onPreviewArchive: () => void
+  archivedThreads: GroupThread[]
 }) {
-  const hint = summarizeActiveHint(activeThreads, archivedCount)
+  const row = (thread: GroupThread) => <ThreadListRow key={thread.id} thread={thread} {...controls} />
   return (
-    <div
-      className={cn(
-        "flex h-[34px] items-center justify-between gap-2 bg-muted/25 px-3.5 transition-colors",
-        !expanded && "hover:bg-muted/45",
+    <div className="max-h-[min(240px,32dvh)] overflow-y-auto divide-y divide-border/50">
+      {activeThreads.map(row)}
+      {activeThreads.length === 0 && (
+        <p className="px-3 py-4 text-center text-xs text-muted-foreground">No active threads in this group</p>
       )}
-    >
-      <button
-        aria-expanded={expanded}
-        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
-        data-group-addon-toggle
-        onClick={onToggle}
-        title={expanded ? "Collapse group threads (Esc)" : "Expand group threads"}
-        type="button"
-      >
-        <GroupSwatch color={group.color} />
-        <span className="truncate text-xs font-medium text-foreground">{group.name}</span>
-        <span className="shrink-0 text-xs text-muted-foreground tabular-nums">· {activeThreads.length}</span>
-        <StatusDots threads={activeThreads} />
-        {hint && <span className="hidden truncate text-[11px] text-muted-foreground sm:inline">· {hint}</span>}
-      </button>
-
-      <div className="flex shrink-0 items-center gap-1">
-        {expanded && !leadSession && (
-          <button
-            className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
-            onClick={() => onSetLead(group.id, session)}
-            type="button"
-          >
-            Set as main
-          </button>
-        )}
-        {expanded && archivedCount > 0 && (
-          <button
-            className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
-            onClick={onToggleArchived}
-            type="button"
-          >
-            {showArchived ? "Hide archived" : `Archived (${archivedCount})`}
-          </button>
-        )}
-        {expanded && archivableCount > 0 && (
-          <button
-            className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
-            disabled={archiveBusy}
-            onClick={onPreviewArchive}
-            type="button"
-          >
-            <ArchiveIcon className="size-3" />
-            <span className="hidden sm:inline">Archive idle</span>
-          </button>
-        )}
-        <button
-          aria-expanded={expanded}
-          aria-label={expanded ? "Collapse thread list" : "Expand thread list"}
-          className="grid size-6 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
-          onClick={onToggle}
-          title={expanded ? "Collapse (Esc)" : "Expand group threads"}
-          type="button"
-        >
-          <ChevronUpIcon className={cn("size-3.5 transition-transform duration-150", expanded && "rotate-180")} />
-        </button>
-      </div>
+      {archivedThreads.length > 0 && (
+        <>
+          <div className="bg-muted/30 px-3 py-1 text-[11px] text-muted-foreground">Archived &amp; background</div>
+          {archivedThreads.map(row)}
+        </>
+      )}
     </div>
+  )
+}
+
+function ExpandThreads({ expanded, onToggle }: { expanded: boolean; onToggle: () => void }) {
+  return (
+    <button
+      aria-expanded={expanded}
+      aria-label={expanded ? "Collapse thread list" : "Expand thread list"}
+      className="grid size-6 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+      onClick={onToggle}
+      title={expanded ? "Collapse (Esc)" : "Expand group threads"}
+      type="button"
+    >
+      <ChevronUpIcon className={cn("size-3.5 transition-transform duration-150", expanded && "rotate-180")} />
+    </button>
   )
 }
 
@@ -319,25 +258,18 @@ function AddonListDrawer({
   const [archivePreview, setArchivePreview] = useState<GroupArchiveIdleResult | null>(null)
   const [archiveBusy, setArchiveBusy] = useState(false)
 
-  const previewArchive = async () => {
+  const archiveIdle = async (preview: boolean) => {
     setArchiveBusy(true)
     try {
-      setArchivePreview(await archiveIdleInGroup(group.id, { dry_run: true }))
+      const result = await archiveIdleInGroup(group.id, { dry_run: preview })
+      setArchivePreview(preview ? result : null)
+      if (!preview) onReload()
     } finally {
       setArchiveBusy(false)
     }
   }
-
-  const confirmArchive = async () => {
-    setArchiveBusy(true)
-    try {
-      await archiveIdleInGroup(group.id, { dry_run: false })
-      setArchivePreview(null)
-      onReload()
-    } finally {
-      setArchiveBusy(false)
-    }
-  }
+  const archivedCount = archivedThreads.length
+  const hint = summarizeActiveHint(activeThreads, archivedCount)
 
   return (
     <div
@@ -347,21 +279,60 @@ function AddonListDrawer({
       )}
       data-group-dock-drawer={expanded ? "list" : "addon"}
     >
-      <AddonDrawerHeader
-        activeThreads={activeThreads}
-        archivableCount={archivableCount}
-        archiveBusy={archiveBusy}
-        archivedCount={archivedThreads.length}
-        expanded={expanded}
-        group={group}
-        leadSession={leadSession}
-        onPreviewArchive={() => void previewArchive()}
-        onSetLead={onSetLead}
-        onToggle={onToggle}
-        onToggleArchived={() => setShowArchived(s => !s)}
-        session={session}
-        showArchived={showArchived}
-      />
+      <div
+        className={cn(
+          "flex h-[34px] items-center justify-between gap-2 bg-muted/25 px-3.5 transition-colors",
+          !expanded && "hover:bg-muted/45",
+        )}
+      >
+        <button
+          aria-expanded={expanded}
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+          data-group-addon-toggle
+          onClick={onToggle}
+          title={expanded ? "Collapse group threads (Esc)" : "Expand group threads"}
+          type="button"
+        >
+          <GroupSwatch color={group.color} />
+          <span className="truncate text-xs font-medium text-foreground">{group.name}</span>
+          <span className="shrink-0 text-xs text-muted-foreground tabular-nums">· {activeThreads.length}</span>
+          <StatusDots threads={activeThreads} />
+          {hint && <span className="hidden truncate text-[11px] text-muted-foreground sm:inline">· {hint}</span>}
+        </button>
+
+        <div className="flex shrink-0 items-center gap-1">
+          {expanded && !leadSession && (
+            <button
+              className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+              onClick={() => onSetLead(group.id, session)}
+              type="button"
+            >
+              Set as main
+            </button>
+          )}
+          {expanded && archivedCount > 0 && (
+            <button
+              className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+              onClick={() => setShowArchived(s => !s)}
+              type="button"
+            >
+              {showArchived ? "Hide archived" : `Archived (${archivedCount})`}
+            </button>
+          )}
+          {expanded && archivableCount > 0 && (
+            <button
+              className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
+              disabled={archiveBusy}
+              onClick={() => void archiveIdle(true)}
+              type="button"
+            >
+              <ArchiveIcon className="size-3" />
+              <span className="hidden sm:inline">Archive idle</span>
+            </button>
+          )}
+          <ExpandThreads expanded={expanded} onToggle={onToggle} />
+        </div>
+      </div>
 
       <div
         aria-hidden={!expanded}
@@ -373,28 +344,14 @@ function AddonListDrawer({
         inert={!expanded}
       >
         <div className={cn("overflow-hidden", expanded && "border-t border-border/60")}>
-          <div className="max-h-[min(240px,32dvh)] overflow-y-auto divide-y divide-border/50">
-            {activeThreads.map(thread => (
-              <ThreadListRow key={thread.id} now={now} onOpenMini={onOpenMini} prefetch={prefetch} thread={thread} />
-            ))}
-            {activeThreads.length === 0 && (
-              <p className="px-3 py-4 text-center text-xs text-muted-foreground">No active threads in this group</p>
-            )}
-            {showArchived && archivedThreads.length > 0 && (
-              <>
-                <div className="bg-muted/30 px-3 py-1 text-[11px] text-muted-foreground">Archived &amp; background</div>
-                {archivedThreads.map(thread => (
-                  <ThreadListRow key={thread.id} now={now} onOpenMini={onOpenMini} prefetch={prefetch} thread={thread} />
-                ))}
-              </>
-            )}
-          </div>
+          <DrawerThreads activeThreads={activeThreads} archivedThreads={showArchived ? archivedThreads : []}
+            now={now} onOpenMini={onOpenMini} prefetch={prefetch} />
 
           {archivePreview && (
             <ArchivePreviewStrip
               busy={archiveBusy}
               onClose={() => setArchivePreview(null)}
-              onConfirm={() => void confirmArchive()}
+              onConfirm={() => void archiveIdle(false)}
               result={archivePreview}
             />
           )}
@@ -566,16 +523,13 @@ function StageThreeFusedChat({
         <Composer
           attached
           attachedTarget={{ title: thread.title, color: group.color }}
-          command={composer.command}
-          commands={composer.commands}
+          {...composer}
           draftKey={`draft:${thread.id}`}
           inChat
           placeholder={`Message ${thread.title}…`}
           running={thread.status === "working" || running}
           send={sendToMini}
           session={thread.id}
-          setError={composer.setError}
-          stop={composer.stop}
         />
       </div>
     </div>
@@ -658,15 +612,11 @@ export const GroupComposerDock = memo(function GroupComposerDock({
   if (!data || (peers.active.length === 0 && peers.archived.length === 0)) {
     return (
       <Composer
-        command={composer.command}
-        commands={composer.commands}
+        {...composer}
         draftKey={draftKey}
         inChat
         running={running}
-        send={composer.send}
         session={session}
-        setError={composer.setError}
-        stop={composer.stop}
       />
     )
   }
@@ -716,15 +666,11 @@ export const GroupComposerDock = memo(function GroupComposerDock({
       >
         <Composer
           attached
-          command={composer.command}
-          commands={composer.commands}
+          {...composer}
           draftKey={draftKey}
           inChat
           running={running}
-          send={composer.send}
           session={session}
-          setError={composer.setError}
-          stop={composer.stop}
         />
       </div>
     </div>

@@ -601,23 +601,16 @@ class Store:
             "linked_at=excluded.linked_at",
             (session, repo, number, url, title[:200], branch[:160], base[:160], clean_state, now),
         )
-        rows = self._run(
-            "SELECT session, repo, number, url, title, branch, base, state, linked_at "
-            "FROM session_prs WHERE session=? AND repo=? AND number=?",
-            (session, repo, number),
-        )
-        r = rows[0]
-        return {
-            "session": r[0],
-            "repo": r[1],
-            "number": r[2],
-            "url": r[3],
-            "title": r[4],
-            "branch": r[5],
-            "base": r[6],
-            "state": r[7],
-            "linked_at": r[8],
-        }
+        return self._session_pr_rows("WHERE session=? AND repo=? AND number=?", (session, repo, number))[0]
+
+    def _session_pr_rows(self, where="", args=()):
+        with self.lock:
+            cursor = self.db.execute(
+                "SELECT session, repo, number, url, title, branch, base, state, linked_at "
+                f"FROM session_prs {where} ORDER BY linked_at DESC", args,
+            )
+            cursor.row_factory = sqlite3.Row
+            return [dict(row) for row in cursor]
 
     def set_session_pr_state(self, repo: str, number: int, state: str) -> None:
         """Record where a linked PR ended up ("merged" or "closed") on every chat that links it."""
@@ -631,28 +624,6 @@ class Store:
             return cursor.rowcount > 0
 
     def session_prs(self, session: str | None = None) -> list[dict]:
-        if session is not None:
-            rows = self._run(
-                "SELECT session, repo, number, url, title, branch, base, state, linked_at "
-                "FROM session_prs WHERE session=? ORDER BY linked_at DESC",
-                (session,),
-            )
-        else:
-            rows = self._run(
-                "SELECT session, repo, number, url, title, branch, base, state, linked_at "
-                "FROM session_prs ORDER BY linked_at DESC"
-            )
-        return [
-            {
-                "session": r[0],
-                "repo": r[1],
-                "number": r[2],
-                "url": r[3],
-                "title": r[4],
-                "branch": r[5],
-                "base": r[6],
-                "state": r[7],
-                "linked_at": r[8],
-            }
-            for r in rows
-        ]
+        if session is None:
+            return self._session_pr_rows()
+        return self._session_pr_rows("WHERE session=?", (session,))

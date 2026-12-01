@@ -1,7 +1,8 @@
+import { pollingCache, pollVisible } from "./polling-cache"
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react"
 import type { Note } from "@/components/portal/transcript"
 import type { Attachment } from "@/hooks/use-portal"
-import { api, dataUrlToFile, sessionPath } from "@/lib/api"
+import { api, messageForm, sessionPath } from "@/lib/api"
 import type { HistoryMessage, Live, OpenSession } from "@/lib/types"
 
 type CacheEntry = {
@@ -19,50 +20,12 @@ type PreviewTurn = {
 
 const EMPTY: CacheEntry = { messages: [], running: false, live: null, loaded: false, error: "" }
 const EMPTY_PREVIEW: PreviewTurn[] = []
-const cache = new Map<string, CacheEntry>()
 const previewTurns = new Map<string, PreviewTurn[]>()
-const inflight = new Map<string, Promise<void>>()
-const listeners = new Set<() => void>()
-
-function emit() {
-  for (const listener of listeners) listener()
-}
-
-function subscribe(listener: () => void) {
-  listeners.add(listener)
-  return () => listeners.delete(listener)
-}
-
-export function loadMiniThread(sessionId: string): Promise<void> {
-  const running = inflight.get(sessionId)
-  if (running) return running
-  const task = (async () => {
-    try {
-      const opened = await api<OpenSession>(sessionPath(sessionId))
-      cache.set(sessionId, {
-        messages: opened.messages ?? [],
-        running: Boolean(opened.running),
-        live: opened.live ?? null,
-        loaded: true,
-        error: "",
-      })
-    } catch (err) {
-      const prev = cache.get(sessionId)
-      cache.set(sessionId, {
-        messages: prev?.messages ?? [],
-        running: prev?.running ?? false,
-        live: prev?.live ?? null,
-        loaded: true,
-        error: (err as Error).message,
-      })
-    } finally {
-      inflight.delete(sessionId)
-      emit()
-    }
-  })()
-  inflight.set(sessionId, task)
-  return task
-}
+const cache = pollingCache(EMPTY, async id => {
+  const opened = await api<OpenSession>(sessionPath(id))
+  return { messages: opened.messages ?? [], running: Boolean(opened.running), live: opened.live ?? null, loaded: true, error: "" }
+}, (previous, error) => ({ ...previous, loaded: true, error: error.message }))
+export const loadMiniThread = cache.load
 
 export function appendPreviewMessage(
   sessionId: string,
@@ -84,16 +47,11 @@ export function appendPreviewMessage(
     ...prev,
     { message, note: `Preview only · would send to ${threadTitle}` },
   ])
-  emit()
+  cache.emit()
 }
 
 export async function sendMiniMessage(sessionId: string, text: string, attachments: Attachment[] = []) {
-  const form = new FormData()
-  form.append("text", text)
-  const files = await Promise.all(
-    attachments.map(file => dataUrlToFile(file.url, file.filename || "attachment", file.mediaType)),
-  )
-  for (const file of files) form.append("file", file)
+  const form = messageForm(text, attachments, "attachment")
   await api(sessionPath(sessionId, "/messages"), { method: "POST", form })
   await loadMiniThread(sessionId)
 }
@@ -106,11 +64,11 @@ export function useMiniThread(
 ) {
   const { active = false, syncKey = "" } = options
   const entry = useSyncExternalStore(
-    subscribe,
-    () => (sessionId ? cache.get(sessionId) ?? EMPTY : EMPTY),
+    cache.subscribe,
+    () => cache.get(sessionId),
   )
   const local = useSyncExternalStore(
-    subscribe,
+    cache.subscribe,
     () => (sessionId ? previewTurns.get(sessionId) ?? EMPTY_PREVIEW : EMPTY_PREVIEW),
   )
   const reload = useCallback(() => {
@@ -119,25 +77,19 @@ export function useMiniThread(
 
   useEffect(() => {
     if (!sessionId) return
+    // A changed socket sync key invalidates the cached view even when its id stays the same.
     if (syncKey.length >= 0) void loadMiniThread(sessionId)
   }, [sessionId, syncKey])
 
   const polling = Boolean(sessionId && (active || entry.running))
   useEffect(() => {
     if (!sessionId || !polling) return
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") void loadMiniThread(sessionId)
-    }, MINI_POLL_MS)
-    const onVisible = () => {
-      if (document.visibilityState === "visible") void loadMiniThread(sessionId)
-    }
-    document.addEventListener("visibilitychange", onVisible)
+    const stop = pollVisible(reload, MINI_POLL_MS)
     return () => {
-      clearInterval(timer)
-      document.removeEventListener("visibilitychange", onVisible)
+      stop()
       void loadMiniThread(sessionId)
     }
-  }, [sessionId, polling])
+  }, [sessionId, polling, reload])
 
   const messages = useMemo(
     () => (local.length > 0 ? [...entry.messages, ...local.map(t => t.message)] : entry.messages),

@@ -31,7 +31,7 @@ DEFAULT_BACKEND = "python"
 MAX_FRAME = 80 * 1024 * 1024
 CALL_TIMEOUT = 180
 HEARTBEAT = 20
-# The hub's backend, as calls over the link. These block (the hub runs them in a thread).
+# Synchronous in the Python gateway, not on the server: the wire call is always async.
 BACKEND_SYNC = (
     "agent_errors",
     "turn_timings",
@@ -92,7 +92,6 @@ BACKEND_SYNC = (
     "set_model_options",
     "session_model",
 )
-# These are awaited.
 # Calls only some backends answer; the others leave them out.
 OPTIONAL_SYNC = ("agent_errors", "turn_timings", "turn_timeline")
 BACKEND_ASYNC = ("restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "resolve", "set_session_model")
@@ -227,7 +226,6 @@ class GatewayLink:
         if self.active not in BACKENDS:
             self.active = DEFAULT_BACKEND
         self.hub = None
-        self.loop = None
         # `offline.Offline` (or anything with its read calls): chats read with no gateway here.
         self.offline = None
 
@@ -312,7 +310,6 @@ class GatewayLink:
             if self.on_stale is not None:
                 asyncio.get_running_loop().call_later(0.2, self.on_stale)
             return web.json_response({"error": "restart", "code": self.code}, status=409)
-        self.loop = asyncio.get_running_loop()
         ws = web.WebSocketResponse(heartbeat=HEARTBEAT, max_msg_size=MAX_FRAME)
         await ws.prepare(request)
         async def release_queued(version):
@@ -343,7 +340,7 @@ class GatewayLink:
             await old.ws.close()
         log.info("portal: %s backend connected", name)
         # The same backend dialling again is a reconnect: the hub hears it connected again.
-        changed = self.loop.create_task(self._rerouted(None if old is not None and before == name else before, alive=True))
+        changed = asyncio.create_task(self._rerouted(None if old is not None and before == name else before, alive=True))
         try:
             await peer.run()
         finally:
@@ -379,26 +376,8 @@ class GatewayLink:
             raise ConnectionError("Nako is offline")
         return await peer.call(method, *args)
 
-    def call_sync(self, method, *args):
-        """A backend call from one of the hub's worker threads."""
-        loop = self.loop
-        if loop is None or self.peer is None:
-            read = self._offline(method)
-            if read is not None:
-                return read(*args)
-            raise ConnectionError("Nako is offline")
-        try:
-            running = asyncio.get_running_loop()
-        except RuntimeError:
-            running = None
-        if running is loop:
-            raise RuntimeError(f"backend.{method} blocks; call it from a thread")
-        return asyncio.run_coroutine_threadsafe(self.call(method, *args), loop).result(CALL_TIMEOUT + 5)
-
     def __getattr__(self, name):
-        if name in BACKEND_SYNC:
-            return lambda *args: self.call_sync(name, *args)
-        if name in BACKEND_ASYNC:
+        if name in BACKEND_SYNC or name in BACKEND_ASYNC:
             return lambda *args: self.call(name, *args)
         raise AttributeError(name)
 

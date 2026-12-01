@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 import secrets
 
@@ -174,24 +173,28 @@ class LocalAPI:
         app.router.add_post("/mesh/machines/{machine}/gateway/restart", restart_gateway)
         app.router.add_post("/mesh/machines/{machine}/update", update)
         app.router.add_get("/mesh/machines/{machine}/job", job)
-        app.router.add_post("/sessions/{session}/group", self.set_group)
-        app.router.add_post("/sessions/{session}/meta", self.set_thread_meta)
+        self._group_routes(app.router)
         app.router.add_get("/sessions/{session}/prs", self.local_session_prs)
         app.router.add_post("/sessions/{session}/prs", self.local_attach_pr)
         app.router.add_delete("/sessions/{session}/prs/{owner}/{repo}/{number}", self.local_detach_pr)
-        app.router.add_get("/groups", self.groups)
-        app.router.add_post("/groups", self.create_group)
-        app.router.add_get("/groups/{group}", self.group_overview)
-        app.router.add_get("/groups/{group}/overview", self.group_overview)
-        app.router.add_post("/groups/{group}/spawn", self.group_spawn)
-        app.router.add_post("/groups/{group}/broadcast", self.group_broadcast)
-        app.router.add_post("/groups/{group}/archive-idle", self.group_archive_idle)
-        app.router.add_post("/groups/{group}", self.update_group)
-        app.router.add_post("/groups/{group}/remove", self.delete_group)
         if link is not None:
             app.router.add_get(GATEWAY_PATH, link.handle)
         return app
 
+
+    def _group_routes(self, router, prefix="", authorize=lambda handler: handler):
+        """Identical group operations on the browser and authenticated loopback APIs."""
+        router.add_post(prefix + "/sessions/{session}/group", authorize(self.set_group))
+        router.add_post(prefix + "/sessions/{session}/meta", authorize(self.set_thread_meta))
+        router.add_get(prefix + "/groups", authorize(self.groups))
+        router.add_post(prefix + "/groups", authorize(self.create_group))
+        router.add_get(prefix + "/groups/{group}", authorize(self.group_overview))
+        router.add_get(prefix + "/groups/{group}/overview", authorize(self.group_overview))
+        router.add_post(prefix + "/groups/{group}/spawn", authorize(self.group_spawn))
+        router.add_post(prefix + "/groups/{group}/broadcast", authorize(self.group_broadcast))
+        router.add_post(prefix + "/groups/{group}/archive-idle", authorize(self.group_archive_idle))
+        router.add_post(prefix + "/groups/{group}", authorize(self.update_group))
+        router.add_post(prefix + "/groups/{group}/remove", authorize(self.delete_group))
 
     async def _signed(self, text, sender):
         """A message from a thread here, going to another machine: it opens with the line saying
@@ -201,7 +204,7 @@ class LocalAPI:
         if not SESSION_ID.match(str(sender)):
             raise ValueError("The sending thread's id isn't a session id")
         try:
-            title = await asyncio.to_thread(self.hub.backend.title_of, str(sender))
+            title = await self.hub.backend.title_of(str(sender))
         except Exception:  # noqa: BLE001 - Optional backend titles must not block message delivery.
             title = None
         # Named the way the other machine reaches it, so its agent can answer that thread.

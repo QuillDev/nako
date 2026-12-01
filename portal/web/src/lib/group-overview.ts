@@ -1,3 +1,4 @@
+import { pollingCache, pollVisible } from "./polling-cache"
 import { useCallback, useEffect, useSyncExternalStore } from "react"
 import { api } from "@/lib/api"
 import { d, type Infer } from "@/lib/decode"
@@ -119,62 +120,22 @@ const POLL_MS = 10_000
 
 type CacheEntry = { data: GroupOverviewData | null; error: string }
 const EMPTY_ENTRY: CacheEntry = { data: null, error: "" }
-const cache = new Map<string, CacheEntry>()
-const listeners = new Set<() => void>()
-const inflight = new Map<string, Promise<void>>()
-
-function emit() {
-  for (const listener of listeners) listener()
-}
-
-function subscribe(listener: () => void) {
-  listeners.add(listener)
-  return () => listeners.delete(listener)
-}
-
-export function loadGroupOverview(groupId: string): Promise<void> {
-  const existing = inflight.get(groupId)
-  if (existing) return existing
-  const task = (async () => {
-    try {
-      const data = await fetchGroupOverview(groupId)
-      cache.set(groupId, { data, error: "" })
-    } catch (err) {
-      const prev = cache.get(groupId)
-      cache.set(groupId, { data: prev?.data ?? null, error: (err as Error).message })
-    } finally {
-      inflight.delete(groupId)
-      emit()
-    }
-  })()
-  inflight.set(groupId, task)
-  return task
-}
+const cache = pollingCache(EMPTY_ENTRY, async id => ({ data: await fetchGroupOverview(id), error: "" }),
+  (previous, error) => ({ ...previous, error: error.message }))
+export const loadGroupOverview = cache.load
 
 export function useGroupOverview(groupId: string | null, syncKey = "") {
-  const entry = useSyncExternalStore(
-    subscribe,
-    () => (groupId ? cache.get(groupId) ?? EMPTY_ENTRY : EMPTY_ENTRY),
-  )
+  const entry = useSyncExternalStore(cache.subscribe, () => cache.get(groupId))
   const reload = useCallback(() => {
     if (groupId) void loadGroupOverview(groupId)
   }, [groupId])
 
   useEffect(() => {
     if (!groupId) return
-    if (syncKey.length >= 0) void loadGroupOverview(groupId)
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") void loadGroupOverview(groupId)
-    }, POLL_MS)
-    const onVisible = () => {
-      if (document.visibilityState === "visible") void loadGroupOverview(groupId)
-    }
-    document.addEventListener("visibilitychange", onVisible)
-    return () => {
-      clearInterval(timer)
-      document.removeEventListener("visibilitychange", onVisible)
-    }
-  }, [groupId, syncKey])
+    // A changed socket sync key invalidates the cached view even when its id stays the same.
+    if (syncKey.length >= 0) reload()
+    return pollVisible(reload, POLL_MS)
+  }, [groupId, reload, syncKey])
 
   return { data: entry.data, error: entry.error, loading: Boolean(groupId) && entry.data === null && !entry.error, reload }
 }

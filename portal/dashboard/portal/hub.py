@@ -49,6 +49,7 @@ import re
 import time
 import uuid
 
+from .link import BACKEND_SYNC, GatewayLink
 from .media import MEDIA
 
 log = logging.getLogger("hermes.portal")
@@ -105,9 +106,22 @@ MIRROR_SETTLE = 1.0
 SECRET_LINE = re.compile(r"^[^\S\n]*SECRET:([A-Za-z_][A-Za-z0-9_]{0,63})[^\S\n]*$", re.MULTILINE)
 
 
+class _LocalBackend:
+    """In-process Hermes methods may block. WebSocket backend methods are already async."""
+
+    def __init__(self, backend):
+        self.backend = backend
+
+    def __getattr__(self, name):
+        method = getattr(self.backend, name)
+        if name in BACKEND_SYNC:
+            return lambda *args: asyncio.to_thread(method, *args)
+        return method
+
+
 class Hub:
     def __init__(self, backend, *, alert=None):
-        self.backend = backend
+        self.backend = backend if isinstance(backend, GatewayLink) else _LocalBackend(backend)
         # alert(session, title, text): a reply finished, a post arrived, or something needs an answer.
         self.alert = alert or (lambda session, title, text: None)
         self.clients = set()
@@ -293,7 +307,7 @@ class Hub:
     async def _set_status(self, session, status, *, archived=None):
         # An archived chat is out of sight on purpose, so a turn ending there isn't waiting on you.
         if status in (DONE, FAILED) and not self.seen(session):
-            is_archived = await asyncio.to_thread(self.backend.is_archived, session) if archived is None else archived
+            is_archived = await self.backend.is_archived(session) if archived is None else archived
             unread = not is_archived
         else:
             unread = False
@@ -311,12 +325,12 @@ class Hub:
     async def search_sessions(self, query):
         if len(query.strip()) < 2:
             return []
-        return await asyncio.to_thread(self.backend.search_sessions, query)
+        return await self.backend.search_sessions(query)
 
     async def sessions(self):
         rows = []
         inboxes = set()
-        for row in await asyncio.to_thread(self.backend.sessions):
+        for row in await self.backend.sessions():
             session = row["id"]
             self.titles[session] = row.get("title") or ""
             if row.get("chat_id") in CHANNELS:
@@ -357,17 +371,17 @@ class Hub:
 
     async def outside_sessions(self, source=None, offset=0):
         """A page of sessions from other ways in, latest first, each saying whether it runs now."""
-        rows = await asyncio.to_thread(self.backend.outside_sessions, source, offset)
+        rows = await self.backend.outside_sessions(source, offset)
         running = set(self.outside_now["running"])
         return [{**row, "running": row["id"] in running} for row in rows]
 
     async def _portal_only(self, session):
         """Changing a chat is for portal threads; a session from elsewhere is only read here."""
-        if await asyncio.to_thread(self.backend.chat_of, session) is None:
+        if await self.backend.chat_of(session) is None:
             raise ValueError("This chat isn't a portal thread, so it can only be read here")
 
     async def archived(self):
-        rows = await asyncio.to_thread(self.backend.archived_sessions)
+        rows = await self.backend.archived_sessions()
         return [
             {
                 "id": row["id"],
@@ -385,7 +399,7 @@ class Hub:
         `gateway` says whether one is, and `last_active` when the chat last moved. Bulk readers
         use `cache=False` to leave the interactive transcript cache undisturbed."""
         args = (session,) if cache else (session, False)
-        thread = await asyncio.to_thread(self.backend.thread, *args)
+        thread = await self.backend.thread(*args)
         if thread is None:
             raise ValueError("No such chat")
         title = thread.get("title") or ""
@@ -393,7 +407,7 @@ class Hub:
         stamps = [m["timestamp"] for m in messages if isinstance(m.get("timestamp"), (int, float))]
         if not results:
             messages = [{k: v for k, v in m.items() if k != "result"} if "result" in m else m for m in messages]
-        if (session in self.inboxes) if self.inboxes is not None else (await asyncio.to_thread(self.backend.chat_of, session)) in CHANNELS:
+        if (session in self.inboxes) if self.inboxes is not None else (await self.backend.chat_of(session)) in CHANNELS:
             messages = _mark_posts(messages)
         messages = _mark_turn_ends(_without_quiet_replies(messages))
         # Hermes names a chat after its first exchange; a list fetched before that still says untitled.
@@ -426,10 +440,10 @@ class Hub:
                 return {"session": session, **selected}
         if archived:
             # Work handed off to run out of sight (a review that reports to Reviews when done).
-            await asyncio.to_thread(self.backend.set_archived, session, True)
+            await self.backend.set_archived(session, True)
         if yolo:
             # Thread-scoped, like Shift+Tab in Desktop: approvals stay on everywhere else.
-            await asyncio.to_thread(self.backend.set_yolo, chat)
+            await self.backend.set_yolo(chat)
         submitted = await self.send(session, text, files, sender=sender)
         await self.broadcast({"kind": "sessions.changed"})
         return {"session": session, **submitted}
@@ -442,7 +456,7 @@ class Hub:
         return {"session": adopted}
 
     async def _chat(self, session):
-        chat = await asyncio.to_thread(self.backend.chat_of, session)
+        chat = await self.backend.chat_of(session)
         if chat is None:
             raise ValueError("This chat isn't a portal thread, so it can't take new messages here")
         return chat
@@ -465,7 +479,7 @@ class Hub:
         if sender is not None and not text.startswith("/"):
             if not SESSION_ID.match(str(sender)):
                 raise ValueError("The sending thread's id isn't a session id")
-            title = await asyncio.to_thread(self.backend.title_of, str(sender))
+            title = await self.backend.title_of(str(sender))
             text = from_thread_line(str(sender), title) + text
         if sender is not None and not text.startswith("/"):
             ack = await self.backend.inbound(chat, text, files, client_id, {"type": "thread", "id": str(sender)})
@@ -528,70 +542,15 @@ class Hub:
         await self.settle(str(request_id))
         return {"ok": True}
 
-    # Secrets, kept by the agent-secrets plugin in the gateway; the app lists and reveals them.
-
-    async def secrets(self):
-        return await asyncio.to_thread(self.backend.secrets)
-
-    async def secret(self, name):
-        return await asyncio.to_thread(self.backend.secret, str(name))
-
-    async def set_secret(self, name, value, note=None):
-        await asyncio.to_thread(self.backend.set_secret, str(name), value, note)
-        await self.secrets_changed()
-
-    async def remove_secret(self, name):
-        removed = await asyncio.to_thread(self.backend.remove_secret, str(name))
-        await self.secrets_changed()
-        return removed
+    async def settings_call(self, method, *args, changed=None, when=None):
+        """Notify open tabs after a write or a successful sign-in, never after a failed call."""
+        result = await getattr(self.backend, method)(*args)
+        if changed is not None and (when is None or result.get("status") == when):
+            await changed()
+        return result
 
     async def secrets_changed(self):
         await self.broadcast({"kind": "secrets.changed"})
-
-    # Providers: signed-in accounts and API keys, read and changed from Settings.
-
-    async def providers(self):
-        return await asyncio.to_thread(self.backend.providers)
-
-    async def set_provider_key(self, slug, value):
-        await asyncio.to_thread(self.backend.set_provider_key, str(slug), value)
-        await self.providers_changed()
-
-    async def remove_provider_key(self, slug):
-        await asyncio.to_thread(self.backend.remove_provider_key, str(slug))
-        await self.providers_changed()
-
-    async def start_provider_signin(self, slug):
-        started = await asyncio.to_thread(self.backend.start_provider_signin, str(slug))
-        await self.providers_changed()
-        return started
-
-    async def provider_signin(self, slug, session):
-        status = await asyncio.to_thread(self.backend.provider_signin, str(slug), str(session))
-        if status.get("status") == "approved":
-            await self.providers_changed()
-        return status
-
-    async def start_account_signin(self, slug, target=None):
-        return await asyncio.to_thread(self.backend.start_account_signin, str(slug), target)
-
-    async def finish_account_signin(self, slug, attempt, code):
-        result = await asyncio.to_thread(self.backend.finish_account_signin, str(slug), str(attempt), code)
-        await self.providers_changed()
-        return result
-
-    async def account_signin(self, slug, attempt):
-        status = await asyncio.to_thread(self.backend.account_signin, str(slug), str(attempt))
-        if status.get("status") == "done":
-            await self.providers_changed()
-        return status
-
-    async def cancel_account_signin(self, slug, attempt):
-        await asyncio.to_thread(self.backend.cancel_account_signin, str(slug), str(attempt))
-
-    async def remove_account(self, slug, account):
-        await asyncio.to_thread(self.backend.remove_account, str(slug), str(account))
-        await self.providers_changed()
 
     async def providers_changed(self):
         self.invalidate_models()
@@ -611,7 +570,7 @@ class Hub:
             if cached is not None:
                 return cached
             gen = self._models_gen
-            rows = await asyncio.to_thread(fetch)
+            rows = await fetch()
             if self._models_gen == gen:
                 self._models_cache[key] = rows
             return rows
@@ -622,43 +581,17 @@ class Hub:
     async def sign_off_models(self):
         return await self._cached_models("sign_off_models", self.backend.sign_off_models)
 
-    # MCP servers: what `hermes mcp` keeps, read and changed from Settings.
-
-    async def mcp_servers(self):
-        return await asyncio.to_thread(self.backend.mcp_servers)
-
-    async def mcp_catalog(self):
-        return await asyncio.to_thread(self.backend.mcp_catalog)
-
-    async def mcp_test(self, name):
-        return await asyncio.to_thread(self.backend.mcp_test, str(name))
-
-    async def mcp_change(self, method, *args):
-        """Any write: run it, then tell every open tab to reread the list."""
-        result = await asyncio.to_thread(getattr(self.backend, method), *args)
-        await self.mcp_changed()
-        return result
-
-    async def mcp_signin(self, flow):
-        status = await asyncio.to_thread(self.backend.mcp_signin, str(flow))
-        if status.get("status") == "approved":
-            await self.mcp_changed()
-        return status
-
-    async def mcp_oauth_callback(self, name, code, state, error, iss):
-        return await asyncio.to_thread(self.backend.mcp_oauth_callback, str(name), code, state, error, iss)
-
     async def mcp_changed(self):
         await self.broadcast({"kind": "mcp.changed"})
 
     async def archive(self, session, archived=True):
         await self._portal_only(session)
-        chat = await asyncio.to_thread(self.backend.chat_of, session) if archived else None
+        chat = await self.backend.chat_of(session) if archived else None
         if chat == INBOX:
             raise ValueError("The Notifications chat can't be archived")
         if chat == REVIEWS:
             raise ValueError("The Reviews chat can't be archived")
-        await asyncio.to_thread(self.backend.set_archived, session, archived)
+        await self.backend.set_archived(session, archived)
         if archived and session in self.unread:
             # Archiving a finished chat you never opened puts it away: it stops counting as unread.
             self.unread.discard(session)
@@ -669,30 +602,30 @@ class Hub:
 
     async def rename(self, session, title):
         await self._portal_only(session)
-        await asyncio.to_thread(self.backend.set_title, session, title)
+        await self.backend.set_title(session, title)
         self.titles[session] = title
         await self.broadcast({"kind": "sessions.changed"})
         return {"ok": True}
 
     async def pin(self, session, pinned):
         await self._portal_only(session)
-        await asyncio.to_thread(self.backend.set_pinned, session, pinned)
+        await self.backend.set_pinned(session, pinned)
         await self.broadcast({"kind": "sessions.changed"})
 
     async def commands(self):
-        return await asyncio.to_thread(self.backend.commands)
+        return await self.backend.commands()
 
     async def processes(self, session):
         """The chat's background processes, running first, each with a short label for its command."""
-        rows = await asyncio.to_thread(self.backend.processes, session)
+        rows = await self.backend.processes(session)
         rows = sorted(rows, key=lambda p: (not p["running"], -p["started_at"]))
         return [{**p, "label": process_label(p["command"])} for p in rows]
 
     async def session_model(self, session):
-        if not await asyncio.to_thread(self.backend.chat_of, session):
+        if not await self.backend.chat_of(session):
             raise ValueError("No chat with that id")
         current, providers = await asyncio.gather(
-            asyncio.to_thread(self.backend.session_model, session), self.models())
+            self.backend.session_model(session), self.models())
         if current is None:
             raise ValueError("model-controls is not enabled")
         return {**current, "providers": providers}
@@ -707,7 +640,7 @@ class Hub:
         return await self.session_model(session)
 
     async def process_log(self, session, proc_id, lines=200):
-        return await asyncio.to_thread(self.backend.process_log, session, proc_id, lines)
+        return await self.backend.process_log(session, proc_id, lines)
 
     async def command(self, session, text):
         """A `/command` is an ordinary message to the gateway, which runs it and answers in the chat."""
@@ -717,7 +650,7 @@ class Hub:
     # What the gateway does in a thread (called by the adapter)
 
     async def _session(self, chat):
-        return await asyncio.to_thread(self.backend.session_of, chat)
+        return await self.backend.session_of(chat)
 
     def _rotate_turn(self, chat, prev, session):
         """Follow a mid-turn session rotation (e.g. context compaction) to the new child session."""
@@ -769,7 +702,7 @@ class Hub:
         if session is None:
             return
         # An archived chat is out of sight on purpose; it doesn't ping when a turn ends.
-        quiet = await asyncio.to_thread(self.backend.is_archived, session)
+        quiet = await self.backend.is_archived(session)
         self.running.discard(session)
         self.progress.pop(session, None)
         self.queued.pop(session, None)
@@ -792,19 +725,19 @@ class Hub:
         from the saved reply when she wrote one; otherwise a small model writes it from the reply.
         Best effort: without one the chat says a plain "done"."""
         try:
-            reply = await asyncio.to_thread(self._last_reply, session) or sent
+            reply = await self._last_reply(session) or sent
             clean, line = split_sign_off(reply)
             if not line and clean.strip():
-                line = await asyncio.to_thread(self.backend.sign_off, clean)
+                line = await self.backend.sign_off(clean)
         except Exception:
             log.debug("portal sign-off failed", exc_info=True)
             return
         if line and session not in self.running:
             await self._event(session, "signoff", {"text": line})
 
-    def _last_reply(self, session):
+    async def _last_reply(self, session):
         """The turn's reply as saved, not as last streamed: the final send can land after the turn ends."""
-        thread = self.backend.thread(session) or {}
+        thread = await self.backend.thread(session) or {}
         last = _without_quiet_replies(thread.get("messages") or [])[-1:]
         return last[0].get("text") or "" if last and last[0].get("role") == "assistant" else ""
 
@@ -879,7 +812,7 @@ class Hub:
         self.last_text[session] = text
         shown = split_sign_off(text)[0]
         # Read before anything is shown, so the alert goes out as soon as the message does.
-        quiet = session not in self.running and await asyncio.to_thread(self.backend.is_archived, session)
+        quiet = session not in self.running and await self.backend.is_archived(session)
         if session in self.running and session in self.progress:
             # `after`: how many tool calls had started when its text last changed, as the app counts.
             progress = self.progress[session]

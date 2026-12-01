@@ -178,7 +178,7 @@ class Portal(AuthRoutes, LocalAPI):
             saved = self.store.meta("profile", None)
             if saved:
                 try:
-                    await asyncio.to_thread(self.hub.backend.use_profile, saved)
+                    await self.hub.backend.use_profile(saved)
                 except Exception:
                     log.warning("portal: can't show saved profile %r; showing the default", saved, exc_info=True)
             self.hub.invalidate_models()
@@ -274,17 +274,7 @@ class Portal(AuthRoutes, LocalAPI):
         r.add_post("/api/sessions/{session}/archive", self.archive)
         r.add_post("/api/sessions/{session}/pin", self.pin)
         r.add_post("/api/sessions/{session}/title", self.title)
-        r.add_post("/api/sessions/{session}/group", self._auth(self.set_group))
-        r.add_post("/api/sessions/{session}/meta", self._auth(self.set_thread_meta))
-        r.add_get("/api/groups", self._auth(self.groups))
-        r.add_post("/api/groups", self._auth(self.create_group))
-        r.add_get("/api/groups/{group}", self._auth(self.group_overview))
-        r.add_get("/api/groups/{group}/overview", self._auth(self.group_overview))
-        r.add_post("/api/groups/{group}/spawn", self._auth(self.group_spawn))
-        r.add_post("/api/groups/{group}/broadcast", self._auth(self.group_broadcast))
-        r.add_post("/api/groups/{group}/archive-idle", self._auth(self.group_archive_idle))
-        r.add_post("/api/groups/{group}", self._auth(self.update_group))
-        r.add_post("/api/groups/{group}/remove", self._auth(self.delete_group))
+        self._group_routes(r, prefix="/api", authorize=self._auth)
         r.add_post("/api/requests/{request}", self.answer)
         r.add_get("/api/secrets", self.secrets)
         r.add_get("/api/secrets/{name}", self.secret)
@@ -595,7 +585,7 @@ class Portal(AuthRoutes, LocalAPI):
         """Settings for Nako's line after a turn: on or off, the model it uses, the models it could."""
         self._require(request)
         backend = self.hub.backend
-        current, providers = await asyncio.gather(asyncio.to_thread(backend.sign_off_model), self.hub.sign_off_models())
+        current, providers = await asyncio.gather(backend.sign_off_model(), self.hub.sign_off_models())
         return web.json_response({"on": self.hub.sign_off_on, **current, "providers": providers})
 
     async def set_sign_off(self, request):
@@ -609,7 +599,7 @@ class Portal(AuthRoutes, LocalAPI):
             offered = await self.hub.sign_off_models()
             if not any(p["provider"] == provider and model in p["models"] for p in offered):
                 raise web.HTTPBadRequest(text=json.dumps({"error": "That model isn't available"}), content_type="application/json")
-            await asyncio.to_thread(self.hub.backend.set_sign_off_model, provider, model)
+            await self.hub.backend.set_sign_off_model(provider, model)
         return await self.sign_off(request)
 
     async def model_picks(self, request):
@@ -633,7 +623,7 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def _voice_secret(self, name):
         hub = await self._hub()
-        return await hub.secret(name)
+        return await hub.backend.secret(name)
 
     async def voice_settings(self, request):
         """The providers set up, which one reads, the kinds on offer, and whether each key is stored."""
@@ -642,7 +632,7 @@ class Portal(AuthRoutes, LocalAPI):
         kinds = voice_kinds()
         stored = None
         if self.hub.connected:
-            listed = await self.hub.secrets()
+            listed = await self.hub.backend.secrets()
             stored = None if listed is None else {row["name"] for row in listed}
         for row in [*settings["providers"], *kinds]:
             row["has_key"] = None if stored is None else row["secret"] in stored
@@ -693,14 +683,14 @@ class Portal(AuthRoutes, LocalAPI):
     async def profile(self, request):
         """The Hermes profile the portal shows, and the ones it could."""
         self._require(request)
-        return web.json_response(await asyncio.to_thread(self.hub.backend.profiles))
+        return web.json_response(await self.hub.backend.profiles())
 
     async def set_profile(self, request):
         """Show another profile: every chat, history and new thread is that profile's from now on."""
         self._require(request)
         body = await request.json()
         try:
-            shown = await asyncio.to_thread(self.hub.backend.use_profile, str(body.get("profile") or ""))
+            shown = await self.hub.backend.use_profile(str(body.get("profile") or ""))
         except ValueError as error:
             raise web.HTTPBadRequest(text=json.dumps({"error": str(error)}), content_type="application/json") from error
         self.store.set_meta("profile", shown["profile"])
@@ -736,7 +726,7 @@ class Portal(AuthRoutes, LocalAPI):
         """The model the shown profile's turns run on, and the ones it could."""
         self._require(request)
         backend = self.hub.backend
-        current, providers = await asyncio.gather(asyncio.to_thread(backend.model), self.hub.models())
+        current, providers = await asyncio.gather(backend.model(), self.hub.models())
         if current is None:
             raise web.HTTPNotFound(text=json.dumps({"error": "model-controls is not enabled"}), content_type="application/json")
         return web.json_response({**current, "providers": providers})
@@ -748,9 +738,8 @@ class Portal(AuthRoutes, LocalAPI):
             raise web.HTTPBadRequest(text='{"error":"Invalid error cursor"}', content_type="application/json")
         include_shell = request.query.get("shell") != "0"
         before = int(raw) if raw else None
-        rows = await asyncio.to_thread(
-            self.hub.backend.agent_errors, before, include_shell
-        ) if not include_shell else await asyncio.to_thread(self.hub.backend.agent_errors, before)
+        args = (before,) if include_shell else (before, False)
+        rows = await self.hub.backend.agent_errors(*args)
         return web.json_response(rows)
 
     async def turn_timings(self, request):
@@ -779,7 +768,7 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def _timings(self, method, *args):
         try:
-            return await asyncio.to_thread(getattr(self.hub.backend, method), *args)
+            return await getattr(self.hub.backend, method)(*args)
         except (AttributeError, LookupError, ValueError):
             # A backend that records no turn timing, or a Nako from before it did.
             raise web.HTTPNotFound(text='{"error":"This Nako records no turn timing"}', content_type="application/json") from None
@@ -787,7 +776,7 @@ class Portal(AuthRoutes, LocalAPI):
     async def usage(self, request):
         """How much of each signed-in account's plan the shown profile has used."""
         self._require(request)
-        providers = await asyncio.to_thread(self.hub.backend.usage)
+        providers = await self.hub.backend.usage()
         if providers is None:
             raise web.HTTPNotFound(text=json.dumps({"error": "model-controls is not enabled"}), content_type="application/json")
         return web.json_response({"providers": providers})
@@ -805,14 +794,14 @@ class Portal(AuthRoutes, LocalAPI):
         grant = body.get("grant") if isinstance(body.get("grant"), str) else ""
         try:
             args = (body["provider"].strip(), account, force, grant) if grant else (body["provider"].strip(), account, force)
-            result = await asyncio.to_thread(self.hub.backend.use_reset, *args)
+            result = await self.hub.backend.use_reset(*args)
         except ValueError as error:
             raise web.HTTPBadRequest(text=json.dumps({"error": str(error)}), content_type="application/json") from error
         if result is None:
             raise web.HTTPNotFound(text=json.dumps({"error": "usage resets are not supported"}), content_type="application/json")
         if not result.get("redeemed"):
             raise web.HTTPBadRequest(text=json.dumps({"error": str(result.get("message") or "Could not redeem reset")}), content_type="application/json")
-        providers = await asyncio.to_thread(self.hub.backend.usage)
+        providers = await self.hub.backend.usage()
         return web.json_response({"message": str(result.get("message") or ""), "providers": providers or []})
 
     async def model_options(self, request):
@@ -821,7 +810,7 @@ class Portal(AuthRoutes, LocalAPI):
         if not provider or not model:
             raise web.HTTPBadRequest(text="Pick a provider and model")
         try:
-            options = await asyncio.to_thread(self.hub.backend.model_options, provider, model)
+            options = await self.hub.backend.model_options(provider, model)
         except ValueError as error:
             raise web.HTTPBadRequest(text=json.dumps({"error": str(error)}), content_type="application/json") from error
         return web.json_response(options)
@@ -831,7 +820,7 @@ class Portal(AuthRoutes, LocalAPI):
         await self.model(request)
         body = await request.json()
         try:
-            await asyncio.to_thread(self.hub.backend.set_model_options, body)
+            await self.hub.backend.set_model_options(body)
         except ValueError as error:
             raise web.HTTPBadRequest(text=json.dumps({"error": str(error)}), content_type="application/json") from error
         return await self.model(request)
@@ -1053,7 +1042,7 @@ class Portal(AuthRoutes, LocalAPI):
         hub = await self._hub()
         active_rows, archived_raw = await asyncio.gather(
             hub.sessions(),
-            asyncio.to_thread(hub.backend.archived_sessions),
+            hub.backend.archived_sessions(),
         )
         threads = []
         seen = set()
@@ -1143,7 +1132,7 @@ class Portal(AuthRoutes, LocalAPI):
             hub = await self._hub()
         except ConnectionError:
             return
-        chat = await asyncio.to_thread(hub.backend.chat_of, lead)
+        chat = await hub.backend.chat_of(lead)
         if chat:
             self.store.set_chat_group(chat, group["id"])
             self.store.clear_lead_session(lead, keep_group_id=group["id"])
@@ -1190,7 +1179,7 @@ class Portal(AuthRoutes, LocalAPI):
             raise ValueError("Groups hold this machine's chats only")
         body = await request.json()
         hub = await self._hub()
-        chat = await asyncio.to_thread(hub.backend.chat_of, session)
+        chat = await hub.backend.chat_of(session)
         if not chat:
             raise ValueError("Only portal chats can be grouped")
         group = self.store.set_chat_group(chat, body.get("group") or None)
@@ -1207,7 +1196,7 @@ class Portal(AuthRoutes, LocalAPI):
         if not isinstance(body, dict):
             raise ValueError("Send a JSON object")  # noqa: TRY004 - The request guard maps validation ValueError to HTTP 400.
         hub = await self._hub()
-        chat = await asyncio.to_thread(hub.backend.chat_of, session)
+        chat = await hub.backend.chat_of(session)
         if not chat:
             raise ValueError("Only portal chats support group thread metadata")
         kwargs = {}
@@ -1266,7 +1255,7 @@ class Portal(AuthRoutes, LocalAPI):
             )
         hub = await self._hub()
         created = await hub.create(composed, title=title, sender=body.get("from") or None)
-        chat = await asyncio.to_thread(hub.backend.chat_of, created["session"])
+        chat = await hub.backend.chat_of(created["session"])
         if chat:
             self.store.set_chat_group(chat, group["id"])
         await self._changed()
@@ -1280,101 +1269,58 @@ class Portal(AuthRoutes, LocalAPI):
         if not text:
             raise ValueError("Write a follow-up message first")
         scope = str(body.get("scope") or "active")
-        selected = body.get("sessions")
-        if selected is not None and not isinstance(selected, list):
-            raise ValueError("sessions must be a list of session ids")
-        threads = [t for t in await self._group_threads(group) if not t["archived"]]
-        if selected is not None:
-            wanted = {str(s) for s in selected}
-            targets = [t for t in threads if t["id"] in wanted]
-        elif scope == STATUS_NEEDS_YOU:
-            targets = [t for t in threads if t["status"] == STATUS_NEEDS_YOU]
-        elif scope == STATUS_WORKING:
-            targets = [t for t in threads if t["status"] == STATUS_WORKING]
-        elif scope == "active":
-            targets = [t for t in threads if not t["background"]]
-        else:
+        def matches(thread):
+            if scope in (STATUS_NEEDS_YOU, STATUS_WORKING):
+                return thread["status"] == scope
+            return not thread["background"]
+
+        targets = await self._group_targets(group, body, matches)
+        if body.get("sessions") is None and scope not in (STATUS_NEEDS_YOU, STATUS_WORKING, "active"):
             raise ValueError("Pick a scope from active, needs_you, working, or pass sessions")
-        dry_run = bool(body.get("dry_run")) or self.read_only
-        summary_targets = [{"id": t["id"], "title": t["title"], "status": t["status"]} for t in targets]
-        if dry_run:
-            return web.json_response(
-                {
-                    "dry_run": True,
-                    "read_only": self.read_only,
-                    "group": group,
-                    "text": text,
-                    "targets": summary_targets,
-                    "sent": [],
-                    "failed": [],
-                }
-            )
-        hub = await self._hub()
-        sender = body.get("from") or None
-        sent, failed = [], []
-        for target in targets:
-            try:
-                await hub.send(target["id"], text, sender=sender)
-                sent.append(target["id"])
-            except Exception as error:  # noqa: BLE001 - Per-thread failure must not hide other deliveries.
-                failed.append({"id": target["id"], "error": str(error)})
-        await self._changed()
-        return web.json_response(
-            {
-                "dry_run": False,
-                "read_only": False,
-                "group": group,
-                "text": text,
-                "targets": summary_targets,
-                "sent": sent,
-                "failed": failed,
-            }
-        )
+        result = self._group_action(group, body, targets, text=text, sent=[], failed=[])
+        if not result["dry_run"]:
+            hub = await self._hub()
+            for target in targets:
+                try:
+                    await hub.send(target["id"], text, sender=body.get("from") or None)
+                    result["sent"].append(target["id"])
+                except Exception as error:  # noqa: BLE001 - Report each failure without dropping other deliveries.
+                    result["failed"].append({"id": target["id"], "error": str(error)})
+            await self._changed()
+        return web.json_response(result)
 
     async def group_archive_idle(self, request):
-        """Bulk-archive idle/finished threads in a group (or preview with dry_run)."""
         group = self.store.group(request.match_info["group"])
         body = await request.json() if request.can_read_body else {}
+
+        def idle(thread):
+            return thread["id"] != group.get("lead_session") and not thread["pinned"] and thread["status"] in (STATUS_IDLE, STATUS_DONE)
+
+        targets = await self._group_targets(group, body, idle)
+        result = self._group_action(group, body, targets, archived=[])
+        if not result["dry_run"]:
+            hub = await self._hub()
+            for target in targets:
+                await hub.archive(target["id"], True)
+                result["archived"].append(target["id"])
+            await self._changed()
+        return web.json_response(result)
+
+    async def _group_targets(self, group, body, matches):
         selected = body.get("sessions")
         if selected is not None and not isinstance(selected, list):
             raise ValueError("sessions must be a list of session ids")
         threads = [t for t in await self._group_threads(group) if not t["archived"]]
-        if selected is not None:
-            wanted = {str(s) for s in selected}
-            targets = [t for t in threads if t["id"] in wanted]
-        else:
-            lead_session = group.get("lead_session")
-            targets = [
-                t
-                for t in threads
-                if t["id"] != lead_session and not t["pinned"] and t["status"] in (STATUS_IDLE, STATUS_DONE)
-            ]
-        summary_targets = [{"id": t["id"], "title": t["title"], "status": t["status"]} for t in targets]
-        if bool(body.get("dry_run")) or self.read_only:
-            return web.json_response(
-                {
-                    "dry_run": True,
-                    "read_only": self.read_only,
-                    "group": group,
-                    "targets": summary_targets,
-                    "archived": [],
-                }
-            )
-        hub = await self._hub()
-        archived = []
-        for target in targets:
-            await hub.archive(target["id"], True)
-            archived.append(target["id"])
-        await self._changed()
-        return web.json_response(
-            {
-                "dry_run": False,
-                "read_only": self.read_only,
-                "group": group,
-                "targets": summary_targets,
-                "archived": archived,
-            }
-        )
+        if selected is None:
+            return [t for t in threads if matches(t)]
+        wanted = set(map(str, selected))
+        return [t for t in threads if t["id"] in wanted]
+
+    def _group_action(self, group, body, targets, **details):
+        return {
+            "group": group, "read_only": self.read_only, "dry_run": self.read_only or bool(body.get("dry_run")),
+            "targets": [{key: t[key] for key in ("id", "title", "status")} for t in targets], **details,
+        }
 
     async def answer(self, request):
         self._require(request)
@@ -1389,7 +1335,7 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def _secrets(self):
         hub = await self._hub()
-        if await hub.secrets() is None:
+        if await hub.backend.secrets() is None:
             raise web.HTTPNotFound(text=json.dumps({"error": "The agent-secrets plugin isn't installed"}), content_type="application/json")
         return hub
 
@@ -1397,7 +1343,7 @@ class Portal(AuthRoutes, LocalAPI):
         """The stored secrets' names, notes and dates; values only come one at a time."""
         self._require(request)
         hub = await self._hub()
-        listed = await hub.secrets()
+        listed = await hub.backend.secrets()
         if listed is None:
             return web.json_response({"error": "The agent-secrets plugin isn't installed"}, status=404)
         return web.json_response(listed)
@@ -1406,7 +1352,7 @@ class Portal(AuthRoutes, LocalAPI):
         self._require(request)
         hub = await self._secrets()
         name = request.match_info["name"]
-        value = await hub.secret(name)
+        value = await hub.backend.secret(name)
         if value is None:
             return web.json_response({"error": f"No secret named {name}"}, status=404)
         return web.json_response({"name": name, "value": value})
@@ -1415,13 +1361,13 @@ class Portal(AuthRoutes, LocalAPI):
         self._require(request)
         hub = await self._secrets()
         body = await request.json()
-        await hub.set_secret(request.match_info["name"], body.get("value"), body.get("note"))
+        await hub.settings_call("set_secret", request.match_info["name"], body.get("value"), body.get("note"), changed=hub.secrets_changed)
         return web.json_response({"ok": True})
 
     async def remove_secret(self, request):
         self._require(request)
         hub = await self._secrets()
-        return web.json_response({"removed": await hub.remove_secret(request.match_info["name"])})
+        return web.json_response({"removed": await hub.settings_call("remove_secret", request.match_info["name"], changed=hub.secrets_changed)})
 
     # Providers: the same list `hermes model` offers, read and changed here.
 
@@ -1429,26 +1375,26 @@ class Portal(AuthRoutes, LocalAPI):
         """Accounts already signed in and API keys already saved, grouped as Hermes lists them."""
         self._require(request)
         hub = await self._hub()
-        return web.json_response(await hub.providers())
+        return web.json_response(await hub.backend.providers())
 
     async def set_provider_key(self, request):
         self._require(request)
         hub = await self._hub()
         body = await request.json()
-        await hub.set_provider_key(request.match_info["slug"], body.get("value"))
+        await hub.settings_call("set_provider_key", request.match_info["slug"], body.get("value"), changed=hub.providers_changed)
         return web.json_response({"ok": True})
 
     async def remove_provider_key(self, request):
         self._require(request)
         hub = await self._hub()
-        await hub.remove_provider_key(request.match_info["slug"])
+        await hub.settings_call("remove_provider_key", request.match_info["slug"], changed=hub.providers_changed)
         return web.json_response({"ok": True})
 
     async def start_provider_signin(self, request):
         self._require(request)
         hub = await self._hub()
         try:
-            return web.json_response(await hub.start_provider_signin(request.match_info["slug"]))
+            return web.json_response(await hub.settings_call("start_provider_signin", request.match_info["slug"], changed=hub.providers_changed))
         except ValueError as error:
             return web.json_response({"error": str(error)}, status=400)
         except Exception as error:  # noqa: BLE001 - Provider exceptions become a 502 response.
@@ -1459,7 +1405,7 @@ class Portal(AuthRoutes, LocalAPI):
         self._require(request)
         hub = await self._hub()
         try:
-            return web.json_response(await hub.provider_signin(request.match_info["slug"], request.match_info["session"]))
+            return web.json_response(await hub.settings_call("provider_signin", request.match_info["slug"], request.match_info["session"], changed=hub.providers_changed, when="approved"))
         except ValueError as error:
             return web.json_response({"error": str(error)}, status=404)
 
@@ -1469,7 +1415,7 @@ class Portal(AuthRoutes, LocalAPI):
         hub = await self._hub()
         body = await request.json() if request.can_read_body else {}
         try:
-            return web.json_response(await hub.start_account_signin(request.match_info["slug"], (body or {}).get("target")))
+            return web.json_response(await hub.backend.start_account_signin(request.match_info["slug"], (body or {}).get("target")))
         except ValueError as error:
             return web.json_response({"error": str(error)}, status=400)
         except Exception as error:  # noqa: BLE001 - Provider exceptions become a 502 response.
@@ -1481,7 +1427,7 @@ class Portal(AuthRoutes, LocalAPI):
         hub = await self._hub()
         body = await request.json()
         try:
-            return web.json_response(await hub.finish_account_signin(request.match_info["slug"], request.match_info["attempt"], body.get("code")))
+            return web.json_response(await hub.settings_call("finish_account_signin", request.match_info["slug"], request.match_info["attempt"], body.get("code"), changed=hub.providers_changed))
         except ValueError as error:
             return web.json_response({"error": str(error)}, status=400)
         except Exception as error:  # noqa: BLE001 - Provider exceptions become a 502 response.
@@ -1492,62 +1438,66 @@ class Portal(AuthRoutes, LocalAPI):
         self._require(request)
         hub = await self._hub()
         try:
-            return web.json_response(await hub.account_signin(request.match_info["slug"], request.match_info["attempt"]))
+            return web.json_response(await hub.settings_call("account_signin", request.match_info["slug"], request.match_info["attempt"], changed=hub.providers_changed, when="done"))
         except ValueError as error:
             return web.json_response({"error": str(error)}, status=404)
 
     async def cancel_account_signin(self, request):
         self._require(request)
         hub = await self._hub()
-        await hub.cancel_account_signin(request.match_info["slug"], request.match_info["attempt"])
+        await hub.backend.cancel_account_signin(request.match_info["slug"], request.match_info["attempt"])
         return web.json_response({"ok": True})
 
     async def remove_account(self, request):
         self._require(request)
         hub = await self._hub()
-        await hub.remove_account(request.match_info["slug"], request.match_info["account"])
+        await hub.settings_call("remove_account", request.match_info["slug"], request.match_info["account"], changed=hub.providers_changed)
         return web.json_response({"ok": True})
 
     # MCP servers: the list `hermes mcp` keeps for the shown profile, read and changed here.
 
     async def mcp_servers(self, request):
         self._require(request)
-        listed = await (await self._hub()).mcp_servers()
+        listed = await (await self._hub()).backend.mcp_servers()
         if listed is None:
             return web.json_response({"error": "This Hermes can't run MCP servers"}, status=404)
         return web.json_response(listed)
 
     async def mcp_catalog(self, request):
         self._require(request)
-        return web.json_response(await (await self._hub()).mcp_catalog())
+        return web.json_response(await (await self._hub()).backend.mcp_catalog())
+
+    async def _mcp_change(self, method, *args):
+        hub = await self._hub()
+        return await hub.settings_call(method, *args, changed=hub.mcp_changed)
 
     async def mcp_install(self, request):
         self._require(request)
         body = await request.json()
         env = body.get("env") if isinstance(body.get("env"), dict) else {}
-        return web.json_response(await (await self._hub()).mcp_change("mcp_install", request.match_info["name"], env))
+        return web.json_response(await self._mcp_change("mcp_install", request.match_info["name"], env))
 
     async def mcp_add(self, request):
         self._require(request)
         body = await request.json()
         if not isinstance(body, dict):
             raise ValueError("bad server")  # noqa: TRY004 - The request guard maps validation ValueError to HTTP 400.
-        return web.json_response(await (await self._hub()).mcp_change("mcp_add", body))
+        return web.json_response(await self._mcp_change("mcp_add", body))
 
     async def mcp_set_enabled(self, request):
         self._require(request)
         body = await request.json()
-        await (await self._hub()).mcp_change("mcp_set_enabled", request.match_info["name"], bool(body.get("enabled")))
+        await self._mcp_change("mcp_set_enabled", request.match_info["name"], bool(body.get("enabled")))
         return web.json_response({"ok": True})
 
     async def mcp_remove(self, request):
         self._require(request)
-        await (await self._hub()).mcp_change("mcp_remove", request.match_info["name"])
+        await self._mcp_change("mcp_remove", request.match_info["name"])
         return web.json_response({"ok": True})
 
     async def mcp_test(self, request):
         self._require(request)
-        return web.json_response(await (await self._hub()).mcp_test(request.match_info["name"]))
+        return web.json_response(await (await self._hub()).backend.mcp_test(request.match_info["name"]))
 
     async def mcp_set_tools(self, request):
         self._require(request)
@@ -1555,7 +1505,7 @@ class Portal(AuthRoutes, LocalAPI):
         tools, on = body.get("tools"), body.get("on")
         if not isinstance(tools, list) or not isinstance(on, list):
             raise ValueError("bad tool list")  # noqa: TRY004 - The request guard maps validation ValueError to HTTP 400.
-        await (await self._hub()).mcp_change("mcp_set_tools", request.match_info["name"], [str(t) for t in tools], [str(t) for t in on])
+        await self._mcp_change("mcp_set_tools", request.match_info["name"], [str(t) for t in tools], [str(t) for t in on])
         return web.json_response({"ok": True})
 
     async def mcp_start_signin(self, request):
@@ -1563,22 +1513,24 @@ class Portal(AuthRoutes, LocalAPI):
         self._require(request)
         name = request.match_info["name"]
         redirect = f"{self.origin}/api/mcp/oauth/callback/{quote(name, safe='')}"
-        return web.json_response(await (await self._hub()).mcp_change("mcp_start_signin", name, redirect))
+        return web.json_response(await self._mcp_change("mcp_start_signin", name, redirect))
 
     async def mcp_signin(self, request):
         self._require(request)
-        return web.json_response(await (await self._hub()).mcp_signin(request.match_info["flow"]))
+        hub = await self._hub()
+        result = await hub.settings_call("mcp_signin", request.match_info["flow"], changed=hub.mcp_changed, when="approved")
+        return web.json_response(result)
 
     async def mcp_cancel_signin(self, request):
         self._require(request)
-        await (await self._hub()).mcp_change("mcp_cancel_signin", request.match_info["flow"])
+        await self._mcp_change("mcp_cancel_signin", request.match_info["flow"])
         return web.json_response({"ok": True})
 
     async def mcp_oauth_callback(self, request):
         """Where a server's sign-in page sends the browser back. It arrives from another site, so
         the login cookie (SameSite=Strict) isn't sent: the flow's own one-time state is the check."""
         q = request.query
-        outcome = await (await self._hub()).mcp_oauth_callback(request.match_info["name"], q.get("code"), q.get("state"), q.get("error"), q.get("iss"))
+        outcome = await (await self._hub()).backend.mcp_oauth_callback(request.match_info["name"], q.get("code"), q.get("state"), q.get("error"), q.get("iss"))
         title, line, status = MCP_CALLBACK_PAGES.get(outcome, MCP_CALLBACK_PAGES["expired"])
         page = f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'><title>{title}</title><body style='font:15px system-ui;margin:3rem auto;max-width:28rem;padding:0 1rem'><h1 style='font-size:20px'>{title}</h1><p>{line}</p>"
         return web.Response(text=page, content_type="text/html", status=status)

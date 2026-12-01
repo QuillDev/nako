@@ -1,3 +1,4 @@
+import { pollVisible } from "./polling-cache"
 import { useEffect, useSyncExternalStore } from "react"
 import { d, type Infer } from "@/lib/decode"
 import { api } from "@/lib/api"
@@ -102,10 +103,7 @@ export function useEnvironments(enabled: boolean, every = 30_000): State {
   useEffect(() => {
     if (!enabled) return
     void loadEnvironments()
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") void loadEnvironments()
-    }, every)
-    return () => clearInterval(timer)
+    return pollVisible(loadEnvironments, every, false)
   }, [enabled, every])
   return state
 }

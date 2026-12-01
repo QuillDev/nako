@@ -25,7 +25,7 @@ import {
   XCircleIcon,
   XIcon,
 } from "lucide-react"
-import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useDeferredValue, useEffect, useEffectEvent, useMemo, useRef, useState } from "react"
 import {
   Button,
   Dialog,
@@ -555,6 +555,17 @@ function PrRowMeta({
   )
 }
 
+type PrRowControls = {
+  sessionsById: Map<string, SessionRow>
+  quietReview: boolean
+  syncing: boolean
+  onToggleExpand: (key: string) => void
+  onPrefetch: (session: string) => void
+  onOpenChat: (session: string) => void
+  onStartChat: (pr: PrItem) => void
+  onRunAction: (pr: PrItem, action: PrQuickAction) => void
+}
+
 const RepoPrRow = memo(function RepoPrRow({
   pr,
   sessionsById,
@@ -568,19 +579,11 @@ const RepoPrRow = memo(function RepoPrRow({
   onOpenChat,
   onStartChat,
   onRunAction,
-}: {
+}: PrRowControls & {
   pr: PrItem
-  sessionsById: Map<string, SessionRow>
-  quietReview: boolean
   expanded: boolean
   selected: boolean
   starting: boolean
-  syncing: boolean
-  onToggleExpand: (key: string) => void
-  onPrefetch: (session: string) => void
-  onOpenChat: (session: string) => void
-  onStartChat: (pr: PrItem) => void
-  onRunAction: (pr: PrItem, action: PrQuickAction) => void
 }) {
   const age = shortAge(pr.updated_at)
   const badge = rowStatusBadge(pr, quietReview)
@@ -667,35 +670,20 @@ const RepoPrRow = memo(function RepoPrRow({
 const RepoSection = memo(function RepoSection({
   repo,
   groups,
-  sessionsById,
   collapsed,
-  quietReview,
   expandedKey,
   selectedKey,
   startingKey,
-  syncing,
   onToggleCollapse,
-  onToggleExpand,
-  onPrefetch,
-  onOpenChat,
-  onStartChat,
-  onRunAction,
-}: {
+  ...controls
+}: PrRowControls & {
   repo: string
   groups: PrGroupRow[]
-  sessionsById: Map<string, SessionRow>
   collapsed: boolean
-  quietReview: boolean
   expandedKey: string | null
   selectedKey: string | null
   startingKey: string | null
-  syncing: boolean
   onToggleCollapse: (repo: string) => void
-  onToggleExpand: (key: string) => void
-  onPrefetch: (session: string) => void
-  onOpenChat: (session: string) => void
-  onStartChat: (pr: PrItem) => void
-  onRunAction: (pr: PrItem, action: PrQuickAction) => void
 }) {
   const count = groups.reduce((sum, g) => sum + g.members.length, 0)
   const hasFailing = collapsed && groups.some(g => g.members.some(pr => pr.tone === "failing"))
@@ -718,19 +706,12 @@ const RepoSection = memo(function RepoSection({
           {groups.map(group =>
             group.members.map(pr => (
               <RepoPrRow
+                {...controls}
                 expanded={expandedKey === pr.key}
                 key={pr.key}
-                onOpenChat={onOpenChat}
-                onPrefetch={onPrefetch}
-                onRunAction={onRunAction}
-                onStartChat={onStartChat}
-                onToggleExpand={onToggleExpand}
                 pr={pr}
-                quietReview={quietReview}
                 selected={selectedKey === pr.key}
-                sessionsById={sessionsById}
                 starting={startingKey === pr.key}
-                syncing={syncing}
               />
             )),
           )}
@@ -1011,187 +992,6 @@ function handleActivePrKey(
   }
 }
 
-function usePrKeyboardNav({
-  enabled,
-  flatPrs,
-  sessionsById,
-  selectedKey,
-  expandedKey,
-  inputRef,
-  onSelect,
-  onToggleExpand,
-  onClearExpand,
-  onOpenChat,
-  onStartChat,
-}: {
-  enabled: boolean
-  flatPrs: PrItem[]
-  sessionsById: Map<string, SessionRow>
-  selectedKey: string | null
-  expandedKey: string | null
-  inputRef: React.RefObject<HTMLInputElement | null>
-  onSelect: (key: string | null) => void
-  onToggleExpand: (key: string) => void
-  onClearExpand: () => void
-  onOpenChat: (session: string) => void
-  onStartChat: (pr: PrItem) => void
-}) {
-  useEffect(() => {
-    if (!enabled) return
-    const handleNavKey = (e: KeyboardEvent) => {
-      if (isTextInputTarget(e.target)) {
-        if (e.key === "Escape") e.target.blur()
-        return
-      }
-      if (e.metaKey || e.ctrlKey || e.altKey) return
-      if (e.key === "/") {
-        e.preventDefault()
-        inputRef.current?.focus()
-        return
-      }
-      if (e.key === "Escape") {
-        if (expandedKey) onClearExpand()
-        else if (selectedKey) onSelect(null)
-        return
-      }
-      if (e.key === "r") {
-        void loadPrs(true)
-        return
-      }
-      if (flatPrs.length === 0) return
-      const delta = navKeyDelta(e.key)
-      if (delta !== 0) {
-        e.preventDefault()
-        const nextKey = stepSelectionKey(flatPrs, selectedKey, delta)
-        onSelect(nextKey)
-        if (nextKey) document.querySelector(`[data-pr-row="${CSS.escape(nextKey)}"]`)?.scrollIntoView({ block: "nearest" })
-        return
-      }
-      const activePr = flatPrs.find(p => p.key === (selectedKey ?? expandedKey))
-      if (activePr) handleActivePrKey(e, activePr, sessionsById, onToggleExpand, onOpenChat, onStartChat)
-    }
-    window.addEventListener("keydown", handleNavKey)
-    return () => window.removeEventListener("keydown", handleNavKey)
-  }, [enabled, flatPrs, sessionsById, selectedKey, expandedKey, inputRef, onSelect, onToggleExpand, onClearExpand, onOpenChat, onStartChat])
-}
-
-function PrsRepoBody({
-  loading,
-  byRepo,
-  sessionsById,
-  filtering,
-  collapsedRepos,
-  expandedKey,
-  selectedKey,
-  startingKey,
-  quietReview,
-  hiddenCount,
-  includeOld,
-  windowDays,
-  refreshing,
-  syncing,
-  onToggleCollapse,
-  onToggleExpand,
-  onToggleIncludeOld,
-  onLoadOlder,
-  onPrefetch,
-  onOpenChat,
-  onStartChat,
-  onRunAction,
-}: {
-  loading: boolean
-  byRepo: [string, { groups: PrGroupRow[]; latest: number }][]
-  sessionsById: Map<string, SessionRow>
-  filtering: boolean
-  collapsedRepos: Set<string>
-  expandedKey: string | null
-  selectedKey: string | null
-  startingKey: string | null
-  quietReview: boolean
-  hiddenCount: number
-  includeOld: boolean
-  windowDays: number
-  refreshing: boolean
-  syncing: boolean
-  onToggleCollapse: (repo: string) => void
-  onToggleExpand: (key: string) => void
-  onToggleIncludeOld: () => void
-  onLoadOlder: () => void
-  onPrefetch: (session: string) => void
-  onOpenChat: (session: string) => void
-  onStartChat: (pr: PrItem) => void
-  onRunAction: (pr: PrItem, action: PrQuickAction) => void
-}) {
-  if (loading) return <LoadingRows columns count={6} label="Loading pull requests…" />
-  if (byRepo.length === 0) {
-    return (
-      <div className="flex flex-col items-center gap-2 py-12 text-center text-muted-foreground text-xs">
-        <GitPullRequestIcon className="size-5 opacity-50" />
-        <p>{filtering ? "No matching pull requests." : "No open pull requests here."}</p>
-        {windowDays > 0 && (
-          <button
-            className="cursor-pointer rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-accent/40 hover:text-foreground disabled:opacity-50"
-            disabled={refreshing}
-            onClick={onLoadOlder}
-            type="button"
-          >
-            {`Load older (>${windowDays}d)`}
-          </button>
-        )}
-      </div>
-    )
-  }
-  return (
-    <div className="flex flex-col" data-pr-layout="repo">
-      <div className="divide-y divide-border/50">
-        {byRepo.map(([repo, bucket]) => (
-          <RepoSection
-            collapsed={!filtering && collapsedRepos.has(repo)}
-            expandedKey={expandedKey}
-            groups={bucket.groups}
-            key={repo}
-            onOpenChat={onOpenChat}
-            onPrefetch={onPrefetch}
-            onRunAction={onRunAction}
-            onStartChat={onStartChat}
-            onToggleCollapse={onToggleCollapse}
-            onToggleExpand={onToggleExpand}
-            quietReview={quietReview}
-            repo={repo}
-            selectedKey={selectedKey}
-            sessionsById={sessionsById}
-            startingKey={startingKey}
-            syncing={syncing}
-          />
-        ))}
-      </div>
-      {(hiddenCount > 0 || windowDays > 0) && (
-        <div className="mt-3 flex flex-wrap items-center gap-2 border-border/50 border-t pt-2">
-          {hiddenCount > 0 && (
-            <button
-              className="cursor-pointer rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-accent/40 hover:text-foreground"
-              onClick={onToggleIncludeOld}
-              type="button"
-            >
-              {includeOld ? "Hide drafts & older" : `Show ${hiddenCount} drafts & older`}
-            </button>
-          )}
-          {windowDays > 0 && (
-            <button
-              className="cursor-pointer rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-accent/40 hover:text-foreground disabled:opacity-50"
-              disabled={refreshing}
-              onClick={onLoadOlder}
-              type="button"
-            >
-              {`Load older (>${windowDays}d)`}
-            </button>
-          )}
-        </div>
-      )}
-    </div>
-  )
-}
-
 function groupByRepo(groups: PrGroupRow[]) {
   const map = new Map<string, { groups: PrGroupRow[]; latest: number }>()
   for (const group of groups) {
@@ -1245,29 +1045,7 @@ function buildTabs(
   return tabs
 }
 
-export function PrsView({ portal }: { portal: Portal }) {
-  const { go } = useDrawer()
-  const { data, error, refreshing } = usePrs(true)
-  const [tab, setTab] = useState<PrTab>("mine")
-  const [statusFilter, setStatusFilter] = useState<PrStatusFilter>("all")
-  const [query, setQuery] = useState("")
-  const deferredQuery = useDeferredValue(query)
-  const [includeOld, setIncludeOld] = useState(false)
-  const { collapsedRepos, toggleCollapseRepo } = useCollapsedRepos()
-  const [expandedKey, setExpandedKey] = useState<string | null>(null)
-  const [selectedKey, setSelectedKey] = useState<string | null>(null)
-  const [startingKey, setStartingKey] = useState<string | null>(null)
-  const [actionError, setActionError] = useState("")
-  const [previewPlan, setPreviewPlan] = useState<ReviewChatResult | null>(null)
-  const nowMs = useNowTick()
-  const searchRef = useRef<HTMLInputElement>(null)
-
-  const reviewsSession = portal.sessions.find(s => s.reviews)
-  const sessionsById = useMemo(
-    () => new Map(portal.sessions.map(s => [s.id, s])),
-    [portal.sessions],
-  )
-  const tabStats = useMemo(() => computeTabStats(data?.prs ?? [], tab), [data, tab])
+function useRepoGroups(data: ReturnType<typeof usePrs>["data"], tab: PrTab, deferredQuery: string, statusFilter: PrStatusFilter, includeOld: boolean, collapsedRepos: Set<string>) {
   const groups = useMemo(
     () => visiblePrGroups(data, tab, deferredQuery, statusFilter),
     [data, tab, deferredQuery, statusFilter],
@@ -1287,11 +1065,14 @@ export function PrsView({ portal }: { portal: Portal }) {
     [byRepo, filtering, collapsedRepos],
   )
 
-  const toggleExpandPr = useCallback((key: string) => {
-    setExpandedKey(prev => (prev === key ? null : key))
-    setSelectedKey(key)
-  }, [])
+  return { filtering, hiddenCount, byRepo, flatVisiblePrs }
+}
 
+function usePrActions(portal: Portal, sessionsById: Map<string, SessionRow>) {
+  const { go } = useDrawer()
+  const [startingKey, setStartingKey] = useState<string | null>(null)
+  const [actionError, setActionError] = useState("")
+  const [previewPlan, setPreviewPlan] = useState<ReviewChatResult | null>(null)
   const openChat = useCallback(
     (session: string) => {
       portal.prefetch(session)
@@ -1338,19 +1119,139 @@ export function PrsView({ portal }: { portal: Portal }) {
     [startChatForPr],
   )
 
-  usePrKeyboardNav({
-    enabled: tab !== "feed" && previewPlan === null,
-    flatPrs: flatVisiblePrs,
-    sessionsById,
-    selectedKey,
-    expandedKey,
-    inputRef: searchRef,
-    onSelect: setSelectedKey,
-    onToggleExpand: toggleExpandPr,
-    onClearExpand: useCallback(() => setExpandedKey(null), []),
-    onOpenChat: openChat,
-    onStartChat: handleStartChat,
+  return { openChat, handleStartChat, handleRunAction, startingKey, actionError, previewPlan, setPreviewPlan }
+}
+
+export function PrsView({ portal }: { portal: Portal }) {
+  const { data, error, refreshing } = usePrs(true)
+  const [tab, setTab] = useState<PrTab>("mine")
+  const [statusFilter, setStatusFilter] = useState<PrStatusFilter>("all")
+  const [query, setQuery] = useState("")
+  const deferredQuery = useDeferredValue(query)
+  const [includeOld, setIncludeOld] = useState(false)
+  const { collapsedRepos, toggleCollapseRepo } = useCollapsedRepos()
+  const [expandedKey, setExpandedKey] = useState<string | null>(null)
+  const [selectedKey, setSelectedKey] = useState<string | null>(null)
+  const nowMs = useNowTick()
+  const searchRef = useRef<HTMLInputElement>(null)
+
+  const reviewsSession = portal.sessions.find(s => s.reviews)
+  const sessionsById = useMemo(
+    () => new Map(portal.sessions.map(s => [s.id, s])),
+    [portal.sessions],
+  )
+  const tabStats = useMemo(() => computeTabStats(data?.prs ?? [], tab), [data, tab])
+  const { filtering, hiddenCount, byRepo, flatVisiblePrs } = useRepoGroups(data, tab, deferredQuery, statusFilter, includeOld, collapsedRepos)
+
+  const toggleExpandPr = useCallback((key: string) => {
+    setExpandedKey(prev => (prev === key ? null : key))
+    setSelectedKey(key)
+  }, [])
+
+  const { openChat, handleStartChat, handleRunAction, startingKey, actionError, previewPlan, setPreviewPlan } = usePrActions(portal, sessionsById)
+
+  const handleNavKey = useEffectEvent((e: KeyboardEvent) => {
+    if (isTextInputTarget(e.target)) {
+      if (e.key === "Escape") e.target.blur()
+      return
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey) return
+    if (e.key === "/") {
+      e.preventDefault()
+      searchRef.current?.focus()
+      return
+    }
+    if (e.key === "Escape") {
+      if (expandedKey) setExpandedKey(null)
+      else if (selectedKey) setSelectedKey(null)
+      return
+    }
+    if (e.key === "r") {
+      void loadPrs(true)
+      return
+    }
+    if (flatVisiblePrs.length === 0) return
+    const delta = navKeyDelta(e.key)
+    if (delta !== 0) {
+      e.preventDefault()
+      const nextKey = stepSelectionKey(flatVisiblePrs, selectedKey, delta)
+      setSelectedKey(nextKey)
+      if (nextKey) document.querySelector(`[data-pr-row="${CSS.escape(nextKey)}"]`)?.scrollIntoView({ block: "nearest" })
+      return
+    }
+    const activePr = flatVisiblePrs.find(p => p.key === (selectedKey ?? expandedKey))
+    if (activePr) handleActivePrKey(e, activePr, sessionsById, toggleExpandPr, openChat, handleStartChat)
   })
+  const keyboardEnabled = tab !== "feed" && previewPlan === null
+  useEffect(() => {
+    if (!keyboardEnabled) return
+    window.addEventListener("keydown", handleNavKey)
+    return () => window.removeEventListener("keydown", handleNavKey)
+  }, [keyboardEnabled])
+
+  function repoList() {
+    const windowDays = data?.window_days ?? 0
+    const olderButton = windowDays > 0 && (
+      <button
+        className="cursor-pointer rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-accent/40 hover:text-foreground disabled:opacity-50"
+        disabled={refreshing}
+        onClick={() => void loadPrs(true, { includeOlder: true })}
+        type="button"
+      >
+        {`Load older (>${windowDays}d)`}
+      </button>
+    )
+    if (!data && !error) return <LoadingRows columns count={6} label="Loading pull requests…" />
+    if (byRepo.length === 0) {
+      return (
+        <div className="flex flex-col items-center gap-2 py-12 text-center text-muted-foreground text-xs">
+          <GitPullRequestIcon className="size-5 opacity-50" />
+          <p>{filtering ? "No matching pull requests." : "No open pull requests here."}</p>
+          {olderButton}
+        </div>
+      )
+    }
+    return (
+      <div className="flex flex-col" data-pr-layout="repo">
+        <div className="divide-y divide-border/50">
+          {byRepo.map(([repo, bucket]) => (
+            <RepoSection
+              collapsed={!filtering && collapsedRepos.has(repo)}
+              expandedKey={expandedKey}
+              groups={bucket.groups}
+              key={repo}
+              onOpenChat={openChat}
+              onPrefetch={portal.prefetch}
+              onRunAction={handleRunAction}
+              onStartChat={handleStartChat}
+              onToggleCollapse={toggleCollapseRepo}
+              onToggleExpand={toggleExpandPr}
+              quietReview={tab === "reviewing"}
+              repo={repo}
+              selectedKey={selectedKey}
+              sessionsById={sessionsById}
+              startingKey={startingKey}
+              syncing={refreshing && Boolean(data?.stale)}
+            />
+          ))}
+        </div>
+        {(hiddenCount > 0 || windowDays > 0) && (
+          <div className="mt-3 flex flex-wrap items-center gap-2 border-border/50 border-t pt-2">
+            {hiddenCount > 0 && (
+              <button
+                className="cursor-pointer rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-accent/40 hover:text-foreground"
+                onClick={() => setIncludeOld(v => !v)}
+                type="button"
+              >
+                {includeOld ? "Hide drafts & older" : `Show ${hiddenCount} drafts & older`}
+              </button>
+            )}
+            {olderButton}
+          </div>
+        )}
+      </div>
+    )
+  }
 
   const tabs = buildTabs(data ? data.prs.length : null, tabStats, reviewsSession)
   const shownError = actionError || error || data?.error || ""
@@ -1396,30 +1297,7 @@ export function PrsView({ portal }: { portal: Portal }) {
             <ReviewFeed onOpenChat={openChat} sessionId={reviewsSession.id} />
           ) : (
             <TooltipProvider delayDuration={180}>
-              <PrsRepoBody
-                byRepo={byRepo}
-                collapsedRepos={collapsedRepos}
-                expandedKey={expandedKey}
-                filtering={filtering}
-                hiddenCount={hiddenCount}
-                includeOld={includeOld}
-                loading={!data && !error}
-                onLoadOlder={() => void loadPrs(true, { includeOlder: true })}
-                onOpenChat={openChat}
-                onPrefetch={portal.prefetch}
-                onRunAction={handleRunAction}
-                onStartChat={handleStartChat}
-                onToggleCollapse={toggleCollapseRepo}
-                onToggleExpand={toggleExpandPr}
-                onToggleIncludeOld={() => setIncludeOld(v => !v)}
-                quietReview={tab === "reviewing"}
-                refreshing={refreshing}
-                syncing={refreshing && Boolean(data?.stale)}
-                selectedKey={selectedKey}
-                sessionsById={sessionsById}
-                startingKey={startingKey}
-                windowDays={data?.window_days ?? 0}
-              />
+              {repoList()}
             </TooltipProvider>
           )}
         </div>

@@ -72,3 +72,14 @@ export function dataUrlToFile(url: string, name: string, type: string) {
   const bytes = Uint8Array.from(atob(url.slice(comma + 1)), c => c.charCodeAt(0))
   return new File([bytes], name, { type })
 }
+
+/** The same multipart payload starts a chat or sends into the full or mini composer. */
+export function messageForm(text: string, files: { url: string; filename?: string; mediaType: string }[], fallback = "file") {
+  const form = new FormData()
+  form.set("text", text)
+  for (const file of files) {
+    const name = file.filename || fallback
+    form.append("file", dataUrlToFile(file.url, name, file.mediaType), name)
+  }
+  return form
+}

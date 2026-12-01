@@ -1,3 +1,4 @@
+import { pollVisible } from "./polling-cache"
 import { useEffect, useSyncExternalStore } from "react"
 import { d, type Infer } from "@/lib/decode"
 import { api } from "@/lib/api"
@@ -44,15 +45,7 @@ export function useMachineLoad(enabled: boolean, every = 15_000): MachineLoad | 
   useEffect(() => {
     if (!enabled) return
     void load()
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") void load()
-    }, every)
-    const visible = () => document.visibilityState === "visible" && void load()
-    document.addEventListener("visibilitychange", visible)
-    return () => {
-      clearInterval(timer)
-      document.removeEventListener("visibilitychange", visible)
-    }
+    return pollVisible(load, every)
   }, [enabled, every])
   return enabled ? state : null
 }

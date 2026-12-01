@@ -20,7 +20,7 @@ import {
 } from "../src/config/index.ts";
 import { callEndpoint, type Endpoint, handoffCommand, lockSupervisor, serveControl } from "../src/gateway/control.ts";
 import { type GatewayState, Handover } from "../src/gateway/handover.ts";
-import { type CronJob as SchedulerCronJob, CronScheduler, type Deliverer } from "../src/cron/scheduler.ts";
+import { type CronJob as SchedulerCronJob, CronScheduler, type CronSchedulerOptions, type Deliverer } from "../src/cron/scheduler.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { describeTarget, migrate } from "../src/migrate/migrator.ts";
 import type { SessionStore } from "../src/db/sessions.ts";
@@ -230,6 +230,31 @@ function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
   return { portal, discord, slack };
 }
 
+function profileScheduler(runtime: NakoRuntime, profile: string, options: Pick<CronSchedulerOptions, "deliverers" | "onAttachToSession" | "skip"> = {}) {
+  const profileHome = runtime.profileHome(profile);
+  const skills = new SkillsStore(profileHome);
+  return new CronScheduler({
+    ...options, profileHome,
+    loadSkill: (name) => skills.view(name)?.content ?? null,
+    run: async (job, prompt) => {
+      const out = await runtime.handleInbound({
+        platform: "cron",
+        chatId: `${job.id}:${Date.now()}`,
+        sender: { type: "cron", id: job.id },
+        title: job.name ?? job.id,
+        text: prompt,
+        profile,
+        workdir: job.workdir ?? undefined,
+        model: job.model ?? undefined,
+        provider: job.provider ?? undefined,
+        enabledToolsets: job.enabled_toolsets ?? undefined,
+        reasoningEffort: job.reasoning_effort ?? undefined,
+      });
+      return { text: out.text, ok: out.outcome === "success" };
+    },
+  });
+}
+
 async function serve(argv: string[]): Promise<void> {
   const { values } = parseArgs({
     args: argv,
@@ -259,37 +284,15 @@ async function serve(argv: string[]): Promise<void> {
 
   const sendMessage = messageSender(deliverers, () => portal);
 
-  const makeScheduler = (prof: string): CronScheduler => {
-    const home = runtime.profileHome(prof);
-    const skills = new SkillsStore(home);
-    return new CronScheduler({
-      profileHome: home,
-      deliverers,
-      loadSkill: (name) => skills.view(name)?.content ?? null,
-      onAttachToSession: async (target, text) => {
-        if (!target.chatId) return;
-        const chat = await runtime.findChat(target.platform, target.chatId, prof);
-        if (chat) await runtime.store.appendMessage({ sessionId: chat.id, role: "assistant", content: text });
-      },
-      run: async (job, prompt) => {
-        const out = await runtime.handleInbound({
-          platform: "cron",
-          chatId: `${job.id}:${Date.now()}`,
-          sender: { type: "cron", id: job.id },
-          title: job.name ?? job.id,
-          text: prompt,
-          profile: prof,
-          workdir: job.workdir ?? undefined,
-          model: job.model ?? undefined,
-          provider: job.provider ?? undefined,
-          enabledToolsets: job.enabled_toolsets ?? undefined,
-          reasoningEffort: job.reasoning_effort ?? undefined,
-        });
-        return { text: out.text, ok: out.outcome === "success" };
-      },
-      skip: (id) => handover.cronElsewhere(id),
-    });
-  };
+  const makeScheduler = (prof: string) => profileScheduler(runtime, prof, {
+    deliverers,
+    onAttachToSession: async (target, text) => {
+      if (!target.chatId) return;
+      const chat = await runtime.findChat(target.platform, target.chatId, prof);
+      if (chat) await runtime.store.appendMessage({ sessionId: chat.id, role: "assistant", content: text });
+    },
+    skip: (id) => handover.cronElsewhere(id),
+  });
 
   const facade = createAgentFacade(runtime, {
     connectMcp: !values["no-mcp"],
@@ -778,27 +781,7 @@ async function cronCommand(argv: string[]): Promise<void> {
   if (sub === "run") {
     await withRuntime(profile, async (runtime) => {
       runtime.facade = createAgentFacade(runtime, { connectMcp: false });
-      const skills = new SkillsStore(home);
-      const scheduler = new CronScheduler({
-        profileHome: home,
-        loadSkill: (name) => skills.view(name)?.content ?? null,
-        run: async (job, prompt) => {
-          const out = await runtime.handleInbound({
-            platform: "cron",
-            chatId: `${job.id}:${Date.now()}`,
-            sender: { type: "cron", id: job.id },
-            title: job.name ?? job.id,
-            text: prompt,
-            profile,
-            workdir: job.workdir ?? undefined,
-            model: job.model ?? undefined,
-            provider: job.provider ?? undefined,
-            enabledToolsets: job.enabled_toolsets ?? undefined,
-            reasoningEffort: job.reasoning_effort ?? undefined,
-          });
-          return { text: out.text, ok: out.outcome === "success" };
-        },
-      });
+      const scheduler = profileScheduler(runtime, profile);
       const job = scheduler.findJob(target);
       if (!job) fail(`No cron job "${target}"`);
       const res = await scheduler.runJob(job);

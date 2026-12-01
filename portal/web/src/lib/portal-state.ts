@@ -81,14 +81,21 @@ export function removeQueued(queued: QueuedMessage[] | undefined, id: string): Q
   return (queued ?? []).filter(q => q.id !== id)
 }
 
+/** The first saved row the loaded history holds; a sent message saved before it is off the loaded page, not missing. */
+function firstRowId(messages: HistoryMessage[]): number | undefined {
+  for (const m of messages) if (m.role !== "tool" && typeof m.row_id === "number") return m.row_id
+  return undefined
+}
+
 export function pruneOutbox(items: OutboxItem[], messages: HistoryMessage[], queued: QueuedMessage[] = []): OutboxItem[] {
   const queuedIds = new Set(queued.map(q => q.id))
   const savedRowIds = new Set(messages.flatMap(m => (m.role === "user" && m.row_id !== undefined ? [m.row_id] : [])))
+  const first = firstRowId(messages)
   const recentUsers = messages.filter(m => m.role === "user").slice(-10)
   return items.filter(item => {
     if (queuedIds.has(item.id)) return false
     if (item.delivery === "sending" || item.delivery === "failed") return true
-    if (item.row_id !== undefined) return !savedRowIds.has(item.row_id)
+    if (item.row_id !== undefined) return !savedRowIds.has(item.row_id) && (first === undefined || item.row_id > first)
     const trimmed = item.text.trim()
     return !recentUsers.some(m => m.text.trim() === trimmed && (m.timestamp === undefined || m.timestamp >= item.timestamp - 5))
   })
@@ -98,9 +105,10 @@ export function mergeHistoryWithSent(messages: HistoryMessage[], outbox: OutboxI
   const sent = outbox.filter(item => item.delivery === "sent")
   if (!sent.length) return messages
   const savedRowIds = new Set(messages.flatMap(m => (m.role === "user" && m.row_id !== undefined ? [m.row_id] : [])))
+  const first = firstRowId(messages)
   const extra: HistoryMessage[] = []
   for (const item of sent) {
-    if (item.row_id !== undefined && savedRowIds.has(item.row_id)) continue
+    if (item.row_id !== undefined && (savedRowIds.has(item.row_id) || (first !== undefined && item.row_id < first))) continue
     extra.push({
       role: "user",
       text: item.text,

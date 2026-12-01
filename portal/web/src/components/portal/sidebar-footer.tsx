@@ -120,7 +120,7 @@ function UpdateDialog({ open, onOpenChange, release, rows }: {
           <div className="max-h-56 overflow-y-auto text-xs">
             <p className="mb-1 font-medium">What's new</p>
             <ul className="list-disc space-y-1 pl-4 text-muted-foreground">
-              {release.changes.map((change, index) => <li key={index}>{change}</li>)}
+              {release.changes.map(change => <li key={change}>{change}</li>)}
             </ul>
           </div>
         )}

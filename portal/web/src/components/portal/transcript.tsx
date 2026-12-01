@@ -416,7 +416,7 @@ const User = memo(function User({
 function Mentions({ text }: { text: string }) {
   const parts: ReactNode[] = []
   let last = 0
-  const found = [...text.matchAll(MENTION), ...text.matchAll(PR_URL)].sort((a, b) => a.index - b.index)
+  const found = [...text.matchAll(MENTION), ...text.matchAll(PR_URL)].toSorted((a, b) => a.index - b.index)
   for (const m of found) {
     if (m.index < last) continue
     parts.push(text.slice(last, m.index))

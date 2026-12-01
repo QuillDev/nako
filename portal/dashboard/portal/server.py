@@ -82,6 +82,24 @@ def _index(raw):
     return int(raw)
 
 
+def _http_error(exc, message):
+    return exc(text=json.dumps({"error": message}), content_type="application/json")
+
+
+def _not_found(message):
+    return _http_error(web.HTTPNotFound, message)
+
+
+def _flag(request, key):
+    return request.query.get(key) in ("1", "true", "yes")
+
+
+def _decimal(raw, message, *, positive=False):
+    if not raw.isascii() or not raw.isdecimal() or len(raw) > 16 or (positive and not 0 < int(raw) < 2**53):
+        raise ValueError(message)
+    return int(raw)
+
+
 class Portal(AuthRoutes, LocalAPI):
     def __init__(
         self,
@@ -209,129 +227,149 @@ class Portal(AuthRoutes, LocalAPI):
 
     def app(self):
         app = web.Application(client_max_size=MAX_BODY, middlewares=[self._guard])
-        # Most browser routes require a login. Register exceptions on the router itself:
-        # public ceremonies and callbacks, or handlers that need the actual credential.
-        def get(path, handler):
+        app.cleanup_ctx.extend((self.restart_panel.lifecycle, self.voice.lifecycle))
+        # Most browser routes require a login; public ceremonies/callbacks register without _auth.
+        for path, handler in (
+            ("/api/gateway/restart", self.gateway_restart),
+            ("/api/signoff", self.sign_off),
+            ("/api/voice", self.voice_settings),
+            ("/api/voice/providers/{provider}/options", self.voice_options),
+            ("/api/voice/clips/{clip}", self.voice_clip),
+            ("/api/profile", self.profile),
+            ("/api/backend", self.backend),
+            ("/api/model/options", self.model_options),
+            ("/api/model", self.model),
+            ("/api/errors", self.agent_errors),
+            ("/api/timings", self.turn_timings),
+            ("/api/timings/{turn}", self.turn_timeline),
+            ("/api/usage", self.usage),
+            ("/api/model-picks", self._json_get(lambda _: self.store.model_picks())),
+            ("/api/environments", self.list_environments),
+            ("/api/prs", self.list_prs),
+            ("/api/sessions/{session}/prs", self.session_prs),
+            ("/api/machine-load", self.read_machine_load),
+            ("/api/release", self.release),
+            ("/api/sessions", self.sessions),
+            ("/api/search", self.search),
+            ("/api/sessions/{session}", self.open),
+            ("/api/outside", self.outside),
+            ("/api/sessions/{session}/model", self.session_model),
+            ("/api/sessions/{session}/processes", self.processes),
+            ("/api/sessions/{session}/processes/{process}/log", self.process_log),
+            ("/api/commands", self.commands),
+            ("/api/secrets", self.secrets),
+            ("/api/secrets/{name}", self.secret),
+            ("/api/providers", self._settings_route("providers")),
+            ("/api/providers/{slug}/signin/{session}", self._signin_poll("provider_signin", "slug", "session", "approved")),
+            ("/api/providers/{slug}/accounts/signin/{attempt}", self._signin_poll("account_signin", "slug", "attempt", "done")),
+            ("/api/mcp", self.mcp_servers),
+            ("/api/mcp/catalog", self._settings_route("mcp_catalog")),
+            ("/api/mcp/signin/{flow}", self.mcp_signin),
+            ("/api/file", self.file),
+            ("/api/inbox", self._json_get(lambda _: self.store.inbox())),
+            ("/api/mesh", self.machines),
+            ("/api/push/key", self._json_get(lambda _: {"key": self.vapid.public_key if self.vapid else None})),
+            ("/api/android/release", self.android_release),
+            (ANDROID_APK_PATH, self.android_apk),
+            ("/api/desktop/release", self.desktop_release),
+            ("/desktop/{file}", self.desktop_app),
+        ):
             app.router.add_get(path, self._auth(handler))
-
-        def post(path, handler):
+        for path, handler in (
+            ("/api/gateway/restart", self.gateway_restart),
+            ("/api/me/name", self.set_name),
+            ("/api/signoff", self.set_sign_off),
+            ("/api/voice/providers", self._voice_edit(lambda r, b: self.voice.put_provider(b))),
+            ("/api/voice/providers/{provider}/remove", self._voice_edit(lambda r, _: self.voice.remove_provider(r.match_info["provider"]), read_body=False)),
+            ("/api/voice/active", self._voice_edit(lambda _, b: self.voice.set_active(None if b.get("active") is None else str(b["active"])))),
+            ("/api/voice/speed", self._voice_edit(lambda _, b: self.voice.set_speed(b.get("speed") or 0))),
+            ("/api/voice/speak", self.speak),
+            ("/api/backend", self.set_backend),
+            ("/api/profile", self.set_profile),
+            ("/api/model", self.set_model),
+            ("/api/usage/reset", self.use_reset),
+            ("/api/model-picks/presets", self._json_post(self.store.put_model_preset)),
+            ("/api/model-picks/presets/{id}/remove", self._json_get(lambda r: self.store.remove_model_preset(r.match_info["id"]))),
+            ("/api/model-picks/favorites", self._json_post(self.store.toggle_model_favorite)),
+            ("/api/environments/{name}/stop", self.stop_environment),
+            ("/api/prs/review-chat", self.start_review_chat),
+            ("/api/release/update", self.update_release),
+            ("/api/sessions", self.create),
+            ("/api/sessions/{session}/model", self.set_session_model),
+            ("/api/sessions/{session}/messages", self.send),
+            ("/api/sessions/{session}/stop", self.stop),
+            ("/api/sessions/{session}/command", self.command),
+            ("/api/sessions/{session}/archive", self.archive),
+            ("/api/sessions/{session}/pin", self.pin),
+            ("/api/sessions/{session}/title", self.title),
+            ("/api/requests/{request}", self.answer),
+            ("/api/secrets/{name}", self.set_secret),
+            ("/api/secrets/{name}/remove", self.remove_secret),
+            ("/api/providers/{slug}/key", self.set_provider_key),
+            ("/api/providers/{slug}/remove", self._settings_route("remove_provider_key", "slug", changed="providers_changed", ok=True)),
+            ("/api/providers/{slug}/signin", self.start_provider_signin),
+            ("/api/providers/{slug}/accounts/signin", self.start_account_signin),
+            ("/api/providers/{slug}/accounts/signin/{attempt}/code", self.finish_account_signin),
+            ("/api/providers/{slug}/accounts/signin/{attempt}/cancel", self._settings_route("cancel_account_signin", "slug", "attempt", ok=True)),
+            ("/api/providers/{slug}/accounts/{account}/remove", self._settings_route("remove_account", "slug", "account", changed="providers_changed", ok=True)),
+            ("/api/mcp/catalog/{name}/install", self.mcp_install),
+            ("/api/mcp/servers", self.mcp_add),
+            ("/api/mcp/servers/{name}/enabled", self.mcp_set_enabled),
+            ("/api/mcp/servers/{name}/remove", self._settings_route("mcp_remove", "name", changed="mcp_changed", ok=True)),
+            ("/api/mcp/servers/{name}/test", self._settings_route("mcp_test", "name")),
+            ("/api/mcp/servers/{name}/tools", self.mcp_set_tools),
+            ("/api/mcp/servers/{name}/signin", self.mcp_start_signin),
+            ("/api/mcp/signin/{flow}/cancel", self._settings_route("mcp_cancel_signin", "flow", changed="mcp_changed", ok=True)),
+            ("/api/mesh/machines", self.add_machine),
+            ("/api/mesh/plugin-source", self._json_post(lambda b: self._mesh().set_source(b.get("source")))),
+            ("/api/mesh/machines/{machine}/remove", self.remove_machine),
+            ("/api/push/subscribe", self.push_subscribe),
+        ):
             app.router.add_post(path, self._auth(handler))
-
-        app.cleanup_ctx.append(self.restart_panel.lifecycle)
-        app.cleanup_ctx.append(self.voice.lifecycle)
-        get('/api/gateway/restart', self.gateway_restart)
-        post('/api/gateway/restart', self.gateway_restart)
-        app.router.add_get("/api/me", self.me)
-        post("/api/me/name", self.set_name)
-        get("/api/signoff", self.sign_off)
-        post("/api/signoff", self.set_sign_off)
-        get("/api/voice", self.voice_settings)
-        post("/api/voice/providers", self.put_voice_provider)
-        post("/api/voice/providers/{provider}/remove", self.remove_voice_provider)
-        get("/api/voice/providers/{provider}/options", self.voice_options)
-        post("/api/voice/active", self.set_voice_active)
-        post("/api/voice/speed", self.set_voice_speed)
-        post("/api/voice/speak", self.speak)
-        get("/api/voice/clips/{clip}", self.voice_clip)
-        get("/api/profile", self.profile)
-        get("/api/backend", self.backend)
-        post("/api/backend", self.set_backend)
-        post("/api/profile", self.set_profile)
-        get("/api/model/options", self.model_options)
-        get("/api/model", self.model)
-        post("/api/model", self.set_model)
-        get("/api/errors", self.agent_errors)
-        get("/api/timings", self.turn_timings)
-        get("/api/timings/{turn}", self.turn_timeline)
-        get("/api/usage", self.usage)
-        post("/api/usage/reset", self.use_reset)
-        get("/api/model-picks", self.model_picks)
-        post("/api/model-picks/presets", self.put_model_preset)
-        post("/api/model-picks/presets/{id}/remove", self.remove_model_preset)
-        post("/api/model-picks/favorites", self.toggle_model_favorite)
-        get("/api/environments", self.list_environments)
-        post("/api/environments/{name}/stop", self.stop_environment)
-        get("/api/prs", self.list_prs)
-        get("/api/sessions/{session}/prs", self.session_prs)
-        post("/api/prs/review-chat", self.start_review_chat)
-        get("/api/machine-load", self.read_machine_load)
-        get("/api/release", self.release)
-        post("/api/release/update", self.update_release)
-        app.router.add_post("/api/register/options", self.register_options)
-        app.router.add_post("/api/register/finish", self.register_finish)
-        app.router.add_post("/api/login/options", self.login_options)
-        app.router.add_post("/api/login/finish", self.login_finish)
-        app.router.add_post("/api/logout", self.logout)
-        app.router.add_get("/api/passkeys", self.passkeys)
-        app.router.add_post("/api/passkeys/{id}/remove", self.remove_passkey)
-        get("/api/sessions", self.sessions)
-        get("/api/search", self.search)
-        post("/api/sessions", self.create)
-        get("/api/sessions/{session}", self.open)
-        get("/api/outside", self.outside)
-        get("/api/sessions/{session}/model", self.session_model)
-        post("/api/sessions/{session}/model", self.set_session_model)
-        post("/api/sessions/{session}/messages", self.send)
-        post("/api/sessions/{session}/stop", self.stop)
-        post("/api/sessions/{session}/command", self.command)
-        get("/api/sessions/{session}/processes", self.processes)
-        get("/api/sessions/{session}/processes/{process}/log", self.process_log)
-        get("/api/commands", self.commands)
-        post("/api/sessions/{session}/archive", self.archive)
-        post("/api/sessions/{session}/pin", self.pin)
-        post("/api/sessions/{session}/title", self.title)
         self._group_routes(app.router, prefix="/api", authorize=self._auth)
-        post("/api/requests/{request}", self.answer)
-        get("/api/secrets", self.secrets)
-        get("/api/secrets/{name}", self.secret)
-        post("/api/secrets/{name}", self.set_secret)
-        post("/api/secrets/{name}/remove", self.remove_secret)
-        get("/api/providers", self._settings_route("providers"))
-        post("/api/providers/{slug}/key", self.set_provider_key)
-        post("/api/providers/{slug}/remove", self._settings_route("remove_provider_key", "slug", changed="providers_changed", ok=True))
-        post("/api/providers/{slug}/signin", self.start_provider_signin)
-        get("/api/providers/{slug}/signin/{session}", self.provider_signin)
-        post("/api/providers/{slug}/accounts/signin", self.start_account_signin)
-        get("/api/providers/{slug}/accounts/signin/{attempt}", self.account_signin)
-        post("/api/providers/{slug}/accounts/signin/{attempt}/code", self.finish_account_signin)
-        post("/api/providers/{slug}/accounts/signin/{attempt}/cancel", self._settings_route("cancel_account_signin", "slug", "attempt", ok=True))
-        post("/api/providers/{slug}/accounts/{account}/remove", self._settings_route("remove_account", "slug", "account", changed="providers_changed", ok=True))
-        get("/api/mcp", self.mcp_servers)
-        get("/api/mcp/catalog", self._settings_route("mcp_catalog"))
-        post("/api/mcp/catalog/{name}/install", self.mcp_install)
-        post("/api/mcp/servers", self.mcp_add)
-        post("/api/mcp/servers/{name}/enabled", self.mcp_set_enabled)
-        post("/api/mcp/servers/{name}/remove", self._settings_route("mcp_remove", "name", changed="mcp_changed", ok=True))
-        post("/api/mcp/servers/{name}/test", self._settings_route("mcp_test", "name"))
-        post("/api/mcp/servers/{name}/tools", self.mcp_set_tools)
-        post("/api/mcp/servers/{name}/signin", self.mcp_start_signin)
-        get("/api/mcp/signin/{flow}", self.mcp_signin)
-        post("/api/mcp/signin/{flow}/cancel", self._settings_route("mcp_cancel_signin", "flow", changed="mcp_changed", ok=True))
-        app.router.add_get("/api/mcp/oauth/callback/{name}", self.mcp_oauth_callback)
-        get("/api/file", self.file)
-        get("/api/inbox", self.inbox)
-        get("/api/mesh", self.machines)
-        post("/api/mesh/machines", self.add_machine)
-        post("/api/mesh/plugin-source", self.set_plugin_source)
-        post("/api/mesh/machines/{machine}/remove", self.remove_machine)
-        get("/api/push/key", self.push_key)
-        post("/api/push/subscribe", self.push_subscribe)
-        get("/api/android/release", self.android_release)
-        get(ANDROID_APK_PATH, self.android_apk)
-        app.router.add_get("/.well-known/assetlinks.json", self.assetlinks)
-        app.router.add_post("/api/desktop/link", self.desktop_link)
-        app.router.add_get("/api/desktop/session", self.desktop_session)
-        get("/api/desktop/release", self.desktop_release)
-        get("/desktop/{file}", self.desktop_app)
-        app.router.add_get("/ws", self.socket)
-        # Other machines in this portal's mesh dial in and fetch their setup here, by token or
-        # setup code rather than sign-in (`mesh.Mesh`); a portal with no mesh answers 404.
-        app.router.add_get("/mesh", self._mesh_route("handle"))
-        app.router.add_get("/mesh/setup/{code}", self._mesh_route("setup"))
-        app.router.add_get("/mesh/setup/{code}/status", self._mesh_route("setup_status"))
-        app.router.add_get("/mesh/setup/{code}/{kind:sh|ps1}", self._mesh_route("script"))
-        app.router.add_get("/{path:.*}", self.static)
+        for method, path, handler in (
+            ("GET", "/api/me", self.me),
+            ("POST", "/api/register/options", self.register_options),
+            ("POST", "/api/register/finish", self.register_finish),
+            ("POST", "/api/login/options", self.login_options),
+            ("POST", "/api/login/finish", self.login_finish),
+            ("POST", "/api/logout", self.logout),
+            ("GET", "/api/passkeys", self.passkeys),
+            ("POST", "/api/passkeys/{id}/remove", self.remove_passkey),
+            ("GET", "/api/mcp/oauth/callback/{name}", self.mcp_oauth_callback),
+            ("GET", "/.well-known/assetlinks.json", self.assetlinks),
+            ("POST", "/api/desktop/link", self.desktop_link),
+            ("GET", "/api/desktop/session", self.desktop_session),
+            ("GET", "/ws", self.socket),
+            ("GET", "/mesh", self._mesh_route("handle")),
+            ("GET", "/mesh/setup/{code}", self._mesh_route("setup")),
+            ("GET", "/mesh/setup/{code}/status", self._mesh_route("setup_status")),
+            ("GET", "/mesh/setup/{code}/{kind:sh|ps1}", self._mesh_route("script")),
+            ("GET", "/{path:.*}", self.static),
+        ):
+            app.router.add_route(method, path, handler)
         return app
+
+    @staticmethod
+    def _json_get(fn):
+        async def handle(request):
+            return web.json_response(fn(request))
+
+        return handle
+
+    @staticmethod
+    def _json_post(fn):
+        async def handle(request):
+            return web.json_response(fn(await request.json()))
+
+        return handle
+
+    def _voice_edit(self, fn, *, read_body=True):
+        async def handle(request):
+            fn(request, await request.json() if read_body else None)
+            return await self.voice_settings(request)
+
+        return handle
 
     def _mesh_route(self, name):
         async def route(request):
@@ -419,10 +457,15 @@ class Portal(AuthRoutes, LocalAPI):
         return self.mesh.name if self.mesh is not None else self.node.name if self.node is not None else None
 
 
+    def _require_prs(self):
+        if self.prs is None:
+            raise _not_found("PR tracking is not enabled")
+        return self.prs
+
     async def list_environments(self, request):
         """What the owner's environments command says runs here; 404 when none is set."""
         if self.environments is None:
-            raise web.HTTPNotFound(text=json.dumps({"error": "no environments command is set"}), content_type="application/json")
+            raise _not_found("no environments command is set")
         try:
             listed = await self.environments.read()
         except EnvironmentsError as error:
@@ -433,12 +476,12 @@ class Portal(AuthRoutes, LocalAPI):
     async def stop_environment(self, request):
         """Run the owner's stop command for one running environment."""
         if self.environments is None or self.environments.stop_args is None:
-            raise web.HTTPNotFound(text=json.dumps({"error": "no stop command is set"}), content_type="application/json")
+            raise _not_found("no stop command is set")
         name = request.match_info["name"]
         try:
             await self.environments.stop(name)
         except LookupError:
-            raise web.HTTPNotFound(text=json.dumps({"error": f"{name} isn't running"}), content_type="application/json") from None
+            raise _not_found(f"{name} isn't running") from None
         except EnvironmentsError as error:
             log.warning("portal: stopping %s: %s", name, error)
             return web.json_response({"error": str(error)}, status=502)
@@ -447,84 +490,60 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def list_prs(self, request):
         """GitHub PRs, stacks, and owning chats; 404 when PR tracking is disabled."""
-        if self.prs is None:
-            raise web.HTTPNotFound(text=json.dumps({"error": "PR tracking is not enabled"}), content_type="application/json")
-        refresh = request.query.get("refresh") in ("1", "true", "yes")
-        passive = request.query.get("passive") in ("1", "true", "yes")
-        include_older = request.query.get("include_older") in ("1", "true", "yes")
+        prs = self._require_prs()
         response = web.json_response(
-            await self.prs.snapshot(refresh=refresh, passive=passive, include_older=include_older)
+            await prs.snapshot(
+                refresh=_flag(request, "refresh"),
+                passive=_flag(request, "passive"),
+                include_older=_flag(request, "include_older"),
+            )
         )
         response.enable_compression()
         return response
 
     async def session_prs(self, request):
         """PRs owned by or attached to one chat session."""
-        if self.prs is None:
-            raise web.HTTPNotFound(text=json.dumps({"error": "PR tracking is not enabled"}), content_type="application/json")
+        prs = self._require_prs()
         session = self._session(request)
-        refresh = request.query.get("refresh") in ("1", "true", "yes")
+        refresh = _flag(request, "refresh")
         return web.json_response(
-            {"session": session, "prs": await self.prs.for_session(session, refresh=refresh, passive=not refresh)}
+            {"session": session, "prs": await prs.for_session(session, refresh=refresh, passive=not refresh)}
         )
 
     async def start_review_chat(self, request):
         """Start a review chat for a PR (or return a preview plan in read-only mode)."""
-        if self.prs is None:
-            raise web.HTTPNotFound(text=json.dumps({"error": "PR tracking is not enabled"}), content_type="application/json")
+        prs = self._require_prs()
         body = await request.json()
         repo, number, url = parse_pr_ref(body)
-        view = await self.prs.snapshot()
+        view = await prs.snapshot()
         key = f"{repo}#{number}"
-        pr = next((p for p in view["prs"] if p["key"] == key), None)
-        if pr is None:
-            pr = {
-                "key": key,
-                "repo": repo,
-                "number": number,
-                "url": url,
-                "title": str(body.get("title") or key),
-                "author": str(body.get("author") or ""),
-                "base": str(body.get("base") or "main"),
-                "head": str(body.get("head") or ""),
-            }
+        pr = next((p for p in view["prs"] if p["key"] == key), None) or {
+            "key": key, "repo": repo, "number": number, "url": url,
+            "title": str(body.get("title") or key), "author": str(body.get("author") or ""),
+            "base": str(body.get("base") or "main"), "head": str(body.get("head") or ""),
+        }
         title, prompt = review_chat_prompt(pr)
         custom_prompt = str(body.get("prompt") or "").strip()
-        action_label = str(body.get("action_label") or "").strip()
         if custom_prompt:
             prompt = custom_prompt
-            short_repo = pr["repo"].split("/")[-1]
+            action_label = str(body.get("action_label") or "").strip()
             prefix = f"{action_label}: " if action_label else ""
-            title = f"{prefix}{short_repo}#{pr['number']} {pr['title']}"[:120]
-        if self.prs.readonly:
-            return web.json_response({
-                "preview": True,
-                "pr": key,
-                "title": title,
-                "prompt": prompt,
-                "url": pr["url"],
-            })
-        hub = await self._hub()
-        created = await hub.create(prompt, title=title)
+            title = f"{prefix}{pr['repo'].split('/')[-1]}#{pr['number']} {pr['title']}"[:120]
+        if prs.readonly:
+            return web.json_response({"preview": True, "pr": key, "title": title, "prompt": prompt, "url": pr["url"]})
+        created = await (await self._hub()).create(prompt, title=title)
         sid = created.get("session")
         if sid:
             self.store.attach_session_pr(
-                sid,
-                repo=pr["repo"],
-                number=pr["number"],
-                url=pr["url"],
-                title=pr["title"],
-                branch=pr.get("head") or "",
-                base=pr.get("base") or "",
-                state="open",
+                sid, repo=pr["repo"], number=pr["number"], url=pr["url"], title=pr["title"],
+                branch=pr.get("head") or "", base=pr.get("base") or "", state="open",
             )
             await self.hub.broadcast({"kind": "prs.changed"})
         return web.json_response({"preview": False, "session": sid, "title": title, "pr": key})
 
     async def local_session_prs(self, request):
         """Loopback API: list explicit PRs attached to a chat session."""
-        session = self._session(request)
-        return web.json_response(self.store.session_prs(session))
+        return web.json_response(self.store.session_prs(self._session(request)))
 
     async def local_attach_pr(self, request):
         """Loopback API: attach/update a GitHub PR on a chat session."""
@@ -532,14 +551,9 @@ class Portal(AuthRoutes, LocalAPI):
         body = await request.json()
         repo, number, url = parse_pr_ref(body)
         attached = self.store.attach_session_pr(
-            session,
-            repo=repo,
-            number=number,
-            url=url,
-            title=str(body.get("title") or "").strip(),
-            branch=str(body.get("branch") or "").strip(),
-            base=str(body.get("base") or "").strip(),
-            state=str(body.get("state") or "open").strip().lower(),
+            session, repo=repo, number=number, url=url,
+            title=str(body.get("title") or "").strip(), branch=str(body.get("branch") or "").strip(),
+            base=str(body.get("base") or "").strip(), state=str(body.get("state") or "open").strip().lower(),
         )
         await self.hub.broadcast({"kind": "prs.changed"})
         return web.json_response(attached)
@@ -559,21 +573,20 @@ class Portal(AuthRoutes, LocalAPI):
     async def read_machine_load(self, request):
         """Memory in use now and CPU over the last minute; 404 where there's nothing to read."""
         if self.machine_load is None:
-            raise web.HTTPNotFound(text=json.dumps({"error": "machine load isn't available here"}), content_type="application/json")
+            raise _not_found("machine load isn't available here")
         return web.json_response(await asyncio.to_thread(self.machine_load.read))
 
     async def release(self, request):
         """The installed release, the newest one on its channel, and whether an update is running."""
-        fresh = request.query.get("check") == "1"
-        view = await self.release_update.view(fresh) if self.release_update is not None else None
+        view = await self.release_update.view(request.query.get("check") == "1") if self.release_update is not None else None
         if view is None:
-            raise web.HTTPNotFound(text=json.dumps({"error": "this portal doesn't run from an installed release"}), content_type="application/json")
+            raise _not_found("this portal doesn't run from an installed release")
         return web.json_response(view)
 
     async def update_release(self, request):
         """Start the update job, which installs the newest release and hands over to it."""
         if self.release_update is None:
-            raise web.HTTPNotFound(text=json.dumps({"error": "this portal doesn't run from an installed release"}), content_type="application/json")
+            raise _not_found("this portal doesn't run from an installed release")
         try:
             return web.json_response(await self.release_update.start())
         except ValueError as error:
@@ -581,15 +594,13 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def set_name(self, request):
         """The name the new-chat greeting uses, kept here so every device says the same thing."""
-        body = await request.json()
-        name = " ".join(str(body.get("name") or "").split())[:40]
+        name = " ".join(str((await request.json()).get("name") or "").split())[:40]
         self.store.set_meta("name", name)
         return web.json_response({"name": name})
 
     async def sign_off(self, request):
         """Settings for Nako's line after a turn: on or off, the model it uses, the models it could."""
-        backend = self.hub.backend
-        current, providers = await asyncio.gather(backend.sign_off_model(), self.hub.sign_off_models())
+        current, providers = await asyncio.gather(self.hub.backend.sign_off_model(), self.hub.sign_off_models())
         return web.json_response({"on": self.hub.sign_off_on, **current, "providers": providers})
 
     async def set_sign_off(self, request):
@@ -599,36 +610,19 @@ class Portal(AuthRoutes, LocalAPI):
             self.store.set_meta("signoff", "on" if self.hub.sign_off_on else "off")
         if body.get("model"):
             provider, model = str(body.get("provider") or ""), str(body["model"])
-            offered = await self.hub.sign_off_models()
-            if not any(p["provider"] == provider and model in p["models"] for p in offered):
-                raise web.HTTPBadRequest(text=json.dumps({"error": "That model isn't available"}), content_type="application/json")
+            if not any(p["provider"] == provider and model in p["models"] for p in await self.hub.sign_off_models()):
+                raise ValueError("That model isn't available")
             await self.hub.backend.set_sign_off_model(provider, model)
         return await self.sign_off(request)
-
-    async def model_picks(self, request):
-        """The model picker's saved presets and starred models."""
-        return web.json_response(self.store.model_picks())
-
-    async def put_model_preset(self, request):
-        return web.json_response(self.store.put_model_preset(await request.json()))
-
-    async def remove_model_preset(self, request):
-        return web.json_response(self.store.remove_model_preset(request.match_info["id"]))
-
-    async def toggle_model_favorite(self, request):
-        return web.json_response(self.store.toggle_model_favorite(await request.json()))
 
     # Reading replies aloud: the shown profile's voice (Settings > Model & profile) and the clips it makes.
 
     async def _voice_secret(self, name):
-        hub = await self._hub()
-        return await hub.backend.secret(name)
+        return await (await self._hub()).backend.secret(name)
 
     async def voice_settings(self, request):
         """The providers set up, which one reads, the kinds on offer, and whether each key is stored."""
-        settings = self.voice.settings()
-        kinds = voice_kinds()
-        stored = None
+        settings, kinds, stored = self.voice.settings(), voice_kinds(), None
         if self.hub.connected:
             listed = await self.hub.backend.secrets()
             stored = None if listed is None else {row["name"] for row in listed}
@@ -636,40 +630,22 @@ class Portal(AuthRoutes, LocalAPI):
             row["has_key"] = None if stored is None else row["secret"] in stored
         return web.json_response({**settings, "kinds": kinds})
 
-    async def put_voice_provider(self, request):
-        self.voice.put_provider(await request.json())
-        return await self.voice_settings(request)
-
-    async def remove_voice_provider(self, request):
-        self.voice.remove_provider(request.match_info["provider"])
-        return await self.voice_settings(request)
-
-    async def set_voice_active(self, request):
-        active = (await request.json()).get("active")
-        self.voice.set_active(None if active is None else str(active))
-        return await self.voice_settings(request)
-
-    async def set_voice_speed(self, request):
-        self.voice.set_speed((await request.json()).get("speed") or 0)
-        return await self.voice_settings(request)
-
     async def voice_options(self, request):
         return web.json_response(await self.voice.options(request.match_info["provider"], self._voice_secret))
 
     async def speak(self, request):
         """Read a reply in the active voice; answers the clip's id and when each word is said."""
-        text = str((await request.json()).get("text") or "")
-        clip, words = await self.voice.speak(text, self._voice_secret)
+        clip, words = await self.voice.speak(str((await request.json()).get("text") or ""), self._voice_secret)
         return web.json_response({"clip": clip, "words": words})
 
     async def voice_clip(self, request):
         try:
             path = self.voice.clip_path(request.match_info["clip"])
         except LookupError:
-            raise web.HTTPNotFound(text=json.dumps({"error": "No such clip"}), content_type="application/json") from None
-        response = web.FileResponse(path, headers={"Content-Type": "audio/mpeg"})
-        response.headers["Cache-Control"] = "private, max-age=31536000, immutable"
-        return response
+            raise _not_found("No such clip") from None
+        return web.FileResponse(
+            path, headers={"Content-Type": "audio/mpeg", "Cache-Control": "private, max-age=31536000, immutable"}
+        )
 
     async def profile(self, request):
         """The Hermes profile the portal shows, and the ones it could."""
@@ -677,11 +653,7 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def set_profile(self, request):
         """Show another profile: every chat, history and new thread is that profile's from now on."""
-        body = await request.json()
-        try:
-            shown = await self.hub.backend.use_profile(str(body.get("profile") or ""))
-        except ValueError as error:
-            raise web.HTTPBadRequest(text=json.dumps({"error": str(error)}), content_type="application/json") from error
+        shown = await self.hub.backend.use_profile(str((await request.json()).get("profile") or ""))
         self.store.set_meta("profile", shown["profile"])
         self.hub.inboxes = None
         self.hub.invalidate_models()
@@ -694,7 +666,7 @@ class Portal(AuthRoutes, LocalAPI):
 
     def _backends(self):
         if not hasattr(self.hub.backend, "backend_state"):
-            raise web.HTTPNotFound(text=json.dumps({"error": "this portal has one backend"}), content_type="application/json")
+            raise _not_found("this portal has one backend")
         return self.hub.backend
 
     async def backend(self, request):
@@ -703,29 +675,23 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def set_backend(self, request):
         """Talk to another connected agent from now on; every app reloads its chats."""
-        body = await request.json()
-        state = await self._backends().set_active_backend(str(body.get("backend") or ""))
+        state = await self._backends().set_active_backend(str((await request.json()).get("backend") or ""))
         self.shown.clear()
         self._reset_backend_readers()
         return web.json_response(state)
 
     async def model(self, request):
         """The model the shown profile's turns run on, and the ones it could."""
-        backend = self.hub.backend
-        current, providers = await asyncio.gather(backend.model(), self.hub.models())
+        current, providers = await asyncio.gather(self.hub.backend.model(), self.hub.models())
         if current is None:
-            raise web.HTTPNotFound(text=json.dumps({"error": "model-controls is not enabled"}), content_type="application/json")
+            raise _not_found("model-controls is not enabled")
         return web.json_response({**current, "providers": providers})
 
     async def agent_errors(self, request):
         raw = request.query.get("before")
-        if raw is not None and (not raw.isascii() or not raw.isdecimal() or len(raw) > 16 or not 0 < int(raw) < 2**53):
-            raise web.HTTPBadRequest(text='{"error":"Invalid error cursor"}', content_type="application/json")
-        include_shell = request.query.get("shell") != "0"
-        before = int(raw) if raw else None
-        args = (before,) if include_shell else (before, False)
-        rows = await self.hub.backend.agent_errors(*args)
-        return web.json_response(rows)
+        before = _decimal(raw, "Invalid error cursor", positive=True) if raw is not None else None
+        args = (before,) if request.query.get("shell") != "0" else (before, False)
+        return web.json_response(await self.hub.backend.agent_errors(*args))
 
     async def turn_timings(self, request):
         """Recent turns of one chat, or of the shown profile, each with where its time went."""
@@ -736,52 +702,45 @@ class Portal(AuthRoutes, LocalAPI):
         except ValueError:
             before = -1
         if (session and len(session) > 200) or (before is not None and not 0 < before < 2**53):
-            raise web.HTTPBadRequest(text='{"error":"Invalid timings request"}', content_type="application/json")
+            raise ValueError("Invalid timings request")
         return web.json_response(await self._timings("turn_timings", session, before))
 
     async def turn_timeline(self, request):
         """One turn step by step."""
-        raw = request.match_info["turn"]
-        if not raw.isascii() or not raw.isdecimal() or len(raw) > 16:
-            raise web.HTTPBadRequest(text='{"error":"Invalid turn"}', content_type="application/json")
-        turn = await self._timings("turn_timeline", int(raw))
+        turn = await self._timings("turn_timeline", _decimal(request.match_info["turn"], "Invalid turn"))
         if turn is None:
-            raise web.HTTPNotFound(text='{"error":"No timing saved for that turn"}', content_type="application/json")
+            raise _not_found("No timing saved for that turn")
         return web.json_response(turn)
 
     async def _timings(self, method, *args):
         try:
             return await getattr(self.hub.backend, method)(*args)
         except (AttributeError, LookupError, ValueError):
-            # A backend that records no turn timing, or a Nako from before it did.
-            raise web.HTTPNotFound(text='{"error":"This Nako records no turn timing"}', content_type="application/json") from None
+            raise _not_found("This Nako records no turn timing") from None
 
     async def usage(self, request):
         """How much of each signed-in account's plan the shown profile has used."""
         providers = await self.hub.backend.usage()
         if providers is None:
-            raise web.HTTPNotFound(text=json.dumps({"error": "model-controls is not enabled"}), content_type="application/json")
+            raise _not_found("model-controls is not enabled")
         return web.json_response({"providers": providers})
 
     async def use_reset(self, request):
         """Redeem a banked usage reset credit and return the refreshed limits."""
         body = await request.json()
         if not isinstance(body, dict) or not isinstance(body.get("provider"), str) or not body["provider"].strip():
-            raise web.HTTPBadRequest(text=json.dumps({"error": "Pick a provider"}), content_type="application/json")
-        account = body.get("account") if isinstance(body.get("account"), str) else ""
+            raise ValueError("Pick a provider")
         force = body.get("force", False)
         if not isinstance(force, bool):
-            raise web.HTTPBadRequest(text=json.dumps({"error": "Reset confirmation must be true or false"}), content_type="application/json")
+            raise ValueError("Reset confirmation must be true or false")  # noqa: TRY004 - The request guard maps validation ValueError to HTTP 400.
+        account = body.get("account") if isinstance(body.get("account"), str) else ""
         grant = body.get("grant") if isinstance(body.get("grant"), str) else ""
-        try:
-            args = (body["provider"].strip(), account, force, grant) if grant else (body["provider"].strip(), account, force)
-            result = await self.hub.backend.use_reset(*args)
-        except ValueError as error:
-            raise web.HTTPBadRequest(text=json.dumps({"error": str(error)}), content_type="application/json") from error
+        args = (body["provider"].strip(), account, force, grant) if grant else (body["provider"].strip(), account, force)
+        result = await self.hub.backend.use_reset(*args)
         if result is None:
-            raise web.HTTPNotFound(text=json.dumps({"error": "usage resets are not supported"}), content_type="application/json")
+            raise _not_found("usage resets are not supported")
         if not result.get("redeemed"):
-            raise web.HTTPBadRequest(text=json.dumps({"error": str(result.get("message") or "Could not redeem reset")}), content_type="application/json")
+            raise ValueError(str(result.get("message") or "Could not redeem reset"))
         providers = await self.hub.backend.usage()
         return web.json_response({"message": str(result.get("message") or ""), "providers": providers or []})
 
@@ -789,19 +748,11 @@ class Portal(AuthRoutes, LocalAPI):
         provider, model = (request.query.get(key, "") for key in ("provider", "model"))
         if not provider or not model:
             raise web.HTTPBadRequest(text="Pick a provider and model")
-        try:
-            options = await self.hub.backend.model_options(provider, model)
-        except ValueError as error:
-            raise web.HTTPBadRequest(text=json.dumps({"error": str(error)}), content_type="application/json") from error
-        return web.json_response(options)
+        return web.json_response(await self.hub.backend.model_options(provider, model))
 
     async def set_model(self, request):
         await self.model(request)
-        body = await request.json()
-        try:
-            await self.hub.backend.set_model_options(body)
-        except ValueError as error:
-            raise web.HTTPBadRequest(text=json.dumps({"error": str(error)}), content_type="application/json") from error
+        await self.hub.backend.set_model_options(await request.json())
         return await self.model(request)
 
     async def session_model(self, request):
@@ -815,43 +766,35 @@ class Portal(AuthRoutes, LocalAPI):
         hub, session = await self._target(self._session(request))
         await self.session_model(request)
         if hub is self.hub and session in self.hub.running:
-            raise web.HTTPConflict(text=json.dumps({"error": "Wait for this turn to finish"}), content_type="application/json")
-        try:
-            return web.json_response(await hub.set_session_model(session, await request.json()))
-        except ValueError as error:
-            raise web.HTTPBadRequest(text=json.dumps({"error": str(error)}), content_type="application/json") from error
+            raise _http_error(web.HTTPConflict, "Wait for this turn to finish")
+        return web.json_response(await hub.set_session_model(session, await request.json()))
 
 
     async def search(self, request):
         return web.json_response(await self.hub.search_sessions(request.query.get("q", "")))
 
+    async def _grouped_status(self, rows, member):
+        grouped_chats = {row.get("chat") for row in rows if row.get("chat") in member}
+        if not grouped_chats:
+            return {}, {}
+        return await self._inspect_chats(grouped_chats), self.store.thread_meta_map()
+
     async def sessions(self, request):
         hub = await self._hub()
         if request.query.get("archived") == "only":
             return web.json_response(await hub.archived())
-        if self.mesh is not None:
-            rows, mesh_rows = await asyncio.gather(hub.sessions(), self.mesh.sessions())
-        else:
-            rows, mesh_rows = await hub.sessions(), []
+        rows, mesh_rows = await asyncio.gather(hub.sessions(), self.mesh.sessions()) if self.mesh is not None else (await hub.sessions(), [])
         member = self.store.chat_groups()
-        grouped_chats = {row.get("chat") for row in rows if row.get("chat") in member}
-        inspected = await self._inspect_chats(grouped_chats) if grouped_chats else {}
-        thread_meta = self.store.thread_meta_map() if grouped_chats else {}
+        inspected, thread_meta = await self._grouped_status(rows, member)
         for row in rows:
             chat = row.pop("chat", None)
             row["group"] = member.get(chat)
             if row["group"]:
                 info = inspected.get(row["id"])
-                if info:
-                    row["group_status"] = info["status"]
-                else:
-                    meta = thread_meta.get(chat) or {}
-                    row["group_status"] = self._fallback_status(row, meta.get("task_state"))
+                row["group_status"] = info["status"] if info else self._fallback_status(row, (thread_meta.get(chat) or {}).get("task_state"))
             # A post nobody has opened the chat for since: the sidebar marks it.
             row["unread"] = (row["notifications"] or row["reviews"]) and row["message_count"] > self.store.meta(f"seen:{row['id']}", 0)
-        if mesh_rows:
-            rows = [*rows, *mesh_rows]
-        return web.json_response(rows)
+        return web.json_response([*rows, *mesh_rows] if mesh_rows else rows)
 
     async def outside(self, request):
         """Sessions that came in another way (Slack, cron, the CLI...), a page at a time, latest
@@ -1048,40 +991,30 @@ class Portal(AuthRoutes, LocalAPI):
             rows, member = await self._grouped()
         except ConnectionError:
             rows, member = [], {}
-        grouped_chats = {row.get("chat") for row in rows if row.get("chat") in member}
-        inspected = await self._inspect_chats(grouped_chats) if grouped_chats else {}
-        meta_map = self.store.thread_meta_map() if grouped_chats else {}
+        inspected, meta_map = await self._grouped_status(rows, member)
         out = [
-            {
-                **group,
-                "chats": [],
-                "counts": {"total": 0, STATUS_WORKING: 0, STATUS_NEEDS_YOU: 0, STATUS_WAITING: 0, STATUS_IDLE: 0, STATUS_DONE: 0},
-            }
+            {**group, "chats": [], "counts": {"total": 0, STATUS_WORKING: 0, STATUS_NEEDS_YOU: 0, STATUS_WAITING: 0, STATUS_IDLE: 0, STATUS_DONE: 0}}
             for group in self.store.groups()
         ]
         by_id = {group["id"]: group for group in out}
         for row in rows:
             chat = row.get("chat")
             group = member.get(chat)
-            if group:
-                info = inspected.get(row["id"])
-                meta = meta_map.get(chat) or {}
-                status = info["status"] if info else self._fallback_status(row, meta.get("task_state"))
-                summary = info["summary"] if info else (meta.get("summary") or "")
-                entry = by_id[group["id"]]
-                entry["chats"].append(
-                    {
-                        "session": row["id"],
-                        "title": row["title"],
-                        "status": status,
-                        "task_state": meta.get("task_state"),
-                        "summary": summary,
-                        "is_lead": row["id"] == entry.get("lead_session"),
-                    }
-                )
-                entry["counts"]["total"] += 1
-                if status in entry["counts"]:
-                    entry["counts"][status] += 1
+            if not group:
+                continue
+            info = inspected.get(row["id"])
+            meta = meta_map.get(chat) or {}
+            status = info["status"] if info else self._fallback_status(row, meta.get("task_state"))
+            entry = by_id[group["id"]]
+            entry["chats"].append({
+                "session": row["id"], "title": row["title"], "status": status,
+                "task_state": meta.get("task_state"),
+                "summary": info["summary"] if info else (meta.get("summary") or ""),
+                "is_lead": row["id"] == entry.get("lead_session"),
+            })
+            entry["counts"]["total"] += 1
+            if status in entry["counts"]:
+                entry["counts"][status] += 1
         return web.json_response(out)
 
     async def _changed(self):
@@ -1100,31 +1033,26 @@ class Portal(AuthRoutes, LocalAPI):
             self.store.set_chat_group(chat, group["id"])
             self.store.clear_lead_session(lead, keep_group_id=group["id"])
 
+    async def _local_portal_chat(self, request, remote_error, non_portal_error):
+        session = self._session(request)
+        if remote(session):
+            raise ValueError(remote_error)
+        chat = await (await self._hub()).backend.chat_of(session)
+        if not chat:
+            raise ValueError(non_portal_error)
+        return session, chat
+
     async def create_group(self, request):
         body = await request.json()
-        group = self.store.create_group(
-            body.get("name"),
-            body.get("color") or None,
-            body.get("goal") or "",
-            lead_session=body.get("lead_session"),
-        )
+        group = self.store.create_group(body.get("name"), body.get("color") or None, body.get("goal") or "", lead_session=body.get("lead_session"))
         await self._ensure_lead_member(group)
         await self._changed()
         return web.json_response(group)
 
     async def update_group(self, request):
         body = await request.json()
-        kwargs = {}
-        if "goal" in body:
-            kwargs["goal"] = body.get("goal")
-        if "lead_session" in body:
-            kwargs["lead_session"] = body.get("lead_session")
-        group = self.store.update_group(
-            request.match_info["group"],
-            body.get("name"),
-            body.get("color") or None,
-            **kwargs,
-        )
+        kwargs = {k: body.get(k) for k in ("goal", "lead_session") if k in body}
+        group = self.store.update_group(request.match_info["group"], body.get("name"), body.get("color") or None, **kwargs)
         if "lead_session" in body and group.get("lead_session"):
             await self._ensure_lead_member(group)
         await self._changed()
@@ -1137,14 +1065,8 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def set_group(self, request):
         """Put a chat in a group (`group`: id or name), or take it out (`group`: null)."""
-        session = self._session(request)
-        if remote(session):
-            raise ValueError("Groups hold this machine's chats only")
+        session, chat = await self._local_portal_chat(request, "Groups hold this machine's chats only", "Only portal chats can be grouped")
         body = await request.json()
-        hub = await self._hub()
-        chat = await hub.backend.chat_of(session)
-        if not chat:
-            raise ValueError("Only portal chats can be grouped")
         group = self.store.set_chat_group(chat, body.get("group") or None)
         self.store.clear_lead_session(session, keep_group_id=group["id"] if group else None)
         await self._changed()
@@ -1152,21 +1074,11 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def set_thread_meta(self, request):
         """Update a portal thread's explicit task_state, short summary, or artifact links."""
-        session = self._session(request)
-        if remote(session):
-            raise ValueError("Thread metadata is for this machine's chats only")
+        session, chat = await self._local_portal_chat(request, "Thread metadata is for this machine's chats only", "Only portal chats support group thread metadata")
         body = await request.json()
         if not isinstance(body, dict):
             raise ValueError("Send a JSON object")  # noqa: TRY004 - The request guard maps validation ValueError to HTTP 400.
-        hub = await self._hub()
-        chat = await hub.backend.chat_of(session)
-        if not chat:
-            raise ValueError("Only portal chats support group thread metadata")
-        kwargs = {}
-        for key in ("task_state", "summary", "links"):
-            if key in body:
-                kwargs[key] = body[key]
-        saved = self.store.set_thread_meta(chat, **kwargs)
+        saved = self.store.set_thread_meta(chat, **{k: body[k] for k in ("task_state", "summary", "links") if k in body})
         await self._changed()
         return web.json_response({"session": session, **saved})
 
@@ -1298,15 +1210,14 @@ class Portal(AuthRoutes, LocalAPI):
     async def _secrets(self):
         hub = await self._hub()
         if await hub.backend.secrets() is None:
-            raise web.HTTPNotFound(text=json.dumps({"error": "The agent-secrets plugin isn't installed"}), content_type="application/json")
+            raise _not_found("The agent-secrets plugin isn't installed")
         return hub
 
     async def secrets(self, request):
         """The stored secrets' names, notes and dates; values only come one at a time."""
-        hub = await self._hub()
-        listed = await hub.backend.secrets()
+        listed = await (await self._hub()).backend.secrets()
         if listed is None:
-            return web.json_response({"error": "The agent-secrets plugin isn't installed"}, status=404)
+            raise _not_found("The agent-secrets plugin isn't installed")
         return web.json_response(listed)
 
     async def secret(self, request):
@@ -1314,7 +1225,7 @@ class Portal(AuthRoutes, LocalAPI):
         name = request.match_info["name"]
         value = await hub.backend.secret(name)
         if value is None:
-            return web.json_response({"error": f"No secret named {name}"}, status=404)
+            raise _not_found(f"No secret named {name}")
         return web.json_response({"name": name, "value": value})
 
     async def set_secret(self, request):
@@ -1332,73 +1243,72 @@ class Portal(AuthRoutes, LocalAPI):
         async def handle(request):
             hub = await self._hub()
             args = [request.match_info[key] for key in path_keys]
-            notify = getattr(hub, changed) if changed else None
-            result = await hub.settings_call(method, *args, changed=notify)
+            result = await hub.settings_call(method, *args, changed=getattr(hub, changed) if changed else None)
             return web.json_response({"ok": True} if ok else result)
 
         return handle
 
     # Providers: the same list `hermes model` offers, read and changed here.
 
+    async def _signin_call(self, label, default_error, fn):
+        try:
+            return web.json_response(await fn())
+        except ValueError as error:
+            return web.json_response({"error": str(error)}, status=400)
+        except Exception as error:  # noqa: BLE001 - Provider exceptions become a 502 response.
+            log.warning("portal: %s: %s", label, error)
+            return web.json_response({"error": str(error) or default_error}, status=502)
+
+    def _signin_poll(self, method, slug_key, id_key, when):
+        async def handle(request):
+            hub = await self._hub()
+            try:
+                return web.json_response(
+                    await hub.settings_call(method, request.match_info[slug_key], request.match_info[id_key], changed=hub.providers_changed, when=when)
+                )
+            except ValueError as error:
+                return web.json_response({"error": str(error)}, status=404)
+
+        return handle
+
     async def set_provider_key(self, request):
         hub = await self._hub()
-        body = await request.json()
-        await hub.settings_call("set_provider_key", request.match_info["slug"], body.get("value"), changed=hub.providers_changed)
+        await hub.settings_call("set_provider_key", request.match_info["slug"], (await request.json()).get("value"), changed=hub.providers_changed)
         return web.json_response({"ok": True})
 
     async def start_provider_signin(self, request):
         hub = await self._hub()
-        try:
-            return web.json_response(await hub.settings_call("start_provider_signin", request.match_info["slug"], changed=hub.providers_changed))
-        except ValueError as error:
-            return web.json_response({"error": str(error)}, status=400)
-        except Exception as error:  # noqa: BLE001 - Provider exceptions become a 502 response.
-            log.warning("portal: provider sign-in failed: %s", error)
-            return web.json_response({"error": str(error) or "That sign-in didn't start"}, status=502)
-
-    async def provider_signin(self, request):
-        hub = await self._hub()
-        try:
-            return web.json_response(await hub.settings_call("provider_signin", request.match_info["slug"], request.match_info["session"], changed=hub.providers_changed, when="approved"))
-        except ValueError as error:
-            return web.json_response({"error": str(error)}, status=404)
+        return await self._signin_call(
+            "provider sign-in failed", "That sign-in didn't start",
+            lambda: hub.settings_call("start_provider_signin", request.match_info["slug"], changed=hub.providers_changed),
+        )
 
     async def start_account_signin(self, request):
         """Sign in to one more account, or again to one already here: whoever signs in decides which."""
         hub = await self._hub()
         body = await request.json() if request.can_read_body else {}
-        try:
-            return web.json_response(await hub.backend.start_account_signin(request.match_info["slug"], (body or {}).get("target")))
-        except ValueError as error:
-            return web.json_response({"error": str(error)}, status=400)
-        except Exception as error:  # noqa: BLE001 - Provider exceptions become a 502 response.
-            log.warning("portal: account sign-in failed to start: %s", error)
-            return web.json_response({"error": str(error) or "That sign-in didn't start"}, status=502)
+        return await self._signin_call(
+            "account sign-in failed to start", "That sign-in didn't start",
+            lambda: hub.backend.start_account_signin(request.match_info["slug"], (body or {}).get("target")),
+        )
 
     async def finish_account_signin(self, request):
         hub = await self._hub()
         body = await request.json()
-        try:
-            return web.json_response(await hub.settings_call("finish_account_signin", request.match_info["slug"], request.match_info["attempt"], body.get("code"), changed=hub.providers_changed))
-        except ValueError as error:
-            return web.json_response({"error": str(error)}, status=400)
-        except Exception as error:  # noqa: BLE001 - Provider exceptions become a 502 response.
-            log.warning("portal: account sign-in failed: %s", error)
-            return web.json_response({"error": str(error) or "That sign-in failed"}, status=502)
-
-    async def account_signin(self, request):
-        hub = await self._hub()
-        try:
-            return web.json_response(await hub.settings_call("account_signin", request.match_info["slug"], request.match_info["attempt"], changed=hub.providers_changed, when="done"))
-        except ValueError as error:
-            return web.json_response({"error": str(error)}, status=404)
+        return await self._signin_call(
+            "account sign-in failed", "That sign-in failed",
+            lambda: hub.settings_call(
+                "finish_account_signin", request.match_info["slug"], request.match_info["attempt"],
+                body.get("code"), changed=hub.providers_changed,
+            ),
+        )
 
     # MCP servers: the list `hermes mcp` keeps for the shown profile, read and changed here.
 
     async def mcp_servers(self, request):
         listed = await (await self._hub()).backend.mcp_servers()
         if listed is None:
-            return web.json_response({"error": "This Hermes can't run MCP servers"}, status=404)
+            raise _not_found("This Hermes can't run MCP servers")
         return web.json_response(listed)
 
     async def _mcp_change(self, method, *args):
@@ -1417,8 +1327,7 @@ class Portal(AuthRoutes, LocalAPI):
         return web.json_response(await self._mcp_change("mcp_add", body))
 
     async def mcp_set_enabled(self, request):
-        body = await request.json()
-        await self._mcp_change("mcp_set_enabled", request.match_info["name"], bool(body.get("enabled")))
+        await self._mcp_change("mcp_set_enabled", request.match_info["name"], bool((await request.json()).get("enabled")))
         return web.json_response({"ok": True})
 
     async def mcp_set_tools(self, request):
@@ -1432,13 +1341,11 @@ class Portal(AuthRoutes, LocalAPI):
     async def mcp_start_signin(self, request):
         """Begin a server's browser sign-in; the provider comes back to `mcp_oauth_callback`."""
         name = request.match_info["name"]
-        redirect = f"{self.origin}/api/mcp/oauth/callback/{quote(name, safe='')}"
-        return web.json_response(await self._mcp_change("mcp_start_signin", name, redirect))
+        return web.json_response(await self._mcp_change("mcp_start_signin", name, f"{self.origin}/api/mcp/oauth/callback/{quote(name, safe='')}"))
 
     async def mcp_signin(self, request):
         hub = await self._hub()
-        result = await hub.settings_call("mcp_signin", request.match_info["flow"], changed=hub.mcp_changed, when="approved")
-        return web.json_response(result)
+        return web.json_response(await hub.settings_call("mcp_signin", request.match_info["flow"], changed=hub.mcp_changed, when="approved"))
 
     async def mcp_oauth_callback(self, request):
         """Where a server's sign-in page sends the browser back. It arrives from another site, so
@@ -1556,10 +1463,6 @@ class Portal(AuthRoutes, LocalAPI):
             {"hub": True, "name": self.mesh.name, "address": self.mesh.address, "plugin": self.mesh.source_view(), "machines": self.mesh.machines()}
         )
 
-    async def set_plugin_source(self, request):
-        body = await request.json()
-        return web.json_response(self._mesh().set_source(body.get("source")))
-
     async def add_machine(self, request):
         body = await request.json()
         name = str(body.get("name") or "").strip().lower()
@@ -1569,12 +1472,6 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def remove_machine(self, request):
         return web.json_response(await self._mesh().remove(request.match_info["machine"]))
-
-    async def inbox(self, request):
-        return web.json_response(self.store.inbox())
-
-    async def push_key(self, request):
-        return web.json_response({"key": self.vapid.public_key if self.vapid else None})
 
     async def push_subscribe(self, request):
         body = await request.json()

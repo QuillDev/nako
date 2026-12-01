@@ -4,6 +4,8 @@ import { isContextOverflow, PromptByteLimitError } from "../providers/http.ts";
 import { type Failure, failureOf, failureOfText } from "../tools/failure.ts";
 import { callDetail, exitCodeOf } from "../tools/call-detail.ts";
 import { waitingOn } from "../tools/waiting.ts";
+import { isContentResult } from "../tools/registry.ts";
+import { headTail } from "../tools/shared.ts";
 import type { MessageSender, SessionStore } from "../db/sessions.ts";
 import { contextWindowFor, type ModelRoute, streamWithFallback } from "../providers/registry.ts";
 import type { AgentToolHost, ChatMessage, StreamEvent, ToolCall, ToolContext, ToolSchemaSpec, UsageStats } from "../providers/types.ts";
@@ -105,14 +107,30 @@ function isAbort(error: unknown, signal?: AbortSignal): boolean {
   return Boolean(signal?.aborted) || (error instanceof DOMException && error.name === "AbortError");
 }
 
+/** Text results past this size are cut to head and tail before they are saved and replayed every turn. */
+const MAX_TOOL_RESULT_CHARS = 100_000;
+
+/** Image data nested anywhere but a top-level content result would be replayed as text. */
+function withoutImageData(key: string, value: unknown): unknown {
+  return key === "base64" && typeof value === "string" && value.length > 1_000 ? "[image data omitted]" : value;
+}
+
+export function capToolResult(text: string): string {
+  return headTail(text, MAX_TOOL_RESULT_CHARS).text;
+}
+
 function stringifyResult(value: unknown): string {
-  if (typeof value === "string") return value;
   if (value === undefined) return "";
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
+  if (isContentResult(value)) {
+    return JSON.stringify({ content: value.content.map((p) => (p.type === "text" ? { ...p, text: capToolResult(p.text) } : p)) });
   }
+  let text: string;
+  try {
+    text = typeof value === "string" ? value : JSON.stringify(value, withoutImageData);
+  } catch {
+    text = String(value);
+  }
+  return capToolResult(text);
 }
 
 function messageChars(m: ChatMessage): number {
@@ -423,7 +441,7 @@ class TurnRunner {
         const { sessionId, store } = this.#opts;
         await store.appendMessage({ sessionId, role: "assistant", content: this.#toolPreambles.get(event.call.id) ?? "", toolCalls: JSON.stringify([event.call]), finishReason: "tool_calls" });
         await store.appendMessage({ sessionId, role: "tool", toolCallId: event.call.id, toolName: event.call.name,
-          content: event.content, finishReason: event.isError ? "tool_error" : null });
+          content: capToolResult(event.content), finishReason: event.isError ? "tool_error" : null });
         this.#toolPreambles.delete(event.call.id);
         this.#callbacks.onToolEnd?.(event.call, event);
         if (!this.#toolPreambles.size && this.#opts.shouldPause?.()) throw new ProviderTurnPaused();

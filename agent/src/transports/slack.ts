@@ -95,6 +95,104 @@ export function slackMrkdwn(text: string): string {
   return text;
 }
 
+type SlackPost = { text: string; blocks?: Array<Record<string, unknown>> };
+type MarkdownTable = { raw: string; align: Array<"left" | "center" | "right" | null>; rows: string[][] };
+const TABLE_DELIMITER = /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$/;
+const NUMBER_CELL = /^[(+-]?[$€£¥]?[+-]?(\d{1,3}(,\d{3})+|\d+)?(\.\d+)?%?\)?$/;
+
+function tableCells(line: string): string[] {
+  return line.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "").split(/(?<!\\)\|/)
+    .map((cell) => cell.trim().replace(/\\\|/g, "|").replace(/\*\*(.+?)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1"));
+}
+
+/** Splits markdown into prose and GFM tables, skipping anything inside code fences. */
+function markdownSegments(text: string): Array<string | MarkdownTable> {
+  const lines = text.split("\n");
+  const segments: Array<string | MarkdownTable> = [];
+  let prose: string[] = [];
+  let fenced = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (line.trimStart().startsWith("```")) fenced = !fenced;
+    if (fenced || !line.includes("|") || !TABLE_DELIMITER.test(lines[i + 1]?.trim() ?? "")) {
+      prose.push(line);
+      continue;
+    }
+    const header = tableCells(line);
+    const align = tableCells(lines[i + 1]!).map((d) => d.endsWith(":") ? d.startsWith(":") ? "center" : "right" : d.startsWith(":") ? "left" : null);
+    if (align.length !== header.length) {
+      prose.push(line);
+      continue;
+    }
+    let end = i + 2;
+    while (end < lines.length && lines[end]!.includes("|") && lines[end]!.trim()) end += 1;
+    const rows = [header, ...lines.slice(i + 2, end).map((row) => header.map((_, c) => tableCells(row)[c] ?? ""))];
+    if (prose.length) segments.push(prose.join("\n"));
+    prose = [];
+    segments.push({ raw: lines.slice(i, end).join("\n"), align, rows });
+    i = end - 1;
+  }
+  if (prose.length) segments.push(prose.join("\n"));
+  return segments;
+}
+
+/** A Block Kit table; columns whose body cells are all numbers align right unless the markdown says otherwise. */
+function tableBlock({ align, rows }: MarkdownTable): Record<string, unknown> {
+  const numeric = (c: number) => rows.slice(1).some((row) => row[c]) && rows.slice(1).every((row) => !row[c] || NUMBER_CELL.test(row[c]!));
+  return {
+    type: "table",
+    column_settings: align.map((a, c) => ({ align: a ?? (numeric(c) ? "right" : "left") })),
+    // Slack rejects an empty raw_text cell; an empty rich_text one is fine.
+    rows: rows.map((row) => row.map((text) => text ? { type: "raw_text", text } : { type: "rich_text", elements: [{ type: "rich_text_section", elements: [] }] })),
+  };
+}
+
+/**
+ * The messages that post `text`: plain mrkdwn chunks, or, when it holds markdown tables, Block Kit
+ * messages with the prose in sections and each table as a table block, in order. A table past
+ * Slack's limits (100 rows, 20 columns, 10,000 characters of cells per message) posts as a code block.
+ */
+export function slackPosts(text: string): SlackPost[] {
+  const segments = markdownSegments(text);
+  if (!segments.some((s) => typeof s !== "string")) return chunkText(slackMrkdwn(text), SLACK_LIMIT).map((chunk) => ({ text: chunk }));
+  const posts: SlackPost[] = [];
+  let blocks: Array<Record<string, unknown>> = [];
+  let fallback: string[] = [];
+  let cellChars = 0;
+  const flush = () => {
+    if (blocks.length) posts.push({ text: fallback.join("\n").slice(0, SLACK_LIMIT), blocks });
+    blocks = [];
+    fallback = [];
+    cellChars = 0;
+  };
+  const addProse = (prose: string) => {
+    const mrkdwn = slackMrkdwn(prose).trim();
+    if (!mrkdwn) return;
+    for (const chunk of chunkText(mrkdwn, 3000)) {
+      if (blocks.length >= 50) flush();
+      blocks.push({ type: "section", text: { type: "mrkdwn", text: chunk } });
+      fallback.push(chunk);
+    }
+  };
+  for (const segment of segments) {
+    if (typeof segment === "string") {
+      addProse(segment);
+      continue;
+    }
+    const chars = segment.rows.flat().reduce((sum, cell) => sum + cell.length, 0);
+    if (segment.rows.length > 100 || segment.align.length > 20 || chars > 10_000) {
+      addProse(`\`\`\`\n${segment.raw}\n\`\`\``);
+      continue;
+    }
+    if (cellChars + chars > 10_000 || blocks.length >= 50) flush();
+    blocks.push(tableBlock(segment));
+    fallback.push(segment.raw);
+    cellChars += chars;
+  }
+  flush();
+  return posts;
+}
+
 /** The chat a Slack message belongs to: the DM itself, or the channel thread it sits in. */
 export function slackChatId(event: Pick<SlackMessage, "channel" | "channel_type" | "ts" | "thread_ts">): string {
   if (event.channel_type === "im") return event.channel;
@@ -175,8 +273,8 @@ export class SlackTransport {
     const { text, media } = extractMediaLines(rawText);
     const ids: string[] = [];
     if (text) {
-      for (const chunk of chunkText(slackMrkdwn(slackMentions(text, this.#names)), SLACK_LIMIT)) {
-        const sent = await this.#call("chat.postMessage", { channel, text: chunk, ...(threadTs ? { thread_ts: threadTs } : {}) });
+      for (const message of slackPosts(slackMentions(text, this.#names))) {
+        const sent = await this.#call("chat.postMessage", { channel, ...message, ...(threadTs ? { thread_ts: threadTs } : {}) });
         ids.push(String(sent.ts));
       }
     }

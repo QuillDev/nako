@@ -1,7 +1,7 @@
 // Reading replies aloud. The portal server keeps each profile's voice (Settings > Model & profile) and the
 // clips they make; this file holds the shared copy of those settings so every reply's button
 // knows whether a voice is on, and makes one clip per reply on the first click.
-import { useSyncExternalStore } from "react"
+import { settingsList } from "./settings-list"
 import { api } from "@/lib/api"
 
 export type VoiceProvider = { id: string; kind: string; secret: string; model: string; voice: string; voice_name: string; has_key: boolean | null }
@@ -9,28 +9,8 @@ export type VoiceKind = { kind: string; label: string; secret: string; model: st
 export type VoiceSettings = { active: string | null; providers: VoiceProvider[]; kinds: VoiceKind[]; speed: number }
 export type VoiceOption = { value: string; label: string }
 
-let settings: VoiceSettings | false | null = null
-let loading: Promise<void> | null = null
-const listeners = new Set<() => void>()
-
-function publish(next: VoiceSettings | false) {
-  settings = next
-  for (const l of listeners) l()
-}
-
-export function reloadVoice() {
-  loading = api<VoiceSettings>("/api/voice").then(publish, () => publish(settings || false))
-  return loading
-}
-
-function subscribe(listener: () => void) {
-  listeners.add(listener)
-  if (!loading) void reloadVoice()
-  return () => listeners.delete(listener)
-}
-
-/** null until the first read; false when the server has no voice routes. */
-export const useVoice = () => useSyncExternalStore(subscribe, () => settings)
+const { reload: reloadVoice, useList: useVoice, publish } = settingsList<VoiceSettings>("/api/voice")
+export { reloadVoice, useVoice }
 
 /** Whether a reply can be read aloud: a provider is on and has a voice picked. */
 export function voiceReady(state: VoiceSettings | false | null) {

@@ -132,65 +132,7 @@ const PORTAL_CACHE_SCHEMA = [
   `CREATE INDEX IF NOT EXISTS idx_portal_cache_expiry ON portal_cache_usage(recorded_at)`,
 ];
 
-const SQLITE_SCHEMA_STATEMENTS = [
-  ...PORTAL_CACHE_SCHEMA,
-  `CREATE TABLE IF NOT EXISTS sessions (
-    id TEXT PRIMARY KEY,
-    source TEXT NOT NULL,
-    user_id TEXT,
-    chat_id TEXT,
-    chat_type TEXT,
-    thread_id TEXT,
-    display_name TEXT,
-    model TEXT,
-    provider TEXT,
-    system_prompt TEXT,
-    parent_session_id TEXT,
-    started_at REAL NOT NULL,
-    ended_at REAL,
-    end_reason TEXT,
-    message_count INTEGER NOT NULL DEFAULT 0,
-    tool_call_count INTEGER NOT NULL DEFAULT 0,
-    input_tokens INTEGER NOT NULL DEFAULT 0,
-    output_tokens INTEGER NOT NULL DEFAULT 0,
-    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
-    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
-    cwd TEXT,
-    title TEXT,
-    last_activity_at REAL,
-    last_activity_description TEXT,
-    git_branch TEXT,
-    profile_name TEXT DEFAULT 'default',
-    archived INTEGER NOT NULL DEFAULT 0,
-    auto_archived INTEGER NOT NULL DEFAULT 0,
-    pinned INTEGER NOT NULL DEFAULT 0,
-    hidden INTEGER NOT NULL DEFAULT 0
-  )`,
-  `CREATE INDEX IF NOT EXISTS idx_sessions_source_activity ON sessions(source, archived, last_activity_at DESC)`,
-  `CREATE INDEX IF NOT EXISTS idx_sessions_chat_id ON sessions(source, chat_id)`,
-  `CREATE TABLE IF NOT EXISTS messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    role TEXT NOT NULL,
-    content TEXT,
-    tool_call_id TEXT,
-    tool_calls TEXT,
-    tool_name TEXT,
-    timestamp REAL NOT NULL,
-    token_count INTEGER,
-    finish_reason TEXT,
-    reasoning TEXT,
-    reasoning_signature TEXT,
-    prompt_images TEXT,
-    display_kind TEXT,
-    sender_type TEXT,
-    sender_id TEXT,
-    compacted INTEGER NOT NULL DEFAULT 0,
-    active INTEGER NOT NULL DEFAULT 1,
-    observed INTEGER NOT NULL DEFAULT 0
-  )`,
-  `CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)`,
+const SQLITE_SEARCH = [
   `CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(content, content='messages', content_rowid='id')`,
   `CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
     INSERT INTO messages_fts(rowid, content) VALUES (new.id, COALESCE(new.content, ''));
@@ -202,66 +144,19 @@ const SQLITE_SCHEMA_STATEMENTS = [
     INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.id, COALESCE(old.content, ''));
     INSERT INTO messages_fts(rowid, content) VALUES (new.id, COALESCE(new.content, ''));
   END`,
-  `CREATE TABLE IF NOT EXISTS session_model_usage (
-    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    model TEXT NOT NULL,
-    provider TEXT NOT NULL DEFAULT '',
-    api_call_count INTEGER NOT NULL DEFAULT 0,
-    input_tokens INTEGER NOT NULL DEFAULT 0,
-    output_tokens INTEGER NOT NULL DEFAULT 0,
-    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
-    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
-    estimated_cost_usd REAL NOT NULL DEFAULT 0,
-    first_seen REAL,
-    last_seen REAL,
-    PRIMARY KEY (session_id, model, provider)
-  )`,
-  `CREATE TABLE IF NOT EXISTS kv (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS turn_traces (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT NOT NULL,
-    profile TEXT NOT NULL,
-    source TEXT NOT NULL,
-    started_at REAL NOT NULL,
-    duration_ms REAL NOT NULL,
-    outcome TEXT NOT NULL,
-    status TEXT,
-    provider TEXT,
-    model TEXT,
-    rounds INTEGER NOT NULL DEFAULT 0,
-    history_messages INTEGER NOT NULL DEFAULT 0,
-    input_tokens INTEGER NOT NULL DEFAULT 0,
-    output_tokens INTEGER NOT NULL DEFAULT 0,
-    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
-    max_loop_lag_ms REAL NOT NULL DEFAULT 0,
-    version TEXT,
-    error TEXT
-  )`,
-  `CREATE INDEX IF NOT EXISTS idx_turn_traces_started ON turn_traces(started_at)`,
-  `CREATE INDEX IF NOT EXISTS idx_turn_traces_session ON turn_traces(session_id, started_at)`,
-  `CREATE TABLE IF NOT EXISTS turn_spans (
-    turn_id INTEGER NOT NULL REFERENCES turn_traces(id) ON DELETE CASCADE,
-    seq INTEGER NOT NULL,
-    round INTEGER NOT NULL,
-    name TEXT NOT NULL,
-    start_ms REAL NOT NULL,
-    duration_ms REAL NOT NULL,
-    count INTEGER NOT NULL DEFAULT 1,
-    max_ms REAL,
-    attrs TEXT,
-    PRIMARY KEY (turn_id, seq)
-  )`,
-  `CREATE INDEX IF NOT EXISTS idx_turn_spans_name ON turn_spans(name)`,
+];
+const POSTGRES_SEARCH = [
+  `CREATE INDEX IF NOT EXISTS idx_messages_fts ON messages USING GIN (to_tsvector('english', COALESCE(content, '')))`,
 ];
 
-const POSTGRES_SCHEMA_STATEMENTS = [
-  ...PORTAL_CACHE_SCHEMA,
-  `CREATE TABLE IF NOT EXISTS sessions (
+function schemaStatements(kind: DbDialectKind): string[] {
+  const sqlite = kind === "sqlite";
+  const serial = sqlite ? "INTEGER PRIMARY KEY AUTOINCREMENT" : "BIGSERIAL PRIMARY KEY";
+  const real = sqlite ? "REAL" : "DOUBLE PRECISION";
+  const bigint = sqlite ? "INTEGER" : "BIGINT";
+  return [
+    ...PORTAL_CACHE_SCHEMA,
+    `CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     source TEXT NOT NULL,
     user_id TEXT,
@@ -273,19 +168,19 @@ const POSTGRES_SCHEMA_STATEMENTS = [
     provider TEXT,
     system_prompt TEXT,
     parent_session_id TEXT,
-    started_at DOUBLE PRECISION NOT NULL,
-    ended_at DOUBLE PRECISION,
+    started_at ${real} NOT NULL,
+    ended_at ${real},
     end_reason TEXT,
     message_count INTEGER NOT NULL DEFAULT 0,
     tool_call_count INTEGER NOT NULL DEFAULT 0,
-    input_tokens BIGINT NOT NULL DEFAULT 0,
-    output_tokens BIGINT NOT NULL DEFAULT 0,
-    cache_read_tokens BIGINT NOT NULL DEFAULT 0,
-    cache_write_tokens BIGINT NOT NULL DEFAULT 0,
-    reasoning_tokens BIGINT NOT NULL DEFAULT 0,
+    input_tokens ${bigint} NOT NULL DEFAULT 0,
+    output_tokens ${bigint} NOT NULL DEFAULT 0,
+    cache_read_tokens ${bigint} NOT NULL DEFAULT 0,
+    cache_write_tokens ${bigint} NOT NULL DEFAULT 0,
+    reasoning_tokens ${bigint} NOT NULL DEFAULT 0,
     cwd TEXT,
     title TEXT,
-    last_activity_at DOUBLE PRECISION,
+    last_activity_at ${real},
     last_activity_description TEXT,
     git_branch TEXT,
     profile_name TEXT DEFAULT 'default',
@@ -294,17 +189,17 @@ const POSTGRES_SCHEMA_STATEMENTS = [
     pinned INTEGER NOT NULL DEFAULT 0,
     hidden INTEGER NOT NULL DEFAULT 0
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_sessions_source_activity ON sessions(source, archived, last_activity_at DESC)`,
-  `CREATE INDEX IF NOT EXISTS idx_sessions_chat_id ON sessions(source, chat_id)`,
-  `CREATE TABLE IF NOT EXISTS messages (
-    id BIGSERIAL PRIMARY KEY,
+    `CREATE INDEX IF NOT EXISTS idx_sessions_source_activity ON sessions(source, archived, last_activity_at DESC)`,
+    `CREATE INDEX IF NOT EXISTS idx_sessions_chat_id ON sessions(source, chat_id)`,
+    `CREATE TABLE IF NOT EXISTS messages (
+    id ${serial},
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     role TEXT NOT NULL,
     content TEXT,
     tool_call_id TEXT,
     tool_calls TEXT,
     tool_name TEXT,
-    timestamp DOUBLE PRECISION NOT NULL,
+    timestamp ${real} NOT NULL,
     token_count INTEGER,
     finish_reason TEXT,
     reasoning TEXT,
@@ -317,94 +212,82 @@ const POSTGRES_SCHEMA_STATEMENTS = [
     active INTEGER NOT NULL DEFAULT 1,
     observed INTEGER NOT NULL DEFAULT 0
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)`,
-  `CREATE INDEX IF NOT EXISTS idx_messages_fts ON messages USING GIN (to_tsvector('english', COALESCE(content, '')))`,
-  `CREATE TABLE IF NOT EXISTS session_model_usage (
+    `CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)`,
+    ...(sqlite ? SQLITE_SEARCH : POSTGRES_SEARCH),
+    `CREATE TABLE IF NOT EXISTS session_model_usage (
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     model TEXT NOT NULL,
     provider TEXT NOT NULL DEFAULT '',
     api_call_count INTEGER NOT NULL DEFAULT 0,
-    input_tokens BIGINT NOT NULL DEFAULT 0,
-    output_tokens BIGINT NOT NULL DEFAULT 0,
-    cache_read_tokens BIGINT NOT NULL DEFAULT 0,
-    cache_write_tokens BIGINT NOT NULL DEFAULT 0,
-    reasoning_tokens BIGINT NOT NULL DEFAULT 0,
-    estimated_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
-    first_seen DOUBLE PRECISION,
-    last_seen DOUBLE PRECISION,
+    input_tokens ${bigint} NOT NULL DEFAULT 0,
+    output_tokens ${bigint} NOT NULL DEFAULT 0,
+    cache_read_tokens ${bigint} NOT NULL DEFAULT 0,
+    cache_write_tokens ${bigint} NOT NULL DEFAULT 0,
+    reasoning_tokens ${bigint} NOT NULL DEFAULT 0,
+    estimated_cost_usd ${real} NOT NULL DEFAULT 0,
+    first_seen ${real},
+    last_seen ${real},
     PRIMARY KEY (session_id, model, provider)
   )`,
-  `CREATE TABLE IF NOT EXISTS kv (
+    `CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   )`,
-  `CREATE TABLE IF NOT EXISTS turn_traces (
-    id BIGSERIAL PRIMARY KEY,
+    `CREATE TABLE IF NOT EXISTS turn_traces (
+    id ${serial},
     session_id TEXT NOT NULL,
     profile TEXT NOT NULL,
     source TEXT NOT NULL,
-    started_at DOUBLE PRECISION NOT NULL,
-    duration_ms DOUBLE PRECISION NOT NULL,
+    started_at ${real} NOT NULL,
+    duration_ms ${real} NOT NULL,
     outcome TEXT NOT NULL,
     status TEXT,
     provider TEXT,
     model TEXT,
     rounds INTEGER NOT NULL DEFAULT 0,
     history_messages INTEGER NOT NULL DEFAULT 0,
-    input_tokens BIGINT NOT NULL DEFAULT 0,
-    output_tokens BIGINT NOT NULL DEFAULT 0,
-    cache_read_tokens BIGINT NOT NULL DEFAULT 0,
-    cache_write_tokens BIGINT NOT NULL DEFAULT 0,
-    max_loop_lag_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
+    input_tokens ${bigint} NOT NULL DEFAULT 0,
+    output_tokens ${bigint} NOT NULL DEFAULT 0,
+    cache_read_tokens ${bigint} NOT NULL DEFAULT 0,
+    cache_write_tokens ${bigint} NOT NULL DEFAULT 0,
+    max_loop_lag_ms ${real} NOT NULL DEFAULT 0,
     version TEXT,
     error TEXT
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_turn_traces_started ON turn_traces(started_at)`,
-  `CREATE INDEX IF NOT EXISTS idx_turn_traces_session ON turn_traces(session_id, started_at)`,
-  `CREATE TABLE IF NOT EXISTS turn_spans (
-    turn_id BIGINT NOT NULL REFERENCES turn_traces(id) ON DELETE CASCADE,
+    `CREATE INDEX IF NOT EXISTS idx_turn_traces_started ON turn_traces(started_at)`,
+    `CREATE INDEX IF NOT EXISTS idx_turn_traces_session ON turn_traces(session_id, started_at)`,
+    `CREATE TABLE IF NOT EXISTS turn_spans (
+    turn_id ${bigint} NOT NULL REFERENCES turn_traces(id) ON DELETE CASCADE,
     seq INTEGER NOT NULL,
     round INTEGER NOT NULL,
     name TEXT NOT NULL,
-    start_ms DOUBLE PRECISION NOT NULL,
-    duration_ms DOUBLE PRECISION NOT NULL,
+    start_ms ${real} NOT NULL,
+    duration_ms ${real} NOT NULL,
     count INTEGER NOT NULL DEFAULT 1,
-    max_ms DOUBLE PRECISION,
+    max_ms ${real},
     attrs TEXT,
     PRIMARY KEY (turn_id, seq)
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_turn_spans_name ON turn_spans(name)`,
-];
+    `CREATE INDEX IF NOT EXISTS idx_turn_spans_name ON turn_spans(name)`,
+  ];
+}
 
 export function isPostgresUrl(target: string): boolean {
   return target.startsWith("postgres://") || target.startsWith("postgresql://");
 }
 
-const SQLITE_MIGRATIONS: Array<{ table: string; column: string; ddl: string }> = [
-  { table: "sessions", column: "auto_archived", ddl: "ALTER TABLE sessions ADD COLUMN auto_archived INTEGER NOT NULL DEFAULT 0" },
-  { table: "sessions", column: "last_activity_description", ddl: "ALTER TABLE sessions ADD COLUMN last_activity_description TEXT" },
-  { table: "sessions", column: "git_branch", ddl: "ALTER TABLE sessions ADD COLUMN git_branch TEXT" },
-  { table: "messages", column: "observed", ddl: "ALTER TABLE messages ADD COLUMN observed INTEGER NOT NULL DEFAULT 0" },
-  { table: "messages", column: "reasoning_signature", ddl: "ALTER TABLE messages ADD COLUMN reasoning_signature TEXT" },
-  { table: "messages", column: "prompt_images", ddl: "ALTER TABLE messages ADD COLUMN prompt_images TEXT" },
-  { table: "messages", column: "display_kind", ddl: "ALTER TABLE messages ADD COLUMN display_kind TEXT" },
-  { table: "messages", column: "sender_type", ddl: "ALTER TABLE messages ADD COLUMN sender_type TEXT" },
-  { table: "messages", column: "sender_id", ddl: "ALTER TABLE messages ADD COLUMN sender_id TEXT" },
-  { table: "turn_traces", column: "started_by", ddl: "ALTER TABLE turn_traces ADD COLUMN started_by TEXT" },
-];
-
-const POSTGRES_MIGRATIONS = [
-  "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS auto_archived INTEGER NOT NULL DEFAULT 0",
-  "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_activity_description TEXT",
-  "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS git_branch TEXT",
-  "ALTER TABLE messages ADD COLUMN IF NOT EXISTS observed INTEGER NOT NULL DEFAULT 0",
-  "ALTER TABLE messages ADD COLUMN IF NOT EXISTS reasoning_signature TEXT",
-  "ALTER TABLE messages ADD COLUMN IF NOT EXISTS prompt_images TEXT",
-  "ALTER TABLE messages ADD COLUMN IF NOT EXISTS display_kind TEXT",
-  "ALTER TABLE messages ADD COLUMN IF NOT EXISTS sender_type TEXT",
-  "ALTER TABLE messages ADD COLUMN IF NOT EXISTS sender_id TEXT",
-  "ALTER TABLE turn_traces ADD COLUMN IF NOT EXISTS started_by TEXT",
-];
+const COLUMN_MIGRATIONS = [
+  ["sessions", "auto_archived", "INTEGER NOT NULL DEFAULT 0"],
+  ["sessions", "last_activity_description", "TEXT"],
+  ["sessions", "git_branch", "TEXT"],
+  ["messages", "observed", "INTEGER NOT NULL DEFAULT 0"],
+  ["messages", "reasoning_signature", "TEXT"],
+  ["messages", "prompt_images", "TEXT"],
+  ["messages", "display_kind", "TEXT"],
+  ["messages", "sender_type", "TEXT"],
+  ["messages", "sender_id", "TEXT"],
+  ["turn_traces", "started_by", "TEXT"],
+] as const;
 
 export async function openDatabase(target: string): Promise<AppDatabase> {
   if (isPostgresUrl(target)) {
@@ -412,11 +295,11 @@ export async function openDatabase(target: string): Promise<AppDatabase> {
     const db = new Kysely<Database>({
       dialect: new PostgresDialect({ pool }),
     });
-    for (const stmt of POSTGRES_SCHEMA_STATEMENTS) {
+    for (const stmt of schemaStatements("postgres")) {
       await sql.raw(stmt).execute(db);
     }
-    for (const stmt of POSTGRES_MIGRATIONS) {
-      await sql.raw(stmt).execute(db);
+    for (const [table, column, type] of COLUMN_MIGRATIONS) {
+      await sql.raw(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${column} ${type}`).execute(db);
     }
     await backfillMessageSenders(db);
     return {
@@ -436,20 +319,20 @@ export async function openDatabase(target: string): Promise<AppDatabase> {
       createQueryCompiler: () => new SqliteQueryCompiler(),
     },
   });
-  for (const stmt of SQLITE_SCHEMA_STATEMENTS) {
+  for (const stmt of schemaStatements("sqlite")) {
     await sql.raw(stmt).execute(db);
   }
   const colsByTable = new Map<string, Set<string>>();
-  for (const mig of SQLITE_MIGRATIONS) {
-    let cols = colsByTable.get(mig.table);
+  for (const [table, column, type] of COLUMN_MIGRATIONS) {
+    let cols = colsByTable.get(table);
     if (!cols) {
-      const res = await sql.raw(`PRAGMA table_info(${mig.table})`).execute(db);
+      const res = await sql.raw(`PRAGMA table_info(${table})`).execute(db);
       cols = new Set((res.rows as Array<{ name?: string }>).map((r) => String(r.name ?? "")));
-      colsByTable.set(mig.table, cols);
+      colsByTable.set(table, cols);
     }
-    if (!cols.has(mig.column)) {
-      await sql.raw(mig.ddl).execute(db);
-      cols.add(mig.column);
+    if (!cols.has(column)) {
+      await sql.raw(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`).execute(db);
+      cols.add(column);
     }
   }
   await backfillMessageSenders(db);

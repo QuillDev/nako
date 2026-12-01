@@ -1,11 +1,11 @@
-import { CheckIcon, ChevronRightIcon, ExternalLinkIcon, EyeIcon, EyeOffIcon, PlusIcon, SearchIcon, XIcon } from "lucide-react"
+import { CloseButton, SETTINGS_PANEL } from "./settings-dialog"
+import { CheckIcon, ChevronRightIcon, ExternalLinkIcon, EyeIcon, EyeOffIcon, PlusIcon, SearchIcon } from "lucide-react"
 import { useCallback, useEffect, useState } from "react"
 import { LoadingRows } from "./screen-loading"
 import { Skullet } from "@/components/ui/skeleton"
 import {
   Button,
   Dialog,
-  DialogClose,
   DialogContent,
   DialogDescription,
   DialogHeader,
@@ -31,9 +31,6 @@ import {
   useMcp,
 } from "@/lib/mcp"
 import { cn } from "@/lib/utils"
-
-const PANEL =
-  "gap-3 rounded-[22px] bg-card p-4 sm:max-w-[440px] max-sm:top-auto max-sm:bottom-0 max-sm:max-w-full max-sm:translate-y-0 max-sm:rounded-b-none max-sm:pb-[max(1.75rem,env(safe-area-inset-bottom))] max-sm:data-[state=open]:zoom-in-100 max-sm:data-[state=closed]:zoom-out-100 max-sm:data-[state=open]:slide-in-from-bottom max-sm:data-[state=closed]:slide-out-to-bottom"
 
 const FIELD = "h-10 w-full min-w-0 rounded-full border border-input bg-background px-3.5 text-sm outline-none placeholder:text-muted-foreground"
 
@@ -62,16 +59,6 @@ function parseEnv(text: string) {
     env[line.slice(0, at).trim()] = line.slice(at + 1).trim()
   }
   return env
-}
-
-function CloseButton() {
-  return (
-    <DialogClose asChild>
-      <Button aria-label="Close" className="rounded-full text-muted-foreground" size="icon-sm" variant="ghost">
-        <XIcon />
-      </Button>
-    </DialogClose>
-  )
 }
 
 /** What a row says under the name: trouble first, then what it is. */
@@ -580,7 +567,7 @@ export function McpSettings({ onError }: { onError: (m: string) => void }) {
       </Skullet>
       {mcp && (
       <Dialog onOpenChange={o => !o && close()} open={open !== null && (open.kind === "add" || !!current)}>
-        <DialogContent className={PANEL} data-mcp-panel={open?.kind === "add" ? "add" : current?.name || ""} onOpenAutoFocus={e => e.preventDefault()} showCloseButton={false}>
+        <DialogContent className={SETTINGS_PANEL} data-mcp-panel={open?.kind === "add" ? "add" : current?.name || ""} onOpenAutoFocus={e => e.preventDefault()} showCloseButton={false}>
           {open?.kind === "add" && <AddPanel onAdded={name => setOpen({ kind: "server", name })} onClose={close} onError={onError} />}
           {current && <ServerPanel key={current.name} onClose={close} onError={onError} server={current} />}
         </DialogContent>

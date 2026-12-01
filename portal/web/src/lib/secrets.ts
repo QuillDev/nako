@@ -1,8 +1,8 @@
 // Secrets the agent and you hand each other by name. The agent-secrets plugin keeps them; the
 // portal is where you type and reveal them. A reply shows one with a `SECRET:NAME` line; hub.py's
 // SECRET_LINE matches the same shape for notifications.
-import { useSyncExternalStore } from "react"
-import { api, ApiError } from "@/lib/api"
+import { settingsList } from "./settings-list"
+import { api } from "@/lib/api"
 
 export type SecretInfo = { name: string; note: string; origin: "you" | "agent"; created_at: number; updated_at: number }
 
@@ -37,23 +37,7 @@ export const revealSecret = (name: string) => api<SecretInfo & { value: string }
 
 // The stored names and notes, shared by every card and Settings; reloaded on `secrets.changed`.
 // null until the first read; false when the server has no secrets plugin.
-let list: SecretInfo[] | false | null = null
-let loading: Promise<void> | null = null
-const listeners = new Set<() => void>()
-
-export function reloadSecrets() {
-  loading = api<SecretInfo[]>("/api/secrets").then(
-    rows => {
-      list = rows
-      for (const l of listeners) l()
-    },
-    e => {
-      list = e instanceof ApiError && e.status === 404 ? false : list || false
-      for (const l of listeners) l()
-    },
-  )
-  return loading
-}
+export const { reload: reloadSecrets, useList: useSecrets } = settingsList<SecretInfo[]>("/api/secrets", { hideOn404: true })
 
 // A name a reply shows that the list doesn't have yet (stored by a command just now): read again
 // once before calling it gone.
@@ -63,11 +47,3 @@ export function recheckSecret(name: string) {
   rechecked.add(name)
   return reloadSecrets()
 }
-
-function subscribe(listener: () => void) {
-  listeners.add(listener)
-  if (!loading) void reloadSecrets()
-  return () => listeners.delete(listener)
-}
-
-export const useSecrets = () => useSyncExternalStore(subscribe, () => list)

@@ -928,63 +928,34 @@ def quick_actions_for(pr: dict, ev: dict, relation: dict) -> list[dict]:
     actions = []
     status = ev["status"]
 
+    def add(action_id, label, prompt):
+        actions.append({"id": action_id, "label": label, "prompt": prompt})
+
     if status == "conflict":
         if relation.get("parent") or relation.get("merged_parent"):
             target = pr["trunk"] if relation.get("merged_parent") else pr["base"]
-            actions.append({
-                "id": "rebase-parent",
-                "label": "Rebase on parent",
-                "prompt": f"Rebase PR {ref} onto {target}, resolve any conflicts, and push.",
-            })
+            add("rebase-parent", "Rebase on parent", f"Rebase PR {ref} onto {target}, resolve any conflicts, and push.")
         else:
-            actions.append({
-                "id": "resolve-conflicts",
-                "label": "Resolve conflicts",
-                "prompt": f"Rebase PR {ref} onto {pr['base']}, resolve the merge conflicts, and push.",
-            })
+            add("resolve-conflicts", "Resolve conflicts", f"Rebase PR {ref} onto {pr['base']}, resolve the merge conflicts, and push.")
 
     if ev["ci"]["state"] == "red":
         failing = ", ".join(c["name"] for c in ev["ci"]["failing"][:3])
-        actions.append({
-            "id": "fix-ci",
-            "label": "Fix failing CI",
-            "prompt": f"Inspect the failing CI checks on PR {ref} ({failing}), fix them, and push.",
-        })
+        add("fix-ci", "Fix failing CI", f"Inspect the failing CI checks on PR {ref} ({failing}), fix them, and push.")
 
     if status == "changes_requested" or ev["review"]["unresolved_threads"] > 0:
-        actions.append({
-            "id": "address-threads",
-            "label": "Address review threads",
-            "prompt": f"Read and address the open review threads on PR {ref}, reply with what changed, and push.",
-        })
+        add("address-threads", "Address review threads", f"Read and address the open review threads on PR {ref}, reply with what changed, and push.")
 
     if status == "needs_your_review":
-        actions.append({
-            "id": "review-pr",
-            "label": "Review this PR",
-            "prompt": f"Review PR {ref} ({pr['title']}) and summarize any bugs, risks, or suggested changes.",
-        })
+        add("review-pr", "Review this PR", f"Review PR {ref} ({pr['title']}) and summarize any bugs, risks, or suggested changes.")
 
     if relation.get("parent") and not any(a["id"] == "rebase-parent" for a in actions):
-        actions.append({
-            "id": "rebase-parent",
-            "label": "Rebase on parent",
-            "prompt": f"Rebase PR {ref} onto its parent branch {pr['base']} and push.",
-        })
+        add("rebase-parent", "Rebase on parent", f"Rebase PR {ref} onto its parent branch {pr['base']} and push.")
 
     if status == "ready_to_merge" and not actions:
-        actions.append({
-            "id": "check-merge",
-            "label": "Check merge readiness",
-            "prompt": f"Verify PR {ref} is still green and ready to merge.",
-        })
+        add("check-merge", "Check merge readiness", f"Verify PR {ref} is still green and ready to merge.")
 
     if not actions:
-        actions.append({
-            "id": "check-status",
-            "label": "Check PR status",
-            "prompt": f"Check the latest CI and review status on PR {ref} and tell me what's left.",
-        })
+        add("check-status", "Check PR status", f"Check the latest CI and review status on PR {ref} and tell me what's left.")
     return actions[:3]
 
 
@@ -1440,16 +1411,6 @@ def assemble_view(
             if key not in lst:
                 lst.append(key)
 
-    ordered_prs = list(items.values())
-    stacks_out = [
-        {
-            "id": g["id"],
-            "kind": g["kind"],
-            "repos": g["repos"],
-            "members": [{"key": m["key"], "depth": m["depth"]} for m in g["members"]],
-        }
-        for g in groups
-    ]
     return {
         "viewer": me,
         "taken_at": raw.get("taken_at") or time.time(),
@@ -1458,8 +1419,8 @@ def assemble_view(
         "readonly": readonly,
         "window_days": int(raw.get("window_days") or 0),
         "error": error or (raw.get("errors") or [None])[0],
-        "prs": ordered_prs,
-        "stacks": stacks_out,
+        "prs": list(items.values()),
+        "stacks": groups,
         "by_session": by_session,
     }
 

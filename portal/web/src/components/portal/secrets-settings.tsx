@@ -1,10 +1,11 @@
-import { ArrowUpIcon, CheckIcon, ChevronRightIcon, CopyIcon, EyeIcon, EyeOffIcon, KeyRoundIcon, PlusIcon, SearchIcon, Trash2Icon, XIcon } from "lucide-react"
+import { CloseButton, MaskedValueField, SETTINGS_PANEL, useSettingsSave } from "./settings-dialog"
+import { CheckIcon, ChevronRightIcon, CopyIcon, EyeIcon, EyeOffIcon, KeyRoundIcon, PlusIcon, SearchIcon, Trash2Icon } from "lucide-react"
 import { useState } from "react"
 import { Skullet } from "@/components/ui/skeleton"
-import { Button, Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "nakomponents"
+import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "nakomponents"
 import { api } from "@/lib/api"
 import { reloadSecrets, type SecretInfo, secretPath, useSecrets } from "@/lib/secrets"
-import { CHECK_MS, SavedCheck, useCopy, useReveal, Value } from "./secrets"
+import { CHECK_MS, useCopy, useReveal, Value } from "./secrets"
 
 const dayFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" })
 const fullFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" })
@@ -20,83 +21,13 @@ const NAME_CHARS = /[^A-Za-z0-9_]/g
 // Search text with case and underscores folded, so "resend api" finds RESEND_API_KEY.
 const words = (text: string) => text.toLowerCase().replace(/[_\s]+/g, " ").trim()
 
-// A bottom sheet on phones, a centered panel on wider screens.
-const PANEL =
-  "gap-3 rounded-[22px] bg-card p-4 sm:max-w-[440px] max-sm:top-auto max-sm:bottom-0 max-sm:max-w-full max-sm:translate-y-0 max-sm:rounded-b-none max-sm:pb-[max(1.75rem,env(safe-area-inset-bottom))] max-sm:data-[state=open]:zoom-in-100 max-sm:data-[state=closed]:zoom-out-100 max-sm:data-[state=open]:slide-in-from-bottom max-sm:data-[state=closed]:slide-out-to-bottom"
-
-// The value field, shaped like the chat composer's secret request: masked input, eye, round save.
-function ValueComposer({ label, onSave, busy, done = false, focus = true }: { label: string; onSave: (value: string) => void; busy: boolean; done?: boolean; focus?: boolean }) {
-  const [value, setValue] = useState("")
-  const [shown, setShown] = useState(false)
-  return (
-    <form
-      className="flex items-center gap-1 rounded-[22px] border border-primary/35 bg-background py-1.5 pr-1.5 pl-4 has-[input:focus-visible]:border-primary/60"
-      data-secret-request={label}
-      onSubmit={e => {
-        e.preventDefault()
-        if (value && !busy) onSave(value)
-      }}
-    >
-      <input
-        aria-label={label}
-        autoCapitalize="off"
-        autoComplete="off"
-        autoCorrect="off"
-        autoFocus={focus}
-        className="h-9 min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
-        data-1p-ignore
-        data-autofocus={focus ? "" : undefined}
-        onChange={e => setValue(e.target.value)}
-        placeholder="Paste the value"
-        spellCheck={false}
-        type={shown ? "text" : "password"}
-        value={value}
-      />
-      <Button aria-label={shown ? "Hide" : "Show"} className="rounded-full text-muted-foreground" onClick={() => setShown(s => !s)} size="icon-sm" type="button" variant="ghost">
-        {shown ? <EyeOffIcon /> : <EyeIcon />}
-      </Button>
-      <Button aria-label={done ? "Saved" : "Save"} className="rounded-full disabled:opacity-100" disabled={!value || busy || done} size="icon-sm" type="submit">
-        {done ? <SavedCheck /> : <ArrowUpIcon />}
-      </Button>
-    </form>
-  )
-}
-
-function useSave(onError: (m: string) => void) {
-  const [busy, setBusy] = useState(false)
-  const run = async (action: () => Promise<unknown>) => {
-    setBusy(true)
-    try {
-      await action()
-      await reloadSecrets()
-      return true
-    } catch (e) {
-      onError((e as Error).message)
-      return false
-    } finally {
-      setBusy(false)
-    }
-  }
-  return { busy, run }
-}
-
-function CloseButton() {
-  return (
-    <DialogClose asChild>
-      <Button aria-label="Close" className="rounded-full text-muted-foreground" size="icon-sm" variant="ghost">
-        <XIcon />
-      </Button>
-    </DialogClose>
-  )
-}
-
 /** One stored secret: its value (hidden until asked), note, and replace or delete. */
 function SecretPanel({ secret, onClose, onError }: { secret: SecretInfo; onClose: () => void; onError: (m: string) => void }) {
   const reveal = useReveal(secret.name, onError)
   const { copied, copy } = useCopy(secret.name, onError)
   const [replacing, setReplacing] = useState(false)
   const [done, setDone] = useState(false)
-  const { busy, run } = useSave(onError)
+  const { busy, run } = useSettingsSave(reloadSecrets, onError)
   const replace = async (value: string) => {
     if (!(await run(() => api(secretPath(secret.name), { method: "POST", body: { value } })))) return
     setDone(true)
@@ -117,7 +48,7 @@ function SecretPanel({ secret, onClose, onError }: { secret: SecretInfo; onClose
         <CloseButton />
       </DialogHeader>
       {replacing ? (
-        <ValueComposer busy={busy} done={done} label={`New value for ${secret.name}`} onSave={replace} />
+        <MaskedValueField busy={busy} done={done} label={`New value for ${secret.name}`} onSave={replace} />
       ) : (
         <div className="flex items-start gap-1 rounded-[22px] border bg-background py-1.5 pr-1.5 pl-4">
           <div className="min-w-0 flex-1 py-1.5">
@@ -158,7 +89,7 @@ function NewSecretPanel({ initialName, onClose, onError }: { initialName: string
   const [name, setName] = useState(initialName)
   const [note, setNote] = useState("")
   const [done, setDone] = useState(false)
-  const { busy, run } = useSave(onError)
+  const { busy, run } = useSettingsSave(reloadSecrets, onError)
   const save = async (value: string) => {
     if (!name) return onError("Give it a name first")
     if (!(await run(() => api(secretPath(name), { method: "POST", body: { value, note } })))) return
@@ -193,7 +124,7 @@ function NewSecretPanel({ initialName, onClose, onError }: { initialName: string
         placeholder="What it's for"
         value={note}
       />
-      <ValueComposer busy={busy} done={done} focus={!!initialName} label={name ? `Value for ${name}` : "Value"} onSave={save} />
+      <MaskedValueField busy={busy} done={done} focus={!!initialName} label={name ? `Value for ${name}` : "Value"} onSave={save} />
     </>
   )
 }
@@ -262,7 +193,7 @@ export function SecretsSettings({ onError }: { onError: (m: string) => void }) {
       {secrets && (
       <Dialog onOpenChange={o => !o && close()} open={open !== null && (open.kind === "new" || !!current)}>
         <DialogContent
-          className={PANEL}
+          className={SETTINGS_PANEL}
           // Start in the field you'd type in (the value, or the name when there's none yet), never on the close button.
           onOpenAutoFocus={e => {
             e.preventDefault()

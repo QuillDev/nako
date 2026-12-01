@@ -150,97 +150,42 @@ function resolveStackNodeChat(node: PrStackNode, sessionsById: Map<string, Sessi
   return { session: node.session, label: firstText(live?.title, node.session_title) }
 }
 
-type StatusKind =
-  | "ready_to_merge"
-  | "changes_requested"
-  | "ci_failed"
-  | "conflict"
-  | "needs_review"
-  | "draft"
-  | "merged"
-  | "ci_running"
-  | "waiting"
+const STATUS = {
+  ready_to_merge: { label: "Ready to merge", tone: "text-emerald-600 dark:text-emerald-400", icon: GitMergeIcon },
+  changes_requested: { label: "Changes requested", tone: "text-orange-600 dark:text-orange-400", icon: FileDiffIcon },
+  ci_failed: { label: "CI failed", tone: "text-red-600 dark:text-red-400", icon: XCircleIcon },
+  conflict: { label: "Conflict", tone: "text-amber-600 dark:text-amber-400", icon: TriangleAlertIcon },
+  needs_review: { label: "Needs review", tone: "text-blue-600 dark:text-blue-400", icon: EyeIcon },
+  ci_running: { label: "CI running", tone: "text-sky-600 dark:text-sky-400", icon: CircleDashedIcon },
+  merged: { label: "Merged", tone: "text-purple-600 dark:text-purple-400", icon: GitMergeIcon },
+  draft: { label: "Draft", tone: "text-muted-foreground/75", icon: GitPullRequestDraftIcon },
+  waiting: { label: "Waiting", tone: "text-muted-foreground/75", icon: ClockIcon },
+} as const
 
-type StatusLabel = {
-  kind: StatusKind
-  label: string
-  tone: string
-}
+type StatusKind = keyof typeof STATUS
+type StatusLabel = { kind: StatusKind; label: string; tone: string }
 
-const STATUS_TONE: Record<StatusKind, string> = {
-  ready_to_merge: "text-emerald-600 dark:text-emerald-400",
-  changes_requested: "text-orange-600 dark:text-orange-400",
-  ci_failed: "text-red-600 dark:text-red-400",
-  conflict: "text-amber-600 dark:text-amber-400",
-  needs_review: "text-blue-600 dark:text-blue-400",
-  ci_running: "text-sky-600 dark:text-sky-400",
-  merged: "text-purple-600 dark:text-purple-400",
-  draft: "text-muted-foreground/75",
-  waiting: "text-muted-foreground/75",
-}
-
-function makeStatus(kind: StatusKind, label: string): StatusLabel {
-  return { kind, label, tone: STATUS_TONE[kind] }
+function makeStatus(kind: StatusKind, label: string = STATUS[kind].label): StatusLabel {
+  return { kind, label, tone: STATUS[kind].tone }
 }
 
 function StatusIcon({ kind, className = "size-3.5" }: { kind: StatusKind; className?: string }) {
-  switch (kind) {
-    case "ready_to_merge":
-      return <GitMergeIcon className={cn("shrink-0", className)} />
-    case "changes_requested":
-      return <FileDiffIcon className={cn("shrink-0", className)} />
-    case "ci_failed":
-      return <XCircleIcon className={cn("shrink-0", className)} />
-    case "conflict":
-      return <TriangleAlertIcon className={cn("shrink-0", className)} />
-    case "needs_review":
-      return <EyeIcon className={cn("shrink-0", className)} />
-    case "draft":
-      return <GitPullRequestDraftIcon className={cn("shrink-0", className)} />
-    case "merged":
-      return <GitMergeIcon className={cn("shrink-0", className)} />
-    case "ci_running":
-      return <CircleDashedIcon className={cn("shrink-0 animate-spin [animation-duration:3s]", className)} />
-    default:
-      return <ClockIcon className={cn("shrink-0", className)} />
-  }
-}
-
-function quietReviewStatus(pr: PrItem): StatusLabel {
-  if (pr.checks.state === "red") return makeStatus("ci_failed", "CI failed")
-  if (pr.review.changes_requested_by.length > 0 || pr.review.pullfrog === "changes_requested") {
-    return makeStatus("changes_requested", "Changes requested")
-  }
-  if (pr.draft) return makeStatus("draft", "Draft")
-  return makeStatus("needs_review", "Needs review")
+  const Icon = STATUS[kind].icon
+  return <Icon className={cn("shrink-0", kind === "ci_running" && "animate-spin [animation-duration:3s]", className)} />
 }
 
 function rowStatusBadge(pr: PrItem, quietReview: boolean): StatusLabel {
-  if (quietReview && pr.status === "needs_your_review") return quietReviewStatus(pr)
-  switch (pr.status) {
-    case "ready_to_merge":
-      return makeStatus("ready_to_merge", "Ready to merge")
-    case "changes_requested":
-      return makeStatus("changes_requested", "Changes requested")
-    case "ci_failed":
-      return makeStatus("ci_failed", "CI failed")
-    case "conflict":
-      return makeStatus("conflict", "Conflict")
-    case "needs_your_review":
-      return makeStatus("needs_review", "Needs review")
-    case "draft":
-      return makeStatus("draft", "Draft")
-    case "merged":
-      return makeStatus("merged", "Merged")
-    default:
-      if (pr.status_label === "ci running" || pr.checks.state === "pending") {
-        return makeStatus("ci_running", "CI running")
-      }
-      if (pr.status_label === "review pending") {
-        return makeStatus("waiting", "Review pending")
-      }
-      return makeStatus("waiting", "Waiting")
+  if (pr.status === "needs_your_review") {
+    if (quietReview) {
+      if (pr.checks.state === "red") return makeStatus("ci_failed")
+      if (pr.review.changes_requested_by.length || pr.review.pullfrog === "changes_requested") return makeStatus("changes_requested")
+      if (pr.draft) return makeStatus("draft")
+    }
+    return makeStatus("needs_review")
   }
+  if (pr.status !== "pending") return makeStatus(pr.status)
+  if (pr.status_label === "ci running" || pr.checks.state === "pending") return makeStatus("ci_running")
+  return makeStatus("waiting", pr.status_label === "review pending" ? "Review pending" : "Waiting")
 }
 
 function ciSummary(pr: PrItem): string {

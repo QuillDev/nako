@@ -1057,66 +1057,30 @@ class Portal(AuthRoutes, LocalAPI):
         )
         threads = []
         seen = set()
-        for row in active_rows:
-            chat = row.get("chat")
-            if chat not in chats:
-                continue
-            seen.add(row["id"])
-            meta = meta_map.get(chat) or {}
-            status = self._fallback_status(row, meta.get("task_state"), archived=False)
-            threads.append(
-                {
-                    "id": row["id"],
-                    "chat": chat,
-                    "title": row["title"],
-                    "status": status,
-                    "task_state": meta.get("task_state"),
-                    "reason": "Needs approval" if status == STATUS_NEEDS_YOU and row["id"] in self._request_sessions() else "",
-                    "activity": "",
+        for archived, rows in ((False, active_rows), (True, archived_raw)):
+            for row in rows:
+                chat = row.get("chat_id" if archived else "chat")
+                if chat not in chats or (archived and row["id"] in seen):
+                    continue
+                if not archived:
+                    seen.add(row["id"])
+                meta = meta_map.get(chat) or {}
+                status = self._fallback_status(row, meta.get("task_state"), archived=archived)
+                title = (row.get("title") or row.get("preview") or "untitled") if archived else row["title"]
+                reason = ""
+                if archived and status == STATUS_DONE:
+                    reason = "Archived"
+                elif not archived and status == STATUS_NEEDS_YOU and row["id"] in self._request_sessions():
+                    reason = "Needs approval"
+                threads.append({
+                    "id": row["id"], "chat": chat, "title": title, "status": status,
+                    "task_state": meta.get("task_state"), "reason": reason, "activity": "",
                     "summary": meta.get("summary") or clean_snippet(row.get("preview") or ""),
-                    "last_active": row.get("started_at") or 0.0,
-                    "started_at": row.get("started_at") or 0.0,
-                    "message_count": row.get("message_count") or 0,
-                    "pinned": bool(row.get("pinned")),
-                    "archived": False,
-                    "background": is_background_thread(archived=False, title=row["title"], parent=None, chat_id=chat),
-                    "prs": [],
-                    "previews": [],
-                    "branch": None,
-                    "links": list(meta.get("links") or []),
-                    "parent": None,
-                }
-            )
-        for row in archived_raw:
-            chat = row.get("chat_id")
-            if chat not in chats or row["id"] in seen:
-                continue
-            meta = meta_map.get(chat) or {}
-            status = self._fallback_status(row, meta.get("task_state"), archived=True)
-            title = row.get("title") or row.get("preview") or "untitled"
-            threads.append(
-                {
-                    "id": row["id"],
-                    "chat": chat,
-                    "title": title,
-                    "status": status,
-                    "task_state": meta.get("task_state"),
-                    "reason": "Archived" if status == STATUS_DONE else "",
-                    "activity": "",
-                    "summary": meta.get("summary") or clean_snippet(row.get("preview") or ""),
-                    "last_active": row.get("started_at") or 0.0,
-                    "started_at": row.get("started_at") or 0.0,
-                    "message_count": row.get("message_count") or 0,
-                    "pinned": bool(row.get("pinned")),
-                    "archived": True,
-                    "background": True,
-                    "prs": [],
-                    "previews": [],
-                    "branch": None,
-                    "links": list(meta.get("links") or []),
-                    "parent": None,
-                }
-            )
+                    "last_active": row.get("started_at") or 0.0, "started_at": row.get("started_at") or 0.0,
+                    "message_count": row.get("message_count") or 0, "pinned": bool(row.get("pinned")),
+                    "archived": archived, "background": archived or is_background_thread(archived=False, title=title, parent=None, chat_id=chat),
+                    "prs": [], "previews": [], "branch": None, "links": list(meta.get("links") or []), "parent": None,
+                })
         return sort_threads(threads)
 
     async def _grouped(self):
@@ -1471,19 +1435,13 @@ class Portal(AuthRoutes, LocalAPI):
         self._require(request)
         hub = await self._hub()
         body = await request.json()
-        try:
-            await hub.set_provider_key(request.match_info["slug"], body.get("value"))
-        except ValueError as error:
-            return web.json_response({"error": str(error)}, status=400)
+        await hub.set_provider_key(request.match_info["slug"], body.get("value"))
         return web.json_response({"ok": True})
 
     async def remove_provider_key(self, request):
         self._require(request)
         hub = await self._hub()
-        try:
-            await hub.remove_provider_key(request.match_info["slug"])
-        except ValueError as error:
-            return web.json_response({"error": str(error)}, status=400)
+        await hub.remove_provider_key(request.match_info["slug"])
         return web.json_response({"ok": True})
 
     async def start_provider_signin(self, request):
@@ -1541,19 +1499,13 @@ class Portal(AuthRoutes, LocalAPI):
     async def cancel_account_signin(self, request):
         self._require(request)
         hub = await self._hub()
-        try:
-            await hub.cancel_account_signin(request.match_info["slug"], request.match_info["attempt"])
-        except ValueError as error:
-            return web.json_response({"error": str(error)}, status=400)
+        await hub.cancel_account_signin(request.match_info["slug"], request.match_info["attempt"])
         return web.json_response({"ok": True})
 
     async def remove_account(self, request):
         self._require(request)
         hub = await self._hub()
-        try:
-            await hub.remove_account(request.match_info["slug"], request.match_info["account"])
-        except ValueError as error:
-            return web.json_response({"error": str(error)}, status=400)
+        await hub.remove_account(request.match_info["slug"], request.match_info["account"])
         return web.json_response({"ok": True})
 
     # MCP servers: the list `hermes mcp` keeps for the shown profile, read and changed here.

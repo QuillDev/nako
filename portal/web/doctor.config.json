@@ -80,14 +80,6 @@
       },
       {
         "files": [
-          "src/components/ai-elements/reasoning.tsx"
-        ],
-        "rules": [
-          "react-doctor/jsx-no-constructed-context-values"
-        ]
-      },
-      {
-        "files": [
           "src/components/ai-elements/reasoning.tsx",
           "src/components/portal/presence.tsx"
         ],
@@ -189,14 +181,6 @@
         ],
         "rules": [
           "react-doctor/no-loading-flag-reset-outside-finally"
-        ]
-      },
-      {
-        "files": [
-          "src/lib/use-controllable.ts"
-        ],
-        "rules": [
-          "react-doctor/no-pass-live-state-to-parent"
         ]
       },
       {

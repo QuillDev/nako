@@ -1,11 +1,10 @@
 import { AlertCircleIcon, CheckIcon, ClockIcon, CopyIcon, CornerDownLeftIcon, FileIcon, ForwardIcon, ImageOffIcon, LoaderCircleIcon, LoaderIcon, PauseIcon, Volume2Icon, XIcon } from "lucide-react"
 import { createContext, memo, type MouseEvent, type ReactNode, useContext, useEffect, useMemo, useRef, useState } from "react"
 import { useStickToBottomContext } from "use-stick-to-bottom"
-import { ChainOfThought, ChainOfThoughtContent, ChainOfThoughtHeader, ChainOfThoughtStep } from "@/components/ai-elements/chain-of-thought"
+import { ThoughtHeader, Reasoning } from "@/components/ai-elements/reasoning"
 import { Message, MessageContent, MessageResponse } from "@/components/ai-elements/message"
-import { Reasoning, ReasoningContent, ReasoningTrigger } from "@/components/ai-elements/reasoning"
 import { Shimmer } from "@/components/ai-elements/shimmer"
-import { Dialog, DialogContent, DialogTitle, Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "nakomponents"
+import { Collapsible, CollapsibleContent, Dialog, DialogContent, DialogTitle, Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "nakomponents"
 import { Skeleton } from "@/components/ui/skeleton"
 import { downloadUrl, fileUrl } from "@/lib/api"
 import { SharedSecret } from "./secrets"
@@ -149,25 +148,34 @@ const Steps = memo(function Steps({ steps }: { steps: Step[] }) {
   const stopScroll = useContext(StopScroll)
   const label = `${steps.length} tool ${steps.length === 1 ? "call" : "calls"}`
   return (
-    <ChainOfThought className="-my-2" defaultOpen={false}>
-      <ChainOfThoughtHeader className="w-fit" onClick={stopScroll}>{label}</ChainOfThoughtHeader>
-      <ChainOfThoughtContent>
-        {steps.map(s => (
-          <ChainOfThoughtStep
-            description={s.summary}
-            icon={s.state === "running" ? LoaderIcon : s.state === "failed" ? XIcon : CheckIcon}
-            key={s.key}
-            label={
-              <span className="break-words">
-                <span className="font-medium">{s.name}</span>
-                {s.context && <span className="text-muted-foreground"> {s.context}</span>}
-              </span>
-            }
-            status={s.state === "running" ? "active" : "complete"}
-          />
-        ))}
-      </ChainOfThoughtContent>
-    </ChainOfThought>
+    <Collapsible>
+      <div className="not-prose flex max-w-prose flex-col -my-2">
+        <ThoughtHeader className="w-fit" onClick={stopScroll}><span className="flex-1 text-left">{label}</span></ThoughtHeader>
+        <CollapsibleContent className="space-y-3 pt-2 overflow-hidden data-[state=closed]:animate-collapsible-up data-[state=open]:animate-collapsible-down text-popover-foreground outline-none">
+          {steps.map(step => <ToolStep key={step.key} step={step} />)}
+        </CollapsibleContent>
+      </div>
+    </Collapsible>
+  )
+})
+
+const ToolStep = memo(function ToolStep({ step }: { step: Step }) {
+  const running = step.state === "running"
+  const Icon = running ? LoaderIcon : step.state === "failed" ? XIcon : CheckIcon
+  return (
+    <div className={`flex gap-2 text-sm ${running ? "text-foreground" : "text-muted-foreground"} fade-in-0 animate-in`}>
+      <div className="relative mt-0.5">
+        <Icon className="size-4" />
+        <div className="-mx-px absolute top-7 bottom-0 left-1/2 w-px bg-border" />
+      </div>
+      <div className="flex-1 space-y-2 overflow-hidden">
+        <div><span className="break-words">
+          <span className="font-medium">{step.name}</span>
+          {step.context && <span className="text-muted-foreground"> {step.context}</span>}
+        </span></div>
+        {step.summary && <div className="text-muted-foreground text-xs">{step.summary}</div>}
+      </div>
+    </div>
   )
 })
 
@@ -617,12 +625,7 @@ const Assistant = memo(function Assistant({
         {sender && <From sender={sender} steered={steered} />}
         {/* Another thread's message: a pink rule down its side, however long it runs. */}
         <div className={sender ? "flex min-w-0 flex-col gap-2 border-primary border-l-2 pl-3.5" : "contents"}>
-          {reasoning && (
-            <Reasoning defaultOpen={false} isStreaming={streaming && !body}>
-              <ReasoningTrigger onClick={stopScroll} />
-              <ReasoningContent>{reasoning}</ReasoningContent>
-            </Reasoning>
-          )}
+          {reasoning && <Reasoning isStreaming={streaming && !body} onToggle={stopScroll}>{reasoning}</Reasoning>}
           {body &&
             parts.map((part, i) =>
               part.secret !== undefined ? (

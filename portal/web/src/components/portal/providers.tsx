@@ -1,9 +1,11 @@
-import { ArrowUpIcon, CheckIcon, ChevronRightIcon, CopyIcon, ExternalLinkIcon, EyeIcon, EyeOffIcon, KeyRoundIcon, PlusIcon, UserRoundIcon, SearchIcon, TerminalIcon, Trash2Icon, XIcon } from "lucide-react"
+import { CHECK_MS } from "./secrets"
+import { CloseButton, MaskedValueField, SETTINGS_PANEL, useSettingsSave } from "./settings-dialog"
+import { CheckIcon, ChevronRightIcon, CopyIcon, ExternalLinkIcon, KeyRoundIcon, PlusIcon, UserRoundIcon, SearchIcon, TerminalIcon, Trash2Icon } from "lucide-react"
 import { memo, useEffect, useRef, useState } from "react"
 import { ProviderListHeader } from "./settings-loading"
 import { Skullet } from "@/components/ui/skeleton"
 import { ProviderMark } from "./provider-mark"
-import { Button, Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "nakomponents"
+import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "nakomponents"
 import { cn } from "@/lib/utils"
 import {
   type Account,
@@ -25,28 +27,9 @@ import {
 } from "@/lib/providers"
 
 // Long enough for the check in the save button to draw, then for the "saved" line to be read.
-const CHECK_MS = 450
 const SAVED_MS = 1100
 
-const PANEL =
-  "gap-3 rounded-[22px] bg-card p-4 sm:max-w-[440px] max-sm:top-auto max-sm:bottom-0 max-sm:max-w-full max-sm:translate-y-0 max-sm:rounded-b-none max-sm:pb-[max(1.75rem,env(safe-area-inset-bottom))] max-sm:data-[state=open]:zoom-in-100 max-sm:data-[state=closed]:zoom-out-100 max-sm:data-[state=open]:slide-in-from-bottom max-sm:data-[state=closed]:slide-out-to-bottom"
-
 const words = (text: string) => text.toLowerCase().replace(/[_\-./]+/g, " ").trim()
-
-/** A check that draws itself in, for something that just saved. */
-function SavedCheck({ className }: { className?: string }) {
-  return <CheckIcon className={cn("secret-check", className)} />
-}
-
-function CloseButton() {
-  return (
-    <DialogClose asChild>
-      <Button aria-label="Close" className="rounded-full text-muted-foreground" size="icon-sm" variant="ghost">
-        <XIcon />
-      </Button>
-    </DialogClose>
-  )
-}
 
 function CopyButton({ value, label }: { value: string; label: string }) {
   const [copied, setCopied] = useState(false)
@@ -64,43 +47,6 @@ function CopyButton({ value, label }: { value: string; label: string }) {
     >
       {copied ? <CheckIcon className="text-primary" /> : <CopyIcon />}
     </Button>
-  )
-}
-
-/** The key field, shaped like the chat composer's secret request: masked, eye, round save. */
-function KeyField({ label, onSave, busy, done = false, placeholder = "Paste your API key" }: { label: string; onSave: (value: string) => void; busy: boolean; done?: boolean; placeholder?: string }) {
-  const [value, setValue] = useState("")
-  const [shown, setShown] = useState(false)
-  return (
-    <form
-      className="flex items-center gap-1 rounded-[22px] border border-primary/35 bg-background py-1.5 pr-1.5 pl-4 has-[input:focus-visible]:border-primary/60"
-      data-secret-request={label}
-      onSubmit={e => {
-        e.preventDefault()
-        if (value.trim() && !busy) onSave(value.trim())
-      }}
-    >
-      <input
-        aria-label={label}
-        autoCapitalize="off"
-        autoComplete="off"
-        autoCorrect="off"
-        autoFocus
-        className="h-9 min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
-        data-1p-ignore
-        onChange={e => setValue(e.target.value)}
-        placeholder={placeholder}
-        spellCheck={false}
-        type={shown ? "text" : "password"}
-        value={value}
-      />
-      <Button aria-label={shown ? "Hide" : "Show"} className="rounded-full text-muted-foreground" onClick={() => setShown(s => !s)} size="icon-sm" type="button" variant="ghost">
-        {shown ? <EyeOffIcon /> : <EyeIcon />}
-      </Button>
-      <Button aria-label={done ? "Saved" : "Save"} className="rounded-full disabled:opacity-100" disabled={!value.trim() || busy || done} size="icon-sm" type="submit">
-        {done ? <SavedCheck /> : <ArrowUpIcon />}
-      </Button>
-    </form>
   )
 }
 
@@ -226,35 +172,19 @@ function CommandPanel({ provider }: { provider: Provider }) {
 function KeyPanel({ provider, onClose, onError }: { provider: Provider; onClose: () => void; onError: (message: string) => void }) {
   const [replacing, setReplacing] = useState(false)
   const [done, setDone] = useState(false)
-  const [busy, setBusy] = useState(false)
+  const { busy, run } = useSettingsSave(reloadProviders, onError)
   const replace = async (value: string) => {
-    setBusy(true)
-    try {
-      await setProviderKey(provider.slug, value)
-      await reloadProviders()
-      setDone(true)
-      setTimeout(() => {
-        setDone(false)
-        setReplacing(false)
-      }, CHECK_MS + 150)
-    } catch (e) {
-      onError((e as Error).message)
-    } finally {
-      setBusy(false)
-    }
+    if (!(await run(() => setProviderKey(provider.slug, value)))) return
+    setDone(true)
+    setTimeout(() => {
+      setDone(false)
+      setReplacing(false)
+    }, CHECK_MS + 150)
   }
   const remove = async () => {
     if (!confirm(`Remove this key? ${provider.label} stops working until you add another.`)) return
-    setBusy(true)
-    try {
-      await removeProviderKey(provider.slug)
-      await reloadProviders()
-      onClose()
-    } catch (e) {
-      onError((e as Error).message)
-    } finally {
-      setBusy(false)
-    }
+    if (!(await run(() => removeProviderKey(provider.slug)))) return
+    onClose()
   }
   return (
     <>
@@ -264,7 +194,7 @@ function KeyPanel({ provider, onClose, onError }: { provider: Provider; onClose:
         <CloseButton />
       </DialogHeader>
       {replacing ? (
-        <KeyField busy={busy} done={done} label={`New key for ${provider.label}`} onSave={replace} />
+        <MaskedValueField trim placeholder="Paste your API key" busy={busy} done={done} label={`New key for ${provider.label}`} onSave={replace} />
       ) : (
         <p className="px-1 text-muted-foreground text-sm">An API key is saved for this profile.</p>
       )}
@@ -290,19 +220,11 @@ function KeyPanel({ provider, onClose, onError }: { provider: Provider; onClose:
 /** A key for a provider that has none yet: paste it, and it's done. */
 function NewKeyPanel({ provider, onClose, onError }: { provider: Provider; onClose: () => void; onError: (message: string) => void }) {
   const [done, setDone] = useState(false)
-  const [busy, setBusy] = useState(false)
+  const { busy, run } = useSettingsSave(reloadProviders, onError)
   const save = async (value: string) => {
-    setBusy(true)
-    try {
-      await setProviderKey(provider.slug, value)
-      await reloadProviders()
-      setDone(true)
-      setTimeout(onClose, CHECK_MS + SAVED_MS)
-    } catch (e) {
-      onError((e as Error).message)
-    } finally {
-      setBusy(false)
-    }
+    if (!(await run(() => setProviderKey(provider.slug, value)))) return
+    setDone(true)
+    setTimeout(onClose, CHECK_MS + SAVED_MS)
   }
   return (
     <>
@@ -314,7 +236,7 @@ function NewKeyPanel({ provider, onClose, onError }: { provider: Provider; onClo
       <DialogDescription className="px-1 text-foreground">
         {done ? "Saved." : "Paste your API key. It's saved to the profile you're using."}
       </DialogDescription>
-      <KeyField busy={busy} done={done} label={`Key for ${provider.label}`} onSave={save} />
+      <MaskedValueField trim placeholder="Paste your API key" busy={busy} done={done} label={`Key for ${provider.label}`} onSave={save} />
       {!done && provider.signup_url && (
         <p className="px-1 text-muted-foreground text-xs">
           Get one at{" "}
@@ -548,7 +470,7 @@ function AccountSignInFlow({
     <>
       <DialogDescription className="px-1 text-foreground">Sign in with the account to add or refresh, then paste the code it shows you.</DialogDescription>
       <div className="flex justify-end">{open}</div>
-      <KeyField busy={busy} label={`Sign-in code for ${provider.label}`} onSave={redeem} placeholder="Paste the code" />
+      <MaskedValueField trim busy={busy} label={`Sign-in code for ${provider.label}`} onSave={redeem} placeholder="Paste the code" />
       <p className="px-1 text-muted-foreground text-xs">An account that's already here gets its sign-in refreshed. A new one is added.</p>
     </>
   )
@@ -642,7 +564,7 @@ export function ProvidersSettings({ onError }: { onError: (message: string) => v
       </Skullet>
       {providers && (
       <Dialog onOpenChange={next => !next && close()} open={open !== null}>
-        <DialogContent className={PANEL} data-provider-panel={open?.kind === "add" ? "add" : current?.slug || ""} onOpenAutoFocus={e => e.preventDefault()} showCloseButton={false}>
+        <DialogContent className={SETTINGS_PANEL} data-provider-panel={open?.kind === "add" ? "add" : current?.slug || ""} onOpenAutoFocus={e => e.preventDefault()} showCloseButton={false}>
           {open?.kind === "add" ? (
             <AddPanel
               onPick={provider => setOpen({ kind: "provider", slug: provider.slug })}

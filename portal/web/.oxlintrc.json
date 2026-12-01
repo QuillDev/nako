@@ -99,8 +99,7 @@
       "files": [
         "src/components/portal/groups.tsx",
         "src/components/portal/mesh.tsx",
-        "src/components/portal/providers.tsx",
-        "src/components/portal/secrets-settings.tsx",
+        "src/components/portal/settings-dialog.tsx",
         "src/components/portal/secrets.tsx",
         "src/components/portal/session-actions.tsx"
       ],

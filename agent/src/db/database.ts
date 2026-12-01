@@ -257,6 +257,29 @@ const SQLITE_SCHEMA_STATEMENTS = [
     PRIMARY KEY (turn_id, seq)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_turn_spans_name ON turn_spans(name)`,
+  `CREATE TABLE IF NOT EXISTS reply_messages (
+    platform TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    row_id INTEGER,
+    PRIMARY KEY (platform, channel, message_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS reply_votes (
+    platform TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    voter TEXT NOT NULL,
+    voter_name TEXT,
+    profile TEXT NOT NULL,
+    vote INTEGER NOT NULL,
+    session_id TEXT,
+    row_id INTEGER,
+    text TEXT,
+    voted_at REAL NOT NULL,
+    PRIMARY KEY (platform, channel, message_id, voter)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_reply_votes_at ON reply_votes(voted_at)`,
 ];
 
 const POSTGRES_SCHEMA_STATEMENTS = [
@@ -374,6 +397,29 @@ const POSTGRES_SCHEMA_STATEMENTS = [
     PRIMARY KEY (turn_id, seq)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_turn_spans_name ON turn_spans(name)`,
+  `CREATE TABLE IF NOT EXISTS reply_messages (
+    platform TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    row_id BIGINT,
+    PRIMARY KEY (platform, channel, message_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS reply_votes (
+    platform TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    voter TEXT NOT NULL,
+    voter_name TEXT,
+    profile TEXT NOT NULL,
+    vote INTEGER NOT NULL,
+    session_id TEXT,
+    row_id BIGINT,
+    text TEXT,
+    voted_at DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (platform, channel, message_id, voter)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_reply_votes_at ON reply_votes(voted_at)`,
 ];
 
 export function isPostgresUrl(target: string): boolean {

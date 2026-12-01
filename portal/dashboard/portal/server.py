@@ -237,6 +237,7 @@ class Portal(AuthRoutes, LocalAPI):
         r.add_get("/api/errors", self.agent_errors)
         r.add_get("/api/timings", self.turn_timings)
         r.add_get("/api/timings/{turn}", self.turn_timeline)
+        r.add_get("/api/votes", self.votes)
         r.add_get("/api/usage", self.usage)
         r.add_post("/api/usage/reset", self.use_reset)
         r.add_get("/api/model-picks", self.model_picks)
@@ -273,6 +274,8 @@ class Portal(AuthRoutes, LocalAPI):
         r.add_get("/api/commands", self.commands)
         r.add_post("/api/sessions/{session}/archive", self.archive)
         r.add_post("/api/sessions/{session}/pin", self.pin)
+        r.add_get("/api/sessions/{session}/votes", self.chat_votes)
+        r.add_post("/api/sessions/{session}/votes", self.set_vote)
         r.add_post("/api/sessions/{session}/title", self.title)
         r.add_post("/api/sessions/{session}/group", self._auth(self.set_group))
         r.add_post("/api/sessions/{session}/meta", self._auth(self.set_thread_meta))
@@ -776,6 +779,43 @@ class Portal(AuthRoutes, LocalAPI):
         if turn is None:
             raise web.HTTPNotFound(text='{"error":"No timing saved for that turn"}', content_type="application/json")
         return web.json_response(turn)
+
+    async def votes(self, request):
+        """Thumbs on Nako's replies from every platform, newest first, with karma (good minus bad)."""
+        self._require(request)
+        platform = request.query.get("platform") or None
+        vote = {"up": 1, "down": -1}.get(request.query.get("vote") or "")
+        raw = request.query.get("before")
+        try:
+            before = float(raw) if raw else None
+        except ValueError:
+            before = -1
+        if (platform and not re.fullmatch(r"[a-z]{1,20}", platform)) or (before is not None and not 0 < before < 2**53):
+            raise web.HTTPBadRequest(text='{"error":"Invalid votes request"}', content_type="application/json")
+        return web.json_response(await self._votes("votes", platform, vote, before))
+
+    async def chat_votes(self, request):
+        """Your own thumbs in one chat, by reply row."""
+        self._require(request)
+        return web.json_response(await self._votes("chat_votes", self._session(request)))
+
+    async def set_vote(self, request):
+        self._require(request)
+        session = self._session(request)
+        body = await request.json()
+        row, vote = body.get("row_id"), body.get("vote")
+        if not isinstance(row, int) or isinstance(row, bool) or vote not in (1, -1, 0):
+            raise ValueError("Give a reply and a vote")
+        await self._votes("set_vote", session, row, vote)
+        return web.json_response({"ok": True})
+
+    async def _votes(self, method, *args):
+        await self._hub()
+        try:
+            return await asyncio.to_thread(getattr(self.hub.backend, method), *args)
+        except (AttributeError, LookupError):
+            # A Nako from before votes were kept.
+            raise web.HTTPNotFound(text='{"error":"This Nako keeps no votes"}', content_type="application/json") from None
 
     async def _timings(self, method, *args):
         try:

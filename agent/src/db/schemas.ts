@@ -125,6 +125,22 @@ export const TurnSpanRowSchema = z.object({
 
 export type TurnSpanRow = z.infer<typeof TurnSpanRowSchema>;
 
+export const ReplyVoteRowSchema = z.object({
+  platform: z.string(),
+  channel: z.string(),
+  message_id: z.string(),
+  voter: z.string(),
+  voter_name: z.string().nullable(),
+  profile: z.string(),
+  vote: z.coerce.number(),
+  session_id: z.string().nullable(),
+  row_id: z.coerce.number().nullable(),
+  text: z.string().nullable(),
+  voted_at: z.coerce.number(),
+});
+
+export type ReplyVoteRow = z.infer<typeof ReplyVoteRowSchema>;
+
 export interface Database {
   sessions: SessionRow;
   messages: Omit<MessageRow, "id"> & { id: Generated<number> };
@@ -133,4 +149,6 @@ export interface Database {
   kv: KvRow;
   turn_traces: Omit<TurnTraceRow, "id"> & { id: Generated<number> };
   turn_spans: TurnSpanRow;
+  reply_messages: { platform: string; channel: string; message_id: string; session_id: string; row_id: number | null };
+  reply_votes: ReplyVoteRow;
 }

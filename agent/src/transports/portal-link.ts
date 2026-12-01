@@ -42,6 +42,7 @@ export const BACKEND_SYNC = [
   "finish_account_signin", "account_signin", "cancel_account_signin", "remove_account", "mcp_servers", "mcp_catalog",
   "mcp_install", "mcp_add", "mcp_set_enabled", "mcp_remove", "mcp_test", "mcp_set_tools", "mcp_start_signin",
   "mcp_signin", "mcp_cancel_signin", "mcp_oauth_callback", "model_options", "set_model_options", "session_model",
+  "votes", "chat_votes", "set_vote",
 ] as const;
 export const BACKEND_ASYNC = ["restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "resolve", "set_session_model"] as const;
 export const HUB_CALLS = [
@@ -625,8 +626,38 @@ export class PortalLink {
       },
       set_session_model: (session: string, body: unknown) =>
         refusing(() => rt.facade.setSessionModel(rt.profile, String(session), body)),
+      ...this.#voteMethods(),
     };
     return methods;
+  }
+
+  /** Thumbs on replies: the Votes page, and the owner's own thumbs in a portal chat. */
+  #voteMethods() {
+    const rt = this.runtime;
+    const db = rt.store.db;
+    return {
+      votes: (platform?: string | null, vote?: number | null, before?: number | null) =>
+        rt.votes.list(rt.profile, { platform: platform ? String(platform) : null, vote: vote === 1 || vote === -1 ? vote : null, before: before ?? null }),
+      chat_votes: async (session: string) => {
+        const row = await this.#portalSession(String(session));
+        return row ? rt.votes.portalVotes(row.id) : {};
+      },
+      // The owner's thumbs on a reply in a portal chat; 0 takes it back.
+      set_vote: async (session: string, rowId: number, vote: number) => {
+        const row = await this.#portalSession(String(session));
+        if (!row) throw new ValueError("No chat with that id");
+        const reply = await db.selectFrom("messages").select(["id", "content"]).where("id", "=", Number(rowId))
+          .where("session_id", "=", row.id).where("role", "=", "assistant").executeTakeFirst();
+        if (!reply) throw new ValueError("No reply with that id in this chat");
+        if (vote === 1 || vote === -1) {
+          await rt.votes.cast({ platform: "portal", channel: row.id, messageId: String(reply.id), voter: "owner", voterName: "You",
+            profile: rt.profile, vote, text: reply.content, reply: { sessionId: row.id, rowId: Number(reply.id) } });
+        } else {
+          await rt.votes.retract("portal", row.id, String(reply.id), "owner");
+        }
+        return null;
+      },
+    };
   }
 
   #settingsMethods() {

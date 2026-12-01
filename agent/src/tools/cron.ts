@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
+import { nextCronTime, parseCron } from "../cron/scheduler.ts";
 import type { ToolContext } from "../providers/types.ts";
 import { defineTool, type RegisteredTool } from "./registry.ts";
 
@@ -39,7 +40,7 @@ export function parseSchedule(input: string): CronSchedule {
     return { kind: "interval", minutes, display };
   }
   if (text.split(/\s+/).length === 5) {
-    parseCronExpr(text);
+    parseCron(text);
     return { kind: "cron", expr: text, display: text };
   }
   const at = new Date(text);
@@ -49,76 +50,9 @@ export function parseSchedule(input: string): CronSchedule {
   throw new Error(`Unrecognized schedule "${input}". Use "every 15m", "2h", a 5-field cron expression, or an ISO timestamp.`);
 }
 
-type CronFields = { minute: Set<number>; hour: Set<number>; dom: Set<number>; month: Set<number>; dow: Set<number>; domAny: boolean; dowAny: boolean };
-
-function parseField(field: string, min: number, max: number): Set<number> {
-  const out = new Set<number>();
-  for (const part of field.split(",")) {
-    const [range, stepText] = part.split("/");
-    const step = stepText === undefined ? 1 : Number(stepText);
-    if (!Number.isInteger(step) || step < 1) throw new Error(`Bad step in "${field}"`);
-    let lo = min;
-    let hi = max;
-    if (range !== "*") {
-      const [a, b] = range!.split("-");
-      lo = Number(a);
-      hi = b === undefined ? (stepText === undefined ? lo : max) : Number(b);
-    }
-    if (!Number.isInteger(lo) || !Number.isInteger(hi) || lo < min || hi > max || lo > hi) throw new Error(`Bad cron field "${field}"`);
-    for (let v = lo; v <= hi; v += step) out.add(v);
-  }
-  return out;
-}
-
-export function parseCronExpr(expr: string): CronFields {
-  const [minute, hour, dom, month, dow] = expr.trim().split(/\s+/);
-  if (dow === undefined) throw new Error("A cron expression has 5 fields");
-  const dowSet = parseField(dow, 0, 7);
-  if (dowSet.has(7)) dowSet.add(0);
-  return {
-    minute: parseField(minute!, 0, 59),
-    hour: parseField(hour!, 0, 23),
-    dom: parseField(dom!, 1, 31),
-    month: parseField(month!, 1, 12),
-    dow: dowSet,
-    domAny: dom === "*",
-    dowAny: dow === "*",
-  };
-}
-
-const WEEKDAYS: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-
-function zonedParts(date: Date, timeZone: string) {
-  const fmt = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    hourCycle: "h23",
-    year: "numeric",
-    month: "numeric",
-    day: "numeric",
-    hour: "numeric",
-    minute: "numeric",
-    weekday: "short",
-  });
-  const p = Object.fromEntries(fmt.formatToParts(date).map((x) => [x.type, x.value]));
-  return { month: Number(p.month), day: Number(p.day), hour: Number(p.hour), minute: Number(p.minute), dow: WEEKDAYS[p.weekday!] ?? 0 };
-}
-
 /** The first minute strictly after `from` matching `expr`, evaluated in `timeZone`. */
 export function nextCronRun(expr: string, from: Date, timeZone = "UTC"): Date {
-  const f = parseCronExpr(expr);
-  let t = Math.floor(from.getTime() / 60_000) * 60_000 + 60_000;
-  const limit = t + 366 * 24 * 60 * 60_000;
-  while (t < limit) {
-    const p = zonedParts(new Date(t), timeZone);
-    const dayOk = f.domAny && f.dowAny ? true : f.domAny ? f.dow.has(p.dow) : f.dowAny ? f.dom.has(p.day) : f.dom.has(p.day) || f.dow.has(p.dow);
-    if (!f.month.has(p.month) || !dayOk || !f.hour.has(p.hour)) {
-      t += (60 - p.minute) * 60_000;
-      continue;
-    }
-    if (f.minute.has(p.minute)) return new Date(t);
-    t += 60_000;
-  }
-  throw new Error(`Cron expression "${expr}" never fires`);
+  return nextCronTime(expr, from, timeZone);
 }
 
 export function nextRunAt(schedule: CronSchedule, from: Date, timeZone?: string): string | null {

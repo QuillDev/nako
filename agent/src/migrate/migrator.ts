@@ -210,85 +210,40 @@ function pick(columns: Set<string>, name: string, fallback: string): string {
   return columns.has(name) ? `"${name}"` : fallback;
 }
 
+function coalesceCol(cols: Set<string>, primary: string, fallback: string): string {
+  if (cols.has(primary)) return cols.has(fallback) ? `COALESCE(${primary}, ${fallback})` : primary;
+  return pick(cols, fallback, "NULL");
+}
+
 function sessionSelect(cols: Set<string>): string {
   const text = (name: string) => `${pick(cols, name, "NULL")} AS ${name}`;
   const num = (name: string) => `COALESCE(${pick(cols, name, "0")}, 0) AS ${name}`;
-  const provider = cols.has("provider")
-    ? cols.has("billing_provider")
-      ? "COALESCE(provider, billing_provider)"
-      : "provider"
-    : pick(cols, "billing_provider", "NULL");
+  const textCols = ["user_id", "chat_id", "chat_type", "thread_id", "display_name", "model", "system_prompt", "parent_session_id", "ended_at", "end_reason", "cwd", "title", "last_activity_at", "last_activity_description", "git_branch"];
+  const numCols = ["message_count", "tool_call_count", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "archived", "auto_archived", "pinned", "hidden"];
   return [
     "id",
     `COALESCE(${pick(cols, "source", "NULL")}, 'cli') AS source`,
-    text("user_id"),
-    text("chat_id"),
-    text("chat_type"),
-    text("thread_id"),
-    text("display_name"),
-    text("model"),
-    `${provider} AS provider`,
-    text("system_prompt"),
-    text("parent_session_id"),
+    `${coalesceCol(cols, "provider", "billing_provider")} AS provider`,
     `COALESCE(${pick(cols, "started_at", "NULL")}, 0) AS started_at`,
-    text("ended_at"),
-    text("end_reason"),
-    num("message_count"),
-    num("tool_call_count"),
-    num("input_tokens"),
-    num("output_tokens"),
-    num("cache_read_tokens"),
-    num("cache_write_tokens"),
-    num("reasoning_tokens"),
-    text("cwd"),
-    text("title"),
-    text("last_activity_at"),
-    text("last_activity_description"),
-    text("git_branch"),
-    num("archived"),
-    num("auto_archived"),
-    num("pinned"),
-    num("hidden"),
+    ...textCols.map(text),
+    ...numCols.map(num),
   ].join(", ");
 }
 
 type SourceSession = Omit<SessionRow, "profile_name">;
 
 type SourceMessage = {
-  role: string;
-  content: unknown;
-  tool_call_id: string | null;
-  tool_calls: unknown;
-  tool_name: string | null;
-  timestamp: number | null;
-  token_count: number | null;
-  finish_reason: string | null;
-  reasoning: unknown;
-  reasoning_signature: string | null;
-  prompt_images: string | null;
-  compacted: number;
-  active: number;
-  observed: number;
+  role: string; content: unknown; tool_call_id: string | null; tool_calls: unknown; tool_name: string | null;
+  timestamp: number | null; token_count: number | null; finish_reason: string | null; reasoning: unknown;
+  reasoning_signature: string | null; prompt_images: string | null; compacted: number; active: number; observed: number;
 };
 
 function messageSelect(cols: Set<string>): string {
-  const reasoning = cols.has("reasoning")
-    ? cols.has("reasoning_content")
-      ? "COALESCE(reasoning, reasoning_content)"
-      : "reasoning"
-    : pick(cols, "reasoning_content", "NULL");
+  const textCols = ["content", "tool_call_id", "tool_calls", "tool_name", "timestamp", "token_count", "finish_reason", "reasoning_signature", "prompt_images"];
   return [
     "role",
-    pick(cols, "content", "NULL") + " AS content",
-    pick(cols, "tool_call_id", "NULL") + " AS tool_call_id",
-    pick(cols, "tool_calls", "NULL") + " AS tool_calls",
-    pick(cols, "tool_name", "NULL") + " AS tool_name",
-    pick(cols, "timestamp", "NULL") + " AS timestamp",
-    pick(cols, "token_count", "NULL") + " AS token_count",
-    pick(cols, "finish_reason", "NULL") + " AS finish_reason",
-    `${reasoning} AS reasoning`,
-    pick(cols, "reasoning_signature", "NULL") + " AS reasoning_signature",
-    pick(cols, "prompt_images", "NULL") + " AS prompt_images",
+    `${coalesceCol(cols, "reasoning", "reasoning_content")} AS reasoning`,
+    ...textCols.map((name) => `${pick(cols, name, "NULL")} AS ${name}`),
     `COALESCE(${pick(cols, "compacted", "0")}, 0) AS compacted`,
     `COALESCE(${pick(cols, "active", "1")}, 1) AS active`,
     `COALESCE(${pick(cols, "observed", "0")}, 0) AS observed`,

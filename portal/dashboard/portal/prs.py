@@ -82,16 +82,6 @@ NODES_QUERY = (
     "}"
 )
 
-SEARCH_QUERY = (
-    "query($q:String!, $after:String){\n"
-    "  rateLimit { cost remaining limit resetAt }\n"
-    "  search(query:$q, type:ISSUE, first:20, after:$after){\n"
-    "    pageInfo{hasNextPage endCursor}\n"
-    f"    nodes{{ ... on PullRequest {{ {PR_FIELDS} }} }}\n"
-    "  }\n"
-    "}"
-)
-
 MERGED_QUERY = """
 query($owner:String!, $name:String!){
   rateLimit { cost remaining limit resetAt }
@@ -137,23 +127,20 @@ def parse_pr_ref(value) -> tuple[str, int, str]:
         repo = str(value.get("repo") or "").strip()
         number = value.get("number")
         if repo and number is not None:
-            return _validated_ref(repo, number, raw_url)
+            return _validated_ref(repo, number)
         if raw_pr:
             return parse_pr_ref(raw_pr)
         if raw_url:
             return parse_pr_ref(raw_url)
         raise ValueError("Provide repo + number, pr ('owner/repo#123'), or a GitHub PR url")
     text = str(value or "").strip()
-    m = PR_URL_RE.search(text)
+    m = PR_URL_RE.search(text) or PR_KEY_RE.match(text)
     if m:
-        return _validated_ref(m.group(1), int(m.group(2)), f"https://github.com/{m.group(1)}/pull/{m.group(2)}")
-    m = PR_KEY_RE.match(text)
-    if m:
-        return _validated_ref(m.group(1), int(m.group(2)), "")
+        return _validated_ref(m.group(1), int(m.group(2)))
     raise ValueError("PR must be 'owner/repo#123' or a GitHub pull request URL")
 
 
-def _validated_ref(repo: str, number, url: str = "") -> tuple[str, int, str]:
+def _validated_ref(repo: str, number) -> tuple[str, int, str]:
     _owner, _, name = repo.partition("/")
     if not REPO_RE.fullmatch(repo) or name in (".", "..") or ".." in name:
         raise ValueError(f"Invalid repo {repo!r}; expected 'owner/repo'")
@@ -166,8 +153,6 @@ def _validated_ref(repo: str, number, url: str = "") -> tuple[str, int, str]:
     if num <= 0:
         raise ValueError("PR number must be a positive integer")
     canonical = f"https://github.com/{repo}/pull/{num}"
-    if url and PR_URL_RE.search(url):
-        canonical = canonical
     return repo, num, canonical
 
 
@@ -440,19 +425,6 @@ def _needs_rehydrate(prev: dict | None, entry: dict, *, now: float) -> bool:
         if updated_ts and (now - updated_ts) <= RECENT_CONFLICT_WINDOW_S:
             return True
     return False
-
-
-def _search_prs(query: str, source: str, limit: int = 80) -> list[dict]:
-    out, cursor = [], None
-    while len(out) < limit:
-        data = graphql(SEARCH_QUERY, q=query, after=cursor)["search"]
-        for node in data.get("nodes") or []:
-            if node and node.get("number"):
-                out.append(normalize_pr(node, source))
-        if not data["pageInfo"]["hasNextPage"]:
-            break
-        cursor = data["pageInfo"]["endCursor"]
-    return out
 
 
 def _hydrate_nodes(entries: list[dict], *, batch_size: int = 20) -> tuple[list[dict], list[str], dict | None]:

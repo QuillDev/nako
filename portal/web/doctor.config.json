@@ -80,7 +80,6 @@
       },
       {
         "files": [
-          "src/components/ai-elements/confirmation.tsx",
           "src/components/ai-elements/reasoning.tsx"
         ],
         "rules": [
@@ -244,7 +243,6 @@
       },
       {
         "files": [
-          "src/components/ai-elements/confirmation.tsx",
           "src/components/portal/chat-search.tsx",
           "src/components/portal/groups.tsx",
           "src/components/portal/markdown-link.tsx",

@@ -12,14 +12,12 @@ import {
   CommandInput,
   CommandItem,
   CommandList,
-} from "@/components/ui/command";
-import {
   Dialog,
   DialogDescription,
   DialogOverlay,
   DialogPortal,
   DialogTitle,
-} from "@/components/ui/dialog";
+} from "nakomponents";
 import { navigate, type Portal } from "@/hooks/use-portal";
 import { api } from "@/lib/api";
 import { mergeMessageMatches, type MessageMatch } from "@/lib/chat-search";

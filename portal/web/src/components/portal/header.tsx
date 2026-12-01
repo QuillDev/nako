@@ -1,6 +1,6 @@
 import { ChevronLeftIcon, ChevronRightIcon, ExternalLinkIcon, MenuIcon, XIcon } from "lucide-react"
 import type { ReactNode } from "react"
-import { Button } from "@/components/ui/button"
+import { Button } from "nakomponents"
 import { closeBubble, inBubble, openBubbleInApp } from "@/lib/bubble"
 import { useWindowControls, windowAction } from "@/lib/desktop-window"
 import { useDrawer } from "./drawer"

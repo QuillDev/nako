@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 import { Skullet } from "@/components/ui/skeleton"
-import { Button } from "@/components/ui/button"
+import { Button } from "nakomponents"
 import { api } from "@/lib/api"
 
 type Thread = { title: string; turn?: string; tool?: string; status?: string }

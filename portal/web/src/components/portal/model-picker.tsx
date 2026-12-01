@@ -3,9 +3,17 @@ import { Popover } from "radix-ui"
 import { useEffect, useRef, useState } from "react"
 import { d, type Infer } from "@/lib/decode"
 import { Skullet } from "@/components/ui/skeleton"
-import { Button } from "@/components/ui/button"
-import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem } from "@/components/ui/command"
-import { DropdownContent, DropdownList, SearchableDropdown } from "@/components/ui/searchable-dropdown"
+import {
+  Button,
+  Command,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  DropdownContent,
+  DropdownList,
+  SearchableDropdown,
+} from "nakomponents"
 import { api, ApiError, sessionPath } from "@/lib/api"
 import { modelProviderKey, presetDetails, presetMatches, refreshModelPicks, toggleModelFavorite, useModelFavorites, useModelPresets } from "@/lib/model-presets"
 import { favoriteId, type ModelFavorite } from "@/lib/model-favorites"

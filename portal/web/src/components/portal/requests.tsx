@@ -1,8 +1,6 @@
 import { memo, useEffect, useState } from "react"
-import { Confirmation, ConfirmationAction, ConfirmationActions, ConfirmationRequest, ConfirmationTitle } from "@/components/ai-elements/confirmation"
+import { Alert, AlertDescription, Button, Input } from "nakomponents"
 import { Suggestion, Suggestions } from "@/components/ai-elements/suggestion"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
 import type { Portal } from "@/hooks/use-portal"
 import { checkBuild } from "@/lib/fresh-build"
 import type { PortalRequest } from "@/lib/types"
@@ -12,21 +10,19 @@ const APPROVAL_LABELS: Record<string, string> = { once: "Allow once", session: "
 function Approval({ request, answer }: { request: PortalRequest; answer: Portal["answer"] }) {
   const p = request.params
   return (
-    <Confirmation approval={{ id: request.id }} state="approval-requested">
-      <ConfirmationTitle>
+    <Alert className="flex flex-col gap-2">
+      <AlertDescription className="inline">
         <span className="font-medium">Needs your ok.</span> {p.description}
-      </ConfirmationTitle>
+      </AlertDescription>
       {p.command && <pre className="overflow-x-auto rounded-md bg-muted p-2 text-xs">{p.command}</pre>}
-      <ConfirmationRequest>
-        <ConfirmationActions className="flex-wrap justify-start">
-          {(p.choices || []).map(choice => (
-            <ConfirmationAction key={choice} onClick={() => answer(request.id, { choice })} variant={choice === "deny" ? "outline" : "default"}>
-              {APPROVAL_LABELS[choice] || choice}
-            </ConfirmationAction>
-          ))}
-        </ConfirmationActions>
-      </ConfirmationRequest>
-    </Confirmation>
+      <div className="flex items-center gap-2 self-end flex-wrap justify-start">
+        {(p.choices || []).map(choice => (
+          <Button className="h-8 px-3 text-sm" key={choice} onClick={() => answer(request.id, { choice })} type="button" variant={choice === "deny" ? "outline" : "default"}>
+            {APPROVAL_LABELS[choice] || choice}
+          </Button>
+        ))}
+      </div>
+    </Alert>
   )
 }
 

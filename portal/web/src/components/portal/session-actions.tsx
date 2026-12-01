@@ -2,9 +2,7 @@
 // right-click / long-press menu offer the same actions.
 import { ArchiveIcon, ArrowDownIcon, ArrowUpIcon, FolderIcon, type LucideIcon, PencilIcon, PinIcon, PinOffIcon } from "lucide-react"
 import { useCallback, useRef, useState } from "react"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
+import { Button, Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, Input } from "nakomponents"
 import type { Portal } from "@/hooks/use-portal"
 import type { ChatGroup } from "@/lib/types"
 

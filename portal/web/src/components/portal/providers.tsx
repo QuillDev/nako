@@ -3,8 +3,7 @@ import { memo, useEffect, useRef, useState } from "react"
 import { ProviderListHeader } from "./settings-loading"
 import { Skullet } from "@/components/ui/skeleton"
 import { ProviderMark } from "./provider-mark"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Button, Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "nakomponents"
 import { cn } from "@/lib/utils"
 import {
   type Account,

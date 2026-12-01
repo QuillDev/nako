@@ -2,9 +2,16 @@ import { CheckIcon, ChevronRightIcon, ExternalLinkIcon, EyeIcon, EyeOffIcon, Plu
 import { useCallback, useEffect, useState } from "react"
 import { LoadingRows } from "./screen-loading"
 import { Skullet } from "@/components/ui/skeleton"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Switch } from "@/components/ui/switch"
+import {
+  Button,
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  Switch,
+} from "nakomponents"
 import {
   addMcp,
   cancelMcpSignIn,

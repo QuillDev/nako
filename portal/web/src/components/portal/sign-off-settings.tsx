@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 import { Skullet } from "@/components/ui/skeleton"
-import { Switch } from "@/components/ui/switch"
+import { Switch } from "nakomponents"
 import { api } from "@/lib/api"
 import { Row } from "./settings"
 import { modelChoice, ModelPicker } from "./model-picker"

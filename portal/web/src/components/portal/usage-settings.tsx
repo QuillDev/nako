@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
+import { Button, Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "nakomponents"
 import { XIcon } from "lucide-react"
 import { useDrawer } from "./drawer"
 import { Skullet } from "@/components/ui/skeleton"

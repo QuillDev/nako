@@ -2,10 +2,22 @@
 // you typed), and the dialog that renames a group. The sidebar draws the groups themselves.
 import { FolderMinusIcon, PlusIcon } from "lucide-react"
 import { useCallback, useRef, useState } from "react"
-import { Button } from "@/components/ui/button"
-import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
+import {
+  Button,
+  Command,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandList,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Input,
+} from "nakomponents"
 import type { Portal } from "@/hooks/use-portal"
 import { api } from "@/lib/api"
 import { ChatGroup, type GroupColor } from "@/lib/types"

@@ -1,44 +1,32 @@
 "use client";
 
-import { Button } from "@/components/ui/button";
-import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
-import { InputGroup, InputGroupButton, InputGroupTextarea } from "@/components/ui/input-group";
+import { Button, HoverCard, HoverCardContent, HoverCardTrigger } from "nakomponents";
+import { InputGroup, InputGroupTextarea } from "@/components/ui/input-group";
 import { editDraft, remainingAttachments, submittedDraftIsCurrent, type Draft } from "@/lib/draft-state";
 import { holdReload } from "@/lib/reload-state";
 import { cn } from "@/lib/utils";
 import { attachmentDataUrl, validateAttachments, type AttachmentFile, type AttachmentLimits } from "@/lib/attachments";
-import { CornerDownLeftIcon, Loader2Icon, PaperclipIcon, SquareIcon, XIcon } from "lucide-react";
+import { PaperclipIcon, XIcon } from "lucide-react";
 import { id } from "@/lib/id";
 import {
-  type ChangeEvent, type ChangeEventHandler, Children, type ClipboardEventHandler,
+  type ChangeEventHandler, type ClipboardEventHandler,
   type ComponentProps, createContext, type FormEvent, type FormEventHandler, Fragment,
   type HTMLAttributes, type KeyboardEventHandler, type PropsWithChildren, type ReactNode,
   useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState,
 } from "react";
 
 type FileUIPart = AttachmentFile;
-type ChatStatus = "submitted" | "streaming" | "ready" | "error";
 type AttachedFile = AttachmentFile & { id: string; file: File };
 type AttachmentsContext = ReturnType<typeof useAttachmentController>;
 type TextInputContext = { value: string; setInput: (value: string) => void; snapshot: () => Draft; clearSubmitted: (submitted: Draft) => boolean };
 type PromptInputControllerProps = { textInput: TextInputContext; attachments: AttachmentsContext };
 const PromptInputController = createContext<PromptInputControllerProps | null>(null);
-const AttachmentsContext = createContext<AttachmentsContext | null>(null);
-const useOptionalPromptInputController = () => useContext(PromptInputController);
-
 export const usePromptInputController = () => {
-  const controller = useOptionalPromptInputController();
+  const controller = useContext(PromptInputController);
   if (!controller) throw new Error("Wrap your component inside <PromptInputProvider>.");
   return controller;
 };
 
-export const usePromptInputAttachments = () => {
-  const attachments = useContext(AttachmentsContext);
-  if (!attachments) throw new Error("Attachments require PromptInput or PromptInputProvider.");
-  return attachments;
-};
-
-/** One controller owns validation, original files, and object URLs in either mode. */
 function useAttachmentController() {
   const [files, setFiles] = useState<AttachedFile[]>([]);
   const current = useRef(files);
@@ -61,17 +49,12 @@ function useAttachmentController() {
     current.current = remainingAttachments(current.current, [{ id }]);
     setFiles(current.current);
   }, []);
-  const clear = useCallback(() => {
-    for (const file of current.current) URL.revokeObjectURL(file.url);
-    current.current = [];
-    setFiles([]);
-  }, []);
   const openFileDialog = useCallback(() => fileInputRef.current?.click(), []);
   useEffect(() => () => {
     for (const file of current.current) URL.revokeObjectURL(file.url);
   }, []);
-  return useMemo(() => ({ files, add, remove, clear, openFileDialog, fileInputRef, configure }),
-    [files, add, remove, clear, openFileDialog, configure]);
+  return useMemo(() => ({ files, add, remove, openFileDialog, fileInputRef, configure }),
+    [files, add, remove, openFileDialog, configure]);
 }
 
 export type PromptInputProviderProps = PropsWithChildren<{ initialInput?: string; onInputChange?: (value: string) => void }>;
@@ -94,11 +77,7 @@ export function PromptInputProvider({ initialInput = "", onInputChange, children
   const attachments = useAttachmentController();
   useLayoutEffect(() => attachments.files.length ? holdReload() : undefined, [attachments.files.length]);
   const controller = useMemo(() => ({ textInput: { value, setInput, snapshot, clearSubmitted }, attachments }), [value, setInput, snapshot, clearSubmitted, attachments]);
-  return (
-    <PromptInputController.Provider value={controller}>
-      <AttachmentsContext.Provider value={attachments}>{children}</AttachmentsContext.Provider>
-    </PromptInputController.Provider>
-  );
+  return <PromptInputController.Provider value={controller}>{children}</PromptInputController.Provider>;
 }
 
 export type PromptInputAttachmentProps = HTMLAttributes<HTMLDivElement> & {
@@ -111,7 +90,7 @@ export function PromptInputAttachment({
   className,
   ...props
 }: PromptInputAttachmentProps) {
-  const attachments = usePromptInputAttachments();
+  const { attachments } = usePromptInputController();
 
   const filename = data.filename || "";
 
@@ -122,7 +101,7 @@ export function PromptInputAttachment({
   const attachmentLabel = filename || (isImage ? "Image" : "Attachment");
 
   return (
-    <PromptInputHoverCard>
+    <HoverCard openDelay={0} closeDelay={0}>
       <HoverCardTrigger asChild>
         <div
           className={cn(
@@ -166,7 +145,7 @@ export function PromptInputAttachment({
           <span className="flex-1 truncate">{attachmentLabel}</span>
         </div>
       </HoverCardTrigger>
-      <PromptInputHoverCardContent className="w-auto p-2">
+      <HoverCardContent align="start" className="w-auto p-2">
         <div className="w-auto space-y-3">
           {isImage && (
             <div className="flex max-h-96 w-96 max-w-[calc(100vw-2rem)] items-center justify-center overflow-hidden rounded-md border">
@@ -192,8 +171,8 @@ export function PromptInputAttachment({
             </div>
           </div>
         </div>
-      </PromptInputHoverCardContent>
-    </PromptInputHoverCard>
+      </HoverCardContent>
+    </HoverCard>
   );
 }
 
@@ -209,7 +188,7 @@ export function PromptInputAttachments({
   className,
   ...props
 }: PromptInputAttachmentsProps) {
-  const attachments = usePromptInputAttachments();
+  const { attachments } = usePromptInputController();
 
   if (!attachments.files.length) {
     return null;
@@ -235,20 +214,9 @@ export type PromptInputProps = Omit<HTMLAttributes<HTMLFormElement>, "onSubmit" 
 };
 
 export const PromptInput = ({ className, accept, multiple, globalDrop, maxFiles, maxFileSize, onError, onSubmit, children, ...props }: PromptInputProps) => {
-  const controller = useOptionalPromptInputController();
-  const local = useAttachmentController();
-  const attachments = controller?.attachments ?? local;
-  const { files, add, remove, fileInputRef, configure } = attachments;
+  const { attachments: { files, add, remove, fileInputRef, configure }, textInput } = usePromptInputController();
   const formRef = useRef<HTMLFormElement | null>(null);
   const submitting = useRef(false);
-  const inputRevision = useRef(0);
-  useLayoutEffect(() => {
-    const form = formRef.current;
-    const changed = () => { inputRevision.current += 1; };
-    form?.addEventListener("input", changed);
-    return () => form?.removeEventListener("input", changed);
-  }, []);
-  useLayoutEffect(() => !controller && files.length ? holdReload() : undefined, [controller, files.length]);
   // Configure the shared controller before any picker, paste, drop or external add can run.
   useLayoutEffect(() => configure({ accept, maxFiles, maxFileSize, onError }),
     [configure, accept, maxFiles, maxFileSize, onError]);
@@ -281,10 +249,7 @@ export const PromptInput = ({ className, accept, multiple, globalDrop, maxFiles,
     event.preventDefault();
     if (submitting.current) return;
     submitting.current = true;
-    const form = event.currentTarget;
-    const submitted = controller?.textInput.snapshot();
-    const revision = inputRevision.current;
-    const text = submitted?.value ?? String(new FormData(form).get("message") ?? "");
+    const submitted = textInput.snapshot();
     const releaseReload = holdReload();
     try {
       let converted: AttachmentFile[];
@@ -296,15 +261,10 @@ export const PromptInput = ({ className, accept, multiple, globalDrop, maxFiles,
         onError?.({ code: "file_read", message: (error as Error).message });
         return;
       }
-      const prefill = await onSubmit({ text, files: converted }, event);
+      const prefill = await onSubmit({ text: submitted.value, files: converted }, event);
       // Remove only what was sent; edits and new attachments made while waiting survive.
       for (const file of files) remove(file.id);
-      if (controller) {
-        if (submitted && controller.textInput.clearSubmitted(submitted) && prefill) controller.textInput.setInput(prefill);
-      } else {
-        const textarea = form.elements.namedItem("message");
-        if (textarea instanceof HTMLTextAreaElement && textarea.value === text && inputRevision.current === revision) textarea.value = prefill || "";
-      }
+      if (textInput.clearSubmitted(submitted) && prefill) textInput.setInput(prefill);
     } catch {
       // The caller reports send failures; retain the text and files for retry.
     } finally {
@@ -313,13 +273,13 @@ export const PromptInput = ({ className, accept, multiple, globalDrop, maxFiles,
     }
   };
   return (
-    <AttachmentsContext.Provider value={attachments}>
+    <>
       <input accept={accept} aria-label="Upload files" className="hidden" multiple={multiple}
         onChange={handleChange} ref={fileInputRef} title="Upload files" type="file" />
       <form className={cn("w-full", className)} onSubmit={handleSubmit} ref={formRef} {...props}>
         <InputGroup className="overflow-hidden">{children}</InputGroup>
       </form>
-    </AttachmentsContext.Provider>
+    </>
   );
 };
 
@@ -333,8 +293,7 @@ export const PromptInputTextarea = ({
   placeholder = "What would you like to know?",
   ...props
 }: PromptInputTextareaProps) => {
-  const controller = useOptionalPromptInputController();
-  const attachments = usePromptInputAttachments();
+  const { attachments, textInput } = usePromptInputController();
   const [isComposing, setIsComposing] = useState(false);
 
   const handleKeyDown: KeyboardEventHandler<HTMLTextAreaElement> = (e) => {
@@ -401,18 +360,6 @@ export const PromptInputTextarea = ({
     }
   };
 
-  const controlledProps = controller
-    ? {
-        value: controller.textInput.value,
-        onChange: (e: ChangeEvent<HTMLTextAreaElement>) => {
-          controller.textInput.setInput(e.currentTarget.value);
-          onChange?.(e);
-        },
-      }
-    : {
-        onChange,
-      };
-
   return (
     <InputGroupTextarea
       className={cn("field-sizing-content max-h-48 min-h-16", className)}
@@ -423,86 +370,11 @@ export const PromptInputTextarea = ({
       onPaste={handlePaste}
       placeholder={placeholder}
       {...props}
-      {...controlledProps}
+      value={textInput.value}
+      onChange={event => {
+        textInput.setInput(event.currentTarget.value);
+        onChange?.(event);
+      }}
     />
   );
 };
-
-export type PromptInputButtonProps = ComponentProps<typeof InputGroupButton>;
-
-export const PromptInputButton = ({
-  variant = "ghost",
-  className,
-  size,
-  ...props
-}: PromptInputButtonProps) => {
-  const newSize =
-    size ?? (Children.count(props.children) > 1 ? "sm" : "icon-sm");
-
-  return (
-    <InputGroupButton
-      className={cn(className)}
-      size={newSize}
-      type="button"
-      variant={variant}
-      {...props}
-    />
-  );
-};
-
-export type PromptInputSubmitProps = ComponentProps<typeof InputGroupButton> & {
-  status?: ChatStatus;
-};
-
-export const PromptInputSubmit = ({
-  className,
-  variant = "default",
-  size = "icon-sm",
-  status,
-  children,
-  ...props
-}: PromptInputSubmitProps) => {
-  let Icon = <CornerDownLeftIcon className="size-4" />;
-
-  if (status === "submitted") {
-    Icon = <Loader2Icon className="size-4 animate-spin" />;
-  } else if (status === "streaming") {
-    Icon = <SquareIcon className="size-4" />;
-  } else if (status === "error") {
-    Icon = <XIcon className="size-4" />;
-  }
-
-  return (
-    <InputGroupButton
-      aria-label="Submit"
-      className={cn(className)}
-      size={size}
-      type="submit"
-      variant={variant}
-      {...props}
-    >
-      {children ?? Icon}
-    </InputGroupButton>
-  );
-};
-
-export type PromptInputHoverCardProps = ComponentProps<typeof HoverCard>;
-
-export const PromptInputHoverCard = ({
-  openDelay = 0,
-  closeDelay = 0,
-  ...props
-}: PromptInputHoverCardProps) => (
-  <HoverCard closeDelay={closeDelay} openDelay={openDelay} {...props} />
-);
-
-export type PromptInputHoverCardContentProps = ComponentProps<
-  typeof HoverCardContent
->;
-
-export const PromptInputHoverCardContent = ({
-  align = "start",
-  ...props
-}: PromptInputHoverCardContentProps) => (
-  <HoverCardContent align={align} {...props} />
-);

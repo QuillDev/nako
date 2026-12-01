@@ -1,7 +1,7 @@
 import { ChevronLeftIcon, ChevronRightIcon, DownloadIcon, XIcon } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { Skeleton } from "@/components/ui/skeleton"
-import { DialogClose } from "@/components/ui/dialog"
+import { DialogClose } from "nakomponents"
 
 type View = { scale: number; x: number; y: number }
 type Point = { x: number; y: number }

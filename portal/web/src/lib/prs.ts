@@ -226,27 +226,6 @@ export function isStaleOrDraft(pr: PrItem): boolean {
   return false
 }
 
-export function shortStatus(pr: PrItem): string {
-  switch (pr.status) {
-    case "ready_to_merge":
-      return "Ready"
-    case "ci_failed":
-      return "CI failed"
-    case "changes_requested":
-      return "Changes"
-    case "conflict":
-      return "Conflict"
-    case "needs_your_review":
-      return "Review"
-    case "draft":
-      return "Draft"
-    case "merged":
-      return "Merged"
-    default:
-      return pr.checks.state === "pending" ? "Running" : "Waiting"
-  }
-}
-
 export function shortRepo(repo: string) {
   const slash = repo.indexOf("/")
   return slash >= 0 ? repo.slice(slash + 1) : repo

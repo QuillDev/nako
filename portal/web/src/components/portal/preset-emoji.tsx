@@ -1,8 +1,7 @@
 import { SmileIcon } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { Popover } from "radix-ui"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
+import { Button, Input } from "nakomponents"
 import emojiData from "emoji-picker-element-data/en/emojibase/data.json?url"
 
 const segmenter = new Intl.Segmenter()

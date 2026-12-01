@@ -2,42 +2,14 @@
  * Portal chat group tools: named, colored sets of portal chats in the sidebar.
  * Talks to the portal server's loopback HTTP API (`<portalDir>/local-url` + `local-token`).
  */
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import { z } from "zod";
+import { makePortalCaller, type PortalApiCall } from "./portal-api.ts";
 import { defineTool, type RegisteredTool } from "./registry.ts";
 
 const COLORS = ["blue", "green", "yellow", "orange", "red", "teal", "purple", "grey"] as const;
 const TASK_STATES = ["working", "needs_you", "waiting", "idle", "done"] as const;
 
-export type PortalApiCall = (method: string, path: string, body?: unknown) => Promise<unknown>;
-
-function makePortalCaller(portalDir: string): PortalApiCall {
-  return async (method, path, body) => {
-    const urlPath = join(portalDir, "local-url");
-    const tokenPath = join(portalDir, "local-token");
-    if (!existsSync(urlPath) || !existsSync(tokenPath)) {
-      throw new Error(`Portal loopback API isn't configured (${urlPath} missing)`);
-    }
-    const base = readFileSync(urlPath, "utf8").trim().replace(/\/$/, "");
-    const token = readFileSync(tokenPath, "utf8").trim();
-    const res = await fetch(`${base}${path}`, {
-      method,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-      },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
-    const text = await res.text();
-    if (!res.ok) throw new Error(`Portal API ${method} ${path} failed (${res.status}): ${text.slice(0, 300)}`);
-    return text ? (JSON.parse(text) as unknown) : { ok: true };
-  };
-}
-
-function q(value: string): string {
-  return encodeURIComponent(value);
-}
+export type { PortalApiCall } from "./portal-api.ts";
 
 function resolveSessions(sessions: string[] | undefined, current: string): string[] {
   const list = sessions && sessions.length > 0 ? sessions : current ? [current] : [];
@@ -61,7 +33,7 @@ export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall
       description: "Inspect a chat group's live progress: lead chat, child/worker thread states, summaries, and extracted artifacts.",
       deferred: true,
       parameters: z.object({ group: z.string().min(1) }),
-      execute: async ({ group }) => call("GET", `/groups/${q(group)}`),
+      execute: async ({ group }) => call("GET", `/groups/${encodeURIComponent(group)}`),
     }),
     defineTool({
       name: "group_create",
@@ -86,7 +58,7 @@ export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall
         lead_session: z.string().nullable().optional(),
         goal: z.string().optional(),
       }),
-      execute: async ({ group, ...body }) => call("POST", `/groups/${q(group)}`, body),
+      execute: async ({ group, ...body }) => call("POST", `/groups/${encodeURIComponent(group)}`, body),
     }),
     defineTool({
       name: "group_thread_update",
@@ -109,7 +81,7 @@ export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall
       execute: async ({ session, ...body }, ctx) => {
         const id = session || ctx.sessionId;
         if (!id) throw new Error("Say which chat (session id)");
-        return call("POST", `/sessions/${q(id)}/meta`, body);
+        return call("POST", `/sessions/${encodeURIComponent(id)}/meta`, body);
       },
     }),
     defineTool({
@@ -118,7 +90,7 @@ export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall
       deferred: true,
       parameters: z.object({ group: z.string().min(1) }),
       execute: async ({ group }) => ({
-        deleted: await call("POST", `/groups/${q(group)}/remove`, {}),
+        deleted: await call("POST", `/groups/${encodeURIComponent(group)}/remove`, {}),
         note: "its chats are kept, just ungrouped",
       }),
     }),
@@ -149,7 +121,7 @@ export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall
         }
         const added = [];
         for (const s of resolveSessions(args.sessions, ctx.sessionId)) {
-          added.push(await call("POST", `/sessions/${q(s)}/group`, { group: args.group }));
+          added.push(await call("POST", `/sessions/${encodeURIComponent(s)}/group`, { group: args.group }));
         }
         return { added };
       },
@@ -162,7 +134,7 @@ export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall
       execute: async (args, ctx) => {
         const removed = [];
         for (const s of resolveSessions(args.sessions, ctx.sessionId)) {
-          removed.push(await call("POST", `/sessions/${q(s)}/group`, { group: null }));
+          removed.push(await call("POST", `/sessions/${encodeURIComponent(s)}/group`, { group: null }));
         }
         return { removed };
       },

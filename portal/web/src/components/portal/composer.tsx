@@ -1,18 +1,15 @@
-import { PaperclipIcon, SquareIcon } from "lucide-react"
+import { CornerDownLeftIcon, Loader2Icon, PaperclipIcon, SquareIcon } from "lucide-react"
 import { memo, type ReactNode, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import {
   PromptInput,
   PromptInputAttachment,
   PromptInputAttachments,
-  PromptInputButton,
   PromptInputProvider,
-  PromptInputSubmit,
   PromptInputTextarea,
-  usePromptInputAttachments,
   usePromptInputController,
 } from "@/components/ai-elements/prompt-input"
-import { InputGroupAddon } from "@/components/ui/input-group"
+import { InputGroupAddon, InputGroupButton } from "@/components/ui/input-group"
 import { navigate, type Portal } from "@/hooks/use-portal"
 import { onComposerPrompt } from "@/lib/composer-prompt"
 import { burstHearts, saysThanks } from "@/lib/hearts"
@@ -26,16 +23,16 @@ import { ComposerCacheRate, type ModelSelection, useComposerModel } from "./mode
 const MAX_FILE = 25 * 1024 * 1024
 
 function AttachButton() {
-  const attachments = usePromptInputAttachments()
+  const { attachments } = usePromptInputController()
   return (
-    <PromptInputButton
+    <InputGroupButton
       aria-label="Attach files"
       className="rounded-full"
       onClick={() => attachments.openFileDialog()}
       size="icon-sm"
     >
       <PaperclipIcon className="size-4" />
-    </PromptInputButton>
+    </InputGroupButton>
   )
 }
 
@@ -262,7 +259,7 @@ function ComposerBody({ session, placeholder, running, inChat, attached, attache
         />
         <InputGroupAddon align="inline-end" className={`gap-1 self-end pb-1.5 ${TALL.end}`}>
           {running && !targeted && (
-            <PromptInputButton
+            <InputGroupButton
               aria-label="Stop"
               className="rounded-full"
               onClick={() => stop()}
@@ -271,9 +268,11 @@ function ComposerBody({ session, placeholder, running, inChat, attached, attache
               variant="outline"
             >
               <SquareIcon className="size-4" />
-            </PromptInputButton>
+            </InputGroupButton>
           )}
-          <PromptInputSubmit className="rounded-full" disabled={sending} status={sending ? "submitted" : undefined} />
+          <InputGroupButton aria-label="Submit" className="rounded-full" disabled={sending} size="icon-sm" type="submit" variant="default">
+            {sending ? <Loader2Icon className="size-4 animate-spin" /> : <CornerDownLeftIcon className="size-4" />}
+          </InputGroupButton>
         </InputGroupAddon>
       </PromptInput>
       {value && <ComposerCacheRate value={value} />}

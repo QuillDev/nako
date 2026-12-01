@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react"
 import { LaptopIcon, MessageSquareIcon, MonitorIcon, PlusIcon, ServerIcon, XIcon } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
+import { Button, Input } from "nakomponents"
 import { Skullet } from "@/components/ui/skeleton"
 import type { Portal } from "@/hooks/use-portal"
 import { navigate } from "@/hooks/use-portal"

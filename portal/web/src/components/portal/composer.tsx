@@ -28,9 +28,7 @@ function AttachButton() {
   return (
     <InputGroupButton
       aria-label="Attach files"
-      className="rounded-full"
       onClick={() => attachments.openFileDialog()}
-      size="icon-sm"
     >
       <PaperclipIcon className="size-4" />
     </InputGroupButton>
@@ -39,9 +37,9 @@ function AttachButton() {
 
 const carriesFiles = (e: DragEvent) => Boolean(e.dataTransfer?.types.includes("Files"))
 
-// Files dragged anywhere over the chat attach to this composer (PromptInput's globalDrop adds them);
-// this only shows where they'll go while the drag is over the window.
+// Files dropped anywhere over the chat go to this composer.
 function DropZone({ anchor }: { anchor: React.RefObject<HTMLDivElement | null> }) {
+  const { attachments: { add } } = usePromptInputController()
   const [target, setTarget] = useState<HTMLElement | null>(null)
   useEffect(() => {
     // dragenter/dragleave fire for every child crossed, so count them to know when the drag left the window.
@@ -61,17 +59,27 @@ function DropZone({ anchor }: { anchor: React.RefObject<HTMLDivElement | null> }
       depth = 0
       show(false)
     }
+    const over = (e: DragEvent) => { if (carriesFiles(e)) e.preventDefault() }
+    const drop = (e: DragEvent) => {
+      end()
+      if (carriesFiles(e) && e.dataTransfer) {
+        e.preventDefault()
+        add(e.dataTransfer.files)
+      }
+    }
+    document.addEventListener("dragover", over)
     document.addEventListener("dragenter", enter)
     document.addEventListener("dragleave", leave)
-    document.addEventListener("drop", end)
+    document.addEventListener("drop", drop)
     document.addEventListener("dragend", end)
     return () => {
       document.removeEventListener("dragenter", enter)
       document.removeEventListener("dragleave", leave)
-      document.removeEventListener("drop", end)
+      document.removeEventListener("dragover", over)
+      document.removeEventListener("drop", drop)
       document.removeEventListener("dragend", end)
     }
-  }, [anchor])
+  }, [anchor, add])
   if (!target) return null
   return createPortal(
     <div className="pointer-events-none absolute inset-0 z-40 grid place-items-center bg-background/85 p-3" data-drop-zone>
@@ -219,7 +227,6 @@ function ComposerBody({ session, placeholder, running, inChat, attached, attache
       </PromptInputAttachments>
       <PromptInput
         className={promptClass}
-        globalDrop
         maxFileSize={MAX_FILE}
         multiple
         onError={e => setError(e.message)}
@@ -262,16 +269,14 @@ function ComposerBody({ session, placeholder, running, inChat, attached, attache
           {running && !targeted && (
             <InputGroupButton
               aria-label="Stop"
-              className="rounded-full"
               onClick={() => stop()}
-              size="icon-sm"
               title="Stop"
               variant="outline"
             >
               <SquareIcon className="size-4" />
             </InputGroupButton>
           )}
-          <InputGroupButton aria-label="Submit" className="rounded-full" disabled={sending} size="icon-sm" type="submit" variant="default">
+          <InputGroupButton aria-label="Submit" disabled={sending} type="submit" variant="default">
             {sending ? <Loader2Icon className="size-4 animate-spin" /> : <CornerDownLeftIcon className="size-4" />}
           </InputGroupButton>
         </InputGroupAddon>

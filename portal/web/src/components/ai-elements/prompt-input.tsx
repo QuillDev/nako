@@ -209,37 +209,15 @@ export function PromptInputAttachments({
 export type PromptInputMessage = { text: string; files: AttachmentFile[] };
 export type PromptInputProps = Omit<HTMLAttributes<HTMLFormElement>, "onSubmit" | "onError"> & AttachmentLimits & {
   multiple?: boolean;
-  globalDrop?: boolean;
   onSubmit: (message: PromptInputMessage, event: FormEvent<HTMLFormElement>) => void | string | Promise<void | string>;
 };
 
-export const PromptInput = ({ className, accept, multiple, globalDrop, maxFiles, maxFileSize, onError, onSubmit, children, ...props }: PromptInputProps) => {
+export const PromptInput = ({ className, accept, multiple, maxFiles, maxFileSize, onError, onSubmit, children, ...props }: PromptInputProps) => {
   const { attachments: { files, add, remove, fileInputRef, configure }, textInput } = usePromptInputController();
-  const formRef = useRef<HTMLFormElement | null>(null);
   const submitting = useRef(false);
   // Configure the shared controller before any picker, paste, drop or external add can run.
   useLayoutEffect(() => configure({ accept, maxFiles, maxFileSize, onError }),
     [configure, accept, maxFiles, maxFileSize, onError]);
-
-  useEffect(() => {
-    const target = globalDrop ? document : formRef.current;
-    if (!target) return;
-    const dragover = (event: Event) => {
-      if ((event as DragEvent).dataTransfer?.types.includes("Files")) event.preventDefault();
-    };
-    const drop = (event: Event) => {
-      const transfer = (event as DragEvent).dataTransfer;
-      if (!transfer?.types.includes("Files")) return;
-      event.preventDefault();
-      if (transfer.files.length) add(transfer.files);
-    };
-    target.addEventListener("dragover", dragover);
-    target.addEventListener("drop", drop);
-    return () => {
-      target.removeEventListener("dragover", dragover);
-      target.removeEventListener("drop", drop);
-    };
-  }, [add, globalDrop]);
 
   const handleChange: ChangeEventHandler<HTMLInputElement> = event => {
     if (event.currentTarget.files) add(event.currentTarget.files);
@@ -276,7 +254,7 @@ export const PromptInput = ({ className, accept, multiple, globalDrop, maxFiles,
     <>
       <input accept={accept} aria-label="Upload files" className="hidden" multiple={multiple}
         onChange={handleChange} ref={fileInputRef} title="Upload files" type="file" />
-      <form className={cn("w-full", className)} onSubmit={handleSubmit} ref={formRef} {...props}>
+      <form className={cn("w-full", className)} onSubmit={handleSubmit} {...props}>
         <InputGroup className="overflow-hidden">{children}</InputGroup>
       </form>
     </>

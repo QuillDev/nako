@@ -108,130 +108,63 @@ const SearchHitRowSchema = z.object({
   timestamp: z.coerce.number(),
 });
 
-function pad2(n: number): string {
-  return String(n).padStart(2, "0");
+export function generateSessionId(now = new Date()): string {
+  return `${now.toISOString().replace(/[-:]/g, "").replace("T", "_").slice(0, 15)}_${randomBytes(4).toString("hex")}`;
 }
 
-export function generateSessionId(now = new Date()): string {
-  const stamp = [
-    now.getUTCFullYear(),
-    pad2(now.getUTCMonth() + 1),
-    pad2(now.getUTCDate()),
-    "_",
-    pad2(now.getUTCHours()),
-    pad2(now.getUTCMinutes()),
-    pad2(now.getUTCSeconds()),
-  ].join("");
-  return `${stamp}_${randomBytes(4).toString("hex")}`;
+function baseMessageRow(sessionId: string, role: string, ts: number) {
+  return {
+    session_id: sessionId, role, content: null as string | null, tool_call_id: null as string | null,
+    tool_calls: null as string | null, tool_name: null as string | null, timestamp: ts,
+    token_count: null as number | null, finish_reason: null as string | null, reasoning: null as string | null,
+    reasoning_signature: null as string | null, prompt_images: null as string | null, display_kind: null as string | null,
+    sender_type: null as string | null, sender_id: null as string | null, compacted: 0, active: 1, observed: 0,
+  };
 }
 
 export class SessionStore {
   readonly #appDb: AppDatabase;
-
-  constructor(appDb: AppDatabase) {
-    this.#appDb = appDb;
-  }
-
-  get db() {
-    return this.#appDb.db;
-  }
-
-  get kind() {
-    return this.#appDb.kind;
-  }
+  constructor(appDb: AppDatabase) { this.#appDb = appDb; }
+  get db() { return this.#appDb.db; }
+  get kind() { return this.#appDb.kind; }
 
   async createSession(input: CreateSessionInput): Promise<SessionRow> {
     const now = Date.now() / 1000;
     const row: SessionRow = {
-      id: input.id ?? generateSessionId(),
-      source: input.source,
-      user_id: input.userId ?? null,
-      chat_id: input.chatId ?? null,
-      chat_type: input.chatType ?? "dm",
-      thread_id: null,
-      display_name: input.displayName ?? null,
-      model: input.model ?? null,
-      provider: input.provider ?? null,
-      system_prompt: null,
-      parent_session_id: null,
-      started_at: now,
-      ended_at: null,
-      end_reason: null,
-      message_count: 0,
-      tool_call_count: 0,
-      input_tokens: 0,
-      output_tokens: 0,
-      cache_read_tokens: 0,
-      cache_write_tokens: 0,
-      reasoning_tokens: 0,
-      cwd: input.cwd ?? null,
-      title: input.title ?? null,
-      last_activity_at: now,
-      last_activity_description: null,
-      git_branch: null,
-      profile_name: input.profileName ?? "default",
-      archived: input.archived ? 1 : 0,
-      auto_archived: 0,
-      pinned: 0,
-      hidden: 0,
+      id: input.id ?? generateSessionId(), source: input.source, user_id: input.userId ?? null,
+      chat_id: input.chatId ?? null, chat_type: input.chatType ?? "dm", thread_id: null,
+      display_name: input.displayName ?? null, model: input.model ?? null, provider: input.provider ?? null,
+      system_prompt: null, parent_session_id: null, started_at: now, ended_at: null, end_reason: null,
+      message_count: 0, tool_call_count: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0,
+      cache_write_tokens: 0, reasoning_tokens: 0, cwd: input.cwd ?? null, title: input.title ?? null,
+      last_activity_at: now, last_activity_description: null, git_branch: null,
+      profile_name: input.profileName ?? "default", archived: input.archived ? 1 : 0,
+      auto_archived: 0, pinned: 0, hidden: 0,
     };
     await this.#appDb.db.insertInto("sessions").values(row).execute();
     return row;
   }
 
   async getSession(id: string): Promise<SessionRow | null> {
-    const row = await this.#appDb.db
-      .selectFrom("sessions")
-      .selectAll()
-      .where("id", "=", id)
-      .executeTakeFirst();
+    const row = await this.#appDb.db.selectFrom("sessions").selectAll().where("id", "=", id).executeTakeFirst();
     return row ? SessionRowSchema.parse(row) : null;
   }
 
-  async findByChatId(source: string, chatId: string): Promise<SessionRow | null> {
-    const row = await this.#appDb.db
-      .selectFrom("sessions")
-      .selectAll()
-      .where("source", "=", source)
-      .where("chat_id", "=", chatId)
-      .where("ended_at", "is", null)
-      .orderBy("started_at", "desc")
-      .executeTakeFirst();
+  async findByChatId(source: string, chatId: string, profileName?: string): Promise<SessionRow | null> {
+    let q = this.#appDb.db.selectFrom("sessions").selectAll()
+      .where("source", "=", source).where("chat_id", "=", chatId).where("ended_at", "is", null);
+    if (profileName) q = q.where("profile_name", "=", profileName);
+    const row = await q.orderBy("started_at", "desc").executeTakeFirst();
     return row ? SessionRowSchema.parse(row) : null;
   }
 
-  async listSessions(options?: {
-    source?: string;
-    archived?: boolean;
-    includeArchived?: boolean;
-    profileName?: string;
-    limit?: number;
-  }): Promise<SessionRow[]> {
-    let q = this.#appDb.db
-      .selectFrom("sessions")
-      .selectAll()
-      .where("ended_at", "is", null)
-      .where("hidden", "=", 0);
-
-    if (options?.source) {
-      q = q.where("source", "=", options.source);
-    }
-    if (options?.profileName) {
-      q = q.where("profile_name", "=", options.profileName);
-    }
-    if (options?.archived === true) {
-      q = q.where("archived", "=", 1);
-    } else if (!options?.includeArchived) {
-      q = q.where("archived", "=", 0);
-    }
-
-    const rows = await q
-      .orderBy("pinned", "desc")
-      .orderBy("last_activity_at", "desc")
-      .orderBy("started_at", "desc")
-      .limit(options?.limit ?? 200)
-      .execute();
-
+  async listSessions(options?: { source?: string; archived?: boolean; includeArchived?: boolean; profileName?: string; limit?: number }): Promise<SessionRow[]> {
+    let q = this.#appDb.db.selectFrom("sessions").selectAll().where("ended_at", "is", null).where("hidden", "=", 0);
+    if (options?.source) q = q.where("source", "=", options.source);
+    if (options?.profileName) q = q.where("profile_name", "=", options.profileName);
+    if (options?.archived === true) q = q.where("archived", "=", 1);
+    else if (!options?.includeArchived) q = q.where("archived", "=", 0);
+    const rows = await q.orderBy("pinned", "desc").orderBy("last_activity_at", "desc").orderBy("started_at", "desc").limit(options?.limit ?? 200).execute();
     return rows.map((r) => SessionRowSchema.parse(r));
   }
 
@@ -281,17 +214,7 @@ export class SessionStore {
     const commands = await this.#shellCommandsFor(pending);
     const errors = pending.map((item) => {
       const cmd = item.callId ? commands.get(item.callId) : undefined;
-      const detail = cmd ? `$ ${cmd}\n${item.detail}` : item.detail;
-      return {
-        id: item.id,
-        session: item.session,
-        title: item.title,
-        source: item.source,
-        at: item.at,
-        tool: item.tool,
-        kind: item.kind,
-        detail: detail.slice(0, 1200),
-      };
+      return { id: item.id, session: item.session, title: item.title, source: item.source, at: item.at, tool: item.tool, kind: item.kind, detail: (cmd ? `$ ${cmd}\n${item.detail}` : item.detail).slice(0, 1200) };
     });
     return { errors, before: nextBefore };
   }
@@ -307,12 +230,8 @@ export class SessionStore {
     }
     const out = new Map<string, string>();
     if (needed.size === 0) return out;
-    const callers = await this.db.selectFrom("messages")
-      .select(["tool_calls"])
-      .where("session_id", "in", [...sessions])
-      .where("role", "=", "assistant")
-      .where("tool_calls", "is not", null)
-      .execute();
+    const callers = await this.db.selectFrom("messages").select(["tool_calls"])
+      .where("session_id", "in", [...sessions]).where("role", "=", "assistant").where("tool_calls", "is not", null).execute();
     for (const caller of callers) {
       for (const call of storedToolCalls(caller.tool_calls)) {
         if (!needed.has(call.id)) continue;
@@ -325,101 +244,48 @@ export class SessionStore {
     return out;
   }
 
-  async setTitle(id: string, title: string): Promise<void> {
-    await this.#appDb.db.updateTable("sessions").set({ title }).where("id", "=", id).execute();
+  async #updateSession(id: string, patch: Partial<Pick<SessionRow, "title" | "archived" | "pinned" | "model" | "provider">>): Promise<void> {
+    await this.#appDb.db.updateTable("sessions").set(patch).where("id", "=", id).execute();
   }
 
-  async setArchived(id: string, archived: boolean): Promise<void> {
-    await this.#appDb.db
-      .updateTable("sessions")
-      .set({ archived: archived ? 1 : 0 })
-      .where("id", "=", id)
-      .execute();
-  }
-
-  async setPinned(id: string, pinned: boolean): Promise<void> {
-    await this.#appDb.db
-      .updateTable("sessions")
-      .set({ pinned: pinned ? 1 : 0 })
-      .where("id", "=", id)
-      .execute();
-  }
-
-  async setSessionModel(id: string, model: string | null, provider: string | null): Promise<void> {
-    await this.#appDb.db
-      .updateTable("sessions")
-      .set({ model, provider })
-      .where("id", "=", id)
-      .execute();
-  }
+  setTitle(id: string, title: string): Promise<void> { return this.#updateSession(id, { title }); }
+  setArchived(id: string, archived: boolean): Promise<void> { return this.#updateSession(id, { archived: archived ? 1 : 0 }); }
+  setPinned(id: string, pinned: boolean): Promise<void> { return this.#updateSession(id, { pinned: pinned ? 1 : 0 }); }
+  setSessionModel(id: string, model: string | null, provider: string | null): Promise<void> { return this.#updateSession(id, { model, provider }); }
 
   async appendMessage(input: AppendMessageInput): Promise<MessageRow> {
     const ts = input.timestamp ?? Date.now() / 1000;
     const isToolCall = input.role === "tool";
-
-    const inserted = await tally("db write", () => this.#appDb.db.transaction().execute(async (trx) => {
-      const row = await trx
-        .insertInto("messages")
-        .values({
-          session_id: input.sessionId,
-          role: input.role,
-          content: input.content ?? null,
-          tool_call_id: input.toolCallId ?? null,
-          tool_calls: input.toolCalls ?? null,
-          tool_name: input.toolName ?? null,
-          timestamp: ts,
-          token_count: input.tokenCount ?? null,
-          finish_reason: input.finishReason ?? null,
-          reasoning: input.reasoning ?? null,
-          reasoning_signature: input.reasoningSignature ?? null,
-          prompt_images: input.promptImages ?? null,
-          display_kind: input.displayKind ?? null,
-          sender_type: input.sender?.type ?? null,
-          sender_id: input.sender?.id ?? null,
-          compacted: 0,
-          active: input.active === false ? 0 : 1,
-          observed: 0,
-        })
-        .returningAll()
-        .executeTakeFirstOrThrow();
-
-      await trx
-        .updateTable("sessions")
-        .set({
-          message_count: sql`message_count + 1`,
-          tool_call_count: isToolCall ? sql`tool_call_count + 1` : sql`tool_call_count`,
-          last_activity_at: ts,
-        })
-        .where("id", "=", input.sessionId)
-        .execute();
-
+    return tally("db write", () => this.#appDb.db.transaction().execute(async (trx) => {
+      const row = await trx.insertInto("messages").values({
+        ...baseMessageRow(input.sessionId, input.role, ts),
+        content: input.content ?? null, tool_call_id: input.toolCallId ?? null, tool_calls: input.toolCalls ?? null,
+        tool_name: input.toolName ?? null, token_count: input.tokenCount ?? null, finish_reason: input.finishReason ?? null,
+        reasoning: input.reasoning ?? null, reasoning_signature: input.reasoningSignature ?? null,
+        prompt_images: input.promptImages ?? null, display_kind: input.displayKind ?? null,
+        sender_type: input.sender?.type ?? null, sender_id: input.sender?.id ?? null, active: input.active === false ? 0 : 1,
+      }).returningAll().executeTakeFirstOrThrow();
+      await trx.updateTable("sessions").set({
+        message_count: sql`message_count + 1`,
+        tool_call_count: isToolCall ? sql`tool_call_count + 1` : sql`tool_call_count`,
+        last_activity_at: ts,
+      }).where("id", "=", input.sessionId).execute();
       return MessageRowSchema.parse(row);
     }));
-
-    return inserted;
   }
 
   async snapshotMessageImages(id: number, images: string): Promise<string> {
-    await this.db.updateTable("messages").set({ prompt_images: images })
-      .where("id", "=", id).where("prompt_images", "is", null).execute();
+    await this.db.updateTable("messages").set({ prompt_images: images }).where("id", "=", id).where("prompt_images", "is", null).execute();
     const row = await this.db.selectFrom("messages").select("prompt_images").where("id", "=", id).executeTakeFirstOrThrow();
     return row.prompt_images ?? "[]";
   }
 
   async getMessages(sessionId: string, options?: { activeOnly?: boolean; limit?: number }): Promise<MessageRow[]> {
-    let q = this.#appDb.db
-      .selectFrom("messages")
-      .selectAll()
-      .where("session_id", "=", sessionId);
-    if (options?.activeOnly) {
-      q = q.where("active", "=", 1);
-    }
+    let q = this.#appDb.db.selectFrom("messages").selectAll().where("session_id", "=", sessionId);
+    if (options?.activeOnly) q = q.where("active", "=", 1);
     q = q.orderBy("id", "asc");
-    if (options?.limit) {
-      q = q.limit(options.limit);
-    }
-    const rows = await q.execute();
-    return rows.map((r) => MessageRowSchema.parse(r));
+    if (options?.limit) q = q.limit(options.limit);
+    return (await q.execute()).map((r) => MessageRowSchema.parse(r));
   }
 
   async markMessagesCompacted(sessionId: string, upToMessageId: number, summaryContent: string, preserveUser?: number, foldedSummaries: number[] = []): Promise<void> {
@@ -432,25 +298,11 @@ export class SessionStore {
           : eb("id", "<=", upToMessageId));
       if (preserveUser !== undefined) update = update.where("id", "!=", preserveUser);
       await update.execute();
-
-      await trx
-        .insertInto("messages")
-        .values({
-          session_id: sessionId,
-          role: "system",
-          content: `[Compacted conversation summary]\n${summaryContent}`,
-          tool_call_id: null,
-          tool_calls: null,
-          tool_name: null,
-          timestamp: ts,
-          token_count: null,
-          finish_reason: "compaction",
-          reasoning: null,
-          compacted: 0,
-          active: 1,
-          observed: 0,
-        })
-        .execute();
+      await trx.insertInto("messages").values({
+        ...baseMessageRow(sessionId, "system", ts),
+        content: `[Compacted conversation summary]\n${summaryContent}`,
+        finish_reason: "compaction",
+      }).execute();
     });
   }
 
@@ -539,11 +391,7 @@ export class SessionStore {
   }
 
   async getUsageSummary(): Promise<SessionUsageRow[]> {
-    const rows = await this.#appDb.db
-      .selectFrom("session_model_usage")
-      .selectAll()
-      .orderBy("last_seen", "desc")
-      .execute();
+    const rows = await this.#appDb.db.selectFrom("session_model_usage").selectAll().orderBy("last_seen", "desc").execute();
     return rows.map((r) => SessionUsageRowSchema.parse(r));
   }
 
@@ -551,56 +399,19 @@ export class SessionStore {
     const trimmed = query.trim();
     if (!trimmed) return [];
     const limit = Math.min(Math.max(options?.limit ?? 20, 1), 100);
-    const includeArchived = options?.includeArchived ?? true;
-
-    let rows: z.infer<typeof SearchHitRowSchema>[];
-    if (this.#appDb.kind === "sqlite") {
-      // Escape FTS5 special operators by wrapping tokens in quotes.
-      const ftsQuery = trimmed
-        .split(/\s+/)
-        .filter(Boolean)
-        .map((t) => `"${t.replaceAll('"', '""')}"`)
-        .join(" ");
-      rows = await queryRows(
-        this.#appDb.db,
-        sql`
-          SELECT m.session_id, s.title, s.source, s.archived, m.role, m.content, m.timestamp
-          FROM messages_fts f
-          JOIN messages m ON m.id = f.rowid
-          JOIN sessions s ON s.id = m.session_id
-          WHERE messages_fts MATCH ${ftsQuery}
-            AND s.hidden = 0
-            AND (${includeArchived ? 1 : 0} = 1 OR s.archived = 0)
-          ORDER BY m.timestamp DESC
-          LIMIT ${limit}
-        `,
-        SearchHitRowSchema,
-      );
-    } else {
-      rows = await queryRows(
-        this.#appDb.db,
-        sql`
-          SELECT m.session_id, s.title, s.source, s.archived, m.role, m.content, m.timestamp
-          FROM messages m
-          JOIN sessions s ON s.id = m.session_id
-          WHERE to_tsvector('english', COALESCE(m.content, '')) @@ websearch_to_tsquery('english', ${trimmed})
-            AND s.hidden = 0
-            AND (${includeArchived ? 1 : 0} = 1 OR s.archived = 0)
-          ORDER BY m.timestamp DESC
-          LIMIT ${limit}
-        `,
-        SearchHitRowSchema,
-      );
-    }
-
+    const archivedFlag = options?.includeArchived ?? true ? 1 : 0;
+    const ftsQuery = trimmed.split(/\s+/).filter(Boolean).map((t) => `"${t.replaceAll('"', '""')}"`).join(" ");
+    const sourceSql = this.#appDb.kind === "sqlite"
+      ? sql`FROM messages_fts f JOIN messages m ON m.id = f.rowid JOIN sessions s ON s.id = m.session_id WHERE messages_fts MATCH ${ftsQuery}`
+      : sql`FROM messages m JOIN sessions s ON s.id = m.session_id WHERE to_tsvector('english', COALESCE(m.content, '')) @@ websearch_to_tsquery('english', ${trimmed})`;
+    const rows = await queryRows(
+      this.#appDb.db,
+      sql`SELECT m.session_id, s.title, s.source, s.archived, m.role, m.content, m.timestamp ${sourceSql} AND s.hidden = 0 AND (${archivedFlag} = 1 OR s.archived = 0) ORDER BY m.timestamp DESC LIMIT ${limit}`,
+      SearchHitRowSchema,
+    );
     return rows.map((r) => ({
-      sessionId: r.session_id,
-      title: r.title,
-      source: r.source,
-      archived: r.archived !== 0,
-      role: r.role,
-      snippet: (r.content ?? "").slice(0, 280),
-      timestamp: r.timestamp,
+      sessionId: r.session_id, title: r.title, source: r.source, archived: r.archived !== 0,
+      role: r.role, snippet: (r.content ?? "").slice(0, 280), timestamp: r.timestamp,
     }));
   }
 
@@ -660,15 +471,11 @@ export class SessionStore {
   }
 
   async getKv(key: string): Promise<string | null> {
-    const row = await this.#appDb.db
-      .selectFrom("kv")
-      .select("value")
-      .where("key", "=", key)
-      .executeTakeFirst();
+    const row = await this.#appDb.db.selectFrom("kv").select("value").where("key", "=", key).executeTakeFirst();
     return row ? row.value : null;
   }
 
-  async kvWithPrefix(prefix: string): Promise<Array<{ key: string; value: string }>> {
+  kvWithPrefix(prefix: string): Promise<Array<{ key: string; value: string }>> {
     return this.#appDb.db.selectFrom("kv").select(["key", "value"]).where("key", "like", `${prefix}%`).execute();
   }
 
@@ -677,10 +484,6 @@ export class SessionStore {
   }
 
   async setKv(key: string, value: string): Promise<void> {
-    await this.#appDb.db
-      .insertInto("kv")
-      .values({ key, value })
-      .onConflict((oc) => oc.column("key").doUpdateSet({ value }))
-      .execute();
+    await this.#appDb.db.insertInto("kv").values({ key, value }).onConflict((oc) => oc.column("key").doUpdateSet({ value })).execute();
   }
 }

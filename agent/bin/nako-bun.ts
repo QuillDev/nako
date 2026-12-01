@@ -115,6 +115,14 @@ async function readSecretValue(): Promise<string> {
   });
 }
 
+function positiveInt(value: string | undefined, fallback: string): number {
+  return z.coerce.number().int().positive().parse(value ?? fallback);
+}
+
+function readonlyScheduler(profileHome: string): CronScheduler {
+  return new CronScheduler({ profileHome, run: () => Promise.resolve({ text: "", ok: true }) });
+}
+
 function envList(value: string | undefined): string[] {
   return (value ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 }
@@ -123,11 +131,6 @@ function ensureApiToken(root: string): string {
   const path = join(root, "api-token");
   if (!existsSync(path)) writeFileSync(path, `${randomBytes(24).toString("base64url")}\n`, { mode: 0o600 });
   return readFileSync(path, "utf8").trim();
-}
-
-function forceStop(runtime: NakoRuntime): void {
-  console.log("shutdown: stopping running tools now");
-  runtime.forceDrain();
 }
 
 /** Sends a message to a platform's chat, as the send_message tool asks. */
@@ -409,7 +412,11 @@ async function serve(argv: string[]): Promise<void> {
   const drainMs = z.coerce.number().int().min(0).parse(env.NAKO_DRAIN_TIMEOUT_S ?? "1800") * 1000;
   let stopping = false;
   shutdown = async (code: number) => {
-    if (stopping) return forceStop(runtime);
+    if (stopping) {
+      console.log("shutdown: stopping running tools now");
+      runtime.forceDrain();
+      return;
+    }
     stopping = true;
     if (portal && !handover.retired) portal.queueRelease(nextServiceRelease());
     for (const scheduler of schedulers.values()) scheduler.stop();
@@ -466,7 +473,7 @@ async function sessionsCommand(argv: string[]): Promise<void> {
         source: values.source,
         archived: values.archived ? true : undefined,
         profileName: runtime.profile,
-        limit: z.coerce.number().int().positive().parse(values.limit ?? "50"),
+        limit: positiveInt(values.limit, "50"),
       });
       printTable([
         ["ID", "SOURCE", "LAST ACTIVE", "MSGS", "TITLE"],
@@ -477,7 +484,7 @@ async function sessionsCommand(argv: string[]): Promise<void> {
     if (sub === "search") {
       const query = positionals.join(" ");
       if (!query) fail("sessions search <query>");
-      const hits = await store.searchMessages(query, { limit: z.coerce.number().int().positive().parse(values.limit ?? "20") });
+      const hits = await store.searchMessages(query, { limit: positiveInt(values.limit, "20") });
       for (const hit of hits) {
         console.log(`${hit.sessionId}  ${when(hit.timestamp)}  ${hit.title ?? ""}\n  ${hit.role}: ${hit.snippet.replace(/\s+/g, " ")}`);
       }
@@ -596,9 +603,9 @@ async function traceCommand(argv: string[]): Promise<void> {
       if (turns.length === 0) return console.log("no traced turns in that window");
       return printTraceReport(buildTraceReport(turns, await store.traceSpans(turns.map((t) => t.id))), days);
     }
-    if (sub === "calls") return printCalls(await selectCalls(store, values), { group: Boolean(values.group), json: Boolean(values.json), limit: z.coerce.number().int().positive().parse(values.limit ?? "40") });
+    if (sub === "calls") return printCalls(await selectCalls(store, values), { group: Boolean(values.group), json: Boolean(values.json), limit: positiveInt(values.limit, "40") });
     if (sub === "show") {
-      const turnId = z.coerce.number().int().positive().parse(id);
+      const turnId = positiveInt(id, "");
       const turn = (await store.db.selectFrom("turn_traces").selectAll().where("id", "=", turnId).executeTakeFirst()) ?? fail(`No traced turn ${turnId}`);
       console.log(`turn ${turn.id}  ${when(Number(turn.started_at))}  ${turn.session_id}  ${ms(Number(turn.duration_ms))}  ${turn.status ?? turn.outcome}  ${turn.provider ?? ""}/${turn.model ?? ""}`);
       console.log(`  ${turn.rounds} rounds, ${turn.history_messages} history messages, ${turn.input_tokens} in / ${turn.output_tokens} out tokens, ${turn.cache_read_tokens} cache read, loop lag max ${ms(Number(turn.max_loop_lag_ms))}${turn.error ? `\n  error: ${turn.error}` : ""}`);
@@ -607,7 +614,7 @@ async function traceCommand(argv: string[]): Promise<void> {
       ]));
       return;
     }
-    const limit = z.coerce.number().int().positive().parse(values.limit ?? (sub === "summary" ? "200" : "20"));
+    const limit = positiveInt(values.limit, sub === "summary" ? "200" : "20");
     const turns = await store.listTraces({ sessionId: values.session, limit });
     if (turns.length === 0) {
       console.log("no traced turns yet");
@@ -711,7 +718,7 @@ async function statusCommand(): Promise<void> {
       const home = runtime.profileHome(profile);
       const sessions = await runtime.store.listSessions({ profileName: profile, includeArchived: true, limit: 100_000 });
       const env = loadProfileEnv(home);
-      const jobs = new CronScheduler({ profileHome: home, run: () => Promise.resolve({ text: "", ok: true }) }).listJobs();
+      const jobs = readonlyScheduler(home).listJobs();
       const chats = [env.DISCORD_BOT_TOKEN ? "discord" : null, env.SLACK_BOT_TOKEN && env.SLACK_APP_TOKEN ? "slack" : null].filter(Boolean);
       console.log(
         `profile   ${profile}: ${sessions.length} open sessions, ${runtime.vault(profile).list().length} secrets, ` +
@@ -762,8 +769,7 @@ async function cronCommand(argv: string[]): Promise<void> {
   const profile = validateProfileName(values.profile ?? "default");
   const home = getProfileHome(profile, root);
   if (sub === "list") {
-    const scheduler = new CronScheduler({ profileHome: home, run: () => Promise.resolve({ text: "", ok: true }) });
-    for (const job of scheduler.listJobs()) {
+    for (const job of readonlyScheduler(home).listJobs()) {
       const state = job.enabled === false || job.state === "paused" ? "paused" : (job.state ?? "on");
       const sched = job.schedule.kind === "cron" ? job.schedule.expr : job.schedule.kind === "interval" ? `every ${job.schedule.minutes}m` : job.schedule.run_at;
       console.log(`${job.id}  ${state.padEnd(9)} ${sched.padEnd(22)} ${job.name ?? ""}`);
@@ -773,8 +779,7 @@ async function cronCommand(argv: string[]): Promise<void> {
   const target = positionals[0];
   if (!target) fail(`cron ${sub} <id-or-name>`);
   if (sub === "pause" || sub === "resume") {
-    const scheduler = new CronScheduler({ profileHome: home, run: () => Promise.resolve({ text: "", ok: true }) });
-    const updated = scheduler.setJobEnabled(target, sub === "resume");
+    const updated = readonlyScheduler(home).setJobEnabled(target, sub === "resume");
     console.log(`${updated.id} (${updated.name ?? ""}) -> ${updated.state}`);
     return;
   }
@@ -792,53 +797,37 @@ async function cronCommand(argv: string[]): Promise<void> {
   fail(`Unknown cron command "${sub}"`);
 }
 
+async function runHandoff(): Promise<void> {
+  console.log(await handoffCommand(getRootHome(), resolve(import.meta.dir, ".."), true));
+}
+
 /** Runs a command; `serve` keeps running and returns null. */
 export async function main(argv: string[]): Promise<number | null> {
   const [cmd = "--help", ...rest] = argv;
+  const handlers: Record<string, () => Promise<number | null | void> | number | null | void> = {
+    "--help": () => { console.log(HELP); },
+    "-h": () => { console.log(HELP); },
+    help: () => { console.log(HELP); },
+    serve: async () => {
+      if (process.env.NAKO_GATEWAY_LAUNCHER === "1") { await runHandoff(); return 0; }
+      await serve(rest);
+      return null;
+    },
+    handoff: runHandoff,
+    migrate: () => migrateCommand(rest),
+    cron: () => cronCommand(rest),
+    sessions: () => sessionsCommand(rest),
+    secret: () => secretCommand(rest),
+    profile: () => profileCommand(rest),
+    status: () => statusCommand(),
+    trace: () => traceCommand(rest),
+    auth: () => authCommand(),
+  };
   try {
-    switch (cmd) {
-      case "--help":
-      case "-h":
-      case "help":
-        console.log(HELP);
-        return 0;
-      case "serve":
-        if (process.env.NAKO_GATEWAY_LAUNCHER === "1") {
-          console.log(await handoffCommand(getRootHome(), resolve(import.meta.dir, ".."), true));
-          return 0;
-        }
-        await serve(rest);
-        return null;
-      case "handoff":
-        console.log(await handoffCommand(getRootHome(), resolve(import.meta.dir, ".."), true));
-        return 0;
-      case "migrate":
-        await migrateCommand(rest);
-        return 0;
-      case "cron":
-        await cronCommand(rest);
-        return 0;
-      case "sessions":
-        await sessionsCommand(rest);
-        return 0;
-      case "secret":
-        await secretCommand(rest);
-        return 0;
-      case "profile":
-        profileCommand(rest);
-        return 0;
-      case "status":
-        await statusCommand();
-        return 0;
-      case "trace":
-        await traceCommand(rest);
-        return 0;
-      case "auth":
-        authCommand();
-        return 0;
-      default:
-        fail(`Unknown command "${cmd}"\n\n${HELP}`);
-    }
+    const handler = handlers[cmd];
+    if (!handler) fail(`Unknown command "${cmd}"\n\n${HELP}`);
+    const code = await handler();
+    return code === undefined ? 0 : code;
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     return 1;

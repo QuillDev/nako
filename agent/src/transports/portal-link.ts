@@ -631,6 +631,8 @@ export class PortalLink {
       if (!rt.facade.signIns) throw new ValueError("Provider sign-in is unavailable");
       return rt.facade.signIns;
     };
+    const call = <A extends unknown[], R>(fn: ((...a: A) => R) | undefined, what: string, ...args: A) =>
+      refusing(() => need(fn, what).apply(rt.facade, args));
     return {
       sign_off: () => null,
       sign_off_models: () => [],
@@ -653,49 +655,41 @@ export class PortalLink {
         refusing(() => { rt.vault().put(String(name), String(value ?? ""), { note: note ?? undefined, origin: "you" }); }),
       remove_secret: (name: string) => refusing(() => rt.vault().remove(String(name))),
       providers: () => rt.facade.providers(rt.profile),
-      set_provider_key: (slug: string, value: string) =>
-        refusing(() => need(rt.facade.setProviderKey, "Saving provider keys").call(rt.facade, rt.profile, String(slug), String(value ?? ""))),
-      remove_provider_key: (slug: string) =>
-        refusing(() => need(rt.facade.removeProviderKey, "Removing provider keys").call(rt.facade, rt.profile, String(slug))),
+      set_provider_key: (slug: string, value: string) => call(rt.facade.setProviderKey, "Saving provider keys", rt.profile, String(slug), String(value ?? "")),
+      remove_provider_key: (slug: string) => call(rt.facade.removeProviderKey, "Removing provider keys", rt.profile, String(slug)),
       start_provider_signin: (slug: string) => refusing(async () => {
         if (slug !== "openai-codex") throw new ValueError("Open the provider's account panel to sign in");
         const prompt = await signIns().start(rt.profileHome(rt.profile), slug);
         if (prompt.mode !== "code") throw new ValueError("This provider requires an account sign-in");
-        return { session_id: prompt.attempt, verification_url: prompt.verification_url, user_code: prompt.user_code,
-          poll_interval: prompt.poll_interval, expires_in: 900 };
+        return { session_id: prompt.attempt, verification_url: prompt.verification_url, user_code: prompt.user_code, poll_interval: prompt.poll_interval, expires_in: 900 };
       }),
       provider_signin: (slug: string, attempt: string) => refusing(() => {
         const state = signIns().poll(rt.profileHome(rt.profile), slug, attempt);
         return { status: state.status === "done" ? "approved" : state.status, error: state.status === "error" ? state.error : null };
       }),
       start_account_signin: (slug: string) => refusing(() => signIns().start(rt.profileHome(rt.profile), slug)),
-      finish_account_signin: (slug: string, attempt: string, code: string) =>
-        refusing(() => signIns().finish(rt.profileHome(rt.profile), slug, attempt, String(code ?? ""))),
+      finish_account_signin: (slug: string, attempt: string, code: string) => refusing(() => signIns().finish(rt.profileHome(rt.profile), slug, attempt, String(code ?? ""))),
       account_signin: (slug: string, attempt: string) => refusing(() => signIns().poll(rt.profileHome(rt.profile), slug, attempt)),
       cancel_account_signin: (slug: string, attempt: string) => refusing(() => signIns().cancel(rt.profileHome(rt.profile), slug, attempt)),
       remove_account: unsupported("Removing accounts"),
       mcp_servers: () => rt.facade.mcpServers(rt.profile),
       mcp_catalog: () => [],
       mcp_install: unsupported("Installing MCP servers"),
-      mcp_add: (body: unknown) => refusing(() => need(rt.facade.mcpAdd, "Adding MCP servers").call(rt.facade, rt.profile, body)),
-      mcp_set_enabled: (name: string, enabled: boolean) =>
-        refusing(() => need(rt.facade.mcpSetEnabled, "Turning MCP servers on and off").call(rt.facade, rt.profile, String(name), Boolean(enabled))),
-      mcp_remove: (name: string) => refusing(() => need(rt.facade.mcpRemove, "Removing MCP servers").call(rt.facade, rt.profile, String(name))),
-      mcp_test: (name: string) => refusing(() => need(rt.facade.mcpTest, "Testing MCP servers").call(rt.facade, rt.profile, String(name))),
-      mcp_set_tools: (name: string, tools: string[], on: string[]) =>
-        refusing(() => need(rt.facade.mcpSetTools, "Choosing MCP tools").call(
-          rt.facade, rt.profile, String(name), Array.isArray(tools) ? tools.map(String) : [], Array.isArray(on) ? on.map(String) : [],
-        )),
-      mcp_start_signin: (name: string, redirectUri: string) =>
-        refusing(() => need(rt.facade.mcpStartSignin, "MCP sign-in").call(rt.facade, rt.profile, String(name), String(redirectUri))),
-      mcp_signin: (flow: string) => refusing(() => need(rt.facade.mcpSignin, "MCP sign-in").call(rt.facade, String(flow))),
-      mcp_cancel_signin: (flow: string) => refusing(() => { need(rt.facade.mcpCancelSignin, "MCP sign-in").call(rt.facade, String(flow)); }),
+      mcp_add: (body: unknown) => call(rt.facade.mcpAdd, "Adding MCP servers", rt.profile, body),
+      mcp_set_enabled: (name: string, enabled: boolean) => call(rt.facade.mcpSetEnabled, "Turning MCP servers on and off", rt.profile, String(name), Boolean(enabled)),
+      mcp_remove: (name: string) => call(rt.facade.mcpRemove, "Removing MCP servers", rt.profile, String(name)),
+      mcp_test: (name: string) => call(rt.facade.mcpTest, "Testing MCP servers", rt.profile, String(name)),
+      mcp_set_tools: (name: string, tools: string[], on: string[]) => call(
+        rt.facade.mcpSetTools, "Choosing MCP tools", rt.profile, String(name),
+        Array.isArray(tools) ? tools.map(String) : [], Array.isArray(on) ? on.map(String) : [],
+      ),
+      mcp_start_signin: (name: string, redirectUri: string) => call(rt.facade.mcpStartSignin, "MCP sign-in", rt.profile, String(name), String(redirectUri)),
+      mcp_signin: (flow: string) => call(rt.facade.mcpSignin, "MCP sign-in", String(flow)),
+      mcp_cancel_signin: (flow: string) => call(rt.facade.mcpCancelSignin, "MCP sign-in", String(flow)),
       mcp_oauth_callback: (name: string, code: unknown, state: unknown, error: unknown, iss: unknown) =>
         refusing(() => rt.facade.mcpOauthCallback?.(String(name), queryValue(code), queryValue(state), queryValue(error), queryValue(iss)) ?? "expired"),
-      model_options: (provider: string, model: string) =>
-        refusing(() => need(rt.facade.modelOptions, "Model options").call(rt.facade, rt.profile, String(provider), String(model))),
-      set_model_options: (body: unknown) =>
-        refusing(() => need(rt.facade.setModelOptions, "Model options").call(rt.facade, rt.profile, body)),
+      model_options: (provider: string, model: string) => call(rt.facade.modelOptions, "Model options", rt.profile, String(provider), String(model)),
+      set_model_options: (body: unknown) => call(rt.facade.setModelOptions, "Model options", rt.profile, body),
       session_model: (session: string) => rt.facade.sessionModel(rt.profile, String(session)),
     };
   }

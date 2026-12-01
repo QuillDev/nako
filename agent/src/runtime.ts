@@ -346,17 +346,8 @@ export class NakoRuntime {
     return created;
   }
 
-  async findChat(platform: string, chatId: string, profile = this.#profile): Promise<SessionRow | null> {
-    const row = await this.store.db
-      .selectFrom("sessions")
-      .selectAll()
-      .where("source", "=", platform)
-      .where("chat_id", "=", chatId)
-      .where("ended_at", "is", null)
-      .where("profile_name", "=", profile)
-      .orderBy("started_at", "desc")
-      .executeTakeFirst();
-    return row ? this.store.getSession(row.id) : null;
+  findChat(platform: string, chatId: string, profile = this.#profile): Promise<SessionRow | null> {
+    return this.store.findByChatId(platform, chatId, profile);
   }
 
   /** Every running turn, with the tools it is running now. */

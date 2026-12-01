@@ -99,46 +99,6 @@ export type AgentFacadeOptions = {
 /** What a Discord guest may use: searching the web, and nothing that reads this machine or the network behind it. */
 const GUEST_TOOLS = new Set(["web_search"]);
 
-const TOOLSET_BY_TOOL: Record<string, string> = {
-  read_file: "file",
-  write_file: "file",
-  patch: "file",
-  search_files: "file",
-  terminal: "terminal",
-  process_manage: "terminal",
-  web_search: "web",
-  web_extract: "web",
-  vision_analyze: "vision",
-  browser_exec: "browser",
-  browser_vault: "browser",
-  computer_use: "computer_use",
-  execute_code: "code_execution",
-  image_generate: "image_gen",
-  cronjob_manage: "cronjob",
-  memory: "memory",
-  skills_list: "skills",
-  skill_view: "skills",
-  skill_manage: "skills",
-  session_search: "session_search",
-  todo_list: "todo",
-  secret_list: "secrets",
-  secret_request: "secrets",
-  secret_share: "secrets",
-  send_message: "messaging",
-  mcp_signin: "connections",
-  group_list: "groups",
-  group_overview: "groups",
-  group_create: "groups",
-  group_update: "groups",
-  group_thread_update: "groups",
-  group_delete: "groups",
-  group_add: "groups",
-  group_remove: "groups",
-  pr_attach: "prs",
-  pr_detach: "prs",
-  pr_list: "prs",
-};
-
 const McpAddBodySchema = z.looseObject({
   name: z.string().min(1),
   url: z.string().optional(),
@@ -153,6 +113,7 @@ function filterToolsForToolsets(
   specs: ToolSchemaSpec[],
   enabledToolsets: readonly string[] | null | undefined,
   configuredMcp: readonly string[],
+  registry: ToolRegistry,
 ): ToolSchemaSpec[] {
   if (enabledToolsets === null || enabledToolsets === undefined) return specs;
   if (enabledToolsets.length === 0) return [];
@@ -173,7 +134,7 @@ function filterToolsForToolsets(
       const server = spec.name.slice(5).split("__")[0] ?? "";
       return allowAllMcp || explicitMcp.has(server);
     }
-    const ts = TOOLSET_BY_TOOL[spec.name];
+    const ts = registry.get(spec.name)?.toolset;
     return Boolean(ts && raw.has(ts));
   });
 }
@@ -494,7 +455,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
 
   /** The tools a turn may see and call: a guest gets only GUEST_TOOLS, by name. */
   #toolSpecs(request: TurnRequest, ctx: ProfileContext, specs: ToolSchemaSpec[]): ToolSchemaSpec[] {
-    if (!this.#guest(request, ctx)) return filterToolsForToolsets(specs, request.enabledToolsets, Object.keys(ctx.config.mcp_servers ?? {}));
+    if (!this.#guest(request, ctx)) return filterToolsForToolsets(specs, request.enabledToolsets, Object.keys(ctx.config.mcp_servers ?? {}), ctx.tools.registry);
     return specs.filter(spec => GUEST_TOOLS.has(spec.name));
   }
 
@@ -557,7 +518,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const enabled = this.#toolSpecs(request, ctx, all.map(t => ctx.tools.registry.spec(t)));
     const names = new Set(enabled.map(t => t.name));
     const native = new Set(["file", "terminal", "web", "vision", "code_execution", "todo"]);
-    providerTools.registerAll(all.filter(t => names.has(t.name) && !(nativeTools && native.has(TOOLSET_BY_TOOL[t.name] ?? ""))));
+    providerTools.registerAll(all.filter(t => names.has(t.name) && !(nativeTools && native.has(t.toolset ?? ""))));
     return {
       cwd, nativeTools, tools: providerTools.specs(),
       execute: (name, args, signal) => providerTools.call(name, args, {

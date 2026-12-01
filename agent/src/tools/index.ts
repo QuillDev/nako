@@ -26,30 +26,6 @@ import { createWebTools } from "./web.ts";
 
 export { ToolRegistry, defineTool, isContentResult, type ContentResult, type RegisteredTool } from "./registry.ts";
 
-/** Tools that load on demand through tool_search instead of being sent with every request. */
-const DEFERRED = new Set([
-  "browser_vault",
-  "computer_use",
-  "cronjob_manage",
-  "image_generate",
-  "session_search",
-  "process_manage",
-  "todo_list",
-  "send_message",
-  "mcp_signin",
-  "group_list",
-  "group_overview",
-  "group_create",
-  "group_update",
-  "group_thread_update",
-  "group_delete",
-  "group_add",
-  "group_remove",
-  "pr_attach",
-  "pr_detach",
-  "pr_list",
-]);
-
 export type BuiltinToolDeps = {
   profileHome: string;
   config?: AppConfig;
@@ -74,21 +50,6 @@ export type BuiltinTools = {
   shutdown: () => void;
 };
 
-function optionalTools(deps: BuiltinToolDeps): RegisteredTool[] {
-  const out: RegisteredTool[] = [];
-  if (deps.memory) out.push(...createMemoryTools(deps.memory));
-  if (deps.skills) out.push(...createSkillTools(deps.skills));
-  if (deps.sessions) out.push(...createSessionTools(deps.sessions));
-  if (deps.vault) out.push(...createSecretTools({ vault: deps.vault, onSecretRequest: deps.onSecretRequest }));
-  if (deps.onSendMessage) out.push(...createMessagingTools(deps.onSendMessage));
-  if (deps.mcpSignIn) out.push(...createMcpSignInTools(deps.mcpSignIn));
-  if (deps.portalDir || deps.portalApiCall) {
-    const portalDeps = { portalDir: deps.portalDir ?? "", call: deps.portalApiCall };
-    out.push(...createGroupTools(portalDeps), ...createPrTools(portalDeps));
-  }
-  return out;
-}
-
 export function createBuiltinTools(deps: BuiltinToolDeps): BuiltinTools {
   const registry = new ToolRegistry();
   const env = deps.env ?? process.env;
@@ -97,26 +58,35 @@ export function createBuiltinTools(deps: BuiltinToolDeps): BuiltinTools {
   const browserSessions = new BrowserSessions();
   const browserCfg = deps.config?.browser ?? {};
 
-  const tools = [
-    ...createFileTools(),
-    ...createTerminalTools(terminal),
-    ...createWebTools({ profileHome: deps.profileHome, env }),
-    ...createVisionTools(),
-    ...createExecuteCodeTools({ registry, profileHome: deps.profileHome, pool }),
-    ...createBrowserTools({
-      profileHome: deps.profileHome,
-      vault: deps.vault,
-      sessions: browserSessions,
-      endpoint: typeof browserCfg.cdp_url === "string" ? browserCfg.cdp_url : undefined,
-      chromePath: typeof browserCfg.chrome_path === "string" ? browserCfg.chrome_path : undefined,
-    }),
-    ...createComputerUseTools({ profileHome: deps.profileHome }),
-    ...createImageGenTools({ profileHome: deps.profileHome, env, config: deps.config?.image_gen }),
-    ...createCronTools({ profileHome: deps.profileHome, runJob: deps.runCronJob }),
-    ...createTodoTools(),
-    ...optionalTools(deps),
-  ];
-  for (const tool of tools) registry.register({ ...tool, source: tool.source ?? "builtin", deferred: tool.deferred ?? DEFERRED.has(tool.name) });
+  // The same toolset name controls profile selection and the provider's native-tool filter.
+  function add(toolset: string, tools: RegisteredTool[], deferred = false) {
+    for (const tool of tools) registry.register({ ...tool, toolset, source: tool.source ?? "builtin", deferred: tool.deferred ?? deferred });
+  }
+  add("file", createFileTools());
+  add("terminal", createTerminalTools(terminal));
+  add("web", createWebTools({ profileHome: deps.profileHome, env }));
+  add("vision", createVisionTools());
+  add("code_execution", createExecuteCodeTools({ registry, profileHome: deps.profileHome, pool }));
+  add("browser", createBrowserTools({
+    profileHome: deps.profileHome, vault: deps.vault, sessions: browserSessions,
+    endpoint: typeof browserCfg.cdp_url === "string" ? browserCfg.cdp_url : undefined,
+    chromePath: typeof browserCfg.chrome_path === "string" ? browserCfg.chrome_path : undefined,
+  }));
+  add("computer_use", createComputerUseTools({ profileHome: deps.profileHome }), true);
+  add("image_gen", createImageGenTools({ profileHome: deps.profileHome, env, config: deps.config?.image_gen }), true);
+  add("cronjob", createCronTools({ profileHome: deps.profileHome, runJob: deps.runCronJob }), true);
+  add("todo", createTodoTools(), true);
+  if (deps.memory) add("memory", createMemoryTools(deps.memory));
+  if (deps.skills) add("skills", createSkillTools(deps.skills));
+  if (deps.sessions) add("session_search", createSessionTools(deps.sessions), true);
+  if (deps.vault) add("secrets", createSecretTools({ vault: deps.vault, onSecretRequest: deps.onSecretRequest }));
+  if (deps.onSendMessage) add("messaging", createMessagingTools(deps.onSendMessage), true);
+  if (deps.mcpSignIn) add("connections", createMcpSignInTools(deps.mcpSignIn), true);
+  if (deps.portalDir || deps.portalApiCall) {
+    const portal = { portalDir: deps.portalDir ?? "", call: deps.portalApiCall };
+    add("groups", createGroupTools(portal));
+    add("prs", createPrTools(portal));
+  }
 
   return {
     registry,

@@ -339,6 +339,7 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
 
   const browserVault = defineTool({
     name: "browser_vault",
+    deferred: true,
     description:
       "Saved secrets for browser forms. list: names and notes only. fill: types a saved secret into the element matching selector on the browser session's current page; the value never enters the conversation.",
     parameters: z.object({

@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import { Kysely, PostgresDialect, type RawBuilder, sql, type SqliteDatabase, SqliteDialect } from "kysely";
 import { Pool } from "pg";
 import type { z } from "zod";
-import type { Database } from "./schemas.ts";
+import { createTable, type Database } from "./schemas.ts";
 import { backfillMessageSenders } from "./message-senders.ts";
 
 export type DbDialectKind = "sqlite" | "postgres";
@@ -69,124 +69,20 @@ const POSTGRES_SEARCH = [
 ];
 
 function schemaStatements(kind: DbDialectKind): string[] {
-  const sqlite = kind === "sqlite";
-  const serial = sqlite ? "INTEGER PRIMARY KEY AUTOINCREMENT" : "BIGSERIAL PRIMARY KEY";
-  const real = sqlite ? "REAL" : "DOUBLE PRECISION";
-  const bigint = sqlite ? "INTEGER" : "BIGINT";
   return [
     ...PORTAL_CACHE_SCHEMA,
-    `CREATE TABLE IF NOT EXISTS sessions (
-    id TEXT PRIMARY KEY,
-    source TEXT NOT NULL,
-    user_id TEXT,
-    chat_id TEXT,
-    chat_type TEXT,
-    thread_id TEXT,
-    display_name TEXT,
-    model TEXT,
-    provider TEXT,
-    system_prompt TEXT,
-    parent_session_id TEXT,
-    started_at ${real} NOT NULL,
-    ended_at ${real},
-    end_reason TEXT,
-    message_count INTEGER NOT NULL DEFAULT 0,
-    tool_call_count INTEGER NOT NULL DEFAULT 0,
-    input_tokens ${bigint} NOT NULL DEFAULT 0,
-    output_tokens ${bigint} NOT NULL DEFAULT 0,
-    cache_read_tokens ${bigint} NOT NULL DEFAULT 0,
-    cache_write_tokens ${bigint} NOT NULL DEFAULT 0,
-    reasoning_tokens ${bigint} NOT NULL DEFAULT 0,
-    cwd TEXT,
-    title TEXT,
-    last_activity_at ${real},
-    last_activity_description TEXT,
-    git_branch TEXT,
-    profile_name TEXT DEFAULT 'default',
-    archived INTEGER NOT NULL DEFAULT 0,
-    auto_archived INTEGER NOT NULL DEFAULT 0,
-    pinned INTEGER NOT NULL DEFAULT 0,
-    hidden INTEGER NOT NULL DEFAULT 0
-  )`,
+    createTable("sessions", kind),
     `CREATE INDEX IF NOT EXISTS idx_sessions_source_activity ON sessions(source, archived, last_activity_at DESC)`,
     `CREATE INDEX IF NOT EXISTS idx_sessions_chat_id ON sessions(source, chat_id)`,
-    `CREATE TABLE IF NOT EXISTS messages (
-    id ${serial},
-    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    role TEXT NOT NULL,
-    content TEXT,
-    tool_call_id TEXT,
-    tool_calls TEXT,
-    tool_name TEXT,
-    timestamp ${real} NOT NULL,
-    token_count INTEGER,
-    finish_reason TEXT,
-    reasoning TEXT,
-    reasoning_signature TEXT,
-    prompt_images TEXT,
-    display_kind TEXT,
-    sender_type TEXT,
-    sender_id TEXT,
-    compacted INTEGER NOT NULL DEFAULT 0,
-    active INTEGER NOT NULL DEFAULT 1,
-    observed INTEGER NOT NULL DEFAULT 0
-  )`,
+    createTable("messages", kind),
     `CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)`,
-    ...(sqlite ? SQLITE_SEARCH : POSTGRES_SEARCH),
-    `CREATE TABLE IF NOT EXISTS session_model_usage (
-    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    model TEXT NOT NULL,
-    provider TEXT NOT NULL DEFAULT '',
-    api_call_count INTEGER NOT NULL DEFAULT 0,
-    input_tokens ${bigint} NOT NULL DEFAULT 0,
-    output_tokens ${bigint} NOT NULL DEFAULT 0,
-    cache_read_tokens ${bigint} NOT NULL DEFAULT 0,
-    cache_write_tokens ${bigint} NOT NULL DEFAULT 0,
-    reasoning_tokens ${bigint} NOT NULL DEFAULT 0,
-    estimated_cost_usd ${real} NOT NULL DEFAULT 0,
-    first_seen ${real},
-    last_seen ${real},
-    PRIMARY KEY (session_id, model, provider)
-  )`,
-    `CREATE TABLE IF NOT EXISTS kv (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-  )`,
-    `CREATE TABLE IF NOT EXISTS turn_traces (
-    id ${serial},
-    session_id TEXT NOT NULL,
-    profile TEXT NOT NULL,
-    source TEXT NOT NULL,
-    started_at ${real} NOT NULL,
-    duration_ms ${real} NOT NULL,
-    outcome TEXT NOT NULL,
-    status TEXT,
-    provider TEXT,
-    model TEXT,
-    rounds INTEGER NOT NULL DEFAULT 0,
-    history_messages INTEGER NOT NULL DEFAULT 0,
-    input_tokens ${bigint} NOT NULL DEFAULT 0,
-    output_tokens ${bigint} NOT NULL DEFAULT 0,
-    cache_read_tokens ${bigint} NOT NULL DEFAULT 0,
-    cache_write_tokens ${bigint} NOT NULL DEFAULT 0,
-    max_loop_lag_ms ${real} NOT NULL DEFAULT 0,
-    version TEXT,
-    error TEXT
-  )`,
+    ...(kind === "sqlite" ? SQLITE_SEARCH : POSTGRES_SEARCH),
+    createTable("session_model_usage", kind),
+    createTable("kv", kind),
+    createTable("turn_traces", kind),
     `CREATE INDEX IF NOT EXISTS idx_turn_traces_started ON turn_traces(started_at)`,
     `CREATE INDEX IF NOT EXISTS idx_turn_traces_session ON turn_traces(session_id, started_at)`,
-    `CREATE TABLE IF NOT EXISTS turn_spans (
-    turn_id ${bigint} NOT NULL REFERENCES turn_traces(id) ON DELETE CASCADE,
-    seq INTEGER NOT NULL,
-    round INTEGER NOT NULL,
-    name TEXT NOT NULL,
-    start_ms ${real} NOT NULL,
-    duration_ms ${real} NOT NULL,
-    count INTEGER NOT NULL DEFAULT 1,
-    max_ms ${real},
-    attrs TEXT,
-    PRIMARY KEY (turn_id, seq)
-  )`,
+    createTable("turn_spans", kind),
     `CREATE INDEX IF NOT EXISTS idx_turn_spans_name ON turn_spans(name)`,
   ];
 }

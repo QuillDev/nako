@@ -312,6 +312,7 @@ export function createTerminalTools(manager: TerminalManager): RegisteredTool[] 
 
   const processManage = defineTool({
     name: "process_manage",
+    deferred: true,
     description:
       "Manage background processes started with terminal(background=true): list, poll (new output), wait (until exit or timeout; for a long job prefer notify=true on the terminal call and end the turn), write (raw stdin), submit (stdin plus newline), kill.",
     parameters: z.object({

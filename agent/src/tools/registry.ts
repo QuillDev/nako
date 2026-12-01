@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { ContentPart, ToolContext, ToolDefinition, ToolSchemaSpec } from "../providers/types.ts";
 
 /** A tool as the registry holds it. `jsonSchema` overrides the Zod-derived schema (MCP tools ship their own). */
-export type RegisteredTool = ToolDefinition & { jsonSchema?: Record<string, unknown> };
+export type RegisteredTool = ToolDefinition & { toolset?: string; jsonSchema?: Record<string, unknown> };
 
 /** A tool result that carries content parts (images) instead of plain JSON. */
 export type ContentResult = { content: ContentPart[] };

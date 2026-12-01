@@ -612,10 +612,25 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       .catch(() => undefined);
   }
 
-  async #resolveEffort(request: TurnRequest, ctx: ProfileContext): Promise<string | undefined> {
+  /** The turn's model: the request's, else the chat's, else the one `slack.channel_models` pins for its channel. */
+  #turnModel(request: TurnRequest, ctx: ProfileContext) {
+    const { session } = request;
+    const pinned = session.source === "slack" && !session.model && !session.provider
+      ? slackSettings(ctx.config).channelModels[(session.chat_id ?? "").split(":")[0]!]
+      : undefined;
+    return {
+      provider: request.provider ?? session.provider ?? pinned?.provider,
+      model: request.model ?? session.model ?? pinned?.model,
+      effort: pinned?.effort,
+      speed: pinned?.speed,
+    };
+  }
+
+  async #resolveEffort(request: TurnRequest, ctx: ProfileContext, channelEffort?: string): Promise<string | undefined> {
     if (request.reasoningEffort) return request.reasoningEffort;
     const saved = await this.#runtime.store.getKv(`session_effort:${request.session.id}`);
     if (saved) return saved;
+    if (channelEffort) return channelEffort;
     const configured = ctx.config.model?.reasoning_effort;
     return typeof configured === "string" && configured ? configured : undefined;
   }
@@ -652,11 +667,8 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const slash = await this.#handleSlashCommand(request, ctx);
     if (slash) return slash;
 
-    const routes = this.#resolveRoutes(
-      ctx,
-      request.provider ?? request.session.provider,
-      request.model ?? request.session.model,
-    );
+    const pick = this.#turnModel(request, ctx);
+    const routes = this.#resolveRoutes(ctx, pick.provider, pick.model);
     if (routes.length === 0) {
       return {
         text: "no model provider is configured for this profile yet. check .env, auth.json, or claude-logins.",
@@ -666,8 +678,8 @@ class WiredAgentFacade implements AgentRuntimeFacade {
 
     const cwd = request.workdir || request.session.cwd || ctx.config.terminal?.cwd || process.cwd();
     const systemPrompt = await span("build prompt", () => this.#sessionPrompt(request, ctx));
-    const reasoningEffort = await span("read chat settings", () => this.#resolveEffort(request, ctx));
-    const serviceTier = await span("read chat settings", () => this.#sessionTier(ctx, request.session.id, routes[0]!));
+    const reasoningEffort = await span("read chat settings", () => this.#resolveEffort(request, ctx, pick.effort));
+    const serviceTier = await span("read chat settings", () => this.#sessionTier(ctx, request.session.id, routes[0]!, pick.speed));
     const specs = this.#toolSpecs(request, ctx, ctx.tools.registry.specs());
     const callable = new Set(specs.map(spec => spec.name));
 
@@ -881,12 +893,12 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     return tier === "priority" ? "fast" : typeof tier === "string" ? tier : "";
   }
 
-  async #sessionSpeed(ctx: ProfileContext, sessionId: string) {
-    return await this.#runtime.store.getKv(`session_speed:${sessionId}`) || this.#profileSpeed(ctx);
+  async #sessionSpeed(ctx: ProfileContext, sessionId: string, channelSpeed?: string) {
+    return await this.#runtime.store.getKv(`session_speed:${sessionId}`) || channelSpeed || this.#profileSpeed(ctx);
   }
 
-  async #sessionTier(ctx: ProfileContext, sessionId: string, route: ModelRoute) {
-    const speed = await this.#sessionSpeed(ctx, sessionId);
+  async #sessionTier(ctx: ProfileContext, sessionId: string, route: ModelRoute, channelSpeed?: string) {
+    const speed = await this.#sessionSpeed(ctx, sessionId, channelSpeed);
     if (!optionsFor(route.provider, route.model).speeds.includes(speed) || speed === "normal") return undefined;
     return speed === "fast" ? "priority" : speed;
   }

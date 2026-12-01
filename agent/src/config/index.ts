@@ -67,6 +67,12 @@ export const AppConfigSchema = z
     platforms: z.record(z.string(), z.unknown()).optional(),
     slack: z.looseObject({
       channel_prompts: z.record(z.string(), z.string()).optional(),
+      channel_models: z.record(z.string(), z.object({
+        provider: z.string(),
+        model: z.string(),
+        effort: z.string().optional(),
+        speed: z.string().optional(),
+      })).optional(),
       free_response_channels: z.union([z.string(), z.array(z.string())]).optional(),
     }).optional(),
     platform_hints: z.record(z.string(), z.looseObject({ append: z.string().optional() })).optional(),
@@ -107,6 +113,7 @@ export function slackSettings(config: AppConfig) {
     adminUsers: idList(extra.allow_admin_from ?? []),
     allowBots: extra.allow_bots !== false && extra.allow_bots !== "none",
     channelPrompts: config.slack?.channel_prompts ?? {},
+    channelModels: config.slack?.channel_models ?? {},
     append: config.platform_hints?.slack?.append ?? "",
   };
 }

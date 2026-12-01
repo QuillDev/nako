@@ -158,7 +158,6 @@ class Portal(AuthRoutes, LocalAPI):
         self.restart_panel = RestartPanel(self)
 
     async def gateway_restart(self, request):
-        self._require(request)
         body = await request.json() if request.method == 'POST' else None
         return web.json_response(await self.restart_panel.request(body))
 
@@ -210,121 +209,128 @@ class Portal(AuthRoutes, LocalAPI):
 
     def app(self):
         app = web.Application(client_max_size=MAX_BODY, middlewares=[self._guard])
-        r = app.router
+        # Most browser routes require a login. Register exceptions on the router itself:
+        # public ceremonies and callbacks, or handlers that need the actual credential.
+        def get(path, handler):
+            app.router.add_get(path, self._auth(handler))
+
+        def post(path, handler):
+            app.router.add_post(path, self._auth(handler))
+
         app.cleanup_ctx.append(self.restart_panel.lifecycle)
         app.cleanup_ctx.append(self.voice.lifecycle)
-        r.add_get('/api/gateway/restart', self.gateway_restart)
-        r.add_post('/api/gateway/restart', self.gateway_restart)
-        r.add_get("/api/me", self.me)
-        r.add_post("/api/me/name", self.set_name)
-        r.add_get("/api/signoff", self.sign_off)
-        r.add_post("/api/signoff", self.set_sign_off)
-        r.add_get("/api/voice", self.voice_settings)
-        r.add_post("/api/voice/providers", self.put_voice_provider)
-        r.add_post("/api/voice/providers/{provider}/remove", self.remove_voice_provider)
-        r.add_get("/api/voice/providers/{provider}/options", self.voice_options)
-        r.add_post("/api/voice/active", self.set_voice_active)
-        r.add_post("/api/voice/speed", self.set_voice_speed)
-        r.add_post("/api/voice/speak", self.speak)
-        r.add_get("/api/voice/clips/{clip}", self.voice_clip)
-        r.add_get("/api/profile", self.profile)
-        r.add_get("/api/backend", self.backend)
-        r.add_post("/api/backend", self.set_backend)
-        r.add_post("/api/profile", self.set_profile)
-        r.add_get("/api/model/options", self.model_options)
-        r.add_get("/api/model", self.model)
-        r.add_post("/api/model", self.set_model)
-        r.add_get("/api/errors", self.agent_errors)
-        r.add_get("/api/timings", self.turn_timings)
-        r.add_get("/api/timings/{turn}", self.turn_timeline)
-        r.add_get("/api/usage", self.usage)
-        r.add_post("/api/usage/reset", self.use_reset)
-        r.add_get("/api/model-picks", self.model_picks)
-        r.add_post("/api/model-picks/presets", self.put_model_preset)
-        r.add_post("/api/model-picks/presets/{id}/remove", self.remove_model_preset)
-        r.add_post("/api/model-picks/favorites", self.toggle_model_favorite)
-        r.add_get("/api/environments", self._auth(self.list_environments))
-        r.add_post("/api/environments/{name}/stop", self._auth(self.stop_environment))
-        r.add_get("/api/prs", self._auth(self.list_prs))
-        r.add_get("/api/sessions/{session}/prs", self._auth(self.session_prs))
-        r.add_post("/api/prs/review-chat", self._auth(self.start_review_chat))
-        r.add_get("/api/machine-load", self._auth(self.read_machine_load))
-        r.add_get("/api/release", self._auth(self.release))
-        r.add_post("/api/release/update", self._auth(self.update_release))
-        r.add_post("/api/register/options", self.register_options)
-        r.add_post("/api/register/finish", self.register_finish)
-        r.add_post("/api/login/options", self.login_options)
-        r.add_post("/api/login/finish", self.login_finish)
-        r.add_post("/api/logout", self.logout)
-        r.add_get("/api/passkeys", self.passkeys)
-        r.add_post("/api/passkeys/{id}/remove", self.remove_passkey)
-        r.add_get("/api/sessions", self.sessions)
-        r.add_get("/api/search", self.search)
-        r.add_post("/api/sessions", self.create)
-        r.add_get("/api/sessions/{session}", self.open)
-        r.add_get("/api/outside", self.outside)
-        r.add_get("/api/sessions/{session}/model", self.session_model)
-        r.add_post("/api/sessions/{session}/model", self.set_session_model)
-        r.add_post("/api/sessions/{session}/messages", self.send)
-        r.add_post("/api/sessions/{session}/stop", self.stop)
-        r.add_post("/api/sessions/{session}/command", self.command)
-        r.add_get("/api/sessions/{session}/processes", self.processes)
-        r.add_get("/api/sessions/{session}/processes/{process}/log", self.process_log)
-        r.add_get("/api/commands", self.commands)
-        r.add_post("/api/sessions/{session}/archive", self.archive)
-        r.add_post("/api/sessions/{session}/pin", self.pin)
-        r.add_post("/api/sessions/{session}/title", self.title)
-        self._group_routes(r, prefix="/api", authorize=self._auth)
-        r.add_post("/api/requests/{request}", self.answer)
-        r.add_get("/api/secrets", self.secrets)
-        r.add_get("/api/secrets/{name}", self.secret)
-        r.add_post("/api/secrets/{name}", self.set_secret)
-        r.add_post("/api/secrets/{name}/remove", self.remove_secret)
-        r.add_get("/api/providers", self._settings_route("providers"))
-        r.add_post("/api/providers/{slug}/key", self.set_provider_key)
-        r.add_post("/api/providers/{slug}/remove", self._settings_route("remove_provider_key", "slug", changed="providers_changed", ok=True))
-        r.add_post("/api/providers/{slug}/signin", self.start_provider_signin)
-        r.add_get("/api/providers/{slug}/signin/{session}", self.provider_signin)
-        r.add_post("/api/providers/{slug}/accounts/signin", self.start_account_signin)
-        r.add_get("/api/providers/{slug}/accounts/signin/{attempt}", self.account_signin)
-        r.add_post("/api/providers/{slug}/accounts/signin/{attempt}/code", self.finish_account_signin)
-        r.add_post("/api/providers/{slug}/accounts/signin/{attempt}/cancel", self._settings_route("cancel_account_signin", "slug", "attempt", ok=True))
-        r.add_post("/api/providers/{slug}/accounts/{account}/remove", self._settings_route("remove_account", "slug", "account", changed="providers_changed", ok=True))
-        r.add_get("/api/mcp", self.mcp_servers)
-        r.add_get("/api/mcp/catalog", self._settings_route("mcp_catalog"))
-        r.add_post("/api/mcp/catalog/{name}/install", self.mcp_install)
-        r.add_post("/api/mcp/servers", self.mcp_add)
-        r.add_post("/api/mcp/servers/{name}/enabled", self.mcp_set_enabled)
-        r.add_post("/api/mcp/servers/{name}/remove", self._settings_route("mcp_remove", "name", changed="mcp_changed", ok=True))
-        r.add_post("/api/mcp/servers/{name}/test", self._settings_route("mcp_test", "name"))
-        r.add_post("/api/mcp/servers/{name}/tools", self.mcp_set_tools)
-        r.add_post("/api/mcp/servers/{name}/signin", self.mcp_start_signin)
-        r.add_get("/api/mcp/signin/{flow}", self.mcp_signin)
-        r.add_post("/api/mcp/signin/{flow}/cancel", self._settings_route("mcp_cancel_signin", "flow", changed="mcp_changed", ok=True))
-        r.add_get("/api/mcp/oauth/callback/{name}", self.mcp_oauth_callback)
-        r.add_get("/api/file", self.file)
-        r.add_get("/api/inbox", self.inbox)
-        r.add_get("/api/mesh", self.machines)
-        r.add_post("/api/mesh/machines", self.add_machine)
-        r.add_post("/api/mesh/plugin-source", self.set_plugin_source)
-        r.add_post("/api/mesh/machines/{machine}/remove", self.remove_machine)
-        r.add_get("/api/push/key", self.push_key)
-        r.add_post("/api/push/subscribe", self.push_subscribe)
-        r.add_get("/api/android/release", self.android_release)
-        r.add_get(ANDROID_APK_PATH, self.android_apk)
-        r.add_get("/.well-known/assetlinks.json", self.assetlinks)
-        r.add_post("/api/desktop/link", self.desktop_link)
-        r.add_get("/api/desktop/session", self.desktop_session)
-        r.add_get("/api/desktop/release", self.desktop_release)
-        r.add_get("/desktop/{file}", self.desktop_app)
-        r.add_get("/ws", self.socket)
+        get('/api/gateway/restart', self.gateway_restart)
+        post('/api/gateway/restart', self.gateway_restart)
+        app.router.add_get("/api/me", self.me)
+        post("/api/me/name", self.set_name)
+        get("/api/signoff", self.sign_off)
+        post("/api/signoff", self.set_sign_off)
+        get("/api/voice", self.voice_settings)
+        post("/api/voice/providers", self.put_voice_provider)
+        post("/api/voice/providers/{provider}/remove", self.remove_voice_provider)
+        get("/api/voice/providers/{provider}/options", self.voice_options)
+        post("/api/voice/active", self.set_voice_active)
+        post("/api/voice/speed", self.set_voice_speed)
+        post("/api/voice/speak", self.speak)
+        get("/api/voice/clips/{clip}", self.voice_clip)
+        get("/api/profile", self.profile)
+        get("/api/backend", self.backend)
+        post("/api/backend", self.set_backend)
+        post("/api/profile", self.set_profile)
+        get("/api/model/options", self.model_options)
+        get("/api/model", self.model)
+        post("/api/model", self.set_model)
+        get("/api/errors", self.agent_errors)
+        get("/api/timings", self.turn_timings)
+        get("/api/timings/{turn}", self.turn_timeline)
+        get("/api/usage", self.usage)
+        post("/api/usage/reset", self.use_reset)
+        get("/api/model-picks", self.model_picks)
+        post("/api/model-picks/presets", self.put_model_preset)
+        post("/api/model-picks/presets/{id}/remove", self.remove_model_preset)
+        post("/api/model-picks/favorites", self.toggle_model_favorite)
+        get("/api/environments", self.list_environments)
+        post("/api/environments/{name}/stop", self.stop_environment)
+        get("/api/prs", self.list_prs)
+        get("/api/sessions/{session}/prs", self.session_prs)
+        post("/api/prs/review-chat", self.start_review_chat)
+        get("/api/machine-load", self.read_machine_load)
+        get("/api/release", self.release)
+        post("/api/release/update", self.update_release)
+        app.router.add_post("/api/register/options", self.register_options)
+        app.router.add_post("/api/register/finish", self.register_finish)
+        app.router.add_post("/api/login/options", self.login_options)
+        app.router.add_post("/api/login/finish", self.login_finish)
+        app.router.add_post("/api/logout", self.logout)
+        app.router.add_get("/api/passkeys", self.passkeys)
+        app.router.add_post("/api/passkeys/{id}/remove", self.remove_passkey)
+        get("/api/sessions", self.sessions)
+        get("/api/search", self.search)
+        post("/api/sessions", self.create)
+        get("/api/sessions/{session}", self.open)
+        get("/api/outside", self.outside)
+        get("/api/sessions/{session}/model", self.session_model)
+        post("/api/sessions/{session}/model", self.set_session_model)
+        post("/api/sessions/{session}/messages", self.send)
+        post("/api/sessions/{session}/stop", self.stop)
+        post("/api/sessions/{session}/command", self.command)
+        get("/api/sessions/{session}/processes", self.processes)
+        get("/api/sessions/{session}/processes/{process}/log", self.process_log)
+        get("/api/commands", self.commands)
+        post("/api/sessions/{session}/archive", self.archive)
+        post("/api/sessions/{session}/pin", self.pin)
+        post("/api/sessions/{session}/title", self.title)
+        self._group_routes(app.router, prefix="/api", authorize=self._auth)
+        post("/api/requests/{request}", self.answer)
+        get("/api/secrets", self.secrets)
+        get("/api/secrets/{name}", self.secret)
+        post("/api/secrets/{name}", self.set_secret)
+        post("/api/secrets/{name}/remove", self.remove_secret)
+        get("/api/providers", self._settings_route("providers"))
+        post("/api/providers/{slug}/key", self.set_provider_key)
+        post("/api/providers/{slug}/remove", self._settings_route("remove_provider_key", "slug", changed="providers_changed", ok=True))
+        post("/api/providers/{slug}/signin", self.start_provider_signin)
+        get("/api/providers/{slug}/signin/{session}", self.provider_signin)
+        post("/api/providers/{slug}/accounts/signin", self.start_account_signin)
+        get("/api/providers/{slug}/accounts/signin/{attempt}", self.account_signin)
+        post("/api/providers/{slug}/accounts/signin/{attempt}/code", self.finish_account_signin)
+        post("/api/providers/{slug}/accounts/signin/{attempt}/cancel", self._settings_route("cancel_account_signin", "slug", "attempt", ok=True))
+        post("/api/providers/{slug}/accounts/{account}/remove", self._settings_route("remove_account", "slug", "account", changed="providers_changed", ok=True))
+        get("/api/mcp", self.mcp_servers)
+        get("/api/mcp/catalog", self._settings_route("mcp_catalog"))
+        post("/api/mcp/catalog/{name}/install", self.mcp_install)
+        post("/api/mcp/servers", self.mcp_add)
+        post("/api/mcp/servers/{name}/enabled", self.mcp_set_enabled)
+        post("/api/mcp/servers/{name}/remove", self._settings_route("mcp_remove", "name", changed="mcp_changed", ok=True))
+        post("/api/mcp/servers/{name}/test", self._settings_route("mcp_test", "name"))
+        post("/api/mcp/servers/{name}/tools", self.mcp_set_tools)
+        post("/api/mcp/servers/{name}/signin", self.mcp_start_signin)
+        get("/api/mcp/signin/{flow}", self.mcp_signin)
+        post("/api/mcp/signin/{flow}/cancel", self._settings_route("mcp_cancel_signin", "flow", changed="mcp_changed", ok=True))
+        app.router.add_get("/api/mcp/oauth/callback/{name}", self.mcp_oauth_callback)
+        get("/api/file", self.file)
+        get("/api/inbox", self.inbox)
+        get("/api/mesh", self.machines)
+        post("/api/mesh/machines", self.add_machine)
+        post("/api/mesh/plugin-source", self.set_plugin_source)
+        post("/api/mesh/machines/{machine}/remove", self.remove_machine)
+        get("/api/push/key", self.push_key)
+        post("/api/push/subscribe", self.push_subscribe)
+        get("/api/android/release", self.android_release)
+        get(ANDROID_APK_PATH, self.android_apk)
+        app.router.add_get("/.well-known/assetlinks.json", self.assetlinks)
+        app.router.add_post("/api/desktop/link", self.desktop_link)
+        app.router.add_get("/api/desktop/session", self.desktop_session)
+        get("/api/desktop/release", self.desktop_release)
+        get("/desktop/{file}", self.desktop_app)
+        app.router.add_get("/ws", self.socket)
         # Other machines in this portal's mesh dial in and fetch their setup here, by token or
         # setup code rather than sign-in (`mesh.Mesh`); a portal with no mesh answers 404.
-        r.add_get("/mesh", self._mesh_route("handle"))
-        r.add_get("/mesh/setup/{code}", self._mesh_route("setup"))
-        r.add_get("/mesh/setup/{code}/status", self._mesh_route("setup_status"))
-        r.add_get("/mesh/setup/{code}/{kind:sh|ps1}", self._mesh_route("script"))
-        r.add_get("/{path:.*}", self.static)
+        app.router.add_get("/mesh", self._mesh_route("handle"))
+        app.router.add_get("/mesh/setup/{code}", self._mesh_route("setup"))
+        app.router.add_get("/mesh/setup/{code}/status", self._mesh_route("setup_status"))
+        app.router.add_get("/mesh/setup/{code}/{kind:sh|ps1}", self._mesh_route("script"))
+        app.router.add_get("/{path:.*}", self.static)
         return app
 
     def _mesh_route(self, name):
@@ -575,7 +581,6 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def set_name(self, request):
         """The name the new-chat greeting uses, kept here so every device says the same thing."""
-        self._require(request)
         body = await request.json()
         name = " ".join(str(body.get("name") or "").split())[:40]
         self.store.set_meta("name", name)
@@ -583,13 +588,11 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def sign_off(self, request):
         """Settings for Nako's line after a turn: on or off, the model it uses, the models it could."""
-        self._require(request)
         backend = self.hub.backend
         current, providers = await asyncio.gather(backend.sign_off_model(), self.hub.sign_off_models())
         return web.json_response({"on": self.hub.sign_off_on, **current, "providers": providers})
 
     async def set_sign_off(self, request):
-        self._require(request)
         body = await request.json()
         if "on" in body:
             self.hub.sign_off_on = bool(body["on"])
@@ -604,19 +607,15 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def model_picks(self, request):
         """The model picker's saved presets and starred models."""
-        self._require(request)
         return web.json_response(self.store.model_picks())
 
     async def put_model_preset(self, request):
-        self._require(request)
         return web.json_response(self.store.put_model_preset(await request.json()))
 
     async def remove_model_preset(self, request):
-        self._require(request)
         return web.json_response(self.store.remove_model_preset(request.match_info["id"]))
 
     async def toggle_model_favorite(self, request):
-        self._require(request)
         return web.json_response(self.store.toggle_model_favorite(await request.json()))
 
     # Reading replies aloud: the shown profile's voice (Settings > Model & profile) and the clips it makes.
@@ -627,7 +626,6 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def voice_settings(self, request):
         """The providers set up, which one reads, the kinds on offer, and whether each key is stored."""
-        self._require(request)
         settings = self.voice.settings()
         kinds = voice_kinds()
         stored = None
@@ -639,39 +637,32 @@ class Portal(AuthRoutes, LocalAPI):
         return web.json_response({**settings, "kinds": kinds})
 
     async def put_voice_provider(self, request):
-        self._require(request)
         self.voice.put_provider(await request.json())
         return await self.voice_settings(request)
 
     async def remove_voice_provider(self, request):
-        self._require(request)
         self.voice.remove_provider(request.match_info["provider"])
         return await self.voice_settings(request)
 
     async def set_voice_active(self, request):
-        self._require(request)
         active = (await request.json()).get("active")
         self.voice.set_active(None if active is None else str(active))
         return await self.voice_settings(request)
 
     async def set_voice_speed(self, request):
-        self._require(request)
         self.voice.set_speed((await request.json()).get("speed") or 0)
         return await self.voice_settings(request)
 
     async def voice_options(self, request):
-        self._require(request)
         return web.json_response(await self.voice.options(request.match_info["provider"], self._voice_secret))
 
     async def speak(self, request):
         """Read a reply in the active voice; answers the clip's id and when each word is said."""
-        self._require(request)
         text = str((await request.json()).get("text") or "")
         clip, words = await self.voice.speak(text, self._voice_secret)
         return web.json_response({"clip": clip, "words": words})
 
     async def voice_clip(self, request):
-        self._require(request)
         try:
             path = self.voice.clip_path(request.match_info["clip"])
         except LookupError:
@@ -682,12 +673,10 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def profile(self, request):
         """The Hermes profile the portal shows, and the ones it could."""
-        self._require(request)
         return web.json_response(await self.hub.backend.profiles())
 
     async def set_profile(self, request):
         """Show another profile: every chat, history and new thread is that profile's from now on."""
-        self._require(request)
         body = await request.json()
         try:
             shown = await self.hub.backend.use_profile(str(body.get("profile") or ""))
@@ -710,12 +699,10 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def backend(self, request):
         """The agent the portal talks to now, and every agent that could be connected."""
-        self._require(request)
         return web.json_response(self._backends().backend_state())
 
     async def set_backend(self, request):
         """Talk to another connected agent from now on; every app reloads its chats."""
-        self._require(request)
         body = await request.json()
         state = await self._backends().set_active_backend(str(body.get("backend") or ""))
         self.shown.clear()
@@ -724,7 +711,6 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def model(self, request):
         """The model the shown profile's turns run on, and the ones it could."""
-        self._require(request)
         backend = self.hub.backend
         current, providers = await asyncio.gather(backend.model(), self.hub.models())
         if current is None:
@@ -732,7 +718,6 @@ class Portal(AuthRoutes, LocalAPI):
         return web.json_response({**current, "providers": providers})
 
     async def agent_errors(self, request):
-        self._require(request)
         raw = request.query.get("before")
         if raw is not None and (not raw.isascii() or not raw.isdecimal() or len(raw) > 16 or not 0 < int(raw) < 2**53):
             raise web.HTTPBadRequest(text='{"error":"Invalid error cursor"}', content_type="application/json")
@@ -744,7 +729,6 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def turn_timings(self, request):
         """Recent turns of one chat, or of the shown profile, each with where its time went."""
-        self._require(request)
         session = request.query.get("session") or None
         raw = request.query.get("before")
         try:
@@ -757,7 +741,6 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def turn_timeline(self, request):
         """One turn step by step."""
-        self._require(request)
         raw = request.match_info["turn"]
         if not raw.isascii() or not raw.isdecimal() or len(raw) > 16:
             raise web.HTTPBadRequest(text='{"error":"Invalid turn"}', content_type="application/json")
@@ -775,7 +758,6 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def usage(self, request):
         """How much of each signed-in account's plan the shown profile has used."""
-        self._require(request)
         providers = await self.hub.backend.usage()
         if providers is None:
             raise web.HTTPNotFound(text=json.dumps({"error": "model-controls is not enabled"}), content_type="application/json")
@@ -783,7 +765,6 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def use_reset(self, request):
         """Redeem a banked usage reset credit and return the refreshed limits."""
-        self._require(request)
         body = await request.json()
         if not isinstance(body, dict) or not isinstance(body.get("provider"), str) or not body["provider"].strip():
             raise web.HTTPBadRequest(text=json.dumps({"error": "Pick a provider"}), content_type="application/json")
@@ -805,7 +786,6 @@ class Portal(AuthRoutes, LocalAPI):
         return web.json_response({"message": str(result.get("message") or ""), "providers": providers or []})
 
     async def model_options(self, request):
-        self._require(request)
         provider, model = (request.query.get(key, "") for key in ("provider", "model"))
         if not provider or not model:
             raise web.HTTPBadRequest(text="Pick a provider and model")
@@ -816,7 +796,6 @@ class Portal(AuthRoutes, LocalAPI):
         return web.json_response(options)
 
     async def set_model(self, request):
-        self._require(request)
         await self.model(request)
         body = await request.json()
         try:
@@ -826,7 +805,6 @@ class Portal(AuthRoutes, LocalAPI):
         return await self.model(request)
 
     async def session_model(self, request):
-        self._require(request)
         hub, session = await self._target(self._session(request))
         try:
             return web.json_response(await hub.session_model(session))
@@ -834,7 +812,6 @@ class Portal(AuthRoutes, LocalAPI):
             raise web.HTTPNotFound() from None
 
     async def set_session_model(self, request):
-        self._require(request)
         hub, session = await self._target(self._session(request))
         await self.session_model(request)
         if hub is self.hub and session in self.hub.running:
@@ -846,11 +823,9 @@ class Portal(AuthRoutes, LocalAPI):
 
 
     async def search(self, request):
-        self._require(request)
         return web.json_response(await self.hub.search_sessions(request.query.get("q", "")))
 
     async def sessions(self, request):
-        self._require(request)
         hub = await self._hub()
         if request.query.get("archived") == "only":
             return web.json_response(await hub.archived())
@@ -881,14 +856,12 @@ class Portal(AuthRoutes, LocalAPI):
     async def outside(self, request):
         """Sessions that came in another way (Slack, cron, the CLI...), a page at a time, latest
         first; `source` keeps one way in, `offset` skips the pages already shown."""
-        self._require(request)
         hub = await self._hub()
         query = request.query
         offset = _index(query.get("offset", "0"))
         return web.json_response(await hub.outside_sessions(query.get("source") or None, offset))
 
     async def open(self, request):
-        self._require(request)
         session = self._session(request)
         hub, inner = await self._target(session) if remote(session) else (self.hub, session)
         opened = await hub.open(inner)
@@ -922,7 +895,6 @@ class Portal(AuthRoutes, LocalAPI):
         return text, files, client_id
 
     async def create(self, request):
-        self._require(request)
         hub = await self._hub()
         text, files, _ = await self._message(request)
         if not text.strip() and not files:
@@ -934,7 +906,6 @@ class Portal(AuthRoutes, LocalAPI):
         return web.json_response(await hub.create(text, files, model=model))
 
     async def send(self, request):
-        self._require(request)
         hub, session = await self._target(self._session(request))
         text, files, client_id = await self._message(request)
         if client_id:
@@ -942,17 +913,14 @@ class Portal(AuthRoutes, LocalAPI):
         return web.json_response(await hub.send(session, text, files))
 
     async def commands(self, request):
-        self._require(request)
         hub = await self._hub()
         return web.json_response(await hub.commands())
 
     async def processes(self, request):
-        self._require(request)
         hub, session = await self._target(self._session(request))
         return web.json_response(await hub.processes(session))
 
     async def process_log(self, request):
-        self._require(request)
         hub, session = await self._target(self._session(request))
         proc = request.match_info["process"]
         if not re.fullmatch(r"proc_[0-9a-f]{1,32}", proc):
@@ -963,31 +931,26 @@ class Portal(AuthRoutes, LocalAPI):
         return web.json_response(log)
 
     async def command(self, request):
-        self._require(request)
         hub, session = await self._target(self._session(request))
         body = await request.json()
         return web.json_response(await hub.command(session, str(body.get("text") or "")))
 
     async def stop(self, request):
-        self._require(request)
         hub, session = await self._target(self._session(request))
         return web.json_response(await hub.interrupt(session))
 
     async def archive(self, request):
-        self._require(request)
         hub, session = await self._target(self._session(request))
         body = await request.json()
         return web.json_response(await hub.archive(session, bool(body.get("archived", True))))
 
     async def pin(self, request):
-        self._require(request)
         hub, session = await self._target(self._session(request))
         body = await request.json()
         await hub.pin(session, bool(body.get("pinned", True)))
         return web.json_response({"ok": True})
 
     async def title(self, request):
-        self._require(request)
         hub, session = await self._target(self._session(request))
         body = await request.json()
         title = str(body.get("title") or "").strip()[:200]
@@ -1323,7 +1286,6 @@ class Portal(AuthRoutes, LocalAPI):
         }
 
     async def answer(self, request):
-        self._require(request)
         body = await request.json()
         request_id = request.match_info["request"]
         if self.mesh is not None and request_id in self.mesh.requests:
@@ -1341,7 +1303,6 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def secrets(self, request):
         """The stored secrets' names, notes and dates; values only come one at a time."""
-        self._require(request)
         hub = await self._hub()
         listed = await hub.backend.secrets()
         if listed is None:
@@ -1349,7 +1310,6 @@ class Portal(AuthRoutes, LocalAPI):
         return web.json_response(listed)
 
     async def secret(self, request):
-        self._require(request)
         hub = await self._secrets()
         name = request.match_info["name"]
         value = await hub.backend.secret(name)
@@ -1358,21 +1318,18 @@ class Portal(AuthRoutes, LocalAPI):
         return web.json_response({"name": name, "value": value})
 
     async def set_secret(self, request):
-        self._require(request)
         hub = await self._secrets()
         body = await request.json()
         await hub.settings_call("set_secret", request.match_info["name"], body.get("value"), body.get("note"), changed=hub.secrets_changed)
         return web.json_response({"ok": True})
 
     async def remove_secret(self, request):
-        self._require(request)
         hub = await self._secrets()
         return web.json_response({"removed": await hub.settings_call("remove_secret", request.match_info["name"], changed=hub.secrets_changed)})
 
     def _settings_route(self, method, *path_keys, changed=None, ok=False):
         """An authenticated gateway call with path arguments and no request body."""
         async def handle(request):
-            self._require(request)
             hub = await self._hub()
             args = [request.match_info[key] for key in path_keys]
             notify = getattr(hub, changed) if changed else None
@@ -1384,14 +1341,12 @@ class Portal(AuthRoutes, LocalAPI):
     # Providers: the same list `hermes model` offers, read and changed here.
 
     async def set_provider_key(self, request):
-        self._require(request)
         hub = await self._hub()
         body = await request.json()
         await hub.settings_call("set_provider_key", request.match_info["slug"], body.get("value"), changed=hub.providers_changed)
         return web.json_response({"ok": True})
 
     async def start_provider_signin(self, request):
-        self._require(request)
         hub = await self._hub()
         try:
             return web.json_response(await hub.settings_call("start_provider_signin", request.match_info["slug"], changed=hub.providers_changed))
@@ -1402,7 +1357,6 @@ class Portal(AuthRoutes, LocalAPI):
             return web.json_response({"error": str(error) or "That sign-in didn't start"}, status=502)
 
     async def provider_signin(self, request):
-        self._require(request)
         hub = await self._hub()
         try:
             return web.json_response(await hub.settings_call("provider_signin", request.match_info["slug"], request.match_info["session"], changed=hub.providers_changed, when="approved"))
@@ -1411,7 +1365,6 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def start_account_signin(self, request):
         """Sign in to one more account, or again to one already here: whoever signs in decides which."""
-        self._require(request)
         hub = await self._hub()
         body = await request.json() if request.can_read_body else {}
         try:
@@ -1423,7 +1376,6 @@ class Portal(AuthRoutes, LocalAPI):
             return web.json_response({"error": str(error) or "That sign-in didn't start"}, status=502)
 
     async def finish_account_signin(self, request):
-        self._require(request)
         hub = await self._hub()
         body = await request.json()
         try:
@@ -1435,7 +1387,6 @@ class Portal(AuthRoutes, LocalAPI):
             return web.json_response({"error": str(error) or "That sign-in failed"}, status=502)
 
     async def account_signin(self, request):
-        self._require(request)
         hub = await self._hub()
         try:
             return web.json_response(await hub.settings_call("account_signin", request.match_info["slug"], request.match_info["attempt"], changed=hub.providers_changed, when="done"))
@@ -1445,7 +1396,6 @@ class Portal(AuthRoutes, LocalAPI):
     # MCP servers: the list `hermes mcp` keeps for the shown profile, read and changed here.
 
     async def mcp_servers(self, request):
-        self._require(request)
         listed = await (await self._hub()).backend.mcp_servers()
         if listed is None:
             return web.json_response({"error": "This Hermes can't run MCP servers"}, status=404)
@@ -1456,26 +1406,22 @@ class Portal(AuthRoutes, LocalAPI):
         return await hub.settings_call(method, *args, changed=hub.mcp_changed)
 
     async def mcp_install(self, request):
-        self._require(request)
         body = await request.json()
         env = body.get("env") if isinstance(body.get("env"), dict) else {}
         return web.json_response(await self._mcp_change("mcp_install", request.match_info["name"], env))
 
     async def mcp_add(self, request):
-        self._require(request)
         body = await request.json()
         if not isinstance(body, dict):
             raise ValueError("bad server")  # noqa: TRY004 - The request guard maps validation ValueError to HTTP 400.
         return web.json_response(await self._mcp_change("mcp_add", body))
 
     async def mcp_set_enabled(self, request):
-        self._require(request)
         body = await request.json()
         await self._mcp_change("mcp_set_enabled", request.match_info["name"], bool(body.get("enabled")))
         return web.json_response({"ok": True})
 
     async def mcp_set_tools(self, request):
-        self._require(request)
         body = await request.json()
         tools, on = body.get("tools"), body.get("on")
         if not isinstance(tools, list) or not isinstance(on, list):
@@ -1485,13 +1431,11 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def mcp_start_signin(self, request):
         """Begin a server's browser sign-in; the provider comes back to `mcp_oauth_callback`."""
-        self._require(request)
         name = request.match_info["name"]
         redirect = f"{self.origin}/api/mcp/oauth/callback/{quote(name, safe='')}"
         return web.json_response(await self._mcp_change("mcp_start_signin", name, redirect))
 
     async def mcp_signin(self, request):
-        self._require(request)
         hub = await self._hub()
         result = await hub.settings_call("mcp_signin", request.match_info["flow"], changed=hub.mcp_changed, when="approved")
         return web.json_response(result)
@@ -1507,7 +1451,6 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def file(self, request):
         """A file shown in that session's transcript (a reply's MEDIA: tag or an image the user attached), and nothing else."""
-        self._require(request)
         session = request.query.get("session", "")
         raw = request.query.get("path", "")
         if not SESSION_ID.fullmatch(session):
@@ -1607,7 +1550,6 @@ class Portal(AuthRoutes, LocalAPI):
         return self.mesh
 
     async def machines(self, request):
-        self._require(request)
         if self.mesh is None:
             return web.json_response({"hub": False, "machines": []})
         return web.json_response(
@@ -1615,12 +1557,10 @@ class Portal(AuthRoutes, LocalAPI):
         )
 
     async def set_plugin_source(self, request):
-        self._require(request)
         body = await request.json()
         return web.json_response(self._mesh().set_source(body.get("source")))
 
     async def add_machine(self, request):
-        self._require(request)
         body = await request.json()
         name = str(body.get("name") or "").strip().lower()
         if name in {m["name"] for m in self._mesh().machines()}:
@@ -1628,19 +1568,15 @@ class Portal(AuthRoutes, LocalAPI):
         return web.json_response(self._mesh().add(name))
 
     async def remove_machine(self, request):
-        self._require(request)
         return web.json_response(await self._mesh().remove(request.match_info["machine"]))
 
     async def inbox(self, request):
-        self._require(request)
         return web.json_response(self.store.inbox())
 
     async def push_key(self, request):
-        self._require(request)
         return web.json_response({"key": self.vapid.public_key if self.vapid else None})
 
     async def push_subscribe(self, request):
-        self._require(request)
         body = await request.json()
         endpoint = str(body.get("endpoint") or "")
         keys = body.get("keys") or {}
@@ -1670,14 +1606,12 @@ class Portal(AuthRoutes, LocalAPI):
         return {"versionCode": code, "versionName": name, "sha256": sha, "sizeBytes": size, "apkUrl": ANDROID_APK_PATH}
 
     async def android_release(self, request):
-        self._require(request)
         release = self._published_release()
         if release is None:
             raise web.HTTPNotFound()
         return web.json_response(release)
 
     async def android_apk(self, request):
-        self._require(request)
         if self._published_release() is None:
             raise web.HTTPNotFound()
         return web.FileResponse(
@@ -1723,7 +1657,6 @@ class Portal(AuthRoutes, LocalAPI):
         return (version, files) if files else None
 
     async def desktop_release(self, request):
-        self._require(request)
         release = self._published_desktop()
         if release is None:
             raise web.HTTPNotFound()
@@ -1733,7 +1666,6 @@ class Portal(AuthRoutes, LocalAPI):
         return web.json_response({"version": version, "platforms": platforms})
 
     async def desktop_app(self, request):
-        self._require(request)
         release = self._published_desktop()
         name = request.match_info["file"]
         if release is None or name not in {n for n, _ in release[1].values()}:

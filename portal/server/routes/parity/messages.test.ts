@@ -17,10 +17,8 @@ import { pyJson } from "../../store/python.ts";
 import { Store } from "../../store/store.ts";
 import { messageRoutes, type MessagesHub } from "../messages.ts";
 import { messagesCases, type MessagesCase } from "./messages_cases.ts";
-import { routeParity } from "./recorded.ts";
+import { recorded } from "./recorded.ts";
 
-const here = import.meta.dir;
-const parity = routeParity("messages");
 const ORIGIN = "https://portal.example.test";
 
 const shown = (files: Upload[] = []) => files.map((f) => ({ filename: f.filename, content_type: f.content_type ?? null, size: f.data.length, sha256: createHash("sha256").update(f.data).digest("hex").slice(0, 16) }));
@@ -71,13 +69,7 @@ async function runCase(c: MessagesCase, root: string, index: number) {
 test("sending a message answers as server.py does in every case", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-messages-parity-"));
   try {
-    const expected = await parity.answers(() => {
-      const file = join(root, "cases.json");
-      writeFileSync(file, JSON.stringify(messagesCases));
-      const run = Bun.spawnSync([parity.python, "-I", join(here, "messages_driver.py"), file], { stdout: "pipe", stderr: "pipe" });
-      if (run.exitCode !== 0) throw new Error(`messages_driver.py failed:\n${run.stderr.toString()}`);
-      return run.stdout.toString().split("\n").slice(0, -1);
-    });
+    const expected = recorded<string>("messages");
     expect(expected.length).toBe(messagesCases.length);
     const differ = [];
     for (const [i, c] of messagesCases.entries()) {

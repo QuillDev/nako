@@ -4,8 +4,8 @@ A private, passkey-protected portal for Nako. Create and continue portal-native 
 
 ## Architecture
 
-- `dashboard/serve.py` starts the standalone portal server (systemd/launchd run it from the installed release). The Bun agent in `../agent` dials its loopback link.
-- `dashboard/portal/` contains the Python HTTP/WebSocket server, authentication, storage and gateway link. `web/` contains the React/TypeScript UI; its production build is served from `web-dist/`.
+- `server/serve.ts` starts the standalone portal server on Bun (systemd/launchd run it from the installed release through `scripts/portal.sh`). It holds the HTTP/WebSocket routes, authentication, storage and the gateway link the Bun agent in `../agent` dials on loopback.
+- `web/` contains the React/TypeScript UI; its production build is served from `web-dist/`.
 - `desktop/` is an Electron shell with browser sign-in, notifications, a floating companion and signed updates. Linux AppImage and Windows builds update from the portal; the macOS app updates through Homebrew.
 - `android/` is a Kotlin WebView shell with a direct alert socket, an optional bubble and APK updates.
 
@@ -33,7 +33,7 @@ The debug APK is under `android/app/build/outputs/apk/debug/`. Enter the same po
 
 ## Tests
 
-The desktop and Android shells have no tests. Check release-script syntax with `bash -n release.sh desktop/release.sh android/release.sh`. Native window, notification, WebView and installer behavior should also be exercised on the target OS/device before release.
+`bun run check` in `server/` typechecks the server and runs its tests, which compare it with recorded answers from the old Python server. The desktop and Android shells have no tests. Check release-script syntax with `bash -n release.sh desktop/release.sh android/release.sh`. Native window, notification, WebView and installer behavior should also be exercised on the target OS/device before release.
 
 ## Releases
 

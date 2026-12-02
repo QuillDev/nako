@@ -6,44 +6,22 @@
  * From portal/server: PARITY_RECORD=1 bun test routes/parity/parity.test.ts
  * PARITY_NO_PYTHON=1 uses the recorded answers without starting Python. */
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cases } from "./cases.ts";
 import { dumpCase, runCase, setupCase } from "./run.ts";
-import { routeParity } from "./recorded.ts";
+import { recorded } from "./recorded.ts";
 
-const here = import.meta.dir;
-const parity = routeParity("parity", "local_api", "group_overview");
 
-function driver(...args: string[]) {
-  const out = Bun.spawnSync([parity.python, "-I", join(here, "driver.py"), ...args], { stdout: "pipe", stderr: "pipe" });
-  if (out.exitCode !== 0) throw new Error(`driver.py ${args[0]} failed:\n${out.stderr.toString()}`);
-  return out.stdout.toString().split("\n").slice(0, -1);
-}
 
 test("the group and loopback routes answer as server.py and local_api.py do", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-groups-parity-"));
   try {
     const all = cases();
-    const pyWork = join(root, "py"), bunWork = join(root, "bun");
+    const bunWork = join(root, "bun");
     const relative = (line: string, work: string) => line.replaceAll(work, ".");
-    const answers = await parity.answers(() => {
-      const file = join(root, "cases.json");
-      writeFileSync(file, JSON.stringify(all));
-      driver("setup", file, pyWork);
-      const steps = driver("run", file, pyWork).map((line) => relative(line, pyWork));
-      const rows = driver("dump", pyWork, String(all.length));
-      expect(rows.length).toBe(all.length);
-      let offset = 0;
-      const grouped = all.map((c, i) => {
-        const start = offset;
-        offset += c.steps.length;
-        return { steps: steps.slice(start, offset), rows: rows[i]! };
-      });
-      expect(steps.length).toBe(offset);
-      return grouped;
-    });
+    const answers = recorded<{ steps: string[]; rows: string }>("parity");
     expect(answers.length).toBe(all.length);
     const expected = answers.flatMap((answer) => answer.steps);
     const expectedRows = answers.map((answer) => answer.rows);

@@ -8,8 +8,3 @@ if [[ -n $(git status --porcelain -- portal/web-dist) ]]; then
   echo 'Portal web build differs from the committed bundle' >&2
   exit 1
 fi
-# A locally signed-in gh would make the standalone Portal tests refresh real PRs.
-test_home=$(mktemp -d)
-trap 'rm -rf "$test_home"' EXIT
-(cd portal && .venv/bin/ruff check dashboard tests && env -i HOME="$test_home" PATH="$PATH" LANG=C.UTF-8 .venv/bin/python -m pytest -q)
-portal/.venv/bin/python scripts/smoke-pair.py

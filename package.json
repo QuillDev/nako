@@ -5,6 +5,6 @@
     "setup": "bash scripts/setup.sh",
     "check": "bash scripts/check.sh",
     "agent": "bun agent/bin/nako-bun.ts",
-    "portal": "portal/.venv/bin/python portal/dashboard/serve.py"
+    "portal": "bun portal/server/serve.ts"
   }
 }

@@ -4,7 +4,7 @@
  * From portal/server: PARITY_RECORD=1 bun test routes/parity/writes.test.ts
  * PARITY_NO_PYTHON=1 uses the recorded answers without starting Python. */
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LinkConnectionError } from "../../../../agent/src/transports/portal-peer.ts";
@@ -14,10 +14,8 @@ import { pyJson, pyParse } from "../../store/python.ts";
 import { Store } from "../../store/store.ts";
 import { sessionWriteRoutes, type WritesHub } from "../sessions.ts";
 import { writesCases, type WritesCase } from "./writes_cases.ts";
-import { routeParity } from "./recorded.ts";
+import { recorded } from "./recorded.ts";
 
-const here = import.meta.dir;
-const parity = routeParity("writes");
 const ORIGIN = "https://portal.example.test";
 
 /** driver.py's FakeHub: each method logs its call and answers from the case's script. */
@@ -78,13 +76,7 @@ async function runCase(c: WritesCase, root: string, index: number) {
 test("the chat edit routes answer as server.py's do in every case", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-writes-parity-"));
   try {
-    const expected = await parity.answers(() => {
-      const file = join(root, "cases.json");
-      writeFileSync(file, JSON.stringify(writesCases));
-      const run = Bun.spawnSync([parity.python, "-I", join(here, "writes_driver.py"), file], { stdout: "pipe", stderr: "pipe" });
-      if (run.exitCode !== 0) throw new Error(`writes_driver.py failed:\n${run.stderr.toString()}`);
-      return run.stdout.toString().split("\n").slice(0, -1);
-    });
+    const expected = recorded<string>("writes");
     expect(expected.length).toBe(writesCases.length);
     const differ = [];
     for (const [i, c] of writesCases.entries()) {

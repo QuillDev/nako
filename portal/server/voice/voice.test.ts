@@ -1,14 +1,12 @@
 // Parity with the Python voice.py: the same cases (cases.ts) run through voice.py (parity_driver.py)
 // and voice.ts, each against its own loopback server playing the same recorded provider replies.
 // Every op's result or error, the requests the provider got, the stored settings and the clip files
-// must be the same text. With voice.py present, uses portal/.venv or NAKO_PARITY_PYTHON.
-// From portal/server: PARITY_RECORD=1 bun test voice/voice.test.ts
-// PARITY_NO_PYTHON=1 uses only the recorded answers.
+// must be the same text. Python's answers are recorded in expected.json.
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { join, relative } from "node:path";
 import { PyTypeError } from "../pybase64.ts";
 import { PyValueError } from "../pyjson.ts";
 import { pyJson, pyParse, StoreError } from "../store/python.ts";
@@ -18,11 +16,6 @@ import { cases, type VoiceCase } from "./cases.ts";
 import { ClipMissing, kinds, pieces, speakable, Voice, VoiceCrash, words } from "./voice.ts";
 
 const here = import.meta.dir;
-const python = process.env.NAKO_PARITY_PYTHON ?? resolve(here, "../../.venv/bin/python");
-
-const live = process.env.PARITY_NO_PYTHON !== "1" && ["voice", "store"].every(name =>
-  existsSync(resolve(here, `../../dashboard/portal/${name}.py`)));
-const record = process.env.PARITY_RECORD === "1";
 const fixture = join(here, "expected.json");
 
 type Request = { method: string; path: string; key: string | null; type: string | null; body: string };
@@ -113,22 +106,7 @@ test("voice.ts gives the same results, requests, settings and clips as voice.py 
   const root = mkdtempSync(join(tmpdir(), "nako-voice-parity-"));
   try {
     const all = cases();
-    if (record && !live) throw new Error("Cannot re-record without the Python voice module");
-    let expected: string[];
-    if (live) {
-      const file = join(root, "cases.json");
-      writeFileSync(file, JSON.stringify(all));
-      const out = Bun.spawnSync([python, "-I", join(here, "parity_driver.py"), "run", file, join(root, "py")], { stdout: "pipe", stderr: "pipe" });
-      if (out.exitCode !== 0) throw new Error(`parity_driver failed:\n${out.stderr.toString()}`);
-      expected = out.stdout.toString().split("\n").slice(0, -1);
-      const rendered = JSON.stringify(expected, null, 2) + "\n";
-      if (record) writeFileSync(fixture, rendered);
-      else if (!existsSync(fixture) || readFileSync(fixture, "utf8") !== rendered) {
-        throw new Error("Python voice answers changed; re-record with PARITY_RECORD=1 bun test voice/voice.test.ts");
-      }
-    } else {
-      expected = JSON.parse(readFileSync(fixture, "utf8")) as string[];
-    }
+    const expected = JSON.parse(readFileSync(fixture, "utf8")) as string[];
     expect(expected.length).toBe(all.length);
     let ops = 0;
     for (const [i, case_] of all.entries()) {

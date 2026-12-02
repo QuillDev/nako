@@ -5,6 +5,7 @@
  */
 import { join } from "node:path";
 import { LinkConnectionError, ValueError } from "../../../../agent/src/transports/portal-peer.ts";
+import { PyValueError } from "../../pyjson.ts";
 import { pyJson } from "../../store/python.ts";
 import { Store } from "../../store/store.ts";
 import { GATEWAY_PATH, GatewayLink, badToken, localTokenOk, type GatewaySocket, type LinkHub } from "../link.ts";
@@ -22,7 +23,7 @@ let next = 0;
 
 /** Python's exception names, for the errors a call can end in. */
 function errorName(error: unknown) {
-  if (error instanceof ValueError) return "ValueError";
+  if (error instanceof ValueError || error instanceof PyValueError) return "ValueError";
   if (error instanceof LinkConnectionError) return "ConnectionError";
   if (error instanceof Error && error.name === "TimeoutError") return "TimeoutError";
   return "RuntimeError";

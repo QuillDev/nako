@@ -184,18 +184,37 @@ async def settings_and_cached_speech(h):
     h.result("voice key presence is unknown without a secrets plugin", [] if all(
         json.loads(body)["kinds"][0]["has_key"] is None for _, _, body in answers
     ) else ["expected null key presence"])
-    for side in (h.a, h.b):
+    sides = (h.a, h.b)
+    for side in sides:
         side.fake.vault = {}
         side.task.cancel()
-        await asyncio.gather(side.task, return_exceptions=True)
+    await asyncio.gather(*(side.task for side in sides), return_exceptions=True)
     try:
+        # The first /ws frame reports the hub's current connection state. If the
+        # close is still being processed, the hub broadcasts the transition later.
+        for side in sides:
+            try:
+                async with asyncio.timeout(3):
+                    async with h.http.ws_connect(side.url + "/ws", headers=h.headers()) as ws:
+                        while (await ws.receive_json()).get("kind") != "hub.disconnected":
+                            pass
+            except TimeoutError:
+                h.result("voice agent disconnect", [f"{side.name} did not report hub.disconnected within 3 seconds"])
+                return
+
         answers = await check("settings with agent offline", "GET")
-        h.result("voice key presence is unknown offline", [] if all(
-            json.loads(body)["kinds"][0]["has_key"] is None for _, _, body in answers
-        ) else ["expected null key presence"])
+        diffs = []
+        for side, (status, _, body) in zip(sides, answers, strict=True):
+            try:
+                unknown = status == 200 and json.loads(body)["kinds"][0]["has_key"] is None
+            except (ValueError, KeyError, IndexError, TypeError):
+                unknown = False
+            if not unknown:
+                diffs.append(f"{side.name}: expected settings with null key presence, got HTTP {status}: {body[:200]!r}")
+        h.result("voice key presence is unknown offline", diffs)
         await post("change speed while offline", "/speed", {"speed": 2})
     finally:
-        for side in (h.a, h.b):
+        for side in sides:
             await side.dial(h.http)
 
 

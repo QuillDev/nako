@@ -25,7 +25,7 @@ const [configPath, portArg, pythonArg, routesArg] = process.argv.slice(2);
 if (!configPath || !portArg || !pythonArg) throw new Error("Usage: bun portal/server/front-main.ts <server.json> <port> <python-port> [routes.json]");
 const config = z.object({
   data: z.string(), origin: z.url(), android_cert_sha256: z.string().nullish(), android_release_dir: z.string().nullish(), desktop_release_dir: z.string().nullish(),
-  home: z.string().nullish(), environments_command: z.unknown(), environments_stop_command: z.unknown(),
+  home: z.string().nullish(), environments_command: z.string().nullish(), environments_stop_command: z.string().nullish(),
 }).parse(await Bun.file(configPath).json());
 const port = z.coerce.number().int().min(1).max(65534).parse(portArg);
 const python = z.coerce.number().int().min(1).max(65534).parse(pythonArg);

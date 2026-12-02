@@ -9,7 +9,7 @@ import { z } from "zod";
 // port+1, so everything that dialed the Python server before now reaches the front. Both are this
 // process's children: when either exits (a crash, or Python's handover after it answers 409 on
 // /gateway) this stops the other and exits non-zero, so the service starts both again from the
-// selected release. `--check` only proves the front can start here (its code builds, its routes parse).
+// selected release. A front that dies before it listens exits 3 instead, and portal.sh runs Python alone. `--check` only proves the front can start here (its code builds, its routes parse).
 // Usage: bun portal/server/serve.ts [--check] <python> <server.json>
 const args = process.argv.slice(2);
 const check = args[0] === "--check";
@@ -58,12 +58,15 @@ async function stop(code: number) {
   process.exit(code);
 }
 
-function start(name: string, argv: string[]) {
-  const child = Bun.spawn(argv, { stdio: ["ignore", "inherit", "inherit"] });
+// Exit code telling scripts/portal.sh the front died before it listened, so Python should run alone.
+const FRONT_FAILED = 3;
+
+function startPython() {
+  const child = Bun.spawn([python!, join(import.meta.dir, "../dashboard/serve.py"), pythonConfig], { stdio: ["ignore", "inherit", "inherit"] });
   children.push(child);
   void child.exited.then((code) => {
     if (stopping) return;
-    console.error(`portal: the ${name} exited (${code}); stopping the portal so its service starts it again`);
+    console.error(`portal: the Python server exited (${code}); stopping the portal so its service starts it again`);
     void stop(1);
   });
 }
@@ -78,7 +81,22 @@ const listening = (at: number) => new Promise<boolean>((done) => {
 });
 
 for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, () => void stop(0));
-start("Python server", [python, join(import.meta.dir, "../dashboard/serve.py"), pythonConfig]);
+startPython();
 // The front opens portal.db, which Python makes on a first start; Python may also wait for an older server to free its ports.
 while (!stopping && !(await listening(pythonPort + 1))) await Bun.sleep(250);
-if (!stopping) start("Bun front", [process.execPath, join(import.meta.dir, "front-main.ts"), configPath, String(port), String(pythonPort)]);
+if (!stopping) {
+  // front-main prints its URL once it listens; dying before that is a front that can't start here.
+  let up = false;
+  const frontArgv = [process.execPath, join(import.meta.dir, "front-main.ts"), configPath, String(port), String(pythonPort)];
+  const child = Bun.spawn(frontArgv, { stdio: ["ignore", "pipe", "inherit"] });
+  children.push(child);
+  void child.stdout.pipeTo(new WritableStream({ write(chunk) {
+    up = true;
+    process.stdout.write(chunk);
+  } }));
+  void child.exited.then((code) => {
+    if (stopping) return;
+    console.error(up ? `portal: the Bun front exited (${code}); stopping the portal so its service starts it again` : `portal: the Bun front exited (${code}) before it listened`);
+    void stop(up ? 1 : FRONT_FAILED);
+  });
+}

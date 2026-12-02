@@ -130,9 +130,17 @@ async def main(config_path):
         port = int(config["port"])
         token = (data / "local-token").read_text().strip()
         sites = [(portal.app(), "127.0.0.1", port), (portal.local_app(token, link), "127.0.0.1", port + 1)]
-        tasks = [loop.create_task(ops.refresh())]
-        if portal.prs is not None:
-            tasks.append(loop.create_task(portal.prs.run(lambda: bool(hub.clients))))
+        # Behind the Bun front (its launcher marks this copy of the settings), Bun answers every route
+        # and owns the agent: the work that needs no request runs there, once, not here as well.
+        behind_front = config.get("behind_front") is True
+        tasks = []
+        if behind_front:
+            portal.watchdog = False
+            log.info("portal: behind the Bun front; PR sync, the restart watchdog and the agent version check run there")
+        else:
+            tasks.append(loop.create_task(ops.refresh()))
+            if portal.prs is not None:
+                tasks.append(loop.create_task(portal.prs.run(lambda: bool(hub.clients))))
         runners = []
         for app, host, at in sites:
             runner = web.AppRunner(app, access_log=None)

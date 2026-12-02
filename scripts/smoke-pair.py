@@ -86,6 +86,8 @@ class Pair:
         self.local = f'http://127.0.0.1:{self.port + 1}'
         self.origin = f'http://localhost:{self.port}'
         self.config = data / 'server.json'
+        # Both servers' output, kept to check what each one started.
+        self.log = data.parent / 'portal.log'
         cleanup.callback(lambda: self.child and stop(self.child))
         self.child = None
 
@@ -98,10 +100,21 @@ class Pair:
         (self.data / 'local-url').unlink(missing_ok=True)
         argv = ['bash', self.root / 'scripts/portal.sh', self.config] if self.front else \
             [self.root / 'portal/.venv/bin/python', self.root / 'portal/dashboard/serve.py', self.config]
-        self.child = subprocess.Popen(argv, env=self.env)
+        with self.log.open('ab') as log:
+            self.child = subprocess.Popen(argv, env=self.env, stdout=log, stderr=subprocess.STDOUT)
         wait(lambda: (self.data / 'local-url').is_file() and listening(self.port) and listening(self.port + 1), self.child, 60)
         # Behind the front, Python's local-url names the front's loopback port, not its own.
         assert (self.data / 'local-url').read_text().strip() == self.local, (self.data / 'local-url').read_text()
+
+
+def pollers(pair):
+    """Which servers polled GitHub for PRs and which skipped the background work: Python logs with a
+    level (`WARNING prs: ...`), Bun's PR service writes the bare line (`prs: ...`)."""
+    lines = pair.log.read_text(errors='replace').splitlines()
+    python = [line for line in lines if ' WARNING prs: ' in line or ' INFO prs: ' in line]
+    bun = [line for line in lines if line.startswith('prs: ')]
+    skipped = [line for line in lines if 'portal: behind the Bun front' in line]
+    return python, bun, skipped
 
 
 def listening(port):
@@ -209,8 +222,22 @@ def smoke(root, front):
         print('Portal and release CLI each promoted a new gateway; the original chat answered again')
         print('signed-in Portal found the historical tool failure through the agent gateway')
         print('portal created a chat, bun answered /status, and portal read the reply')
+        python_polls, bun_polls, skipped = pollers(pair)
         if not front:
+            # Python alone skips nothing; with gh on PATH its PR sync tries GitHub (and fails,
+            # signed out): one poller, Python.
+            assert not skipped, skipped
+            if shutil.which('gh'):
+                assert python_polls and not bun_polls, (python_polls, bun_polls)
+            print(f'Python alone ran its own PR sync ({len(python_polls)} line(s)) and skipped nothing')
             return
+        # Behind the front, Python starts no PR sync, restart watchdog or version check; only Bun polls.
+        assert len(skipped) == 1, skipped
+        assert not python_polls, python_polls
+        if shutil.which('gh'):
+            assert bun_polls, 'the Bun front never started PR sync'
+        print(f'behind the front, Python skipped PR sync, the restart watchdog and the version check; '
+              f'only Bun polled GitHub ({len(bun_polls)} line(s), none from Python)')
         frames = asyncio.run(streamed(pair, login, session))
         wait(lambda: len(answers(pair, token, transcript)) == 3, agent)
         print(f'/ws streamed the reply to a chat sent through the app ({len(frames)} frames: {sorted({f.get("type") or f["kind"] for f in frames})})')

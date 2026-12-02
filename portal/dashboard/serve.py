@@ -32,7 +32,7 @@ from portal.server import Portal
 from portal.store import Store
 
 log = logging.getLogger("hermes.portal")
-WEB_ROOT = Path(__file__).resolve().parent / "web"
+WEB_ROOT = Path(__file__).resolve().parents[1] / "web-dist"
 BIND_RETRY = 2
 # Another server still holding the port this long means one is already serving: leave it be.
 BIND_GIVE_UP = 120

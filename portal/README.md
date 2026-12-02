@@ -5,7 +5,7 @@ A private, passkey-protected portal for Nako. Create and continue portal-native 
 ## Architecture
 
 - `dashboard/serve.py` starts the standalone portal server (systemd/launchd run it from the installed release). The Bun agent in `../agent` dials its loopback link.
-- `dashboard/portal/` contains the Python HTTP/WebSocket server, authentication, storage and gateway link. `web/` contains the React/TypeScript UI; its production build is served from `dashboard/web/`.
+- `dashboard/portal/` contains the Python HTTP/WebSocket server, authentication, storage and gateway link. `web/` contains the React/TypeScript UI; its production build is served from `web-dist/`.
 - `desktop/` is an Electron shell with browser sign-in, notifications, a floating companion and signed updates. Linux AppImage and Windows builds update from the portal; the macOS app updates through Homebrew.
 - `android/` is a Kotlin WebView shell with a direct alert socket, an optional bubble and APK updates.
 

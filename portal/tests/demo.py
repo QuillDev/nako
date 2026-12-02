@@ -439,7 +439,7 @@ async def main(port):
         hub,
         store,
         origin=origin,
-        web_root=ROOT / "dashboard" / "web",
+        web_root=ROOT / "web-dist",
         desktop_release_dir=os.environ.get("NAKO_DESKTOP_RELEASE_DIR"),
         environments=environments,
         machine_load=load if load.available else None,

@@ -35,7 +35,7 @@ def python_routes():
     with tempfile.TemporaryDirectory() as data:
         store = Store(Path(data) / "portal.db")
         link = GatewayLink("code", store=store)
-        portal = Portal(Hub(link), store, origin="https://portal.example.test", web_root=ROOT / "dashboard" / "web")
+        portal = Portal(Hub(link), store, origin="https://portal.example.test", web_root=ROOT / "web-dist")
         return listed("public", portal.app()) + listed("local", portal.local_app("token", link))
 
 

@@ -49,12 +49,12 @@ function formatEmojiData(): Plugin {
   }
 }
 
-// The build lands in dashboard/web, which the portal serves as-is.
+// The build lands in web-dist, which the portal serves as-is.
 export default defineConfig({
   plugins: [stableFonts, react(), tailwindcss(), preloadFirstPaint(), formatEmojiData()],
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   build: {
-    outDir: fileURLToPath(new URL("../dashboard/web", import.meta.url)),
+    outDir: fileURLToPath(new URL("../web-dist", import.meta.url)),
     emptyOutDir: true,
     chunkSizeWarningLimit: 2000,
   },

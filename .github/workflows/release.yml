@@ -46,7 +46,7 @@ jobs:
             version=${stable#v}-nightly.$(date -u +%Y%m%d%H%M%S).${GITHUB_SHA::7}
           fi
           out=$(mktemp -d)
-          git add --all --force -- portal/dashboard/web
+          git add --all --force -- portal/web-dist
           git archive --format=tar.gz -o "$out/nako-$version.tar.gz" "$(git write-tree)"
           sha=$(sha256sum "$out/nako-$version.tar.gz" | cut -d' ' -f1)
           sed -e "s/@VERSION@/$version/" -e "s/@TAG@/$tag/" -e "s/@SHA@/$sha/" scripts/release/install.sh >"$out/install.sh"

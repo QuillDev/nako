@@ -175,7 +175,7 @@ async def run_case(case, where):
     inspector = None
     if case.get("inspector"):
         inspector = GroupInspector(where / "home", preview_hosts=("example.test",), own_hosts=(HOST,), clock=lambda: NOW)
-    portal = Portal(hub, store, origin=ORIGIN, web_root=ROOT / "dashboard" / "web", inspector=inspector, read_only=case.get("read_only", False), clock=lambda: NOW)
+    portal = Portal(hub, store, origin=ORIGIN, web_root=ROOT / "web-dist", inspector=inspector, read_only=case.get("read_only", False), clock=lambda: NOW)
     servers = {"public": TestServer(public_app(portal)), "local": TestServer(portal.local_app(TOKEN))}
     for server in servers.values():
         await server.start_server()

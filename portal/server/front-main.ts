@@ -31,7 +31,7 @@ if (!configPath || !portArg || !pythonArg) throw new Error("Usage: bun portal/se
 const config = z.object({
   data: z.string(), origin: z.url(), android_cert_sha256: z.string().nullish(), android_release_dir: z.string().nullish(), desktop_release_dir: z.string().nullish(),
   home: z.string().nullish(), environments_command: z.string().nullish(), environments_stop_command: z.string().nullish(),
-  // Python serves dashboard/web beside serve.py; only the parity harness names another one.
+  // Both servers serve web-dist by default; the parity harness supplies its own web root.
   web_root: z.string().nullish(),
   code: z.string().nullish(), contact: z.string().nullish(), github_user: z.string().nullish(),
   hermes: z.array(z.string()).nullish(), agent: z.string().nullish(),
@@ -91,7 +91,7 @@ if (alone || routes.some((route) => route.mode === "native")) {
     ...bun?.routes,
     // Last: its /{path:.*} takes whatever no route above names, as in Python's route order.
     ...staticRoutes(store, portalOrigin(config.origin), {
-      webRoot: config.web_root ?? fileURLToPath(new URL("../dashboard/web", import.meta.url)),
+      webRoot: config.web_root ?? fileURLToPath(new URL("../web-dist", import.meta.url)),
       androidReleaseDir: config.android_release_dir || undefined,
       desktopReleaseDir: config.desktop_release_dir || undefined,
     }),

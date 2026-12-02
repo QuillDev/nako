@@ -13,7 +13,7 @@ import { favoriteId, type ModelFavorite } from "@/lib/model-favorites"
 export const modelChoice = d.object({
   provider: d.string(), model: d.string(), presetId: d.string().optional(),
   cacheRates6h: d.array(d.object({ provider: d.string(), rate: d.number() })).optional(),
-  providers: d.array(d.object({ provider: d.string(), label: d.string(), models: d.array(d.string()) })),
+  providers: d.array(d.object({ provider: d.string(), label: d.string(), models: d.array(d.string()) })).optional(),
   effort: d.string().optional(), speed: d.string().optional(),
   efforts: d.array(d.string()).optional(), speeds: d.array(d.string()).optional(), overridden: d.boolean().optional(),
 })
@@ -66,9 +66,9 @@ export function ModelPicker({ value, onPick, label = "Model", disabled = false, 
   const [error, setError] = useState("")
   const favorites = useModelFavorites()
   const search = useRef<HTMLInputElement>(null)
-  const catalog = new Map(value.providers.map(provider => [modelProviderKey(provider.provider), provider]))
+  const catalog = new Map((value.providers ?? []).map(provider => [modelProviderKey(provider.provider), provider]))
   const presets = useModelPresets()
-  const presetsOnly = named && presets.length > 0
+  const presetsOnly = named && (presets.length > 0 || !value.providers)
   const activePreset = presetsOnly ? presets.find(item => presetMatches(item, value)) : undefined
   const supportsTuning = value.efforts !== undefined || value.speeds !== undefined
   const preset = {
@@ -145,9 +145,9 @@ export function ModelPicker({ value, onPick, label = "Model", disabled = false, 
         <Command label="Model presets" loop>
           <CommandInput aria-label="Search presets" placeholder="Search presets…" />
           <DropdownList className="p-1">
-            <CommandEmpty>No preset matches.</CommandEmpty>
+            <CommandEmpty>{presets.length ? "No preset matches." : "No presets yet."}</CommandEmpty>
             {presets.map(item => {
-              const available = catalog.get(modelProviderKey(item.pick.provider))?.models.includes(item.pick.model)
+              const available = !value.providers || catalog.get(modelProviderKey(item.pick.provider))?.models.includes(item.pick.model)
               return <CommandItem key={item.id} value={`${item.name} ${item.id}`} keywords={[presetDetails(item)]}
                 disabled={saving || !available} className="min-h-11" onSelect={() => void save({ ...item.pick, presetId: item.id })}>
                 <PresetIcon icon={item.icon} />
@@ -167,7 +167,7 @@ export function ModelPicker({ value, onPick, label = "Model", disabled = false, 
           {shownFavorites.length > 0 && <CommandGroup heading="Favorites" className="mb-1 border-b pb-2">
             {shownFavorites.map(pick => renderRow(pick, [catalog.get(modelProviderKey(pick.provider))?.label, details(pick)].filter(Boolean).join(" · ")))}
           </CommandGroup>}
-          {value.providers.map(p => {
+          {(value.providers ?? []).map(p => {
             const shown = p.models.map(model => ({ provider: p.provider, model }))
               .filter(pick => !starred.has(favoriteId(pick)) && matches(pick.model, p.label))
             return shown.length ? <CommandGroup heading={p.label} key={p.provider}>{shown.map(pick => renderRow(pick))}</CommandGroup> : null

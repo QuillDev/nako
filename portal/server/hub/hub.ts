@@ -541,9 +541,9 @@ export class Hub {
 
   async sessionModel(session: string) {
     if (!truthy(await this.backend("chat_of", session))) throw new PyValueError("No chat with that id");
-    const [current, providers] = await Promise.all([this.backend("session_model", session), this.models()]);
+    const current = await this.backend("session_model", session);
     if (current === null || current === undefined) throw new PyValueError("model-controls is not enabled");
-    return { ...plainObject(current), providers };
+    return plainObject(current);
   }
 
   async setSessionModel(session: string, body: unknown): Promise<Record<string, unknown>> {

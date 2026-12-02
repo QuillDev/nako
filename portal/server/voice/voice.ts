@@ -5,6 +5,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { b64decode } from "../pybase64.ts";
 import { loads, loadsBody, PyValueError } from "../pyjson.ts";
 import { isDict, PyFloat, pyContains, pyEq, pyGet, pyItem, pyIter, pyJson, pyParse, pyRepr, pyStr, pyTruthy, pyTypeName } from "../store/python.ts";
 import type { Store } from "../store/store.ts";
@@ -84,34 +85,6 @@ async function providerError(label: string, response: Response) {
   }
   if (response.status === 401) return `${label} didn't accept the API key`;
   return pyTruthy(message) ? `${label} said: ${pyStr(message)}` : `${label} answered ${response.status}`;
-}
-
-const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-/** `base64.b64decode(text)`: characters outside the alphabet are skipped and decoding goes on past `=`. */
-export function b64decode(text: unknown): Uint8Array {
-  if (typeof text !== "string") return crash(`argument should be a bytes-like object or ASCII string, not '${pyTypeName(text)}'`);
-  for (const ch of text) if (ch.codePointAt(0)! > 0x7f) fail("string argument should contain only ASCII characters");
-  const out: number[] = [];
-  let quad = 0, left = 0, pads = 0, data = 0;
-  for (const ch of text) {
-    if (ch === "=") {
-      pads++;
-      continue;
-    }
-    const value = B64.indexOf(ch);
-    if (value < 0) continue;
-    pads = 0;
-    data++;
-    if (quad === 0) left = value;
-    else if (quad === 1) { out.push(((left << 2) | (value >> 4)) & 0xff); left = value & 0x0f; }
-    else if (quad === 2) { out.push(((left << 4) | (value >> 2)) & 0xff); left = value & 0x03; }
-    else out.push(((left << 6) | value) & 0xff);
-    quad = (quad + 1) % 4;
-  }
-  if (quad === 1) fail(`Invalid base64-encoded string: number of data characters (${data}) cannot be 1 more than a multiple of 4`);
-  if (quad > 1 && quad + pads < 4) fail("Incorrect padding");
-  return Uint8Array.from(out);
 }
 
 class ElevenLabs {

@@ -7,6 +7,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
+import { PyTypeError } from "../pybase64.ts";
 import { PyValueError } from "../pyjson.ts";
 import { pyJson, pyParse, StoreError } from "../store/python.ts";
 import { Store } from "../store/store.ts";
@@ -39,7 +40,7 @@ function outcome(op: string, error: unknown) {
   if (error instanceof PyValueError) return { error: ["ValueError", error.message] };
   if (error instanceof StoreError && error.badRequest) return { error: ["ValueError", error.message] };
   if (op === "clip_path" && error instanceof ClipMissing) return { error: ["LookupError"] };
-  if (error instanceof VoiceCrash || error instanceof StoreError || error instanceof PyCrash) return { error: ["crash"] };
+  if (error instanceof VoiceCrash || error instanceof PyTypeError || error instanceof StoreError || error instanceof PyCrash) return { error: ["crash"] };
   throw error;
 }
 

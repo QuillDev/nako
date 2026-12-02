@@ -19,7 +19,8 @@ import { GroupInspector, previewHostsFor } from "./overview/overview.ts";
 import { PyTimeoutError, portalOrigin, requireLogin, type Handler } from "./reply.ts";
 import { groupHandlers, groupRoutes } from "./routes/groups.ts";
 import { localApp } from "./routes/local.ts";
-import { ShownFiles, sessionsRoutes } from "./routes/sessions.ts";
+import { messageRoutes } from "./routes/messages.ts";
+import { ShownFiles, sessionWriteRoutes, sessionsRoutes } from "./routes/sessions.ts";
 import type { Store } from "./store/store.ts";
 
 export type FlipConfig = { data: string; origin: string; code: string; contact: string; home?: string | null };
@@ -98,6 +99,9 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
   /** The public routes that need hub state. */
   const routes: Record<string, Handler> = {
     ...sessionsRoutes(store, origin, hub, new ShownFiles(clock), { inspector }),
+    // PR tracking needs `gh` (serve.py skips it without one); not ported into the flip yet.
+    ...sessionWriteRoutes(store, origin, api, { prs: null }),
+    ...messageRoutes(store, origin, api),
     ...groupRoutes(groups, (request) => requireLogin(store, request, cookie)),
   };
 

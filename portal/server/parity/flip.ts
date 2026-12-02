@@ -6,9 +6,14 @@
  * Then run the harness with it: `.venv/bin/python -I server/parity/harness.py --routes <out.json>`. */
 import type { Route } from "../front.ts";
 
-/** The public rows flip.ts serves (routes/sessions.ts and routes/groups.ts). */
+/** The public rows flip.ts serves (routes/sessions.ts, routes/messages.ts and routes/groups.ts), every method. */
 const PUBLIC = new Set([
   "/api/sessions", "/api/sessions/{session}",
+  // routes/sessions.ts sessionWriteRoutes (#170) and routes/messages.ts (#172)
+  "/api/sessions/{session}/model", "/api/sessions/{session}/processes", "/api/sessions/{session}/processes/{process}/log",
+  "/api/sessions/{session}/command", "/api/sessions/{session}/stop", "/api/sessions/{session}/archive",
+  "/api/sessions/{session}/pin", "/api/sessions/{session}/title", "/api/sessions/{session}/votes",
+  "/api/sessions/{session}/prs", "/api/requests/{request}", "/api/sessions/{session}/messages",
   "/api/sessions/{session}/group", "/api/groups", "/api/groups/{group}", "/api/groups/{group}/overview",
   "/api/groups/{group}/spawn", "/api/groups/{group}/broadcast", "/api/groups/{group}/archive-idle", "/api/groups/{group}/remove",
 ]);
@@ -17,11 +22,7 @@ const SERVED = new Set(["GET", "HEAD", "POST", "DELETE"]);
 const out = process.argv[2];
 if (!out) throw new Error("Usage: bun parity/flip.ts <out.json>");
 const table: Route[] = await Bun.file(new URL("routes.json", import.meta.url).pathname).json();
-// Methods the ported handlers answer, per public path (a POST /api/sessions is still Python's create).
-const publicMethods: Record<string, string[]> = {
-  "/api/sessions": ["GET", "HEAD"],
-  "/api/sessions/{session}": ["GET", "HEAD"],
-};
+const publicMethods: Record<string, string[]> = {};
 const flipped = table.map((route) => {
   const local = route.listener === "local" && SERVED.has(route.method);
   const pub = route.listener === "public" && PUBLIC.has(route.path) && (publicMethods[route.path] ?? ["GET", "HEAD", "POST"]).includes(route.method);

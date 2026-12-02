@@ -243,7 +243,9 @@ export class GatewayLink {
   /** Become the hub's backend: its calls go over this link from now on. */
   serve(hub: LinkHub & { backend?: unknown }) {
     this.hub = hub;
-    hub.backend = (method: string, ...args: unknown[]) => this.call(method, ...args);
+    // `inbound` is the one call that encodes first (Python's `GatewayLink.inbound`): files go as base64.
+    hub.backend = (method: string, ...args: unknown[]) =>
+      method === "inbound" ? this.inbound(...(args as Parameters<GatewayLink["inbound"]>)) : this.call(method, ...args);
     hub.connected = false;
     return this;
   }
@@ -441,10 +443,10 @@ export class GatewayLink {
 
   /** A message from the person, as the agent sees it; files go as base64. The trailing arguments
    * are only sent when given, so an agent from before them still takes the call. */
-  inbound(chat: unknown, text: unknown, files: Array<Map<string, unknown>>, clientId: unknown = null, sender: unknown = null) {
+  inbound(chat: unknown, text: unknown, files: Array<Map<string, unknown> | Record<string, unknown>>, clientId: unknown = null, sender: unknown = null) {
     const encoded = files.map((file) => {
-      const copy = new Map(file);
-      copy.set("data", Buffer.from(file.get("data") as Uint8Array).toString("base64"));
+      const copy = new Map(file instanceof Map ? file : Object.entries(file));
+      copy.set("data", Buffer.from(copy.get("data") as Uint8Array).toString("base64"));
       return copy;
     });
     if (sender !== null) return this.call("inbound", chat, text, encoded, clientId, sender);

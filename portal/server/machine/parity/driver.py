@@ -7,7 +7,9 @@ directories afterwards and compares the lines as text. Values are tagged so noth
 way: ints are {"int": str}, floats {"float": repr}. An exception is {"error": [class name, str()]}.
 """
 
+import asyncio
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -15,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "dashboard"))
 
-from portal import machine_load  # noqa: E402
+from portal import environments, machine_load  # noqa: E402
 
 
 def encode(value):
@@ -101,7 +103,91 @@ def run_load(case, base):
     return {"steps": out, "clock_calls": clock.calls, "consts": encode([machine_load.WARN_AT, machine_load.WINDOW])}
 
 
-RUNNERS = {"machine_load": run_load}
+def sub(value, base):
+    """$BASE is the case's folder, $PY the Python running this driver."""
+    if isinstance(value, str):
+        return value.replace("$BASE", str(base)).replace("$PY", sys.executable)
+    if isinstance(value, list):
+        return [sub(v, base) for v in value]
+    if isinstance(value, dict):
+        return {k: sub(v, base) for k, v in value.items()}
+    return value
+
+
+async def attempt_async(make):
+    try:
+        return {"ok": encode(await make())}
+    except Exception as error:  # noqa: BLE001 - the class and message are what's compared
+        return {"error": [type(error).__name__, str(error)]}
+
+
+async def wait_file(path):
+    for _ in range(500):
+        if os.path.exists(path):
+            return True
+        await asyncio.sleep(0.02)
+    return False
+
+
+def run_env(case, base):
+    return asyncio.run(_run_env(case, base))
+
+
+async def _run_env(case, base):
+    clock = Clock()
+    env = None
+    tasks = {}
+    out = []
+
+    async def call(step):
+        nonlocal env
+        op = step["op"]
+        if op == "new":
+            kwargs = {k: step[k] for k in ("stop_command", "ttl", "timeout", "stop_timeout") if k in step}
+
+            async def make():
+                nonlocal env
+                env = environments.Environments(step["command"], clock=clock, **kwargs)
+                return [env.args, env.stop_args]
+
+            return await attempt_async(make)
+        if op == "read":
+            return await attempt_async(lambda: env.read())
+        if op == "stop":
+            return await attempt_async(lambda: env.stop(step["name"]))
+        if op == "parse":
+            return await attempt_async(lambda: asyncio.sleep(0, environments.parse(step["raw"])))
+        if op == "exec":
+            return await attempt_async(lambda: environments._exec(step["argv"], step["timeout"]))
+        raise SystemExit(f"unknown op {op}")
+
+    for raw in case["steps"]:
+        step = sub(raw, base)
+        op = step["op"]
+        if "now" in step:
+            clock.now = float(step["now"])
+        if op == "files":
+            put(base, step["files"])
+            out.append(None)
+        elif op == "start":
+            tasks[step["id"]] = asyncio.ensure_future(call(step["call"]))
+            await asyncio.sleep(0)
+            out.append(None)
+        elif op == "await":
+            out.append(await tasks.pop(step["id"]))
+        elif op == "wait_file":
+            out.append(await wait_file(step["path"]))
+        elif op == "text":
+            path = Path(step["path"])
+            out.append(path.read_text() if path.exists() else None)
+        elif op == "state":
+            out.append(encode([env.cached is None, env.generation, env.running is None]))
+        else:
+            out.append(await call(step))
+    return {"steps": out, "clock_calls": clock.calls, "consts": encode([environments.MAX_ITEMS, environments.MAX_LINKS, list(environments.STATUSES)])}
+
+
+RUNNERS = {"machine_load": run_load, "environments": run_env}
 
 
 def main():

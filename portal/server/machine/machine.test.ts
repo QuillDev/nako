@@ -11,7 +11,7 @@ import { runCases } from "./parity/run.ts";
 const here = import.meta.dir;
 const python = process.env.NAKO_PARITY_PYTHON ?? resolve(here, "../../.venv/bin/python");
 
-test("the machine port gives the same results as the Python modules on every case", () => {
+test("the machine port gives the same results as the Python modules on every case", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-machine-parity-"));
   try {
     const file = join(root, "cases.json");
@@ -19,11 +19,11 @@ test("the machine port gives the same results as the Python modules on every cas
     const out = Bun.spawnSync([python, "-I", join(here, "parity/driver.py"), file, join(root, "work")], { stdout: "pipe", stderr: "pipe" });
     if (out.exitCode !== 0) throw new Error(`driver.py failed:\n${out.stderr.toString()}`);
     const expected = out.stdout.toString().split("\n").slice(0, -1);
-    const actual = runCases(CASES, join(root, "work"));
+    const actual = await runCases(CASES, join(root, "work"), python);
     expect(actual.length).toBe(CASES.length);
     actual.forEach((line, i) => expect(line).toBe(expected[i]!));
     console.log(`machine parity: ${CASES.length} cases equal`);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-});
+}, 120_000);

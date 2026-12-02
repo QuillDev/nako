@@ -127,4 +127,191 @@ export const LOAD_CASES: Case[] = [
   ]),
 ];
 
-export const CASES: Case[] = [...LOAD_CASES];
+
+// Environments. $BASE is the case's folder, $PY the Python running the driver (the fake commands
+// are small Python scripts both sides run the same way).
+const env = (name: string, steps: Step[]): Case => ({ name, module: "environments", steps });
+const printer = (output: string, { exit = 0, stderr = "" } = {}) =>
+  `import sys\nopen(${JSON.stringify("$BASE/runs")}, 'a').write('x')\nsys.stdout.write(${JSON.stringify(output)})\nsys.stderr.write(${JSON.stringify(stderr)})\nsys.exit(${exit})\n`;
+const cmd = (script = "envs.py") => ["$PY", "-I", `$BASE/${script}`];
+const script = (name: string, body: string) => files({ [name]: body });
+const lists = (output: string, opts?: { exit?: number; stderr?: string }) => script("envs.py", printer(output, opts));
+const listed = (envs: unknown[], extra: Record<string, unknown> = {}) => JSON.stringify({ environments: envs, ...extra });
+const newEnv = (extra: Record<string, unknown> = {}): Step => ({ op: "new", command: cmd(), ...extra });
+const readEnv = (now?: number): Step => ({ op: "read", ...(now === undefined ? {} : { now }) });
+const parse = (raw: string): Step => ({ op: "parse", raw });
+const runs: Step = { op: "text", path: "$BASE/runs" };
+const stopper = "import sys\nopen(" + JSON.stringify("$BASE/stopped") + ", 'a').write(sys.argv[-1] + '\\n')\n";
+const STOP = { stop_command: [...cmd("stop.py"), "--keep-data"] };
+const many = (n: number, f: (i: number) => unknown) => Array.from({ length: n }, (_, i) => f(i));
+
+export const ENV_CASES: Case[] = [
+  // The pytest cases.
+  env("the page lists what the command prints", [
+    lists(JSON.stringify({
+      title: "Stacks",
+      environments: [
+        { name: "feature-x", status: "running", session: "20261104_101500_ab12cd", links: [
+          { label: "app", url: "https://feature-x.example.test/" },
+          { label: "local file", url: "file:///etc/passwd" },
+          { label: "script", url: "javascript:alert(1)" },
+        ] },
+        { name: "half-up", status: "partial", detail: "3 of 7 running", session: "../../etc" },
+        { name: "odd", status: "exploded" },
+        { status: "running" },
+      ],
+      links: [{ label: "sign in", url: "https://gate.example.test/key" }],
+    })), newEnv(), readEnv(),
+  ]),
+  env("the title defaults when the command gives none", [lists(listed([])), newEnv(), readEnv()]),
+  env("a failing command says why (its last stderr line)", [lists("", { exit: 3, stderr: "warming up\nstate dir missing\n" }), newEnv(), readEnv()]),
+  env("output that isn't the expected JSON is an error", [lists("stack-a running\n"), newEnv(), readEnv()]),
+  env("a missing program is an error, not a crash", [{ op: "new", command: ["$BASE/nope"] }, readEnv()]),
+  env("reads close together run the command once", [lists(listed([])), newEnv({ ttl: 60 }), readEnv(), readEnv(), readEnv(), runs]),
+  env("a slow command times out", [script("slow.py", "import time\ntime.sleep(5)\n"), { op: "new", command: cmd("slow.py"), timeout: 0.3 }, readEnv()]),
+  env("memory shows only for a non-negative int", [lists(listed([
+    { name: "big", status: "running", memory: 6_500_000_000 },
+    { name: "odd", status: "running", memory: "lots" },
+    { name: "negative", status: "running", memory: -1 },
+    { name: "zero", status: "running", memory: 0 },
+    { name: "bool", status: "running", memory: true },
+    { name: "float", status: "running", memory: 1.5 },
+    { name: "huge", status: "running", memory: 10n ** 30n },
+  ].map(e => JSON.parse(JSON.stringify(e, (_k, v) => (typeof v === "bigint" ? Number(v) : v)))))), newEnv(), readEnv()]),
+  env("stop runs the owner's command with the name last", [
+    lists(listed([{ name: "old-feature", status: "running" }, { name: "done", status: "stopped" }])), script("stop.py", stopper),
+    newEnv(STOP), { op: "stop", name: "old-feature" }, { op: "text", path: "$BASE/stopped" }, { op: "state" },
+  ]),
+  env("stop only runs for environments the list shows running or partial", [
+    lists(listed([{ name: "done", status: "stopped" }, { name: "half", status: "partial" }])), script("stop.py", stopper),
+    newEnv(STOP), { op: "stop", name: "done" }, { op: "stop", name: "made-up" }, { op: "text", path: "$BASE/stopped" },
+    { op: "stop", name: "half" }, { op: "text", path: "$BASE/stopped" },
+  ]),
+  env("without a stop command nothing can be stopped", [lists(listed([{ name: "a", status: "running" }])), newEnv(), { op: "stop", name: "a" }]),
+  env("a failing stop says why", [
+    lists(listed([{ name: "a", status: "running" }])), script("fail.py", "import sys\nsys.stderr.write('unit is busy\\n')\nsys.exit(1)\n"),
+    newEnv({ stop_command: cmd("fail.py") }), { op: "stop", name: "a" }, { op: "state" },
+  ]),
+  env("a stop after the cache expired re-reads the list first", [
+    lists(listed([{ name: "a", status: "running" }])), script("stop.py", stopper), newEnv({ ...STOP, ttl: 5 }),
+    readEnv(0), lists(listed([{ name: "a", status: "stopped" }])), { op: "stop", name: "a", now: 4.9 }, { op: "text", path: "$BASE/stopped" },
+    readEnv(4.9), runs,
+  ]),
+  env("the cache lasts exactly ttl seconds", [
+    lists(listed([{ name: "a", status: "running" }])), newEnv({ ttl: 5 }),
+    readEnv(10), readEnv(14.999), runs, readEnv(15), runs,
+  ]),
+  env("a stop drops an in-flight read started before it finished", [
+    files({ "state.json": listed([{ name: "a", status: "running" }]) }),
+    script("list.py", [
+      "import pathlib, sys, time",
+      "base = pathlib.Path(" + JSON.stringify("$BASE") + ")",
+      "state = (base / 'state.json').read_text()",
+      "if (base / 'stop-started').exists() and not (base / 'release-poll').exists():",
+      "    (base / 'poll-started').write_text('1')",
+      "    while not (base / 'release-poll').exists(): time.sleep(0.02)",
+      "sys.stdout.write(state)",
+    ].join("\n") + "\n"),
+    script("stop.py", [
+      "import json, pathlib, time",
+      "base = pathlib.Path(" + JSON.stringify("$BASE") + ")",
+      "(base / 'stop-started').write_text('1')",
+      "while not (base / 'release-stop').exists(): time.sleep(0.02)",
+      "(base / 'state.json').write_text(json.dumps({'environments': [{'name': 'a', 'status': 'stopped'}]}))",
+    ].join("\n") + "\n"),
+    { op: "new", command: cmd("list.py"), stop_command: cmd("stop.py"), ttl: 5, now: 0 },
+    readEnv(),
+    { op: "start", id: "stop", call: { op: "stop", name: "a" } }, { op: "wait_file", path: "$BASE/stop-started" },
+    { op: "start", id: "poll", call: { op: "read" }, now: 10 }, { op: "wait_file", path: "$BASE/poll-started" },
+    files({ "release-stop": "1" }), { op: "await", id: "stop" }, { op: "state" },
+    files({ "release-poll": "1" }), { op: "await", id: "poll" }, { op: "state" },
+    readEnv(),
+  ]),
+  env("two reads at once share one run", [
+    script("envs.py", "import sys, time\nopen(" + JSON.stringify("$BASE/runs") + ", 'a').write('x')\ntime.sleep(0.2)\nsys.stdout.write('{\"environments\": []}')\n"),
+    newEnv(), { op: "start", id: "a", call: { op: "read" } }, { op: "start", id: "b", call: { op: "read" } },
+    { op: "await", id: "a" }, { op: "await", id: "b" }, runs, { op: "state" },
+  ]),
+  env("a failed read is not cached", [lists("nope"), newEnv(), readEnv(), lists(listed([])), readEnv(), runs]),
+
+  // Commands as text: shlex rules, ~ expansion, empty commands.
+  env("a command string is split like a shell", [{ op: "new", command: `"$PY" -I '$BASE/envs.py' a\\ b "c d" 'e"f' "g\\"h" i\\\\j "\\k" ''`, stop_command: "stop --now x" }]),
+  env("~ expands to HOME", [{ op: "new", command: "~/bin/envs --json", stop_command: ["~", "~nosuchuser-xyz/x", 3] }]),
+  env("an unclosed quote", [{ op: "new", command: "envs 'oops" }]),
+  env("a trailing backslash", [{ op: "new", command: "envs \\" }]),
+  env("an empty command", [{ op: "new", command: "" }]),
+  env("a blank command", [{ op: "new", command: " \t\n" }]),
+  env("an empty list", [{ op: "new", command: [] }]),
+  env("an empty stop command means none", [{ op: "new", command: "x", stop_command: "" }, { op: "new", command: "x", stop_command: [] }]),
+  env("a blank stop command is refused", [{ op: "new", command: "x", stop_command: "  " }]),
+  env("an empty program name", [{ op: "new", command: [""] }, readEnv()]),
+  env("a program that isn't executable", [files({ "plain.txt": "x" }), { op: "new", command: ["$BASE/plain.txt"] }, readEnv()]),
+  env("a program that is a folder", [files({ folder: { dir: true } }), { op: "new", command: ["$BASE/folder"] }, readEnv()]),
+  env("a bare name not on PATH", [{ op: "new", command: ["nako-no-such-command-xyz"] }, readEnv()]),
+  env("a script with no interpreter line", [files({ "noshebang.sh": "echo hi\n" }), { op: "exec", argv: ["/bin/chmod", "+x", "$BASE/noshebang.sh"], timeout: 10 },
+    { op: "new", command: ["$BASE/noshebang.sh"] }, readEnv()]),
+  env("a null byte in an argument", [{ op: "exec", argv: ["/bin/echo", "a\u0000b"], timeout: 5 }]),
+
+  // Exit codes, stderr and output decoding.
+  env("a failure with empty stderr names the exit code", [lists("", { exit: 7 }), newEnv(), readEnv()]),
+  env("a failure with blank stderr names the exit code", [lists("", { exit: 1, stderr: "  \n \n" }), newEnv(), readEnv()]),
+  env("a killed command shows the negative signal", [script("kill.py", "import os, signal\nos.kill(os.getpid(), signal.SIGTERM)\n"), { op: "new", command: cmd("kill.py") }, readEnv()]),
+  env("a long stderr line is cut at 200 characters", [lists("", { exit: 1, stderr: "é".repeat(150) + "x".repeat(100) + "\n" }), newEnv(), readEnv()]),
+  env("stderr that isn't UTF-8 is replaced", [script("bad.py", "import sys\nsys.stderr.buffer.write(b'bad \\xff\\xfe byte\\r\\nlast \\xc3 line\\r')\nsys.exit(2)\n"), { op: "new", command: cmd("bad.py") }, readEnv()]),
+  env("stdout that isn't UTF-8 is replaced before parsing", [script("bad.py", "import sys\nsys.stdout.buffer.write(b'{\"environments\": [{\"name\": \"a\\xff\", \"status\": \"running\"}]}')\n"), { op: "new", command: cmd("bad.py") }, readEnv()]),
+  env("stdout with carriage returns is kept as is", [lists('{"environments":\r\n[{"name": "a\\r\\nb", "detail": "x\ry"}]}'), newEnv(), readEnv()]),
+  env("a failure shows the program's base name", [script("fail.py", "import sys\nsys.exit(4)\n"), { op: "new", command: cmd("fail.py") }, readEnv()]),
+  env("the timeout text uses :g", [
+    script("slow.py", "import time\ntime.sleep(5)\n"),
+    { op: "exec", argv: cmd("slow.py"), timeout: 0.25 }, { op: "exec", argv: cmd("slow.py"), timeout: 0.0001 },
+    { op: "exec", argv: cmd("slow.py"), timeout: 0 }, { op: "exec", argv: cmd("slow.py"), timeout: -1 },
+  ]),
+  env("exec returns stdout as text", [{ op: "exec", argv: ["$PY", "-I", "-c", "print('hi é')"], timeout: 10 }]),
+
+  // parse: refusals with Python's json error text.
+  ...["", " ", "x", "{", '{"a"', '{"a":', '{"a":1,}', "[1,]", "[1 2]", '"ab', '"\\q"', '"\\u12"', "1 2", "\ufeff{}", "01", "[-]",
+    "1".repeat(4301), "-Infinity", "NaN", "null", "[]", '"environments"', "3", '{"environments": {}}', '{"environments": null}',
+    '{"Environments": []}', "[[" + "]]", '{"environments": [], "environments": "x"}', '{"environments": "x", "environments": []}']
+    .map((raw, i) => env(`parse refusal ${i}: ${JSON.stringify(raw).slice(0, 40)}`, [parse(raw)])),
+
+  // parse: the shapes kept.
+  env("parse keeps the command's order and skips bad items", [parse(listed([
+    "a string", 5, null, [], { name: "" }, { name: "   " }, { name: null }, { name: [] }, { name: {} },
+    { name: "z" }, { name: "a", status: "partial" }, { name: "z", status: "running" }, { name: 0 }, { name: false }, { name: true },
+    { name: 1.5 }, { name: 1e300 }, { name: -0.0 }, { name: 12345678901234567890 },
+  ]))]),
+  env("parse squashes and cuts text fields", [parse(listed([
+    { name: " a \t b\n\u3000c\u0085d\u200be ", detail: "x".repeat(199) + "é😀z" },
+    { name: "n".repeat(119) + "😀😀", detail: " ", status: "RUNNING" },
+    { name: "é".repeat(130), detail: 7 },
+  ], { title: "  T\u00a0i  t l e " + "t".repeat(40) }))]),
+  env("parse title from other types", [parse(listed([], { title: 0 })), parse(listed([], { title: 12.5 })), parse(listed([], { title: true })), parse(listed([], { title: [] })), parse(listed([], { title: "" })), parse('{"environments": [], "title": 1e16}'), parse('{"environments": [], "title": 1.0}'), parse('{"environments": [], "title": 1E-7}')]),
+  env("parse statuses are exact", [parse(listed(["running", "partial", "stopped", "Running", " running", null, 1, ["running"]].map((status, i) => ({ name: `e${i}`, status }))))]),
+  env("parse sessions must be word characters, dots or dashes", [parse(listed([
+    "20261104_101500_ab12cd", "a.b-c", "x".repeat(120), "x".repeat(121), "", "a b", "a/b", "../../etc", "ünï_çødé", "١٢٣", "a\n", "a\u00b2", "a\u2160",
+    "ab😀", 5, null, "a\u0300", "\u00aa", "_", "a\u200c",
+  ].map((session, i) => ({ name: `s${i}`, session }))))]),
+  env("parse caps the list at 200 items before skipping", [parse(listed([...many(5, () => ({})), ...many(200, i => ({ name: `e${i}` }))]))]),
+  env("parse keeps 200 items, not 201", [parse(listed(many(201, i => ({ name: `e${i}` }))))]),
+  env("parse caps links at 20 counting only kept ones", [parse(listed([{ name: "a", links: [...many(3, () => ({ url: "ftp://x.example.test" })), ...many(21, i => ({ url: `https://h${i}.example.test` }))] }]))]),
+  env("parse keeps 20 page links, not 21", [parse(listed([], { links: many(21, i => ({ label: `l${i}`, url: `http://p${i}.example.test` })) }))]),
+  env("parse link labels and urls", [parse(listed([], { links: [
+    { url: "https://Host.Example.Test:8443/x" }, { label: "", url: "HTTPS://UP.example.test" }, { label: "  ", url: "http://user:pw@Name.example.test" },
+    { label: 5, url: "https://five.example.test" }, { label: "l".repeat(70), url: "https://long.example.test" }, { url: "  https://pad.example.test  " },
+    { url: "https:no-slashes" }, { url: "https://" }, { url: "https://[::1]:80/" }, { url: "https://[FE80::1%Zone]/" }, { url: "http://ÉCOLE.example.test" },
+    { url: "\u0001https://c0.example.test" }, { url: "ht\ttp://tab.example.test" }, { url: "javascript:alert(1)" }, { url: "mailto:a@example.test" },
+    { url: "//no-scheme.example.test" }, { url: "1http://digit.example.test" }, { url: "https" }, { url: 0 }, { url: false }, { url: [] }, { url: null }, {},
+    "https://plain-string.example.test", { url: 12 }, { url: "https://a.example.test#frag" }, { url: "https://a.example.test?q=1" }, { url: "https://@" },
+    { url: "https://:8080" }, { url: "https://h.example.test:port" }, { label: null, url: "https://x" }, { label: [], url: "https://y" },
+  ] }))]),
+  env("parse links that aren't a list", [parse(listed([{ name: "a", links: { url: "https://x.example.test" } }], { links: "https://y.example.test" }))]),
+  ...[
+    "https://[::1", "https://::1]", "https://a[::1]", "https://[::1]x", "https://[1.2.3.4]", "https://[v1.x]", "https://[v1.]", "https://[vz.x]", "https://[nope]",
+    "https://[::1%]", "https://[::1%a%b]", "https://[1::2::3]", "https://[1:2:3:4:5:6:7:8:9]", "https://[:1:2:3:4:5:6:7]", "https://[1:2:3:4:5:6:7:]",
+    "https://[12345::]", "https://[::ffff:1.2.3.4]", "https://[::ffff:1.2.3.256]", "https://[::ffff:01.2.3.4]", "https://[1:2:3:4:5:6:7::]", "https://[::]",
+    "https://u@[::1]:80", "https://[::1]@host", "https://ex\u2100ample.test", "https://ex\uff03ample.test", "https://exa\u00e9mple.test", "https://[::1]]",
+    `https://[${"1:".repeat(30)}1]`, "https://[v1.x\n]",
+  ].map((url, i) => env(`parse bracketed or odd host ${i}: ${url.slice(0, 30)}`, [parse(listed([], { links: [{ url }] }))])),
+];
+
+export const CASES: Case[] = [...LOAD_CASES, ...ENV_CASES];

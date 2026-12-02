@@ -2,7 +2,9 @@
 
 import json
 
-from harness import CHAT, Store
+import sqlite3
+
+from harness import CHAT
 
 
 async def run(h):
@@ -10,16 +12,14 @@ async def run(h):
     # request's link frames without requiring a thread scheduling order, then leave the
     # shared log as it was for the secrets tests (which compare the whole log in order).
     async def same(name, method, path, **kwargs):
-        mark = {side.name: len(side.frames) for side in (h.a, h.b)}
+        mark = {side.name: len(side.frames) for side in h.sides}
         answers = await h.same(name, method, path, **kwargs)
         frames = []
-        for side in (h.a, h.b):
+        for side in h.sides:
             start = mark[side.name]
             frames.append(sorted(map(repr, side.frames[start:])))
             del side.frames[start:]
-        h.result(f"{name}: agent link frames", [] if frames[0] == frames[1] else [
-            f"python {frames[0]!r:.500} | front {frames[1]!r:.500}",
-        ])
+        h.frames_result(f"{name}: agent link frames", frames, show_count=False)
         return answers
 
     model, signoff, prs, load = "/api/model", "/api/signoff", "/api/prs", "/api/machine-load"
@@ -59,11 +59,8 @@ async def run(h):
         status == 200 and json.loads(body)["task_state"] == "waiting" for status, _, body in answers
     ) else ["expected waiting metadata"])
     await same("misc public thread rejects a list", "POST", meta, headers=h.headers(), json=[])
-    for side in (h.a, h.b):
-        store = Store(side.data / "portal.db")
-        try:
-            store.set_thread_meta(side.fake.chat_of(CHAT), task_state=None, summary="", links=[])
-        finally:
-            store.db.close()
+    for side in h.sides:
+        with sqlite3.connect(side.data / "portal.db") as db:
+            db.execute("DELETE FROM chat_thread_meta WHERE chat=?", (side.fake.chat_of(CHAT),))
         side.fake.profile_models.pop(side.fake.profile, None)
         side.fake.sign_off_route = {"provider": "auto", "model": ""}

@@ -25,20 +25,16 @@ TOOLS = {"docs": [("search", "Search the docs"), ("fetch", "Fetch a page")], "ca
 
 def fakes(h, **state):
     """The same agent state on both sides."""
-    for side in (h.a, h.b):
+    for side in h.sides:
         for key, value in state.items():
             setattr(side.fake, key, value() if callable(value) else value)
 
 
 async def step(h, name, method, path, **options):
     """One request per side, then the agent link frames that request caused, compared too."""
-    before = (len(h.a.frames), len(h.b.frames))
+    before = [len(side.frames) for side in h.sides]
     answers = await h.same(name, method, path, **options)
-    a, b = h.a.frames[before[0]:], h.b.frames[before[1]:]
-    diffs = [f"frame {i}: python {x!r:.300} | front {y!r:.300}" for i, (x, y) in enumerate(zip(a, b, strict=False)) if x != y]
-    if len(a) != len(b):
-        diffs.append(f"frame count: python {len(a)} | front {len(b)}")
-    h.result(f"{name}: agent link frames ({len(a)})", diffs)
+    h.frames_result(f"{name}: agent link frames", [side.frames[i:] for side, i in zip(h.sides, before, strict=True)])
     return answers
 
 
@@ -113,7 +109,7 @@ async def callback(h):
     for label, outcome in outcomes.items():
         fakes(h, mcp_oauth_callback=lambda outcome=outcome: answering(outcome))
         await step(h, f"GET {path} agent answers {label}", "GET", path.format("notes") + "?state=s", **nobody)
-    for side in (h.a, h.b):
+    for side in h.sides:
         del side.fake.mcp_oauth_callback
 
 
@@ -135,11 +131,11 @@ async def agent_errors(h):
     for label, error in cases.items():
         fakes(h, mcp_catalog=lambda error=error: refused(error))
         await step(h, f"GET /api/mcp/catalog agent raises {label}", "GET", "/api/mcp/catalog", **reads)
-    for side in (h.a, h.b):
+    for side in h.sides:
         del side.fake.mcp_catalog
     fakes(h, mcp_servers=lambda: (lambda: ["not", "a", "dict"]))
     await step(h, "GET /api/mcp agent answers a list", "GET", "/api/mcp", **reads)
-    for side in (h.a, h.b):
+    for side in h.sides:
         del side.fake.mcp_servers
 
 

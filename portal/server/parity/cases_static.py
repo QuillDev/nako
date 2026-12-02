@@ -13,7 +13,7 @@ import os
 import shutil
 
 import aiohttp
-from harness import KNOWN_DIFFERENCES, ORIGIN, compare_http
+from harness import KNOWN_DIFFERENCES, ORIGIN
 from yarl import URL
 
 BIG = 3 * 1024 * 1024 + 7
@@ -25,8 +25,8 @@ STATIC = {}
 
 def build(h):
     """The web root both servers serve (named in harness.py), and the same release files in each side's folders."""
-    web = h.a.root.parent / "web"
-    outside = h.a.root.parent / "outside"
+    web = h.b.root.parent / "web"
+    outside = h.b.root.parent / "outside"
     for folder in (web / "assets", web / "docs", web / "docs.d", web / "nako", outside):
         folder.mkdir(parents=True, exist_ok=True)
     files = {
@@ -66,7 +66,7 @@ def build(h):
     (web / "escape-dir").symlink_to(outside, target_is_directory=True)
     (web / "inside.txt").symlink_to(web / "docs" / "readme.txt")
     (web / "loop.txt").symlink_to(web / "loop.txt")
-    (web / "dangling.txt").symlink_to(h.a.root.parent / "nothing-here")
+    (web / "dangling.txt").symlink_to(h.b.root.parent / "nothing-here")
     os.mkfifo(web / "pipe.txt")
     locked = web / "locked.txt"
     locked.write_bytes(b"no read permission\n")
@@ -83,7 +83,7 @@ def build(h):
     (web / "whole.js").write_bytes(b"whole second\n")
     os.utime(web / "whole.js", ns=(WHOLE * 10**9, WHOLE * 10**9))
     apk = bytes(range(256)) * 40
-    for side in (h.a, h.b):
+    for side in h.sides:
         for kind in ("android", "desktop"):
             shutil.rmtree(side.root / kind, ignore_errors=True)
             (side.root / kind).mkdir()
@@ -97,7 +97,7 @@ def build(h):
 
 def write_both(h, kind, name, data):
     """A release manifest written alike on both sides."""
-    for side in (h.a, h.b):
+    for side in h.sides:
         path = side.root / kind / name
         (path.write_bytes if isinstance(data, bytes) else path.write_text)(data)
 
@@ -130,13 +130,13 @@ class Static:
 
     async def same(self, name, path, *, method="GET", cookie=False, origin=None, extra=None):
         headers = self.h.headers(cookie=cookie, origin=origin, extra=extra)
-        answers = [await self.raw(side, method, path, headers) for side in (self.h.a, self.h.b)]
+        answers = [await self.raw(side, method, path, headers) for side in self.h.sides]
         case = f"{method} {name}"
-        self.h.result(case, compare_http(*answers, native=self.h.native(method, path.split("?")[0]), method=method))
+        self.h.http_result(case, answers, native=self.h.native(method, path.split("?")[0]), method=method)
         if case in KNOWN_DIFFERENCES:
             # A known difference is only allowed while both answers stay inside the web root.
             inside = {path.read_bytes() for path in STATIC["web"].rglob("*") if path.is_file() and os.access(path, os.R_OK)}
-            outside = [side for side, (_, _, body) in zip(("python", "front"), answers, strict=True) if body and body not in inside and body != b"404: Not Found"]
+            outside = [side for side, (_, _, body) in zip((s.name for s in self.h.sides), answers, strict=True) if body and body not in inside and body != b"404: Not Found"]
             self.h.result(f"{case}: both answers from inside the web root", [f"{side} served a file from outside the web root" for side in outside])
         return answers
 
@@ -383,7 +383,7 @@ async def ranges(s):
 async def downloads(s):
     """The Android APK and desktop files: signed in only, and only what the release manifest lists."""
     h = s.h
-    android = h.a.root / "android"
+    android = h.b.root / "android"
     await s.both("apk: no manifest", "/android/nako.apk", cookie=True)
     write_both(h, "android", "android-release.json", android_manifest())
     await s.both("apk: published", "/android/nako.apk", cookie=True)
@@ -426,10 +426,10 @@ async def downloads(s):
         write_both(h, "android", "android-release.json", text)
         await s.same(f"apk refused: {name}", "/android/nako.apk", cookie=True)
     write_both(h, "android", "android-release.json", android_manifest())
-    for side in (h.a, h.b):
+    for side in h.sides:
         (side.root / "android" / "nako.apk").rename(side.root / "android" / "moved.apk")
     await s.same("apk refused: the APK missing", "/android/nako.apk", cookie=True)
-    for side in (h.a, h.b):
+    for side in h.sides:
         (side.root / "android" / "moved.apk").rename(side.root / "android" / "nako.apk")
 
     await s.both("desktop: no manifest", "/desktop/nako-setup.exe", cookie=True)

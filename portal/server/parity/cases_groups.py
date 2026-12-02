@@ -11,7 +11,7 @@ import asyncio
 import re
 import sqlite3
 
-from harness import BIG, CHAT, Harness, compare_http
+from harness import BIG, CHAT, Harness
 
 GROUP_ID = "0123456789ab"
 ELSEWHERE = "https://elsewhere.example.test"
@@ -19,7 +19,7 @@ ELSEWHERE = "https://elsewhere.example.test"
 
 def seed(h):
     """The same group on both sides: CHAT in it as its lead, with a goal."""
-    for side in (h.a, h.b):
+    for side in h.sides:
         with sqlite3.connect(side.data / "portal.db") as db:
             db.execute(
                 "INSERT INTO chat_groups (id, name, color, goal, lead_session, created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -36,18 +36,13 @@ def clocked(body):
 async def masked(h, name, method, path, **options):
     """One request per side; any id the answer gives a new group is masked before comparing."""
     answers = []
-    for side in (h.a, h.b):
+    for side in h.sides:
         status, headers, body = await h.call(side, method, path, **options)
         # A group made through the route has a random id on each side.
         body = re.sub(rb'"id": "(?!' + GROUP_ID.encode() + rb')[0-9a-f]{12}"', b'"id": "<id>"', body)
         body = clocked(body)
         answers.append((status, [(k, v) for k, v in headers if k.lower() != b"content-length"], body))
-    diffs = compare_http(*answers, native=h.native(method, path))
-    if diffs and answers[0][2] != answers[1][2]:
-        a, b = answers[0][2], answers[1][2]
-        at = next((i for i in range(min(len(a), len(b))) if a[i] != b[i]), min(len(a), len(b)))
-        diffs.append(f"first difference at byte {at}: python {a[max(0, at - 80):at + 80]!r} | front {b[max(0, at - 80):at + 80]!r}")
-    h.result(name, diffs)
+    h.http_result(name, answers, native=h.native(method, path))
 
 
 CHAT_ID = re.compile(r"\b[0-9a-f]{16}\b")
@@ -70,10 +65,10 @@ async def quiet_links(h, mark, idle=1.0, limit=30.0):
     seen = None
     since = loop.time()
     while loop.time() < deadline:
-        now = tuple(len(side.frames) for side in (h.a, h.b))
+        now = tuple(len(side.frames) for side in h.sides)
         if now != seen:
             seen, since = now, loop.time()
-        elif loop.time() - since >= idle and all(turns_open(side.frames[mark[side.name]:]) <= 0 for side in (h.a, h.b)):
+        elif loop.time() - since >= idle and all(turns_open(side.frames[mark[side.name]:]) <= 0 for side in h.sides):
             return
         await asyncio.sleep(0.05)
     raise TimeoutError("the agent links didn't go quiet")
@@ -93,21 +88,14 @@ def settle_frames(h, name, mark):
     sorted list with chat ids masked. Later pieces compare the whole log from the start; removing
     these keeps that log exactly what it was before the group cases ran.
     """
-    found = [sorted(STAMP.sub(r"\1: <clock>", CHAT_ID.sub("<chat>", repr(frame))) for frame in side.frames[mark[side.name]:]) for side in (h.a, h.b)]
-    def at(x, y):
-        i = next((k for k in range(min(len(x), len(y))) if x[k] != y[k]), min(len(x), len(y)))
-        return f"python …{x[max(0, i - 120):i + 120]} | front …{y[max(0, i - 120):i + 120]}"
-
-    diffs = [f"frame {i}: {at(x, y)}" for i, (x, y) in enumerate(zip(*found, strict=False)) if x != y][:4]
-    if len(found[0]) != len(found[1]):
-        diffs.append(f"frame count: python {len(found[0])} | front {len(found[1])}")
-    h.result(f"{name}: agent link frames ({len(found[0])})", diffs)
-    for side in (h.a, h.b):
+    found = [sorted(STAMP.sub(r"\1: <clock>", CHAT_ID.sub("<chat>", repr(frame))) for frame in side.frames[mark[side.name]:]) for side in h.sides]
+    h.frames_result(f"{name}: agent link frames", found)
+    for side in h.sides:
         del side.frames[mark[side.name]:]
 
 
 async def run(h: Harness):
-    mark = {side.name: len(side.frames) for side in (h.a, h.b)}
+    mark = {side.name: len(side.frames) for side in h.sides}
     try:
         await cases(h, mark)
     finally:

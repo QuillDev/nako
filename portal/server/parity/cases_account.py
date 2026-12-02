@@ -11,7 +11,7 @@ import json
 import shutil
 import sqlite3
 
-from harness import HOST, Harness, Store, compare_http
+from harness import HOST, Harness, Store
 
 ELSEWHERE = "https://elsewhere.example.test"
 MOVED = f"http://{HOST}"
@@ -28,7 +28,7 @@ def db(side):
 
 def write(h, sql, rows=((),)):
     """The same fixture write on both sides' databases."""
-    for side in (h.a, h.b):
+    for side in h.sides:
         with db(side) as conn:
             conn.executemany(sql, rows)
 
@@ -36,21 +36,21 @@ def write(h, sql, rows=((),)):
 def same_rows(h, name, sql):
     """The same stored rows on both sides."""
     found = []
-    for side in (h.a, h.b):
+    for side in h.sides:
         with db(side) as conn:
             found.append(conn.execute(sql).fetchall())
-    h.result(name, [] if found[0] == found[1] else [f"rows: python {found[0]!r:.300} | front {found[1]!r:.300}"])
+    h.frames_result(name, found, kind="sqlite rows", show_count=False)
 
 
 async def pair(h, name, method, path, cookies=None, **options):
     """One request per side, each with that side's own cookie (cookies: {side: token})."""
     answers = []
-    for side in (h.a, h.b):
+    for side in h.sides:
         headers = h.headers(cookie=cookies is None, **options.pop("header_options", {}))
         if cookies is not None:
             headers["Cookie"] = f"__Host-portal={cookies[side.name]}"
         answers.append(await h.call(side, method, path, headers=headers, **options))
-    h.result(name, compare_http(*answers, native=h.native(method, path)))
+    h.http_result(name, answers, native=h.native(method, path))
     return answers
 
 
@@ -88,7 +88,7 @@ async def passkeys(h: Harness):
     # Each check gets its own fresh login: a request renews the login it uses.
     for offset, name in ((MONTH - 60, "a login unused for 30 days less a minute"), (MONTH + 1, "a login unused past 30 days")):
         answers = []
-        for side in (h.a, h.b):
+        for side in h.sides:
             store = Store(side.data / "portal.db")
             token = store.start_login(h.key.credential_id)
             store.db.close()
@@ -98,7 +98,7 @@ async def passkeys(h: Harness):
                 answers.append(await h.call(side, "GET", "/api/passkeys", headers=headers))
             finally:
                 side.clock.write_text("0")
-        h.result(f"GET /api/passkeys {name}", compare_http(*answers, native=h.native("GET", "/api/passkeys")))
+        h.http_result(f"GET /api/passkeys {name}", answers, native=h.native("GET", "/api/passkeys"))
 
 
 async def name(h: Harness):
@@ -200,9 +200,9 @@ async def model_picks(h: Harness):
         await h.same(f"POST {presets}/{{id}}/remove {label}", "POST", f"{presets}/{target}/remove", headers=h.headers())
 
     # The 100-preset cap: fill to 99, then the 100th fits, the 101st doesn't, and replacing at 100 still works.
-    count = len((await h.call(h.a, "GET", picks, headers=h.headers(origin=None)))[2].split(b'"pick"')) - 1
+    count = len((await h.call(h.sides[0], "GET", picks, headers=h.headers(origin=None)))[2].split(b'"pick"')) - 1
     for i in range(count, 99):
-        for side in (h.a, h.b):
+        for side in h.sides:
             await h.call(side, "POST", presets, headers=h.headers(), json=preset(100 + i))
     await h.same(f"GET {picks} with 99 presets", "GET", picks, headers=h.headers(origin=None))
     await h.same(f"POST {presets} the 100th", "POST", presets, headers=h.headers(), json=preset(900))
@@ -237,9 +237,9 @@ async def model_picks(h: Harness):
     for label, body in bad.items():
         await h.same(f"400 POST {favorites} {label}", "POST", favorites, headers=h.headers(), json=body)
     await h.same(f"500 POST {favorites} body a number", "POST", favorites, headers=h.headers(), json=5)
-    count = (await h.call(h.a, "GET", picks, headers=h.headers(origin=None)))[2].split(b'"favorites"')[1].count(b'"provider"')
+    count = (await h.call(h.sides[0], "GET", picks, headers=h.headers(origin=None)))[2].split(b'"favorites"')[1].count(b'"provider"')
     for i in range(count, 99):
-        for side in (h.a, h.b):
+        for side in h.sides:
             await h.call(side, "POST", favorites, headers=h.headers(), json={"provider": "acme", "model": f"f{i}"})
     await h.same(f"POST {favorites} the 100th", "POST", favorites, headers=h.headers(), json={"provider": "acme", "model": "last"})
     await h.same(f"400 POST {favorites} the 101st", "POST", favorites, headers=h.headers(), json={"provider": "acme", "model": "over"})
@@ -324,7 +324,7 @@ async def assetlinks(h: Harness):
 
 def publish(h, kind, manifest, files=()):
     """The same release folder on both sides: a manifest (bytes, or JSON), and files of given sizes."""
-    for side in (h.a, h.b):
+    for side in h.sides:
         folder = side.root / kind
         shutil.rmtree(folder, ignore_errors=True)
         folder.mkdir()
@@ -414,7 +414,7 @@ async def releases(h: Harness):
 async def removal(h: Harness):
     """Removing a passkey ends its logins on the next request; the one you're signed in with stays."""
     tokens = {}
-    for side in (h.a, h.b):
+    for side in h.sides:
         store = Store(side.data / "portal.db")
         tokens[side.name] = store.start_login(b"rsa-passkey")
         store.db.close()
@@ -428,7 +428,7 @@ async def removal(h: Harness):
 
     # A login whose passkey row is gone (removed by another writer) is refused even with its login row left.
     orphan = {}
-    for side in (h.a, h.b):
+    for side in h.sides:
         store = Store(side.data / "portal.db")
         orphan[side.name] = store.start_login(b"loose-passkey")
         store.db.close()
@@ -437,7 +437,7 @@ async def removal(h: Harness):
     await pair(h, "401 GET /api/passkeys when the login's passkey row is gone", "GET", "/api/passkeys", cookies=orphan, header_options={"origin": None})
 
     # Down to one passkey: every other one removed, then the last (the one signed in with) can't go.
-    with db(h.a) as conn:
+    with db(h.sides[0]) as conn:
         others = [row[0] for row in conn.execute("SELECT id FROM credentials WHERE id<>?", (h.key.credential_id,))]
     for credential in others:
         await h.same(f"POST /api/passkeys/{{id}}/remove {credential[:20]!r}", "POST", f"/api/passkeys/{b64(credential)}/remove", headers=h.headers())

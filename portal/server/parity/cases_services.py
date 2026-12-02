@@ -12,7 +12,7 @@ import os
 import shutil
 import sqlite3
 
-from harness import Harness, compare_http
+from harness import Harness
 
 ELSEWHERE = "https://elsewhere.example.test"
 
@@ -37,7 +37,7 @@ async def guarded(h: Harness, method, path, **options):
 
 
 async def environments(h: Harness):
-    fakes = h.a.root.parent / "fakes"
+    fakes = h.b.root.parent / "fakes"
     fakes.mkdir(exist_ok=True)
     out = fakes / "envs.out"
     # The listing comes from envs.out; "exit N" in envs.fail makes it fail with that code and stderr.
@@ -79,7 +79,7 @@ async def environments(h: Harness):
 
 
 async def release(h: Harness):
-    for side in (h.a, h.b):
+    for side in h.sides:
         os.symlink(shutil.which("bash"), side.root / "bin" / "bash")
         # `systemctl --user is-active` prints the state file; `start` exits with start.code and prints start.out.
         script(side.root / "bin" / "systemctl", f'd="{side.root}/release"; if [[ $2 == start ]]; then printf "%s" "$(<$d/start.out)"; exit "$(<$d/start.code)"; fi; printf "%s\\n" "$(<$d/state)"\n')
@@ -92,7 +92,7 @@ async def release(h: Harness):
     path, update = "/api/release", "/api/release/update"
     await h.same(f"404 GET {path} with no installed release", "GET", path, headers=h.headers(origin=None))
     await h.same(f"404 POST {update} with no installed release", "POST", update, headers=h.headers())
-    for side in (h.a, h.b):
+    for side in h.sides:
         current = side.root / "xdg" / "nako" / "current"
         (current / "scripts").mkdir(parents=True)
         (current / "VERSION").write_text("1.2.3\n")
@@ -102,19 +102,19 @@ async def release(h: Harness):
     await guarded(h, "GET", path)
     await guarded(h, "POST", update)
     await h.same(f"409 POST {update} up to date", "POST", update, headers=h.headers())
-    for side in (h.a, h.b):
+    for side in h.sides:
         (side.root / "release" / "latest").write_text("1.3.0")
     await h.same(f"GET {path} cached check", "GET", path, headers=h.headers(origin=None))
     await h.same(f"GET {path}?check=0 still cached", "GET", path + "?check=0", headers=h.headers(origin=None))
     await h.same(f"GET {path}?check=1 newer release", "GET", path + "?check=1", headers=h.headers(origin=None))
-    for side in (h.a, h.b):
+    for side in h.sides:
         (side.root / "release" / "start.code").write_text("1")
         (side.root / "release" / "start.out").write_text("  no user bus  \n")
     await h.same(f"409 POST {update} job won't start", "POST", update, headers=h.headers())
-    for side in (h.a, h.b):
+    for side in h.sides:
         (side.root / "release" / "start.out").write_text("")
     await h.same(f"409 POST {update} job won't start, no output", "POST", update, headers=h.headers())
-    for side in (h.a, h.b):
+    for side in h.sides:
         (side.root / "release" / "start.code").write_text("0")
     await h.same(f"POST {update} starts the job", "POST", update, headers=h.headers())
     await h.same(f"GET {path} while updating", "GET", path, headers=h.headers(origin=None))
@@ -123,7 +123,7 @@ async def release(h: Harness):
 
 def answer(h, name, fn):
     """The same agent answer to one call on both sides (None: the agent has no such call)."""
-    for side in (h.a, h.b):
+    for side in h.sides:
         methods = side.client.peer.methods
         if fn is None:
             methods.pop(name, None)
@@ -137,13 +137,9 @@ def answer(h, name, fn):
 
 async def step(h, name, method, path, **options):
     """One request per side, plus the agent link frames it caused on each side."""
-    before = (len(h.a.frames), len(h.b.frames))
+    before = [len(side.frames) for side in h.sides]
     answers = await h.same(name, method, path, **options)
-    a, b = h.a.frames[before[0]:], h.b.frames[before[1]:]
-    diffs = [f"frame {i}: python {x!r:.300} | front {y!r:.300}" for i, (x, y) in enumerate(zip(a, b, strict=False)) if x != y]
-    if len(a) != len(b):
-        diffs.append(f"frame count: python {len(a)} | front {len(b)}")
-    h.result(f"{name}: agent link frames ({len(a)})", diffs)
+    h.frames_result(f"{name}: agent link frames", [side.frames[i:] for side, i in zip(h.sides, before, strict=True)])
     return answers
 
 
@@ -167,7 +163,7 @@ async def search(h: Harness):
     for label, q in {"no query": "", "one letter": "?q=a", "one letter in spaces": "?q=%20a%20", "one emoji": "?q=%F0%9F%98%80", "empty": "?q="}.items():
         await step(h, f"GET {path} {label}", "GET", path + q, **reads)
     await step(h, f"GET {path} agent has no session store", "GET", path + "?q=tomato", **reads)
-    for side in (h.a, h.b):
+    for side in h.sides:
         side.fake.search_home = side.root / "search-home"
         state_db(side.fake.search_home)
     for label, q in {"two letters": "?q=to", "a word": "?q=tomato", "upper case": "?q=TOMATO", "emoji and letter": "?q=%F0%9F%98%80x", "no match": "?q=zzz", "hidden line only": "?q=media"}.items():

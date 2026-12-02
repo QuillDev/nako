@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import re
 
-from harness import HOST, KNOWN_DIFFERENCES, ORIGIN, TOKEN, Harness, compare_http
+from harness import HOST, KNOWN_DIFFERENCES, ORIGIN, TOKEN, Harness
 
 UPGRADE = {"Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}
 DATE = re.compile(rb"\r\nDate: [^\r]*", re.IGNORECASE)
@@ -56,8 +56,8 @@ async def run(h: Harness):
         await h.same(f"unlisted: loopback {method} /groups (405, Allow)", method, "/groups", local=True, headers=auth)
     await h.same("unlisted: loopback POST /gateway (405)", "POST", "/gateway", local=True, headers=auth)
     # The token guard answers before any route is matched: on the flip's loopback listener that is Bun's own answer.
-    refused = [await h.call(side, "PUT", "/nowhere", local=True, headers={"Authorization": "Bearer nope"}) for side in (h.a, h.b)]
-    h.result("unlisted: loopback PUT /nowhere, bad token (401 before 404)", compare_http(*refused, native=True))
+    refused = [await h.call(side, "PUT", "/nowhere", local=True, headers={"Authorization": "Bearer nope"}) for side in h.sides]
+    h.http_result("unlisted: loopback PUT /nowhere, bad token (401 before 404)", refused, native=True)
 
     # Socket handshakes aiohttp refuses, on the loopback /gateway (the public /ws ones are in cases_sessions.py).
     refusals = {
@@ -87,6 +87,5 @@ async def run(h: Harness):
                         "Bun.serve writes an HTTP/1.1 status line to an HTTP/1.0 request (the front does today too); status, headers, body and the close match")
                 line, _, extra = version.partition(b"\r\n")
                 request = f"{method} {path} ".encode() + line + f"\r\nHost: {HOST}\r\n{guard}Content-Length: 0\r\n".encode() + extra + b"\r\n"
-                answers = [wire(await raw(getattr(side, base), request)) for side in (h.a, h.b)]
-                diffs = [] if answers[0] == answers[1] else [f"python {answers[0]!r:.600} | front {answers[1]!r:.600}"]
-                h.result(f"unlisted: {where}{method} {path} on the wire, {name}", diffs)
+                answers = [wire(await raw(getattr(side, base), request)) for side in h.sides]
+                h.frames_result(f"unlisted: {where}{method} {path} on the wire, {name}", answers, kind="wire", show_count=False)

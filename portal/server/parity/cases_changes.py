@@ -1,6 +1,6 @@
 """Settings edits across the real gateway link; the route driver additionally compares tab frames."""
 
-from harness import compare_http
+
 
 MCP = "/api/mcp"
 PROVIDER = "/api/providers"
@@ -9,12 +9,11 @@ SECRET = "/api/secrets/PARITY_WRITE_TOKEN"
 
 async def run(h):
     async def step(label, method, path, **options):
-        sides = (h.a, h.b)
+        sides = h.sides
         before = [len(side.frames) for side in sides]
         answers = [await h.call(side, method, path, **options) for side in sides]
         frames = [side.frames[i:] for side, i in zip(sides, before, strict=True)]
-        h.result(f"settings: {label}", compare_http(*answers, native=h.native(method, path), method=method)
-                 + ([] if frames[0] == frames[1] else ["agent link frames differ"]))
+        h.http_result(f"settings: {label}", answers, native=h.native(method, path), method=method, frames=frames)
         return answers
 
     async def post(path, label, **options):
@@ -25,7 +24,7 @@ async def run(h):
 
     def never_echo(label, marker, answers):
         found = []
-        for side, (_, _, body) in zip((h.a, h.b), answers, strict=True):
+        for side, (_, _, body) in zip(h.sides, answers, strict=True):
             if marker in body:
                 found.append(f"{side.name}: credential in response")
             for log in side.logs:
@@ -35,7 +34,7 @@ async def run(h):
                         found.append(f"{side.name}: credential in log")
         h.result(f"settings: {label} stays private", found)
 
-    for side in (h.a, h.b):
+    for side in h.sides:
         side.fake.mcp_catalog_list = [{"name": "weather", "url": "https://weather.example.test", "env": [{"name": "REQUIRED", "required": True}]}]
         side.fake.vault = {}
         side.fake.provider_list = [{"slug": "example-key", "kind": "key"}, {"slug": "example-device", "kind": "signin"}]
@@ -62,28 +61,28 @@ async def run(h):
     await post(f"{PROVIDER}/example-key/key", "save provider key", json={"value": key})
     await post(f"{PROVIDER}/example-key/remove", "remove provider key")
     await post(f"{PROVIDER}/example-device/signin", "start provider sign-in")
-    for side in (h.a, h.b):
+    for side in h.sides:
         side.fake.signin_status["example-device"] = "approved"
     await get(f"{PROVIDER}/example-device/signin/example-device-session", "poll approved provider sign-in")
     code = "fixture-account-code-859"
     attempt = f"{PROVIDER}/example-paste/accounts/signin"
     answers = await post(f"{attempt}/expired/code", "submit code for expired attempt", json={"code": code})
     never_echo("account code", code.encode(), answers)
-    for side in (h.a, h.b):
+    for side in h.sides:
         side.fake.start_account_signin("example-paste", "primary")
     await post(f"{attempt}/example-paste-attempt-1/code", "finish account sign-in", json={"code": "robin@example.test"})
     await get(f"{attempt}/example-paste-attempt-1", "poll approved account sign-in")
     await post(f"{PROVIDER}/example-paste/accounts/primary/remove", "remove account")
 
     value = "fixture-vault-value-347"
-    for side in (h.a, h.b):
+    for side in h.sides:
         side.fake.vault = None
     answers = await post(SECRET, "secret plugin unavailable", json={"value": value})
     never_echo("secret value", value.encode(), answers)
-    for side in (h.a, h.b):
+    for side in h.sides:
         side.fake.vault = {}
     await post(SECRET, "save secret", json={"value": value, "note": "fixture"})
     # FakeGateway stamps writes with each request's wall clock; the next probe lists the saved row.
-    for side in (h.a, h.b):
+    for side in h.sides:
         side.fake.vault["PARITY_WRITE_TOKEN"]["updated_at"] = 1_700_000_000.0
     await post(f"{SECRET}/remove", "remove secret")

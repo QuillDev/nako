@@ -15,7 +15,7 @@ MTIME_NS = 1_700_000_000_123_456_789
 
 
 async def clips(h):
-    for side in (h.a, h.b):
+    for side in h.sides:
         clips = side.data / "voice"
         clips.mkdir(exist_ok=True)
         for name in (CLIP, CLIP[:-1], CLIP + "a", CLIP.upper(), CLIP + "\n"):
@@ -100,7 +100,8 @@ async def settings_and_cached_speech(h):
     await check("empty settings", "GET")
     # The two real servers allocate different IDs. Assert the public shape and use each
     # returned ID to read back and remove its own provider, without normalizing responses.
-    for side in (h.a, h.b):
+    h.python_only("voice python saves a newly created provider as active")
+    for side in h.sides:
         created = await h.call(side, "POST", base + "/providers", headers=h.headers(), json={"kind": "elevenlabs"})
         if created[0] != 200:
             h.result(f"voice {side.name} creates a provider", [f"expected 200, got {created[0]}"])
@@ -118,7 +119,7 @@ async def settings_and_cached_speech(h):
             await h.call(side, "POST", base + f"/providers/{provider_id}/remove", headers=h.headers())
     await post("no active provider", "/speak", {"text": "hello"}, status=400, error="No voice provider is on")
 
-    for side in (h.a, h.b):
+    for side in h.sides:
         store = Store(side.data / "portal.db")
         try:
             store.set_meta("profile", "default")
@@ -141,7 +142,7 @@ async def settings_and_cached_speech(h):
     for length in (19_999, 20_000, 20_001):
         text = "a" * length
         clip = hashlib.sha256(json.dumps(["elevenlabs", "example-voice", "example-model", text[:20_000]]).encode()).hexdigest()
-        for side in (h.a, h.b):
+        for side in h.sides:
             (side.data / "voice" / f"{clip}.mp3").write_bytes(AUDIO)
             (side.data / "voice" / f"{clip}.json").write_text('[ ["word", 0.0, 0.5] ]')
         answers = await post(f"cached speech at {length} characters", "/speak", {"text": text})
@@ -178,13 +179,13 @@ async def settings_and_cached_speech(h):
     await post("removing an unknown provider is a no-op", "/providers/missing/remove", {})
     await post("remove active provider", "/providers/example/remove", {})
     await post("removed active provider stays off", "/speak", {"text": "hello"}, status=400, error="No voice provider is on")
-    for side in (h.a, h.b):
+    for side in h.sides:
         side.fake.vault = None
     answers = await check("settings without a secrets plugin", "GET")
     h.result("voice key presence is unknown without a secrets plugin", [] if all(
         json.loads(body)["kinds"][0]["has_key"] is None for _, _, body in answers
     ) else ["expected null key presence"])
-    sides = (h.a, h.b)
+    sides = h.sides
     for side in sides:
         side.fake.vault = {}
         side.task.cancel()

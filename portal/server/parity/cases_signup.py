@@ -16,7 +16,7 @@ import re
 import sqlite3
 from urllib.parse import quote
 
-from harness import HOST, ORIGIN, Authenticator, Harness, Store, assertion, compare_http, ec, hashes
+from harness import HOST, ORIGIN, Authenticator, Harness, Store, assertion, ec, hashes
 
 ELSEWHERE = "https://elsewhere.example.test"
 SETUP_TTL = 3600
@@ -34,17 +34,17 @@ def db(side):
 
 
 def write(h, sql, rows=((),)):
-    for side in (h.a, h.b):
+    for side in h.sides:
         with db(side) as conn:
             conn.executemany(sql, rows)
 
 
 def same_rows(h, name, sql):
     found = []
-    for side in (h.a, h.b):
+    for side in h.sides:
         with db(side) as conn:
             found.append(conn.execute(sql).fetchall())
-    h.result(name, [] if found[0] == found[1] else [f"rows: python {found[0]!r:.300} | front {found[1]!r:.300}"])
+    h.frames_result(name, found, kind="sqlite rows", show_count=False)
 
 
 def setup_link(h, token, *, expires_in=SETUP_TTL):
@@ -61,12 +61,11 @@ def headers(h, signed_in, origin=ORIGIN, cookie=None):
 
 async def both(h, name, run, *, native=True):
     """`run(side)` on each side in turn; its answers must match."""
-    answers = [await run(side) for side in (h.a, h.b)]
+    answers = [await run(side) for side in h.sides]
     if isinstance(answers[0], list):
-        diffs = [d for pair in zip(*answers, strict=True) for d in compare_http(*pair, native=native)]
+        h.compare_group(name, [(pair, {"native": native}) for pair in zip(*answers, strict=True)])
     else:
-        diffs = compare_http(*answers, native=native)
-    h.result(name, diffs)
+        h.http_result(name, answers, native=native)
     return answers
 
 
@@ -126,7 +125,7 @@ async def register_options(h: Harness):
     # No owner id yet: the first ceremony makes one, stores it and offers it.
     write(h, "DELETE FROM meta WHERE key='user_id'")
     diffs = []
-    for side in (h.a, h.b):
+    for side in h.sides:
         offered = json.loads((await h.call(side, "POST", OPTIONS, headers=h.headers(), json={}))[2])["publicKey"]["user"]["id"]
         with db(side) as conn:
             stored = json.loads(conn.execute("SELECT value FROM meta WHERE key='user_id'").fetchone()[0])
@@ -157,11 +156,13 @@ async def register_finish(h: Harness):
     # The link expires between options and finish.
     setup_link(h, "link-lapsing")
 
+    lapsing_key = Authenticator(rp_id=HOST, origin=ORIGIN)
+
     async def lapsing(side):
         options = await ceremony(h, side, OPTIONS, signed_in=False, body={"setup": "link-lapsing"})
         with db(side) as conn:
             conn.execute("UPDATE setup_links SET expires_at=expires_at-? WHERE token_hash=?", (SETUP_TTL + 1, hashlib.sha256(b"link-lapsing").hexdigest()))
-        return await h.call(side, "POST", FINISH, headers=h.headers(cookie=False), json=registration(Authenticator(rp_id=HOST, origin=ORIGIN), options))
+        return await h.call(side, "POST", FINISH, headers=h.headers(cookie=False), json=registration(lapsing_key, options))
     await both(h, "403 POST /api/register/finish setup link expired after options", lapsing)
 
     # The label: missing, empty, not a string, and around its 60-character cut (counted in code points).
@@ -192,7 +193,8 @@ async def register_finish(h: Harness):
     await body_case("400 no credential", lambda o: {"challenge_id": o["challenge_id"]})
     await body_case("500 credential a list", lambda o: {"challenge_id": o["challenge_id"], "credential": [1]})
     await body_case("500 credential a string", lambda o: {"challenge_id": o["challenge_id"], "credential": "abc"})
-    await body_case("400 clientDataJSON null", lambda o: registration(Authenticator(rp_id=HOST, origin=ORIGIN), o, clientDataJSON=None))
+    null_client_key = Authenticator(rp_id=HOST, origin=ORIGIN)
+    await body_case("400 clientDataJSON null", lambda o: registration(null_client_key, o, clientDataJSON=None))
     await body_case("400 unknown challenge", lambda o: {"challenge_id": "gone", "credential": {}})
     await body_case("400 challenge id a number", lambda o: {"challenge_id": 5, "credential": {}})
     await h.same("400 POST /api/register/finish empty object", "POST", FINISH, headers=h.headers(), json={})
@@ -265,10 +267,14 @@ async def desktop(h: Harness):
         """The collect's answer, with its method last so a HEAD compares as one."""
         return (*await h.call(side, method, f"{SESSION}?code={quote(code)}&verifier={quote(given)}", headers=h.headers(cookie=False, origin=None), allow_redirects=False), method)
 
+    def handoff_result(name, runs, codes):
+        h.compare_group(name, [(pair, {"native": True, "method": pair[0][3]})
+                               for pair in zip(*runs, strict=True)], code_shape(codes))
+
     async def handoff(name, steps, value=challenge, at=0):
         """Link on each side, then the steps (each a session call with that side's own code); every answer must match."""
         runs, codes = [], []
-        for side in (h.a, h.b):
+        for side in h.sides:
             first, code = await link(side, value)
             codes.append(code)
             if at:
@@ -280,8 +286,7 @@ async def desktop(h: Harness):
                 runs.append([(first[0], first[1], b"<code>", "POST")] + [await step(side, code) for step in steps])
             finally:
                 side.clock.write_text("0")
-        diffs = [d for x, y in zip(*runs, strict=True) for d in compare_http(x, y, native=True, method=x[3])] + code_shape(codes)
-        h.result(name, diffs)
+        handoff_result(name, runs, codes)
 
     ok = lambda side, code: session(side, code)  # noqa: E731
     await handoff("GET /api/desktop/session signs the app in, once (collected twice fails)", [ok, ok])
@@ -298,20 +303,20 @@ async def desktop(h: Harness):
 
     # The app's signed-in browser lost its passkey before the app collected.
     token = {}
-    for side in (h.a, h.b):
+    for side in h.sides:
         with db(side) as conn:
             conn.execute("INSERT INTO credentials (id, cose_key, sign_count, label, created_at) VALUES (?, ?, 0, 'gone', 0)", (b"desktop-gone", b"\xa0"))
         store = Store(side.data / "portal.db")
         token[side.name] = store.start_login(b"desktop-gone")
         store.db.close()
     runs, codes = [], []
-    for side in (h.a, h.b):
+    for side in h.sides:
         first, code = await link(side, cookie=f"__Host-portal={token[side.name]}")
         codes.append(code)
         with db(side) as conn:
             conn.execute("DELETE FROM credentials WHERE id=?", (b"desktop-gone",))
         runs.append([(first[0], first[1], b"<code>", "POST"), await session(side, code)])
-    h.result("GET /api/desktop/session after the approving passkey was removed", [d for x, y in zip(*runs, strict=True) for d in compare_http(x, y, native=True, method=x[3])] + code_shape(codes))
+    handoff_result("GET /api/desktop/session after the approving passkey was removed", runs, codes)
 
 
 async def run(h: Harness):

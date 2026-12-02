@@ -10,25 +10,21 @@ from __future__ import annotations
 import asyncio
 import json
 
-from harness import CALL_TIMEOUT, CHAT, CODE, FRAMES, TOKEN, Harness, compare_http, link_module
-from conftest import Backend, HubOverLink
-from portal.link import GatewayClient
+from harness import CALL_TIMEOUT, CHAT, CODE, FRAMES, TOKEN, Harness, link_module
+from fake_gateway import Backend, HubOverLink
+from gateway_client import GatewayClient
 
 VALUE = "s3cret-value-never-logged"
 BIG = "b" * (30 * 1024 * 1024)
 ELSEWHERE = "https://elsewhere.example.test"
 
 
-def same_frames(h: Harness, name, a=None, b=None):
-    a, b = (h.a.frames, h.b.frames) if a is None else (a, b)
-    diffs = [f"frame {i}: python {x!r:.300} | front {y!r:.300}" for i, (x, y) in enumerate(zip(a, b, strict=False)) if x != y]
-    if len(a) != len(b):
-        diffs.append(f"frame count: python {len(a)} | front {len(b)}")
-    h.result(f"{name}: agent link frames ({len(a)})", diffs)
+def same_frames(h: Harness, name, frames=None):
+    h.frames_result(f"{name}: agent link frames", [side.frames for side in h.sides] if frames is None else frames)
 
 
 def vault(h, entries, trouble=None):
-    for side in (h.a, h.b):
+    for side in h.sides:
         side.fake.vault = None if entries is None else {n: {"value": v, "note": "a note", "origin": "you", "updated_at": 1_700_000_000.0} for n, v in entries.items()}
         side.fake.trouble = trouble or {}
 
@@ -39,8 +35,8 @@ def get(h, path):
 
 async def both(h, name, run):
     """`run(side)` on each side in turn; the answers must match."""
-    answers = [await run(side) for side in (h.a, h.b)]
-    h.result(name, compare_http(*answers, native=True))
+    answers = [await run(side) for side in h.sides]
+    h.http_result(name, answers, native=True)
 
 
 async def reads(h: Harness):
@@ -74,16 +70,16 @@ async def in_flight(h: Harness):
     """A slow call, then a fast one and a forwarded Python read while it waits: answers out of order."""
     vault(h, {"SLOW": "slow-value", "FAST": "fast-value"}, {"SLOW": ("slow", 1.5)})
     runs = []
-    for side in (h.a, h.b):
+    for side in h.sides:
         slow = asyncio.ensure_future(get(h, "/api/secrets/SLOW")(side))
         await asyncio.sleep(0.4)
         fast = await get(h, "/api/secrets/FAST")(side)
         python = await get(h, f"/api/sessions/{CHAT}")(side)
         runs.append((await slow, fast, python, slow.done()))
-    (sa, fa, pa, _), (sb, fb, pb, _) = runs
-    h.result("two tap calls answered out of order: the slow one", compare_http(sa, sb, native=True))
-    h.result("two tap calls answered out of order: the fast one", compare_http(fa, fb, native=True))
-    h.result("a forwarded agent read while a tap call waits", compare_http(pa, pb, native=h.native("GET", f"/api/sessions/{CHAT}")))
+    slow, fast, read, _ = zip(*runs, strict=True)
+    h.http_result("two tap calls answered out of order: the slow one", slow, native=True)
+    h.http_result("two tap calls answered out of order: the fast one", fast, native=True)
+    h.http_result("a forwarded agent read while a tap call waits", read, native=h.native("GET", f"/api/sessions/{CHAT}"))
 
 
 async def slow(h: Harness):
@@ -114,9 +110,9 @@ async def dropped(h: Harness):
         await side.dial(side.agents)
         return answers
 
-    answers = [await offline(side) for side in (h.a, h.b)]
-    for path, a, b in zip(("/api/secrets", "/api/secrets/{name}"), *answers, strict=True):
-        h.result(f"503 GET {path} with no agent connected", compare_http(a, b, native=True))
+    answers = [await offline(side) for side in h.sides]
+    for path, pair in zip(("/api/secrets", "/api/secrets/{name}"), zip(*answers, strict=True), strict=True):
+        h.http_result(f"503 GET {path} with no agent connected", pair, native=True)
     vault(h, {"API_TOKEN": VALUE})
     await h.same("GET /api/secrets/{name} after the agent dials back", "GET", "/api/secrets/API_TOKEN", headers=h.headers(origin=None))
 
@@ -125,7 +121,7 @@ async def second_agent(h: Harness):
     """A Bun agent dials in beside the Python one: calls follow the owner's pick, and fall back when it goes."""
     vault(h, {"API_TOKEN": VALUE})
     seconds = []
-    for side in (h.a, h.b):
+    for side in h.sides:
         fake = type(side.fake)()
         fake.vault = {"ON_BUN": {"value": "bun-value", "note": "", "origin": "you", "updated_at": 1_700_000_000.0}}
         client = GatewayClient(side.local + link_module.GATEWAY_PATH + "?backend=bun", TOKEN, CODE, Backend(fake))
@@ -145,15 +141,15 @@ async def second_agent(h: Harness):
         await asyncio.gather(task, return_exceptions=True)
     await asyncio.sleep(0.5)
     await h.same("GET /api/secrets falls back to the python agent when the pick goes", "GET", "/api/secrets", headers=h.headers(origin=None))
-    for side in (h.a, h.b):
+    for side in h.sides:
         FRAMES.set(side.frames)
-    same_frames(h, "the second agent", seconds[0][1], seconds[1][1])
+    same_frames(h, "the second agent", [frames for _, frames in seconds])
 
 
 def never_logged(h: Harness):
     """A secret's value shows up in no log on either side."""
     diffs = []
-    for side in (h.a, h.b):
+    for side in h.sides:
         for log in side.logs:
             log.flush()
             if VALUE.encode() in open(log.name, "rb").read():

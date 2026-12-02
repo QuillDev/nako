@@ -6,7 +6,7 @@ link frames each one saw are compared after every request. Keys and sign-in code
 
 from __future__ import annotations
 
-from harness import HOST, Harness, compare_http
+from harness import HOST, Harness
 
 ELSEWHERE = "https://elsewhere.example.test"
 KEY = "sk-parity-not-a-real-key-7731"
@@ -21,25 +21,17 @@ START = "/api/providers/{slug}/accounts/signin"
 CANCEL = "/api/providers/{slug}/accounts/signin/{attempt}/cancel"
 
 
-def link_diffs(h: Harness, mark):
-    """The link frames each fake agent saw since `mark` must match."""
-    a, b = h.a.frames[mark[0]:], h.b.frames[mark[1]:]
-    diffs = [f"link frame {i}: python {x!r:.300} | front {y!r:.300}" for i, (x, y) in enumerate(zip(a, b, strict=False)) if x != y]
-    if len(a) != len(b):
-        diffs.append(f"link frame count: python {len(a)} | front {len(b)}")
-    return diffs
-
-
 async def same(h: Harness, name, method, path, **options):
     """One request per side; the answers and the agent calls they made must match."""
-    mark = (len(h.a.frames), len(h.b.frames))
-    answers = [await h.call(side, method, path, **options) for side in (h.a, h.b)]
-    h.result(name, compare_http(*answers, native=h.native(method, path)) + link_diffs(h, mark))
+    mark = [len(side.frames) for side in h.sides]
+    answers = [await h.call(side, method, path, **options) for side in h.sides]
+    h.http_result(name, answers, native=h.native(method, path),
+                  frames=[side.frames[i:] for side, i in zip(h.sides, mark, strict=True)])
     return answers
 
 
 def fakes(h):
-    return (h.a.fake, h.b.fake)
+    return tuple(side.fake for side in h.sides)
 
 
 def seed(h):
@@ -76,7 +68,7 @@ async def listing(h: Harness):
     await same(h, "GET /api/providers from an agent too old to list any", "GET", LIST, headers=h.headers(origin=None))
     seed(h)
     answers = await same(h, "GET /api/providers", "GET", LIST, headers=h.headers(origin=None))
-    h.result("GET /api/providers never shows a saved key", [f"{side}: key in the answer" for side, (_, _, body) in zip(("python", "front"), answers, strict=True) if KEY.encode() in body])
+    h.result("GET /api/providers never shows a saved key", [f"{side}: key in the answer" for side, (_, _, body) in zip((side.name for side in h.sides), answers, strict=True) if KEY.encode() in body])
     await same(h, "HEAD /api/providers", "HEAD", LIST, headers=h.headers(origin=None))
     await guards(h, "GET", LIST)
 

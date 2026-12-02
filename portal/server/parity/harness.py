@@ -1,6 +1,11 @@
 """Sends the same requests to the Python portal server and to the Bun front, and compares answers.
 
-Run from `portal/`: `.venv/bin/python -I server/parity/harness.py [--routes <routes.json>]`.
+Run from `portal/`:
+    bun server/parity/flip.ts /tmp/parity-routes.json
+    .venv/bin/python -I server/parity/harness.py --routes /tmp/parity-routes.json --alone --record server/parity/requests.expected.jsonl.gz
+    .venv/bin/python -I server/parity/harness.py --routes /tmp/parity-routes.json --alone --replay server/parity/requests.expected.jsonl.gz
+
+An all-native live run without either flag also checks the committed Python observations.
 
 Two Python servers start on free loopback ports against identical copies of one seeded
 `portal.db` (A: reached directly; B: reached only through `front-main.ts`). Each gets the same fake
@@ -30,6 +35,8 @@ import shutil
 import socket
 import sqlite3
 import sys
+import subprocess
+from contextlib import ExitStack
 import tempfile
 import time
 from dataclasses import dataclass
@@ -39,15 +46,16 @@ import aiohttp
 
 HERE = Path(__file__).resolve().parent
 PORTAL = HERE.parents[1]
-sys.path[:0] = [str(PORTAL / "tests"), str(PORTAL / "dashboard")]
+sys.path.insert(0, str(HERE))
 
-from conftest import Authenticator, Backend, FakeGateway, HubOverLink, cbor  # noqa: E402
-from cryptography.hazmat.primitives import hashes  # noqa: E402
+from recording import Recording, frame_diffs, writer  # noqa: E402
+
+from fake_gateway import Authenticator, Backend, FakeGateway, HubOverLink, cbor  # noqa: E402
+from cryptography.hazmat.primitives import hashes, serialization  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa  # noqa: E402
-from portal import link as link_module  # noqa: E402
-from portal import push  # noqa: E402
-from portal.link import GatewayClient  # noqa: E402
-from portal.store import Store  # noqa: E402
+import gateway_client as link_module  # noqa: E402
+from gateway_client import GatewayClient  # noqa: E402
+from seed_store import Store  # noqa: E402
 
 ORIGIN = "https://portal.example.test"
 HOST = "portal.example.test"
@@ -85,6 +93,7 @@ STORED_KEYS = {
 CALL_TIMEOUT = 10
 # The frames list of the side whose fake agent dialled (read when a link opens, so a redial keeps recording).
 FRAMES = contextvars.ContextVar("frames")
+WORK_ROOT = contextvars.ContextVar("work_root")
 # A made-up Android signing certificate, so passkeys from the app's origin are accepted too.
 ANDROID_CERT = ":".join(f"{i:02X}" for i in range(32))
 
@@ -125,6 +134,9 @@ KNOWN_DIFFERENCES = {
         "desktop: encoded ..",
     )
 }
+LIVE_ONLY = {
+    "voice python saves a newly created provider as active": "checks Python's generated provider ID against its own readback",
+}
 COOKIE = re.compile(r"^((?:__Host-)?portal)=[^;]*")
 
 
@@ -146,7 +158,21 @@ def normalized_body(body: bytes):
     for rule in NORMALIZE:
         if rule.where == "body":
             body = re.sub(rb'("' + rule.name.encode() + rb'":\s*)"[^"]*"', rb'\1"<normalized>"', body)
-    return body
+    return fixture_path(body)
+
+
+def fixture_path(value):
+    """Keep the relative name of synthetic files, not the temporary directory."""
+    root = str(WORK_ROOT.get())
+    if isinstance(value, bytes):
+        return value.replace(root.encode() + b"/", b"<work>/")
+    if isinstance(value, str):
+        return value.replace(root + "/", "<work>/")
+    if isinstance(value, (list, tuple)):
+        return type(value)(fixture_path(item) for item in value)
+    if isinstance(value, dict):
+        return {key: fixture_path(item) for key, item in value.items()}
+    return value
 
 
 def normalized_link(frame: str):
@@ -154,7 +180,7 @@ def normalized_link(frame: str):
     for rule in NORMALIZE:
         if rule.where == "link" and rule.name in data:
             data[rule.name] = "<normalized>"
-    return data
+    return fixture_path(data)
 
 
 def free_pair():
@@ -258,7 +284,7 @@ class Side:
         # Each process writes its log here; a failed run keeps them with PARITY_KEEP=1.
         self.logs = [(root / "python.log").open("wb"), (root / "bun.log").open("wb")]
 
-    async def start(self, python_port, routes, alone=False):
+    async def start(self, python_port, routes, alone=False, replay=False):
         env = {"HOME": str(self.root / "home"), "XDG_DATA_HOME": str(self.root / "xdg"), "LANG": "C.UTF-8", "PATH": str(self.root / "bin")}
         for key in ("HOME", "XDG_DATA_HOME", "PATH"):
             Path(env[key]).mkdir(parents=True, exist_ok=True)
@@ -268,22 +294,24 @@ class Side:
         env["PORTAL_PARITY_CLOCK_FILE"] = str(self.clock)
         env["PORTAL_PARITY_CALL_TIMEOUT"] = str(CALL_TIMEOUT)
         config.write_text(json.dumps({"data": str(self.data), "origin": ORIGIN, "contact": "mailto:owner@example.test", "port": python_port, "code": CODE, "home": env["HOME"], "android_cert_sha256": ANDROID_CERT, "android_release_dir": str(self.root / "android"), "desktop_release_dir": str(self.root / "desktop"), "environments_command": str(self.root.parent / "fakes" / "envs.sh"), "environments_stop_command": str(self.root.parent / "fakes" / "envs-stop.sh"), "web_root": str(self.root.parent / "web"), **({"front": "alone"} if alone else {})}))
-        self.procs.append(await asyncio.create_subprocess_exec(
-            str(PORTAL / ".venv" / "bin" / "python"), str(HERE / "python_clock.py"), str(config),
-            env=env, stdout=asyncio.subprocess.DEVNULL, stderr=self.logs[0],
-        ))
-        await reachable(python_port)
-        await reachable(python_port + 1)
+        if not replay:
+            self.procs.append(await asyncio.create_subprocess_exec(
+                str(PORTAL / ".venv" / "bin" / "python"), str(HERE / "python_clock.py"), str(config),
+                env=env, stdout=asyncio.subprocess.DEVNULL, stderr=self.logs[0],
+            ))
+            await reachable(python_port)
+            await reachable(python_port + 1)
         port = python_port
         if routes is not None:
-            port = free_pair()
+            port = python_port if replay else free_pair()
             front = await asyncio.create_subprocess_exec(
                 shutil.which("bun"), str(PORTAL / "server" / "front-main.ts"), str(config), str(port), str(python_port), str(routes),
                 # The front needs the real PATH for its own tools; PORTAL_PARITY_PATH keeps Python's for what both look up.
                 env={**env, "PATH": f"{env['PATH']}:{os.environ['PATH']}", "PORTAL_PARITY_PATH": env["PATH"]}, stdout=asyncio.subprocess.PIPE, stderr=self.logs[1],
             )
             self.procs.append(front)
-            await asyncio.wait_for(front.stdout.readline(), 10)
+            if not await asyncio.wait_for(front.stdout.readline(), 10):
+                raise RuntimeError(f"Bun exited during startup; see {self.logs[1].name}")
         self.url = f"http://127.0.0.1:{port}"
         self.local = f"http://127.0.0.1:{port + 1}"
 
@@ -331,6 +359,7 @@ def seed(root):
     """One portal.db with a passkey and a login, one fake agent with chats, and the files they point at."""
     data = root / "seed"
     data.mkdir()
+    subprocess.run(["bun", str(HERE / "seed.ts"), str(data / "portal.db")], check=True)
     store = Store(data / "portal.db")
     key = Authenticator(rp_id=HOST, origin=ORIGIN)
     numbers = key.key.public_key().public_numbers()
@@ -354,15 +383,21 @@ def seed(root):
         store.add_credential(name.encode(), cose, 0, name)
     login = store.start_login(key.credential_id)
     store.db.close()
-    push.Vapid(data / "vapid.pem", "mailto:owner@example.test")
+    # A fixed, synthetic push key keeps /api/push/key comparable across runs.
+    (data / "vapid.pem").write_bytes(ec.derive_private_key(4242, ec.SECP256R1()).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+    ))
     (data / "local-token").write_text(TOKEN)
     # One made-up web app both servers serve (python_clock.py points Python at it); cases_static.py adds files.
     (root / "web").mkdir()
-    (root / "web" / "index.html").write_bytes(b"<!doctype html><title>made-up app</title>\n")
+    index = root / "web" / "index.html"
+    index.write_bytes(b"<!doctype html><title>made-up app</title>\n")
     files = root / "files"
     files.mkdir()
     report = files / "report.pdf"
     report.write_bytes(b"%PDF-1.4\n" + bytes(range(256)) * 512)
+    for path in (index, report):
+        os.utime(path, ns=(1_700_000_000_123_456_789,) * 2)
     fake = TroubledGateway()
     fake.image_dir = files
     fake.add_session(CHAT, "parity chat", messages=[("user", "hello"), ("assistant", f"here it is MEDIA:{report}")], last_active=1_700_000_000)
@@ -374,21 +409,55 @@ def seed(root):
 
 
 class Harness:
-    def __init__(self, a, b, http, key, login, report, routes, alone=False):
-        self.a, self.b, self.http = a, b, http
+    def __init__(self, a, b, http, key, login, report, routes, alone=False, recording=None):
+        self.b, self.http = b, http
+        self.sides = (b,) if a is None else (a, b)
+        self.recording = recording or Recording()
+        self.replay = self.recording.replay
+        self.live_only = 0
         # With "front": "alone" the front forwards nothing: every answer is its own.
         self.alone = alone
         self.routes = routes
         self.key, self.login, self.report = key, login, report
         self.failed = []
 
-    def result(self, name, diffs):
-        known = bool(diffs) and name in KNOWN_DIFFERENCES
-        print(("KNOWN " if known else "FAIL " if diffs else "PASS ") + name + (f" ({KNOWN_DIFFERENCES[name]})" if known else ""))
+    def python_only(self, name):
+        if not self.replay:
+            return False
+        self.recording.finish(name)
+        self.live_only += 1
+        print(f"LIVE-ONLY {name} ({LIVE_ONLY[name]})")
+        return True
+
+    def result(self, name, diffs, *, count=None):
+        drift = self.recording.finish(name)
+        label = name if count is None else f"{name} ({count} frames)"
+        known = bool(diffs) and name in KNOWN_DIFFERENCES and not drift
+        diffs = [*diffs, *drift]
+        print(("KNOWN " if known else "FAIL " if diffs else "PASS ") + label + (f" ({KNOWN_DIFFERENCES[name]})" if known else ""))
         for diff in diffs:
             print("     " + diff)
         if diffs and not known:
             self.failed.append(name)
+
+    def http_result(self, name, answers, *, native=False, method=None, frames=None):
+        self.recording.begin(name)
+        diffs = self.http_diffs(answers, native=native, method=method)
+        if frames is not None:
+            diffs += self.observation_diffs("agent link", frames)
+        self.result(name, diffs)
+
+    def http_diffs(self, answers, *, native=False, method=None):
+        answers = [normalize_http(answer, native, method) for answer in answers]
+        return compare_http(*self.recording.baseline("http", answers))
+
+    def observation_diffs(self, kind, values):
+        return frame_diffs(*self.recording.baseline(kind, values))
+
+    def frames_result(self, name, values, *, kind="agent link", show_count=True):
+        self.recording.begin(name)
+        a, b = self.recording.baseline(kind, [fixture_path(value) for value in values])
+        self.result(name, frame_diffs(a, b), count=len(a) if show_count else None)
 
     def headers(self, cookie=True, origin=ORIGIN, extra=None):
         headers = {"Host": HOST, **(extra or {})}
@@ -415,14 +484,21 @@ class Harness:
 
     async def same(self, name, method, path, *, local=False, body=None, **options):
         """One request to each server; the answers must match."""
-        answers = [await self.call(side, method, path, local=local, body=body, **options) for side in (self.a, self.b)]
-        self.result(name, compare_http(*answers, native=self.native(method, path, local), method=method))
+        answers = [await self.call(side, method, path, local=local, body=body, **options) for side in self.sides]
+        self.http_result(name, answers, native=self.native(method, path, local), method=method)
         return answers
+
+    def compare_group(self, name, observations, diffs=()):
+        """A multi-step case can compare several HTTP answers before printing one result."""
+        self.recording.begin(name)
+        for answers, options in observations:
+            diffs = [*diffs, *self.http_diffs(answers, **options)]
+        self.result(name, diffs)
 
     async def same_socket(self, name, path, *, send, after=None, **options):
         """One socket to each server: the handshake, then every data frame until it goes quiet."""
         runs = []
-        for side in (self.a, self.b):
+        for side in self.sides:
             ws = await self.http.ws_connect(side.url + path, autoping=True, max_msg_size=0, **options)
             frames = [("handshake", ws._response.status, normalized_headers(ws._response.raw_headers, self.native("GET", path)))]
             frames += await quiet(ws)
@@ -434,27 +510,28 @@ class Harness:
             await ws.close()
             frames.append(("close", ws.close_code))
             runs.append(frames)
-        diffs = [f"frame {i}: python {x!r:.300} | front {y!r:.300}" for i, (x, y) in enumerate(zip(*runs, strict=False)) if x != y]
-        if len(runs[0]) != len(runs[1]):
-            diffs.append(f"frame count: python {len(runs[0])} | front {len(runs[1])}")
-        self.result(f"{name} ({len(runs[0])} frames)", diffs)
+        self.frames_result(name, runs, kind="websocket")
 
 
-def compare_http(a, b, native=False, method=None):
+def normalize_http(answer, native=False, method=None):
+    status, raw, body = answer[:3]
+    headers = normalized_headers(raw, native)
+    if native and method == "HEAD" and headers.get("content-length") == ["0"]:
+        del headers["content-length"]
+    return status, headers, normalized_body(body)
+
+
+def compare_http(a, b):
     diffs = []
     if a[0] != b[0]:
         diffs.append(f"status: python {a[0]} | front {b[0]}")
-    ha, hb = normalized_headers(a[1], native), normalized_headers(b[1], native)
-    if native and method == "HEAD":
-        for headers in (ha, hb):
-            if headers.get("content-length") == ["0"]:
-                del headers["content-length"]
+    ha, hb = a[1], b[1]
     for name in sorted(set(ha) | set(hb)):
         if ha.get(name) != hb.get(name):
             diffs.append(f"header {name}: python {ha.get(name)} | front {hb.get(name)}")
-    ba, bb = normalized_body(a[2]), normalized_body(b[2])
+    ba, bb = a[2], b[2]
     if ba != bb:
-        diffs.append(f"body ({len(a[2])} | {len(b[2])} bytes): python {ba[:200]!r} | front {bb[:200]!r}")
+        diffs.append(f"body ({len(ba)} | {len(bb)} bytes): python {ba[:200]!r} | front {bb[:200]!r}")
     return diffs
 
 
@@ -510,12 +587,8 @@ async def forwarded(h: Harness):
     await h.same("loopback JSON GET /groups", "GET", "/groups", local=True, headers=auth)
     await h.same("loopback JSON GET /sessions/{s}", "GET", f"/sessions/{CHAT}", local=True, headers=auth)
     # The front's loopback listener carried B's whole agent link; the agents must have seen the same frames.
-    a, b = h.a.frames, h.b.frames
-    diffs = [f"frame {i}: python {x!r:.300} | front {y!r:.300}" for i, (x, y) in enumerate(zip(a, b, strict=False)) if x != y]
-    if len(a) != len(b):
-        diffs.append(f"frame count: python {len(a)} | front {len(b)}")
-    biggest = max((len(json.dumps(f)) for f in a), default=0)
-    h.result(f"agent link /gateway frames ({len(a)} frames, biggest {biggest // (1024 * 1024)} MiB)", diffs)
+    runs = [side.frames for side in h.sides]
+    h.frames_result("agent link /gateway frames", runs)
 
 
 async def login(h: Harness):
@@ -523,27 +596,27 @@ async def login(h: Harness):
     options = await h.same("POST /api/login/options", "POST", "/api/login/options", headers=h.headers(cookie=False))
     await h.same("403 bad origin POST /api/login/options", "POST", "/api/login/options", headers=h.headers(cookie=False, origin="https://elsewhere.example.test"))
     finished = []
-    for side, (_, _, body) in zip((h.a, h.b), options, strict=True):
+    for side, (_, _, body) in zip(h.sides, options, strict=True):
         ceremony = json.loads(body)
         payload = {"challenge_id": ceremony["challenge_id"], "credential": h.key.get(ceremony, count=1)}
         finished.append((payload, await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False), json=payload)))
-    h.result("POST /api/login/finish signs in", compare_http(finished[0][1], finished[1][1], native=h.native("POST", "/api/login/finish")))
-    replays = [await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False), json=payload) for side, (payload, _) in zip((h.a, h.b), finished, strict=True)]
-    h.result("400 POST /api/login/finish replayed", compare_http(*replays, native=h.native("POST", "/api/login/finish")))
-    await h.same("400 POST /api/login/finish unknown challenge", "POST", "/api/login/finish", headers=h.headers(cookie=False), json={"challenge_id": "gone", "credential": finished[0][0]["credential"]})
+    h.http_result("POST /api/login/finish signs in", [answer for _, answer in finished], native=h.native("POST", "/api/login/finish"))
+    replays = [await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False), json=payload) for side, (payload, _) in zip(h.sides, finished, strict=True)]
+    h.http_result("400 POST /api/login/finish replayed", replays, native=h.native("POST", "/api/login/finish"))
+    await h.same("400 POST /api/login/finish unknown challenge", "POST", "/api/login/finish", headers=h.headers(cookie=False), json={"challenge_id": "gone", "credential": finished[-1][0]["credential"]})
     await h.same("400 POST /api/login/finish not JSON", "POST", "/api/login/finish", headers=h.headers(cookie=False), body=b"{")
     await h.same("400 POST /api/login/finish empty object", "POST", "/api/login/finish", headers=h.headers(cookie=False), json={})
-    unknown = [await h.call(side, "POST", "/api/login/options", headers=h.headers(cookie=False)) for side in (h.a, h.b)]
+    unknown = [await h.call(side, "POST", "/api/login/options", headers=h.headers(cookie=False)) for side in h.sides]
     stranger = Authenticator(rp_id=HOST, origin=ORIGIN)
-    strangers = [await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False), json={"challenge_id": json.loads(o[2])["challenge_id"], "credential": stranger.get(json.loads(o[2]))}) for side, o in zip((h.a, h.b), unknown, strict=True)]
-    h.result("403 POST /api/login/finish unregistered passkey", compare_http(*strangers, native=h.native("POST", "/api/login/finish")))
+    strangers = [await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False), json={"challenge_id": json.loads(o[2])["challenge_id"], "credential": stranger.get(json.loads(o[2]))}) for side, o in zip(h.sides, unknown, strict=True)]
+    h.http_result("403 POST /api/login/finish unregistered passkey", strangers, native=h.native("POST", "/api/login/finish"))
     await login_edges(h)
 
 
 async def ceremony_pair(h, sign, *, before=None):
     """Options on each side, then finish with what sign(ceremony) returns as the body; the answers must match."""
     answers = []
-    for side in (h.a, h.b):
+    for side in h.sides:
         status, _, body = await h.call(side, "POST", "/api/login/options", headers=h.headers(cookie=False))
         assert status == 200, body
         ceremony = json.loads(body)
@@ -552,7 +625,7 @@ async def ceremony_pair(h, sign, *, before=None):
         payload = sign(ceremony)
         data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
         answers.append(await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False, extra={"Content-Type": "application/json"}), body=data))
-    return compare_http(*answers, native=h.native("POST", "/api/login/finish"))
+    return answers
 
 
 async def login_edges(h: Harness):
@@ -571,34 +644,34 @@ async def login_edges(h: Harness):
         return sign
 
     android = "android:apk-key-hash:" + base64.urlsafe_b64encode(bytes(range(32))).rstrip(b"=").decode()
-    h.result("POST /api/login/finish from the Android app's origin", await ceremony_pair(h, signed(h.key, count=10, origin=android)))
-    h.result("400 POST /api/login/finish from another app's origin", await ceremony_pair(h, signed(h.key, count=11, origin="android:apk-key-hash:b3RoZXI")))
-    h.result("400 POST /api/login/finish signature counter went backwards", await ceremony_pair(h, signed(h.key, count=5)))
-    h.result("400 POST /api/login/finish counter unchanged", await ceremony_pair(h, signed(h.key, count=10)))
+    h.http_result("POST /api/login/finish from the Android app's origin", await ceremony_pair(h, signed(h.key, count=10, origin=android)), native=h.native("POST", "/api/login/finish"))
+    h.http_result("400 POST /api/login/finish from another app's origin", await ceremony_pair(h, signed(h.key, count=11, origin="android:apk-key-hash:b3RoZXI")), native=h.native("POST", "/api/login/finish"))
+    h.http_result("400 POST /api/login/finish signature counter went backwards", await ceremony_pair(h, signed(h.key, count=5)), native=h.native("POST", "/api/login/finish"))
+    h.http_result("400 POST /api/login/finish counter unchanged", await ceremony_pair(h, signed(h.key, count=10)), native=h.native("POST", "/api/login/finish"))
 
     def remove_spare(side):
         with sqlite3.connect(side.data / "portal.db") as db:
             db.execute("DELETE FROM credentials WHERE id=?", (h.key.spare.credential_id,))
-    h.result("403 POST /api/login/finish passkey removed mid-ceremony", await ceremony_pair(h, signed(h.key.spare, count=1), before=remove_spare))
-    h.result("400 POST /api/login/finish signature from another key", await ceremony_pair(h, signed(h.key, count=20, signature=signed(Authenticator(rp_id=HOST, origin=ORIGIN), count=1)({"publicKey": {"challenge": "AA"}, "challenge_id": ""})["credential"]["signature"])))
-    h.result("400 POST /api/login/finish malformed base64url", await ceremony_pair(h, signed(h.key, count=21, authenticatorData="abcde")))
-    h.result("400 POST /api/login/finish base64url with stray characters", await ceremony_pair(h, signed(h.key, count=22, clientDataJSON="!!" + "e30")))
-    h.result("400 POST /api/login/finish non-ASCII base64url", await ceremony_pair(h, signed(h.key, count=23, signature="AAAA\u00e9")))
-    h.result("400 POST /api/login/finish short authenticator data", await ceremony_pair(h, signed(h.key, count=24, authenticatorData="AAAA")))
-    h.result("500 POST /api/login/finish client data that isn't an object", await ceremony_pair(h, signed(h.key, count=25, clientDataJSON="WzFd")))
-    h.result("400 POST /api/login/finish client data that isn't JSON", await ceremony_pair(h, signed(h.key, count=26, clientDataJSON="eyJh")))
+    h.http_result("403 POST /api/login/finish passkey removed mid-ceremony", await ceremony_pair(h, signed(h.key.spare, count=1), before=remove_spare), native=h.native("POST", "/api/login/finish"))
+    h.http_result("400 POST /api/login/finish signature from another key", await ceremony_pair(h, signed(h.key, count=20, signature=signed(Authenticator(rp_id=HOST, origin=ORIGIN), count=1)({"publicKey": {"challenge": "AA"}, "challenge_id": ""})["credential"]["signature"])), native=h.native("POST", "/api/login/finish"))
+    h.http_result("400 POST /api/login/finish malformed base64url", await ceremony_pair(h, signed(h.key, count=21, authenticatorData="abcde")), native=h.native("POST", "/api/login/finish"))
+    h.http_result("400 POST /api/login/finish base64url with stray characters", await ceremony_pair(h, signed(h.key, count=22, clientDataJSON="!!" + "e30")), native=h.native("POST", "/api/login/finish"))
+    h.http_result("400 POST /api/login/finish non-ASCII base64url", await ceremony_pair(h, signed(h.key, count=23, signature="AAAA\u00e9")), native=h.native("POST", "/api/login/finish"))
+    h.http_result("400 POST /api/login/finish short authenticator data", await ceremony_pair(h, signed(h.key, count=24, authenticatorData="AAAA")), native=h.native("POST", "/api/login/finish"))
+    h.http_result("500 POST /api/login/finish client data that isn't an object", await ceremony_pair(h, signed(h.key, count=25, clientDataJSON="WzFd")), native=h.native("POST", "/api/login/finish"))
+    h.http_result("400 POST /api/login/finish client data that isn't JSON", await ceremony_pair(h, signed(h.key, count=26, clientDataJSON="eyJh")), native=h.native("POST", "/api/login/finish"))
 
     # 4,096 sign-ins started and left: Python keeps every one (no cap), so the first still finishes.
     first = []
-    for side in (h.a, h.b):
+    for side in h.sides:
         _, _, body = await h.call(side, "POST", "/api/login/options", headers=h.headers(cookie=False))
         first.append(json.loads(body))
         await asyncio.gather(*(h.call(side, "POST", "/api/login/options", headers=h.headers(cookie=False)) for _ in range(4100)))
     late = []
-    for side, ceremony in zip((h.a, h.b), first, strict=True):
+    for side, ceremony in zip(h.sides, first, strict=True):
         payload = signed(h.key, count=40)(ceremony)
         late.append(await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False), json=payload))
-    h.result("POST /api/login/finish after 4,100 pending sign-ins", compare_http(*late, native=True))
+    h.http_result("POST /api/login/finish after 4,100 pending sign-ins", late, native=True)
 
     over = b'{"challenge_id": "' + b"x" * (60 * 1024 * 1024) + b'"}'
     await h.same("413 POST /api/login/finish body over 60 MiB", "POST", "/api/login/finish", headers=h.headers(cookie=False), body=over)
@@ -730,29 +803,30 @@ async def login_refusals(h: Harness):
     cases["500 credential that is a list"] = lambda c: {"challenge_id": c["challenge_id"], "credential": [1]}
     cases["500 credential that is a string"] = lambda c: {"challenge_id": c["challenge_id"], "credential": "abc"}
     for name, sign in cases.items():
-        h.result(f"POST /api/login/finish: {name}", await ceremony_pair(h, sign))
+        h.http_result(f"POST /api/login/finish: {name}", await ceremony_pair(h, sign), native=h.native("POST", "/api/login/finish"))
 
     # Ceremony A answered with ceremony B's challenge, then B still finishes.
     answers = []
-    for side in (h.a, h.b):
+    for side in h.sides:
         first, second = [json.loads((await h.call(side, "POST", "/api/login/options", headers=h.headers(cookie=False)))[2]) for _ in range(2)]
         count = next(counts)
         crossed = assertion(first, credential_id=key.credential_id, sign=ec_sign(key.key), count=count, challenge=second["publicKey"]["challenge"])
         answers.append([await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False), json=payload) for payload in (
-            crossed, assertion(second, credential_id=key.credential_id, sign=ec_sign(key.key), count=count + 1))])
-    h.result("400 POST /api/login/finish ceremony A with B's challenge, then B signs in", [d for pair in zip(*answers, strict=True) for d in compare_http(*pair, native=True)])
+            crossed, assertion(second, credential_id=key.credential_id, sign=ec_sign(key.key), count=next(counts)))])
+    h.compare_group("400 POST /api/login/finish ceremony A with B's challenge, then B signs in",
+                    [(pair, {"native": True}) for pair in zip(*answers, strict=True)])
 
     # Expiry: a ceremony lives 300 seconds. Move both servers' clocks, then finish.
     for offset, name in ((290, "200 finished after 290 seconds"), (301, "400 finished after 301 seconds")):
         answers = []
-        for side in (h.a, h.b):
+        for side in h.sides:
             ceremony = json.loads((await h.call(side, "POST", "/api/login/options", headers=h.headers(cookie=False)))[2])
             side.clock.write_text(str(offset))
             try:
                 answers.append(await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False), json=own()(ceremony)))
             finally:
                 side.clock.write_text("0")
-        h.result(f"POST /api/login/finish {name}", compare_http(*answers, native=True))
+        h.http_result(f"POST /api/login/finish {name}", answers, native=True)
 
 
 async def piece_cases(h: Harness):
@@ -769,30 +843,48 @@ async def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--routes", type=Path, default=HERE / "routes.json")
     parser.add_argument("--alone", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--record", type=Path)
+    modes.add_argument("--replay", type=Path)
     args = parser.parse_args()
     routes = args.routes.resolve()
+    table = json.loads(routes.read_text())
+    alone = args.alone or bool(args.replay)
+    if (alone or args.record) and any(row["mode"] != "native" for row in table):
+        parser.error("use bun server/parity/flip.ts <out> and pass --routes <out> for an all-native table")
+    fixture = HERE / "requests.expected.jsonl.gz"
+    expected = args.replay or (fixture if fixture.exists() and not args.record and all(row["mode"] == "native" for row in table) else None)
     link_module.Peer = RecordingPeer
-    with tempfile.TemporaryDirectory(prefix="portal-parity-", delete=not os.environ.get("PARITY_KEEP")) as tmp:
+    with ExitStack() as stack:
+        tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="portal-parity-", delete=not os.environ.get("PARITY_KEEP")))
+        draft = Path(tmp) / "recording.gz"
+        output_writer = stack.enter_context(ExitStack())
+        output = output_writer.enter_context(writer(draft)) if args.record else None
+        original = stack.enter_context(gzip.open(expected, "rt", encoding="ascii")) if expected else None
+        recording = Recording(record=output, expected=original, replay=bool(args.replay))
         print(f"work dir: {tmp}")
         root = Path(tmp)
+        WORK_ROOT.set(root)
         data, fake, key, login_token, report = seed(root)
         sides = []
-        for name, behind in (("python", None), ("front", routes)):
+        for name in ("front",) if args.replay else ("python", "front"):
             (root / name).mkdir()
             shutil.copytree(data, root / name / "data")
             side = Side(name, root / name / "data", copy.deepcopy(fake), root / name)
             side.fake.image_dir = fake.image_dir
-            await side.start(free_pair(), behind, alone=args.alone and behind is not None)
             sides.append(side)
         timeout = aiohttp.ClientTimeout(total=120)
         try:
+            for side in sides:
+                behind = routes if side.name == "front" else None
+                await side.start(free_pair(), behind, alone=alone and behind is not None, replay=bool(args.replay))
             async with (
                 aiohttp.ClientSession(auto_decompress=False, cookie_jar=aiohttp.DummyCookieJar(), timeout=timeout) as http,
                 aiohttp.ClientSession() as agents,
             ):
                 for side in sides:
                     await side.dial(agents)
-                h = Harness(*sides, http, key, login_token, report, json.loads(routes.read_text()), alone=args.alone)
+                h = Harness(None if args.replay else sides[0], sides[-1], http, key, login_token, report, table, alone=alone, recording=recording)
                 await forwarded(h)
                 await login(h)
                 await piece_cases(h)
@@ -801,6 +893,12 @@ async def main():
         finally:
             for side in sides:
                 await side.stop()
+        recording.check_end()
+        if output is not None and not h.failed:
+            output_writer.close()
+            shutil.copyfile(draft, args.record)
+            print(f"recorded {recording.count} entries ({args.record.stat().st_size} bytes)")
+        print(f"{recording.count} cases; {h.live_only} live-only")
         notes = [f"{n.where} {n.name}{' (native routes only)' if n.native_only else ''} ({n.reason})" for n in NORMALIZE]
         print(f"normalized: {', '.join(notes)}")
         print(f"{len(h.failed)} failed" if h.failed else "all matched")

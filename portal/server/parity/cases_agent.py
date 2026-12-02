@@ -16,7 +16,7 @@ ELSEWHERE = "https://elsewhere.example.test"
 
 
 def both(h, change):
-    for side in (h.a, h.b):
+    for side in h.sides:
         change(side.fake)
 
 
@@ -208,8 +208,4 @@ async def run(h: Harness):
     await timings(h)
     await votes(h)
     # The agents behind each server must have seen the same calls, with the same arguments, in the same order.
-    a, b = h.a.frames, h.b.frames
-    diffs = [f"frame {i}: python {x!r:.300} | front {y!r:.300}" for i, (x, y) in enumerate(zip(a, b, strict=False)) if x != y]
-    if len(a) != len(b):
-        diffs.append(f"frame count: python {len(a)} | front {len(b)}")
-    h.result(f"agent link frames after the agent routes ({len(a)} frames)", diffs)
+    h.frames_result("agent link frames after the agent routes", [side.frames for side in h.sides])

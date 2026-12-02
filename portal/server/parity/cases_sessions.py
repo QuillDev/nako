@@ -24,7 +24,7 @@ MAX_MESSAGE = 1024 * 1024
 
 def seed_passkey(h: Harness, credential: bytes):
     """A passkey of its own on both sides, so removing it leaves the ones other pieces use."""
-    for side in (h.a, h.b):
+    for side in h.sides:
         with sqlite3.connect(side.data / "portal.db") as db:
             db.execute("INSERT INTO credentials (id, cose_key, sign_count, label, created_at) VALUES (?, ?, 0, ?, ?)", (credential, b"unused", "ws", time.time()))
 
@@ -32,7 +32,7 @@ def seed_passkey(h: Harness, credential: bytes):
 def seed_login(h: Harness, token: str, credential: bytes):
     """One more login for `credential` on both sides, under the same token."""
     now = time.time()
-    for side in (h.a, h.b):
+    for side in h.sides:
         with sqlite3.connect(side.data / "portal.db") as db:
             db.execute(
                 "INSERT INTO logins (token_hash, credential_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
@@ -74,7 +74,7 @@ def closed_with(frames, ws):
 async def socket_run(h: Harness, name, token, steps):
     """One socket per side under `token`: the handshake, its first frames, then each step's frames and the close."""
     runs = []
-    for side in (h.a, h.b):
+    for side in h.sides:
         ws = await h.http.ws_connect(side.url + "/ws", autoping=True, max_msg_size=0, headers=with_login(token))
         frames = [("handshake", ws._response.status, normalized_headers(ws._response.raw_headers, h.native("GET", "/ws")))]
         frames += await frames_until_close(ws)
@@ -94,10 +94,7 @@ async def socket_run(h: Harness, name, token, steps):
             await ws.close()
         frames.append(closed_with(frames, ws))
         runs.append(frames)
-    diffs = [f"frame {i}: python {x!r:.300} | front {y!r:.300}" for i, (x, y) in enumerate(zip(*runs, strict=False)) if x != y]
-    if len(runs[0]) != len(runs[1]):
-        diffs.append(f"frame count: python {len(runs[0])} | front {len(runs[1])}")
-    h.result(f"/ws {name} ({len(runs[0])} frames)", diffs)
+    h.frames_result(f"/ws {name}", runs, kind="websocket")
 
 
 async def run(h: Harness):
@@ -164,7 +161,7 @@ async def run(h: Harness):
         return 200, [], b""
 
     runs = []
-    for side in (h.a, h.b):
+    for side in h.sides:
         ws = await h.http.ws_connect(side.url + "/ws", autoping=True, max_msg_size=0, headers=with_login("parity-ws-expired"))
         frames = await frames_until_close(ws)
         await expire(side)
@@ -174,7 +171,7 @@ async def run(h: Harness):
             await ws.close()
         frames.append(closed_with(frames, ws))
         runs.append(frames)
-    h.result(f"/ws login expired while open closes 1008 ({len(runs[0])} frames)", [] if runs[0] == runs[1] else [f"python {runs[0]!r:.400} | front {runs[1]!r:.400}"])
+    h.frames_result("/ws login expired while open closes 1008", runs, kind="websocket")
 
     # Signing out without a socket still answers the same.
     await h.same("POST /api/logout no cookie", "POST", "/api/logout", headers=h.headers(cookie=False))

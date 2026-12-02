@@ -1,12 +1,19 @@
 /** The Bun half of the overview parity check: runs the same cases as driver.py through the port and
  * prints each result the way driver.py does (Python's json.dumps text), so the two compare as strings. */
+import { Database } from "bun:sqlite";
+import { chmodSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { PyCrash, PyFloat, PyLibraryValueError, PyValueError, compareStr, isDict, pyJsonDumps } from "../../transcript/py.ts";
 import { SqliteError } from "../db.ts";
 import * as off from "../offline.ts";
 import * as go from "../overview.ts";
 
 export type Call = { fn: string; args?: unknown[]; kwargs?: Record<string, unknown>; home?: string; timed?: boolean };
-export type Case = Call | { name?: string; scenario: { root: string; fixture: unknown[]; steps: Call[] } };
+type Fixture = { path: string; mode?: number } & (
+  { kind: "dir" } | { kind: "file"; hex?: string; text?: string } |
+  { kind: "symlink"; target: string } | { kind: "sqlite"; sql: string }
+);
+export type Case = Call | { name?: string; scenario: { root: string; fixture: Fixture[]; steps: Call[] } };
 
 class World {
   now = 0;
@@ -21,11 +28,35 @@ class World {
   };
 }
 
-const python = process.env.NAKO_PARITY_PYTHON ?? `${import.meta.dir}/../../../.venv/bin/python`;
-const driver = `${import.meta.dir}/driver.py`;
+function sql(path: string, statements: string) {
+  using db = new Database(path);
+  db.exec(statements);
+}
+
+export function buildFixtures(cases: Case[]) {
+  const mask = process.umask(0o022);
+  try {
+    for (const c of cases) {
+      if (!("scenario" in c)) continue;
+      const { root, fixture } = c.scenario;
+      rmSync(root, { recursive: true, force: true });
+      mkdirSync(root, { recursive: true });
+      for (const entry of fixture) {
+        mkdirSync(dirname(entry.path), { recursive: true });
+        if (entry.kind === "dir") mkdirSync(entry.path, { recursive: true });
+        else if (entry.kind === "file") writeFileSync(entry.path, entry.hex === undefined ? (entry.text ?? "") : Buffer.from(entry.hex, "hex"));
+        else if (entry.kind === "symlink") symlinkSync(entry.target, entry.path);
+        else sql(entry.path, entry.sql);
+        if (entry.mode !== undefined) chmodSync(entry.path, entry.mode);
+      }
+    }
+  } finally {
+    process.umask(mask);
+  }
+}
 
 async function hold(world: World, args: unknown[]) {
-  const holder = Bun.spawn([python, "-I", driver, "hold", ...(args as string[])], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+  const holder = Bun.spawn([process.execPath, join(import.meta.dir, "hold.ts"), ...(args as string[])], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
   const reader = holder.stdout.getReader();
   const { value } = await reader.read();
   if (new TextDecoder().decode(value).trim() !== "ready") throw new Error("holder did not start");
@@ -71,7 +102,7 @@ async function step(world: World, c: Call): Promise<unknown> {
       world.home = a[0];
       return null;
     case "sql":
-      Bun.spawnSync([python, "-I", "-c", "import sqlite3,sys\nwith sqlite3.connect(sys.argv[1]) as d: d.executescript(sys.argv[2])\nd.close()", a[0] as string, a[1] as string]);
+      sql(a[0] as string, a[1] as string);
       return null;
     case "hold":
       await hold(world, a);

@@ -6,8 +6,6 @@ frames each agent saw during it, so the front makes the same calls with the same
 
 from __future__ import annotations
 
-from harness import compare_http
-
 ELSEWHERE = "https://elsewhere.example.test"
 SECRET = "sk-parity-very-secret-0042"
 

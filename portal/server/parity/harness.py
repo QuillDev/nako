@@ -158,6 +158,26 @@ class StreamingGateway(FakeGateway):
         self._row(sid, "assistant", self.reply)
         await self.hub.turn_finished(chat, "success")
 
+    # The optional reads (turn timing, votes, agent errors), echoing their arguments so an answer shows what was asked.
+    # `keeps_timings = False` is a Nako that records none: it refuses with a ValueError.
+    keeps_timings = True
+
+    def turn_timings(self, session, before):
+        if not self.keeps_timings:
+            raise ValueError("no turn timing here")
+        return [{"turn": 7, "session": session, "before": before, "total_ms": 1200.5}]
+
+    def turn_timeline(self, turn):
+        if not self.keeps_timings:
+            raise ValueError("no turn timing here")
+        return None if turn == 404 else {"turn": turn, "steps": [{"name": "model", "ms": 900}]}
+
+    def votes(self, platform, vote, before):
+        return {"karma": 1, "rows": [{"platform": platform, "vote": vote, "before": before}]}
+
+    def agent_errors(self, before=None, include_shell=True):
+        return [{"before": before, "shell": include_shell}]
+
 
 class RecordingPeer(link_module.Peer):
     """The agent's end of the link, keeping every frame it sends and receives."""

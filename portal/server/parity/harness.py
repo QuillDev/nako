@@ -419,7 +419,7 @@ class Harness:
         runs = []
         for side in (self.a, self.b):
             ws = await self.http.ws_connect(side.url + path, autoping=True, max_msg_size=0, **options)
-            frames = [("handshake", ws._response.status, normalized_headers(ws._response.raw_headers))]
+            frames = [("handshake", ws._response.status, normalized_headers(ws._response.raw_headers, self.native("GET", path)))]
             frames += await quiet(ws)
             for frame in send:
                 await ws.send_str(json.dumps(frame))
@@ -490,7 +490,7 @@ async def forwarded(h: Harness):
 
     async def send(side):
         status, raw, body = await h.call(side, "POST", f"/api/sessions/{CHAT}/messages", headers=h.headers(), body=form)
-        return status, normalized_headers(raw), body
+        return status, normalized_headers(raw, h.native("POST", f"/api/sessions/{CHAT}/messages")), body
 
     await h.same_socket(f"/ws with a {len(upload) // 1024} KiB upload and a streamed reply", "/ws", headers=h.headers(), send=[{"watch": CHAT}], after=send)
 

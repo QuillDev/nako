@@ -382,3 +382,18 @@ export function portal(origin: Origin, routes: Record<string, Handler>) {
     return secure(path, response);
   };
 }
+
+/** A native socket's side of the connection, as Bun's ServerWebSocket gives it. */
+export type SocketPeer = { send(text: string): number; close(code?: number, reason?: string): void; terminate(): void; readonly readyState: number };
+/** What a native WebSocket route runs once the front upgrades the request. */
+export interface NativeSocket {
+  open(peer: SocketPeer): void | Promise<void>;
+  message(data: string | Buffer): void | Promise<void>;
+  closed(): void;
+}
+/** A route's answer that asks the front to upgrade the request into `socket` (Bun upgrades from the server only). */
+export class SocketUpgrade extends Response {
+  constructor(readonly socket: NativeSocket) {
+    super(null, { status: 200 });
+  }
+}

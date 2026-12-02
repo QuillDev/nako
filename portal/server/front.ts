@@ -3,12 +3,13 @@ import type { RawData } from "ws";
 import type { IncomingMessage } from "node:http";
 import type { ServerWebSocket } from "bun";
 import type { Agent, AgentLink } from "./agent-link.ts";
-import { DropConnection, routePath } from "./reply.ts";
+import { handshakeRefusal } from "./hub/link.ts";
+import { DropConnection, SocketUpgrade, routePath, type NativeSocket } from "./reply.ts";
 
 export type Listener = "public" | "local";
 export type Route = { listener: Listener; method: string; path: string; pattern: string; mode: "forwarded" | "native" };
 export type Native = (request: Request) => Response | Promise<Response>;
-type Relay = { upstream: WebSocket; held: { data: RawData; binary: boolean }[]; client?: ServerWebSocket<Relay>; query: URLSearchParams; gateway: boolean; agent?: Agent };
+type Relay = { native?: undefined; upstream: WebSocket; held: { data: RawData; binary: boolean }[]; client?: ServerWebSocket<Relay>; query: URLSearchParams; gateway: boolean; agent?: Agent };
 
 // Per-hop headers: each side of the front speaks its own connection.
 const HOP = new Set(["connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer", "upgrade"]);
@@ -40,9 +41,14 @@ function responseHeaders(raw: IncomingMessage["headers"], skip: (name: string) =
   return out;
 }
 
-async function forward(request: Request, upstream: string) {
+async function forward(request: Request, upstream: string, handshake = false) {
   const url = new URL(request.url);
   const headers = passed(request.headers, () => false);
+  // A refused socket handshake keeps its Upgrade and Connection, so Python names the same fault.
+  if (handshake) for (const name of ["upgrade", "connection"]) {
+    const value = request.headers.get(name);
+    if (value !== null) headers.set(name, value);
+  }
   // fetch would otherwise ask Python for gzip the client never offered.
   if (!headers.has("accept-encoding")) headers.set("accept-encoding", "");
   try {
@@ -102,8 +108,11 @@ function dial(request: Request, upstream: string, relay: Partial<Relay>) {
  * One listener in front of one Python listener: native routes answer here, everything else goes through.
  * With `link`, the agent sockets relayed on `/gateway` also carry the calls native routes make.
  */
+/** A socket a native route answers itself (routes/ws.ts). */
+type Owned = { native: NativeSocket };
+
 export function front(listener: Listener, port: number, upstream: string, routes: Route[], native?: Native, link?: AgentLink) {
-  return Bun.serve<Relay>({
+  return Bun.serve<Relay | Owned>({
     hostname: "127.0.0.1",
     port,
     maxRequestBodySize: MAX_BODY,
@@ -112,7 +121,10 @@ export function front(listener: Listener, port: number, upstream: string, routes
       // aiohttp matches routes on the decoded path (keeping %2F and %25), not the raw one.
       if (native && routeFor(routes, listener, request.method, routePath(request))?.mode === "native") {
         try {
-          return await native(request);
+          const answer = await native(request);
+          if (!(answer instanceof SocketUpgrade)) return answer;
+          if (server.upgrade(request, { data: { native: answer.socket } })) return undefined;
+          return new Response("Handshake error", { status: 400, headers: { "Content-Type": "text/plain; charset=utf-8" } });
         } catch (error) {
           if (!(error instanceof DropConnection)) throw error;
           // Closes the connection unanswered, as aiohttp does.
@@ -120,7 +132,10 @@ export function front(listener: Listener, port: number, upstream: string, routes
           return new Promise<Response>(() => {});
         }
       }
-      if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return forward(request, upstream);
+      // Only a GET opens a socket; aiohttp answers any other method on a socket route itself (a 405).
+      // A handshake aiohttp would refuse (wrong Connection, version or key) goes to Python as plain HTTP, so it answers its own 400.
+      if (request.method !== "GET") return forward(request, upstream);
+      if (handshakeRefusal(request)) return forward(request, upstream, true);
       const url = new URL(request.url);
       const relay: Partial<Relay> = { query: url.searchParams, gateway: link !== undefined && url.pathname === "/gateway" };
       const answer = await dial(request, upstream, relay);
@@ -132,18 +147,24 @@ export function front(listener: Listener, port: number, upstream: string, routes
     websocket: {
       maxPayloadLength: MAX_FRAME,
       open(ws) {
-        ws.data.client = ws;
-        if (ws.data.gateway && link) ws.data.agent = link.connected(ws.data.query, (frame) => ws.send(frame));
-        for (const { data, binary } of ws.data.held.splice(0)) ws.send(binary ? (data as Buffer) : data.toString());
-        if (ws.data.upstream.readyState === WebSocket.CLOSED) ws.close();
+        if (ws.data.native) return void ws.data.native.open(ws);
+        const data = ws.data as Relay;
+        data.client = ws as ServerWebSocket<Relay>;
+        if (data.gateway && link) data.agent = link.connected(data.query, (frame) => ws.send(frame));
+        for (const { data: held, binary } of data.held.splice(0)) ws.send(binary ? (held as Buffer) : held.toString());
+        if (data.upstream.readyState === WebSocket.CLOSED) ws.close();
       },
       message(ws, message) {
-        if (ws.data.agent && link?.received(ws.data.agent, message)) return;
-        ws.data.upstream.send(message);
+        if (ws.data.native) return void ws.data.native.message(message);
+        const data = ws.data as Relay;
+        if (data.agent && link?.received(data.agent, message)) return;
+        data.upstream.send(message);
       },
       close(ws, code, reason) {
-        if (ws.data.agent) link?.closed(ws.data.agent);
-        const upstream = ws.data.upstream;
+        if (ws.data.native) return ws.data.native.closed();
+        const data = ws.data as Relay;
+        if (data.agent) link?.closed(data.agent);
+        const upstream = data.upstream;
         const passedCode = closeCode(code);
         if (passedCode === undefined) upstream.terminate();
         else upstream.close(passedCode, reason);

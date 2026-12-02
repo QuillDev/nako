@@ -1,5 +1,3 @@
-import { PyFloat } from "./store/python.ts";
-
 /** `json.loads` and aiohttp's `request.json()` as the Python portal runs them, error messages included. */
 
 /** Raised where Python raises a ValueError: the portal answers 400 with its message. */
@@ -7,10 +5,9 @@ export class PyValueError extends Error {}
 
 /** A parsed JSON object, keys in document order (a later duplicate wins, as in a Python dict). */
 export type PyDict = { [key: string]: PyValue };
-/** A whole-number float (1.0) stays a PyFloat, so str() of it reads "1.0" as in Python. */
-export type PyValue = null | boolean | number | bigint | string | PyFloat | PyValue[] | PyDict;
+export type PyValue = null | boolean | number | bigint | string | PyValue[] | PyDict;
 
-export const isDict = (value: unknown): value is PyDict => typeof value === "object" && value !== null && !Array.isArray(value) && !(value instanceof PyFloat);
+export const isDict = (value: unknown): value is PyDict => typeof value === "object" && value !== null && !Array.isArray(value);
 
 const UTF8_ALIASES = new Set(["utf_8", "utf8", "u8", "utf", "cp65001", "utf8_ucs2", "utf8_ucs4"]);
 const LATIN1_ALIASES = new Set(["latin_1", "latin1", "iso8859_1", "iso_8859_1", "8859", "cp819", "l1", "latin", "iso_ir_100", "csisolatin1", "iso_8859_1_1987", "ibm819"]);
@@ -218,7 +215,7 @@ export function loads(text: string): PyValue {
       else i = back;
     }
     const raw = s.slice(start, i).join("");
-    if (float) return [Number.isInteger(Number(raw)) ? new PyFloat(Number(raw)) : Number(raw), i];
+    if (float) return [Number(raw), i];
     const digits = raw.replace("-", "").length;
     if (digits > MAX_INT_DIGITS) {
       throw new PyValueError(`Exceeds the limit (${MAX_INT_DIGITS} digits) for integer string conversion: value has ${digits} digits; use sys.set_int_max_str_digits() to increase the limit`);

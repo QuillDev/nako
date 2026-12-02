@@ -101,7 +101,7 @@ function checkBracketed(netloc: string) {
   let host: string;
   if (open >= 0) {
     if (open > 0) throw new Error("Invalid IPv6 URL");
-    const [inside, rest] = partition(hostPort.slice(1), "]");
+    const [inside, rest] = partition(hostPort.slice(open + 1), "]");
     if (rest && !rest.startsWith(":")) throw new Error("Invalid IPv6 URL");
     host = inside;
   } else host = partition(hostPort, ":")[0];

@@ -72,8 +72,8 @@ STORED_KEYS = {
     "truncated string": b"\x58\x10ab",
     "invalid UTF-8 text": b"\x61\xff",
     "unhashable key": b"\xa1\x80\x01",
-    "CBOR tag": b"\xc0\x01",
-    "unsupported simple": b"\xf8\x20",
+    "CBOR tag": b"\xc0",
+    "unsupported simple": b"\xfc",
     "truncated float": b"\xfb\x00",
     "empty": b"",
 }
@@ -501,7 +501,7 @@ async def login_edges(h: Harness):
     h.result("400 POST /api/login/finish signature from another key", await ceremony_pair(h, signed(h.key, count=20, signature=signed(Authenticator(rp_id=HOST, origin=ORIGIN), count=1)({"publicKey": {"challenge": "AA"}, "challenge_id": ""})["credential"]["signature"])))
     h.result("400 POST /api/login/finish malformed base64url", await ceremony_pair(h, signed(h.key, count=21, authenticatorData="abcde")))
     h.result("400 POST /api/login/finish base64url with stray characters", await ceremony_pair(h, signed(h.key, count=22, clientDataJSON="!!" + "e30")))
-    h.result("400 POST /api/login/finish non-ASCII base64url", await ceremony_pair(h, signed(h.key, count=23, signature="caf\u00e9")))
+    h.result("400 POST /api/login/finish non-ASCII base64url", await ceremony_pair(h, signed(h.key, count=23, signature="AAAA\u00e9")))
     h.result("400 POST /api/login/finish short authenticator data", await ceremony_pair(h, signed(h.key, count=24, authenticatorData="AAAA")))
     h.result("500 POST /api/login/finish client data that isn't an object", await ceremony_pair(h, signed(h.key, count=25, clientDataJSON="WzFd")))
     h.result("400 POST /api/login/finish client data that isn't JSON", await ceremony_pair(h, signed(h.key, count=26, clientDataJSON="eyJh")))
@@ -542,7 +542,7 @@ async def login_edges(h: Harness):
         "NaN": (b'{"challenge_id": NaN}', {}),
         "integer over 4300 digits": (b"1" * 4301, {}),
         "JSON nested 30,000 deep": (b'{"a": ' + b"[" * 30000 + b"]" * 30000 + b"}", {}),
-        "JSON nested 200,000 deep": (b"[" * 200000 + b"]" * 200000, {}),
+        "JSON object nested 200,000 deep": (b'{"a": ' * 200000 + b"1" + b"}" * 200000, {}),
         "multi-line error position": (b'{\n  "a": 1\n  "b": 2\n}', {}),
         "non-ASCII before the error": ('{"\u00e9\U0001f600": tru}'.encode(), {}),
         "gzip body": (gzip.compress(b'{"challenge_id": "gone"}'), {"Content-Encoding": "gzip"}),
@@ -565,6 +565,7 @@ async def login_edges(h: Harness):
         "unclosed bracket": "https://[::1",
         "IPvFuture host": "https://[v1.x]",
         "bad IPvFuture host": "https://[vz]",
+        "text after the bracket": "https://[::1]x",
         "port out of range": "https://portal.example.test:70000",
     }
     for name, origin in origins.items():
@@ -616,6 +617,8 @@ async def login_refusals(h: Harness):
         "400 AT flag, credential id truncated": own(flags=0x45, attested=b"\x00" * 16 + b"\x00\x20" + b"short"),
         "400 AT flag, key not CBOR": own(flags=0x45, attested=b"\x00" * 16 + b"\x00\x01" + b"k" + b"\xa5"),
         "400 AT flag, key not a map": own(flags=0x45, attested=b"\x00" * 16 + b"\x00\x01" + b"k" + cbor([1])),
+        "400 AT flag, key with a truncated string": own(flags=0x45, attested=b"\x00" * 16 + b"\x00\x01" + b"k" + b"\xa1\x01\x58\x10ab"),
+        "400 AT flag, key with a CBOR tag": own(flags=0x45, attested=b"\x00" * 16 + b"\x00\x01" + b"k" + b"\xc0"),
     }
     numbers = key.key.public_key().public_numbers()
     cose = cbor({1: 2, 3: -7, -1: 1, -2: numbers.x.to_bytes(32, "big"), -3: numbers.y.to_bytes(32, "big")})
@@ -633,7 +636,7 @@ async def login_refusals(h: Harness):
         return own(client_bytes=text.encode("utf-16"))(ceremony)
     cases["200 client data in UTF-16"] = utf16
     cases["400 client data with a UTF-8 surrogate"] = lambda c: own(client_bytes=json.dumps({"type": "webauthn.get", "challenge": c["publicKey"]["challenge"]}).encode()[:-1] + b', "origin": "\xed\xa0\x80"}')(c)
-    cases["400 client data in UTF-32 with a code point past U+10FFFF"] = own(client_bytes=b"\x00\x00\x11\x00" * 2)
+    cases["400 client data in UTF-32 with a code point past U+10FFFF"] = own(client_bytes=b'"\x00\x00\x00' + b"\x00\x00\x11\x00" + b'"\x00\x00\x00')
 
     rsa_sign = lambda message: key.rsa.sign(message, padding.PKCS1v15(), hashes.SHA256())  # noqa: E731
     cases["200 RS256 passkey"] = lambda c: assertion(c, credential_id=b"rsa-passkey", sign=rsa_sign, count=1)
@@ -642,6 +645,8 @@ async def login_refusals(h: Harness):
     for name in STORED_KEYS:
         cases[f"stored key: {name}"] = lambda c, name=name: assertion(c, credential_id=name.encode(), sign=ec_sign(key.key), count=1)
 
+    cases["500 credential that is a list"] = lambda c: {"challenge_id": c["challenge_id"], "credential": [1]}
+    cases["500 credential that is a string"] = lambda c: {"challenge_id": c["challenge_id"], "credential": "abc"}
     for name, sign in cases.items():
         h.result(f"POST /api/login/finish: {name}", await ceremony_pair(h, sign))
 

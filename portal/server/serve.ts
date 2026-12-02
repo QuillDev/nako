@@ -43,9 +43,10 @@ const { raw, port, pythonPort, data } = await ready().catch((error: unknown) => 
 });
 if (check) process.exit(0);
 
-// Python's copy of the settings: its own ports, and a local-url naming the front's loopback port.
+// Python's copy of the settings: its own ports, a local-url naming the front's loopback port, and the mark that it runs behind the front.
 const pythonConfig = join(data, "server-python.json");
-writeFileSync(pythonConfig, JSON.stringify({ ...raw, port: pythonPort, local_url: `http://127.0.0.1:${port + 1}` }, null, 2), { mode: 0o600 });
+// `behind_front` tells serve.py the front runs PR sync, the restart watchdog and the version check.
+writeFileSync(pythonConfig, JSON.stringify({ ...raw, port: pythonPort, local_url: `http://127.0.0.1:${port + 1}`, behind_front: true }, null, 2), { mode: 0o600 });
 
 const children: Subprocess[] = [];
 let stopping = false;

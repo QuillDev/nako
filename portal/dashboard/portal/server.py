@@ -151,6 +151,8 @@ class Portal(AuthRoutes, LocalAPI):
         # This machine's Hermes as the server looks after it (`machine_ops.MachineOps`), else None.
         self.ops = None
         self.restart_panel = RestartPanel(self)
+        # Whether this server runs the restart panel's watchdog; off behind the Bun front, which runs its own.
+        self.watchdog = True
 
     async def gateway_restart(self, request):
         self._require(request)
@@ -204,7 +206,8 @@ class Portal(AuthRoutes, LocalAPI):
     def app(self):
         app = web.Application(client_max_size=MAX_BODY, middlewares=[self._guard])
         r = app.router
-        app.cleanup_ctx.append(self.restart_panel.lifecycle)
+        if self.watchdog:
+            app.cleanup_ctx.append(self.restart_panel.lifecycle)
         app.cleanup_ctx.append(self.voice.lifecycle)
         r.add_get('/api/gateway/restart', self.gateway_restart)
         r.add_post('/api/gateway/restart', self.gateway_restart)

@@ -8,7 +8,7 @@
  * the two give the same answer on a real install.
  */
 import { PyCrash, PyFloat, PyValueError, isMapping, item, pyIter, pySlice, pySplitlines, pyStrip, truthy } from "../transcript/py.ts";
-import { searchSessions as searchHome } from "../transcript/search.ts";
+import { OperationalError, searchSessions as searchHome } from "../transcript/search.ts";
 import { SqliteError, connectRo, isDir, isFile, joinPath, listDir, mustPath, pathText, pyPath, rows } from "./db.ts";
 import { PyMap, dget, hkey, jsonDumpsDefaultStr, jsonLoads } from "./python.ts";
 import { pyJsonDumps, compareStr } from "../transcript/py.ts";
@@ -224,7 +224,14 @@ export class Offline {
     if (typeof text !== "string") throw new PyCrash("'strip' needs a str");
     const found = new Map<string, Hit>();
     for (const home of homes(this.home)) {
-      for (const row of searchHome(home, text) as Hit[]) {
+      let hits: Hit[];
+      try {
+        hits = searchHome(home, text) as Hit[];
+      } catch (error) {
+        if (error instanceof OperationalError) throw new SqliteError("OperationalError", error.message);
+        throw error;
+      }
+      for (const row of hits) {
         const id = row.id as string, prev = found.get(id);
         if (prev === undefined || greater(row.at, prev.at)) found.set(id, row);
       }

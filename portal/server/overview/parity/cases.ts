@@ -287,10 +287,122 @@ function branchScenario(root: string): Case {
   return { name: "checkout_branch", scenario: { root, fixture, steps } };
 }
 
+const OFFLINE_SCHEMA = (extra = "") => `CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, chat_id TEXT, parent_session_id TEXT, ended_at REAL, archived INTEGER);
+CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, tool_call_id TEXT, tool_calls TEXT, tool_name TEXT, timestamp REAL${extra});`;
+const FULL = ", display_kind TEXT, active INTEGER DEFAULT 1, message_uid TEXT, absorbed_message_uids TEXT, display_metadata TEXT";
+const row = (sid: string, role: string, content: unknown, at: unknown, o: Record<string, unknown> = {}) =>
+  `INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls, tool_name, timestamp${o.full ? ", display_kind, active, message_uid, absorbed_message_uids, display_metadata" : o.kind !== undefined ? ", display_kind, active" : ""}) VALUES (${[
+    sid, role, content, o.id ?? null, o.calls ?? null, o.tool ?? null, at, ...(o.full ? [o.kind ?? null, o.active ?? 1, o.uid ?? null, o.absorbed ?? null, o.meta ?? null] : o.kind !== undefined ? [o.kind, o.active ?? 1] : []),
+  ].map(q).join(", ")});\n`;
+const sess = (id: string, title: unknown, chat: unknown, parent: unknown = null, source = "portal") => `INSERT INTO sessions VALUES (${[id, source, title, chat, parent, null, 0].map(q).join(", ")});\n`;
+
+function offlineScenario(root: string): Case {
+  const home = `${root}/home`, work = `${home}/profiles/work`, legacy = `${root}/legacy`;
+  // test_offline.py: lineage, hidden and inactive rows, tool contexts and results, notifications, profiles.
+  let main = OFFLINE_SCHEMA(FULL) + "\n";
+  main += sess("s1", "Old title", "chat-1") + sess("s2", "Current title", "chat-1", "s1") + sess("s3", null, "chat-3", "s2") + sess("loop-a", "Loop", "c", "loop-b") + sess("loop-b", "Loop", "c", "loop-a");
+  main += row("s1", "user", "first question", 100, { full: 1 }) + row("s1", "assistant", "hidden note", 101, { full: 1, kind: "hidden" }) + row("s1", "assistant", "retracted", 102, { full: 1, active: 0 });
+  main += row("s1", "assistant", "first answer", 103, { full: 1 }) + row("s2", "user", "   ", 104, { full: 1 }) + row("s2", "user", "follow up", 105, { full: 1, kind: "steer" }) + row("s2", "assistant", "final answer", 106, { full: 1 });
+  main += row("s3", "assistant", "", 110, { full: 1, calls: tc(call({ command: "pytest -q\nsecond line" }, "terminal", "c1"), call({ note: "fallback value" }, "custom", "c2"), { id: "c3", function: { name: "broken", arguments: "{not-json" } }, call({}, "", "c4"), { function: { name: "noid" } }) });
+  main += row("s3", "tool", `ok ${"x".repeat(2050)}`, 111, { full: 1, id: "c1", tool: "terminal" }) + row("s3", "tool", "done", 112, { full: 1, id: "c2", tool: "custom" });
+  main += row("s3", "tool", "err", 113, { full: 1, id: "c3", tool: "broken" }) + row("s3", "tool", "anon", 114, { full: 1, tool: "named" }) + row("s3", "tool", "x", 115, { full: 1, id: "c4" }) + row("s3", "tool", "y", 116, { full: 1, id: "zz" });
+  main += row("s3", "assistant", "", 117, { full: 1, calls: "not json" }) + row("s3", "assistant", "", 118, { full: 1, calls: "[5]" }) + row("s3", "assistant", "", 118, { full: 1, calls: "null" }) + row("s3", "assistant", "", 118, { full: 1, calls: '{"a":1}' });
+  main += row("s3", "system", "sys", 119, { full: 1 }) + row("s3", "user", null, 120, { full: 1 }) + row("loop-a", "user", "hello", 10, { full: 1 });
+  // A joined notification turn whose originals are visible, inactive, or missing (test_compacted_notifications_keep_their_original_senders).
+  const alert = "[Cron delivery: build]\nfailed\n\nsee the report", ask = "which build?\n\ncan you check?";
+  for (const [sid, visible] of [["n00", [0, 0]], ["n01", [0, 1]], ["n10", [1, 0]], ["n11", [1, 1]]] as const) {
+    main += sess(sid, "Notifications", "inbox");
+    main += row(sid, "user", alert, 1, { full: 1, active: visible[0], uid: `${sid}-notice` }) + row(sid, "user", ask, 2, { full: 1, active: visible[1], uid: `${sid}-ask` });
+    main += row(sid, "user", `${alert}\n\n${ask}`, 3, { full: 1, uid: `${sid}-notice`, absorbed: JSON.stringify([`${sid}-ask`]) });
+    main += row(sid, "user", "only surviving text", 4, { full: 1, uid: `${sid}-other`, absorbed: '["missing"]' });
+  }
+  main += sess("nbad", "bad", "inbox") + row("nbad", "user", "a", 1, { full: 1, active: 0, uid: "u1", meta: "{bad" }) + row("nbad", "user", "b", 2, { full: 1, active: 0, uid: "u2", meta: '{"k": [1, 2.0]}' });
+  main += row("nbad", "user", "a\n\nb", 3, { full: 1, uid: "u0", absorbed: '["u1"]' }) + row("nbad", "user", "b", 4, { full: 1, uid: "u3", absorbed: '["u2"]' }) + row("nbad", "user", "x\n\nb", 5, { full: 1, uid: "u4", absorbed: '["u2", "u2"]' });
+  main += sess("slack-chat", "Slack", "c-slack", null, "slack") + sess("shared", "Root copy", "c-root");
+  main += row("shared", "user", "shared needle", 100, { full: 1 }) + sess("root-only", "Root", "c-root") + row("root-only", "user", "shared needle", 300, { full: 1 });
+  let profile = OFFLINE_SCHEMA(", display_kind TEXT, active INTEGER DEFAULT 1") + "\n";
+  profile += sess("work-chat", "Work", "c-work") + sess("shared", "Work copy", "c-shared") + row("work-chat", "user", "shared needle newer", 200, { kind: null });
+  profile += row("shared", "user", "shared needle later", 250, { kind: null }) + sess("work-slack", "W slack", "c", null, "slack");
+  let old = OFFLINE_SCHEMA() + "\n" + sess("a", "Legacy", "c", "b") + sess("b", "Legacy", "c", "a") + row("a", "user", "hello", 10) + row("a", "tool", "out", 11, { id: "t1", tool: "legacy_tool" });
+  old += row("a", "assistant", "with calls", 12, { calls: tc(call({ path: "/x" }, "read", "t2")) }) + row("a", "tool", 5, 13, { id: "t2" });
+  const fixture = [
+    { kind: "sqlite", path: `${home}/state.db`, sql: main }, { kind: "sqlite", path: `${work}/state.db`, sql: profile },
+    { kind: "dir", path: `${home}/profiles/empty` }, { kind: "file", path: `${home}/profiles/afile`, text: "x" }, { kind: "dir", path: `${home}/profiles/dirdb/state.db` },
+    { kind: "sqlite", path: `${home}/profiles/Älpha/state.db`, sql: OFFLINE_SCHEMA() + sess("alpha", "Alpha", "c-a") },
+    { kind: "sqlite", path: `${legacy}/state.db`, sql: old },
+    { kind: "file", path: `${root}/flat/profiles`, text: "not a dir" }, { kind: "sqlite", path: `${root}/flat/state.db`, sql: OFFLINE_SCHEMA() + sess("flat", "Flat", "c-f") },
+    { kind: "file", path: `${root}/notdb/state.db`, text: "this is not a database" },
+  ];
+  const ids = ["s1", "s2", "s3", "loop-a", "n00", "n01", "n10", "n11", "nbad", "slack-chat", "shared", "work-chat", "work-slack", "alpha", "missing", "", null, 5];
+  const steps: Call[] = [
+    c("homes", home), c("homes", `${root}/flat`), c("homes", `${root}/nowhere`), c("homes", `${home}/`), c("homes", 5),
+    ...["s1", "s2", "s3", "loop-a", "missing", null].map((s) => c("lineage", home, s)), c("lineage", legacy, "a"), c("lineage", `${root}/nowhere`, "s"),
+    ...["s2", "s3", "loop-a", "n00", "n01", "n10", "n11", "nbad", "missing"].map((s) => c("raw_thread", home, s)), c("raw_thread", legacy, "a"), c("raw_thread", `${work}`, "work-chat"),
+    c("raw_thread", `${root}/nowhere`, "s"), c("raw_thread", `${root}/notdb`, "s"),
+    c("original_user_messages", home, []), c("original_user_messages", home, [{ role: "user", content: "a\n\nb", message_uid: "x", _absorbed_message_uids: ["y"], _row_id: null }, { role: "user", content: "b", message_uid: "y", _absorbed_message_uids: [] }]),
+    kw("Offline", { home }), c("Offline.home"),
+    ...ids.flatMap((s) => [c("Offline.chat_of", s), c("Offline.title_of", s)]),
+    ...["s2", "s3", "n01", "work-chat", "shared", "slack-chat", "work-slack", "alpha", "missing"].map((s) => c("Offline.thread", s)),
+    ...["shared needle", "needle", "  ", "x", "SHARED", "work"].map((s) => c("Offline.search_sessions", s)), c("Offline.search_sessions", 5),
+    c("home", `${root}/flat`), kw("Offline", { callable: true }), c("Offline.home"), c("Offline.thread", "flat"), c("Offline.chat_of", "flat"),
+    c("home", null), c("Offline.home"), c("Offline.title_of", "flat"), c("home", 5), c("Offline.home"), c("home", `${root}/notdb`), c("Offline.title_of", "s"), c("Offline.thread", "s"),
+    kw("Offline", { home: `${root}//flat/./` }), c("Offline.home"), c("Offline.title_of", "flat"),
+  ];
+  return { name: "offline", scenario: { root, fixture, steps } };
+}
+
+/** The database the agent writes while the portal reads: WAL with an open writer, a locked rollback
+ * journal, a missing file, a file that isn't a database, older schemas, and odd stored values. */
+function busyScenario(root: string): Case {
+  const wal = `${root}/wal`, locked = `${root}/locked`, old = `${root}/old`, odd = `${root}/odd`, gone = `${root}/gone`;
+  const SESSIONS = "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, chat_id TEXT, title TEXT, archived, auto_archived, hidden, pinned, message_count, started_at, last_activity_at, last_activity_description, git_branch, cwd, parent_session_id);";
+  const MESSAGES = (observed = true) => `CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, tool_calls TEXT, tool_call_id TEXT, tool_name TEXT, timestamp, display_kind TEXT, active INTEGER DEFAULT 1${observed ? ", observed INTEGER DEFAULT 0" : ""});`;
+  const seed = `${SESSIONS}\n${MESSAGES()}\nINSERT INTO sessions (id, source, chat_id, title, started_at, last_activity_at) VALUES ('s-wal', 'portal', 'c', 'wal', ${NOW - 100}, ${NOW - 100});\n` +
+    `INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s-wal', 'user', 'question', ${NOW - 100});\n`;
+  let weird = `${SESSIONS}\n${MESSAGES()}\nCREATE TABLE session_turn_leases (conversation_id, acquired_at, expires_at);\nCREATE TABLE session_admissions (target_session_id, status);\n`;
+  weird += `INSERT INTO sessions VALUES ('i1', 'portal', 'c', 'int times', 0, 0, 0, 0, 3, ${NOW - 50}, ${NOW - 50}, 'busy desc', NULL, NULL, NULL);\n`;
+  weird += `INSERT INTO sessions VALUES ('i2', 'portal', 'c', 'text times', 'no', NULL, NULL, '', 'many', 'yesterday', NULL, NULL, 'b', '', NULL);\n`;
+  weird += `INSERT INTO sessions VALUES ('i3', 'portal', 'c', x'6869', 1.5, 0, 0, 2, NULL, NULL, NULL, NULL, NULL, '/nonexistent/x', NULL);\n`;
+  weird += `INSERT INTO sessions VALUES (5, 'portal', 'c', 'int id', 0, 0, 0, 0, 1, ${NOW - 10}.0, NULL, NULL, NULL, NULL, NULL);\n`;
+  weird += `INSERT INTO sessions VALUES ('i5', 'portal', 7, 'int chat', 0, 0, 0, 0, 1, ${NOW - 9}, NULL, NULL, NULL, NULL, NULL);\n`;
+  weird += `INSERT INTO messages (session_id, role, content, timestamp) VALUES ('i1', 'assistant', 'https://github.com/a/b/pull/1', ${NOW - 60}), ('i1', 'assistant', 'https://github.com/a/b/pull/2', ${NOW - 60}), ('i1', 'assistant', 'https://github.com/a/b/pull/3', 'late');\n`;
+  weird += `INSERT INTO messages (session_id, role, content, timestamp) VALUES ('i2', 'user', 'x', 'yesterday'), ('i2', 'assistant', x'6869', 5), ('i3', 'assistant', 'ok', NULL), (5, 'user', 'q', ${NOW - 10});\n`;
+  weird += `INSERT INTO session_turn_leases VALUES ('i1', 1, 'forever'), (5, 1, ${NOW + 5});\nINSERT INTO session_admissions VALUES ('i2', 'queued'), (5, 'started');\n`;
+  const badText = `${SESSIONS}\n${MESSAGES()}\nCREATE TABLE session_admissions (target_session_id, status);\nINSERT INTO sessions (id, source, chat_id, title, started_at) VALUES ('b1', 'portal', 'c', 'bad', 1);\n` +
+    `INSERT INTO messages (session_id, role, content, timestamp) VALUES ('b1', 'assistant', CAST(x'61ff62' AS TEXT), 1);\n` +
+    `INSERT INTO session_admissions VALUES ('b1', 'queued'), (CAST(x'ff00' AS TEXT), 'queued');\n`;
+  const fixture = [
+    { kind: "sqlite", path: `${wal}/state.db`, sql: `PRAGMA journal_mode=WAL;\n${seed}` },
+    { kind: "sqlite", path: `${locked}/state.db`, sql: seed },
+    { kind: "sqlite", path: `${old}/state.db`, sql: `${SESSIONS}\n${MESSAGES(false)}\nINSERT INTO sessions (id, source, chat_id, title, started_at) VALUES ('o1', 'portal', 'c', 'old', 1);` },
+    { kind: "sqlite", path: `${root}/nosessions/state.db`, sql: MESSAGES() },
+    { kind: "sqlite", path: `${odd}/state.db`, sql: weird },
+    { kind: "sqlite", path: `${root}/badtext/state.db`, sql: badText },
+    { kind: "file", path: `${root}/notdb/state.db`, text: "not a database at all" },
+    { kind: "dir", path: `${root}/dirdb/state.db` },
+    { kind: "dir", path: gone },
+  ];
+  const inspect = (home: string, chats: unknown[] = ["c"], opts: Record<string, unknown> = {}): Call[] => [kw("Inspector", { home }), { fn: "Inspector.inspect_chats", args: [chats], kwargs: opts }];
+  const steps: Call[] = [
+    c("now", NOW),
+    c("hold", `${wal}/state.db`, "wal"), ...inspect(wal), kw("Offline", { home: wal }), c("Offline.thread", "s-wal"), c("Offline.search_sessions", "committed"), c("release"),
+    ...inspect(wal), c("Offline.thread", "s-wal"),
+    c("hold", `${locked}/state.db`, "lock"), kw("Offline", { home: locked }), { fn: "Offline.title_of", args: ["s-wal"], timed: true }, c("release"), c("Offline.title_of", "s-wal"),
+    ...inspect(old), ...inspect(`${root}/nosessions`), ...inspect(gone), kw("Inspector", { home: gone }), c("Inspector.available"),
+    ...inspect(odd, ["c", 7, 7.0, true]), ...inspect(odd, ["c"], { request_sessions: [5], hub_status: { i1: "working" } }), ...inspect(odd, [1]),
+    ...inspect(odd, ["c"], { thread_meta: { c: { task_state: ["x"] } } }), ...inspect(odd, ["c"], { thread_meta: { c: { summary: 5, links: "ab" } } }), ...inspect(odd, ["c"], { thread_meta: { c: 5 } }),
+    ...inspect(`${root}/badtext`), ...inspect(`${root}/notdb`), ...inspect(`${root}/dirdb`),
+    kw("Offline", { home: `${root}/badtext` }), c("Offline.thread", "b1"), kw("Offline", { home: `${root}/notdb` }), c("Offline.chat_of", "x"),
+    kw("Inspector", { callable: true }), c("Inspector.state"), c("Inspector.available"), c("Inspector.inspect_chats", ["c"]), c("home", wal), c("Inspector.state"), c("Inspector.inspect_chats", ["c"]),
+    c("home", 5), c("Inspector.state"), c("home", `${wal}//`), c("Inspector.state"), c("clock_calls"),
+  ];
+  return { name: "busy", scenario: { root, fixture, steps } };
+}
+
 /** Every case, with fixture files under `root`. */
 export function cases(root: string): Case[] {
   return [
     ...urlCases(), ...toolPlaceCases(), ...snippetCases(), ...classifyCases(), ...backgroundCases(), ...tailCases(), ...sortCases(), ...resultCases(),
-    inspectorScenario(`${root}/inspector`), branchScenario(`${root}/branch`),
+    inspectorScenario(`${root}/inspector`), branchScenario(`${root}/branch`), offlineScenario(`${root}/offline`), busyScenario(`${root}/busy`),
   ];
 }

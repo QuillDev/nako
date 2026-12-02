@@ -431,14 +431,14 @@
   "method": "POST",
   "path": "/api/login/options",
   "pattern": "/api/login/options",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "POST",
   "path": "/api/login/finish",
   "pattern": "/api/login/finish",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",

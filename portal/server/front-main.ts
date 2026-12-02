@@ -16,8 +16,7 @@ let native;
 if (routes.some((route) => route.mode === "native")) {
   const db = new Database(join(config.data, "portal.db"), { readwrite: true, create: false });
   db.run("PRAGMA busy_timeout=5000");
-  const login = loginApp(db, new URL(config.origin), config.android_cert_sha256 ?? undefined);
-  native = (request: Request) => login.handle(request);
+  native = loginApp(db, config.origin, config.android_cert_sha256 ?? undefined);
 }
 front("public", port, `http://127.0.0.1:${python}`, routes, native);
 front("local", port + 1, `http://127.0.0.1:${python + 1}`, routes);

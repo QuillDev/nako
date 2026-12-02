@@ -6,8 +6,6 @@
     "check": "tsc --noEmit && tsc --noEmit -p store && bun test chat.test.ts parity/routes.test.ts store/store.test.ts transcript/parity/parity.test.ts"
   },
   "dependencies": {
-    "@simplewebauthn/server": "^14.1.0",
-    "elysia": "1.4.32",
     "ws": "8.22.0",
     "zod": "4.6.7"
   },

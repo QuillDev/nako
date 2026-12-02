@@ -16,12 +16,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import copy
+import gzip
 import json
 import os
 import re
 import shutil
 import socket
+import sqlite3
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -46,6 +49,8 @@ TOKEN = "parity-local-token"
 CHAT = "20261024_020202_aaaaaa"
 BIG = "20261024_020202_bbbbbb"
 MAX_FILE = 25 * 1024 * 1024
+# A made-up Android signing certificate, so passkeys from the app's origin are accepted too.
+ANDROID_CERT = ":".join(f"{i:02X}" for i in range(32))
 
 
 @dataclass(frozen=True)
@@ -53,6 +58,7 @@ class Normalize:
     where: str  # "header": a response header; "body": raw response bytes; "link": an agent link frame
     name: str  # the header name, or the JSON key whose string value is replaced
     reason: str
+    native_only: bool = False  # applies only to answers from routes the front serves natively
 
 
 # The only values allowed to differ between the two servers. Each is fresh per run by design.
@@ -64,15 +70,18 @@ NORMALIZE = (
     Normalize("body", "challenge_id", "a random id per passkey ceremony"),
     Normalize("body", "challenge", "a random WebAuthn challenge per ceremony"),
     Normalize("link", "id", "a random id per call over the agent link"),
+    Normalize("header", "server", "names the server software; the Bun front doesn't claim to be Python's aiohttp", native_only=True),
 )
 COOKIE = re.compile(r"^((?:__Host-)?portal)=[^;]*")
 
 
-def normalized_headers(raw):
+def normalized_headers(raw, native=False):
     out = {}
     for name, value in raw:
         name, value = name.decode("latin-1").lower(), value.decode("latin-1")
-        rule = next((n for n in NORMALIZE if n.where == "header" and n.name == name), None)
+        rule = next((n for n in NORMALIZE if n.where == "header" and n.name == name and (native or not n.native_only)), None)
+        if rule is not None and rule.name == "server":
+            continue
         if rule is not None:
             value = COOKIE.sub(r"\1=<token>", value) if name == "set-cookie" else value.lower() if name == "connection" else "<normalized>"
         out.setdefault(name, []).append(value)
@@ -166,7 +175,7 @@ class Side:
         for key in ("HOME", "XDG_DATA_HOME", "PATH"):
             Path(env[key]).mkdir(parents=True, exist_ok=True)
         config = self.root / "server.json"
-        config.write_text(json.dumps({"data": str(self.data), "origin": ORIGIN, "contact": "mailto:owner@example.test", "port": python_port, "code": CODE, "home": env["HOME"]}))
+        config.write_text(json.dumps({"data": str(self.data), "origin": ORIGIN, "contact": "mailto:owner@example.test", "port": python_port, "code": CODE, "home": env["HOME"], "android_cert_sha256": ANDROID_CERT}))
         self.procs.append(await asyncio.create_subprocess_exec(
             str(PORTAL / ".venv" / "bin" / "python"), str(PORTAL / "dashboard" / "serve.py"), str(config),
             env=env, stdout=asyncio.subprocess.DEVNULL, stderr=self.logs[0],
@@ -226,6 +235,11 @@ def seed(root):
     numbers = key.key.public_key().public_numbers()
     cose = cbor({1: 2, 3: -7, -1: 1, -2: numbers.x.to_bytes(32, "big"), -3: numbers.y.to_bytes(32, "big")})
     store.add_credential(key.credential_id, cose, 0, "phone")
+    spare = Authenticator(rp_id=HOST, origin=ORIGIN)
+    spare.credential_id = b"spare-passkey"
+    numbers = spare.key.public_key().public_numbers()
+    store.add_credential(spare.credential_id, cbor({1: 2, 3: -7, -1: 1, -2: numbers.x.to_bytes(32, "big"), -3: numbers.y.to_bytes(32, "big")}), 0, "spare")
+    key.spare = spare
     login = store.start_login(key.credential_id)
     store.db.close()
     push.Vapid(data / "vapid.pem", "mailto:owner@example.test")
@@ -245,8 +259,9 @@ def seed(root):
 
 
 class Harness:
-    def __init__(self, a, b, http, key, login, report):
+    def __init__(self, a, b, http, key, login, report, routes):
         self.a, self.b, self.http = a, b, http
+        self.routes = routes
         self.key, self.login, self.report = key, login, report
         self.failed = []
 
@@ -271,10 +286,17 @@ class Harness:
         async with self.http.request(method, base + path, data=data, **options) as response:
             return response.status, response.raw_headers, await response.read()
 
+    def native(self, method, path, local=False):
+        """True when the front answers this request itself (the first matching route, as in front.ts)."""
+        listener = "local" if local else "public"
+        path = path.split("?", 1)[0]
+        route = next((r for r in self.routes if r["listener"] == listener and r["method"] == method and re.fullmatch(r["pattern"].replace("(?<", "(?P<"), path)), None)
+        return route is not None and route["mode"] == "native"
+
     async def same(self, name, method, path, *, local=False, body=None, **options):
         """One request to each server; the answers must match."""
         answers = [await self.call(side, method, path, local=local, body=body, **options) for side in (self.a, self.b)]
-        self.result(name, compare_http(*answers))
+        self.result(name, compare_http(*answers, native=self.native(method, path, local)))
         return answers
 
     async def same_socket(self, name, path, *, send, after=None, **options):
@@ -298,11 +320,11 @@ class Harness:
         self.result(f"{name} ({len(runs[0])} frames)", diffs)
 
 
-def compare_http(a, b):
+def compare_http(a, b, native=False):
     diffs = []
     if a[0] != b[0]:
         diffs.append(f"status: python {a[0]} | front {b[0]}")
-    ha, hb = normalized_headers(a[1]), normalized_headers(b[1])
+    ha, hb = normalized_headers(a[1], native), normalized_headers(b[1], native)
     for name in sorted(set(ha) | set(hb)):
         if ha.get(name) != hb.get(name):
             diffs.append(f"header {name}: python {ha.get(name)} | front {hb.get(name)}")
@@ -381,16 +403,124 @@ async def login(h: Harness):
         ceremony = json.loads(body)
         payload = {"challenge_id": ceremony["challenge_id"], "credential": h.key.get(ceremony, count=1)}
         finished.append((payload, await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False), json=payload)))
-    h.result("POST /api/login/finish signs in", compare_http(finished[0][1], finished[1][1]))
+    h.result("POST /api/login/finish signs in", compare_http(finished[0][1], finished[1][1], native=h.native("POST", "/api/login/finish")))
     replays = [await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False), json=payload) for side, (payload, _) in zip((h.a, h.b), finished, strict=True)]
-    h.result("400 POST /api/login/finish replayed", compare_http(*replays))
+    h.result("400 POST /api/login/finish replayed", compare_http(*replays, native=h.native("POST", "/api/login/finish")))
     await h.same("400 POST /api/login/finish unknown challenge", "POST", "/api/login/finish", headers=h.headers(cookie=False), json={"challenge_id": "gone", "credential": finished[0][0]["credential"]})
     await h.same("400 POST /api/login/finish not JSON", "POST", "/api/login/finish", headers=h.headers(cookie=False), body=b"{")
     await h.same("400 POST /api/login/finish empty object", "POST", "/api/login/finish", headers=h.headers(cookie=False), json={})
     unknown = [await h.call(side, "POST", "/api/login/options", headers=h.headers(cookie=False)) for side in (h.a, h.b)]
     stranger = Authenticator(rp_id=HOST, origin=ORIGIN)
     strangers = [await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False), json={"challenge_id": json.loads(o[2])["challenge_id"], "credential": stranger.get(json.loads(o[2]))}) for side, o in zip((h.a, h.b), unknown, strict=True)]
-    h.result("403 POST /api/login/finish unregistered passkey", compare_http(*strangers))
+    h.result("403 POST /api/login/finish unregistered passkey", compare_http(*strangers, native=h.native("POST", "/api/login/finish")))
+    await login_edges(h)
+
+
+async def ceremony_pair(h, sign, *, before=None):
+    """Options on each side, then finish with what sign(ceremony) returns as the body; the answers must match."""
+    answers = []
+    for side in (h.a, h.b):
+        status, _, body = await h.call(side, "POST", "/api/login/options", headers=h.headers(cookie=False))
+        assert status == 200, body
+        ceremony = json.loads(body)
+        if before is not None:
+            before(side)
+        payload = sign(ceremony)
+        data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        answers.append(await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False, extra={"Content-Type": "application/json"}), body=data))
+    return compare_http(*answers, native=h.native("POST", "/api/login/finish"))
+
+
+async def login_edges(h: Harness):
+    """What a sign-in can meet besides the plain path: the app's origin, clones, odd bodies and odd headers."""
+    finish = {"challenge_id": "x", "credential": {}}
+
+    def signed(key, count=None, origin=None, **change):
+        def sign(ceremony):
+            old = key.origin
+            key.origin = origin or old
+            try:
+                credential = key.get(ceremony, count=count)
+            finally:
+                key.origin = old
+            return {"challenge_id": ceremony["challenge_id"], "credential": {**credential, **change}}
+        return sign
+
+    android = "android:apk-key-hash:" + base64.urlsafe_b64encode(bytes(range(32))).rstrip(b"=").decode()
+    h.result("POST /api/login/finish from the Android app's origin", await ceremony_pair(h, signed(h.key, count=10, origin=android)))
+    h.result("400 POST /api/login/finish from another app's origin", await ceremony_pair(h, signed(h.key, count=11, origin="android:apk-key-hash:b3RoZXI")))
+    h.result("400 POST /api/login/finish signature counter went backwards", await ceremony_pair(h, signed(h.key, count=5)))
+    h.result("400 POST /api/login/finish counter unchanged", await ceremony_pair(h, signed(h.key, count=10)))
+
+    def remove_spare(side):
+        with sqlite3.connect(side.data / "portal.db") as db:
+            db.execute("DELETE FROM credentials WHERE id=?", (h.key.spare.credential_id,))
+    h.result("403 POST /api/login/finish passkey removed mid-ceremony", await ceremony_pair(h, signed(h.key.spare, count=1), before=remove_spare))
+    h.result("400 POST /api/login/finish signature from another key", await ceremony_pair(h, signed(h.key, count=20, signature=signed(Authenticator(rp_id=HOST, origin=ORIGIN), count=1)({"publicKey": {"challenge": "AA"}, "challenge_id": ""})["credential"]["signature"])))
+    h.result("400 POST /api/login/finish malformed base64url", await ceremony_pair(h, signed(h.key, count=21, authenticatorData="abcde")))
+    h.result("400 POST /api/login/finish base64url with stray characters", await ceremony_pair(h, signed(h.key, count=22, clientDataJSON="!!" + "e30")))
+    h.result("400 POST /api/login/finish non-ASCII base64url", await ceremony_pair(h, signed(h.key, count=23, signature="caf\u00e9")))
+    h.result("400 POST /api/login/finish short authenticator data", await ceremony_pair(h, signed(h.key, count=24, authenticatorData="AAAA")))
+    h.result("500 POST /api/login/finish client data that isn't an object", await ceremony_pair(h, signed(h.key, count=25, clientDataJSON="WzFd")))
+    h.result("400 POST /api/login/finish client data that isn't JSON", await ceremony_pair(h, signed(h.key, count=26, clientDataJSON="eyJh")))
+
+    # 4,096 sign-ins started and left: Python keeps every one (no cap), so the first still finishes.
+    first = []
+    for side in (h.a, h.b):
+        status, _, body = await h.call(side, "POST", "/api/login/options", headers=h.headers(cookie=False))
+        first.append(json.loads(body))
+        await asyncio.gather(*(h.call(side, "POST", "/api/login/options", headers=h.headers(cookie=False)) for _ in range(4100)))
+    late = []
+    for count, (side, ceremony) in enumerate(zip((h.a, h.b), first, strict=True)):
+        payload = signed(h.key, count=40)(ceremony)
+        late.append(await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False), json=payload))
+    h.result("POST /api/login/finish after 4,100 pending sign-ins", compare_http(*late, native=True))
+
+    over = b'{"challenge_id": "' + b"x" * (60 * 1024 * 1024) + b'"}'
+    await h.same("413 POST /api/login/finish body over 60 MiB", "POST", "/api/login/finish", headers=h.headers(cookie=False), body=over)
+    await h.same("POST /api/login/options ignores a body over 60 MiB", "POST", "/api/login/options", headers=h.headers(cookie=False), body=over)
+    bodies = {
+        "text/plain content type": (b'{"challenge_id": "gone"}', {"Content-Type": "text/plain"}),
+        "form content type": (b"challenge_id=gone", {"Content-Type": "application/x-www-form-urlencoded"}),
+        "latin-1 charset": (b'{"challenge_id": "\xe9"}', {"Content-Type": "application/json; charset=latin-1"}),
+        "ASCII charset, non-ASCII byte": (b'{"\xc3\xa9": 1}', {"Content-Type": "application/json; charset=US-ASCII"}),
+        "invalid UTF-8": (b'{"\xff": 1}', {}),
+        "UTF-8 BOM": (b"\xef\xbb\xbf{}", {}),
+        "unknown charset": (b"{}", {"Content-Type": "application/json; charset=klingon"}),
+        "empty body": (b"", {}),
+        "JSON list": (b"[]", {}),
+        "JSON list, browser asking for HTML": (b"[]", {"Accept": "text/html"}),
+        "credential that is a list": (b'{"challenge_id": "x", "credential": [1]}', {}),
+        "number challenge id": (b'{"challenge_id": 5}', {}),
+        "unicode and emoji challenge id": ('{"challenge_id": "h\\u00e9llo \\u2603 \\ud83d\\ude00 \u00e9 \U0001f600"}'.encode(), {}),
+        "trailing comma": (b'{"a": 1,}', {}),
+        "control character in a string": (b'{"a": "\x01"}', {}),
+        "bad escape": (b'{"a": "\\x"}', {}),
+        "extra data": (b"{} {}", {}),
+        "NaN": (b'{"challenge_id": NaN}', {}),
+        "integer over 4300 digits": (b"1" * 4301, {}),
+        "JSON nested 30,000 deep": (b'{"a": ' + b"[" * 30000 + b"]" * 30000 + b"}", {}),
+        "JSON nested 200,000 deep": (b"[" * 200000 + b"]" * 200000, {}),
+        "multi-line error position": (b'{\n  "a": 1\n  "b": 2\n}', {}),
+        "non-ASCII before the error": ('{"\u00e9\U0001f600": tru}'.encode(), {}),
+        "gzip body": (gzip.compress(b'{"challenge_id": "gone"}'), {"Content-Encoding": "gzip"}),
+        "broken gzip body": (b"not gzip", {"Content-Encoding": "gzip"}),
+        "brotli body": (b"xx", {"Content-Encoding": "br"}),
+    }
+    for name, (data, extra) in bodies.items():
+        await h.same(f"POST /api/login/finish with {name}", "POST", "/api/login/finish", headers=h.headers(cookie=False, extra=extra), body=data)
+    origins = {
+        "no Origin": None,
+        "upper-case Origin on the same host": "HTTPS://PORTAL.example.test",
+        "same host with an explicit default port": "https://portal.example.test:443",
+        "same host with a path": "https://portal.example.test/x",
+        "same host with a bad port": "https://portal.example.test:abc",
+        "Origin null": "null",
+        "bracketed host": "https://[::1]",
+    }
+    for name, origin in origins.items():
+        await h.same(f"403 POST /api/login/options with {name}", "POST", "/api/login/options", headers=h.headers(cookie=False, origin=origin))
+    await h.same("403 POST /api/login/finish with an Origin from the old address", "POST", "/api/login/finish", headers=h.headers(cookie=False, origin="https://old.example.test", extra={"Host": "old.example.test"}), json=finish)
 
 
 async def main():
@@ -418,7 +548,7 @@ async def main():
             ):
                 for side in sides:
                     await side.dial(agents)
-                h = Harness(*sides, http, key, login_token, report)
+                h = Harness(*sides, http, key, login_token, report, json.loads(routes.read_text()))
                 await forwarded(h)
                 await login(h)
                 # Last: a gateway running other code makes Python hand over to a fresh server and exit.
@@ -426,7 +556,7 @@ async def main():
         finally:
             for side in sides:
                 await side.stop()
-        print(f"normalized: {', '.join(f'{n.where} {n.name} ({n.reason})' for n in NORMALIZE)}")
+        print(f"normalized: {', '.join(f'{n.where} {n.name}{' (native routes only)' if n.native_only else ''} ({n.reason})' for n in NORMALIZE)}")
         print(f"{len(h.failed)} failed" if h.failed else "all matched")
         return 1 if h.failed else 0
 

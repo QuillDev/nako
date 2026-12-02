@@ -12,7 +12,7 @@ const clean = (text: string) => text.replace(/\s*<signoff>[^<]*<\/signoff>\s*/gi
 
 export function startChat(db: Database, origin: URL, localToken: string, port: number, privatePort: number, androidCert?: string) {
   if (!localToken.trim()) throw new Error("Missing gateway token");
-  const login = loginApp(db, origin, androidCert);
+  const login = loginApp(db, origin.origin, androidCert);
   const turns = new Map<string, string>();
   const valid = db.query<{ ok: number }, [string, number]>("SELECT 1 AS ok FROM logins l JOIN credentials c ON c.id=l.credential_id WHERE token_hash=? AND expires_at>=?");
   const authorized = (digest: string) => !!valid.get(digest, Date.now() / 1000);
@@ -112,7 +112,7 @@ export function startChat(db: Database, origin: URL, localToken: string, port: n
   const site = Bun.serve<Viewer>({ hostname: "127.0.0.1", port, maxRequestBodySize: 1024 * 1024,
     async fetch(req, server) {
       const url = new URL(req.url);
-      if (url.pathname === "/api/login/options" || url.pathname === "/api/login/finish") return login.fetch(req);
+      if (url.pathname === "/api/login/options" || url.pathname === "/api/login/finish") return login(req);
       if ((req.method !== "GET" || url.pathname === "/ws") && req.headers.get("Origin") !== origin.origin) return reply({ error: "bad origin" }, 403);
       const token = req.headers.get("Cookie")?.split(/;\s*/).find(c => c.startsWith(`${cookie}=`))?.slice(cookie.length + 1);
       const digest = createHash("sha256").update(token ?? "").digest("hex");

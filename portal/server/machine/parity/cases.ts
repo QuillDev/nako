@@ -622,3 +622,90 @@ export const RELEASE_CASES: Case[] = [
 ];
 
 export const EVERY_CASE: Case[] = [...ALL_CASES, ...RELEASE_CASES];
+
+// restart_panel. A real portal store on each side; the gateway and ops are scripted.
+const panel = (name: string, steps: Step[]): Case => ({ name, module: "restart_panel", steps });
+const A = { title: "Release", session: "one", turn: "alpha" };
+const B = { title: "Invoices", session: "two", turn: "beta" };
+const live = (instance: string | null, work: unknown[] = [], extra: Record<string, unknown> = {}): Step =>
+  ({ op: "live", value: instance === null ? null : { instance, work, ...extra } });
+const act = (action: unknown, extra: Record<string, unknown> = {}): Step => ({ op: "request", body: { action, ...extra } });
+const show: Step = { op: "request" };
+const tick = (now?: number): Step => ({ op: "tick", ...(now === undefined ? {} : { now }) });
+const meta: Step = { op: "meta" };
+const panelCalls: Step = { op: "calls" };
+const opsOk: Step = { op: "ops" };
+
+export const PANEL_CASES: Case[] = [
+  // The pytest cases.
+  panel("pause one thread and resume it only after the gateway is replaced", [
+    live("first", [A, B]), opsOk, act("start"), act("cancel"), act("start"), act("pause", { turn: "alpha" }), meta,
+    tick(), panelCalls, live("first", [B]), { op: "gateway", answers: [{ status: "Pause requested", clear_work: true }] },
+    live("first", []), tick(1000), meta, panelCalls, tick(1001), live("second", []), tick(1002), tick(1003), show, meta, panelCalls,
+  ]),
+  panel("invalid actions and a busy machine job are refused", [
+    live("first", [A, B]), { op: "ops", busy: true }, act("start"), opsOk, act("start"),
+    act("pause", { turn: "missing" }), act("bogus"), act("pause-all"), act("cancel"), meta,
+  ]),
+  panel("a restart fails if no new gateway arrives within five minutes", [
+    live("first", []), opsOk, act("start", {}), tick(1000), show, tick(1250), show, tick(1300), tick(1300.001), show, meta,
+  ]),
+  panel("queued resumes are polled until done", [
+    live("first", [A]), opsOk, act("start"), { op: "gateway", answers: [{ status: "Pause requested", clear_work: true }, { status: "Resume queued" }, { status: "Resume queued" }, { status: "Resumed" }] },
+    act("pause", { turn: "alpha" }), tick(10), live("second", []), tick(11), show, tick(12), show, tick(13), show, panelCalls,
+  ]),
+  panel("an offline gateway leaves the plan waiting", [live("first", [A]), opsOk, act("start"), live(null), tick(), show]),
+
+  // Refusals and the not-available case.
+  panel("no machine ops and no rolling gateway means not available", [{ op: "ops", none: true }, show, live("first", []), show, act("start"), live("first", [], { rolling: 0 }), show, meta]),
+  panel("bodies that aren't an action", [live("first", [A]), opsOk, ...[[], "start", 5, true, {}, { action: null }, { action: ["start"] }, { action: "START" }].map(body => ({ op: "request", body }) as Step), meta]),
+  panel("start needs an idle, done or failed plan and a live gateway", [
+    opsOk, live(null), act("start"), live("first", [A]), act("start"), act("start"), meta,
+    { op: "set_plan", value: { phase: "done", threads: { x: 1 } } }, act("start"), { op: "set_plan", value: { phase: "failed", threads: {}, error: "e" } }, act("start"),
+    { op: "set_plan", value: { phase: "restarting", threads: {} } }, act("start"), { op: "set_plan", value: { phase: "resuming", threads: {} } }, act("start"),
+  ]),
+  panel("cancel only from waiting with nothing paused", [opsOk, live("first", [A]), act("cancel"), act("start"), act("pause-all"), act("cancel"), meta]),
+  panel("pause skips turns already paused and rows without a turn", [
+    opsOk, live("first", [A, { title: "No turn", session: "s" }, { title: "Empty", turn: "" }, B]), act("start"),
+    { op: "gateway", answers: [{ status: "Pause requested" }] }, act("pause", { turn: "alpha" }),
+    act("pause", { turn: "alpha" }), act("pause", { turn: "" }), act("pause", { turn: null }), act("pause-all"), meta, panelCalls,
+  ]),
+  panel("a pause the gateway drops mid-way leaves the turn for review", [
+    opsOk, live("first", [A, B]), act("start"), { op: "gateway", answers: [{ status: "Pause requested" }, { error: "ConnectionError" }] }, act("pause-all"), meta, show,
+  ]),
+  panel("a rolling gateway hands over at once", [
+    { op: "ops", none: true }, live("old", [A], { rolling: true }), { op: "gateway", handoff: { then: { instance: "new", work: [] } } }, act("start"), meta, panelCalls,
+  ]),
+  panel("a rolling handoff whose old link drops still waits for the new one", [
+    live("old", [], { rolling: 1 }), { op: "gateway", handoff: { then: null, error: true } }, act("start"), panelCalls,
+  ]),
+  panel("a rolling handoff that reconnects after link errors", [
+    live("old", [], { rolling: "yes" }), { op: "gateway", handoff: { then: { instance: "new", work: [B] } } }, { op: "gateway", work_errors: 3 }, act("start"), panelCalls,
+  ]),
+
+  // tick in each phase.
+  panel("tick does nothing outside waiting, restarting or resuming", [opsOk, live("first", []), tick(), meta, { op: "set_plan", value: { phase: "done", threads: {} } }, tick(), panelCalls]),
+  panel("tick waits while work remains or the instance differs", [opsOk, live("first", [A]), act("start"), tick(), live("other", [A]), tick(), meta, panelCalls]),
+  panel("a resume that was asked but not answered is never sent twice", [
+    opsOk, live("first", []), { op: "set_plan", value: { phase: "restarting", instance: "first", started: 0, threads: { alpha: { ...A, status: "Pause requested" }, beta: { ...B, status: "Needs review" } } } },
+    live("second", []), { op: "gateway", answers: [{ error: "ConnectionError" }] }, tick(10), meta, tick(11), meta, panelCalls,
+  ]),
+  panel("the five minute limit is strict", [opsOk, { op: "set_plan", value: { phase: "restarting", instance: "first", started: 1000, threads: {} } }, live("first", []), tick(1300), meta, tick(1300.5), meta]),
+  panel("a plan saved with odd values", [
+    opsOk, live("first", []), { op: "set_plan", value: { phase: "restarting", instance: "first", started: "soon", threads: {} } }, tick(5),
+    { op: "set_plan", value: { phase: "waiting", threads: {} } }, tick(),
+    { op: "set_plan", value: { phase: "waiting", instance: "x", threads: [] } }, live("y", []), tick(),
+    { op: "set_plan", value: { threads: {} } }, tick(), show,
+    { op: "set_plan", value: [] }, tick(), show,
+  ]),
+  panel("a restart job that fails to launch", [{ op: "ops", fail: "A restart is already running here (started 3s ago)" }, live("first", []), act("start"), tick(50), meta]),
+
+  // The watchdog and the lifecycle hook.
+  panel("the watchdog ticks each second and records a failure without stopping", [
+    { op: "ops", fail: "boom" }, live("first", []), act("start"), { op: "watch", ticks: 3, now: 10 }, meta, panelCalls,
+  ]),
+  panel("the watchdog skips link drops", [opsOk, live("first", [A]), act("start"), { op: "gateway", work_errors: 2 }, { op: "watch", ticks: 4 }, meta, panelCalls]),
+  panel("the lifecycle hook starts and stops the watchdog", [opsOk, { op: "lifecycle" }, meta, panelCalls]),
+];
+
+export const PANEL_ALL: Case[] = [...EVERY_CASE, ...PANEL_CASES];

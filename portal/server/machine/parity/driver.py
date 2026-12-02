@@ -17,7 +17,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "dashboard"))
 
-from portal import environments, machine_job, machine_load, machine_ops, release_update  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+from portal import environments, machine_job, machine_load, machine_ops, release_update, restart_panel  # noqa: E402
+from portal.store import Store  # noqa: E402
 
 
 def encode(value):
@@ -358,7 +361,143 @@ async def _run_release(case, base):
     return {"steps": out, "clock_calls": clock.calls, "consts": encode(consts)}
 
 
-RUNNERS = {"machine_load": run_load, "environments": run_env, "machine_job": run_job, "release_update": run_release}
+class Gateway:
+    """The hub and its gateway as a case scripts them: the live work snapshot, link drops, the handoff
+    and each thread's pause or resume answer (else the pytest fake's behavior)."""
+
+    def __init__(self):
+        self.live = None
+        self.connected = False
+        self.work_errors = 0
+        self.handoff = {}
+        self.answers = []
+        self.calls = []
+
+    async def restart_work(self):
+        if self.work_errors:
+            self.work_errors -= 1
+            raise ConnectionError("link closed")
+        return self.live
+
+    async def restart_thread(self, row, resume):
+        self.calls.append([row.get("turn"), resume])
+        if self.answers:
+            answer = self.answers.pop(0)
+            if answer.get("error"):
+                raise {"ConnectionError": ConnectionError, "RuntimeError": RuntimeError}[answer["error"]]("thread call failed")
+            if answer.get("clear_work"):
+                self.live["work"] = []
+            return answer["status"]
+        if resume:
+            return "Resumed"
+        self.live["work"].remove(row)
+        return "Pause requested"
+
+    async def gateway_handoff(self):
+        self.calls.append(["handoff"])
+        if "then" in self.handoff:
+            self.live = self.handoff["then"]
+            self.connected = self.live is not None
+        if self.handoff.get("error"):
+            raise ConnectionError("old gateway went away")
+
+
+class Ops:
+    def __init__(self, busy, fail):
+        self.busy = busy
+        self.fail = fail
+        self.jobs = []
+
+    def running(self):
+        return self.busy
+
+    async def start(self, kind):
+        self.jobs.append(kind)
+        if self.fail:
+            raise ValueError(self.fail)
+
+
+def run_panel(case, base):
+    return asyncio.run(_run_panel(case, base))
+
+
+async def _run_panel(case, base):
+    clock = Clock()
+    mono = [0.0]
+    sleeps = {"count": 0, "limit": None}
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(seconds):
+        mono[0] += seconds
+        sleeps["count"] += 1
+        if sleeps["limit"] is not None and sleeps["count"] > sleeps["limit"]:
+            raise asyncio.CancelledError
+        await real_sleep(0)
+
+    saved = restart_panel.time, restart_panel.asyncio
+    restart_panel.time = SimpleNamespace(time=clock, monotonic=lambda: mono[0])
+    restart_panel.asyncio = SimpleNamespace(sleep=fake_sleep, Lock=asyncio.Lock, create_task=asyncio.create_task, CancelledError=asyncio.CancelledError)
+    store = Store(base / "store" / "portal.db")
+    gateway = Gateway()
+    hub = SimpleNamespace(connected=False, backend=gateway)
+    portal = SimpleNamespace(store=store, hub=hub, ops=None)
+    panel = restart_panel.RestartPanel(portal)
+    out = []
+    try:
+        for raw in case["steps"]:
+            step = sub(raw, base)
+            op = step["op"]
+            if "now" in step:
+                clock.now = float(step["now"])
+            if op == "live":
+                gateway.live = step["value"]
+                hub.connected = step.get("connected", step["value"] is not None)
+                out.append(None)
+            elif op == "gateway":
+                gateway.work_errors = step.get("work_errors", gateway.work_errors)
+                gateway.handoff = step.get("handoff", gateway.handoff)
+                gateway.answers = step.get("answers", gateway.answers)
+                out.append(None)
+            elif op == "ops":
+                portal.ops = None if step.get("none") else Ops(step.get("busy", False), step.get("fail"))
+                out.append(None)
+            elif op == "request":
+                out.append(await attempt_async(lambda step=step: panel.request(step.get("body"))))
+            elif op == "tick":
+                out.append(await attempt_async(panel.tick))
+            elif op == "watch":
+                sleeps["count"], sleeps["limit"] = 0, step["ticks"]
+                try:
+                    await panel.watch()
+                except asyncio.CancelledError:
+                    pass
+                sleeps["limit"] = None
+                out.append(None)
+            elif op == "lifecycle":
+                life = panel.lifecycle(None)
+                await anext(life)
+                await life.aclose()
+                out.append(None)
+            elif op == "plan":
+                out.append(await attempt_async(lambda: asyncio.sleep(0, panel.plan())))
+            elif op == "set_plan":
+                store.set_meta("gateway_restart_plan", step["value"])
+                out.append(None)
+            elif op == "meta":
+                rows = store._run("SELECT value FROM meta WHERE key=?", ("gateway_restart_plan",))
+                out.append(rows[0][0] if rows else None)
+            elif op == "calls":
+                out.append(encode([gateway.calls, portal.ops.jobs if isinstance(portal.ops, Ops) else None, gateway.live, mono[0]]))
+                gateway.calls = []
+            else:
+                raise SystemExit(f"unknown op {op}")
+    finally:
+        restart_panel.time, restart_panel.asyncio = saved
+        store.db.close()
+    return {"steps": out, "clock_calls": clock.calls}
+
+
+RUNNERS = {"machine_load": run_load, "environments": run_env, "machine_job": run_job, "release_update": run_release, "restart_panel": run_panel}
 
 
 def main():

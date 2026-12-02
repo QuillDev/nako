@@ -6,6 +6,8 @@ import { Environments, exec, MAX_ITEMS, MAX_LINKS, parse, STATUSES } from "../en
 import { agentVersion, Job, type JobDeps, LOG_TAIL, parseVersion, STEP_TIMEOUT, UPDATE_TIMEOUT } from "../machine_job.ts";
 import { MachineLoad, WARN_AT, WINDOW } from "../machine_load.ts";
 import { CHECK_EVERY, ref, ReleaseUpdate, START_GRACE } from "../release_update.ts";
+import { RestartPanel, type Backend, type PanelPortal } from "../restart_panel.ts";
+import { Store } from "../../store/store.ts";
 import { JOB_FILE, JOB_STALE, KINDS, MachineOps, taskName, UPSTREAM } from "../machine_ops.ts";
 import { PyError } from "../py.ts";
 import type { Case, FileSpec, Step } from "./cases.ts";
@@ -313,8 +315,135 @@ async function runRelease(c: Case, base: string, python: string) {
   return { steps: out, clock_calls: clock.calls, consts: encode([new Int(CHECK_EVERY), new Int(START_GRACE)]) };
 }
 
+type ThreadAnswer = { status?: string; error?: string; clear_work?: boolean };
+
+/** The hub's gateway as a case scripts it, matching driver.Gateway call for call. */
+class Gateway implements Backend {
+  live: unknown = null;
+  workErrors = 0;
+  handoff: { then?: unknown; error?: boolean } = {};
+  answers: ThreadAnswer[] = [];
+  calls: unknown[] = [];
+  constructor(readonly hub: { connected: unknown }) {}
+  async restart_work() {
+    if (this.workErrors) {
+      this.workErrors--;
+      throw new PyError("ConnectionError", "link closed");
+    }
+    return this.live;
+  }
+  async restart_thread(row: unknown, resume: boolean | "check") {
+    const turn = row instanceof Map ? (row.has("turn") ? row.get("turn") : null) : null;
+    this.calls.push([turn, resume]);
+    const answer = this.answers.shift();
+    if (answer) {
+      if (answer.error) throw new PyError(answer.error, "thread call failed");
+      if (answer.clear_work) (this.live as Map<string, unknown>).set("work", []);
+      return answer.status;
+    }
+    if (resume) return "Resumed";
+    const work = (this.live as Map<string, unknown>).get("work") as unknown[];
+    const at = work.findIndex(r => r === row || JSON.stringify(encode(r, true)) === JSON.stringify(encode(row, true)));
+    if (at < 0) throw new PyError("ValueError", "list.remove(x): x not in list");
+    work.splice(at, 1);
+    return "Pause requested";
+  }
+  async gateway_handoff() {
+    this.calls.push(["handoff"]);
+    if ("then" in this.handoff) {
+      this.live = toPy(this.handoff.then);
+      this.hub.connected = this.live !== null;
+    }
+    if (this.handoff.error) throw new PyError("ConnectionError", "old gateway went away");
+  }
+}
+
+class FakeOps {
+  jobs: string[] = [];
+  constructor(readonly busy: boolean, readonly fail: string | null) {}
+  running() {
+    return this.busy;
+  }
+  async start(kind: string) {
+    this.jobs.push(kind);
+    if (this.fail) throw new PyError("ValueError", this.fail);
+  }
+}
+
+class Stop {}
+
+async function runPanel(c: Case, base: string, python: string) {
+  const clock = new Clock();
+  let mono = 0, sleeps = 0, limit: number | null = null;
+  const sleep = async (seconds: number) => {
+    mono += seconds;
+    sleeps++;
+    if (limit !== null && sleeps > limit) throw new Stop();
+    await Promise.resolve();
+  };
+  mkdirSync(join(base, "store"), { recursive: true });
+  const store = new Store(join(base, "store", "portal.db"));
+  const hub = { connected: false as unknown, backend: undefined as unknown as Backend };
+  const gateway = new Gateway(hub);
+  hub.backend = gateway;
+  const portal: PanelPortal = { store, hub, ops: null };
+  const panel = new RestartPanel(portal, { now: clock.tick, monotonic: () => mono, sleep });
+  const out: unknown[] = [];
+  try {
+    for (const raw of c.steps) {
+      const step = sub(raw, base, python) as Step;
+      if (step.now !== undefined) clock.now = step.now;
+      if (step.op === "live") {
+        gateway.live = toPy(step.value);
+        hub.connected = "connected" in step ? step.connected : step.value !== null;
+        out.push(null);
+      } else if (step.op === "gateway") {
+        if ("work_errors" in step) gateway.workErrors = step.work_errors as number;
+        if ("handoff" in step) gateway.handoff = step.handoff as Gateway["handoff"];
+        if ("answers" in step) gateway.answers = structuredClone(step.answers as ThreadAnswer[]);
+        out.push(null);
+      } else if (step.op === "ops") {
+        portal.ops = step.none ? null : new FakeOps(Boolean(step.busy), (step.fail as string | undefined) ?? null);
+        out.push(null);
+      } else if (step.op === "request") out.push(await attemptAsync(() => panel.request("body" in step ? toPy(step.body) : null), true));
+      else if (step.op === "tick") out.push(await attemptAsync(() => panel.tick(), true));
+      else if (step.op === "watch") {
+        sleeps = 0;
+        limit = step.ticks as number;
+        try {
+          await panel.watch();
+        } catch (error) {
+          if (!(error instanceof Stop)) throw error;
+        }
+        limit = null;
+        out.push(null);
+      } else if (step.op === "lifecycle") {
+        limit = 0;
+        sleeps = 0;
+        const stop = panel.lifecycle();
+        await stop();
+        limit = null;
+        out.push(null);
+      } else if (step.op === "plan") out.push(attempt(() => panel.plan(), true));
+      else if (step.op === "set_plan") {
+        store.setMeta("gateway_restart_plan", toPy(step.value));
+        out.push(null);
+      } else if (step.op === "meta") {
+        const rows = store.db.query("SELECT value FROM meta WHERE key=?").values("gateway_restart_plan");
+        out.push(rows.length ? rows[0]![0] : null);
+      } else if (step.op === "calls") {
+        out.push(encode([gateway.calls, portal.ops instanceof FakeOps ? portal.ops.jobs : null, gateway.live, new PyFloat(mono)], true));
+        gateway.calls = [];
+      } else throw new Error(`unknown op ${step.op}`);
+    }
+  } finally {
+    store.close();
+  }
+  return { steps: out, clock_calls: clock.calls };
+}
+
 const RUNNERS: Record<string, (c: Case, base: string, python: string) => object | Promise<object>> = {
-  machine_load: runLoad, environments: runEnv, machine_job: runJob, release_update: runRelease,
+  machine_load: runLoad, environments: runEnv, machine_job: runJob, release_update: runRelease, restart_panel: runPanel,
 };
 
 export async function runCases(cases: Case[], root: string, python: string, keep = false): Promise<string[]> {

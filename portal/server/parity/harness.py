@@ -53,6 +53,7 @@ class Normalize:
     where: str  # "header": a response header; "body": raw response bytes; "link": an agent link frame
     name: str  # the header name, or the JSON key whose string value is replaced
     reason: str
+    native_only: bool = False  # applies only to answers from routes the front serves natively
 
 
 # The only values allowed to differ between the two servers. Each is fresh per run by design.
@@ -64,15 +65,18 @@ NORMALIZE = (
     Normalize("body", "challenge_id", "a random id per passkey ceremony"),
     Normalize("body", "challenge", "a random WebAuthn challenge per ceremony"),
     Normalize("link", "id", "a random id per call over the agent link"),
+    Normalize("header", "server", "names the server software; the Bun front doesn't claim to be Python's aiohttp", native_only=True),
 )
 COOKIE = re.compile(r"^((?:__Host-)?portal)=[^;]*")
 
 
-def normalized_headers(raw):
+def normalized_headers(raw, native=False):
     out = {}
     for name, value in raw:
         name, value = name.decode("latin-1").lower(), value.decode("latin-1")
-        rule = next((n for n in NORMALIZE if n.where == "header" and n.name == name), None)
+        rule = next((n for n in NORMALIZE if n.where == "header" and n.name == name and (native or not n.native_only)), None)
+        if rule is not None and rule.name == "server":
+            continue
         if rule is not None:
             value = COOKIE.sub(r"\1=<token>", value) if name == "set-cookie" else value.lower() if name == "connection" else "<normalized>"
         out.setdefault(name, []).append(value)
@@ -245,8 +249,9 @@ def seed(root):
 
 
 class Harness:
-    def __init__(self, a, b, http, key, login, report):
+    def __init__(self, a, b, http, key, login, report, routes):
         self.a, self.b, self.http = a, b, http
+        self.routes = routes
         self.key, self.login, self.report = key, login, report
         self.failed = []
 
@@ -271,10 +276,17 @@ class Harness:
         async with self.http.request(method, base + path, data=data, **options) as response:
             return response.status, response.raw_headers, await response.read()
 
+    def native(self, method, path, local=False):
+        """True when the front answers this request itself (the first matching route, as in front.ts)."""
+        listener = "local" if local else "public"
+        path = path.split("?", 1)[0]
+        route = next((r for r in self.routes if r["listener"] == listener and r["method"] == method and re.fullmatch(r["pattern"].replace("(?<", "(?P<"), path)), None)
+        return route is not None and route["mode"] == "native"
+
     async def same(self, name, method, path, *, local=False, body=None, **options):
         """One request to each server; the answers must match."""
         answers = [await self.call(side, method, path, local=local, body=body, **options) for side in (self.a, self.b)]
-        self.result(name, compare_http(*answers))
+        self.result(name, compare_http(*answers, native=self.native(method, path, local)))
         return answers
 
     async def same_socket(self, name, path, *, send, after=None, **options):
@@ -298,11 +310,11 @@ class Harness:
         self.result(f"{name} ({len(runs[0])} frames)", diffs)
 
 
-def compare_http(a, b):
+def compare_http(a, b, native=False):
     diffs = []
     if a[0] != b[0]:
         diffs.append(f"status: python {a[0]} | front {b[0]}")
-    ha, hb = normalized_headers(a[1]), normalized_headers(b[1])
+    ha, hb = normalized_headers(a[1], native), normalized_headers(b[1], native)
     for name in sorted(set(ha) | set(hb)):
         if ha.get(name) != hb.get(name):
             diffs.append(f"header {name}: python {ha.get(name)} | front {hb.get(name)}")
@@ -381,16 +393,16 @@ async def login(h: Harness):
         ceremony = json.loads(body)
         payload = {"challenge_id": ceremony["challenge_id"], "credential": h.key.get(ceremony, count=1)}
         finished.append((payload, await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False), json=payload)))
-    h.result("POST /api/login/finish signs in", compare_http(finished[0][1], finished[1][1]))
+    h.result("POST /api/login/finish signs in", compare_http(finished[0][1], finished[1][1], native=h.native("POST", "/api/login/finish")))
     replays = [await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False), json=payload) for side, (payload, _) in zip((h.a, h.b), finished, strict=True)]
-    h.result("400 POST /api/login/finish replayed", compare_http(*replays))
+    h.result("400 POST /api/login/finish replayed", compare_http(*replays, native=h.native("POST", "/api/login/finish")))
     await h.same("400 POST /api/login/finish unknown challenge", "POST", "/api/login/finish", headers=h.headers(cookie=False), json={"challenge_id": "gone", "credential": finished[0][0]["credential"]})
     await h.same("400 POST /api/login/finish not JSON", "POST", "/api/login/finish", headers=h.headers(cookie=False), body=b"{")
     await h.same("400 POST /api/login/finish empty object", "POST", "/api/login/finish", headers=h.headers(cookie=False), json={})
     unknown = [await h.call(side, "POST", "/api/login/options", headers=h.headers(cookie=False)) for side in (h.a, h.b)]
     stranger = Authenticator(rp_id=HOST, origin=ORIGIN)
     strangers = [await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False), json={"challenge_id": json.loads(o[2])["challenge_id"], "credential": stranger.get(json.loads(o[2]))}) for side, o in zip((h.a, h.b), unknown, strict=True)]
-    h.result("403 POST /api/login/finish unregistered passkey", compare_http(*strangers))
+    h.result("403 POST /api/login/finish unregistered passkey", compare_http(*strangers, native=h.native("POST", "/api/login/finish")))
 
 
 async def main():
@@ -418,7 +430,7 @@ async def main():
             ):
                 for side in sides:
                     await side.dial(agents)
-                h = Harness(*sides, http, key, login_token, report)
+                h = Harness(*sides, http, key, login_token, report, json.loads(routes.read_text()))
                 await forwarded(h)
                 await login(h)
                 # Last: a gateway running other code makes Python hand over to a fresh server and exit.
@@ -426,7 +438,7 @@ async def main():
         finally:
             for side in sides:
                 await side.stop()
-        print(f"normalized: {', '.join(f'{n.where} {n.name} ({n.reason})' for n in NORMALIZE)}")
+        print(f"normalized: {', '.join(f'{n.where} {n.name}{' (native routes only)' if n.native_only else ''} ({n.reason})' for n in NORMALIZE)}")
         print(f"{len(h.failed)} failed" if h.failed else "all matched")
         return 1 if h.failed else 0
 

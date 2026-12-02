@@ -7,6 +7,7 @@ import { front, type Route } from "./front.ts";
 import { loginRoutes } from "./login.ts";
 import { portal, portalOrigin } from "./reply.ts";
 import { accountRoutes } from "./routes/account.ts";
+import { mcpRoutes } from "./routes/mcp.ts";
 import { secretsRoutes } from "./routes/secrets.ts";
 import { servicesRoutes } from "./routes/services.ts";
 import { Environments } from "./machine/environments.ts";
@@ -43,6 +44,7 @@ if (routes.some((route) => route.mode === "native")) {
       data: config.data, androidCert: cert, androidReleaseDir: config.android_release_dir || undefined, desktopReleaseDir: config.desktop_release_dir || undefined,
     }),
     ...secretsRoutes(store, portalOrigin(config.origin), link.call),
+    ...mcpRoutes(store, portalOrigin(config.origin), link.call),
     ...servicesRoutes(store, portalOrigin(config.origin), {
       environments: config.environments_command ? new Environments(config.environments_command, { stopCommand: config.environments_stop_command ?? null }) : null,
       releaseUpdate: new ReleaseUpdate(),

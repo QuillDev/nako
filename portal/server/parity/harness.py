@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import contextvars
 import copy
 import gzip
 import hashlib
@@ -29,6 +30,7 @@ import socket
 import sqlite3
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -78,6 +80,10 @@ STORED_KEYS = {
     "truncated float": b"\xfb\x00",
     "empty": b"",
 }
+# A call to the agent that hasn't answered in this many seconds fails, on both servers (180 in production).
+CALL_TIMEOUT = 10
+# The frames list of the side whose fake agent dialled (read when a link opens, so a redial keeps recording).
+FRAMES = contextvars.ContextVar("frames")
 # A made-up Android signing certificate, so passkeys from the app's origin are accepted too.
 ANDROID_CERT = ":".join(f"{i:02X}" for i in range(32))
 
@@ -179,12 +185,26 @@ class StreamingGateway(FakeGateway):
         return [{"before": before, "shell": include_shell}]
 
 
+class TroubledGateway(StreamingGateway):
+    """The fake agent, plus what a secret read can run into: `trouble[name]` is ("value", message),
+    ("other", message) or ("slow", seconds) before answering."""
+
+    def secret(self, name):
+        kind, detail = getattr(self, "trouble", {}).get(name, (None, None))
+        if kind == "value":
+            raise ValueError(detail)
+        if kind == "other":
+            raise RuntimeError(detail)
+        if kind == "slow":
+            time.sleep(detail)
+        return super().secret(name)
+
+
 class RecordingPeer(link_module.Peer):
     """The agent's end of the link, keeping every frame it sends and receives."""
 
-    frames: list
-
     def __init__(self, ws, methods, authorize=None):
+        self.frames = FRAMES.get()
         super().__init__(_Recorded(ws, self), methods, authorize)
 
 
@@ -227,6 +247,7 @@ class Side:
         self.clock = self.root / "clock-offset"
         self.clock.write_text("0")
         env["PORTAL_PARITY_CLOCK_FILE"] = str(self.clock)
+        env["PORTAL_PARITY_CALL_TIMEOUT"] = str(CALL_TIMEOUT)
         config.write_text(json.dumps({"data": str(self.data), "origin": ORIGIN, "contact": "mailto:owner@example.test", "port": python_port, "code": CODE, "home": env["HOME"], "android_cert_sha256": ANDROID_CERT, "android_release_dir": str(self.root / "android"), "desktop_release_dir": str(self.root / "desktop"), "environments_command": str(self.root.parent / "fakes" / "envs.sh"), "environments_stop_command": str(self.root.parent / "fakes" / "envs-stop.sh")}))
         self.procs.append(await asyncio.create_subprocess_exec(
             str(PORTAL / ".venv" / "bin" / "python"), str(HERE / "python_clock.py"), str(config),
@@ -248,13 +269,20 @@ class Side:
 
     async def dial(self, http):
         """The fake agent dials the loopback listener, as the real gateway does."""
-        client = GatewayClient(self.local + link_module.GATEWAY_PATH, TOKEN, CODE, Backend(self.fake))
+        self.agents = http
+        self.client = client = GatewayClient(self.local + link_module.GATEWAY_PATH, TOKEN, CODE, Backend(self.fake))
         self.fake.hub = HubOverLink(client)
+        FRAMES.set(self.frames)
         self.task = asyncio.get_running_loop().create_task(client.run(http))
         await asyncio.wait_for(client.connected_event.wait(), 10)
-        client.peer.frames = self.frames
-        self.client = client
         await asyncio.sleep(0.3)
+
+    async def hang_up(self):
+        """The fake agent goes away and stays away until it dials again."""
+        self.task.cancel()
+        await asyncio.gather(self.task, return_exceptions=True)
+        self.task = None
+        await asyncio.sleep(0.5)
 
     async def stop(self):
         if getattr(self, "task", None) is not None:
@@ -312,7 +340,7 @@ def seed(root):
     files.mkdir()
     report = files / "report.pdf"
     report.write_bytes(b"%PDF-1.4\n" + bytes(range(256)) * 512)
-    fake = StreamingGateway()
+    fake = TroubledGateway()
     fake.image_dir = files
     fake.add_session(CHAT, "parity chat", messages=[("user", "hello"), ("assistant", f"here it is MEDIA:{report}")], last_active=1_700_000_000)
     # A transcript bigger than any one frame the server sends the agent, so the agent's answer is a big frame.

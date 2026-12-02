@@ -5,6 +5,7 @@
  */
 import { LinkConnectionError } from "../../agent/src/transports/portal-peer.ts";
 import { loads, PyValueError } from "./pyjson.ts";
+import { PyTimeoutError } from "./reply.ts";
 import { pyJson, pyStr, pyTruthy } from "./store/python.ts";
 
 export type AgentCall = (method: string, ...args: unknown[]) => Promise<unknown>;
@@ -90,10 +91,10 @@ export class AgentLink {
     if (!agent) return Promise.reject(new LinkConnectionError("Nako is offline"));
     const id = `${PREFIX}${(++this.#next).toString(16)}`;
     return new Promise((resolve, reject) => {
-      // Python's wait_for raises TimeoutError, which the portal doesn't map: a 500.
+      // Python's wait_for raises TimeoutError, which only aiohttp itself answers (504).
       const timer = setTimeout(() => {
         agent.pending.delete(id);
-        reject(new Error(`${method} timed out`));
+        reject(new PyTimeoutError(`${method} timed out`));
       }, this.timeoutMs);
       agent.pending.set(id, { resolve, reject, timer });
       let sent = 0;

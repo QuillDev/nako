@@ -54,6 +54,12 @@ function secure(path: string, response: Response) {
   return response;
 }
 
+/** A TimeoutError nothing caught (an agent call past its timeout): aiohttp answers it 504 itself. */
+export class PyTimeoutError extends Error {}
+
+/** aiohttp's answer to an unhandled TimeoutError: an empty 504 without the portal headers, and the connection closes. */
+const gatewayTimeout = () => new Response("", { status: 504, headers: { "Content-Type": "text/plain", Connection: "close" } });
+
 /** aiohttp's answer to an unhandled exception: no portal headers, and the connection closes. */
 function serverError(request: Request) {
   const title = "500 Internal Server Error";
@@ -342,6 +348,7 @@ export function portal(origin: Origin, routes: Record<string, Handler>) {
       if (error instanceof HttpError) response = error.response;
       else if (error instanceof PyValueError || (error instanceof StoreError && error.badRequest)) response = json({ error: error.message }, 400);
       else if (error instanceof LinkConnectionError) response = json({ error: "Nako is offline right now" }, 503);
+      else if (error instanceof PyTimeoutError) return gatewayTimeout();
       else return serverError(request);
     }
     // Bun writes no Date on a HEAD answer; aiohttp writes one on every answer.

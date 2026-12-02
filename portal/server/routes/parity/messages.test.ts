@@ -1,12 +1,14 @@
 /** Exact parity with server.py's message routes and aiohttp's form reading: every case in
  * messages_cases.ts runs through the real handlers (messages_driver.py) and through routes/messages.ts,
  * each over the same scripted hub; every answer and what the hub was handed must be the same text.
- * Needs the portal's Python (`bash scripts/setup.sh`); NAKO_PARITY_PYTHON picks another one. */
+ * Needs the portal's Python (`bash scripts/setup.sh`); NAKO_PARITY_PYTHON picks another one.
+ * From portal/server: PARITY_RECORD=1 bun test routes/parity/messages.test.ts
+ * PARITY_NO_PYTHON=1 uses the recorded answers without starting Python. */
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { LinkConnectionError } from "../../../../agent/src/transports/portal-peer.ts";
 import type { Upload } from "../../hub/api.ts";
 import { PyValueError } from "../../pyjson.ts";
@@ -15,9 +17,10 @@ import { pyJson } from "../../store/python.ts";
 import { Store } from "../../store/store.ts";
 import { messageRoutes, type MessagesHub } from "../messages.ts";
 import { messagesCases, type MessagesCase } from "./messages_cases.ts";
+import { routeParity } from "./recorded.ts";
 
 const here = import.meta.dir;
-const python = process.env.NAKO_PARITY_PYTHON ?? resolve(here, "../../../.venv/bin/python");
+const parity = routeParity("messages");
 const ORIGIN = "https://portal.example.test";
 
 const shown = (files: Upload[] = []) => files.map((f) => ({ filename: f.filename, content_type: f.content_type ?? null, size: f.data.length, sha256: createHash("sha256").update(f.data).digest("hex").slice(0, 16) }));
@@ -68,11 +71,13 @@ async function runCase(c: MessagesCase, root: string, index: number) {
 test("sending a message answers as server.py does in every case", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-messages-parity-"));
   try {
-    const file = join(root, "cases.json");
-    writeFileSync(file, JSON.stringify(messagesCases));
-    const run = Bun.spawnSync([python, "-I", join(here, "messages_driver.py"), file], { stdout: "pipe", stderr: "pipe" });
-    if (run.exitCode !== 0) throw new Error(`messages_driver.py failed:\n${run.stderr.toString()}`);
-    const expected = run.stdout.toString().split("\n").slice(0, -1);
+    const expected = await parity.answers(() => {
+      const file = join(root, "cases.json");
+      writeFileSync(file, JSON.stringify(messagesCases));
+      const run = Bun.spawnSync([parity.python, "-I", join(here, "messages_driver.py"), file], { stdout: "pipe", stderr: "pipe" });
+      if (run.exitCode !== 0) throw new Error(`messages_driver.py failed:\n${run.stderr.toString()}`);
+      return run.stdout.toString().split("\n").slice(0, -1);
+    });
     expect(expected.length).toBe(messagesCases.length);
     const differ = [];
     for (const [i, c] of messagesCases.entries()) {

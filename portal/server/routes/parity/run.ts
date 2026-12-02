@@ -1,6 +1,9 @@
 /** The Bun half of the group and loopback parity check: runs the same cases as driver.py through
  * routes/groups.ts and routes/local.ts with the same scripted hub, and prints each step the way
  * driver.py does (Python's json.dumps text), so the two compare as strings. */
+import { Database } from "bun:sqlite";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
 import { LinkConnectionError } from "../../../../agent/src/transports/portal-peer.ts";
 import type { Hub } from "../../hub/api.ts";
 import { GroupInspector } from "../../overview/overview.ts";
@@ -133,7 +136,31 @@ function request(step: Exclude<Step, { hub: HubState }>) {
   return new Request(`http://127.0.0.1${step.path}`, { method: step.method, headers, body: step.body });
 }
 
-/** Every step's line for one case, its files at `where` (laid out by driver.py setup). */
+/** Give the Bun handlers the same starting databases as driver.py setup. */
+export function setupCase(c: Case, where: string) {
+  const passkey = new TextEncoder().encode("parity-passkey");
+  const store = new Store(join(where, "data/portal.db"), { clock: () => NOW, tokenUrlsafe: () => LOGIN });
+  try {
+    store.addCredential(passkey, new TextEncoder().encode("key"), 0, "phone");
+    store.startLogin(passkey);
+  } finally {
+    store.close();
+  }
+  if (c.state_sql !== undefined) {
+    mkdirSync(join(where, "home"));
+    using db = new Database(join(where, "home/state.db"));
+    db.exec(c.state_sql);
+  }
+}
+
+/** Read back the same tables and full rows as driver.py dump, in its column and row order. */
+export function dumpCase(where: string) {
+  using db = new Database(join(where, "data/portal.db"), { readonly: true });
+  const tables = ["chat_groups", "chat_group_members", "chat_thread_meta", "session_prs"];
+  return pyJson(Object.fromEntries(tables.map((table) => [table, db.query(`SELECT * FROM ${table} ORDER BY rowid`).values()])));
+}
+
+/** Every step's line for one case, its files at `where` (laid out by setupCase). */
 export async function runCase(index: number, c: Case, where: string): Promise<string[]> {
   let hex = 0;
   const store = new Store(`${where}/data/portal.db`, { clock: () => NOW, tokenHex: (n) => (++hex).toString(16).padStart(n * 2, "0") });

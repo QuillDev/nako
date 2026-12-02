@@ -1,7 +1,9 @@
+// From portal/server: PARITY_RECORD=1 bun test routes/parity/changes.test.ts
+// PARITY_NO_PYTHON=1 uses the recorded answers without starting Python.
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { LinkConnectionError } from "../../../../agent/src/transports/portal-peer.ts";
 import type { Hub as HubApi } from "../../hub/api.ts";
 import { Hub } from "../../hub/hub.ts";
@@ -11,9 +13,10 @@ import { pyJson, pyParse } from "../../store/python.ts";
 import { Store } from "../../store/store.ts";
 import { changesRoutes } from "../changes.ts";
 import { changesCases, post, type ChangesCase } from "./changes_cases.ts";
+import { routeParity } from "./recorded.ts";
 
 const here = import.meta.dir;
-const python = process.env.NAKO_PARITY_PYTHON ?? resolve(here, "../../../.venv/bin/python");
+const parity = routeParity("changes", "hub");
 const origin = portalOrigin("https://portal.example.test");
 
 async function runCase(c: ChangesCase, root: string, index: number) {
@@ -56,16 +59,20 @@ async function runCase(c: ChangesCase, root: string, index: number) {
 test("settings changes match Python's HTTP answers, agent calls and frames on both tabs", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-changes-parity-"));
   try {
-    const file = join(root, "cases.json");
-    writeFileSync(file, JSON.stringify(changesCases));
-    const run = Bun.spawnSync([python, "-I", join(here, "changes_driver.py"), file], { stdout: "pipe", stderr: "pipe" });
-    if (run.exitCode !== 0) throw new Error(`changes_driver.py failed:\n${run.stderr.toString()}`);
-    const expected = run.stdout.toString().trimEnd().split("\n");
+    const expected = await parity.answers(() => {
+      const file = join(root, "cases.json");
+      writeFileSync(file, JSON.stringify(changesCases));
+      const run = Bun.spawnSync([parity.python, "-I", join(here, "changes_driver.py"), file], { stdout: "pipe", stderr: "pipe" });
+      if (run.exitCode !== 0) throw new Error(`changes_driver.py failed:\n${run.stderr.toString()}`);
+      for (const c of changesCases) {
+        for (const { sensitive } of c.requests) if (sensitive) expect(run.stderr.toString().includes(sensitive)).toBe(false);
+      }
+      return run.stdout.toString().trimEnd().split("\n");
+    });
     expect(expected.length).toBe(changesCases.length);
     for (const [i, c] of changesCases.entries()) {
       const actual = await runCase(c, root, i);
       expect(pyJson(actual), c.name).toBe(expected[i]!);
-      for (const { sensitive } of c.requests) if (sensitive) expect(run.stderr.toString().includes(sensitive)).toBe(false);
     }
     console.log(`settings changes parity: ${changesCases.length} scenarios, ${changesCases.reduce((n, c) => n + c.requests.length, 0)} requests`);
   } finally {

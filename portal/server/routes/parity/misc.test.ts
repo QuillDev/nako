@@ -1,7 +1,9 @@
+// From portal/server: PARITY_RECORD=1 bun test routes/parity/misc.test.ts
+// PARITY_NO_PYTHON=1 uses the recorded answers without starting Python.
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { gunzipSync, inflateSync } from "node:zlib";
 import type { AgentCall, Hub as HubApi } from "../../hub/api.ts";
 import { Hub } from "../../hub/hub.ts";
@@ -15,9 +17,10 @@ import { Voice } from "../../voice/voice.ts";
 import { groupHandlers } from "../groups.ts";
 import { miscRoutes } from "../misc.ts";
 import { miscCases, session } from "./misc_cases.ts";
+import { routeParity } from "./recorded.ts";
 
 const here = import.meta.dir;
-const python = process.env.NAKO_PARITY_PYTHON ?? resolve(here, "../../../.venv/bin/python");
+const parity = routeParity("misc", "hub", "machine_load", "prs", "voice");
 const origin = portalOrigin("https://portal.example.test");
 const voice = { active: "example", providers: [{ id: "example", kind: "elevenlabs", secret: "EXAMPLE_VOICE_KEY", model: "example-model", voice: "example-voice", voice_name: "Example" }], speed: 1.0 };
 const proc = { stat: "cpu  100 0 40 900 0 0 0 0\n", meminfo: "MemTotal: 4000 kB\nMemAvailable: 1000 kB\n" };
@@ -123,44 +126,56 @@ function ordered(calls: unknown[][]) {
   return calls;
 }
 
+// Same HTTP coding and exact decoded JSON. The compressors can produce different wire bytes;
+// each declared length must still match its own payload before we compare the decoded bytes.
+function normalizeEncoding(reply: unknown[], coding: unknown, method: string) {
+  if (coding !== "gzip" && coding !== "deflate") return;
+  expect(Number(reply[3])).toBeGreaterThan(0);
+  if (method !== "HEAD") {
+    const encoded = Buffer.from(String(reply[4]), "hex");
+    expect(encoded.length).toBe(Number(reply[3]));
+    reply[4] = (coding === "gzip" ? gunzipSync : inflateSync)(encoded).toString("hex");
+  }
+  reply[3] = null;
+}
+
 test("misc routes match Python's replies, agent calls, broadcasts and saved settings", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-misc-parity-"));
   const { server, calls } = fakeVoice();
   try {
     const base = server.url.origin;
-    const file = join(root, "cases.json");
-    writeFileSync(file, JSON.stringify({ cases: miscCases, base, voice, proc }));
-    // Async so the fake provider in this same process can answer the Python requests.
-    const run = Bun.spawn([python, "-I", join(here, "misc_driver.py"), file, root], { stdout: "pipe", stderr: "pipe", env: { ...process.env, TMPDIR: root } });
-    const [stdout, stderr, exit] = await Promise.all([new Response(run.stdout).text(), new Response(run.stderr).text(), run.exited]);
-    if (exit !== 0) throw new Error(`misc_driver.py failed:\n${stderr}`);
-    const expected = stdout.trimEnd().split("\n").map(line => JSON.parse(line) as unknown[][]);
-    const voiceRequests = calls.splice(0);
+    const expected = await parity.answers(async () => {
+      const file = join(root, "cases.json");
+      writeFileSync(file, JSON.stringify({ cases: miscCases, base, voice, proc }));
+      // Async so the fake provider in this same process can answer the Python requests.
+      const run = Bun.spawn([parity.python, "-I", join(here, "misc_driver.py"), file, root], { stdout: "pipe", stderr: "pipe", env: { ...process.env, TMPDIR: root } });
+      const [stdout, stderr, exit] = await Promise.all([new Response(run.stdout).text(), new Response(run.stderr).text(), run.exited]);
+      if (exit !== 0) throw new Error(`misc_driver.py failed:\n${stderr}`);
+      const rows = stdout.trimEnd().split("\n").map(line => JSON.parse(line) as unknown[][]);
+      const voiceRequests = calls.splice(0);
+      expect(rows.length).toBe(miscCases.length);
+      return rows.map((responses, i) => {
+        for (const [j, reply] of responses.entries()) {
+          reply[5] = ordered(reply[5] as unknown[][]);
+          normalizeEncoding(reply, reply[2], miscCases[i]!.requests[j]!.method);
+        }
+        // Provider calls are compared in order across the whole run, not per request.
+        return i === rows.length - 1 ? { responses, voiceRequests } : { responses };
+      });
+    });
     expect(expected.length).toBe(miscCases.length);
     for (const [i, c] of miscCases.entries()) {
       const actual = await runCase(c, join(root, `bun-${i}`), base);
+      expect(actual.length, c.name).toBe(expected[i]!.responses.length);
       for (const [j, result] of actual.entries()) {
-        const want = expected[i]![j]!;
+        const want = expected[i]!.responses[j]!;
         result[5] = ordered(JSON.parse(pyJson(result[5])) as unknown[][]);
-        want[5] = ordered(want[5] as unknown[][]);
         result[8] = JSON.parse(pyJson(result[8]));
-        // Same HTTP coding and exact decoded JSON. zlib and Bun's compressor can produce
-        // different wire bytes; each declared length must still match its own payload.
-        if (want[2] === "gzip" || want[2] === "deflate") {
-          const decode = want[2] === "gzip" ? gunzipSync : inflateSync;
-          for (const reply of [want, result]) {
-            expect(Number(reply[3])).toBeGreaterThan(0);
-            if (c.requests[j]!.method !== "HEAD") {
-              const encoded = Buffer.from(String(reply[4]), "hex");
-              expect(encoded.length).toBe(Number(reply[3]));
-              reply[4] = decode(encoded).toString("hex");
-            }
-            reply[3] = null;
-          }
-        }
+        normalizeEncoding(result, want[2], c.requests[j]!.method);
         expect(result, `${c.name}: ${c.requests[j]!.method} ${c.requests[j]!.path}`).toEqual(want);
       }
     }
+    const voiceRequests = expected.at(-1)!.voiceRequests!;
     expect(calls).toEqual(voiceRequests);
     expect(voiceRequests.some(call => call[0] === "POST")).toBe(true);
     console.log(`misc parity: ${miscCases.length} cases, ${miscCases.flatMap(c => c.requests).length} responses, ${voiceRequests.length} provider requests`);

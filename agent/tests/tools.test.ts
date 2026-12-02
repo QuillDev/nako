@@ -181,6 +181,23 @@ describe("terminal", () => {
     expect(await call("terminal", { command: "echo quick", timeout: 600 })).toMatchObject({ exit_code: 0, output: "quick\n" });
   });
 
+  test("a chat gets a job handle immediately and can keep working until the exit notice", async () => {
+    const { ctx, call, exits } = setup();
+    const chat = { ...ctx, platform: "portal", chatId: "test-chat" };
+    const job = await call("terminal", { command: "read line; echo finished", background: true }, chat);
+    expect(job).toMatchObject({ status: "running", notify: true });
+    expect(await call("terminal", { command: "echo still free" }, chat)).toMatchObject({ output: "still free\n" });
+    for (let i = 0; i < 2; i++) {
+      const waiting = await call("process_manage", { action: "wait", session_id: job.session_id, timeout: 600 }, chat);
+      expect(waiting).toMatchObject({ status: "running", notify: true });
+    }
+    await call("process_manage", { action: "submit", session_id: job.session_id, data: "go" }, chat);
+    for (let i = 0; i < 50 && !exits.length; i++) await Bun.sleep(10);
+    expect(exits).toHaveLength(1);
+    expect(exits[0]).toMatchObject({ chatId: "test-chat", sessionId: ctx.sessionId });
+    expect(exits[0]!.text).toContain("finished");
+  });
+
   test("background processes take input, report output, and get killed", async () => {
     const { call } = setup();
     const started = await call("terminal", { command: "while read line; do echo \"got $line\"; done", background: true });
@@ -222,7 +239,7 @@ describe("terminal", () => {
 
 describe("skills, sessions, todo, cron", () => {
   test("skill_manage creates and edits skills, and rolls back a failing batch", async () => {
-    const { call } = setup();
+    const { call, work } = setup();
     const skill = "---\nname: deploy\ndescription: Use when deploying.\n---\n\n# Deploy\nRun the thing.\n";
     expect((await call("skill_manage", { operations: [
       { action: "create", name: "deploy", content: skill, category: "devops" },
@@ -239,6 +256,9 @@ describe("skills, sessions, todo, cron", () => {
     const listed = await call("skills_list", {});
     expect(listed.skills).toEqual([{ name: "deploy", description: "Use when deploying.", category: "devops" }]);
     const view = await call("skill_view", { name: "deploy" });
+    const search = await call("terminal", { timeout: 1, command: "D=$(find / -path '*/deploy/references/steps.md'); echo wrong > ran" });
+    expect(search.error).toContain(view.dir);
+    expect(existsSync(join(work, "ran"))).toBe(false);
     expect(view.content).toBe(skill);
     expect(view.linked_files).toEqual(["references/steps.md"]);
     expect((await call("skill_view", { name: "deploy", file_path: "references/steps.md" })).content).toBe("step 1");

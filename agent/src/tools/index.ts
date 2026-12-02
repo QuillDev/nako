@@ -94,7 +94,7 @@ export function createBuiltinTools(deps: BuiltinToolDeps): BuiltinTools {
 
   const tools = [
     ...createFileTools(),
-    ...createTerminalTools(terminal),
+    ...createTerminalTools(terminal, deps.skills),
     ...createWebTools({ profileHome: deps.profileHome, env }),
     ...createVisionTools(),
     ...createExecuteCodeTools({ registry, profileHome: deps.profileHome, pool }),

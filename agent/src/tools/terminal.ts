@@ -4,6 +4,9 @@ import type { Subprocess } from "bun";
 import { z } from "zod";
 import type { ToolContext } from "../providers/types.ts";
 import type { SecretsVault } from "../vault/vault.ts";
+import type { SkillsStore } from "../skills/store.ts";
+import { searchedSkill } from "./skill-search.ts";
+import { standaloneWatch, waitingOn } from "./waiting.ts";
 import { defineTool, type RegisteredTool } from "./registry.ts";
 import { bashPath, expandPath, headTail, scratchDir, spill, which } from "./shared.ts";
 
@@ -28,6 +31,7 @@ type BackgroundProcess = {
   exitCode: number | null;
   done: Promise<void>;
   killed?: boolean;
+  noticeArmed?: boolean;
 };
 
 /** A background process started with notify=true ended on its own; `text` is what its chat should be told. */
@@ -195,8 +199,30 @@ export class TerminalManager {
       })();
     }
     this.#procs.set(id, entry);
-    if (options.notify) void entry.done.then(() => this.#notify(entry, ctx));
+    if (options.notify) this.armNotice(entry, ctx);
     return entry;
+  }
+
+  canResume(ctx: ToolContext): boolean {
+    return Boolean(this.#onExit && ctx.chatId && ["portal", "slack", "discord"].includes(ctx.platform ?? ""));
+  }
+
+  private armNotice(entry: BackgroundProcess, ctx: ToolContext): void {
+    if (entry.noticeArmed) return;
+    entry.noticeArmed = true;
+    void entry.done.then(() => this.#notify(entry, ctx));
+  }
+
+  async wait(entry: BackgroundProcess, ctx: ToolContext, timeout: number) {
+    if (this.canResume(ctx)) {
+      if (entry.sessionId !== ctx.sessionId) return { error: "This job belongs to another chat." };
+      return { ...describe(entry), output: this.takeNew(entry), notify: Boolean(entry.noticeArmed),
+        ...(entry.exitCode === null ? { note: "Still running. Report its status now instead of waiting." } : { timed_out: false }) };
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([entry.done, new Promise((r) => (timer = setTimeout(r, Math.min(timeout, FOREGROUND_LIMIT_S) * 1000)))]);
+    clearTimeout(timer);
+    return { ...describe(entry), output: this.takeNew(entry), timed_out: entry.exitCode === null };
   }
 
   /** Tells the chat a process it asked to hear about has ended. One it killed itself is not news. */
@@ -206,7 +232,7 @@ export class TerminalManager {
     const seconds = Math.round((Date.now() - entry.startedAt) / 1000);
     const text = [
       `[Background process ${entry.id} exited with code ${entry.exitCode} after ${seconds}s. This is not a message from the user.`,
-      `Command: ${entry.command.slice(0, 300)}`,
+      `Command: ${this.redact(entry.command).slice(0, 300)}`,
       output ? `Last output:\n${output}` : "It printed nothing new.",
     ].join("\n") + "]";
     this.#onExit({ sessionId: entry.sessionId, processId: entry.id, profile: ctx.profileName, platform: ctx.platform, chatId: ctx.chatId, text });
@@ -284,23 +310,33 @@ function describe(entry: BackgroundProcess): Record<string, unknown> {
   };
 }
 
-export function createTerminalTools(manager: TerminalManager): RegisteredTool[] {
+export function createTerminalTools(manager: TerminalManager, skills?: SkillsStore): RegisteredTool[] {
   const terminal = defineTool({
     name: "terminal",
     description:
-      "Run a shell command. The working directory and exported variables persist between calls in this session. Foreground output over 50K chars is head+tail truncated with the full text saved to a file. background=true starts a tracked process and returns its session_id for process_manage; add notify=true to be told in this chat when it exits. A timeout over 600 runs the command in the background with notify. Never sleep or poll in the foreground for something slow (CI, a review, a deploy, a long job): run the waiting command itself with background=true and notify=true, then end the turn.",
+      "Run a shell command. The working directory and exported variables persist between calls in this session. Foreground output over 50K chars is head+tail truncated with the full text saved to a file. background=true starts a tracked job immediately. Tell the user it started and end the turn. Chats get one exit notice by default; notify=false opts out. Standalone CI watches run in the background in chats. A timeout over 600 runs the command in the background with notify. Never sleep or poll in the foreground for something slow (CI, a review, a deploy, a long job): run the waiting command itself with background=true and notify=true, then end the turn.",
     parameters: z.object({
       command: z.string().min(1),
       background: z.boolean().default(false),
-      notify: z.boolean().default(false),
+      notify: z.boolean().optional(),
       timeout: z.number().int().min(1).default(180),
       workdir: z.string().optional(),
       pty: z.boolean().default(false),
     }),
     execute: async ({ command, background, notify, timeout, workdir, pty }, ctx) => {
-      if (background) {
-        const entry = manager.startBackground(ctx, command, { workdir, pty, notify });
-        return describe(entry);
+      const skillName = searchedSkill(command);
+      const skill = skillName && skills?.find(skillName);
+      if (skill) return { error: `Search not started. ${skillName} is in ${skill.dir}. Use that folder or skill_view instead of scanning the disk.` };
+      const chat = manager.canResume(ctx);
+      const polling = /^(while|until|for)\s/.test(command.trim()) &&
+        ["poll: ci or review", "poll: process", "poll: systemd unit"].includes(waitingOn("terminal", { command }) ?? "");
+      if (!background && chat && polling && timeout > 30) {
+        return { error: "Polling loop not started. Run it with background=true, tell the user it started, and end the turn." };
+      }
+      if (background || (chat && standaloneWatch(command))) {
+        const tellChat = notify ?? chat;
+        const entry = manager.startBackground(ctx, command, { workdir, pty, notify: tellChat });
+        return { ...describe(entry), notify: tellChat, note: tellChat ? "Job started. Tell the user now; this chat will hear when it exits." : "Job started. Tell the user now; exit notifications are off." };
       }
       if (timeout > FOREGROUND_LIMIT_S) {
         const entry = manager.startBackground(ctx, command, { workdir, pty, notify: true });
@@ -313,14 +349,14 @@ export function createTerminalTools(manager: TerminalManager): RegisteredTool[] 
   const processManage = defineTool({
     name: "process_manage",
     description:
-      "Manage background processes started with terminal(background=true): list, poll (new output), wait (until exit or timeout; for a long job prefer notify=true on the terminal call and end the turn), write (raw stdin), submit (stdin plus newline), kill.",
+      "Manage background processes started with terminal(background=true): list, poll (new output), wait (in chats, returns current status immediately; elsewhere waits until exit or timeout), write (raw stdin), submit (stdin plus newline), kill.",
     parameters: z.object({
       action: z.enum(["list", "poll", "wait", "write", "submit", "kill"]),
       session_id: z.string().optional(),
       data: z.string().optional(),
       timeout: z.number().min(0).default(30),
     }),
-    execute: async ({ action, session_id, data, timeout }) => {
+    execute: async ({ action, session_id, data, timeout }, ctx) => {
       if (action === "list") return { processes: manager.list().map(describe) };
       if (!session_id) return { error: `${action} needs session_id` };
       const entry = manager.get(session_id);
@@ -328,12 +364,8 @@ export function createTerminalTools(manager: TerminalManager): RegisteredTool[] 
       switch (action) {
         case "poll":
           return { ...describe(entry), output: manager.takeNew(entry) };
-        case "wait": {
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          await Promise.race([entry.done, new Promise((r) => (timer = setTimeout(r, Math.min(timeout, FOREGROUND_LIMIT_S) * 1000)))]);
-          clearTimeout(timer);
-          return { ...describe(entry), output: manager.takeNew(entry), timed_out: entry.exitCode === null };
-        }
+        case "wait":
+          return manager.wait(entry, ctx, timeout);
         case "write":
         case "submit": {
           if (data === undefined) return { error: `${action} needs data` };

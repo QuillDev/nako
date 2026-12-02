@@ -559,6 +559,13 @@ async def login_edges(h: Harness):
         "same host with a bad port": "https://portal.example.test:abc",
         "Origin null": "null",
         "bracketed host": "https://[::1]",
+        "IPv4 in brackets": "https://[192.0.2.1]",
+        "bracketed host that isn't an address": "https://[zz]",
+        "text before the bracket": "https://x[::1]",
+        "unclosed bracket": "https://[::1",
+        "IPvFuture host": "https://[v1.x]",
+        "bad IPvFuture host": "https://[vz]",
+        "port out of range": "https://portal.example.test:70000",
     }
     for name, origin in origins.items():
         await h.same(f"403 POST /api/login/options with {name}", "POST", "/api/login/options", headers=h.headers(cookie=False, origin=origin))

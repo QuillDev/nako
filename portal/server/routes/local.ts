@@ -1,6 +1,6 @@
 /**
  * The loopback API (local_api.py): starts and steers chats for scripts on this machine (an agent
- * handing work to a new thread, `nako-spawn`), and carries the agent's group and PR tools. Served
+ * handing work to a new thread with `spawn_thread`), and carries the agent's group and PR tools. Served
  * on its own loopback port, never through the public origin; every call carries the token from a
  * 0600 file only this account can read. The agent parses these answers, so they match Python's
  * byte for byte. `/gateway` (the agent's link) is passed in by whoever owns it.

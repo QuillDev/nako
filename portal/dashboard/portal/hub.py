@@ -133,11 +133,6 @@ class Hub:
         self.hermes_build = None
         # Whether a finished turn gets Nako's sign-off line (Settings; the server keeps it).
         self.sign_off_on = True
-        # Callables that see every frame this hub sends its app, chat events included; a machine
-        # in a mesh passes them up to its hub this way (`mesh.Node`).
-        self.taps = set()
-        # (status, unread) for chats on other machines, which a mesh hub reports too (`mesh.Mesh`).
-        self.elsewhere = lambda: ()
         # The last sticker frame sent, so one goes out only when what she shows changes.
         self.shown_sticker = None
         # Cached provider/model lists from the gateway, cleared when providers, profile or gateway change.
@@ -236,15 +231,7 @@ class Hub:
 
         await asyncio.gather(*(send(client) for client in targets))
 
-    def _tap(self, frame):
-        for tap in list(self.taps):
-            try:
-                tap(frame)
-            except Exception:
-                log.debug("portal: a tap failed", exc_info=True)
-
     async def broadcast(self, message):
-        self._tap(message)
         await self._send(self.clients, message)
         if message.get("kind") == "status":
             sticker = self.sticker()
@@ -256,14 +243,12 @@ class Hub:
         """What the floating Nako shows on every app: her mood and the counts under her (chats
         working, and chats that finished a turn you haven't opened since)."""
         chats = [(status, session in self.unread) for session, status in self.status.items()]
-        chats += list(self.elsewhere())
         statuses = [status for status, _ in chats]
         mood = "needs-you" if NEEDS_YOU in statuses else "working" if WORKING in statuses else "idle"
         return {"kind": "sticker", "mood": mood, "working": statuses.count(WORKING), "finished": sum(1 for _, unread in chats if unread)}
 
     async def _publish(self, session, message):
         frame = {"session": session, **message}
-        self._tap(frame)
         await self._send(self.subscribers.get(session, ()), frame)
 
     async def _event(self, session, kind, payload=None):

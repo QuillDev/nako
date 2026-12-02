@@ -1,8 +1,8 @@
 """Looking after this machine's Hermes from its portal server: its version, restarting its gateway,
-updating it, and bringing the gateway back when it goes away and stays away.
+and updating it.
 
 The server outlives the gateway, so it's the one part of a machine that can still act when the
-gateway is down. Another machine (the mesh hub) reaches these through the machine's mesh link.
+gateway is down.
 Restarts and updates run as a detached job (`machine_job.py`), so they finish even if the gateway
 they stop, or a server replaced by an updated plugin, goes away under them.
 """
@@ -28,14 +28,7 @@ JOB_SCRIPT = Path(__file__).resolve().parent / "machine_job.py"
 KINDS = ("restart", "start", "update")
 # A job that never wrote a result this long after it started is taken as dead.
 JOB_STALE = 45 * 60
-# How long the gateway may stay away before the watchdog starts it, and how often it may.
-GRACE = 90
-COOLDOWN = 10 * 60
-# The agent's own marker while its update runs (the update stops and restarts gateways itself).
-# It is named after the agent, as is the Windows scheduled task below.
-UPDATE_MARKER = ".{agent}-update-in-progress"
 UPSTREAM = "hermes"
-UPDATE_MARKER_TTL = 40 * 60
 
 
 def _task_name(home, agent=UPSTREAM):
@@ -56,7 +49,7 @@ class MachineOps:
     `hermes` is the command that runs the agent here (argv), or None when it wasn't found.
     `agent` is what that agent calls itself."""
 
-    def __init__(self, data, home, hermes, hub, *, agent=UPSTREAM, python=None, platform=None, watchdog=False, grace=GRACE, cooldown=COOLDOWN, clock=time.time):
+    def __init__(self, data, home, hermes, hub, *, agent=UPSTREAM, python=None, platform=None, clock=time.time):
         self.data = Path(data)
         self.home = Path(home)
         self.hermes = list(hermes) if hermes else None
@@ -64,16 +57,9 @@ class MachineOps:
         self.hub = hub
         self.python = python or sys.executable
         self.platform = platform or _platform()
-        self.watchdog = watchdog
-        self.grace = grace
-        self.cooldown = cooldown
         self.clock = clock
         self.info = None
-        self.revived_at = None
-        # Called with this machine's Hermes info whenever it's read again (the node tells the hub).
-        self.on_info = None
         self._waiting = None
-        self._watching = None
 
     # Version
 
@@ -83,8 +69,6 @@ class MachineOps:
         info = await asyncio.to_thread(hermes_version, self.hermes)
         if info is not None:
             self.info = info
-            if self.on_info is not None:
-                self.on_info(info)
         return self.info
 
     # Jobs
@@ -174,44 +158,6 @@ class MachineOps:
     # The gateway
 
     def gateway_changed(self, connected):
-        """The gateway connected (read the version it brought) or went away (start watching)."""
-        loop = asyncio.get_running_loop()
+        """The gateway connected: read the version it brought."""
         if connected:
-            if self._watching is not None:
-                self._watching.cancel()
-                self._watching = None
-            loop.create_task(self.refresh())
-            return
-        if self.watchdog and (self._watching is None or self._watching.done()):
-            self._watching = loop.create_task(self._watch())
-
-    def _updating(self):
-        """Hermes's own `hermes update` is running (it restarts the gateway itself when done)."""
-        for root in (self.home, self.home.parent.parent):
-            marker = root / UPDATE_MARKER.format(agent=self.agent)
-            try:
-                if self.clock() - marker.stat().st_mtime < UPDATE_MARKER_TTL:
-                    return True
-            except OSError:
-                continue
-        return False
-
-    async def _watch(self):
-        """Bring a gateway back that went away and stayed away."""
-        try:
-            while not self.hub.connected:
-                await asyncio.sleep(self.grace)
-                if self.hub.connected:
-                    return
-                if self.running() or self._updating():
-                    continue
-                if self.revived_at is not None and self.clock() - self.revived_at < self.cooldown:
-                    continue
-                self.revived_at = self.clock()
-                log.warning("portal: the gateway has been away for %ss; starting it", self.grace)
-                try:
-                    await self.start("start")
-                except ValueError as error:
-                    log.warning("portal: couldn't start the gateway: %s", error)
-        except asyncio.CancelledError:
-            pass
+            asyncio.get_running_loop().create_task(self.refresh())

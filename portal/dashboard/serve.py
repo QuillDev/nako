@@ -25,7 +25,6 @@ from portal.hub import Hub
 from portal.link import GatewayLink
 from portal.machine_load import MachineLoad
 from portal.machine_ops import MachineOps
-from portal.mesh import Mesh, Node
 from portal.offline import Offline
 from portal.prs import PRService
 from portal.release_update import ReleaseUpdate
@@ -95,10 +94,8 @@ async def main(config_path):
         # What the agent calls itself: it names its home variable, update marker and service after that.
         agent = config.get("agent")
         link.offline = Offline(active_home, agent=agent)
-        mesh = config.get("mesh") or {}
         # This machine's Hermes, looked after from here: its version, gateway restarts, updates.
-        # A machine in someone's mesh also brings its gateway back when it goes away and stays away.
-        ops = MachineOps(data, home, config.get("hermes"), hub, agent=agent, watchdog=bool(mesh.get("hub")) and mesh.get("watchdog", True) is not False)
+        ops = MachineOps(data, home, config.get("hermes"), hub, agent=agent)
         portal = Portal(
             hub,
             store,
@@ -136,18 +133,6 @@ async def main(config_path):
         tasks = [loop.create_task(ops.refresh())]
         if portal.prs is not None:
             tasks.append(loop.create_task(portal.prs.run(lambda: bool(hub.clients))))
-        if mesh.get("address"):
-            # This portal is a hub: machines dial in on its own address (the public app serves
-            # /mesh), and on `listen` too when one is set.
-            portal.mesh = Mesh(data, hub, name=mesh.get("name") or "hub", address=mesh["address"], plugin=mesh.get("plugin"), skills_dir=mesh.get("skills_dir"), skills_exclude=mesh.get("skills_exclude") or (), store=store, ops=ops)
-            if mesh.get("listen"):
-                host, _, at = str(mesh["listen"]).rpartition(":")
-                sites.append((portal.mesh.app(), host or "127.0.0.1", int(at)))
-        elif mesh.get("hub"):
-            # This portal is a machine in someone's mesh: dial its hub.
-            node = Node(mesh["hub"], mesh["name"], mesh["token"], hub, skills_into=mesh.get("skills_into"), ops=ops)
-            portal.node = node
-            tasks.append(loop.create_task(node.run(http)))
         runners = []
         for app, host, at in sites:
             runner = web.AppRunner(app, access_log=None)

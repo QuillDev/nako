@@ -1,18 +1,12 @@
 """Regressions for backend revocation, replay and event-loop responsiveness."""
 import asyncio
-import base64
-import hashlib
-import json
 import sqlite3
-import threading
-from pathlib import Path
 
 import aiohttp
 import pytest
 from conftest import ORIGIN, next_message, until
 from portal import hub as hub_module
 from portal.hub import Hub
-from portal.mesh import MIRROR_STATE, mirror_skills, read_skill_files, skill_manifest
 from portal.offline import Offline
 from portal.store import LOGIN_RENEW_INTERVAL, LOGIN_TTL, Store
 
@@ -153,72 +147,6 @@ async def test_offline_http_read_reaches_disk_and_clears_live_progress(world, tm
     assert body['gateway'] is False and body['running'] is False
     assert body['messages'][0]['text'] == 'Available offline'
     assert world.hub.progress == {}
-
-
-async def test_skill_bytes_must_match_manifest_and_retry_next_sync(tmp_path):
-    target = tmp_path / 'mirror'
-    expected = b'correct skill'
-    manifest = {'one/SKILL.md': hashlib.sha256(expected).hexdigest()}
-
-    async def wrong(paths):
-        return {paths[0]: base64.b64encode(b'changed in transit').decode()}
-
-    assert await mirror_skills(target, manifest, wrong) == 0
-    assert not (target / 'one/SKILL.md').exists()
-    assert json.loads((target / MIRROR_STATE).read_text()) == {}
-
-    async def correct(paths):
-        return {paths[0]: base64.b64encode(expected).decode()}
-
-    assert await mirror_skills(target, manifest, correct) == 1
-    assert (target / 'one/SKILL.md').read_bytes() == expected
-    assert json.loads((target / MIRROR_STATE).read_text()) == manifest
-    assert await mirror_skills(target, manifest, wrong) == 0
-
-
-def test_skill_scan_prunes_excluded_and_symlinked_trees_and_fetches_only_wanted(tmp_path, monkeypatch):
-    for name in ('skill/SKILL.md', 'skill/data.txt', 'category/DESCRIPTION.md', 'excluded/SKILL.md', '.hidden/SKILL.md', 'node_modules/SKILL.md', 'not-a-skill.txt'):
-        path = tmp_path / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(name)
-    (tmp_path / 'link').symlink_to(tmp_path / 'skill', target_is_directory=True)
-    manifest = skill_manifest(tmp_path, ['excluded'])
-    assert set(manifest) == {'skill/SKILL.md', 'skill/data.txt', 'category/DESCRIPTION.md'}
-    # Downloading one file must not open/hash unrelated files, even a huge skill tree.
-    original = Path.read_bytes
-
-    def read(path):
-        if path.name != 'data.txt':
-            raise AssertionError('unrelated file read')
-        return original(path)
-
-    monkeypatch.setattr(Path, 'read_bytes', read)
-    got = read_skill_files(tmp_path, ['skill/data.txt', '../escape', 'excluded/SKILL.md', 'link/SKILL.md'], ['excluded'])
-    assert got == {'skill/data.txt': base64.b64encode(b'skill/data.txt').decode()}
-
-
-async def test_skill_disk_writes_do_not_block_the_event_loop(tmp_path, monkeypatch):
-    writing, release = threading.Event(), threading.Event()
-    original = Path.write_bytes
-
-    def slow_write(path, data):
-        writing.set()
-        assert release.wait(2)
-        return original(path, data)
-
-    monkeypatch.setattr(Path, 'write_bytes', slow_write)
-    data = b'skill'
-
-    async def fetch(paths):
-        return {paths[0]: base64.b64encode(data).decode()}
-
-    task = asyncio.create_task(mirror_skills(tmp_path, {'a/SKILL.md': hashlib.sha256(data).hexdigest()}, fetch))
-    try:
-        await until(writing.is_set)
-        assert not task.done()
-    finally:
-        release.set()
-    assert await task == 1
 
 
 async def test_logout_also_closes_a_socket_dropped_by_the_hub(world):

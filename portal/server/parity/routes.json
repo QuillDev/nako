@@ -1061,14 +1061,14 @@
   "method": "HEAD",
   "path": "/android/nako.apk",
   "pattern": "/android/nako\\.apk",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/android/nako.apk",
   "pattern": "/android/nako\\.apk",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
@@ -1124,14 +1124,14 @@
   "method": "HEAD",
   "path": "/desktop/{file}",
   "pattern": "/desktop/(?<file>[^{}/]+)",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/desktop/{file}",
   "pattern": "/desktop/(?<file>[^{}/]+)",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
@@ -1152,14 +1152,14 @@
   "method": "HEAD",
   "path": "/{path}",
   "pattern": "/(?<path>.*)",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/{path}",
   "pattern": "/(?<path>.*)",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "local",

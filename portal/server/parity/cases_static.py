@@ -13,7 +13,7 @@ import os
 import shutil
 
 import aiohttp
-from harness import ORIGIN, compare_http
+from harness import KNOWN_DIFFERENCES, ORIGIN, compare_http
 from yarl import URL
 
 BIG = 3 * 1024 * 1024 + 7
@@ -131,7 +131,13 @@ class Static:
     async def same(self, name, path, *, method="GET", cookie=False, origin=None, extra=None):
         headers = self.h.headers(cookie=cookie, origin=origin, extra=extra)
         answers = [await self.raw(side, method, path, headers) for side in (self.h.a, self.h.b)]
-        self.h.result(f"{method} {name}", compare_http(*answers, native=self.h.native(method, path.split("?")[0])))
+        case = f"{method} {name}"
+        self.h.result(case, compare_http(*answers, native=self.h.native(method, path.split("?")[0]), method=method))
+        if case in KNOWN_DIFFERENCES:
+            # A known difference is only allowed while both answers stay inside the web root.
+            inside = {path.read_bytes() for path in STATIC["web"].rglob("*") if path.is_file() and os.access(path, os.R_OK)}
+            outside = [side for side, (_, _, body) in zip(("python", "front"), answers, strict=True) if body and body not in inside and body != b"404: Not Found"]
+            self.h.result(f"{case}: both answers from inside the web root", [f"{side} served a file from outside the web root" for side in outside])
         return answers
 
     async def both(self, name, path, **options):

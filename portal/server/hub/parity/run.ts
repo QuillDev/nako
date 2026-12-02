@@ -1,6 +1,7 @@
 /** Runs hub scenarios through the port the way driver.py runs them through Python's Hub. */
 import { pyJson } from "../../store/python.ts";
-import type { ChatStatus, Frame, HubClient } from "../api.ts";
+import { PyValueError } from "../../pyjson.ts";
+import type { ChatStatus, Frame, HubClient, HubRequest, LiveMessage, LiveTool, QueuedMessage } from "../api.ts";
 import { Hub } from "../hub.ts";
 
 export type Step =
@@ -9,8 +10,13 @@ export type Step =
   | { op: "status"; session: string; status: ChatStatus; archived?: boolean | null }
   | { op: "broadcast"; frame: Frame }
   | { op: "notify"; session: string; title: string; text: string }
-  | { op: "archive"; session: string; archived: boolean };
-export type Scenario = { name: string; send_timeout?: number; archived?: Record<string, boolean>; steps: Step[] };
+  | { op: "archive"; session: string; archived: boolean }
+  | { op: "call"; method: string; args?: unknown[] };
+type Thread = { title?: unknown; messages?: unknown; source?: unknown } | null;
+export type World = { sessions?: unknown[]; archived_sessions?: unknown[]; threads?: Record<string, Thread>; chats?: Record<string, unknown> };
+type Progress = Record<string, { messages: Record<string, LiveMessage>; tools: Record<string, LiveTool> }>;
+export type Seed = { running?: string[]; unread?: string[]; inboxes?: string[] | null; connected?: boolean; titles?: Record<string, unknown>; queued?: Record<string, QueuedMessage[]>; progress?: Progress; requests?: Record<string, HubRequest> };
+export type Scenario = { name: string; send_timeout?: number; archived?: Record<string, boolean>; world?: World; hub?: Seed; statuses?: Record<string, ChatStatus>; steps: Step[] };
 
 class Client implements HubClient {
   constructor(readonly frames: string[], readonly mode: string | undefined) {}
@@ -45,6 +51,8 @@ function state(hub: Hub, names: Map<HubClient, string>) {
     sticker: hub.sticker(),
     status_frames: hub.statusFrames(),
     seen: Object.fromEntries(sessions.map((s) => [s, hub.seen(s)])),
+    titles: hub.titles,
+    inboxes: hub.inboxes === null ? null : [...hub.inboxes].sort(),
   };
 }
 
@@ -52,10 +60,29 @@ export async function runScenario(scenario: Scenario) {
   const calls: unknown[] = [], alerts: unknown[] = [], errors: unknown[] = [], states: unknown[] = [];
   const frames: Record<string, string[]> = {};
   const archived = new Map(Object.entries(scenario.archived ?? {}));
+  const world: World = structuredClone(scenario.world ?? {});
+  const copy = (value: unknown) => (value === undefined ? null : structuredClone(value));
+  const backend: Record<string, (...args: any[]) => unknown> = {
+    is_archived: (session: string) => archived.get(session) ?? false,
+    sessions: () => copy(world.sessions ?? []),
+    archived_sessions: () => copy(world.archived_sessions ?? []),
+    search_sessions: (query: unknown) => [{ id: "found", query }],
+    thread: (session: string) => copy(world.threads?.[session]),
+    chat_of: (session: string) => world.chats?.[session] ?? null,
+    set_archived: () => null,
+    set_title: (session: string, title: unknown) => {
+      const thread = world.threads?.[session];
+      if (thread) thread.title = title;
+      return null;
+    },
+    set_pinned: () => null,
+  };
   const hub = new Hub(async (method, ...args) => {
     calls.push([method, ...args]);
-    return archived.get(args[0] as string) ?? false;
+    return backend[method]!(...args);
   }, { alert: (s, t, x) => alerts.push([s, t, x]), sendTimeout: scenario.send_timeout ?? 0.05, warn: () => {} });
+  seed(hub, scenario);
+  const results: unknown[] = [];
   const clients = new Map<string, Client>(), names = new Map<HubClient, string>();
   for (const step of scenario.steps) {
     try {
@@ -74,12 +101,27 @@ export async function runScenario(scenario: Scenario) {
         case "broadcast": await hub.broadcast(step.frame); break;
         case "notify": hub.notify(step.session, step.title, step.text); break;
         case "archive": archived.set(step.session, step.archived); break;
+        case "call": results.push(await (hub as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>)[step.method]!(...(step.args ?? []))); break;
       }
     } catch (error) {
-      errors.push([step.op, (error as Error).name, (error as Error).message]);
+      errors.push(error instanceof PyValueError ? [step.op, "ValueError", error.message] : [step.op, "crash", ""]);
     }
     await drain(hub);
     states.push(state(hub, names));
   }
-  return pyJson({ frames, calls, alerts, states, errors });
+  return pyJson({ frames, calls, alerts, states, errors, results });
+}
+
+/** The hub's state before the first step, as driver.py sets it on Python's Hub. */
+function seed(hub: Hub, scenario: Scenario) {
+  const given = scenario.hub ?? {};
+  for (const s of given.running ?? []) hub.running.add(s);
+  for (const s of given.unread ?? []) hub.unread.add(s);
+  if (given.inboxes !== undefined) hub.inboxes = given.inboxes === null ? null : new Set(given.inboxes);
+  if (given.connected !== undefined) hub.connected = given.connected;
+  for (const [s, title] of Object.entries(given.titles ?? {})) hub.titles.set(s, title);
+  for (const [s, items] of Object.entries(given.queued ?? {})) hub.queued.set(s, items);
+  for (const [s, p] of Object.entries(given.progress ?? {})) hub.progress.set(s, { messages: new Map(Object.entries(p.messages)), tools: new Map(Object.entries(p.tools)) });
+  for (const [id, request] of Object.entries(given.requests ?? {})) hub.requests.set(id, request);
+  for (const [s, status] of Object.entries(scenario.statuses ?? {})) hub.status.set(s, status);
 }

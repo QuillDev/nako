@@ -82,4 +82,111 @@ export const scenarios: Scenario[] = [
       { op: "broadcast", frame: { kind: "hub.disconnected" } },
     ],
   },
+  {
+    name: "the sessions list, its titles and the Notifications chat",
+    world: {
+      sessions: [
+        { id: "s1", title: "Chat one", preview: "hi", started_at: 1700000001.5, message_count: 3, pinned: 1, chat_id: "c1" },
+        { id: "s2", title: "", preview: "[From another thread, not typed by the user: \"Lead\" (session x1)]\n\nhello", started_at: null, message_count: null, pinned: false, chat_id: "c2" },
+        { id: "s3", title: null, preview: null, chat_id: "inbox" },
+        { id: "s4", title: "Cut off", preview: "[From another thread, not typed by the user: \"Lea", chat_id: "c4" },
+      ],
+      archived_sessions: [{ id: "a1", title: "", preview: "old", started_at: 5 }, { id: "a2" }],
+    },
+    statuses: { s1: "working", s3: "done" },
+    hub: { unread: ["s3"] },
+    steps: [
+      { op: "join", client: "a" },
+      { op: "call", method: "sessions" },
+      { op: "call", method: "archived" },
+      { op: "call", method: "searchSessions", args: [" x "] },
+      { op: "call", method: "searchSessions", args: ["ab"] },
+    ],
+  },
+  {
+    name: "opening chats: transcript, live turn, requests and renames",
+    world: {
+      threads: {
+        s1: {
+          title: "Chat one",
+          source: "portal",
+          messages: [
+            { role: "user", text: "hi", row_id: 1, timestamp: 1700000001 },
+            { role: "assistant", text: "", row_id: 2, timestamp: 1700000002 },
+            { role: "tool", name: "terminal", context: "ls", result: "a b", row_id: 3, timestamp: 1700000003.5 },
+            { role: "assistant", text: "done <signoff>all set</signoff>", row_id: 4, timestamp: 1700000004 },
+            { role: "user", text: "[From another thread, not typed by the user: \"Lead\" (session x1)]\n\nping", row_id: 5, timestamp: "late" },
+          ],
+        },
+        inbox1: {
+          title: "Notifications",
+          messages: [
+            { role: "assistant", text: "a post", row_id: 1, timestamp: 1 },
+            { role: "user", text: "[Cron delivery: Daily]\nreport", row_id: 2, timestamp: 2 },
+            { role: "assistant", text: "another post", row_id: 3, timestamp: 3 },
+          ],
+        },
+        slack1: { title: "", source: "slack", messages: [] },
+        none: null,
+      },
+      chats: { s1: "c1", inbox1: "inbox", slack1: null },
+    },
+    statuses: { s1: "needs you" },
+    hub: {
+      running: ["s1"],
+      titles: { s1: "untitled" },
+      queued: { s1: [{ id: "q1", text: "also this", timestamp: 1700000009.25 }] },
+      progress: { s1: { messages: { "10": { id: "10", text: "working on it", after: 0 }, m2: { id: "m2", text: "more", after: 1 } }, tools: { t1: { id: "t1", name: "terminal", context: "ls", state: "running" } } } },
+      requests: { "req-1": { id: "req-1", method: "approval", params: { choices: ["once", "deny"] }, private: { key: "k" }, session: "s1" }, "req-2": { id: "req-2", method: "notify", params: {}, session: "other" } },
+    },
+    steps: [
+      { op: "join", client: "a" },
+      { op: "call", method: "open", args: ["s1"] },
+      { op: "call", method: "open", args: ["s1", true, false] },
+      { op: "call", method: "open", args: ["inbox1"] },
+      { op: "call", method: "open", args: ["slack1"] },
+      { op: "call", method: "open", args: ["none"] },
+      { op: "call", method: "open", args: ["missing"] },
+    ],
+  },
+  {
+    name: "a listing decides which chat is the Notifications one",
+    world: {
+      sessions: [{ id: "inbox1", title: "Notifications", chat_id: "c9" }, { id: "listed", title: "Listed", chat_id: "inbox" }],
+      threads: {
+        inbox1: { title: "Notifications", messages: [{ role: "assistant", text: "a post", row_id: 1, timestamp: 1 }] },
+        listed: { title: "Listed", messages: [{ role: "assistant", text: "a post", row_id: 1, timestamp: 1 }] },
+      },
+      chats: { inbox1: "inbox", listed: "c8" },
+    },
+    hub: { connected: false },
+    steps: [
+      { op: "call", method: "sessions" },
+      { op: "call", method: "open", args: ["inbox1"] },
+      { op: "call", method: "open", args: ["listed"] },
+    ],
+  },
+  {
+    name: "archive, rename and pin, portal threads only",
+    world: {
+      threads: { s1: { title: "Old", messages: [] }, inbox1: { title: "N", messages: [] } },
+      chats: { s1: "c1", s2: "c2", inbox1: "inbox", slack1: null },
+    },
+    statuses: { s1: "done", s2: "done" },
+    hub: { unread: ["s1", "s2", "s3"] },
+    steps: [
+      { op: "join", client: "a" },
+      { op: "call", method: "archive", args: ["s1"] },
+      { op: "call", method: "archive", args: ["s1", false] },
+      { op: "call", method: "archive", args: ["s3"] },
+      { op: "call", method: "archive", args: ["inbox1"] },
+      { op: "call", method: "archive", args: ["inbox1", false] },
+      { op: "call", method: "archive", args: ["slack1"] },
+      { op: "call", method: "rename", args: ["s1", "New name"] },
+      { op: "call", method: "open", args: ["s1"] },
+      { op: "call", method: "rename", args: ["slack1", "Nope"] },
+      { op: "call", method: "pin", args: ["s2", true] },
+      { op: "call", method: "pin", args: ["slack1", true] },
+    ],
+  },
 ];

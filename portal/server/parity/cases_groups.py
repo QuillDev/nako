@@ -7,6 +7,7 @@ with fixed ids, and the one created through the route is compared with its id ma
 
 from __future__ import annotations
 
+import asyncio
 import re
 import sqlite3
 
@@ -54,6 +55,30 @@ CHAT_ID = re.compile(r"\b[0-9a-f]{16}\b")
 STAMP = re.compile(r"('started_at'|'last_active'): [0-9.e+-]+")
 
 
+def turns_open(frames):
+    """Turns the fake agent started on this link and hasn't finished yet."""
+    calls = [frame[1].get("call") for frame in frames if frame[0] == "sent" and isinstance(frame[1], dict)]
+    return calls.count("turn_started") - calls.count("turn_finished")
+
+
+async def quiet_links(h, mark, idle=1.0, limit=30.0):
+    """Waits until every chat these cases started has finished its turn on both sides and neither
+    agent link has carried a frame for `idle` seconds, so no reply still streaming lands in the next
+    piece's frames."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + limit
+    seen = None
+    since = loop.time()
+    while loop.time() < deadline:
+        now = tuple(len(side.frames) for side in (h.a, h.b))
+        if now != seen:
+            seen, since = now, loop.time()
+        elif loop.time() - since >= idle and all(turns_open(side.frames[mark[side.name]:]) <= 0 for side in (h.a, h.b)):
+            return
+        await asyncio.sleep(0.05)
+    raise TimeoutError("the agent links didn't go quiet")
+
+
 def settle_frames(h, name, mark):
     """Compares the agent link frames these cases caused, then takes them out of the shared log.
 
@@ -80,6 +105,7 @@ async def run(h: Harness):
     try:
         await cases(h)
     finally:
+        await quiet_links(h, mark)
         settle_frames(h, "groups", mark)
 
 

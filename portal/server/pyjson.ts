@@ -38,7 +38,7 @@ function utf8(bytes: Uint8Array) {
   return new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
 }
 
-function decodeCharset(bytes: Uint8Array, charset: string | undefined) {
+export function decodeCharset(bytes: Uint8Array, charset: string | undefined) {
   const name = (charset ?? "utf-8").toLowerCase().replace(/[^a-z0-9.]+/g, "_").replace(/^_+|_+$/g, "");
   if (UTF8_ALIASES.has(name)) return utf8(bytes);
   if (LATIN1_ALIASES.has(name)) return String.fromCharCode(...bytes);

@@ -5,6 +5,7 @@ Forwarded on both sides until the chat core flips.
 
 from __future__ import annotations
 
+import asyncio
 import re
 
 from harness import BIG, CHAT, TOKEN, Harness, compare_http
@@ -20,6 +21,30 @@ def clocked(body):
 CHAT_ID = re.compile(r"\b[0-9a-f]{16}\b")
 # The fake agent stamps a chat spawned during the run with its own clock.
 STAMP = re.compile(r"('started_at'|'last_active'): [0-9.e+-]+")
+
+
+def turns_open(frames):
+    """Turns the fake agent started on this link and hasn't finished yet."""
+    calls = [frame[1].get("call") for frame in frames if frame[0] == "sent" and isinstance(frame[1], dict)]
+    return calls.count("turn_started") - calls.count("turn_finished")
+
+
+async def quiet_links(h, mark, idle=1.0, limit=30.0):
+    """Waits until every chat these cases started has finished its turn on both sides and neither
+    agent link has carried a frame for `idle` seconds, so no reply still streaming lands in the next
+    piece's frames."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + limit
+    seen = None
+    since = loop.time()
+    while loop.time() < deadline:
+        now = tuple(len(side.frames) for side in (h.a, h.b))
+        if now != seen:
+            seen, since = now, loop.time()
+        elif loop.time() - since >= idle and all(turns_open(side.frames[mark[side.name]:]) <= 0 for side in (h.a, h.b)):
+            return
+        await asyncio.sleep(0.05)
+    raise TimeoutError("the agent links didn't go quiet")
 
 
 def settle_frames(h, name, mark):
@@ -48,6 +73,7 @@ async def run(h: Harness):
     try:
         await cases(h)
     finally:
+        await quiet_links(h, mark)
         settle_frames(h, "loopback", mark)
 
 

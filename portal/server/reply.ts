@@ -338,6 +338,29 @@ export function compile(routes: Record<string, Handler>): Compiled[] {
   });
 }
 
+/** aiohttp answers a request that asked to close with `Connection: close`; Bun closes the connection but doesn't say so. */
+export function keepClose(request: Request, response: Response | undefined) {
+  if (response && /(^|,)\s*close\s*(,|$)/i.test(request.headers.get("Connection") ?? "") && !response.headers.has("Connection")) response.headers.set("Connection", "close");
+  return response;
+}
+
+/** aiohttp's Server header, from the Python the portal runs (3.14) and its aiohttp (3.14.5). */
+const AIOHTTP_SERVER = "Python/3.14 aiohttp/3.14.5";
+
+/** aiohttp's own 404, or its 405 with the path's methods in Allow. */
+export function unrouted(table: Compiled[], safePath: string) {
+  const allowed = new Set<string>();
+  for (const route of table) {
+    if (!route.pattern.test(safePath)) continue;
+    allowed.add(route.method);
+    if (route.method === "GET") allowed.add("HEAD");
+  }
+  // aiohttp names itself on the answers it writes on its own; the handlers' answers it leaves alone.
+  const headers = { "Content-Type": TEXT_TYPE, Server: AIOHTTP_SERVER };
+  if (!allowed.size) return new Response("404: Not Found", { status: 404, headers });
+  return new Response("405: Method Not Allowed", { status: 405, headers: { ...headers, Allow: [...allowed].sort().join(",") } });
+}
+
 const catchAll = (route: Compiled) => route.pattern.source.endsWith("(.*)$");
 
 export function find(table: Compiled[], method: string, safePath: string) {
@@ -362,13 +385,13 @@ export function portal(origin: Origin, routes: Record<string, Handler>) {
     if (encoding(request) === "br") {
       return new Response("Can not decode content-encoding: brotli (br). Please install `Brotli`", { status: 400, headers: { "Content-Type": TEXT_TYPE } });
     }
-    const route = find(table, request.method, unquotePath(raw, true));
+    const safePath = unquotePath(raw, true);
+    const route = find(table, request.method, safePath);
     let response: Response;
     try {
       const refused = guard(request, path, origin);
       if (refused) return refused;
-      if (!route) throw httpError(404);
-      response = await route.handler(request, route.params);
+      response = route ? await route.handler(request, route.params) : unrouted(table, safePath);
     } catch (error) {
       if (error instanceof HttpError) response = error.response;
       else if (error instanceof PyValueError || (error instanceof StoreError && error.badRequest)) response = json({ error: error.message }, 400);

@@ -1,10 +1,10 @@
 import WebSocket from "ws";
 import type { RawData } from "ws";
 import type { IncomingMessage } from "node:http";
-import type { ServerWebSocket } from "bun";
+import type { Server, ServerWebSocket } from "bun";
 import type { Agent, AgentLink } from "./agent-link.ts";
 import { handshakeRefusal } from "./hub/link.ts";
-import { DropConnection, SocketUpgrade, routePath, type NativeSocket } from "./reply.ts";
+import { DropConnection, SocketUpgrade, keepClose, routePath, type NativeSocket } from "./reply.ts";
 
 export type Listener = "public" | "local";
 export type Route = { listener: Listener; method: string; path: string; pattern: string; mode: "forwarded" | "native" };
@@ -111,39 +111,44 @@ function dial(request: Request, upstream: string, relay: Partial<Relay>) {
 /** A socket a native route answers itself (routes/ws.ts). */
 type Owned = { native: NativeSocket };
 
-export function front(listener: Listener, port: number, upstream: string, routes: Route[], native?: Native, link?: AgentLink) {
+/** With no `upstream` (`"front": "alone"`), nothing is passed through: `native` answers every request, the unlisted ones as aiohttp would. */
+export function front(listener: Listener, port: number, upstream: string | null, routes: Route[], native?: Native, link?: AgentLink) {
+  async function answer(request: Request, server: Server<Relay | Owned>): Promise<Response | undefined> {
+    // aiohttp matches routes on the decoded path (keeping %2F and %25), not the raw one.
+    if (native && (upstream === null || routeFor(routes, listener, request.method, routePath(request))?.mode === "native")) {
+      try {
+        const answer = await native(request);
+        if (!(answer instanceof SocketUpgrade)) return answer;
+        if (server.upgrade(request, { data: { native: answer.socket } })) return undefined;
+        return new Response("Handshake error", { status: 400, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+      } catch (error) {
+        if (!(error instanceof DropConnection)) throw error;
+        // Closes the connection unanswered, as aiohttp does.
+        server.timeout(request, 1);
+        return new Promise<Response>(() => {});
+      }
+    }
+    // Only a GET opens a socket; aiohttp answers any other method on a socket route itself (a 405).
+    // A handshake aiohttp would refuse (wrong Connection, version or key) goes to Python as plain HTTP, so it answers its own 400.
+    if (upstream === null) throw new Error("no upstream and no native app");
+    if (request.method !== "GET") return forward(request, upstream);
+    if (handshakeRefusal(request)) return forward(request, upstream, true);
+    const url = new URL(request.url);
+    const relay: Partial<Relay> = { query: url.searchParams, gateway: link !== undefined && url.pathname === "/gateway" };
+    const answer = await dial(request, upstream, relay);
+    if (answer instanceof Response) return answer;
+    if (server.upgrade(request, { headers: answer, data: relay as Relay })) return undefined;
+    relay.upstream?.terminate();
+    return new Response("Expected a WebSocket upgrade", { status: 400 });
+  
+  }
+
   return Bun.serve<Relay | Owned>({
     hostname: "127.0.0.1",
     port,
     maxRequestBodySize: MAX_BODY,
     idleTimeout: 0,
-    async fetch(request, server) {
-      // aiohttp matches routes on the decoded path (keeping %2F and %25), not the raw one.
-      if (native && routeFor(routes, listener, request.method, routePath(request))?.mode === "native") {
-        try {
-          const answer = await native(request);
-          if (!(answer instanceof SocketUpgrade)) return answer;
-          if (server.upgrade(request, { data: { native: answer.socket } })) return undefined;
-          return new Response("Handshake error", { status: 400, headers: { "Content-Type": "text/plain; charset=utf-8" } });
-        } catch (error) {
-          if (!(error instanceof DropConnection)) throw error;
-          // Closes the connection unanswered, as aiohttp does.
-          server.timeout(request, 1);
-          return new Promise<Response>(() => {});
-        }
-      }
-      // Only a GET opens a socket; aiohttp answers any other method on a socket route itself (a 405).
-      // A handshake aiohttp would refuse (wrong Connection, version or key) goes to Python as plain HTTP, so it answers its own 400.
-      if (request.method !== "GET") return forward(request, upstream);
-      if (handshakeRefusal(request)) return forward(request, upstream, true);
-      const url = new URL(request.url);
-      const relay: Partial<Relay> = { query: url.searchParams, gateway: link !== undefined && url.pathname === "/gateway" };
-      const answer = await dial(request, upstream, relay);
-      if (answer instanceof Response) return answer;
-      if (server.upgrade(request, { headers: answer, data: relay as Relay })) return undefined;
-      relay.upstream?.terminate();
-      return new Response("Expected a WebSocket upgrade", { status: 400 });
-    },
+    fetch: async (request, server) => keepClose(request, await answer(request, server)),
     websocket: {
       maxPayloadLength: MAX_FRAME,
       open(ws) {

@@ -10,6 +10,7 @@ and the data frame sequence for sockets, and the link frames each fake agent saw
 differ only through NORMALIZE below. Exits 1 when anything else differs.
 
 `--routes` hands the front another route table, so a native route is checked before it's flipped.
+`--alone` runs the front with `"front": "alone"`: it forwards nothing to its Python, so every answer is Bun's own.
 """
 
 from __future__ import annotations
@@ -257,7 +258,7 @@ class Side:
         # Each process writes its log here; a failed run keeps them with PARITY_KEEP=1.
         self.logs = [(root / "python.log").open("wb"), (root / "bun.log").open("wb")]
 
-    async def start(self, python_port, routes):
+    async def start(self, python_port, routes, alone=False):
         env = {"HOME": str(self.root / "home"), "XDG_DATA_HOME": str(self.root / "xdg"), "LANG": "C.UTF-8", "PATH": str(self.root / "bin")}
         for key in ("HOME", "XDG_DATA_HOME", "PATH"):
             Path(env[key]).mkdir(parents=True, exist_ok=True)
@@ -266,7 +267,7 @@ class Side:
         self.clock.write_text("0")
         env["PORTAL_PARITY_CLOCK_FILE"] = str(self.clock)
         env["PORTAL_PARITY_CALL_TIMEOUT"] = str(CALL_TIMEOUT)
-        config.write_text(json.dumps({"data": str(self.data), "origin": ORIGIN, "contact": "mailto:owner@example.test", "port": python_port, "code": CODE, "home": env["HOME"], "android_cert_sha256": ANDROID_CERT, "android_release_dir": str(self.root / "android"), "desktop_release_dir": str(self.root / "desktop"), "environments_command": str(self.root.parent / "fakes" / "envs.sh"), "environments_stop_command": str(self.root.parent / "fakes" / "envs-stop.sh"), "web_root": str(self.root.parent / "web")}))
+        config.write_text(json.dumps({"data": str(self.data), "origin": ORIGIN, "contact": "mailto:owner@example.test", "port": python_port, "code": CODE, "home": env["HOME"], "android_cert_sha256": ANDROID_CERT, "android_release_dir": str(self.root / "android"), "desktop_release_dir": str(self.root / "desktop"), "environments_command": str(self.root.parent / "fakes" / "envs.sh"), "environments_stop_command": str(self.root.parent / "fakes" / "envs-stop.sh"), "web_root": str(self.root.parent / "web"), **({"front": "alone"} if alone else {})}))
         self.procs.append(await asyncio.create_subprocess_exec(
             str(PORTAL / ".venv" / "bin" / "python"), str(HERE / "python_clock.py"), str(config),
             env=env, stdout=asyncio.subprocess.DEVNULL, stderr=self.logs[0],
@@ -373,8 +374,10 @@ def seed(root):
 
 
 class Harness:
-    def __init__(self, a, b, http, key, login, report, routes):
+    def __init__(self, a, b, http, key, login, report, routes, alone=False):
         self.a, self.b, self.http = a, b, http
+        # With "front": "alone" the front forwards nothing: every answer is its own.
+        self.alone = alone
         self.routes = routes
         self.key, self.login, self.report = key, login, report
         self.failed = []
@@ -403,6 +406,8 @@ class Harness:
 
     def native(self, method, path, local=False):
         """True when the front answers this request itself (the first matching route, as in front.ts)."""
+        if self.alone:
+            return True
         listener = "local" if local else "public"
         path = path.split("?", 1)[0]
         route = next((r for r in self.routes if r["listener"] == listener and r["method"] == method and re.fullmatch(r["pattern"].replace("(?<", "(?P<"), path)), None)
@@ -763,7 +768,9 @@ async def piece_cases(h: Harness):
 async def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--routes", type=Path, default=HERE / "routes.json")
-    routes = parser.parse_args().routes.resolve()
+    parser.add_argument("--alone", action="store_true")
+    args = parser.parse_args()
+    routes = args.routes.resolve()
     link_module.Peer = RecordingPeer
     with tempfile.TemporaryDirectory(prefix="portal-parity-", delete=not os.environ.get("PARITY_KEEP")) as tmp:
         print(f"work dir: {tmp}")
@@ -775,7 +782,7 @@ async def main():
             shutil.copytree(data, root / name / "data")
             side = Side(name, root / name / "data", copy.deepcopy(fake), root / name)
             side.fake.image_dir = fake.image_dir
-            await side.start(free_pair(), behind)
+            await side.start(free_pair(), behind, alone=args.alone and behind is not None)
             sides.append(side)
         timeout = aiohttp.ClientTimeout(total=120)
         try:
@@ -785,7 +792,7 @@ async def main():
             ):
                 for side in sides:
                     await side.dial(agents)
-                h = Harness(*sides, http, key, login_token, report, json.loads(routes.read_text()))
+                h = Harness(*sides, http, key, login_token, report, json.loads(routes.read_text()), alone=args.alone)
                 await forwarded(h)
                 await login(h)
                 await piece_cases(h)

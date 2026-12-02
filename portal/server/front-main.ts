@@ -44,7 +44,7 @@ if (routes.some((route) => route.mode === "native")) {
       data: config.data, androidCert: cert, androidReleaseDir: config.android_release_dir || undefined, desktopReleaseDir: config.desktop_release_dir || undefined,
     }),
     ...secretsRoutes(store, portalOrigin(config.origin), link.call),
-    ...voiceRoutes(store, portalOrigin(config.origin), config.data),
+    ...voiceRoutes(store, portalOrigin(config.origin), config.data, link),
     ...servicesRoutes(store, portalOrigin(config.origin), {
       environments: config.environments_command ? new Environments(config.environments_command, { stopCommand: config.environments_stop_command ?? null }) : null,
       releaseUpdate: new ReleaseUpdate(),

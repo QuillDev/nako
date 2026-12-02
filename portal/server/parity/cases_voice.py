@@ -1,6 +1,8 @@
 """Voice clip serving, including the cache validators and ranges used by audio players."""
 
+import asyncio
 import hashlib
+import re
 import json
 import os
 
@@ -67,7 +69,7 @@ async def clips(h):
 
 
 async def settings_and_cached_speech(h):
-    """Exercise forwarded routes without making a live provider request."""
+    """Exercise native settings and forwarded speech without a live provider request."""
     base = "/api/voice"
     provider = {"id": "example", "kind": "elevenlabs", "secret": "EXAMPLE_VOICE_KEY",
                 "model": "example-model", "voice": "example-voice", "voice_name": "Example"}
@@ -96,6 +98,24 @@ async def settings_and_cached_speech(h):
             await post(f"{suffix} bad origin", suffix, body, status=403, error="bad origin",
                        header_options={"origin": "https://elsewhere.example.test"})
     await check("empty settings", "GET")
+    # The two real servers allocate different IDs. Assert the public shape and use each
+    # returned ID to read back and remove its own provider, without normalizing responses.
+    for side in (h.a, h.b):
+        created = await h.call(side, "POST", base + "/providers", headers=h.headers(), json={"kind": "elevenlabs"})
+        if created[0] != 200:
+            h.result(f"voice {side.name} creates a provider", [f"expected 200, got {created[0]}"])
+            continue
+        settings = json.loads(created[2])
+        provider_id = settings["active"]
+        expected = {"id": provider_id, "kind": "elevenlabs", "secret": "ELEVENLABS_API_KEY",
+                    "model": "eleven_v3_conversational", "voice": "", "voice_name": "", "has_key": False}
+        read = await h.call(side, "GET", base, headers=h.headers())
+        h.result(f"voice {side.name} saves a newly created provider as active", [] if (
+            isinstance(provider_id, str) and re.fullmatch(r"[0-9a-f]{12}", provider_id)
+            and settings["providers"] == [expected] and read[0] == 200 and read[2] == created[2]
+        ) else ["expected a new active provider with the default settings"])
+        if isinstance(provider_id, str) and re.fullmatch(r"[0-9a-f]{12}", provider_id):
+            await h.call(side, "POST", base + f"/providers/{provider_id}/remove", headers=h.headers())
     await post("no active provider", "/speak", {"text": "hello"}, status=400, error="No voice provider is on")
 
     for side in (h.a, h.b):
@@ -148,6 +168,9 @@ async def settings_and_cached_speech(h):
     for body in ({}, {"speed": 0}, {"speed": 0.99}, {"speed": 3.01}, {"speed": 4}):
         await post(f"unsupported speed {body!r}", "/speed", body, status=400, error="Pick one of the listed speeds")
     await post("invalid float text", "/speed", {"speed": "quick"}, status=400, error="could not convert string to float: 'quick'")
+    await post("wrong speed type", "/speed", {"speed": [1]}, status=500)
+    for suffix in ("/providers", "/active", "/speed"):
+        await post(f"{suffix} wrong body type", suffix, [1], status=500)
     await post("missing active field turns voice off", "/active", {})
     await post("unknown active id", "/active", {"active": "missing"}, status=400, error="No such voice provider")
     await post("wrong active id type", "/active", {"active": True}, status=400, error="No such voice provider")
@@ -156,7 +179,24 @@ async def settings_and_cached_speech(h):
     await post("remove active provider", "/providers/example/remove", {})
     await post("removed active provider stays off", "/speak", {"text": "hello"}, status=400, error="No voice provider is on")
     for side in (h.a, h.b):
-        side.fake.remove_secret("ELEVENLABS_API_KEY")
+        side.fake.vault = None
+    answers = await check("settings without a secrets plugin", "GET")
+    h.result("voice key presence is unknown without a secrets plugin", [] if all(
+        json.loads(body)["kinds"][0]["has_key"] is None for _, _, body in answers
+    ) else ["expected null key presence"])
+    for side in (h.a, h.b):
+        side.fake.vault = {}
+        side.task.cancel()
+        await asyncio.gather(side.task, return_exceptions=True)
+    try:
+        answers = await check("settings with agent offline", "GET")
+        h.result("voice key presence is unknown offline", [] if all(
+            json.loads(body)["kinds"][0]["has_key"] is None for _, _, body in answers
+        ) else ["expected null key presence"])
+        await post("change speed while offline", "/speed", {"speed": 2})
+    finally:
+        for side in (h.a, h.b):
+            await side.dial(h.http)
 
 
 async def run(h):

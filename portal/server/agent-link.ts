@@ -81,6 +81,10 @@ export class AgentLink {
     return name === undefined ? undefined : this.#agents.get(name);
   }
 
+  get online(): boolean {
+    return this.#routed() !== undefined;
+  }
+
   call: AgentCall = (method, ...args) => {
     const agent = this.#routed();
     if (!agent) return Promise.reject(new LinkConnectionError("Nako is offline"));

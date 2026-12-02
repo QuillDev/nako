@@ -12,7 +12,6 @@ import { createGroupTools, type PortalApiCall } from "./groups.ts";
 import { createImageGenTools } from "./image_gen.ts";
 import { createMcpSignInTools, type McpSignInHost } from "./mcp-signin.ts";
 import { createMessagingTools, type SendMessageFn, type SlackActions } from "./messaging.ts";
-import { createPrTools } from "./prs.ts";
 import { type RegisteredTool, ToolRegistry } from "./registry.ts";
 import { createSecretTools, type SecretRequest } from "./secrets.ts";
 import { createSessionTools } from "./sessions.ts";
@@ -45,9 +44,6 @@ const DEFERRED = new Set([
   "group_delete",
   "group_add",
   "group_remove",
-  "pr_attach",
-  "pr_detach",
-  "pr_list",
 ]);
 
 export type BuiltinToolDeps = {
@@ -83,7 +79,7 @@ function optionalTools(deps: BuiltinToolDeps): RegisteredTool[] {
   if (deps.mcpSignIn) out.push(...createMcpSignInTools(deps.mcpSignIn));
   if (deps.portalDir || deps.portalApiCall) {
     const portalDeps = { portalDir: deps.portalDir ?? "", call: deps.portalApiCall };
-    out.push(...createGroupTools(portalDeps), ...createPrTools(portalDeps));
+    out.push(...createGroupTools(portalDeps));
   }
   return out;
 }

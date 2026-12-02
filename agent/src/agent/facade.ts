@@ -194,9 +194,6 @@ const TOOLSET_BY_TOOL: Record<string, string> = {
   group_delete: "groups",
   group_add: "groups",
   group_remove: "groups",
-  pr_attach: "prs",
-  pr_detach: "prs",
-  pr_list: "prs",
 };
 
 const McpAddBodySchema = z.looseObject({

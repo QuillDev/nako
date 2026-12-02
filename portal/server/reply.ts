@@ -61,7 +61,7 @@ export class PyTimeoutError extends Error {}
 const gatewayTimeout = () => new Response("", { status: 504, headers: { "Content-Type": "text/plain", Connection: "close" } });
 
 /** aiohttp's answer to an unhandled exception: no portal headers, and the connection closes. */
-function serverError(request: Request) {
+export function serverError(request: Request) {
   const title = "500 Internal Server Error";
   const html = request.headers.get("Accept")?.includes("text/html");
   const body = html
@@ -266,7 +266,7 @@ const hexByte = (byte: number) => `%${byte.toString(16).toUpperCase().padStart(2
  * yarl's path unquoting: %XX runs decoded as UTF-8, a byte that isn't valid UTF-8 kept as %XX.
  * `safe` keeps %2F and %25 escaped (URL.path_safe, what aiohttp matches routes on).
  */
-function unquotePath(raw: string, safe: boolean) {
+export function unquotePath(raw: string, safe: boolean) {
   let out = "";
   for (let i = 0; i < raw.length;) {
     const bytes: number[] = [];
@@ -300,10 +300,10 @@ function unquotePath(raw: string, safe: boolean) {
   return out;
 }
 
-type Compiled = { method: string; pattern: RegExp; names: string[]; handler: Handler };
+export type Compiled = { method: string; pattern: RegExp; names: string[]; handler: Handler };
 
 /** Route keys \`METHOD /path/{name}\` as aiohttp matches them: each {name} one segment without braces. */
-function compile(routes: Record<string, Handler>): Compiled[] {
+export function compile(routes: Record<string, Handler>): Compiled[] {
   return Object.entries(routes).map(([key, handler]) => {
     const [method, template] = key.split(" ", 2) as [string, string];
     const names: string[] = [];
@@ -317,7 +317,7 @@ function compile(routes: Record<string, Handler>): Compiled[] {
   });
 }
 
-function find(table: Compiled[], method: string, safePath: string) {
+export function find(table: Compiled[], method: string, safePath: string) {
   for (const want of method === "HEAD" ? ["HEAD", "GET"] : [method]) {
     for (const route of table) {
       const match = route.method === want ? route.pattern.exec(safePath) : null;

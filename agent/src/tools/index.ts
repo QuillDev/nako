@@ -1,6 +1,5 @@
 import type { AppConfig } from "../config/index.ts";
 import type { SessionStore } from "../db/sessions.ts";
-import type { MemoryStore } from "../memory/store.ts";
 import type { ToolContext } from "../providers/types.ts";
 import type { SkillsStore } from "../skills/store.ts";
 import type { SecretsVault } from "../vault/vault.ts";
@@ -11,7 +10,6 @@ import { CodeWorkerPool, createExecuteCodeTools } from "./execute_code.ts";
 import { createFileTools } from "./files.ts";
 import { createGroupTools, type PortalApiCall } from "./groups.ts";
 import { createImageGenTools } from "./image_gen.ts";
-import { createMemoryTools } from "./memory.ts";
 import { createMcpSignInTools, type McpSignInHost } from "./mcp-signin.ts";
 import { createMessagingTools, type SendMessageFn } from "./messaging.ts";
 import { createPrTools } from "./prs.ts";
@@ -54,7 +52,6 @@ export type BuiltinToolDeps = {
   profileHome: string;
   config?: AppConfig;
   env?: Record<string, string | undefined>;
-  memory?: MemoryStore;
   skills?: SkillsStore;
   sessions?: SessionStore;
   vault?: SecretsVault;
@@ -76,7 +73,6 @@ export type BuiltinTools = {
 
 function optionalTools(deps: BuiltinToolDeps): RegisteredTool[] {
   const out: RegisteredTool[] = [];
-  if (deps.memory) out.push(...createMemoryTools(deps.memory));
   if (deps.skills) out.push(...createSkillTools(deps.skills));
   if (deps.sessions) out.push(...createSessionTools(deps.sessions));
   if (deps.vault) out.push(...createSecretTools({ vault: deps.vault, onSecretRequest: deps.onSecretRequest }));

@@ -86,6 +86,11 @@ if (Test-Path $Dest) {
       & $Bun install --frozen-lockfile --production
       if ($LASTEXITCODE -ne 0) { throw "bun install failed" }
     } finally { Pop-Location }
+    Push-Location (Join-Path $Stage "app\portal\server")
+    try {
+      & $Bun install --frozen-lockfile --production
+      if ($LASTEXITCODE -ne 0) { throw "bun install failed" }
+    } finally { Pop-Location }
     Move-Item (Join-Path $Stage "app") $Dest
     # Build the venv at its final path: console entry points contain absolute paths.
     & $Uv venv --python 3.14 (Join-Path $Dest "portal\.venv")
@@ -181,7 +186,8 @@ New-Item -ItemType Directory -Path $Logs -Force | Out-Null
 $Ps = (Get-Process -Id $PID).Path
 $Launchers = @{
   "supervisor" = "& `"$Bun`" `"$Current\agent\bin\nako-bun.ts`" serve --portal-dir `"$HOME\.nako\nako-portal`" --port 8650 *>> `"$Logs\supervisor.log`""
-  "portal" = "& `"$Current\portal\.venv\Scripts\python.exe`" `"$Current\portal\dashboard\serve.py`" `"$PortalConfig`" *>> `"$Logs\portal.log`""
+  # With "front": true in server.json the Bun front runs before Python; a front that can't start leaves Python alone, with one line in the log saying why.
+  "portal" = "`$Py = `"$Current\portal\.venv\Scripts\python.exe`"; `$Run = @(`"$Current\portal\dashboard\serve.py`"); if ((Get-Content -Raw `"$PortalConfig`" | ConvertFrom-Json).front -eq `$true) { `$Why = & `"$Bun`" `"$Current\portal\server\serve.ts`" --check `$Py `"$PortalConfig`" 2>&1; if (`$LASTEXITCODE -eq 0) { & `"$Bun`" `"$Current\portal\server\serve.ts`" `$Py `"$PortalConfig`" *>> `"$Logs\portal.log`"; exit `$LASTEXITCODE } else { Add-Content `"$Logs\portal.log`" `"portal: the Bun front can't start, so the Python server runs alone: `$((`$Why | Out-String).Trim().Split([Environment]::NewLine)[-1])`" } }; & `$Py @Run `"$PortalConfig`" *>> `"$Logs\portal.log`""
   "update" = "& `"$Ps`" -NoProfile -ExecutionPolicy Bypass -File `"$Current\scripts\install.ps1`" *>> `"$Logs\update.log`""
 }
 $Tasks = @("supervisor", "update")

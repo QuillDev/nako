@@ -139,7 +139,8 @@ async def main(config_path):
             await runner.setup()
             runners.append(runner)
             await listen(runner, at, host)
-        (data / "local-url").write_text(f"http://127.0.0.1:{port + 1}\n")
+        # Behind the Bun front, the agent dials the front's loopback port, which the launcher names here.
+        (data / "local-url").write_text(f"{config.get('local_url') or f'http://127.0.0.1:{port + 1}'}\n")
         if not store.has_credentials():
             (data / "setup-link").write_text(f"{config['origin']}/#setup={store.new_setup_link()}\n")
             (data / "setup-link").chmod(0o600)

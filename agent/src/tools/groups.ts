@@ -155,6 +155,31 @@ export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall
       },
     }),
     defineTool({
+      name: "spawn_thread",
+      description:
+        "Start a working portal thread that runs the brief as its first turn, or with `to` send a follow-up to an existing thread (queues or steers it if busy). Use this to spin up, delegate to or nudge another thread; send_message only posts. Returns session_id.",
+      deferred: true,
+      parameters: z.object({
+        brief: z.string().min(1),
+        title: z.string().optional(),
+        cwd: z.string().optional(),
+        to: z.string().optional(),
+        archived: z.boolean().optional(),
+      }),
+      execute: async ({ brief, title, cwd, to, archived }, ctx) => {
+        const from = ctx.sessionId || undefined;
+        if (to) {
+          await call("POST", `/sessions/${q(to)}/messages`, { text: brief, from });
+          return { session_id: to };
+        }
+        // Quill's rule: review threads and threads started for a Slack request start archived.
+        const archive = archived ?? (ctx.platform === "slack" || /\b(re-?)?review/.test(`${title ?? ""}\n${brief.slice(0, 400)}`.toLowerCase()));
+        const started = (await call("POST", "/sessions", { text: brief, title, cwd, yolo: true, archived: archive, from })) as { session?: string };
+        if (!started.session) throw new Error("Portal returned no session id");
+        return { session_id: started.session };
+      },
+    }),
+    defineTool({
       name: "group_remove",
       description: "Take portal chats out of their group.",
       deferred: true,

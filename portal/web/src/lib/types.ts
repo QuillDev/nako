@@ -34,8 +34,6 @@ export type SessionRow = {
   group_status?: GroupThreadStatus | null
   // A turn ended here that you haven't opened the chat for since: the sidebar marks it.
   finished?: boolean
-  // Another machine's chat, reached through this portal's mesh: that machine's name.
-  machine?: string
   group?: ChatGroup | null
 }
 
@@ -62,23 +60,6 @@ export type BackgroundProcess = {
 }
 
 export type Status = "working" | "needs you" | "done" | "failed"
-
-// Another machine in this portal's mesh (`/api/mesh`).
-export type Machine = {
-  name: string
-  online: boolean
-  // Its Hermes gateway is up, so it can run tasks (only while online).
-  gateway: boolean
-  os: string | null
-  hostname: string | null
-  last_seen: number | null
-  working: number
-}
-
-// Where new machines install the portal plugin from: saved on the Mesh page, else detected.
-export type PluginSource = { source: string | null; detected: string | null; saved: boolean }
-
-export type Mesh = { hub: boolean; name?: string; address?: string | null; plugin?: PluginSource; machines: Machine[] }
 
 export type Sender = { session: string; title: string }
 
@@ -166,7 +147,6 @@ export type Frame =
   | { kind: "alert"; session: string | null; title: string; body: string }
   | { kind: "profile.changed"; profile: string }
   | ({ kind: "backend.changed" } & Backends)
-  | { kind: "machines.changed" }
   | { kind: "secrets.changed" }
   | { kind: "providers.changed" }
   | { kind: "mcp.changed" }

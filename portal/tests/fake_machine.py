@@ -1,4 +1,4 @@
-"""A stand-in for a machine's Hermes in mesh tests: the `hermes` command, `schtasks`, and the
+"""A stand-in for this machine's Hermes in machine ops tests: the `hermes` command, `schtasks`, and the
 gateway process they start, which dials the machine's portal server over the real link.
 
   python fake_machine.py hermes <args...>     the hermes CLI (--version, update, gateway ...)

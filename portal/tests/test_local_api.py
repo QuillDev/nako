@@ -1,6 +1,10 @@
 """The loopback API scripts on this machine use to start a chat the user can then steer."""
 
+import json
+import sqlite3
+
 from conftest import LOCAL_TOKEN, ORIGIN
+from portal.offline import Offline
 
 
 async def _start(world, payload, token=LOCAL_TOKEN):
@@ -184,3 +188,55 @@ async def test_a_message_typed_in_the_app_never_carries_a_sender(world):
     sent = await world.http.post(world.url(f"/api/sessions/{child}/messages"), data={"text": "keep going", "from": parent}, headers={"Origin": ORIGIN})
     assert sent.status == 200, await sent.text()
     assert world.hermes.received[-1][1] == "keep going"
+
+
+async def test_a_script_starts_a_thread_in_the_directory_it_names(world, tmp_path):
+    directory = str(tmp_path / "project")
+    started = await _start(world, {"text": "work here", "cwd": directory})
+    assert started.status == 200, await started.text()
+    assert world.hermes.sessions[(await started.json())["session"]]["cwd"] == directory
+
+
+def _state_db(home, session, rows):
+    """A Hermes session store with one portal chat, laid out like Hermes's own tables."""
+    home.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(home / "state.db")
+    db.executescript(
+        """
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL, chat_id TEXT, title TEXT,
+            parent_session_id TEXT, started_at REAL NOT NULL);
+        CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL,
+            content TEXT, tool_call_id TEXT, tool_calls TEXT, tool_name TEXT, timestamp REAL NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1, display_kind TEXT);
+        """
+    )
+    db.execute("INSERT INTO sessions (id, source, chat_id, title, started_at) VALUES (?, 'portal', 'chat-1', 'Update Hermes', 1700000000)", (session,))
+    for row in rows:
+        db.execute(
+            "INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls, tool_name, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (session, row["role"], row.get("content"), row.get("tool_call_id"), json.dumps(row["tool_calls"]) if row.get("tool_calls") else None, row.get("tool_name"), row["timestamp"]),
+        )
+    db.commit()
+    db.close()
+
+
+async def test_an_agent_reads_a_chat_and_its_tool_results_while_the_gateway_is_down(world, tmp_path):
+    session = "20261101_120000_aa11bb22"
+    home = tmp_path / "home"
+    _state_db(home, session, [
+        {"role": "user", "content": "run hermes update please", "timestamp": 1_700_000_100},
+        {"role": "assistant", "content": "Updating now.", "timestamp": 1_700_000_101,
+         "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "terminal", "arguments": json.dumps({"command": "hermes update"})}}]},
+        {"role": "tool", "content": json.dumps({"output": "Updating Hermes Agent v0.22.2 -> v0.22.5\nStopping the gateway"}), "tool_call_id": "call-1", "timestamp": 1_700_000_160},
+    ])
+    world.link.offline = Offline(home, projection=False)
+    await world.gateway.stop(world.hub)
+    response = await world.http.get(str(world.local.make_url(f"/sessions/{session}?last=4&tools=5")), headers={"Authorization": f"Bearer {LOCAL_TOKEN}"})
+    assert response.status == 200, await response.text()
+    state = await response.json()
+    assert state["gateway"] is False
+    assert state["title"] == "Update Hermes"
+    assert state["messages"] == [{"role": "user", "text": "run hermes update please"}, {"role": "assistant", "text": "Updating now."}]
+    assert [(t["name"], t["context"]) for t in state["tools"]] == [("terminal", "hermes update")]
+    assert "v0.22.2 -> v0.22.5" in state["tools"][0]["result"]
+    assert state["last_active"] == 1_700_000_160

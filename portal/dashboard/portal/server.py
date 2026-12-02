@@ -34,8 +34,7 @@ from .group_overview import (
 from .hub import NEEDS_YOU, WORKING, for_app, page
 from .local_api import MAX_BODY, SESSION_ID, LocalAPI
 from .local_api import TOOL_RESULT_CHARS as TOOL_RESULT_CHARS
-from .media import media_paths, shown_files
-from .mesh import parse as remote
+from .media import shown_files
 from .prs import parse_pr_ref
 from .restart_panel import RestartPanel
 from .voice import Voice
@@ -149,10 +148,6 @@ class Portal(AuthRoutes, LocalAPI):
         # session -> (expires, files its transcript shows), so a chat's images don't each reread it.
         self.shown = {}
         self._shown_locks = {}
-        # Other machines' Hermes when this portal is a mesh hub (`mesh.Mesh`), else None.
-        self.mesh = None
-        # This portal's link to its hub when it's a machine in someone's mesh (`mesh.Node`), else None.
-        self.node = None
         # This machine's Hermes as the server looks after it (`machine_ops.MachineOps`), else None.
         self.ops = None
         self.restart_panel = RestartPanel(self)
@@ -313,10 +308,6 @@ class Portal(AuthRoutes, LocalAPI):
         r.add_get("/api/mcp/oauth/callback/{name}", self.mcp_oauth_callback)
         r.add_get("/api/file", self.file)
         r.add_get("/api/inbox", self.inbox)
-        r.add_get("/api/mesh", self.machines)
-        r.add_post("/api/mesh/machines", self.add_machine)
-        r.add_post("/api/mesh/plugin-source", self.set_plugin_source)
-        r.add_post("/api/mesh/machines/{machine}/remove", self.remove_machine)
         r.add_get("/api/push/key", self.push_key)
         r.add_post("/api/push/subscribe", self.push_subscribe)
         r.add_get("/api/android/release", self.android_release)
@@ -327,22 +318,9 @@ class Portal(AuthRoutes, LocalAPI):
         r.add_get("/api/desktop/release", self.desktop_release)
         r.add_get("/desktop/{file}", self.desktop_app)
         r.add_get("/ws", self.socket)
-        # Other machines in this portal's mesh dial in and fetch their setup here, by token or
-        # setup code rather than sign-in (`mesh.Mesh`); a portal with no mesh answers 404.
-        r.add_get("/mesh", self._mesh_route("handle"))
-        r.add_get("/mesh/setup/{code}", self._mesh_route("setup"))
-        r.add_get("/mesh/setup/{code}/status", self._mesh_route("setup_status"))
-        r.add_get("/mesh/setup/{code}/{kind:sh|ps1}", self._mesh_route("script"))
         r.add_get("/{path:.*}", self.static)
         return app
 
-    def _mesh_route(self, name):
-        async def route(request):
-            if self.mesh is None:
-                raise web.HTTPNotFound()
-            return await getattr(self.mesh, name)(request)
-
-        return route
 
 
     def _same_host_origin(self, request):
@@ -410,16 +388,8 @@ class Portal(AuthRoutes, LocalAPI):
         return self.hub
 
     async def _target(self, session):
-        """The hub holding a chat (this one, or a mesh machine's) and the chat's id there."""
-        if self.mesh is not None and remote(session):
-            return self.mesh.target(session)
-        if self.node is not None and remote(session):
-            return self.node.remote(session), session
+        """The hub holding a chat and the chat's id there."""
         return await self._hub(), session
-
-    @property
-    def mesh_name(self):
-        return self.mesh.name if self.mesh is not None else self.node.name if self.node is not None else None
 
 
     async def list_environments(self, request):
@@ -845,10 +815,7 @@ class Portal(AuthRoutes, LocalAPI):
         hub = await self._hub()
         if request.query.get("archived") == "only":
             return web.json_response(await hub.archived())
-        if self.mesh is not None:
-            rows, mesh_rows = await asyncio.gather(hub.sessions(), self.mesh.sessions())
-        else:
-            rows, mesh_rows = await hub.sessions(), []
+        rows = await hub.sessions()
         member = self.store.chat_groups()
         grouped_chats = {row.get("chat") for row in rows if row.get("chat") in member}
         inspected = await self._inspect_chats(grouped_chats) if grouped_chats else {}
@@ -865,19 +832,16 @@ class Portal(AuthRoutes, LocalAPI):
                     row["group_status"] = self._fallback_status(row, meta.get("task_state"))
             # A post nobody has opened the chat for since: the sidebar marks it.
             row["unread"] = row["notifications"] and row["message_count"] > self.store.meta(f"seen:{row['id']}", 0)
-        if mesh_rows:
-            rows = [*rows, *mesh_rows]
         return web.json_response(rows)
 
     async def open(self, request):
         self._require(request)
         session = self._session(request)
-        hub, inner = await self._target(session) if remote(session) else (self.hub, session)
-        opened = await hub.open(inner)
-        if hub is self.hub:
-            self._remember_shown(session, opened["messages"])
+        hub = self.hub
+        opened = await hub.open(session)
+        self._remember_shown(session, opened["messages"])
         # Only the Notifications chat keeps a read mark, so other chats skip relisting every chat.
-        if hub is self.hub and hub.connected and (hub.inboxes is None or session in hub.inboxes):
+        if hub.connected and (hub.inboxes is None or session in hub.inboxes):
             listed = next((row for row in await hub.sessions() if row["id"] == session), None)
             if listed and listed["notifications"]:
                 self.store.set_meta(f"seen:{session}", listed["message_count"])
@@ -1144,7 +1108,7 @@ class Portal(AuthRoutes, LocalAPI):
 
     async def _ensure_lead_member(self, group):
         lead = group.get("lead_session")
-        if not lead or remote(lead):
+        if not lead:
             return
         try:
             hub = await self._hub()
@@ -1193,8 +1157,6 @@ class Portal(AuthRoutes, LocalAPI):
     async def set_group(self, request):
         """Put a chat in a group (`group`: id or name), or take it out (`group`: null)."""
         session = self._session(request)
-        if remote(session):
-            raise ValueError("Groups hold this machine's chats only")
         body = await request.json()
         hub = await self._hub()
         chat = await asyncio.to_thread(hub.backend.chat_of, session)
@@ -1208,8 +1170,6 @@ class Portal(AuthRoutes, LocalAPI):
     async def set_thread_meta(self, request):
         """Update a portal thread's explicit task_state, short summary, or artifact links."""
         session = self._session(request)
-        if remote(session):
-            raise ValueError("Thread metadata is for this machine's chats only")
         body = await request.json()
         if not isinstance(body, dict):
             raise ValueError("Send a JSON object")  # noqa: TRY004 - The request guard maps validation ValueError to HTTP 400.
@@ -1387,8 +1347,6 @@ class Portal(AuthRoutes, LocalAPI):
         self._require(request)
         body = await request.json()
         request_id = request.match_info["request"]
-        if self.mesh is not None and request_id in self.mesh.requests:
-            return web.json_response(await self.mesh.answer(request_id, body.get("result") or {}))
         hub = await self._hub()
         return web.json_response(await hub.answer(request_id, body.get("result") or {}))
 
@@ -1609,11 +1567,6 @@ class Portal(AuthRoutes, LocalAPI):
         raw = request.query.get("path", "")
         if not SESSION_ID.fullmatch(session):
             raise web.HTTPNotFound()
-        if remote(session):
-            path = await asyncio.to_thread(self.mesh.attachments.file, session, raw) if self.mesh is not None else None
-            if path is None:
-                raise web.HTTPNotFound()
-            return self._file_response(path, raw, request.query.get("download") == "1")
         hub = await self._hub()
         if not raw.startswith(("/", "~/")):
             raise web.HTTPNotFound()
@@ -1661,13 +1614,7 @@ class Portal(AuthRoutes, LocalAPI):
 
     def _remember_shown(self, session, messages):
         now = self.clock()
-        files = shown_files(messages)
-        if self.mesh is not None and any(message.get("sender") for message in messages):
-            received = self.mesh.attachments.delivered(session)
-            for message in messages:
-                if message.get("sender"):
-                    files.update(path for path in media_paths(message.get("text") or "") if path in received)
-        files = frozenset(files)
+        files = frozenset(shown_files(messages))
         for stale in [key for key, (until, _) in self.shown.items() if until < now]:
             del self.shown[stale]
             lock = self._shown_locks.get(stale)
@@ -1695,38 +1642,6 @@ class Portal(AuthRoutes, LocalAPI):
         finally:
             if session not in self.shown and not lock.locked():
                 self._shown_locks.pop(session, None)
-
-    # Other machines (mesh)
-
-    def _mesh(self):
-        if self.mesh is None:
-            raise ValueError("This portal isn't a mesh hub")
-        return self.mesh
-
-    async def machines(self, request):
-        self._require(request)
-        if self.mesh is None:
-            return web.json_response({"hub": False, "machines": []})
-        return web.json_response(
-            {"hub": True, "name": self.mesh.name, "address": self.mesh.address, "plugin": self.mesh.source_view(), "machines": self.mesh.machines()}
-        )
-
-    async def set_plugin_source(self, request):
-        self._require(request)
-        body = await request.json()
-        return web.json_response(self._mesh().set_source(body.get("source")))
-
-    async def add_machine(self, request):
-        self._require(request)
-        body = await request.json()
-        name = str(body.get("name") or "").strip().lower()
-        if name in {m["name"] for m in self._mesh().machines()}:
-            raise ValueError(f"There's already a machine called {name}")
-        return web.json_response(self._mesh().add(name))
-
-    async def remove_machine(self, request):
-        self._require(request)
-        return web.json_response(await self._mesh().remove(request.match_info["machine"]))
 
     async def inbox(self, request):
         self._require(request)
@@ -1855,7 +1770,7 @@ class Portal(AuthRoutes, LocalAPI):
         try:
             await client.send(self._gateway_frame())
             # Where every chat stands now; a socket that joins mid-turn would otherwise wait for the next change.
-            for frame in self.hub.status_frames() + (self.mesh.status_frames() if self.mesh is not None else []):
+            for frame in self.hub.status_frames():
                 await client.send(frame)
             # That's all of them: apps from before the sticker frame drop anything else they hold.
             await client.send({"kind": "status.synced"})
@@ -1876,8 +1791,6 @@ class Portal(AuthRoutes, LocalAPI):
                     session = str(data["watch"] or "")
                     # No chat open (the new-chat screen) clears what this socket shows.
                     self.hub.watch(client, session if SESSION_ID.match(session) else None)
-                    if self.mesh is not None and remote(session):
-                        await self.mesh.read(session)
                 if isinstance(data.get("looking"), bool):
                     self.hub.look(client, data["looking"])
         finally:

@@ -65,7 +65,7 @@ export function sessionParam(params: Record<string, string>) {
 }
 
 /** `Portal._hub`: the hub while a gateway is connected, else ConnectionError (a 503). */
-export function connected(hub: Hub) {
+export function connected<T extends Pick<Hub, "connected">>(hub: T) {
   if (!hub.connected) throw new LinkConnectionError("offline");
   return hub;
 }

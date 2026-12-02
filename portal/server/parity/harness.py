@@ -233,6 +233,7 @@ class Side:
         self.task = asyncio.get_running_loop().create_task(client.run(http))
         await asyncio.wait_for(client.connected_event.wait(), 10)
         client.peer.frames = self.frames
+        self.client = client
         await asyncio.sleep(0.3)
 
     async def stop(self):

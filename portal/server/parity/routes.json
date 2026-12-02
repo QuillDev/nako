@@ -221,42 +221,42 @@
   "method": "HEAD",
   "path": "/api/errors",
   "pattern": "/api/errors",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/errors",
   "pattern": "/api/errors",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "HEAD",
   "path": "/api/timings",
   "pattern": "/api/timings",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/timings",
   "pattern": "/api/timings",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "HEAD",
   "path": "/api/timings/{turn}",
   "pattern": "/api/timings/(?<turn>[^{}/]+)",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/timings/{turn}",
   "pattern": "/api/timings/(?<turn>[^{}/]+)",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
@@ -487,14 +487,14 @@
   "method": "HEAD",
   "path": "/api/search",
   "pattern": "/api/search",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/search",
   "pattern": "/api/search",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",

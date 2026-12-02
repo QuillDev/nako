@@ -1,24 +1,24 @@
 // Runs the shared cases through the port, printing the same lines driver.py prints.
-import { existsSync, lstatSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { PyFloat, pyFloat } from "../../store/python.ts";
+import { PyFloat, pyFloat, StoreError } from "../../store/python.ts";
 import { Environments, exec, MAX_ITEMS, MAX_LINKS, parse, STATUSES } from "../environments.ts";
-import { agentVersion, Job, LOG_TAIL, parseVersion, STEP_TIMEOUT, UPDATE_TIMEOUT } from "../machine_job.ts";
+import { agentVersion, Job, type JobDeps, LOG_TAIL, parseVersion, STEP_TIMEOUT, UPDATE_TIMEOUT } from "../machine_job.ts";
 import { MachineLoad, WARN_AT, WINDOW } from "../machine_load.ts";
 import { JOB_FILE, JOB_STALE, KINDS, MachineOps, taskName, UPSTREAM } from "../machine_ops.ts";
 import { PyError } from "../py.ts";
 import type { Case, FileSpec, Step } from "./cases.ts";
 
 /** The tagged JSON driver.encode prints. Ints are bigint or whole numbers flagged by `ints`. */
-export function encode(value: unknown): unknown {
+export function encode(value: unknown, wholeIsInt = false): unknown {
   if (value === null || value === undefined || typeof value === "boolean" || typeof value === "string") return value ?? null;
   if (typeof value === "bigint") return { int: intText(value) };
-  if (typeof value === "number") return { float: pyFloat(value) };
+  if (typeof value === "number") return wholeIsInt && Number.isInteger(value) ? { int: String(value) } : { float: pyFloat(value) };
   if (value instanceof Int) return { int: String(value.value) };
   if (value instanceof PyFloat) return { float: pyFloat(value.value) };
-  if (Array.isArray(value)) return value.map(encode);
-  if (value instanceof Map) return Object.fromEntries([...value].map(([k, v]) => [k, encode(v)]));
-  return Object.fromEntries(Object.entries(value as object).map(([k, v]) => [k, encode(v)]));
+  if (Array.isArray(value)) return value.map(v => encode(v, wholeIsInt));
+  if (value instanceof Map) return Object.fromEntries([...value].map(([k, v]) => [k, encode(v, wholeIsInt)]));
+  return Object.fromEntries(Object.entries(value as object).map(([k, v]) => [k, encode(v, wholeIsInt)]));
 }
 
 /** str(int): CPython refuses past 4300 digits, as json.dumps on the route would too. */
@@ -55,11 +55,11 @@ const isLink = (path: string) => {
   }
 };
 
-export function attempt(call: () => unknown) {
+export function attempt(call: () => unknown, wholeIsInt = false) {
   try {
-    return { ok: encode(call()) };
+    return { ok: encode(call(), wholeIsInt) };
   } catch (error) {
-    if (!(error instanceof PyError)) throw error;
+    if (!(error instanceof PyError) && !(error instanceof StoreError)) throw error;
     return { error: [error.type, error.message] };
   }
 }
@@ -115,11 +115,11 @@ function sub(value: unknown, base: string, python: string): unknown {
   return value;
 }
 
-async function attemptAsync(make: () => Promise<unknown>) {
+async function attemptAsync(make: () => Promise<unknown>, wholeIsInt = false) {
   try {
-    return { ok: encode(await make()) };
+    return { ok: encode(await make(), wholeIsInt) };
   } catch (error) {
-    if (!(error instanceof PyError)) throw error;
+    if (!(error instanceof PyError) && !(error instanceof StoreError)) throw error;
     return { error: [error.type, error.message] };
   }
 }
@@ -187,7 +187,7 @@ async function runJob(c: Case, base: string, python: string) {
   const clock = new Clock();
   let stamps = 0, ids = 0;
   const stamp = () => `00:00:${String(++stamps).padStart(2, "0")}`;
-  const deps = { now: clock.tick, stamp, pid: () => 4242 };
+  const deps: JobDeps = { now: clock.tick, stamp, pid: () => 4242 };
   const hub = { connected: false as unknown };
   const spawned: string[] = [];
   let ops: MachineOps | undefined;
@@ -207,9 +207,9 @@ async function runJob(c: Case, base: string, python: string) {
       } else if (step.op === "text") {
         const path = step.path as string;
         out.push(existsSync(path) && lstatSync(path).isFile() ? new TextDecoder().decode(await Bun.file(path).bytes()) : null);
-      } else if (step.op === "parse_version") out.push(attempt(() => parseVersion(step.text)));
-      else if (step.op === "version") out.push(await attemptAsync(() => agentVersion(step.agent as unknown[])));
-      else if (step.op === "job") out.push(await attemptAsync(() => new Job(step.path as string, deps).main()));
+      } else if (step.op === "parse_version") out.push(attempt(() => parseVersion(step.text), true));
+      else if (step.op === "version") out.push(await attemptAsync(() => agentVersion(step.agent as unknown[]), true));
+      else if (step.op === "job") out.push(await attemptAsync(() => new Job(step.path as string, deps).main(), true));
       else if (step.op === "ops") {
         out.push(attempt(() => {
           ops = new MachineOps(step.data as string, step.home as string, (step.hermes as unknown[] | undefined) ?? null, hub, {
@@ -221,19 +221,25 @@ async function runJob(c: Case, base: string, python: string) {
             sleep: () => new Promise(() => {}),
           });
           return [ops.agent, ops.agentName, ops.platform, ops.jobPath];
-        }));
+        }, true));
       } else if (step.op === "path") {
         process.env.PATH = step.value as string;
+        out.push(null);
+      } else if (step.op === "chmod") {
+        chmodSync(step.path as string, 0o755);
+        out.push(null);
+      } else if (step.op === "patch_timeout") {
+        deps.updateTimeout = step.value as number;
         out.push(null);
       } else if (step.op === "connected") {
         hub.connected = step.value;
         out.push(null);
-      } else if (step.op === "ops_job") out.push(attempt(() => opsOf("job").job()));
-      else if (step.op === "ops_running") out.push(attempt(() => opsOf("running").running()));
-      else if (step.op === "ops_refresh") out.push(await attemptAsync(() => opsOf("refresh").refresh()));
-      else if (step.op === "ops_start") out.push(await attemptAsync(() => opsOf("start").start(step.kind, step.channel ?? null)));
+      } else if (step.op === "ops_job") out.push(attempt(() => opsOf("job").job(), true));
+      else if (step.op === "ops_running") out.push(attempt(() => opsOf("running").running(), true));
+      else if (step.op === "ops_refresh") out.push(await attemptAsync(() => opsOf("refresh").refresh(), true));
+      else if (step.op === "ops_start") out.push(await attemptAsync(() => opsOf("start").start(step.kind, step.channel ?? null), true));
       else if (step.op === "spawned") out.push([...spawned]);
-      else if (step.op === "task_name") out.push(attempt(() => taskName(step.home as string, step.agent as string)));
+      else if (step.op === "task_name") out.push(attempt(() => taskName(step.home as string, step.agent as string), true));
       else throw new Error(`unknown op ${step.op}`);
     }
   } finally {

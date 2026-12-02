@@ -203,6 +203,7 @@ def run_job(case, base):
         stamps[0] += 1
         return f"00:00:{stamps[0]:02d}"
 
+    saved_update = machine_job.UPDATE_TIMEOUT
     saved = machine_job.time.strftime, machine_job.time.time, machine_job.os.getpid, machine_ops.uuid.uuid4
     ids = [0]
 
@@ -254,6 +255,12 @@ def run_job(case, base):
             elif op == "path":
                 os.environ["PATH"] = step["value"]
                 out.append(None)
+            elif op == "chmod":
+                os.chmod(step["path"], 0o755)
+                out.append(None)
+            elif op == "patch_timeout":
+                machine_job.UPDATE_TIMEOUT = step["value"]
+                out.append(None)
             elif op == "connected":
                 hub.connected = step["value"]
                 out.append(None)
@@ -276,8 +283,9 @@ def run_job(case, base):
         loop.close()
     finally:
         os.environ["PATH"] = saved_path
+        machine_job.UPDATE_TIMEOUT = saved_update
         machine_job.time.strftime, machine_job.time.time, machine_job.os.getpid, machine_ops.uuid.uuid4 = saved
-    consts = [machine_job.UPDATE_TIMEOUT, machine_job.STEP_TIMEOUT, machine_job.LOG_TAIL, machine_ops.JOB_FILE, list(machine_ops.KINDS), machine_ops.JOB_STALE, machine_ops.UPSTREAM]
+    consts = [saved_update, machine_job.STEP_TIMEOUT, machine_job.LOG_TAIL, machine_ops.JOB_FILE, list(machine_ops.KINDS), machine_ops.JOB_STALE, machine_ops.UPSTREAM]
     return {"steps": out, "clock_calls": clock.calls, "consts": encode(consts)}
 
 

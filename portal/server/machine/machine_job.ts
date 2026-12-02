@@ -125,7 +125,7 @@ export function stem(path: string): string {
   return name;
 }
 
-export type JobDeps = { run?: Runner; now?: () => number; stamp?: () => string; pid?: () => number };
+export type JobDeps = { run?: Runner; now?: () => number; stamp?: () => string; pid?: () => number; updateTimeout?: number };
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
 const localStamp = () => {
@@ -142,8 +142,9 @@ export class Job {
   readonly now: () => number;
   readonly stamp: () => string;
   readonly pid: () => number;
+  readonly updateTimeout: number;
 
-  constructor(path: string, { run = runProcess, now = () => Date.now() / 1000, stamp = localStamp, pid = () => process.pid }: JobDeps = {}) {
+  constructor(path: string, { run = runProcess, now = () => Date.now() / 1000, stamp = localStamp, pid = () => process.pid, updateTimeout = UPDATE_TIMEOUT }: JobDeps = {}) {
     this.path = pyPath(path);
     this.state = loadJson(readText(this.path)) as Map<string, unknown>;
     this.logPath = asPath(pyItem(this.state, "log"));
@@ -152,6 +153,7 @@ export class Job {
     this.now = now;
     this.stamp = stamp;
     this.pid = pid;
+    this.updateTimeout = updateTimeout;
   }
 
   save(changes: Record<string, unknown>) {
@@ -238,7 +240,7 @@ export class Job {
       this.save({ step: "updating" });
       const argv: unknown[] = [...this.agent, "update", "--yes"];
       if (pyTruthy(pyGet(this.state, "channel"))) argv.push("--channel", pyItem(this.state, "channel"));
-      const code = await this.step(argv, UPDATE_TIMEOUT);
+      const code = await this.step(argv, this.updateTimeout);
       ok = code === 0;
       this.save({ update_exit: code });
     }

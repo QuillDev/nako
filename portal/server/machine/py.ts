@@ -85,6 +85,7 @@ const OS_ERRORS: Record<string, [number, string, string]> = {
   EISDIR: [21, "IsADirectoryError", "Is a directory"],
   ENOTDIR: [20, "NotADirectoryError", "Not a directory"],
   ELOOP: [40, "OSError", "Too many levels of symbolic links"],
+  EEXIST: [17, "FileExistsError", "File exists"],
 };
 
 /** The OSError Python raises opening `path`, from a Node fs error. Unknown codes are rethrown. */

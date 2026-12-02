@@ -376,4 +376,125 @@ export const JOB_CASES: Case[] = [
   ]),
 ];
 
-export const ALL_CASES: Case[] = [...CASES, ...JOB_CASES];
+const ops = (extra: Record<string, unknown> = {}): Step => ({ op: "ops", data: "$BASE/data", home: "$BASE/home", hermes: AGENT, platform: "posix", ...extra });
+const jobAt = (state: Record<string, unknown>) => files({ "data/mesh-job.json": JSON.stringify(state) });
+const view: Step = { op: "ops_job" };
+const start = (kind: unknown, channel?: unknown, now = 5000): Step => ({ op: "ops_start", kind, ...(channel === undefined ? {} : { channel }), now });
+const jobText: Step = { op: "text", path: "$BASE/data/mesh-job.json" };
+
+export const OPS_CASES: Case[] = [
+  job("version: the first matching line wins, any agent name, odd separators", [
+    ...[
+      "Nako Agent v1 · x", "Nako Agent v1 · x · y", "Nako Agent v1 · git abcdef0", "Nako Agent v1 · git abcdef", "Nako Agent v1 · git ABCDEF0",
+      "Nako Agent v1 (2026) · beta · sha " + "a".repeat(64), "Nako Agent v1 · sha " + "a".repeat(65), "Nako Agent  \tv2.0+local.3", "xNako Agent v1",
+      "Nako Agentv1", "Nako Agent 1.0", "Ünï Agent v1", "_ Agent v1", "Nako Agent v1 (unclosed", "Nako Agent v1 ()", "Nako Agent v1 · main ·",
+      "a\rNako Agent v9", "line one\u2028Nako Agent v3", "  Nako Agent v1   ", "Nako Agent v1\u00a0·\u00a0c", "Nako Agent v1 · ü",
+    ].map(text => ({ op: "parse_version", text })),
+    { op: "parse_version", text: 5 }, { op: "parse_version", text: null }, { op: "parse_version", text: ["Nako Agent v1"] },
+  ]),
+  job("version from a command: missing, failing, slow output, undecodable", [
+    fakeAgent("sys.stdout.buffer.write(b'Nako Agent v1\\xff')\n"), { op: "version", agent: AGENT },
+    fakeAgent("print('Nako Agent v2'); sys.exit(3)\n"), { op: "version", agent: AGENT },
+    { op: "version", agent: ["$BASE/missing"] }, { op: "version", agent: ["$BASE"] },
+  ]),
+  job("the task name is the capitalized agent name, with the profile when home is one", [
+    ...[["$BASE/home", "hermes"], ["/x/profiles/work", "nako"], ["/x/profiles/work/", "nako"], ["profiles/w", "NAKO"], ["/profiles", "ǆemo"],
+      ["/x/profile/work", "ßeta"], ["/x/profiles/.", "fi"], ["/x/Profiles/w", "a b"], ["", "x"]]
+      .map(([home, agent]) => ({ op: "task_name", home, agent })),
+  ]),
+  job("no job file yet: no job, the gateway flag and no version", [ops(), view, { op: "ops_running" }, { op: "connected", value: 1 }, view, { op: "connected", value: [] }, view]),
+  job("a job file that isn't JSON, a list, or a folder", [
+    ops(), files({ "data/mesh-job.json": "{nope" }), view, { op: "ops_running" },
+    files({ "data/mesh-job.json": "[]" }), view, { op: "ops_running" },
+    files({ "data/mesh-job.json": "[1]" }), view, { op: "ops_running" },
+    files({ "data/mesh-job.json": "5" }), view,
+    files({ "data/mesh-job.json": { hex: "7bff7d" } }), view,
+    files({ "data/mesh-job.json": { dir: true } }), view,
+  ]),
+  job("a running job shows its live log tail, cut to the last 2000 characters", [
+    ops(), files({ "data/run.log": "é".repeat(1500) + "x".repeat(600) + "\r\nend\r", "data/bad.log": { hex: "61ff62" } }),
+    jobAt({ id: "a", kind: "update", status: "running", started_at: 1000, log: "$BASE/data/run.log", log_tail: "old" }), { ...view, now: 1000 },
+    jobAt({ id: "a", kind: "update", status: "starting", started_at: 1000, log: "$BASE/data/bad.log" }), view,
+    jobAt({ id: "a", kind: "update", status: "running", started_at: 1000, log: "$BASE/data/gone.log", log_tail: "kept" }), view,
+    jobAt({ id: "a", kind: "update", status: "running", started_at: 1000, log_tail: "no log key" }), view,
+    jobAt({ id: "a", kind: "update", status: "done", started_at: 1000, log: "$BASE/data/run.log", log_tail: "final" }), view,
+  ]),
+  job("a job goes lost exactly 45 minutes after it started", [
+    ops(), files({ "data/run.log": "busy" }),
+    jobAt({ id: "a", kind: "restart", status: "running", started_at: 1000, log: "$BASE/data/run.log" }),
+    { ...view, now: 3699.5 }, { op: "ops_running", now: 3699.5 }, { ...view, now: 3700 }, { op: "ops_running", now: 3700 },
+    jobAt({ id: "a", kind: "restart", status: "starting", started_at: null }), { ...view, now: 2699 }, { ...view, now: 2700 },
+    jobAt({ id: "a", kind: "restart", status: "running", started_at: 0 }), { ...view, now: 100 },
+    jobAt({ id: "a", kind: "restart", status: "running", started_at: "soon" }), view, { op: "ops_running" },
+    jobAt({ id: "a", kind: "restart", status: "running", started_at: true }), { ...view, now: 2700 },
+    jobAt({ id: "a", kind: "restart", status: "failed", started_at: 0 }), { ...view, now: 999999 },
+    jobAt({ id: "a", kind: "restart", status: ["running"], started_at: 0 }), view,
+    jobAt({}), view, { op: "ops_running" },
+  ]),
+  job("start refuses bad kinds, a missing agent and bad channels", [
+    ops(), ...[["reboot"], [null], [["restart"]], [5]].map(([kind]) => start(kind)),
+    ...["", "a".repeat(39), "a".repeat(40), "beta-1.2", "--", "a b", "é", "١", "a_b", 5, ["x"], "..a", "a/b", "ﬁ", "²"].map(c => start("update", c)),
+    { op: "spawned" }, jobText,
+    ops({ hermes: null, agent: "nako" }), start("restart"), ops({ hermes: [], agent: "" }), start("restart"), start("bogus"),
+    { op: "spawned" },
+  ]),
+  job("start writes the job file, spawns the job and refuses a second while it runs", [
+    ops({ agent: "nako", home: "$BASE/x/profiles/work" }), start("update", "beta", 5000), jobText, { op: "text", path: "$BASE/data/mesh-job-update.log" }, { op: "spawned" },
+    start("restart", undefined, 5010.75), start("restart", undefined, 7700), jobText, { op: "spawned" },
+    files({ "data/mesh-job.json": JSON.stringify({ kind: 5, status: "running", started_at: 9000 }) }), start("start", null, 9001),
+    files({ "data/mesh-job.json": JSON.stringify({ status: "running", started_at: 9000 }) }), start("start", null, 9001.9),
+  ]),
+  job("start on windows records the platform and task", [ops({ platform: "windows", agent: "Nako" }), start("start", null, 1.5), jobText]),
+  job("start when the data folder can't be made", [files({ data: "a file" }), ops(), start("restart")]),
+  job("refresh keeps the last version when a read fails", [
+    fakeAgent(version("Nako Agent v1.0 (2026.1.1) · stable · git abcdef01")), ops(), { op: "ops_refresh" }, view,
+    fakeAgent("sys.exit(1)\n"), { op: "ops_refresh" }, view,
+    ops({ hermes: null }), { op: "ops_refresh" },
+  ]),
+  job("a windows job installs the task, stops the gateway and runs the task", [
+    fakeAgent(version("Nako Agent v1") + answer(["gateway", "install", "--if-missing", "--start-on-login", "--no-start-now"], "installed", 0) + "sys.exit(0)\n"),
+    files({ "bin/schtasks": "#!/bin/sh\necho \"schtasks $*\" >> " + JSON.stringify("$BASE/calls.jsonl") + "\ncase \"$1\" in /Query) test -e " + JSON.stringify("$BASE/task") + " ;; /Run) exit 0 ;; esac\n" }),
+    { op: "chmod", path: "$BASE/bin/schtasks" },
+    { op: "path", value: "$BASE/bin:/usr/bin:/bin" },
+    jobFile({ kind: "restart", channel: null, platform: "windows", task: "Nako_Gateway_work" }), runJob, ...after,
+    files({ task: "" }), jobFile({ kind: "start", channel: null, platform: "windows" }), runJob, ...after,
+  ]),
+  job("a windows job whose task never registers gives up", [
+    fakeAgent(version("Nako Agent v1") + "sys.exit(0)\n"),
+    files({ "bin/schtasks": "#!/bin/sh\nexit 1\n" }), { op: "chmod", path: "$BASE/bin/schtasks" },
+    { op: "path", value: "$BASE/bin:/usr/bin:/bin" },
+    jobFile({ kind: "update", channel: "", platform: "windows", task: "" }), runJob, ...after,
+  ]),
+  job("a windows job with no schtasks at all", [
+    fakeAgent(version("Nako Agent v1") + "sys.exit(0)\n"), { op: "path", value: "$BASE/empty" },
+    jobFile({ kind: "restart", channel: null, platform: "windows", task: "T" }), runJob, ...after,
+  ]),
+  job("job files the runner can't use", [
+    files({ "job.json": "{" }), runJob,
+    files({ "job.json": "[]" }), runJob,
+    files({ "job.json": JSON.stringify({ hermes: AGENT }) }), runJob,
+    files({ "job.json": JSON.stringify({ log: "$BASE/job.log" }) }), runJob,
+    files({ "job.json": JSON.stringify({ log: 5, hermes: AGENT }) }), runJob,
+    files({ "job.json": JSON.stringify({ log: "$BASE/job.log", hermes: 5 }) }), runJob,
+    files({ "job.json": JSON.stringify({ log: "$BASE/job.log", hermes: AGENT }) }), runJob, { op: "text", path: "$BASE/job.json" },
+    files({ "job.json": JSON.stringify({ log: "$BASE/nodir/job.log", hermes: AGENT, kind: "start" }) }), runJob, { op: "text", path: "$BASE/job.json" },
+    { op: "job", path: "$BASE/missing.json" },
+  ]),
+  job("a job with odd argv items and a string agent", [
+    fakeAgent(version("Nako Agent v1") + "sys.exit(0)\n"),
+    files({ "job.log": "", "job.json": JSON.stringify({ kind: "update", channel: 7, hermes: AGENT, platform: "posix", log: "$BASE/job.log" }) }), runJob, ...after,
+    files({ "job.log": "", "job.json": JSON.stringify({ kind: "restart", hermes: "$PY", platform: "posix", log: "$BASE/job.log" }) }), runJob, { op: "text", path: "$BASE/job.json" },
+    files({ "job.log": "", "job.json": JSON.stringify({ kind: "restart", hermes: [], platform: "posix", log: "$BASE/job.log" }) }), runJob, { op: "text", path: "$BASE/job.json" },
+  ]),
+  job("a job keeps unknown fields and key order, and cuts the log tail at 4000", [
+    fakeAgent(version("Nako Agent v1") + "print('é' * 5000); sys.exit(0)\n"),
+    files({ "job.log": "", "job.json": JSON.stringify({ zz: { nested: [1, 2.5, null] }, kind: "start", log: "$BASE/job.log", hermes: AGENT, platform: "posix", id: "keep", started_at: 1.0, n: 10 ** 20 }) }),
+    runJob, ...after,
+  ]),
+  job("a step that runs past its timeout gives up", [
+    fakeAgent(version("Nako Agent v1") + "import time\nif sys.argv[1:2] == ['update']: time.sleep(5)\nsys.exit(0)\n"),
+    jobFile({ kind: "update", channel: null }), { op: "patch_timeout", value: 0.3 }, runJob, ...after,
+  ]),
+];
+
+export const ALL_CASES: Case[] = [...CASES, ...JOB_CASES, ...OPS_CASES];

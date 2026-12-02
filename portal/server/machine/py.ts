@@ -1,7 +1,8 @@
 // The few Python behaviors the machine modules need that the shared helpers don't have yet:
 // int() on text, int / int true division, round() of a float, and OSError messages for file reads.
 import { DIGITS } from "../transcript/unicode-tables.ts";
-import { pyRepr, pyStrip } from "../transcript/py.ts";
+import { pyLower, pyRepr, pyStrip, pyUpper } from "../transcript/py.ts";
+import { TITLE_EXCEPTIONS } from "./unicode.ts";
 import { PyError } from "../prs/py.ts";
 
 export { PyError };
@@ -84,6 +85,7 @@ const OS_ERRORS: Record<string, [number, string, string]> = {
   EISDIR: [21, "IsADirectoryError", "Is a directory"],
   ENOTDIR: [20, "NotADirectoryError", "Not a directory"],
   ELOOP: [40, "OSError", "Too many levels of symbolic links"],
+  EEXIST: [17, "FileExistsError", "File exists"],
 };
 
 /** The OSError Python raises opening `path`, from a Node fs error. Unknown codes are rethrown. */
@@ -103,3 +105,23 @@ export function pyPath(text: string): string {
 }
 
 export const joinPath = (dir: string, name: string) => (dir === "." ? name : dir.endsWith("/") ? dir + name : `${dir}/${name}`);
+
+const titleMap = new Map<number, string>(TITLE_EXCEPTIONS);
+
+/** str.capitalize(): the first character in title case, the rest lower. */
+export function capitalize(text: string): string {
+  const points = Array.from(text);
+  if (!points.length) return "";
+  const first = points[0]!, code = first.codePointAt(0)!;
+  return (titleMap.get(code) ?? pyUpper(first)) + pyLower(points.slice(1).join(""));
+}
+
+/** Path(path).with_suffix(suffix) for a non-empty suffix starting with ".". */
+export function withSuffix(path: string, suffix: string): string {
+  const slash = path.lastIndexOf("/");
+  const dir = path.slice(0, slash + 1), name = path.slice(slash + 1);
+  const i = name.lastIndexOf(".");
+  const stem = i !== -1 && name.slice(0, i).replace(/^\.+/, "") ? name.slice(0, i) : name;
+  if (!stem || path === "." || path === "/") throw new PyError("ValueError", `PosixPath(${pyRepr(path)}) has an empty name`);
+  return dir + stem + suffix;
+}

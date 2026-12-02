@@ -17,7 +17,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "dashboard"))
 
-from portal import environments, machine_load  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+from portal import environments, machine_job, machine_load, machine_ops, release_update, restart_panel  # noqa: E402
+from portal.store import Store  # noqa: E402
 
 
 def encode(value):
@@ -190,16 +193,335 @@ async def _run_env(case, base):
     return {"steps": out, "clock_calls": clock.calls, "consts": encode([environments.MAX_ITEMS, environments.MAX_LINKS, list(environments.STATUSES)])}
 
 
-RUNNERS = {"machine_load": run_load, "environments": run_env}
+class Hub:
+    connected = False
+
+
+def run_job(case, base):
+    """machine_job.Job and machine_ops.MachineOps with the clock, pid, ids and log stamps injected."""
+    clock = Clock()
+    stamps = [0]
+
+    def stamp(_fmt):
+        stamps[0] += 1
+        return f"00:00:{stamps[0]:02d}"
+
+    saved_update = machine_job.UPDATE_TIMEOUT
+    saved = machine_job.time.strftime, machine_job.time.time, machine_job.os.getpid, machine_ops.uuid.uuid4
+    ids = [0]
+
+    class Id:
+        def __init__(self):
+            ids[0] += 1
+            self.hex = f"{ids[0]:04d}" + "a" * 28
+
+    machine_job.time.strftime = stamp
+    machine_job.time.time = clock
+    machine_job.os.getpid = lambda: 4242
+    machine_ops.uuid.uuid4 = Id
+    saved_path = os.environ["PATH"]
+    # Every command's timeout, as the job passes it to subprocess.run.
+    timeouts = []
+    real_run = machine_job.subprocess.run
+
+    def recording_run(argv, *args, **kwargs):
+        timeouts.append([Path(str(argv[0])).name, kwargs.get("timeout")])
+        return real_run(argv, *args, **kwargs)
+
+    machine_job.subprocess.run = recording_run
+    hub = Hub()
+    ops = None
+    spawned = []
+    out = []
+    try:
+        loop = asyncio.new_event_loop()
+        for raw in case["steps"]:
+            step = sub(raw, base)
+            op = step["op"]
+            if "now" in step:
+                clock.now = float(step["now"])
+            if op == "files":
+                put(base, step["files"])
+                out.append(None)
+            elif op == "text":
+                path = Path(step["path"])
+                out.append(path.read_bytes().decode("utf-8", "replace") if path.is_file() else None)
+            elif op == "parse_version":
+                out.append(attempt(lambda step=step: machine_job.parse_version(step["text"])))
+            elif op == "version":
+                out.append(attempt(lambda step=step: machine_job.hermes_version(step["agent"])))
+            elif op == "job":
+                out.append(attempt(lambda step=step: machine_job.Job(step["path"]).main()))
+            elif op == "ops":
+                kwargs = {k: step[k] for k in ("agent", "platform") if k in step}
+                # The default clock is bound when the module loads, so it is passed in.
+                kwargs["clock"] = clock
+
+                def make(step=step, kwargs=kwargs):
+                    nonlocal ops
+                    ops = machine_ops.MachineOps(step["data"], step["home"], step.get("hermes"), hub, **kwargs)
+                    ops._spawn = lambda: spawned.append(str(ops.job_path))
+                    return [ops.hermes, ops.agent, ops.platform, str(ops.job_path)]
+
+                out.append(attempt(make))
+            elif op == "path":
+                os.environ["PATH"] = step["value"]
+                out.append(None)
+            elif op == "timeouts":
+                out.append(encode(timeouts))
+                timeouts.clear()
+            elif op == "chmod":
+                os.chmod(step["path"], 0o755)
+                out.append(None)
+            elif op == "patch_timeout":
+                machine_job.UPDATE_TIMEOUT = step["value"]
+                out.append(None)
+            elif op == "connected":
+                hub.connected = step["value"]
+                out.append(None)
+            elif op == "ops_job":
+                out.append(attempt(ops.job))
+            elif op == "ops_running":
+                out.append(attempt(ops.running))
+            elif op == "ops_refresh":
+                out.append(attempt(lambda: loop.run_until_complete(ops.refresh())))
+            elif op == "ops_start":
+                out.append(attempt(lambda step=step: loop.run_until_complete(ops.start(step["kind"], step.get("channel")))))
+            elif op == "spawned":
+                out.append(list(spawned))
+            elif op == "task_name":
+                out.append(attempt(lambda step=step: machine_ops._task_name(step["home"], step["agent"])))
+            else:
+                raise SystemExit(f"unknown op {op}")
+        for task in asyncio.all_tasks(loop):
+            task.cancel()
+        loop.close()
+    finally:
+        machine_job.subprocess.run = real_run
+        os.environ["PATH"] = saved_path
+        machine_job.UPDATE_TIMEOUT = saved_update
+        machine_job.time.strftime, machine_job.time.time, machine_job.os.getpid, machine_ops.uuid.uuid4 = saved
+    consts = [saved_update, machine_job.STEP_TIMEOUT, machine_job.LOG_TAIL, machine_ops.JOB_FILE, list(machine_ops.KINDS), machine_ops.JOB_STALE, machine_ops.UPSTREAM]
+    return {"steps": out, "clock_calls": clock.calls, "consts": encode(consts)}
+
+
+class FakeWorld:
+    """The service manager and GitHub as a case scripts them: each command or url answers from a table
+    (the last answer repeats), and every call is recorded."""
+
+    def __init__(self):
+        self.answers = {}
+        self.calls = []
+
+    def run(self, argv):
+        key = " ".join(argv)
+        self.calls.append(key)
+        for prefix, answers in self.answers.items():
+            if key.endswith(prefix) or prefix in key:
+                answer = answers.pop(0) if len(answers) > 1 else answers[0]
+                if answer.get("files"):
+                    put(self.base, answer["files"])
+                return answer["code"], answer["out"]
+        raise AssertionError(key)
+
+    def fetch(self, url):
+        self.calls.append(url)
+        answer = self.answers.get("fetch", [{"body": {}}])[0]
+        if "error" in answer:
+            kind, text = answer["error"]
+            raise {"OSError": OSError, "ValueError": ValueError, "KeyError": KeyError, "TypeError": TypeError}[kind](text)
+        return answer["body"]
+
+
+def run_release(case, base):
+    return asyncio.run(_run_release(case, base))
+
+
+async def _run_release(case, base):
+    clock = Clock()
+    world = FakeWorld()
+    world.base = base
+    update = None
+    out = []
+    for raw in case["steps"]:
+        step = sub(raw, base)
+        op = step["op"]
+        if "now" in step:
+            clock.now = float(step["now"])
+        if op == "files":
+            put(base, step["files"])
+            out.append(None)
+        elif op == "answer":
+            world.answers[step["key"]] = step["answers"]
+            out.append(None)
+        elif op == "new":
+            update = release_update.ReleaseUpdate(step.get("root", str(base)), run=world.run, fetch=world.fetch, platform=step.get("platform", "linux"), clock=clock)
+            out.append(None)
+        elif op == "view":
+            out.append(await attempt_async(lambda step=step, update=update: update.view(step.get("fresh", False))))
+        elif op == "start":
+            out.append(await attempt_async(update.start))
+        elif op == "calls":
+            out.append(list(world.calls))
+            world.calls.clear()
+        elif op == "ref":
+            out.append(attempt(lambda step=step: release_update._ref(step["version"])))
+        elif op == "state":
+            out.append(encode([update.latest, update.checked, update.error, update.target, update.started]))
+        else:
+            raise SystemExit(f"unknown op {op}")
+    consts = [release_update.CHECK_EVERY, release_update.START_GRACE]
+    return {"steps": out, "clock_calls": clock.calls, "consts": encode(consts)}
+
+
+class Gateway:
+    """The hub and its gateway as a case scripts them: the live work snapshot, link drops, the handoff
+    and each thread's pause or resume answer (else the pytest fake's behavior)."""
+
+    def __init__(self):
+        self.live = None
+        self.connected = False
+        self.work_errors = 0
+        self.handoff = {}
+        self.answers = []
+        self.calls = []
+
+    async def restart_work(self):
+        if self.work_errors:
+            self.work_errors -= 1
+            raise ConnectionError("link closed")
+        return self.live
+
+    async def restart_thread(self, row, resume):
+        self.calls.append([row.get("turn"), resume])
+        if self.answers:
+            answer = self.answers.pop(0)
+            if answer.get("error"):
+                raise {"ConnectionError": ConnectionError, "RuntimeError": RuntimeError}[answer["error"]]("thread call failed")
+            if answer.get("clear_work"):
+                self.live["work"] = []
+            return answer["status"]
+        if resume:
+            return "Resumed"
+        self.live["work"].remove(row)
+        return "Pause requested"
+
+    async def gateway_handoff(self):
+        self.calls.append(["handoff"])
+        if "then" in self.handoff:
+            self.live = self.handoff["then"]
+            self.connected = self.live is not None
+        if self.handoff.get("error"):
+            raise ConnectionError("old gateway went away")
+
+
+class Ops:
+    def __init__(self, busy, fail):
+        self.busy = busy
+        self.fail = fail
+        self.jobs = []
+
+    def running(self):
+        return self.busy
+
+    async def start(self, kind):
+        self.jobs.append(kind)
+        if self.fail:
+            raise ValueError(self.fail)
+
+
+def run_panel(case, base):
+    return asyncio.run(_run_panel(case, base))
+
+
+async def _run_panel(case, base):
+    clock = Clock()
+    mono = [0.0]
+    sleeps = {"count": 0, "limit": None}
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(seconds):
+        mono[0] += seconds
+        sleeps["count"] += 1
+        if sleeps["limit"] is not None and sleeps["count"] > sleeps["limit"]:
+            raise asyncio.CancelledError
+        await real_sleep(0)
+
+    saved = restart_panel.time, restart_panel.asyncio
+    restart_panel.time = SimpleNamespace(time=clock, monotonic=lambda: mono[0])
+    restart_panel.asyncio = SimpleNamespace(sleep=fake_sleep, Lock=asyncio.Lock, create_task=asyncio.create_task, CancelledError=asyncio.CancelledError)
+    store = Store(base / "store" / "portal.db")
+    gateway = Gateway()
+    hub = SimpleNamespace(connected=False, backend=gateway)
+    portal = SimpleNamespace(store=store, hub=hub, ops=None)
+    panel = restart_panel.RestartPanel(portal)
+    out = []
+    try:
+        for raw in case["steps"]:
+            step = sub(raw, base)
+            op = step["op"]
+            if "now" in step:
+                clock.now = float(step["now"])
+            if op == "live":
+                gateway.live = step["value"]
+                hub.connected = step.get("connected", step["value"] is not None)
+                out.append(None)
+            elif op == "gateway":
+                gateway.work_errors = step.get("work_errors", gateway.work_errors)
+                gateway.handoff = step.get("handoff", gateway.handoff)
+                gateway.answers = step.get("answers", gateway.answers)
+                out.append(None)
+            elif op == "ops":
+                portal.ops = None if step.get("none") else Ops(step.get("busy", False), step.get("fail"))
+                out.append(None)
+            elif op == "request":
+                out.append(await attempt_async(lambda step=step: panel.request(step.get("body"))))
+            elif op == "tick":
+                out.append(await attempt_async(panel.tick))
+            elif op == "watch":
+                sleeps["count"], sleeps["limit"] = 0, step["ticks"]
+                try:
+                    await panel.watch()
+                except asyncio.CancelledError:
+                    pass
+                sleeps["limit"] = None
+                out.append(None)
+            elif op == "lifecycle":
+                life = panel.lifecycle(None)
+                await anext(life)
+                await life.aclose()
+                out.append(None)
+            elif op == "plan":
+                out.append(await attempt_async(lambda: asyncio.sleep(0, panel.plan())))
+            elif op == "set_plan":
+                store.set_meta("gateway_restart_plan", step["value"])
+                out.append(None)
+            elif op == "meta":
+                rows = store._run("SELECT value FROM meta WHERE key=?", ("gateway_restart_plan",))
+                out.append(rows[0][0] if rows else None)
+            elif op == "calls":
+                out.append(encode([gateway.calls, portal.ops.jobs if isinstance(portal.ops, Ops) else None, gateway.live, mono[0]]))
+                gateway.calls = []
+            else:
+                raise SystemExit(f"unknown op {op}")
+    finally:
+        restart_panel.time, restart_panel.asyncio = saved
+        store.db.close()
+    return {"steps": out, "clock_calls": clock.calls}
+
+
+RUNNERS = {"machine_load": run_load, "environments": run_env, "machine_job": run_job, "release_update": run_release, "restart_panel": run_panel}
 
 
 def main():
     cases = json.loads(Path(sys.argv[1]).read_text())
     root = Path(sys.argv[2])
+    keep = sys.argv[3:] == ["--keep"]
     for i, case in enumerate(cases):
         base = root / str(i)
-        shutil.rmtree(base, ignore_errors=True)
-        base.mkdir(parents=True)
+        if not keep:
+            shutil.rmtree(base, ignore_errors=True)
+        base.mkdir(parents=True, exist_ok=True)
         result = {"case": case["name"], **RUNNERS[case["module"]](case, base)}
         sys.stdout.write(json.dumps(result, separators=(",", ":")) + "\n")
 

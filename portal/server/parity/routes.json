@@ -417,14 +417,14 @@
   "method": "POST",
   "path": "/api/register/options",
   "pattern": "/api/register/options",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "POST",
   "path": "/api/register/finish",
   "pattern": "/api/register/finish",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",

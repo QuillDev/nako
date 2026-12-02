@@ -9,6 +9,7 @@ import { portal, portalOrigin } from "./reply.ts";
 import { accountRoutes } from "./routes/account.ts";
 import { secretsRoutes } from "./routes/secrets.ts";
 import { servicesRoutes } from "./routes/services.ts";
+import { voiceRoutes } from "./routes/voice.ts";
 import { Environments } from "./machine/environments.ts";
 import { ReleaseUpdate } from "./machine/release_update.ts";
 import { Store } from "./store/store.ts";
@@ -43,6 +44,7 @@ if (routes.some((route) => route.mode === "native")) {
       data: config.data, androidCert: cert, androidReleaseDir: config.android_release_dir || undefined, desktopReleaseDir: config.desktop_release_dir || undefined,
     }),
     ...secretsRoutes(store, portalOrigin(config.origin), link.call),
+    ...voiceRoutes(store, portalOrigin(config.origin), config.data),
     ...servicesRoutes(store, portalOrigin(config.origin), {
       environments: config.environments_command ? new Environments(config.environments_command, { stopCommand: config.environments_stop_command ?? null }) : null,
       releaseUpdate: new ReleaseUpdate(),

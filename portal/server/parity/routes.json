@@ -1089,21 +1089,21 @@
   "method": "POST",
   "path": "/api/desktop/link",
   "pattern": "/api/desktop/link",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "HEAD",
   "path": "/api/desktop/session",
   "pattern": "/api/desktop/session",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/desktop/session",
   "pattern": "/api/desktop/session",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",

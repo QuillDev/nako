@@ -237,6 +237,8 @@ class TurnRunner {
   /** The round being streamed, kept so an abort can persist what arrived. */
   #partial: RoundOutput | null = null;
   #providerRanTool = false;
+  /** Prompt size the model reported for the last round, when that round was a single model call. */
+  #measuredTokens = 0;
   readonly #toolPreambles = new Map<string, string>();
 
   constructor(opts: RunTurnOptions) {
@@ -314,12 +316,14 @@ class TurnRunner {
         systemPrompt: this.#opts.systemPrompt,
         contextWindow: byteLimit === undefined ? modelWindow : Math.min(modelWindow, Math.floor(byteLimit / 4)),
         force,
+        measuredTokens: this.#measuredTokens,
         thresholdRatio: settings.thresholdRatio,
         // On a byte-limit rejection, keep the latest user input intact and summarize prior work.
         keepRatio: byteLimit === undefined ? settings.keepRatio : 0,
         signal: this.#opts.signal,
       }));
       if (result.compacted) {
+        this.#measuredTokens = 0;
         endedSpan("compacted", 0, { tokensBefore: result.tokensBefore, forced: force });
         this.#callbacks.onCompaction?.(result.summary ?? "");
       }
@@ -450,6 +454,8 @@ class TurnRunner {
       }
       case "usage":
         addUsage(this.#usage, event.usage);
+        // A provider that ran its own tools reports several calls added together, which says nothing about one prompt.
+        this.#measuredTokens = this.#providerRanTool ? 0 : event.usage.inputTokens;
         await this.#opts.store.recordUsage({ sessionId: this.#opts.sessionId, model: route.model, provider: route.provider, ...event.usage });
         break;
       default:

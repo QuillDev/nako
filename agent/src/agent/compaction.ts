@@ -13,6 +13,8 @@ import { fitImageForModelSync, sniffImageType } from "../tools/vision.ts";
 export const COMPACTION_FINISH_REASON = "compaction";
 /** Compact once the estimate passes this share of the context window. */
 export const COMPACTION_THRESHOLD = 0.8;
+/** A chat compacts by this size even in a larger window: rounds past it are slow and reread the whole prompt. */
+export const COMPACTION_TOKEN_CAP = 400_000;
 const SUMMARY_PREFIX = "[Compacted conversation summary]\n";
 const IMAGE_ATTACH_RE = /\[Image attached at:\s*([^\n\]]+)\]/g;
 const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -141,6 +143,8 @@ export type CompactionOptions = {
   force?: boolean;
   /** Share of the window the kept recent turns may use after compacting. */
   keepRatio?: number;
+  /** Prompt size the model reported for the last round; the estimate is scaled up to it when it runs low. */
+  measuredTokens?: number;
   signal?: AbortSignal;
 };
 
@@ -156,8 +160,10 @@ export async function compactIfNeeded(opts: CompactionOptions): Promise<Compacti
   const rows = await opts.store.getMessages(opts.sessionId, { activeOnly: true });
   const { summaries, conversation } = splitHistory(rows);
   const messages = conversation.map((r) => rowToMessage(r));
-  const tokensBefore = estimateTokens([...summaryMessages(summaries), ...messages], opts.systemPrompt);
-  const threshold = opts.contextWindow * (opts.thresholdRatio ?? COMPACTION_THRESHOLD);
+  const estimated = estimateTokens([...summaryMessages(summaries), ...messages], opts.systemPrompt);
+  const scale = Math.max(1, (opts.measuredTokens ?? 0) / estimated);
+  const tokensBefore = Math.ceil(estimated * scale);
+  const threshold = Math.min(opts.contextWindow * (opts.thresholdRatio ?? COMPACTION_THRESHOLD), COMPACTION_TOKEN_CAP);
   if (!opts.force && tokensBefore <= threshold) return { compacted: false, tokensBefore };
 
   const latestUser = conversation.findLastIndex(row => row.role === "user");
@@ -166,7 +172,7 @@ export async function compactIfNeeded(opts: CompactionOptions): Promise<Compacti
   let kept = 0;
   // Walk backwards in complete rounds. A retained tool result must have its assistant call.
   for (let i = conversation.length - 1; i >= 0; i--) {
-    kept += estimateTokens([messages[i]!]);
+    kept += estimateTokens([messages[i]!]) * scale;
     if (kept > keepBudget) break;
     if (conversation[i]!.role !== "tool") cut = i;
   }

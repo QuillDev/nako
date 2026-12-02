@@ -1,0 +1,1507 @@
+[
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/gateway/restart",
+  "pattern": "/api/gateway/restart",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/gateway/restart",
+  "pattern": "/api/gateway/restart",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/gateway/restart",
+  "pattern": "/api/gateway/restart",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/me",
+  "pattern": "/api/me",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/me",
+  "pattern": "/api/me",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/me/name",
+  "pattern": "/api/me/name",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/signoff",
+  "pattern": "/api/signoff",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/signoff",
+  "pattern": "/api/signoff",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/signoff",
+  "pattern": "/api/signoff",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/voice",
+  "pattern": "/api/voice",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/voice",
+  "pattern": "/api/voice",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/voice/providers",
+  "pattern": "/api/voice/providers",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/voice/providers/{provider}/remove",
+  "pattern": "/api/voice/providers/(?<provider>[^{}/]+)/remove",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/voice/providers/{provider}/options",
+  "pattern": "/api/voice/providers/(?<provider>[^{}/]+)/options",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/voice/providers/{provider}/options",
+  "pattern": "/api/voice/providers/(?<provider>[^{}/]+)/options",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/voice/active",
+  "pattern": "/api/voice/active",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/voice/speed",
+  "pattern": "/api/voice/speed",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/voice/speak",
+  "pattern": "/api/voice/speak",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/voice/clips/{clip}",
+  "pattern": "/api/voice/clips/(?<clip>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/voice/clips/{clip}",
+  "pattern": "/api/voice/clips/(?<clip>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/profile",
+  "pattern": "/api/profile",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/profile",
+  "pattern": "/api/profile",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/backend",
+  "pattern": "/api/backend",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/backend",
+  "pattern": "/api/backend",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/backend",
+  "pattern": "/api/backend",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/profile",
+  "pattern": "/api/profile",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/model/options",
+  "pattern": "/api/model/options",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/model/options",
+  "pattern": "/api/model/options",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/model",
+  "pattern": "/api/model",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/model",
+  "pattern": "/api/model",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/model",
+  "pattern": "/api/model",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/errors",
+  "pattern": "/api/errors",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/errors",
+  "pattern": "/api/errors",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/timings",
+  "pattern": "/api/timings",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/timings",
+  "pattern": "/api/timings",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/timings/{turn}",
+  "pattern": "/api/timings/(?<turn>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/timings/{turn}",
+  "pattern": "/api/timings/(?<turn>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/votes",
+  "pattern": "/api/votes",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/votes",
+  "pattern": "/api/votes",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/usage",
+  "pattern": "/api/usage",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/usage",
+  "pattern": "/api/usage",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/usage/reset",
+  "pattern": "/api/usage/reset",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/model-picks",
+  "pattern": "/api/model\\-picks",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/model-picks",
+  "pattern": "/api/model\\-picks",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/model-picks/presets",
+  "pattern": "/api/model\\-picks/presets",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/model-picks/presets/{id}/remove",
+  "pattern": "/api/model\\-picks/presets/(?<id>[^{}/]+)/remove",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/model-picks/favorites",
+  "pattern": "/api/model\\-picks/favorites",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/environments",
+  "pattern": "/api/environments",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/environments",
+  "pattern": "/api/environments",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/environments/{name}/stop",
+  "pattern": "/api/environments/(?<name>[^{}/]+)/stop",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/prs",
+  "pattern": "/api/prs",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/prs",
+  "pattern": "/api/prs",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/sessions/{session}/prs",
+  "pattern": "/api/sessions/(?<session>[^{}/]+)/prs",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/sessions/{session}/prs",
+  "pattern": "/api/sessions/(?<session>[^{}/]+)/prs",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/machine-load",
+  "pattern": "/api/machine\\-load",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/machine-load",
+  "pattern": "/api/machine\\-load",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/release",
+  "pattern": "/api/release",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/release",
+  "pattern": "/api/release",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/release/update",
+  "pattern": "/api/release/update",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/register/options",
+  "pattern": "/api/register/options",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/register/finish",
+  "pattern": "/api/register/finish",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/login/options",
+  "pattern": "/api/login/options",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/login/finish",
+  "pattern": "/api/login/finish",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/logout",
+  "pattern": "/api/logout",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/passkeys",
+  "pattern": "/api/passkeys",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/passkeys",
+  "pattern": "/api/passkeys",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/passkeys/{id}/remove",
+  "pattern": "/api/passkeys/(?<id>[^{}/]+)/remove",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/sessions",
+  "pattern": "/api/sessions",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/sessions",
+  "pattern": "/api/sessions",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/search",
+  "pattern": "/api/search",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/search",
+  "pattern": "/api/search",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/sessions",
+  "pattern": "/api/sessions",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/sessions/{session}",
+  "pattern": "/api/sessions/(?<session>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/sessions/{session}",
+  "pattern": "/api/sessions/(?<session>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/sessions/{session}/model",
+  "pattern": "/api/sessions/(?<session>[^{}/]+)/model",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/sessions/{session}/model",
+  "pattern": "/api/sessions/(?<session>[^{}/]+)/model",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/sessions/{session}/model",
+  "pattern": "/api/sessions/(?<session>[^{}/]+)/model",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/sessions/{session}/messages",
+  "pattern": "/api/sessions/(?<session>[^{}/]+)/messages",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/sessions/{session}/stop",
+  "pattern": "/api/sessions/(?<session>[^{}/]+)/stop",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/sessions/{session}/command",
+  "pattern": "/api/sessions/(?<session>[^{}/]+)/command",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/sessions/{session}/processes",
+  "pattern": "/api/sessions/(?<session>[^{}/]+)/processes",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/sessions/{session}/processes",
+  "pattern": "/api/sessions/(?<session>[^{}/]+)/processes",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/sessions/{session}/processes/{process}/log",
+  "pattern": "/api/sessions/(?<session>[^{}/]+)/processes/(?<process>[^{}/]+)/log",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/sessions/{session}/processes/{process}/log",
+  "pattern": "/api/sessions/(?<session>[^{}/]+)/processes/(?<process>[^{}/]+)/log",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/commands",
+  "pattern": "/api/commands",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/commands",
+  "pattern": "/api/commands",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/sessions/{session}/archive",
+  "pattern": "/api/sessions/(?<session>[^{}/]+)/archive",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/sessions/{session}/pin",
+  "pattern": "/api/sessions/(?<session>[^{}/]+)/pin",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/sessions/{session}/votes",
+  "pattern": "/api/sessions/(?<session>[^{}/]+)/votes",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/sessions/{session}/votes",
+  "pattern": "/api/sessions/(?<session>[^{}/]+)/votes",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/sessions/{session}/votes",
+  "pattern": "/api/sessions/(?<session>[^{}/]+)/votes",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/sessions/{session}/title",
+  "pattern": "/api/sessions/(?<session>[^{}/]+)/title",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/sessions/{session}/group",
+  "pattern": "/api/sessions/(?<session>[^{}/]+)/group",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/sessions/{session}/meta",
+  "pattern": "/api/sessions/(?<session>[^{}/]+)/meta",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/groups",
+  "pattern": "/api/groups",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/groups",
+  "pattern": "/api/groups",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/groups",
+  "pattern": "/api/groups",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/groups/{group}",
+  "pattern": "/api/groups/(?<group>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/groups/{group}",
+  "pattern": "/api/groups/(?<group>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/groups/{group}/overview",
+  "pattern": "/api/groups/(?<group>[^{}/]+)/overview",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/groups/{group}/overview",
+  "pattern": "/api/groups/(?<group>[^{}/]+)/overview",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/groups/{group}/spawn",
+  "pattern": "/api/groups/(?<group>[^{}/]+)/spawn",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/groups/{group}/broadcast",
+  "pattern": "/api/groups/(?<group>[^{}/]+)/broadcast",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/groups/{group}/archive-idle",
+  "pattern": "/api/groups/(?<group>[^{}/]+)/archive\\-idle",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/groups/{group}",
+  "pattern": "/api/groups/(?<group>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/groups/{group}/remove",
+  "pattern": "/api/groups/(?<group>[^{}/]+)/remove",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/requests/{request}",
+  "pattern": "/api/requests/(?<request>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/secrets",
+  "pattern": "/api/secrets",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/secrets",
+  "pattern": "/api/secrets",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/secrets/{name}",
+  "pattern": "/api/secrets/(?<name>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/secrets/{name}",
+  "pattern": "/api/secrets/(?<name>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/secrets/{name}",
+  "pattern": "/api/secrets/(?<name>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/secrets/{name}/remove",
+  "pattern": "/api/secrets/(?<name>[^{}/]+)/remove",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/providers",
+  "pattern": "/api/providers",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/providers",
+  "pattern": "/api/providers",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/providers/{slug}/key",
+  "pattern": "/api/providers/(?<slug>[^{}/]+)/key",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/providers/{slug}/remove",
+  "pattern": "/api/providers/(?<slug>[^{}/]+)/remove",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/providers/{slug}/signin",
+  "pattern": "/api/providers/(?<slug>[^{}/]+)/signin",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/providers/{slug}/signin/{session}",
+  "pattern": "/api/providers/(?<slug>[^{}/]+)/signin/(?<session>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/providers/{slug}/signin/{session}",
+  "pattern": "/api/providers/(?<slug>[^{}/]+)/signin/(?<session>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/providers/{slug}/accounts/signin",
+  "pattern": "/api/providers/(?<slug>[^{}/]+)/accounts/signin",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/providers/{slug}/accounts/signin/{attempt}",
+  "pattern": "/api/providers/(?<slug>[^{}/]+)/accounts/signin/(?<attempt>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/providers/{slug}/accounts/signin/{attempt}",
+  "pattern": "/api/providers/(?<slug>[^{}/]+)/accounts/signin/(?<attempt>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/providers/{slug}/accounts/signin/{attempt}/code",
+  "pattern": "/api/providers/(?<slug>[^{}/]+)/accounts/signin/(?<attempt>[^{}/]+)/code",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/providers/{slug}/accounts/signin/{attempt}/cancel",
+  "pattern": "/api/providers/(?<slug>[^{}/]+)/accounts/signin/(?<attempt>[^{}/]+)/cancel",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/providers/{slug}/accounts/{account}/remove",
+  "pattern": "/api/providers/(?<slug>[^{}/]+)/accounts/(?<account>[^{}/]+)/remove",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/mcp",
+  "pattern": "/api/mcp",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/mcp",
+  "pattern": "/api/mcp",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/mcp/catalog",
+  "pattern": "/api/mcp/catalog",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/mcp/catalog",
+  "pattern": "/api/mcp/catalog",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/mcp/catalog/{name}/install",
+  "pattern": "/api/mcp/catalog/(?<name>[^{}/]+)/install",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/mcp/servers",
+  "pattern": "/api/mcp/servers",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/mcp/servers/{name}/enabled",
+  "pattern": "/api/mcp/servers/(?<name>[^{}/]+)/enabled",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/mcp/servers/{name}/remove",
+  "pattern": "/api/mcp/servers/(?<name>[^{}/]+)/remove",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/mcp/servers/{name}/test",
+  "pattern": "/api/mcp/servers/(?<name>[^{}/]+)/test",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/mcp/servers/{name}/tools",
+  "pattern": "/api/mcp/servers/(?<name>[^{}/]+)/tools",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/mcp/servers/{name}/signin",
+  "pattern": "/api/mcp/servers/(?<name>[^{}/]+)/signin",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/mcp/signin/{flow}",
+  "pattern": "/api/mcp/signin/(?<flow>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/mcp/signin/{flow}",
+  "pattern": "/api/mcp/signin/(?<flow>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/mcp/signin/{flow}/cancel",
+  "pattern": "/api/mcp/signin/(?<flow>[^{}/]+)/cancel",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/mcp/oauth/callback/{name}",
+  "pattern": "/api/mcp/oauth/callback/(?<name>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/mcp/oauth/callback/{name}",
+  "pattern": "/api/mcp/oauth/callback/(?<name>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/file",
+  "pattern": "/api/file",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/file",
+  "pattern": "/api/file",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/inbox",
+  "pattern": "/api/inbox",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/inbox",
+  "pattern": "/api/inbox",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/mesh",
+  "pattern": "/api/mesh",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/mesh",
+  "pattern": "/api/mesh",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/mesh/machines",
+  "pattern": "/api/mesh/machines",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/mesh/plugin-source",
+  "pattern": "/api/mesh/plugin\\-source",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/mesh/machines/{machine}/remove",
+  "pattern": "/api/mesh/machines/(?<machine>[^{}/]+)/remove",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/push/key",
+  "pattern": "/api/push/key",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/push/key",
+  "pattern": "/api/push/key",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/push/subscribe",
+  "pattern": "/api/push/subscribe",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/android/release",
+  "pattern": "/api/android/release",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/android/release",
+  "pattern": "/api/android/release",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/android/nako.apk",
+  "pattern": "/android/nako\\.apk",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/android/nako.apk",
+  "pattern": "/android/nako\\.apk",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/.well-known/assetlinks.json",
+  "pattern": "/\\.well\\-known/assetlinks\\.json",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/.well-known/assetlinks.json",
+  "pattern": "/\\.well\\-known/assetlinks\\.json",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "POST",
+  "path": "/api/desktop/link",
+  "pattern": "/api/desktop/link",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/desktop/session",
+  "pattern": "/api/desktop/session",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/desktop/session",
+  "pattern": "/api/desktop/session",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/api/desktop/release",
+  "pattern": "/api/desktop/release",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/api/desktop/release",
+  "pattern": "/api/desktop/release",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/desktop/{file}",
+  "pattern": "/desktop/(?<file>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/desktop/{file}",
+  "pattern": "/desktop/(?<file>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/ws",
+  "pattern": "/ws",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/ws",
+  "pattern": "/ws",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/mesh",
+  "pattern": "/mesh",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/mesh",
+  "pattern": "/mesh",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/mesh/setup/{code}",
+  "pattern": "/mesh/setup/(?<code>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/mesh/setup/{code}",
+  "pattern": "/mesh/setup/(?<code>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/mesh/setup/{code}/status",
+  "pattern": "/mesh/setup/(?<code>[^{}/]+)/status",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/mesh/setup/{code}/status",
+  "pattern": "/mesh/setup/(?<code>[^{}/]+)/status",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/mesh/setup/{code}/{kind}",
+  "pattern": "/mesh/setup/(?<code>[^{}/]+)/(?<kind>sh|ps1)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/mesh/setup/{code}/{kind}",
+  "pattern": "/mesh/setup/(?<code>[^{}/]+)/(?<kind>sh|ps1)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "HEAD",
+  "path": "/{path}",
+  "pattern": "/(?<path>.*)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "public",
+  "method": "GET",
+  "path": "/{path}",
+  "pattern": "/(?<path>.*)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "POST",
+  "path": "/sessions",
+  "pattern": "/sessions",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "HEAD",
+  "path": "/sessions/{session}",
+  "pattern": "/sessions/(?<session>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "GET",
+  "path": "/sessions/{session}",
+  "pattern": "/sessions/(?<session>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "POST",
+  "path": "/sessions/{session}/messages",
+  "pattern": "/sessions/(?<session>[^{}/]+)/messages",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "POST",
+  "path": "/sessions/{session}/stop",
+  "pattern": "/sessions/(?<session>[^{}/]+)/stop",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "POST",
+  "path": "/sessions/{session}/handoff",
+  "pattern": "/sessions/(?<session>[^{}/]+)/handoff",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "HEAD",
+  "path": "/mesh/machines",
+  "pattern": "/mesh/machines",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "GET",
+  "path": "/mesh/machines",
+  "pattern": "/mesh/machines",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "HEAD",
+  "path": "/mesh/machines/{machine}/sessions",
+  "pattern": "/mesh/machines/(?<machine>[^{}/]+)/sessions",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "GET",
+  "path": "/mesh/machines/{machine}/sessions",
+  "pattern": "/mesh/machines/(?<machine>[^{}/]+)/sessions",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "POST",
+  "path": "/sessions/{session}/answer",
+  "pattern": "/sessions/(?<session>[^{}/]+)/answer",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "POST",
+  "path": "/mesh/machines/{machine}/sessions",
+  "pattern": "/mesh/machines/(?<machine>[^{}/]+)/sessions",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "POST",
+  "path": "/mesh/machines/{machine}/gateway/restart",
+  "pattern": "/mesh/machines/(?<machine>[^{}/]+)/gateway/restart",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "POST",
+  "path": "/mesh/machines/{machine}/update",
+  "pattern": "/mesh/machines/(?<machine>[^{}/]+)/update",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "HEAD",
+  "path": "/mesh/machines/{machine}/job",
+  "pattern": "/mesh/machines/(?<machine>[^{}/]+)/job",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "GET",
+  "path": "/mesh/machines/{machine}/job",
+  "pattern": "/mesh/machines/(?<machine>[^{}/]+)/job",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "POST",
+  "path": "/sessions/{session}/group",
+  "pattern": "/sessions/(?<session>[^{}/]+)/group",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "POST",
+  "path": "/sessions/{session}/meta",
+  "pattern": "/sessions/(?<session>[^{}/]+)/meta",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "HEAD",
+  "path": "/sessions/{session}/prs",
+  "pattern": "/sessions/(?<session>[^{}/]+)/prs",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "GET",
+  "path": "/sessions/{session}/prs",
+  "pattern": "/sessions/(?<session>[^{}/]+)/prs",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "POST",
+  "path": "/sessions/{session}/prs",
+  "pattern": "/sessions/(?<session>[^{}/]+)/prs",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "DELETE",
+  "path": "/sessions/{session}/prs/{owner}/{repo}/{number}",
+  "pattern": "/sessions/(?<session>[^{}/]+)/prs/(?<owner>[^{}/]+)/(?<repo>[^{}/]+)/(?<number>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "HEAD",
+  "path": "/groups",
+  "pattern": "/groups",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "GET",
+  "path": "/groups",
+  "pattern": "/groups",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "POST",
+  "path": "/groups",
+  "pattern": "/groups",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "HEAD",
+  "path": "/groups/{group}",
+  "pattern": "/groups/(?<group>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "GET",
+  "path": "/groups/{group}",
+  "pattern": "/groups/(?<group>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "HEAD",
+  "path": "/groups/{group}/overview",
+  "pattern": "/groups/(?<group>[^{}/]+)/overview",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "GET",
+  "path": "/groups/{group}/overview",
+  "pattern": "/groups/(?<group>[^{}/]+)/overview",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "POST",
+  "path": "/groups/{group}/spawn",
+  "pattern": "/groups/(?<group>[^{}/]+)/spawn",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "POST",
+  "path": "/groups/{group}/broadcast",
+  "pattern": "/groups/(?<group>[^{}/]+)/broadcast",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "POST",
+  "path": "/groups/{group}/archive-idle",
+  "pattern": "/groups/(?<group>[^{}/]+)/archive\\-idle",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "POST",
+  "path": "/groups/{group}",
+  "pattern": "/groups/(?<group>[^{}/]+)",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "POST",
+  "path": "/groups/{group}/remove",
+  "pattern": "/groups/(?<group>[^{}/]+)/remove",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "HEAD",
+  "path": "/gateway",
+  "pattern": "/gateway",
+  "mode": "forwarded"
+ },
+ {
+  "listener": "local",
+  "method": "GET",
+  "path": "/gateway",
+  "pattern": "/gateway",
+  "mode": "forwarded"
+ }
+]

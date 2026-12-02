@@ -26,6 +26,7 @@ function urlCases(): Call[] {
     `unicode https://${EMOJI}.preview.example.test https://İ.preview.example.test https://K.preview.example.test`,
     "own https://portal.preview.example.test/x and https://other.preview.example.test",
     Array.from({ length: 12 }, (_, i) => `https://h${i}.preview.example.test`).join(" "),
+    "https://k.preview.example.test/abcdefghijklmnopqrstuvwx https://k2.preview.example.test/a/abcdefghijklmnopqrstuvw_/b",
     "https://x.preview.example.test:0 https://x.preview.example.test:00080 https://x.preview.example.test:٣",
     "https://u:p@w.preview.example.test:7000/a;b?c#d https://w.preview.example.test#frag",
     "https://preview.example.test/ (just the domain) https://.preview.example.test",
@@ -73,7 +74,7 @@ function snippetCases(): Call[] {
     "", "Ready.", "## Done\n\n**Bold** and __under__ and `code` and ```fence```\n# h1\n#nospace",
     "Opened https://github.com/example/portal/pull/99 and https://demo.preview.example.test ready to merge?\n<signoff>all green</signoff>",
     "line one\nMEDIA:/tmp/a.png\n  MEDIA: /tmp/b.png\nline two", '[From another thread, not typed by the user: "T" (session s-1)]\n\nbody here',
-    long, "x".repeat(170), `${"a".repeat(158)} b c`, `${"a".repeat(159)} bc`, `${EMOJI.repeat(161)}`, `${"é ".repeat(90)}`,
+    long, "x".repeat(170), "y".repeat(160), `${"q".repeat(80)} ${"r".repeat(79)}`, `${"a".repeat(158)} b c`, `${"a".repeat(159)} bc`, `${EMOJI.repeat(161)}`, `${"é ".repeat(90)}`,
     "a\u2028b\x1cc\x85d\re", "   \n\t\n  ", "<signoff>only</signoff>", "<SIGNOFF>x</SignOff> kept", "\u3000spaced\u3000out\u3000",
     `${"z".repeat(159)}${FAMILY}tail`, "**", "`x` `y`", "https://only.example.test/link",
     ...TRAPS.map((t) => `before${t}after ${t} ${"m".repeat(150)}`),
@@ -188,6 +189,7 @@ function resultCases(): Call[] {
     c("with_results", [], null), c("with_results", [{ role: "tool", tool_call_id: "a" }], []), c("with_results", [5], []), c("with_results", [{ role: "tool", tool_call_id: ["x"] }], [{ role: "tool", tool_call_id: "a", content: "x" }]),
     c("with_results", [{ role: "tool", tool_call_id: "a" }], [{ role: "tool", tool_call_id: ["x"], content: "x" }]),
     ...[{ command: "pytest -q\nsecond line" }, { note: "fallback value" }, { path: "  ", query: " q \n2" }, { url: 5, code: "c" }, {}, [], "x", null,
+      ...["command", "path", "query", "url", "code", "name", "action", "text"].map((_, i, keys) => Object.fromEntries(keys.slice(i).reverse().map((k) => [k, `value of ${k}`]))),
       { name: "", action: "act" }, { z: 1, y: "  later  " }, { text: "x".repeat(100) }, { command: `${EMOJI.repeat(81)}` }, { command: "\u2028first\x85" }, { a: "\n\nb\nc" }].map((a) => c("context", a)),
   ];
 }
@@ -320,7 +322,11 @@ function offlineScenario(root: string): Case {
   main += row("nbad", "user", "a\n\nb", 3, { full: 1, uid: "u0", absorbed: '["u1"]' }) + row("nbad", "user", "b", 4, { full: 1, uid: "u3", absorbed: '["u2"]' }) + row("nbad", "user", "x\n\nb", 5, { full: 1, uid: "u4", absorbed: '["u2", "u2"]' });
   main += sess("slack-chat", "Slack", "c-slack", null, "slack") + sess("shared", "Root copy", "c-root");
   main += row("shared", "user", "shared needle", 100, { full: 1 }) + sess("root-only", "Root", "c-root") + row("root-only", "user", "shared needle", 300, { full: 1 });
+  for (let i = 0; i < 12; i++) main += sess(`bulk-r${i}`, `Bulk ${i}`, "c-bulk") + row(`bulk-r${i}`, "user", `haystack ${i}`, 400 + i, { full: 1 });
+  main += sess("tie-r", "Tie r", "c-tie") + row("tie-r", "user", "tiebreak", 700, { full: 1 });
   let profile = OFFLINE_SCHEMA(", display_kind TEXT, active INTEGER DEFAULT 1") + "\n";
+  for (let i = 0; i < 12; i++) profile += sess(`bulk-p${i}`, `Bulk p${i}`, "c-bulk") + row(`bulk-p${i}`, "user", `haystack p${i}`, 450 + i, { kind: null });
+  profile += sess("tie-p", "Tie p", "c-tie") + row("tie-p", "user", "tiebreak", 700, { kind: null }) + sess("tie-q", "Tie q", "c-tie") + row("tie-q", "user", "tiebreak", 700, { kind: null });
   profile += sess("work-chat", "Work", "c-work") + sess("shared", "Work copy", "c-shared") + row("work-chat", "user", "shared needle newer", 200, { kind: null });
   profile += row("shared", "user", "shared needle later", 250, { kind: null }) + sess("work-slack", "W slack", "c", null, "slack");
   let old = OFFLINE_SCHEMA() + "\n" + sess("a", "Legacy", "c", "b") + sess("b", "Legacy", "c", "a") + row("a", "user", "hello", 10) + row("a", "tool", "out", 11, { id: "t1", tool: "legacy_tool" });
@@ -343,7 +349,7 @@ function offlineScenario(root: string): Case {
     kw("Offline", { home }), c("Offline.home"),
     ...ids.flatMap((s) => [c("Offline.chat_of", s), c("Offline.title_of", s)]),
     ...["s2", "s3", "n01", "work-chat", "shared", "slack-chat", "work-slack", "alpha", "missing"].map((s) => c("Offline.thread", s)),
-    ...["shared needle", "needle", "  ", "x", "SHARED", "work"].map((s) => c("Offline.search_sessions", s)), c("Offline.search_sessions", 5),
+    ...["shared needle", "needle", "  ", "x", "SHARED", "work", "haystack", "tiebreak"].map((s) => c("Offline.search_sessions", s)), c("Offline.search_sessions", 5),
     c("home", `${root}/flat`), kw("Offline", { callable: true }), c("Offline.home"), c("Offline.thread", "flat"), c("Offline.chat_of", "flat"),
     c("home", null), c("Offline.home"), c("Offline.title_of", "flat"), c("home", 5), c("Offline.home"), c("home", `${root}/notdb`), c("Offline.title_of", "s"), c("Offline.thread", "s"),
     kw("Offline", { home: `${root}//flat/./` }), c("Offline.home"), c("Offline.title_of", "flat"),
@@ -399,10 +405,39 @@ function busyScenario(root: string): Case {
   return { name: "busy", scenario: { root, fixture, steps } };
 }
 
+/** Each scan and tail limit, with a row just inside and just outside it. */
+function limitsScenario(root: string): Case {
+  const home = `${root}/home`;
+  let sql = SCHEMA + "\n";
+  // SCAN_LIMIT: the first scan reads 4000 rows, so PR 4000 shows and PR 4001 waits for the next scan.
+  sql += session("big", "c", "big", { last: NOW - 1 });
+  sql += "INSERT INTO messages (session_id, role, content, timestamp) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3999) SELECT 'big', 'user', 'x', 1 FROM n;\n";
+  sql += msg("big", "assistant", "https://github.com/acme/r/pull/4000", 2) + msg("big", "assistant", "https://github.com/acme/r/pull/4001", 3);
+  // TAIL_ROWS: the reply is the 13th (or 12th) newest row behind tool results.
+  for (const [sid, tools] of [["tail13", 12], ["tail12", 11]] as const) {
+    sql += session(sid, "c", sid, { last: NOW - 2 }) + msg(sid, "assistant", "shall I go on?", NOW - 100);
+    for (let i = 0; i < tools; i++) sql += msg(sid, "tool", "out", NOW - 99 + i, { id: `t${i}` });
+  }
+  // TAIL_CHARS: the question mark is the 4000th or 4001st character.
+  sql += session("chars4000", "c", "chars4000", { last: NOW - 3 }) + msg("chars4000", "assistant", `${"x".repeat(3999)}?`, NOW - 50);
+  sql += session("chars4001", "c", "chars4001", { last: NOW - 4 }) + msg("chars4001", "assistant", `${"x".repeat(4000)}?`, NOW - 50);
+  // KEEP_PATHS: nine places worked in; only the repo at the 1st (or 2nd) oldest gives a branch.
+  const places = (sid: string, repoAt: number) => Array.from({ length: 9 }, (_, i) => msg(sid, "assistant", "", NOW - 40 + i, { calls: tc(call({ command: `cd ${i === repoAt ? `${root}/repo-${sid}` : `${root}/none/${sid}-${i}`} && ls` })) })).join("");
+  sql += session("paths9", "c", "paths9", { last: NOW - 5 }) + places("paths9", 0);
+  sql += session("paths8", "c", "paths8", { last: NOW - 6 }) + places("paths8", 1);
+  const fixture = [
+    { kind: "sqlite", path: `${home}/state.db`, sql },
+    { kind: "file", path: `${root}/repo-paths9/.git/HEAD`, text: "ref: refs/heads/ninth-place" },
+    { kind: "file", path: `${root}/repo-paths8/.git/HEAD`, text: "ref: refs/heads/eighth-place" },
+  ];
+  const steps: Call[] = [c("now", NOW), kw("Inspector", { home }), c("Inspector.inspect_chats", ["c"]), c("Inspector.inspect_chats", ["c"])];
+  return { name: "limits", scenario: { root, fixture, steps } };
+}
+
 /** Every case, with fixture files under `root`. */
 export function cases(root: string): Case[] {
   return [
     ...urlCases(), ...toolPlaceCases(), ...snippetCases(), ...classifyCases(), ...backgroundCases(), ...tailCases(), ...sortCases(), ...resultCases(),
-    inspectorScenario(`${root}/inspector`), branchScenario(`${root}/branch`), offlineScenario(`${root}/offline`), busyScenario(`${root}/busy`),
+    inspectorScenario(`${root}/inspector`), branchScenario(`${root}/branch`), offlineScenario(`${root}/offline`), busyScenario(`${root}/busy`), limitsScenario(`${root}/limits`),
   ];
 }

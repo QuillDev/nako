@@ -39,6 +39,7 @@ export const BACKEND_SYNC = [
   "finish_account_signin", "account_signin", "cancel_account_signin", "remove_account", "mcp_servers", "mcp_catalog",
   "mcp_install", "mcp_add", "mcp_set_enabled", "mcp_remove", "mcp_test", "mcp_set_tools", "mcp_start_signin",
   "mcp_signin", "mcp_cancel_signin", "mcp_oauth_callback", "model_options", "set_model_options", "session_model",
+  "slack_judge", "set_slack_judge",
   "votes", "chat_votes", "set_vote",
 ] as const;
 export const BACKEND_ASYNC = ["restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "resolve", "set_session_model"] as const;
@@ -752,6 +753,12 @@ export class PortalLink {
           return rt.facade.setModelOptions(rt.profile, body);
         }),
       session_model: (session: string) => rt.facade.sessionModel(rt.profile, String(session)),
+      slack_judge: () => rt.facade.slackJudge?.(rt.profile) ?? null,
+      set_slack_judge: (body: unknown) =>
+        refusing(() => {
+          if (!rt.facade.setSlackJudge) throw new ValueError("The Slack judge isn't available here");
+          return rt.facade.setSlackJudge(rt.profile, body);
+        }),
     };
   }
 }

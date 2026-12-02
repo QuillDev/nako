@@ -15,6 +15,8 @@ const API = "https://slack.com/api";
 // Slack rejects a JSON body on these with invalid_arguments; they only read form fields.
 const FORM_METHODS = new Set(["files.getUploadURLExternal", "files.info"]);
 export const SLACK_LIMIT = 3900;
+/** How many earlier messages the judge reads before deciding. */
+const JUDGE_CONTEXT_MESSAGES = 20;
 /** The runtime and agent commands; other text starting with "/" is an ordinary message. */
 const SLACK_COMMANDS = new Set(["/stop", "/compact", "/status", "/model"]);
 /** Slack eats a leading "/" as its own slash command, so "!model" stands in for "/model". */
@@ -569,24 +571,57 @@ export class SlackTransport {
   /** Earlier messages of a thread the chat starts in the middle of, such as one under a cron post. */
   async #threadContext(event: SlackMessage): Promise<string> {
     try {
-      // conversations.replies rejects a JSON body.
-      const res = await this.#fetch(`${this.#api}/conversations.replies`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${this.#options.botToken}` },
-        body: new URLSearchParams({ channel: event.channel, ts: event.thread_ts!, limit: "50" }),
-      });
-      const json = z.looseObject({ ok: z.boolean(), messages: z.array(z.looseObject({ ts: z.string(), user: z.string().optional(), text: z.string().default("") })).default([]) }).parse(await res.json());
-      const lines = await Promise.all(json.messages
-        .filter((m) => Number(m.ts) < Number(event.ts) && m.text.trim())
-        .map(async (m) => {
-          if (m.user && m.user === this.#botUserId) return `you (bot): ${m.text.trim()}`;
-          const name = m.user ? await this.#displayName({ user: m.user }) : null;
-          return `<@${m.user ?? "unknown"}>${name ? ` (${name})` : ""}: ${m.text.trim()}`;
-        }));
+      const lines = await this.#earlier(event, 50);
       return lines.length ? `[Thread context: earlier messages in this Slack thread]\n${lines.join("\n")}\n[End of thread context]\n\n` : "";
     } catch (error) {
       console.error("slack: couldn't read the thread history", error);
       return "";
+    }
+  }
+
+  /** The messages before this one in its thread, or in its channel when it's top-level, oldest first, one line each. */
+  async #earlier(event: SlackMessage, limit: number): Promise<string[]> {
+    // conversations.replies and conversations.history reject a JSON body.
+    const [method, params] = event.thread_ts
+      ? ["conversations.replies", { channel: event.channel, ts: event.thread_ts }]
+      : ["conversations.history", { channel: event.channel, latest: event.ts }];
+    const res = await this.#fetch(`${this.#api}/${method}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${this.#options.botToken}` },
+      body: new URLSearchParams({ ...params, limit: String(limit) }),
+    });
+    const json = z.looseObject({ ok: z.boolean(), messages: z.array(z.looseObject({ ts: z.string(), user: z.string().optional(), text: z.string().default("") })).default([]) }).parse(await res.json());
+    const messages = json.messages
+      .filter((m) => Number(m.ts) < Number(event.ts) && m.text.trim())
+      .toSorted((a, b) => Number(a.ts) - Number(b.ts))
+      .slice(-limit);
+    return Promise.all(messages.map(async (m) => {
+      if (m.user && m.user === this.#botUserId) return `you (bot): ${m.text.trim()}`;
+      const name = m.user ? await this.#displayName({ user: m.user }) : null;
+      return `<@${m.user ?? "unknown"}>${name ? ` (${name})` : ""}: ${m.text.trim()}`;
+    }));
+  }
+
+  /**
+   * Asks the judge whether an untagged message is worth a turn. Anything it can't decide (no model,
+   * an error, a reply it can't read) goes through, so a broken judge never makes the bot go quiet.
+   */
+  async #judged(event: SlackMessage, message: InboundMessage): Promise<boolean> {
+    const judge = this.runtime.facade.judgeSlack;
+    if (!judge) return true;
+    try {
+      const profile = message.profile ?? this.runtime.profile;
+      const session = await this.runtime.ensureChat("slack", message.chatId, { profile, chatType: message.chatType });
+      const recent = await this.#earlier(event, JUDGE_CONTEXT_MESSAGES).catch((error: unknown) => {
+        console.error("slack judge: couldn't read recent messages", error);
+        return [];
+      });
+      const verdict = await judge.call(this.runtime.facade, profile, { sessionId: session.id, channel: event.channel, recent: recent.join("\n"), message: message.text });
+      console.log(`slack judge: ${verdict ? (verdict.respond ? "respond" : "skip") : "undecided, passing through"} ${event.channel}/${event.ts}${verdict?.reason ? `: ${verdict.reason}` : ""}`);
+      return verdict?.respond ?? true;
+    } catch (error) {
+      console.error("slack judge: failed, passing the message through", error);
+      return true;
     }
   }
 
@@ -653,6 +688,7 @@ export class SlackTransport {
           chatType: isDm ? "dm" : chatId === event.channel ? "channel" : "thread",
         },
         this.#sink(event.channel, threadTs, chatId, this.#addressed(event)),
+        command,
       );
     } catch (error) {
       console.error("slack: handling a message failed", error);
@@ -661,11 +697,17 @@ export class SlackTransport {
 
   /**
    * Hands a message to the runtime and waits for the turn that answers it, whether it started that
-   * turn or joined it. A message for the bot wears :eyes: for that long; overheard chatter may get
-   * no reply, so it is never marked.
+   * turn or joined it. A DM, a tag or a command goes straight through; anything else asks the judge
+   * first, and a message it skips is only saved to the chat. A message that gets a turn wears :eyes:
+   * for as long as that turn runs.
    */
-  async #settled(event: SlackMessage, message: InboundMessage, sink: TurnSink): Promise<void> {
-    const clearSeen = this.#addressed(event) ? this.#markSeen(event) : null;
+  async #settled(event: SlackMessage, message: InboundMessage, sink: TurnSink, command: boolean): Promise<void> {
+    const direct = command || event.channel_type === "im" || (this.#botUserId !== null && event.text.includes(`<@${this.#botUserId}>`));
+    if (!direct && !(await this.#judged(event, message))) {
+      await this.runtime.recordInbound(message);
+      return;
+    }
+    const clearSeen = this.#markSeen(event);
     try {
       const { accepted, done } = await this.runtime.acceptInbound(message, sink);
       if (accepted.delivery === "queued") await this.#turns.get(message.chatId)?.catch(() => undefined);

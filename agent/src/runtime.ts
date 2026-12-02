@@ -143,7 +143,15 @@ export interface AgentRuntimeFacade {
   processes?: (profile: string, sessionId: string) => Promise<unknown[]>;
   processLog?: (profile: string, sessionId: string, procId: string, lines?: number) => Promise<unknown>;
   shutdown?: () => Promise<void>;
+  /** Whether Nako should answer an untagged Slack message; null when the judge couldn't decide. */
+  judgeSlack?: (profile: string, input: SlackJudgeInput) => Promise<SlackVerdict | null>;
+  /** The preset the Slack judge runs on; no preset means it uses each chat's own model. */
+  slackJudge?: (profile: string) => Promise<{ presetId?: string }>;
+  setSlackJudge?: (profile: string, body: unknown) => Promise<void>;
 }
+
+export type SlackJudgeInput = { sessionId: string; channel: string; recent: string; message: string };
+export type SlackVerdict = { respond: boolean; reason: string };
 
 export const NO_AGENT_REPLY = "nako-bun has no model provider wired in yet, so this message wasn't answered.";
 
@@ -459,6 +467,19 @@ export class NakoRuntime {
   /** A message a newer Nako relayed here, for a turn this one runs; null once that turn is over. */
   joinRunningTurn(sessionId: string, message: InboundMessage): InboundAccepted | null {
     return this.#turns.has(sessionId) ? this.#joinTurn(sessionId, message.profile ?? this.#profile, message) : null;
+  }
+
+  /** Saves a message to its chat without a turn, after whatever that chat is already running. */
+  async recordInbound(message: InboundMessage): Promise<void> {
+    const profile = message.profile ?? this.#profile;
+    const session = await this.ensureChat(message.platform, message.chatId, {
+      profile,
+      title: message.title,
+      userId: message.userId,
+      displayName: message.displayName,
+      chatType: message.chatType,
+    });
+    await this.#enqueue(session.id, () => this.#saveUserMessage(session.id, profile, message));
   }
 
   /** Runs one message through the agent, one turn at a time per session. */

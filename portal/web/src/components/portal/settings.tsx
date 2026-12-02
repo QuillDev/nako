@@ -28,6 +28,7 @@ const AgentErrors = lazy(() => import("./agent-errors").then(m => ({ default: m.
 const McpSettings = lazy(() => import("./mcp").then(m => ({ default: m.McpSettings })))
 const ProvidersSettings = lazy(() => import("./providers").then(m => ({ default: m.ProvidersSettings })))
 const SignOffSettings = lazy(() => import("./sign-off-settings").then(m => ({ default: m.SignOffSettings })))
+const SlackJudgeSettings = lazy(() => import("./slack-judge-settings").then(m => ({ default: m.SlackJudgeSettings })))
 const EnvironmentsSettings = lazy(() => import("./environments").then(m => ({ default: m.EnvironmentsSettings })))
 const UsageSettings = lazy(() => import("./usage-settings").then(m => ({ default: m.UsageSettings })))
 const ModelPresetSettings = lazy(() => import("./model-preset-settings").then(m => ({ default: m.ModelPresetSettings })))
@@ -113,6 +114,7 @@ function ProfileRows({ onError }: { onError: (message: string) => void }) {
               {choice => (
                 <div className="flex flex-col gap-2">
                   <Row label="Default model"><ModelPicker label="default model" named onPick={pickModel} value={choice} /></Row>
+                  {state && model && <Suspense fallback={null}><SlackJudgeSettings onError={onError} /></Suspense>}
                   {state && model && <Suspense fallback={<SettingsLoading page="presets" rows={1} />}><ModelPresetSettings value={choice} /></Suspense>}
                   {state && <Suspense fallback={null}><VoiceRows onError={onError} /></Suspense>}
                 </div>

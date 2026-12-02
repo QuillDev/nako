@@ -143,12 +143,15 @@ async def _run_env(case, base):
         nonlocal env
         op = step["op"]
         if op == "new":
-            kwargs = {k: step[k] for k in ("stop_command", "ttl", "timeout", "stop_timeout") if k in step}
+            # Seconds are floats in the real server (the defaults); JSON would hand a whole number over as an int.
+            kwargs = {k: float(step[k]) for k in ("ttl", "timeout", "stop_timeout") if k in step}
+            if "stop_command" in step:
+                kwargs["stop_command"] = step["stop_command"]
 
             async def make():
                 nonlocal env
                 env = environments.Environments(step["command"], clock=clock, **kwargs)
-                return [env.args, env.stop_args]
+                return [env.args, env.stop_args, env.ttl, env.timeout, env.stop_timeout]
 
             return await attempt_async(make)
         if op == "read":
@@ -158,7 +161,7 @@ async def _run_env(case, base):
         if op == "parse":
             return await attempt_async(lambda: asyncio.sleep(0, environments.parse(step["raw"])))
         if op == "exec":
-            return await attempt_async(lambda: environments._exec(step["argv"], step["timeout"]))
+            return await attempt_async(lambda: environments._exec(step["argv"], float(step["timeout"])))
         raise SystemExit(f"unknown op {op}")
 
     for raw in case["steps"]:

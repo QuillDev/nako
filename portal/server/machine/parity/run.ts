@@ -149,7 +149,7 @@ async function runEnv(c: Case, base: string, python: string) {
           ...("timeout" in step ? { timeout: step.timeout as number } : {}),
           ...("stop_timeout" in step ? { stopTimeout: step.stop_timeout as number } : {}),
         });
-        return [env.args, env.stopArgs];
+        return [env.args, env.stopArgs, env.ttl, env.timeout, env.stopTimeout];
       });
     }
     if (step.op === "read") return attemptAsync(() => made(env, "read").read());

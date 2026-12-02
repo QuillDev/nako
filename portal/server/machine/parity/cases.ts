@@ -237,6 +237,9 @@ export const ENV_CASES: Case[] = [
   // Commands as text: shlex rules, ~ expansion, empty commands.
   env("a command string is split like a shell", [{ op: "new", command: `"$PY" -I '$BASE/envs.py' a\\ b "c d" 'e"f' "g\\"h" i\\\\j "\\k" ''`, stop_command: "stop --now x" }]),
   env("~ expands to HOME", [{ op: "new", command: "~/bin/envs --json", stop_command: ["~", "~nosuchuser-xyz/x", 3] }]),
+  env("the defaults: 5s cache, 20s run, 60s stop", [{ op: "new", command: "x", stop_command: "y" }]),
+  env("a session of exactly 120 and 1 characters", [parse(listed([{ name: "a", session: "s".repeat(120) }, { name: "b", session: "s" }, { name: "c", session: "s".repeat(121) }]))]),
+  env("a name of exactly 120, a detail of 200, a label of 60, a title of 40", [parse(listed([{ name: "n".repeat(121), detail: "d".repeat(201), links: [{ label: "l".repeat(61), url: "https://x.example.test" }] }], { title: "t".repeat(41) }))]),
   env("an unclosed quote", [{ op: "new", command: "envs 'oops" }]),
   env("a trailing backslash", [{ op: "new", command: "envs \\" }]),
   env("an empty command", [{ op: "new", command: "" }]),
@@ -265,6 +268,8 @@ export const ENV_CASES: Case[] = [
     script("slow.py", "import time\ntime.sleep(5)\n"),
     { op: "exec", argv: cmd("slow.py"), timeout: 0.25 }, { op: "exec", argv: cmd("slow.py"), timeout: 0.0001 },
     { op: "exec", argv: cmd("slow.py"), timeout: 0 }, { op: "exec", argv: cmd("slow.py"), timeout: -1 },
+    // A timeout at or below zero fires at once on both sides, so these reach the :g edges.
+    ...[-1234567.0, -123456.7, -999999.4, -999999.6, -0.00001, -0.0001234567, -1e16, -2.5].map(timeout => ({ op: "exec", argv: cmd("slow.py"), timeout })),
   ]),
   env("exec returns stdout as text", [{ op: "exec", argv: ["$PY", "-I", "-c", "print('hi é')"], timeout: 10 }]),
 

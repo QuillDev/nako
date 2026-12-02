@@ -1,4 +1,5 @@
 /** Turns saved traces into answers: where a turn's time goes, which tools fail and why, and how long a task takes. */
+import { searchedSkill } from "./tools/skill-search.ts";
 import type { TurnSpanRow, TurnTraceRow } from "./db/schemas.ts";
 
 /** Every millisecond of a turn lands in exactly one of these. */
@@ -28,6 +29,7 @@ export type ToolFailures = { tool: string; calls: number; failed: number; kinds:
 export type Waits = { on: string; calls: number; time: Spread };
 export type TraceReport = {
   waits: Waits[];
+  skillSearchTimeouts: Spread;
   turns: number;
   turnTime: Spread;
   phases: Array<{ phase: Phase; total: number; share: number; perTurn: Spread }>;
@@ -284,6 +286,11 @@ export function buildTraceReport(all: TurnTraceRow[], spans: TurnSpanRow[]): Tra
       .toSorted((a, b) => b.turn.count - a.turn.count),
     tools: toolFailures(spans),
     waits: waitsOf(spans),
+    skillSearchTimeouts: spread(spans.flatMap((s) => {
+      if (s.name !== "tool terminal") return [];
+      const a = attrsOf(s);
+      return a.errorKind === "timeout" && typeof a.detail === "string" && searchedSkill(a.detail) ? [s.duration_ms] : [];
+    })),
     tasks: tasksOf(turns),
   };
 }

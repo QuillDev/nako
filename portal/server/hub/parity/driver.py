@@ -138,6 +138,21 @@ class Backend:
         return acks.pop(0) if acks else None
 
 
+    async def resolve(self, request, result):
+        self.calls.append(["resolve", request, result])
+
+    def __getattr__(self, name):
+        """Any other call (secrets, providers, MCP): recorded, answered from world["answers"]."""
+        if name.startswith("_"):
+            raise AttributeError(name)
+
+        def call(*args):
+            self.calls.append([name, *args])
+            return json.loads(json.dumps(self.world.get("answers", {}).get(name)))
+
+        return call
+
+
 class Clock:
     """time.time() and time.monotonic() as the scenario sets them."""
 

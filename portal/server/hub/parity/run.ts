@@ -21,7 +21,7 @@ type Thread = { title?: unknown; messages?: unknown; source?: unknown } | null;
 export type World = {
   sessions?: unknown[]; archived_sessions?: unknown[]; threads?: Record<string, Thread>; chats?: Record<string, unknown>;
   titles_of?: Record<string, unknown>; sessions_of?: Record<string, unknown>; processes?: unknown[]; sign_off?: unknown; sign_off_error?: boolean;
-  session_model?: unknown; set_model_result?: unknown; acks?: unknown[];
+  session_model?: unknown; set_model_result?: unknown; acks?: unknown[]; answers?: Record<string, unknown>;
 };
 type Progress = Record<string, { messages: Record<string, LiveMessage>; tools: Record<string, LiveTool> }>;
 export type Seed = { turn_sessions?: Record<string, [string, number]>; command_turns?: string[]; running?: string[]; unread?: string[]; inboxes?: string[] | null; connected?: boolean; titles?: Record<string, unknown>; queued?: Record<string, QueuedMessage[]>; progress?: Progress; requests?: Record<string, HubRequest> };
@@ -111,7 +111,10 @@ export async function runScenario(scenario: Scenario) {
     },
     adopt: (_chat: string, session: string) => `adopted-${session}`,
     inbound: () => (world.acks?.length ? world.acks.shift() : null),
+    resolve: () => null,
   };
+  // Any other call (secrets, providers, MCP): answered from world.answers, as driver.py does.
+  const answer = (method: string) => backend[method] ?? (() => copy(world.answers?.[method] ?? null));
   // The call as driver.py records it: files by name and size, trailing ids only when given.
   const recorded = (method: string, args: unknown[]) => {
     if (method === "new_thread" && args.length === 3 && args[2] === undefined) return [method, ...args.slice(0, 2)];
@@ -124,7 +127,7 @@ export async function runScenario(scenario: Scenario) {
   let now = 1764633600.5, mono = 1000.0, ids = 0;
   const hub = new Hub(async (method, ...args) => {
     calls.push(recorded(method, args));
-    const result = backend[method]!(...args);
+    const result = answer(method)(...args);
     await Promise.resolve();
     return result;
   }, {

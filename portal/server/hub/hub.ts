@@ -9,7 +9,7 @@ import { PyFloat, pyEq, pyJson, pyStr, pyTruthy } from "../store/python.ts";
 import { FROM_THREAD_PREVIEW, SESSION_ID, fromThreadLine, openedMessages, preview, processLabel, progressView, requestView, splitSignOff, withoutQuietReplies } from "../transcript/transcript.ts";
 import { PyCrash, get, isMapping, item, mustStr, pyLen, pyStrip, truthy } from "../transcript/py.ts";
 import { pyFloatOf } from "../voice/voice.ts";
-import type { AgentCall, Alert, ChatStatus, Frame, HubClient, HubRequest, Json, LiveMessage, LiveTool, QueuedMessage, StatusFrame, StickerFrame, Upload } from "./api.ts";
+import type { AgentCall, Alert, ChatStatus, Frame, HubClient, HubRequest, Json, LiveMessage, LiveTool, McpWrite, QueuedMessage, StatusFrame, StickerFrame, Upload } from "./api.ts";
 
 export const WORKING = "working";
 export const NEEDS_YOU = "needs you";
@@ -738,6 +738,176 @@ export class Hub {
     await this.event(session, "message.complete", { status: "complete" });
     await this.broadcast({ kind: "sessions.changed" });
   }
+
+  /** An approval or a question the gateway wants answered: {id, method, params, private}. */
+  async ask(chat: string, request: unknown) {
+    // Always resolve fresh so approvals after mid-turn compaction land on the active child session.
+    const cached = this.turnSessions.get(chat);
+    const session = await this.sessionOf(chat);
+    if (cached !== undefined) this.rotateTurn(chat, cached[0], session);
+    if (session === null) return;
+    const entry = { ...plainObject(request), session } as HubRequest;
+    this.requests.set(item(entry, "id") as string, entry);
+    await this.setStatus(session, NEEDS_YOU);
+    await this.publish(session, { kind: "request", request: requestView(entry) });
+    const method = item(entry, "method");
+    let what = method === "approval" ? "needs your ok" : method === "clarify" ? "has a question" : "needs you";
+    if (method === "secret") what = `needs ${pyStr(or(get(item(entry, "params"), "name"), "a secret"))}`;
+    this.notify(session, or(this.titles.get(session), "Nako") as string, what);
+  }
+
+  async settle(requestId: string) {
+    const request = this.requests.get(requestId);
+    if (request === undefined) return;
+    this.requests.delete(requestId);
+    const session = request.session;
+    await this.publish(session, { kind: "request.closed", id: requestId });
+    if (![...this.requests.values()].some((r) => r.session === session) && this.status.get(session) === NEEDS_YOU) await this.setStatus(session, WORKING);
+  }
+
+  async answer(requestId: unknown, result: unknown) {
+    const id = pyStr(requestId);
+    const request = this.requests.get(id);
+    if (request === undefined) throw new PyValueError("That request is no longer open");
+    let answer: Record<string, unknown>;
+    if (request.method === "secret") {
+      const value = get(result, "value");
+      if (truthy(get(result, "declined"))) answer = { declined: true };
+      else if (typeof value === "string" && value) answer = { value };
+      else throw new PyValueError("Type the secret first");
+    } else if (request.method === "approval") {
+      const choice = get(result, "choice");
+      const choices = get(request.params, "choices") ?? [];
+      if (!pyIn(choice, choices)) throw new PyValueError("Pick one of the offered options");
+      answer = { choice };
+    } else {
+      const answers = get(result, "answers");
+      if (!isMapping(answers)) throw new PyValueError("Answer the questions first");
+      const entries = answers instanceof Map ? [...answers] : Object.entries(answers);
+      answer = { answers: Object.fromEntries(entries.map(([k, v]) => [pyStr(k), v === null ? null : pyStr(v)])) };
+    }
+    await this.backend("resolve", request, answer);
+    await this.settle(id);
+    return { ok: true as const };
+  }
+
+  // Secrets, kept by the agent-secrets plugin in the gateway; the app lists and reveals them.
+
+  async secrets() {
+    return this.backend("secrets");
+  }
+
+  async secret(name: unknown) {
+    return this.backend("secret", pyStr(name));
+  }
+
+  async setSecret(name: unknown, value: unknown, note: unknown = null) {
+    await this.backend("set_secret", pyStr(name), value, note);
+    await this.secretsChanged();
+  }
+
+  async removeSecret(name: unknown) {
+    const removed = await this.backend("remove_secret", pyStr(name));
+    await this.secretsChanged();
+    return removed;
+  }
+
+  async secretsChanged() {
+    await this.broadcast({ kind: "secrets.changed" });
+  }
+
+  // Providers: signed-in accounts and API keys, read and changed from Settings.
+
+  async providers() {
+    return this.backend("providers");
+  }
+
+  async setProviderKey(slug: unknown, value: unknown) {
+    await this.backend("set_provider_key", pyStr(slug), value);
+    await this.providersChanged();
+  }
+
+  async removeProviderKey(slug: unknown) {
+    await this.backend("remove_provider_key", pyStr(slug));
+    await this.providersChanged();
+  }
+
+  async startProviderSignin(slug: unknown) {
+    const started = await this.backend("start_provider_signin", pyStr(slug));
+    await this.providersChanged();
+    return started;
+  }
+
+  async providerSignin(slug: unknown, session: unknown) {
+    const status = await this.backend("provider_signin", pyStr(slug), pyStr(session));
+    if (get(status, "status") === "approved") await this.providersChanged();
+    return status;
+  }
+
+  async startAccountSignin(slug: unknown, target: unknown = null) {
+    return this.backend("start_account_signin", pyStr(slug), target);
+  }
+
+  async finishAccountSignin(slug: unknown, attempt: unknown, code: unknown) {
+    const result = await this.backend("finish_account_signin", pyStr(slug), pyStr(attempt), code);
+    await this.providersChanged();
+    return result;
+  }
+
+  async accountSignin(slug: unknown, attempt: unknown) {
+    const status = await this.backend("account_signin", pyStr(slug), pyStr(attempt));
+    if (get(status, "status") === "done") await this.providersChanged();
+    return status;
+  }
+
+  async cancelAccountSignin(slug: unknown, attempt: unknown) {
+    await this.backend("cancel_account_signin", pyStr(slug), pyStr(attempt));
+  }
+
+  async removeAccount(slug: unknown, account: unknown) {
+    await this.backend("remove_account", pyStr(slug), pyStr(account));
+    await this.providersChanged();
+  }
+
+  async providersChanged() {
+    this.invalidateModels();
+    await this.broadcast({ kind: "providers.changed" });
+  }
+
+  // MCP servers: what the agent keeps, read and changed from Settings.
+
+  async mcpServers() {
+    return this.backend("mcp_servers");
+  }
+
+  async mcpCatalog() {
+    return this.backend("mcp_catalog");
+  }
+
+  async mcpTest(name: unknown) {
+    return this.backend("mcp_test", pyStr(name));
+  }
+
+  /** Any write: run it, then tell every open tab to reread the list. */
+  async mcpChange(method: McpWrite, ...args: unknown[]) {
+    const result = await this.backend(method, ...args);
+    await this.mcpChanged();
+    return result;
+  }
+
+  async mcpSignin(flow: unknown) {
+    const status = await this.backend("mcp_signin", pyStr(flow));
+    if (get(status, "status") === "approved") await this.mcpChanged();
+    return status;
+  }
+
+  async mcpOauthCallback(name: unknown, code: unknown, state: unknown, error: unknown, iss: unknown) {
+    return this.backend("mcp_oauth_callback", pyStr(name), code, state, error, iss);
+  }
+
+  async mcpChanged() {
+    await this.broadcast({ kind: "mcp.changed" });
+  }
 }
 
 /** `for row in rows` over a backend list. */
@@ -756,3 +926,17 @@ function plainObject(value: unknown): Record<string, unknown> {
 /** A Python float as json.dumps writes it: a whole number keeps its ".0". */
 const asFloat = (value: number) => (Number.isInteger(value) ? new PyFloat(value) : value);
 
+
+/** `value in container` for a list, a dict's keys or a str's substrings. */
+function pyIn(value: unknown, container: unknown) {
+  if (Array.isArray(container)) return container.some((entry) => pyEq(entry, value));
+  if (typeof container === "string") {
+    if (typeof value !== "string") throw new PyCrash("'in <string>' requires string as left operand");
+    return container.includes(value);
+  }
+  if (isMapping(container)) {
+    if (Array.isArray(value) || isMapping(value)) throw new PyCrash("unhashable type");
+    return container instanceof Map ? container.has(value as string) : Object.hasOwn(container, value as string);
+  }
+  throw new PyCrash("argument is not iterable");
+}

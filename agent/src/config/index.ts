@@ -89,6 +89,8 @@ const SlackExtraSchema = z.looseObject({
   free_response_channels: z.union([z.string(), z.array(z.string())]).optional(),
   allow_bots: z.union([z.string(), z.boolean()]).optional(),
   allow_admin_from: z.union([z.string(), z.array(z.string())]).optional(),
+  no_access_note: z.string().optional(),
+  notify_access_requests: z.union([z.string(), z.boolean()]).optional(),
 });
 
 /** A config list given either as "a,b" or as a YAML list. */
@@ -105,6 +107,8 @@ export function slackSettings(config: AppConfig) {
     freeResponseChannels: idList(channels),
     adminUsers: idList(extra.allow_admin_from ?? []),
     allowBots: extra.allow_bots !== false && extra.allow_bots !== "none",
+    noAccessNote: extra.no_access_note,
+    notifyAccessRequests: extra.notify_access_requests !== false && extra.notify_access_requests !== "false",
     channelPrompts: config.slack?.channel_prompts ?? {},
     channelModels: config.slack?.channel_models ?? {},
     append: config.platform_hints?.slack?.append ?? "",

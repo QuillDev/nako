@@ -8,25 +8,22 @@ import { PyValueError } from "../pyjson.ts";
 import { HttpError, httpError, json, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
 import { isDict, PyFloat, pyGet, pyLen, pyStr, pyStrip, pyTruthy } from "../store/python.ts";
 import type { Store } from "../store/store.ts";
+import { pyFloatOf } from "../voice/voice.ts";
 
 const MAX_SAFE = 2 ** 53;
 const ASCII_DECIMAL = /^[0-9]+$/;
-// float() of a str, ASCII only: a sign, digits with single underscores between them, a point, an exponent, inf or nan.
-const DIGITS = "[0-9](?:_?[0-9])*";
-const FLOAT = new RegExp(`^[+-]?(?:(?:${DIGITS}(?:\\.(?:${DIGITS})?)?|\\.${DIGITS})(?:[eE][+-]?${DIGITS})?|inf(?:inity)?|nan)$`, "i");
-
 /** `web.HTTPxxx(text=raw, content_type="application/json")`, the body written by hand. */
 const rawJsonError = (status: number, body: string) => new HttpError(new Response(body, { status, headers: { "Content-Type": "application/json; charset=utf-8" } }));
 
 /** `float(raw) if raw else None`, with -1 where float() refuses, as the handlers read a cursor. */
 function cursor(raw: string | null) {
   if (!raw) return null;
-  const text = pyStrip(raw);
-  if (!FLOAT.test(text)) return -1;
-  const lower = text.toLowerCase().replace(/^[+-]/, "");
-  if (lower.startsWith("nan")) return Number.NaN;
-  if (lower.startsWith("inf")) return text.startsWith("-") ? -Infinity : Infinity;
-  return Number(text.replaceAll("_", ""));
+  try {
+    return pyFloatOf(raw);
+  } catch (error) {
+    if (error instanceof PyValueError) return -1;
+    throw error;
+  }
 }
 
 /** A Python float as it goes over the link: 5.0 stays a float. */

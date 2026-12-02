@@ -98,25 +98,31 @@ async def settings_and_cached_speech(h):
             await post(f"{suffix} bad origin", suffix, body, status=403, error="bad origin",
                        header_options={"origin": "https://elsewhere.example.test"})
     await check("empty settings", "GET")
-    # The two real servers allocate different IDs. Assert the public shape and use each
-    # returned ID to read back and remove its own provider, without normalizing responses.
-    h.python_only("voice python saves a newly created provider as active")
+    # The generated ID must have the right shape and survive a readback on each side.
+    # Compare the remaining response bytes after replacing just that ID with a fixed-width token.
+    creates, reads, diffs = [], [], []
     for side in h.sides:
         created = await h.call(side, "POST", base + "/providers", headers=h.headers(), json={"kind": "elevenlabs"})
-        if created[0] != 200:
-            h.result(f"voice {side.name} creates a provider", [f"expected 200, got {created[0]}"])
-            continue
-        settings = json.loads(created[2])
-        provider_id = settings["active"]
-        expected = {"id": provider_id, "kind": "elevenlabs", "secret": "ELEVENLABS_API_KEY",
-                    "model": "eleven_v3_conversational", "voice": "", "voice_name": "", "has_key": False}
         read = await h.call(side, "GET", base, headers=h.headers())
-        h.result(f"voice {side.name} saves a newly created provider as active", [] if (
-            isinstance(provider_id, str) and re.fullmatch(r"[0-9a-f]{12}", provider_id)
-            and settings["providers"] == [expected] and read[0] == 200 and read[2] == created[2]
-        ) else ["expected a new active provider with the default settings"])
+        settings = json.loads(created[2]) if created[0] == 200 else {}
+        provider_id = settings.get("active")
         if isinstance(provider_id, str) and re.fullmatch(r"[0-9a-f]{12}", provider_id):
+            expected = {"id": provider_id, "kind": "elevenlabs", "secret": "ELEVENLABS_API_KEY",
+                        "model": "eleven_v3_conversational", "voice": "", "voice_name": "", "has_key": False}
+            if settings.get("providers") != [expected] or read[0] != 200 or read[2] != created[2]:
+                diffs.append(f"{side.name}: expected the new active provider with its default settings on readback")
+            marker_id = b'"' + provider_id.encode() + b'"'
+            created = (*created[:2], created[2].replace(marker_id, b'"<provider!_>"'))
+            read = (*read[:2], read[2].replace(marker_id, b'"<provider!_>"'))
             await h.call(side, "POST", base + f"/providers/{provider_id}/remove", headers=h.headers())
+        else:
+            diffs.append(f"{side.name}: expected HTTP 200 and a 12-digit hexadecimal provider ID")
+        creates.append(created)
+        reads.append(read)
+    h.compare_group("voice saves a newly created provider as active", [
+        (creates, {"native": h.native("POST", base + "/providers")}),
+        (reads, {"native": h.native("GET", base)}),
+    ], diffs)
     await post("no active provider", "/speak", {"text": "hello"}, status=400, error="No voice provider is on")
 
     for side in h.sides:

@@ -134,9 +134,6 @@ KNOWN_DIFFERENCES = {
         "desktop: encoded ..",
     )
 }
-LIVE_ONLY = {
-    "voice python saves a newly created provider as active": "checks Python's generated provider ID against its own readback",
-}
 COOKIE = re.compile(r"^((?:__Host-)?portal)=[^;]*")
 
 
@@ -413,21 +410,11 @@ class Harness:
         self.b, self.http = b, http
         self.sides = (b,) if a is None else (a, b)
         self.recording = recording or Recording()
-        self.replay = self.recording.replay
-        self.live_only = 0
         # With "front": "alone" the front forwards nothing: every answer is its own.
         self.alone = alone
         self.routes = routes
         self.key, self.login, self.report = key, login, report
         self.failed = []
-
-    def python_only(self, name):
-        if not self.replay:
-            return False
-        self.recording.finish(name)
-        self.live_only += 1
-        print(f"LIVE-ONLY {name} ({LIVE_ONLY[name]})")
-        return True
 
     def result(self, name, diffs, *, count=None):
         drift = self.recording.finish(name)
@@ -898,7 +885,7 @@ async def main():
             output_writer.close()
             shutil.copyfile(draft, args.record)
             print(f"recorded {recording.count} entries ({args.record.stat().st_size} bytes)")
-        print(f"{recording.count} cases; {h.live_only} live-only")
+        print(f"{recording.count} cases; 0 live-only")
         notes = [f"{n.where} {n.name}{' (native routes only)' if n.native_only else ''} ({n.reason})" for n in NORMALIZE]
         print(f"normalized: {', '.join(notes)}")
         print(f"{len(h.failed)} failed" if h.failed else "all matched")

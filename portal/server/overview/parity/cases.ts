@@ -208,6 +208,8 @@ const session = (id: string, chat: string, title: unknown, o: Record<string, unk
 const msg = (sid: string, role: string, content: unknown, at: unknown, o: Record<string, unknown> = {}) =>
   `INSERT INTO messages (session_id, role, content, tool_calls, tool_call_id, timestamp, active, observed) VALUES (${[sid, role, content, o.calls ?? null, o.id ?? null, at, o.active ?? 1, o.observed ?? 0].map(q).join(", ")});\n`;
 
+type Scenario = Extract<Case, { scenario: unknown }>["scenario"];
+
 function inspectorScenario(root: string): Case {
   const home = `${root}/home`, db = `${home}/state.db`, repo = `${root}/repo`, wt = `${root}/wt`;
   let sql = SCHEMA + "\n";
@@ -237,7 +239,7 @@ function inspectorScenario(root: string): Case {
   sql += msg("s-many", "assistant", "observed https://github.com/acme/r/pull/78", NOW - 1, { observed: 1 });
   sql += session("s-tie1", "chat-h", "tie b", { last: NOW - 20 });
   sql += session("s-tie2", "chat-h", "tie a", { last: NOW - 20 });
-  const fixture = [
+  const fixture: Scenario["fixture"] = [
     { kind: "sqlite", path: db, sql },
     { kind: "file", path: `${repo}/.git/HEAD`, text: "ref: refs/heads/main\n" },
     { kind: "file", path: `${wt}/.git`, text: `gitdir: ${repo}/.git/worktrees/wt\n` },
@@ -258,7 +260,7 @@ function inspectorScenario(root: string): Case {
 
 function branchScenario(root: string): Case {
   const home = `${root}/home`;
-  const fixture = [
+  const fixture: Scenario["fixture"] = [
     { kind: "file", path: `${root}/plain/.git/HEAD`, text: "ref: refs/heads/feat/one\n" },
     { kind: "dir", path: `${root}/plain/a/b/c/d/e/f/g/h/i` },
     { kind: "file", path: `${root}/detached/.git/HEAD`, text: "0123456789abcdef0123456789abcdef01234567\n" },
@@ -331,7 +333,7 @@ function offlineScenario(root: string): Case {
   profile += row("shared", "user", "shared needle later", 250, { kind: null }) + sess("work-slack", "W slack", "c", null, "slack");
   let old = OFFLINE_SCHEMA() + "\n" + sess("a", "Legacy", "c", "b") + sess("b", "Legacy", "c", "a") + row("a", "user", "hello", 10) + row("a", "tool", "out", 11, { id: "t1", tool: "legacy_tool" });
   old += row("a", "assistant", "with calls", 12, { calls: tc(call({ path: "/x" }, "read", "t2")) }) + row("a", "tool", 5, 13, { id: "t2" });
-  const fixture = [
+  const fixture: Scenario["fixture"] = [
     { kind: "sqlite", path: `${home}/state.db`, sql: main }, { kind: "sqlite", path: `${work}/state.db`, sql: profile },
     { kind: "dir", path: `${home}/profiles/empty` }, { kind: "file", path: `${home}/profiles/afile`, text: "x" }, { kind: "dir", path: `${home}/profiles/dirdb/state.db` },
     { kind: "sqlite", path: `${home}/profiles/Älpha/state.db`, sql: OFFLINE_SCHEMA() + sess("alpha", "Alpha", "c-a") },
@@ -377,7 +379,7 @@ function busyScenario(root: string): Case {
   const badText = `${SESSIONS}\n${MESSAGES()}\nCREATE TABLE session_admissions (target_session_id, status);\nINSERT INTO sessions (id, source, chat_id, title, started_at) VALUES ('b1', 'portal', 'c', 'bad', 1);\n` +
     `INSERT INTO messages (session_id, role, content, timestamp) VALUES ('b1', 'assistant', CAST(x'61ff62' AS TEXT), 1);\n` +
     `INSERT INTO session_admissions VALUES ('b1', 'queued'), (CAST(x'ff00' AS TEXT), 'queued');\n`;
-  const fixture = [
+  const fixture: Scenario["fixture"] = [
     { kind: "sqlite", path: `${wal}/state.db`, sql: `PRAGMA journal_mode=WAL;\n${seed}` },
     { kind: "sqlite", path: `${locked}/state.db`, sql: seed },
     { kind: "sqlite", path: `${old}/state.db`, sql: `${SESSIONS}\n${MESSAGES(false)}\nINSERT INTO sessions (id, source, chat_id, title, started_at) VALUES ('o1', 'portal', 'c', 'old', 1);` },
@@ -425,7 +427,7 @@ function limitsScenario(root: string): Case {
   const places = (sid: string, repoAt: number) => Array.from({ length: 9 }, (_, i) => msg(sid, "assistant", "", NOW - 40 + i, { calls: tc(call({ command: `cd ${i === repoAt ? `${root}/repo-${sid}` : `${root}/none/${sid}-${i}`} && ls` })) })).join("");
   sql += session("paths9", "c", "paths9", { last: NOW - 5 }) + places("paths9", 0);
   sql += session("paths8", "c", "paths8", { last: NOW - 6 }) + places("paths8", 1);
-  const fixture = [
+  const fixture: Scenario["fixture"] = [
     { kind: "sqlite", path: `${home}/state.db`, sql },
     { kind: "file", path: `${root}/repo-paths9/.git/HEAD`, text: "ref: refs/heads/ninth-place" },
     { kind: "file", path: `${root}/repo-paths8/.git/HEAD`, text: "ref: refs/heads/eighth-place" },

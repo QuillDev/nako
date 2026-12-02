@@ -47,7 +47,7 @@ const HELP = `nako-bun: the Nako Bun runtime
   trace report [--days <n>] [--source <s>] [--session <id>]   where turn time goes, why tools fail, time per task
   trace calls [--days <n>] [--tool <name>] [--min-ms <n>] [--failed] [--waiting] [--group] [--json] [--limit <n>]   tool calls with what they ran
   secret list | set <name> [--note <text>] | get <name> | remove <name> | run <name> -- <command...>   [--profile <name>]
-  slack post <channel>[:<thread_ts>] [--file <path>]... [--blocks <json file>] < message   post markdown through the Slack connector; prints the ts
+  slack post <channel>[:<thread_ts>] [--file <path>]... [--blocks <json file>] [--no-previews] < message   post markdown through the Slack connector; prints the ts
   slack edit <channel> <ts> [--blocks <json file>] < message | delete <channel> <ts> | download <file id or url> [--dir <dir>]   [--profile <name>]
   profile list | create <name>
   status
@@ -662,7 +662,7 @@ async function slackCommand(argv: string[]): Promise<void> {
   const { values, positionals } = parseArgs({
     args: rest,
     allowPositionals: true,
-    options: { profile: { type: "string" }, file: { type: "string", multiple: true }, blocks: { type: "string" }, dir: { type: "string" } },
+    options: { profile: { type: "string" }, file: { type: "string", multiple: true }, blocks: { type: "string" }, dir: { type: "string" }, "no-previews": { type: "boolean" } },
   });
   const home = getProfileHome(validateProfileName(values.profile ?? "default"), getRootHome());
   const env: Record<string, string | undefined> = { ...loadProfileEnv(home), ...process.env };
@@ -672,10 +672,10 @@ async function slackCommand(argv: string[]): Promise<void> {
     const slack = new SlackTransport(runtime, { botToken: env.SLACK_BOT_TOKEN!, appToken: env.SLACK_APP_TOKEN ?? "", homeChannel: env.SLACK_HOME_CHANNEL ?? null });
     const [target, ts] = positionals;
     if (sub === "post") {
-      if (!target) fail("slack post <channel>[:<thread_ts>] [--file <path>]... [--blocks <json>] < message");
+      if (!target) fail("slack post <channel>[:<thread_ts>] [--file <path>]... [--blocks <json>] [--no-previews] < message");
       const message = [await pipedText(), ...(values.file ?? []).map((p) => `MEDIA:${resolve(p)}`)].filter(Boolean).join("\n");
       if (!message.trim() && !blocks?.length) fail("Nothing to post: pipe the message on stdin");
-      console.log(JSON.stringify({ ok: true, ts: await slack.send(target, message, null, blocks) }));
+      console.log(JSON.stringify({ ok: true, ts: await slack.send(target, message, null, blocks, values["no-previews"] ?? false) }));
     } else if (sub === "edit") {
       if (!target || !ts) fail("slack edit <channel> <ts> [--blocks <json>] < message");
       await slack.update(target, ts, await pipedText(), blocks);

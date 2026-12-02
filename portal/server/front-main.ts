@@ -32,6 +32,7 @@ const config = z.object({
   // Python serves dashboard/web beside serve.py; only the parity harness names another one.
   web_root: z.string().nullish(),
   code: z.string().nullish(), contact: z.string().nullish(), github_user: z.string().nullish(),
+  hermes: z.array(z.string()).nullish(), agent: z.string().nullish(),
 }).parse(await Bun.file(configPath).json());
 const port = z.coerce.number().int().min(1).max(65534).parse(portArg);
 const python = z.coerce.number().int().min(1).max(65534).parse(pythonArg);
@@ -48,9 +49,10 @@ const timeout = process.env.PORTAL_PARITY_CALL_TIMEOUT ? Number(process.env.PORT
 // routes that need it to Bun (flip.ts). Every other table leaves the link with Python.
 const owned = routes.some((route) => route.listener === "local" && route.path === "/gateway" && route.mode === "native");
 const tap = new AgentLink(() => store.meta("backend", "python"), timeout);
+const environments = config.environments_command ? new Environments(config.environments_command, { stopCommand: config.environments_stop_command ?? null }) : null;
 const bun = owned
-  ? flip({ data: config.data, origin: config.origin, code: config.code ?? "", contact: config.contact ?? "", home: config.home, githubUser: config.github_user }, store, {
-    clock: parityClock(), callTimeoutMs: timeout, onStale: () => process.exit(0),
+  ? flip({ data: config.data, origin: config.origin, code: config.code ?? "", contact: config.contact ?? "", home: config.home, githubUser: config.github_user, hermes: config.hermes, agent: config.agent }, store, {
+    clock: parityClock(), callTimeoutMs: timeout, onStale: () => process.exit(0), environments,
   })
   : null;
 const link = bun ? bun.agent : tap;
@@ -74,7 +76,7 @@ if (routes.some((route) => route.mode === "native")) {
     ...agentRoutes(store, portalOrigin(config.origin), link.call),
     ...mcpRoutes(store, portalOrigin(config.origin), link.call),
     ...servicesRoutes(store, portalOrigin(config.origin), {
-      environments: config.environments_command ? new Environments(config.environments_command, { stopCommand: config.environments_stop_command ?? null }) : null,
+      environments,
       releaseUpdate: new ReleaseUpdate(),
       call: link.call,
       // serve.py: the agent's home is the config's, else the folder holding the portal's data.

@@ -3,9 +3,10 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { front, type Route } from "./front.ts";
-import { loginRoutes } from "./login.ts";
+import { Ceremonies, loginRoutes } from "./login.ts";
 import { portal, portalOrigin } from "./reply.ts";
 import { accountRoutes } from "./routes/account.ts";
+import { signupRoutes } from "./routes/signup.ts";
 import { Store } from "./store/store.ts";
 
 // Listens where the Python server would (port and port+1) and passes every forwarded route to it on
@@ -27,8 +28,11 @@ if (routes.some((route) => route.mode === "native")) {
   const clock = offsetFile ? () => Date.now() / 1000 + Number(readFileSync(offsetFile, "utf8") || 0) : undefined;
   const cert = config.android_cert_sha256 ?? undefined;
   const store = new Store(join(config.data, "portal.db"), { clock });
+  // Sign-in and registration share one table of pending ceremonies, as in Python.
+  const ceremonies = new Ceremonies(clock ?? (() => Date.now() / 1000));
   native = portal(portalOrigin(config.origin), {
-    ...loginRoutes(db, config.origin, cert, clock),
+    ...loginRoutes(db, config.origin, cert, clock, ceremonies),
+    ...signupRoutes(store, portalOrigin(config.origin), ceremonies, cert),
     ...accountRoutes(store, portalOrigin(config.origin), {
       data: config.data, androidCert: cert, androidReleaseDir: config.android_release_dir || undefined, desktopReleaseDir: config.desktop_release_dir || undefined,
     }),

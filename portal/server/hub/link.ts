@@ -152,7 +152,7 @@ export function localTokenOk(request: Request, token: string) {
 export const badToken = () => json({ error: "bad token" }, 401);
 
 /** aiohttp's answer to a request on a WebSocket route that isn't a WebSocket handshake. */
-function handshakeRefusal(request: Request): Response | null {
+export function handshakeRefusal(request: Request): Response | null {
   const text = (body: string) => new Response(body, { status: 400, headers: { "Content-Type": "text/plain; charset=utf-8" } });
   const upgrade = request.headers.get("Upgrade");
   if ((upgrade ?? "").trim().toLowerCase() !== "websocket") return text(`No WebSocket UPGRADE hdr: ${upgrade ?? "None"}\n Can "Upgrade" only to "WebSocket".`);

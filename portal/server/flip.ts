@@ -22,7 +22,7 @@ import { localApp } from "./routes/local.ts";
 import { messageRoutes } from "./routes/messages.ts";
 import { ShownFiles, fileRoutes, sessionWriteRoutes, sessionsRoutes } from "./routes/sessions.ts";
 import { changesRoutes } from "./routes/changes.ts";
-import { Sockets, loginRoutes } from "./routes/ws.ts";
+import { Sockets, loginRoutes, socketRoutes } from "./routes/ws.ts";
 import { miscRoutes } from "./routes/misc.ts";
 import { MachineLoad } from "./machine/machine_load.ts";
 import { MachineOps } from "./machine/machine_ops.ts";
@@ -143,6 +143,7 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
     // Signing out and removing a passkey close the sockets of the logins they end; /ws fills the list.
     ...loginRoutes(store, origin, sockets),
     ...ownerRoutes(store, origin, { hub: api, backends: link, panel, shown, inspector, prs, environments: options.environments ?? null, machineLoad: load.available ? load : null }),
+    ...socketRoutes(store, origin, api, sockets),
     ...sessionWriteRoutes(store, origin, api, { prs }),
     ...messageRoutes(store, origin, api),
     ...miscRoutes(store, origin, api, { prs, machineLoad: load.available ? load : null, voice: new Voice(store, join(config.data, "voice")), setThreadMeta: groups.setThreadMeta }),

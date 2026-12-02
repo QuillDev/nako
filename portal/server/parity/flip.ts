@@ -27,6 +27,8 @@ const PUBLIC = new Set([
   "/api/file", "/api/logout", "/api/passkeys/{id}/remove",
   // routes/owner.ts (#179)
   "/api/me", "/api/backend", "/api/gateway/restart", "/api/profile",
+  // routes/ws.ts socketRoutes
+  "/ws",
   "/api/sessions/{session}/group", "/api/groups", "/api/groups/{group}", "/api/groups/{group}/overview",
   "/api/groups/{group}/spawn", "/api/groups/{group}/broadcast", "/api/groups/{group}/archive-idle", "/api/groups/{group}/remove",
 ]);

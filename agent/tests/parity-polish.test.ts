@@ -13,7 +13,6 @@ import { createCronTools } from "../src/tools/cron.ts";
 import { createExecuteCodeTools } from "../src/tools/execute_code.ts";
 import { createGroupTools } from "../src/tools/groups.ts";
 import { createMessagingTools } from "../src/tools/messaging.ts";
-import { createPrTools } from "../src/tools/prs.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 import { createTerminalTools, TerminalManager } from "../src/tools/terminal.ts";
 import { DiscordTransport, extractMediaLines } from "../src/transports/discord.ts";
@@ -388,27 +387,8 @@ describe("messaging, groups, media uploads, effort, MCP config, migrator", () =>
   });
 });
 
-describe("portal PR tools and schema parity", () => {
-  test("PR tools hit Portal loopback API, PortalLink sends home param, and SQLite schema satisfies Portal group_overview/prs queries", async () => {
-    const reqs: Array<{ method: string; path: string; body: unknown }> = [];
-    const prTools = createPrTools({
-      portalDir: "/unused",
-      call: async (method, path, body) => {
-        reqs.push({ method, path, body });
-        return { ok: true };
-      },
-    });
-    const byName = new Map(prTools.map((t) => [t.name, t]));
-    const ctx = { sessionId: "sess-pr", profileName: "default", profileHome: "/tmp", cwd: "/tmp" };
-    await byName.get("pr_attach")!.execute({ pr: "QuillDev/nako-bun#5", title: "parity" }, ctx);
-    await byName.get("pr_list")!.execute({}, ctx);
-    await byName.get("pr_detach")!.execute({ pr: "https://github.com/QuillDev/nako-bun/pull/5" }, ctx);
-    expect(reqs).toEqual([
-      { method: "POST", path: "/sessions/sess-pr/prs", body: { pr: "QuillDev/nako-bun#5", title: "parity" } },
-      { method: "GET", path: "/sessions/sess-pr/prs", body: undefined },
-      { method: "DELETE", path: "/sessions/sess-pr/prs/QuillDev/nako-bun/5", body: undefined },
-    ]);
-
+describe("portal schema parity", () => {
+  test("PortalLink sends home param, and SQLite schema satisfies Portal group_overview/prs queries", async () => {
     const dir = makeTempDir("portal-schema-");
     const dbPath = join(dir, "state.db");
     const db = await openDatabase(dbPath);

@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "tsc --noEmit && bun test chat.test.ts"
+    "check": "tsc --noEmit && bun test chat.test.ts parity/routes.test.ts"
   },
   "dependencies": {
     "@simplewebauthn/server": "^14.1.0",

@@ -44,7 +44,7 @@ function SettingsMenu({ buckets, current }: { buckets: Bucket[]; current: string
 
 type FrameProps = {
   page: string | null; hasEnvironments: boolean; environmentsTitle?: string; error?: string; children: ReactNode
-  unavailable?: Partial<Record<"providers" | "usage" | "secrets" | "mcp" | "mesh", boolean>>
+  unavailable?: Partial<Record<"providers" | "usage" | "secrets" | "mcp", boolean>>
 }
 export function SettingsFrame({ page, hasEnvironments, environmentsTitle, unavailable = {}, error, children }: FrameProps) {
   const buckets: Bucket[] = [
@@ -66,7 +66,6 @@ export function SettingsFrame({ page, hasEnvironments, environmentsTitle, unavai
     {
       label: "Machines",
       pages: [
-        { id: "mesh", label: "Mesh", icon: NetworkIcon, unavailable: unavailable.mesh },
         { id: "environments", label: environmentsTitle || "Environments", icon: BoxesIcon, unavailable: !hasEnvironments },
       ],
     },

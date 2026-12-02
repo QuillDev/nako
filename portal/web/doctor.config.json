@@ -219,14 +219,6 @@
       },
       {
         "files": [
-          "src/components/portal/mesh.tsx"
-        ],
-        "rules": [
-          "react-doctor/no-reset-all-state-on-prop-change"
-        ]
-      },
-      {
-        "files": [
           "src/components/portal/sidebar-utils.ts"
         ],
         "rules": [

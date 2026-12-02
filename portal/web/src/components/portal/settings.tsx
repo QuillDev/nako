@@ -13,7 +13,6 @@ import { appAlerts, appBubble, enablePush, openAppNotificationSettings, pushStat
 import { setPresence, usePresence } from "@/lib/presence"
 import { setTheme, type Theme, useTheme } from "@/lib/theme"
 import { useEnvironments } from "@/lib/environments"
-import { useMesh } from "@/lib/mesh"
 import { useMcp } from "@/lib/mcp"
 import { useProviders } from "@/lib/providers"
 import { useSecrets } from "@/lib/secrets"
@@ -30,7 +29,6 @@ const McpSettings = lazy(() => import("./mcp").then(m => ({ default: m.McpSettin
 const ProvidersSettings = lazy(() => import("./providers").then(m => ({ default: m.ProvidersSettings })))
 const SignOffSettings = lazy(() => import("./sign-off-settings").then(m => ({ default: m.SignOffSettings })))
 const EnvironmentsSettings = lazy(() => import("./environments").then(m => ({ default: m.EnvironmentsSettings })))
-const MeshSettings = lazy(() => import("./mesh").then(m => ({ default: m.MeshSettings })))
 const UsageSettings = lazy(() => import("./usage-settings").then(m => ({ default: m.UsageSettings })))
 const ModelPresetSettings = lazy(() => import("./model-preset-settings").then(m => ({ default: m.ModelPresetSettings })))
 const VoiceRows = lazy(() => import("./voice-settings").then(m => ({ default: m.VoiceRows })))
@@ -176,7 +174,6 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
   const secrets = useSecrets()
   const providers = useProviders()
   const mcp = useMcp()
-  const mesh = useMesh(portal.machinesSeen)
   const environments = useEnvironments(Boolean(portal.me?.environments)).data
   const pages: Record<string, React.ReactNode> = {
     general: (
@@ -259,7 +256,6 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
     secrets: <SecretsSettings onError={setError} />,
     mcp: <McpSettings onError={setError} />,
     gateway: <GatewayRestart />,
-    mesh: <MeshSettings portal={portal} />,
     environments: <EnvironmentsSettings />,
     account: (
       <>
@@ -328,7 +324,7 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
 
   const shown = page ?? "general"
   return <SettingsFrame page={page} hasEnvironments={Boolean(portal.me?.environments)} environmentsTitle={environments?.title}
-    unavailable={{ usage: usage === "unsupported", providers: providers === false, secrets: secrets === false, mcp: mcp === false, mesh: mesh !== null && (!mesh || !mesh.hub) }}
+    unavailable={{ usage: usage === "unsupported", providers: providers === false, secrets: secrets === false, mcp: mcp === false }}
     error={error || portal.error}>
     <Suspense fallback={<SettingsPlaceholder page={page} />}>{pages[shown] ?? pages.general}</Suspense>
   </SettingsFrame>

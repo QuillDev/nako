@@ -28,8 +28,7 @@ function parseRoute(hash: string): Route {
   if (hash === "#/new") return { view: "new" }
   const settings = hash.match(/^#\/settings(?:\/([\w-]+))?$/)
   if (settings) return { view: "settings", page: settings[1] ?? null }
-  // Mesh and environments had their own pages before they moved into Settings.
-  if (hash === "#/mesh") return { view: "settings", page: "mesh" }
+  // Environments had its own page before it moved into Settings.
   if (hash === "#/environments") return { view: "settings", page: "environments" }
   if (hash.startsWith("#/desktop?")) return { view: "desktop", query: hash.slice("#/desktop?".length) }
   return { view: "list" }
@@ -97,8 +96,6 @@ export function usePortal() {
   const [backend, setBackend] = useState<Backends | null>(null)
   const backendRef = useRef(backend)
   backendRef.current = backend
-  // Bumped when a machine in the mesh joins, leaves or starts work; Settings rereads the list.
-  const [machinesSeen, setMachinesSeen] = useState(0)
   // Whether this page's socket to the portal is up; while it's down nothing live arrives.
   const [linked, setLinked] = useState(true)
   const [error, setError] = useState("")
@@ -244,9 +241,6 @@ export function usePortal() {
         case "alert":
         case "status.synced":
         case "sticker":
-          return
-        case "machines.changed":
-          setMachinesSeen(n => n + 1)
           return
         case "secrets.changed":
           void reloadSecrets()
@@ -732,7 +726,7 @@ export function usePortal() {
     }
   }, [current, live])
 
-  return { me, setName, boot, refresh, sessions, sessionsState, route, current, live, outbox, connected, agent, backend, linked, error, setError, send, resend, stop, answer, rename, pin, archive, unarchive, archiveGroup, setGroup, createGroup, updateGroup, deleteGroup, loadOlder, prefetch, commands, command, notes, signOff, machinesSeen }
+  return { me, setName, boot, refresh, sessions, sessionsState, route, current, live, outbox, connected, agent, backend, linked, error, setError, send, resend, stop, answer, rename, pin, archive, unarchive, archiveGroup, setGroup, createGroup, updateGroup, deleteGroup, loadOlder, prefetch, commands, command, notes, signOff }
 }
 
 export type Portal = ReturnType<typeof usePortal>

@@ -39,7 +39,7 @@
   "method": "POST",
   "path": "/api/me/name",
   "pattern": "/api/me/name",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
@@ -298,35 +298,35 @@
   "method": "HEAD",
   "path": "/api/model-picks",
   "pattern": "/api/model\\-picks",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/model-picks",
   "pattern": "/api/model\\-picks",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "POST",
   "path": "/api/model-picks/presets",
   "pattern": "/api/model\\-picks/presets",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "POST",
   "path": "/api/model-picks/presets/{id}/remove",
   "pattern": "/api/model\\-picks/presets/(?<id>[^{}/]+)/remove",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "POST",
   "path": "/api/model-picks/favorites",
   "pattern": "/api/model\\-picks/favorites",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
@@ -452,14 +452,14 @@
   "method": "HEAD",
   "path": "/api/passkeys",
   "pattern": "/api/passkeys",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/passkeys",
   "pattern": "/api/passkeys",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
@@ -1012,49 +1012,49 @@
   "method": "HEAD",
   "path": "/api/inbox",
   "pattern": "/api/inbox",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/inbox",
   "pattern": "/api/inbox",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "HEAD",
   "path": "/api/push/key",
   "pattern": "/api/push/key",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/push/key",
   "pattern": "/api/push/key",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "POST",
   "path": "/api/push/subscribe",
   "pattern": "/api/push/subscribe",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "HEAD",
   "path": "/api/android/release",
   "pattern": "/api/android/release",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/android/release",
   "pattern": "/api/android/release",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
@@ -1075,14 +1075,14 @@
   "method": "HEAD",
   "path": "/.well-known/assetlinks.json",
   "pattern": "/\\.well\\-known/assetlinks\\.json",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/.well-known/assetlinks.json",
   "pattern": "/\\.well\\-known/assetlinks\\.json",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
@@ -1110,14 +1110,14 @@
   "method": "HEAD",
   "path": "/api/desktop/release",
   "pattern": "/api/desktop/release",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/desktop/release",
   "pattern": "/api/desktop/release",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",

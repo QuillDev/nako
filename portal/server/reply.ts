@@ -7,7 +7,7 @@ import { isIPv4, isIPv6 } from "node:net";
 import { constants, gunzipSync, inflateRawSync, inflateSync, zstdDecompressSync } from "node:zlib";
 import { LinkConnectionError } from "../../agent/src/transports/portal-peer.ts";
 import { loadsBody, PyValueError, type PyValue } from "./pyjson.ts";
-import { pyJson } from "./store/python.ts";
+import { pyJson, StoreError } from "./store/python.ts";
 
 /** aiohttp's client_max_size for the public app. */
 export const MAX_BODY = 60 * 1024 * 1024;
@@ -18,7 +18,8 @@ const JSON_TYPE = "application/json; charset=utf-8";
 const TEXT_TYPE = "text/plain; charset=utf-8";
 const REASONS: Record<number, string> = { 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 409: "Conflict", 413: "Content Too Large" };
 
-export type Handler = (request: Request) => Response | Promise<Response>;
+/** A route's handler; `params` holds the route's `{name}` parts, unquoted as aiohttp's match_info. */
+export type Handler = (request: Request, params: Record<string, string>) => Response | Promise<Response>;
 
 /** An aiohttp `web.HTTPException`: answered as it is, with the `_secure` headers. */
 export class HttpError extends Error {
@@ -66,7 +67,7 @@ function serverError(request: Request) {
 type Split = { scheme: string; netloc: string; path: string; query: string; fragment: string };
 
 /** `urllib.parse.urlsplit`. Its ValueErrors are plain errors: in the guard they're a 500, as in Python. */
-function urlsplit(raw: string): Split {
+export function urlsplit(raw: string): Split {
   let url = raw.replace(/^[\x00-\x20]+/, "").replace(/[\t\r\n]/g, "");
   let scheme = "", netloc = "", query = "", fragment = "";
   const colon = url.indexOf(":");
@@ -86,7 +87,17 @@ function urlsplit(raw: string): Split {
   if (hash >= 0) [url, fragment] = [url.slice(0, hash), url.slice(hash + 1)];
   const question = url.indexOf("?");
   if (question >= 0) [url, query] = [url.slice(0, question), url.slice(question + 1)];
+  checkNfkc(netloc);
   return { scheme, netloc, path: url, query, fragment };
+}
+
+/** urlsplit's `_checknetloc`: a host whose NFKC form grows a URL delimiter is refused. */
+function checkNfkc(netloc: string) {
+  // oxlint-disable-next-line no-control-regex
+  if (/^[\x00-\x7f]*$/.test(netloc)) return;
+  const n = netloc.replace(/[@:#?]/g, "");
+  const normal = n.normalize("NFKC");
+  if (n !== normal && /[/?#@:]/.test(normal)) throw new Error(`netloc '${netloc}' contains invalid characters under NFKC normalization`);
 }
 
 const after = (text: string, mark: string) => (text.includes(mark) ? text.slice(text.lastIndexOf(mark) + 1) : text);
@@ -183,36 +194,158 @@ function inflate(raw: Uint8Array, kind: string) {
   }
 }
 
-/** `await request.json()`: the body decompressed, held to client_max_size, decoded by charset, then `json.loads`. */
-export async function readJson(request: Request): Promise<PyValue> {
+/**
+ * `await request.json()`: the body decompressed, held to client_max_size, decoded by charset, then `json.loads`.
+ * `store` parses into the values store/store.ts takes (see `loads`).
+ */
+export async function readJson(request: Request, store = false): Promise<PyValue> {
   let body = new Uint8Array(await request.arrayBuffer());
   const kind = encoding(request);
   if (kind && body.length) body = inflate(body, kind);
   if (body.length > MAX_BODY) throw new HttpError(new Response(`Maximum request body size ${MAX_BODY} exceeded.`, { status: 413, headers: { "Content-Type": TEXT_TYPE } }));
-  return loadsBody(body, request.headers.get("Content-Type"));
+  return loadsBody(body, request.headers.get("Content-Type"), store);
+}
+
+// aiohttp's Cookie header parser (_cookie_helpers.parse_cookie_header), under re.ASCII.
+const COOKIE_KEY = String.raw`[\w!#%&'~\`><@,:/$*+\-.^|)(?}{[\]]+`;
+const COOKIE_VALUE = [
+  String.raw`"(?:[^\\"]|\\.)*"`,
+  String.raw`"[^";]*`,
+  String.raw`(?:\w{3,6}day|\w{3}),[ \t\n\r\f\v][\w \t\n\r\f\v-]{9,11}[ \t\n\r\f\v][\d:]{8}[ \t\n\r\f\v](?:GMT|[+-]\d{4})`,
+  String.raw`\w{3}[ \t\n\r\f\v]+\w{3}[ \t\n\r\f\v]+[ \t\n\r\f\v\d]\d[ \t\n\r\f\v]+\d{2}:\d{2}:\d{2}[ \t\n\r\f\v]+\d{4}`,
+  String.raw`[\w!#%&'~\`><@,:/$*+\-.^|)(?}{=[\]]*`,
+].join("|");
+const SP = "[ \\t\\n\\r\\f\\v]";
+const COOKIE_PAIR = new RegExp(`${SP}*(${COOKIE_KEY})(?:${SP}*=${SP}*(${COOKIE_VALUE}))?${SP}*(?:${SP}+|;|$)`, "y");
+const COOKIE_NAME = /^[!#$%&'()*+\-./0-9:<=>?@A-Z[\]^_`a-z{|}~]+$/;
+
+/** http.cookies._unquote */
+function unquoteCookie(value: string) {
+  if (value.length < 2 || value[0] !== '"' || value.at(-1) !== '"') return value;
+  return value.slice(1, -1).replace(/\\(?:([0-3][0-7][0-7])|(.))/gs, (_, octal: string | undefined, char: string) => (octal ? String.fromCharCode(parseInt(octal, 8)) : char));
+}
+
+/** `request.cookies`: every cookie in the Cookie header, a later one winning. */
+export function cookies(request: Request) {
+  const header = request.headers.get("Cookie") ?? "";
+  const out = new Map<string, string>();
+  for (let i = 0; i < header.length;) {
+    COOKIE_PAIR.lastIndex = i;
+    const match = COOKIE_PAIR.exec(header);
+    if (!match) {
+      const semi = header.indexOf(";", i), eq = header.indexOf("=", i);
+      if (eq >= 0 && (semi < 0 || eq < semi)) {
+        const key = header.slice(i, eq).trim();
+        if (COOKIE_NAME.test(key)) out.set(key, unquoteCookie(header.slice(eq + 1, semi < 0 ? header.length : semi).trim()));
+      }
+      i = semi < 0 ? header.length : semi + 1;
+      continue;
+    }
+    i = COOKIE_PAIR.lastIndex;
+    if (COOKIE_NAME.test(match[1]!)) out.set(match[1]!, unquoteCookie(match[2] ?? ""));
+  }
+  return out;
+}
+
+/** `_require`: the signed-in passkey's id, or a 401 `{"error": "sign in"}`. */
+export function requireLogin(store: { login(token: string | undefined): Uint8Array | null }, request: Request, cookie: string) {
+  const credential = store.login(cookies(request).get(cookie));
+  if (credential === null) throw httpError(401, "sign in");
+  return credential;
+}
+
+const hexByte = (byte: number) => `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
+
+/**
+ * yarl's path unquoting: %XX runs decoded as UTF-8, a byte that isn't valid UTF-8 kept as %XX.
+ * `safe` keeps %2F and %25 escaped (URL.path_safe, what aiohttp matches routes on).
+ */
+function unquotePath(raw: string, safe: boolean) {
+  let out = "";
+  for (let i = 0; i < raw.length;) {
+    const bytes: number[] = [];
+    while (raw[i] === "%" && /^[0-9a-fA-F]{2}$/.test(raw.slice(i + 1, i + 3))) {
+      bytes.push(parseInt(raw.slice(i + 1, i + 3), 16));
+      i += 3;
+    }
+    if (!bytes.length) {
+      out += raw[i++];
+      continue;
+    }
+    for (let k = 0; k < bytes.length;) {
+      const lead = bytes[k]!;
+      const need = lead < 0x80 ? 0 : lead >= 0xc2 && lead <= 0xdf ? 1 : lead >= 0xe0 && lead <= 0xef ? 2 : lead >= 0xf0 && lead <= 0xf4 ? 3 : -1;
+      const low = lead === 0xe0 ? 0xa0 : lead === 0xf0 ? 0x90 : 0x80;
+      const high = lead === 0xed ? 0x9f : lead === 0xf4 ? 0x8f : 0xbf;
+      const valid = need >= 0 && k + need < bytes.length
+        && bytes.slice(k + 1, k + 1 + need).every((byte, j) => (j === 0 ? byte >= low && byte <= high : byte >= 0x80 && byte <= 0xbf));
+      if (!valid) {
+        out += hexByte(lead);
+        k++;
+      } else if (safe && (lead === 0x2f || lead === 0x25)) {
+        out += hexByte(lead);
+        k++;
+      } else {
+        out += Buffer.from(bytes.slice(k, k + need + 1)).toString("utf8");
+        k += need + 1;
+      }
+    }
+  }
+  return out;
+}
+
+type Compiled = { method: string; pattern: RegExp; names: string[]; handler: Handler };
+
+/** Route keys \`METHOD /path/{name}\` as aiohttp matches them: each {name} one segment without braces. */
+function compile(routes: Record<string, Handler>): Compiled[] {
+  return Object.entries(routes).map(([key, handler]) => {
+    const [method, template] = key.split(" ", 2) as [string, string];
+    const names: string[] = [];
+    const source = template.split(/(\{\w+\})/).map((part) => {
+      const name = /^\{(\w+)\}$/.exec(part)?.[1];
+      if (!name) return part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      names.push(name);
+      return "([^{}/]+)";
+    }).join("");
+    return { method, pattern: new RegExp(`^${source}$`), names, handler };
+  });
+}
+
+function find(table: Compiled[], method: string, safePath: string) {
+  for (const want of method === "HEAD" ? ["HEAD", "GET"] : [method]) {
+    for (const route of table) {
+      const match = route.method === want ? route.pattern.exec(safePath) : null;
+      if (match) return { handler: route.handler, params: Object.fromEntries(route.names.map((name, i) => [name, match[i + 1]!.replaceAll("%2F", "/").replaceAll("%25", "%")])) };
+    }
+  }
+  return null;
 }
 
 /** The portal's public app for the given routes ("METHOD /path"), answering as Python's would. */
 export function portal(origin: Origin, routes: Record<string, Handler>) {
+  const table = compile(routes);
   return async (request: Request) => {
-    const path = decodeURIComponent(new URL(request.url).pathname);
+    const raw = new URL(request.url).pathname;
+    const path = unquotePath(raw, false);
     // aiohttp's parser refuses brotli before any route runs: it has no decoder installed.
     if (encoding(request) === "br") {
       return new Response("Can not decode content-encoding: brotli (br). Please install `Brotli`", { status: 400, headers: { "Content-Type": TEXT_TYPE } });
     }
-    const handler = routes[`${request.method} ${path}`];
+    const route = find(table, request.method, unquotePath(raw, true));
     let response: Response;
     try {
       const refused = guard(request, path, origin);
       if (refused) return refused;
-      if (!handler) throw httpError(404);
-      response = await handler(request);
+      if (!route) throw httpError(404);
+      response = await route.handler(request, route.params);
     } catch (error) {
       if (error instanceof HttpError) response = error.response;
-      else if (error instanceof PyValueError) response = json({ error: error.message }, 400);
+      else if (error instanceof PyValueError || (error instanceof StoreError && error.badRequest)) response = json({ error: error.message }, 400);
       else if (error instanceof LinkConnectionError) response = json({ error: "Nako is offline right now" }, 503);
       else return serverError(request);
     }
+    // Bun writes no Date on a HEAD answer; aiohttp writes one on every answer.
+    if (request.method === "HEAD" && !response.headers.has("Date")) response.headers.set("Date", new Date().toUTCString());
     return secure(path, response);
   };
 }

@@ -3,7 +3,7 @@ import { useStickToBottomContext } from "use-stick-to-bottom"
 import { Conversation, ConversationContent, ConversationScrollButton } from "@/components/ai-elements/conversation"
 import { Message, MessageContent } from "@/components/ai-elements/message"
 import { Skullet } from "@/components/ui/skeleton"
-import { navigate, type Portal } from "@/hooks/use-portal"
+import type { Portal } from "@/hooks/use-portal"
 import { retryMarkdown, useMarkdown, useMarkdownError } from "@/lib/markdown"
 import { sourceName } from "@/lib/outside"
 import { inBubble } from "@/lib/bubble"
@@ -241,18 +241,16 @@ function NewChat({ portal }: { portal: Portal }) {
 }
 
 // A session that came in another way (Slack, cron...): its transcript, no composer and no chat
-// controls. The portal only watches it; turns there stream nothing here, so it rereads instead.
+// controls. The portal only reads it.
 function ReadOnlyChat({ portal, source, find }: { portal: Portal; source: string; find?: ReactNode }) {
   const c = portal.current!
   const renderer = useMarkdown()
   const markdownError = useMarkdownError()
   const loading = c.loading || (!renderer && !markdownError)
-  const running = portal.outside.running.includes(c.session)
   const name = sourceName(source)
   return (
     <>
       <PageHeader
-        back={() => navigate("#/elsewhere")}
         title={
           <>
             {c.title || "untitled"}
@@ -266,7 +264,7 @@ function ReadOnlyChat({ portal, source, find }: { portal: Portal; source: string
           {loading && <TurnSkeletons count={3} />}
           {!loading && <OlderTurns loadOlder={portal.loadOlder} start={c.start} />}
           {!loading && <KeepBottom dock={0} />}
-          {!loading && <Transcript live={null} messages={c.messages} notes={NO_NOTES} quiet={false} running={running} session={c.session} />}
+          {!loading && <Transcript live={null} messages={c.messages} notes={NO_NOTES} quiet={false} running={false} session={c.session} />}
           {portal.error && <p className="text-destructive text-sm">{portal.error}</p>}
         </ConversationContent>
         <ConversationScrollButton />

@@ -36,8 +36,6 @@ class AdapterRuntime:
     channels: dict
     spawn_gap: int
     turn_sweep: Callable
-    outside_sources_every: int
-    outside_repeat_every: int
 
 
 class SecretSurface:
@@ -300,14 +298,11 @@ def _adapter(config, runtime: AdapterRuntime):
             reply and a ping like any other turn. A turn is announced once it has run a whole sweep,
             and never for a turn the hooks already reported, whose record may settle a moment after it ends."""
             seen, hooked = {}, set()
-            sweeps, outside = 0, None
             while True:
                 await asyncio.sleep(runtime.turn_sweep())
                 backend = self.backend
                 if backend is None:
                     continue
-                outside = await self._sweep_outside(backend, sweeps, outside)
-                sweeps += 1
                 try:
                     running = await asyncio.to_thread(backend.running_turns)
                 except Exception:
@@ -327,19 +322,6 @@ def _adapter(config, runtime: AdapterRuntime):
                         self._swept[chat] = admission
                         await self._hub("turn_started", chat)
                 seen, hooked = running, hooked & set(running.values())
-
-        async def _sweep_outside(self, backend, sweeps, last):
-            """Tell the hub which sessions from other ways in are running a turn (and which ways in
-            there are), when that changes and every so often anyway. Returns what it last sent."""
-            try:
-                sources = last["sources"] if last and sweeps % runtime.outside_sources_every else await asyncio.to_thread(backend.outside_sources)
-                now = {"sources": sources, "running": await asyncio.to_thread(backend.outside_running)}
-            except Exception:
-                log.warning("portal: could not read sessions from other platforms", exc_info=True)
-                return last
-            if (now != last or sweeps % runtime.outside_repeat_every == 0) and not await self._hub("outside", now):
-                return None
-            return now
 
         async def _send_exec_approval_prompt(self, prompt):
             if (primary := self._primary()) is not None:

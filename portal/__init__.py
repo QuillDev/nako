@@ -9,8 +9,7 @@ a bot connects to Discord. Each portal chat is a gateway thread
 work here the way they do on any platform.
 
 `portal:inbox` is the Notifications thread: like a bot's DM, cron posts and other
-deliveries land there, and a reply has every post in context. `portal:reviews` is a
-second thread like it, for code-review status posts. `portal:new` starts a new thread
+deliveries land there, and a reply has every post in context. `portal:new` starts a new thread
 with the message as its first post, so another platform can open one.
 """
 
@@ -88,9 +87,8 @@ NEW_THREAD = "new"
 # A chat whose newest row is mid-turn this recently may still be running on its old surface.
 BUSY_WINDOW = 15 * 60
 CHAT_TITLE = "Notifications"
-REVIEWS_CHANNEL = "reviews"
 # Threads posts can be addressed to by name, each with the title it gets when first opened.
-CHANNELS = {HOME_CHANNEL: CHAT_TITLE, REVIEWS_CHANNEL: "Reviews"}
+CHANNELS = {HOME_CHANNEL: CHAT_TITLE}
 DEFAULT_PORT = 8797
 DEFAULT_PROFILE = "default"
 # The one person portal threads belong to; passkey sign-in already decided who that is.
@@ -103,19 +101,8 @@ INBOX_POLL = 2
 TURN_SWEEP = 2
 # A turn's settled admission says how it went; the hub's words for those.
 TURN_OUTCOMES = {"completed": "success", "failed": "failure"}
-# How long an out-of-process send waits for the gateway to open a named thread (a few inbox polls).
-CHANNEL_WAIT = 4 * INBOX_POLL + 2
 # Transcripts kept projected for chats read lately; a long one holds a few MB.
 CACHED_THREADS = 8
-# Sessions that came in another way (Slack, cron, the CLI...): the portal lists them a page at a
-# time and only reads them. Tool sessions are a turn's helpers, not something anyone started.
-OUTSIDE_PAGE = 50
-NOT_OUTSIDE = ("portal", "tool")
-# How often the sweep rereads which other ways in have sessions (it reads what's running every time).
-OUTSIDE_SOURCES_EVERY = 15
-# How often the sweep repeats what's running elsewhere even when nothing changed, for a server
-# that started since it last said.
-OUTSIDE_REPEAT_EVERY = 15
 ROOT = Path(__file__).parent
 SERVER = ROOT / "dashboard" / "serve.py"
 # The server's code: a change here means the running server is stale and gets replaced.
@@ -212,7 +199,7 @@ def _ensure_chat(session_store, chat=HOME_CHANNEL, title=CHAT_TITLE, profile=Non
     if title and db is not None and not db.get_session_title(entry.session_id):
         db.set_session_title(entry.session_id, title)
     if chat in CHANNELS and db is not None and (db.get_session(entry.session_id) or {}).get("archived"):
-        # An archived Notifications or Reviews chat drops out of the sidebar list and its row goes dead.
+        # An archived Notifications chat drops out of the sidebar list and its row goes dead.
         db.set_session_archived(entry.session_id, False)
     return entry.session_id
 
@@ -843,57 +830,6 @@ class HermesBackend(_providers.ProviderBackend, _mcp.MCPBackend):
         )
         return [row for row in rows if row["id"] in open_]
 
-    def outside_sessions(self, source=None, offset=0):
-        """Sessions that came in some other way than the portal (Slack, Discord, cron, the CLI...),
-        latest activity first, a page at a time. `source` keeps one way in."""
-        rows = self._scoped(
-            lambda: self._list_sessions(
-                source=source or None,
-                exclude_sources=list(NOT_OUTSIDE),
-                # Archived in another client is still something that happened.
-                include_archived=True,
-                limit=OUTSIDE_PAGE,
-                offset=max(0, int(offset or 0)),
-            )
-        )
-        return [
-            {
-                "id": row["id"],
-                "title": row.get("title") or row.get("preview") or "untitled",
-                "source": row.get("source") or "",
-                "last_active": row.get("last_active") or row.get("started_at") or 0,
-            }
-            for row in rows
-            if row.get("source") not in NOT_OUTSIDE
-        ]
-
-    def outside_sources(self):
-        """The other ways in this profile has sessions from, by Hermes's source name."""
-        try:
-            rows = self._read(
-                "SELECT DISTINCT source FROM sessions WHERE source IS NOT NULL AND source NOT IN (?, ?) "
-                "AND COALESCE(hidden, 0)=0 ORDER BY source",
-                NOT_OUTSIDE,
-            )
-        except sqlite3.OperationalError:  # a Hermes from before hidden sessions
-            rows = self._read(
-                "SELECT DISTINCT source FROM sessions WHERE source IS NOT NULL AND source NOT IN (?, ?) ORDER BY source",
-                NOT_OUTSIDE,
-            )
-        return [source for (source,) in rows]
-
-    def outside_running(self):
-        """Those sessions with a turn Hermes is running right now, by the admission it runs."""
-        try:
-            rows = self._read(
-                "SELECT DISTINCT s.id FROM sessions s JOIN session_admissions a ON a.target_session_id = s.id "
-                "WHERE a.status='started' AND s.source NOT IN (?, ?)",
-                NOT_OUTSIDE,
-            )
-        except sqlite3.OperationalError:  # a Hermes from before the durable queue
-            return []
-        return sorted(sid for (sid,) in rows)
-
     def thread(self, session, cache=True):
         from tui_gateway.server import (
             _history_to_messages,  # bound copy; the session_history original lacks server globals
@@ -1450,30 +1386,7 @@ def _env_enablement():
 async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_files=None, force_document=False):
     text = "\n".join([message, *(f"MEDIA:{path}" for path in media_files or [])])
     row = await asyncio.to_thread(_deliver, chat_id, text)
-    chat = str(chat_id or HOME_CHANNEL)
-    if chat in CHANNELS and chat != HOME_CHANNEL:  # the gateway opens Notifications as it connects
-        await _thread_ready(chat)
     return {"success": True, "message_id": str(row)}
-
-
-async def _thread_ready(chat, timeout=None):
-    """`hermes send` mirrors the post into the chat's thread as soon as this returns, and the
-    gateway opens a Reviews thread only when its first post arrives, so wait for it to be there.
-    Without a gateway running it never appears; the post still goes out once one starts."""
-    from hermes_constants import get_hermes_home
-
-    state = get_hermes_home() / "state.db"
-    deadline = time.monotonic() + (CHANNEL_WAIT if timeout is None else timeout)
-    while time.monotonic() < deadline:
-        if state.exists():
-            with closing(sqlite3.connect(f"file:{state}?mode=ro", uri=True, timeout=5)) as db:
-                found = db.execute(
-                    "SELECT 1 FROM sessions WHERE source='portal' AND chat_id=? AND ended_at IS NULL LIMIT 1", (chat,)
-                ).fetchone()
-            if found:
-                return True
-        await asyncio.sleep(0.25)
-    return False
 
 
 # A portal chat id as `hermes send --to portal:<id>` and cron name it: the named threads, a new
@@ -1596,8 +1509,6 @@ def _adapter(config):
         channels=CHANNELS,
         spawn_gap=SPAWN_GAP,
         turn_sweep=lambda: TURN_SWEEP,
-        outside_sources_every=OUTSIDE_SOURCES_EVERY,
-        outside_repeat_every=OUTSIDE_REPEAT_EVERY,
     ))
 
 

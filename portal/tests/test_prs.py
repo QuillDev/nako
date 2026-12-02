@@ -256,51 +256,6 @@ async def test_explicit_pr_attach_detach_ws_and_session_endpoint(world):
         assert [p["number"] for p in after["prs"]] == [4921]
 
 
-async def test_start_review_chat_preview_and_live_modes(world):
-    coworker = _pr(730, repo="acme/wms", author="bob", title="Cross-merchant sub", source="review_requested", review_requested=["alice"])
-    snapshot = {"viewer": "alice", "taken_at": 1700000000, "prs": [coworker], "merged": []}
-
-    # Read-only preview mode never creates a chat; it returns the spawn preview plan.
-    world.portal.prs = PRService(world.store, viewer="alice", readonly=True, collector=lambda _v=None: snapshot)
-    await world.sign_up()
-    before_count = len(world.hermes.sessions)
-    preview_res = await world.post("/api/prs/review-chat", {"repo": "acme/wms", "number": 730})
-    assert preview_res.status == 200
-    plan = await preview_res.json()
-    assert plan["preview"] is True
-    assert plan["pr"] == "acme/wms#730"
-    assert "wms#730" in plan["title"]
-    assert "https://github.com/acme/wms/pull/730" in plan["prompt"]
-    assert len(world.hermes.sessions) == before_count
-
-    # Live mode spawns a review chat and attaches the PR to that new session.
-    world.portal.prs = PRService(world.store, viewer="alice", readonly=False, collector=lambda _v=None: snapshot)
-    live_res = await world.post("/api/prs/review-chat", {"repo": "acme/wms", "number": 730})
-    assert live_res.status == 200
-    created = await live_res.json()
-    assert created["preview"] is False
-    assert created["session"]
-    attached = world.store.session_prs(created["session"])
-    assert [(a["repo"], a["number"]) for a in attached] == [("acme/wms", 730)]
-
-    # Custom quick-action prompt + label works in preview mode too (e.g. Fix failing CI on an unlinked PR).
-    world.portal.prs = PRService(world.store, viewer="alice", readonly=True, collector=lambda _v=None: snapshot)
-    custom_res = await world.post(
-        "/api/prs/review-chat",
-        {
-            "repo": "acme/wms",
-            "number": 730,
-            "prompt": "Fix the failing unit test and push.",
-            "action_label": "Fix failing CI",
-        },
-    )
-    assert custom_res.status == 200
-    custom = await custom_res.json()
-    assert custom["preview"] is True
-    assert custom["prompt"] == "Fix the failing unit test and push."
-    assert custom["title"].startswith("Fix failing CI: wms#730")
-
-
 async def test_pr_service_disk_cache_and_stale_while_revalidate(tmp_path, world):
     now = [1000.0]
     calls = []
@@ -557,11 +512,6 @@ def test_collect_live_delta_reuses_unchanged_prs_and_only_hydrates_changed(monke
     assert skipped["skipped_304"] is True
     assert skipped["rate_limit"]["points_used"] == 0
     assert gql_calls == []
-
-    # include_older=True omits the 30-day date filter and reports window_days=0.
-    older = prs_mod.collect_live("alice", previous=snap, include_older=True, allow_conditional=False)
-    assert older["window_days"] == 0
-    assert "updated:>=" not in gql_calls[0][1]["qm"]
 
 
 async def test_pr_service_passive_read_never_polls_github(world):

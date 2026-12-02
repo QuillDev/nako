@@ -225,13 +225,6 @@ class FakeGateway:
             if not s["archived"] and s["profile"] == self.profile and s.get("source", "portal") == "portal"
         ]
 
-    def outside_sessions(self, source=None, offset=0, page=50):
-        rows = sorted(
-            (s for s in self.sessions.values() if s.get("source", "portal") not in ("portal", "tool") and s["profile"] == self.profile and (not source or s.get("source") == source)),
-            key=lambda s: -s.get("last_active", 0),
-        )
-        return [{"id": s["id"], "title": s["title"], "source": s["source"], "last_active": s.get("last_active", 0)} for s in rows[offset : offset + page]]
-
     def archived_sessions(self):
         return [
             {"id": s["id"], "title": s["title"], "preview": _preview(s), "started_at": s["started_at"], "message_count": len(s["rows"]), "pinned": s["pinned"], "chat_id": s["chat"]}

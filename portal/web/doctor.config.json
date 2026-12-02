@@ -158,7 +158,6 @@
           "src/components/portal/moved-origin.tsx",
           "src/components/portal/presence.tsx",
           "src/components/portal/providers.tsx",
-          "src/components/portal/prs-view.tsx",
           "src/components/portal/screen-loading.tsx",
           "src/components/portal/settings.tsx",
           "src/components/portal/sidebar.tsx",
@@ -187,8 +186,7 @@
       },
       {
         "files": [
-          "src/components/portal/elsewhere.tsx",
-          "src/components/portal/secrets.tsx"
+            "src/components/portal/secrets.tsx"
         ],
         "rules": [
           "react-doctor/no-loading-flag-reset-outside-finally"

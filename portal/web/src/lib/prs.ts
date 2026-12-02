@@ -138,20 +138,10 @@ const PrsSnapshot = d.object({
   stale: d.boolean().default(false),
   refreshing: d.boolean().default(false),
   readonly: d.boolean().default(false),
-  window_days: d.number().default(0),
   error: d.string().nullable().optional(),
   prs: d.array(PrItem),
   stacks: d.array(PrStack),
   by_session: StringListRecord.default({}),
-})
-
-const ReviewChatResult = d.object({
-  preview: d.boolean(),
-  pr: d.string(),
-  title: d.string(),
-  prompt: d.string().optional(),
-  session: d.string().nullable().optional(),
-  url: d.string().optional(),
 })
 
 export type PrTone = Infer<typeof PrTone>
@@ -161,7 +151,6 @@ export type PrStack = Infer<typeof PrStack>
 export type PrStackNode = Infer<typeof PrStackNode>
 export type PrQuickAction = Infer<typeof PrQuickAction>
 export type PrsSnapshot = Infer<typeof PrsSnapshot>
-export type ReviewChatResult = Infer<typeof ReviewChatResult>
 
 export const PR_DOT: Record<PrTone, string> = {
   ready: "bg-emerald-500",
@@ -193,58 +182,10 @@ export const PR_TEXT: Record<PrStatus, string> = {
   merged: "text-purple-600 dark:text-purple-400",
 }
 
-const STALE_DAYS = 14
-
 export function updatedMs(pr: PrItem): number {
   if (!pr.updated_at) return 0
   const ms = Date.parse(pr.updated_at)
   return Number.isNaN(ms) ? 0 : ms
-}
-
-export function shortAge(iso: string): string {
-  if (!iso) return ""
-  const ms = Date.parse(iso)
-  if (Number.isNaN(ms)) return ""
-  const secs = Math.max(0, Math.floor((Date.now() - ms) / 1000))
-  if (secs < 60) return "now"
-  const mins = Math.floor(secs / 60)
-  if (mins < 60) return `${mins}m`
-  const hours = Math.floor(mins / 60)
-  if (hours < 24) return `${hours}h`
-  const days = Math.floor(hours / 24)
-  if (days < 30) return `${days}d`
-  const months = Math.floor(days / 30)
-  return `${months}mo`
-}
-
-export function isStaleOrDraft(pr: PrItem): boolean {
-  if (pr.draft) return true
-  if (pr.status === "conflict") {
-    const ms = updatedMs(pr)
-    if (ms > 0 && Date.now() - ms > STALE_DAYS * 86_400_000) return true
-  }
-  return false
-}
-
-export function shortStatus(pr: PrItem): string {
-  switch (pr.status) {
-    case "ready_to_merge":
-      return "Ready"
-    case "ci_failed":
-      return "CI failed"
-    case "changes_requested":
-      return "Changes"
-    case "conflict":
-      return "Conflict"
-    case "needs_your_review":
-      return "Review"
-    case "draft":
-      return "Draft"
-    case "merged":
-      return "Merged"
-    default:
-      return pr.checks.state === "pending" ? "Running" : "Waiting"
-  }
 }
 
 export function shortRepo(repo: string) {
@@ -282,90 +223,6 @@ export function reviewLabel(pr: PrItem): string {
   return pr.mine ? "No reviews" : "Review requested"
 }
 
-export type PrTab = "mine" | "reviewing" | "all" | "feed"
-
-export type PrGroupRow = {
-  id: string
-  kind: "stack" | "standalone"
-  repos: string[]
-  members: PrItem[]
-  latestUpdated: number
-  staleOrDraft: boolean
-}
-
-export type PrStatusFilter = "all" | "attention" | "ready"
-
-export function needsAttention(pr: PrItem): boolean {
-  if (pr.draft) return false
-  return (
-    pr.status === "ci_failed" ||
-    pr.status === "changes_requested" ||
-    pr.status === "conflict" ||
-    pr.status === "needs_your_review"
-  )
-}
-
-function matchesStatus(pr: PrItem, filter: PrStatusFilter): boolean {
-  if (filter === "attention") return needsAttention(pr)
-  if (filter === "ready") return pr.status === "ready_to_merge"
-  return true
-}
-
-function matchesFilter(pr: PrItem, q: string) {
-  if (!q) return true
-  const needle = q.toLowerCase()
-  return (
-    pr.title.toLowerCase().includes(needle) ||
-    pr.repo.toLowerCase().includes(needle) ||
-    String(pr.number).includes(needle) ||
-    `#${pr.number}`.includes(needle) ||
-    pr.head.toLowerCase().includes(needle) ||
-    pr.author.toLowerCase().includes(needle) ||
-    pr.status_label.toLowerCase().includes(needle)
-  )
-}
-
-function matchesTab(pr: PrItem, tab: PrTab) {
-  if (tab === "mine") return pr.mine
-  if (tab === "reviewing") return !pr.mine
-  return true
-}
-
-/** Group visible PRs into stacks and standalones, ordered newest activity first (flat stack order). */
-export function visiblePrGroups(
-  data: PrsSnapshot | null,
-  tab: PrTab,
-  query: string,
-  statusFilter: PrStatusFilter = "all",
-): PrGroupRow[] {
-  if (!data || tab === "feed") return []
-  const byKey = new Map(data.prs.map(p => [p.key, p]))
-  const groups: PrGroupRow[] = []
-
-  for (const stack of data.stacks) {
-    const members: PrItem[] = []
-    for (const m of stack.members) {
-      const pr = byKey.get(m.key)
-      if (pr && matchesTab(pr, tab) && matchesStatus(pr, statusFilter) && matchesFilter(pr, query)) {
-        members.push(pr)
-      }
-    }
-    if (members.length === 0) continue
-    const latestUpdated = Math.max(...members.map(updatedMs))
-    const staleOrDraft = members.every(isStaleOrDraft)
-    groups.push({
-      id: stack.id,
-      kind: members.length > 1 || members.some(pr => Boolean(pr.merged_parent)) ? "stack" : "standalone",
-      repos: stack.repos,
-      members,
-      latestUpdated,
-      staleOrDraft,
-    })
-  }
-
-  return groups.toSorted((a, b) => b.latestUpdated - a.latestUpdated || a.id.localeCompare(b.id))
-}
-
 export function sessionPrList(data: PrsSnapshot | null, session: string): PrItem[] {
   if (!data) return []
   const keys = data.by_session[session]
@@ -377,13 +234,6 @@ export function sessionPrList(data: PrsSnapshot | null, session: string): PrItem
     if (pr) out.push(pr)
   }
   return out
-}
-
-export function attentionCount(data: PrsSnapshot | null): number {
-  if (!data) return 0
-  return data.prs.filter(
-    p => p.status === "needs_your_review" || p.status === "ci_failed" || p.status === "changes_requested",
-  ).length
 }
 
 const CACHE_KEY = "portal:prs:v1"
@@ -420,7 +270,6 @@ let inflight: Promise<void> | null = null
 let inflightPassive = false
 let fetchSeq = 0
 let lastActiveLoadedAt = 0
-let loadedOlder = false
 let watchers = 0
 
 function set(next: State) {
@@ -437,19 +286,13 @@ function looksOutOfDate(): boolean {
   return Boolean(current.data?.refreshing || current.data?.stale)
 }
 
-export function loadPrs(
-  fresh = false,
-  options?: { passive?: boolean; includeOlder?: boolean },
-): Promise<void> {
+function loadPrs(fresh = false, options?: { passive?: boolean }): Promise<void> {
   const passive = Boolean(options?.passive) && !fresh
-  const includeOlder = Boolean(options?.includeOlder) || loadedOlder
-  if (options?.includeOlder) loadedOlder = true
-  if (!fresh && !options?.includeOlder && canJoinInflight(passive)) return inflight as Promise<void>
+  if (!fresh && canJoinInflight(passive)) return inflight as Promise<void>
   const seq = ++fetchSeq
   const params = new URLSearchParams()
   if (fresh) params.set("refresh", "1")
   if (passive) params.set("passive", "1")
-  if (includeOlder) params.set("include_older", "1")
   const qs = params.toString()
   const path = qs ? `/api/prs?${qs}` : "/api/prs"
   if (fresh || (!passive && looksOutOfDate())) {
@@ -462,7 +305,6 @@ export function loadPrs(
         const parsed = PrsSnapshot.parse(raw)
         const now = Date.now()
         if (!passive) lastActiveLoadedAt = now
-        if (parsed.window_days === 0 && parsed.prs.length > 0 && includeOlder) loadedOlder = true
         writeCachedSnapshot(parsed)
         set({ data: parsed, error: "", refreshing: parsed.refreshing })
       }
@@ -502,27 +344,6 @@ function retainWatcher() {
     watchers = Math.max(0, watchers - 1)
     if (watchers === 0) document.removeEventListener("visibilitychange", handleVisibility)
   }
-}
-
-export async function startReviewChat(
-  pr: PrItem,
-  options?: { prompt?: string; actionLabel?: string },
-): Promise<ReviewChatResult> {
-  const raw = await api<unknown>("/api/prs/review-chat", {
-    method: "POST",
-    body: {
-      repo: pr.repo,
-      number: pr.number,
-      url: pr.url,
-      title: pr.title,
-      author: pr.author,
-      base: pr.base,
-      head: pr.head,
-      ...(options?.prompt ? { prompt: options.prompt } : {}),
-      ...(options?.actionLabel ? { action_label: options.actionLabel } : {}),
-    },
-  })
-  return ReviewChatResult.parse(raw)
 }
 
 /** Cached + live PR snapshot. `enabled` screens ask for a sync when they open on an old copy. */

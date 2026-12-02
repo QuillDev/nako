@@ -38,7 +38,6 @@ BACKEND_SYNC = (
     "turn_timeline",
     "search_sessions",
     "sessions",
-    "outside_sessions",
     "archived_sessions",
     "thread",
     "chat_of",
@@ -102,7 +101,7 @@ BACKEND_ASYNC = ("restart_work", "restart_thread", "gateway_handoff", "new_threa
 # Reads the server answers itself from the session store while no gateway is connected.
 OFFLINE_READS = ("thread", "chat_of", "title_of", "search_sessions")
 # What the gateway tells the hub.
-HUB_CALLS = ("turn_started", "turn_finished", "outgoing", "ask", "tool", "message_steered", "sync_turns", "outside", "sessions_changed", "secrets_changed", "providers_changed", "mcp_changed")
+HUB_CALLS = ("turn_started", "turn_finished", "outgoing", "ask", "tool", "message_steered", "sync_turns", "sessions_changed", "secrets_changed", "providers_changed", "mcp_changed")
 
 
 def _error(frame):

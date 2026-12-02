@@ -105,7 +105,7 @@ def thread_rows(machine, rows):
             "messages": row.get("message_count"),
         }
         for row in rows or []
-        if not row.get("notifications") and not row.get("reviews")
+        if not row.get("notifications")
     ]
 
 
@@ -662,7 +662,7 @@ class Mesh:
                 return []
             shown = []
             for row in rows or []:
-                if row.get("notifications") or row.get("reviews"):
+                if row.get("notifications"):
                     continue
                 session = remote_id(machine, row["id"])
                 entry = self.status.get(session) or {}

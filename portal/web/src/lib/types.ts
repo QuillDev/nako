@@ -27,9 +27,7 @@ export type SessionRow = {
   pinned?: boolean
   // The one chat posts to the portal (cron deliveries) land in; it sits above every other chat.
   notifications?: boolean
-  // Where review threads post their status; it sits under Notifications.
-  reviews?: boolean
-  // A post landed in the Notifications or Reviews chat since it was last opened.
+  // A post landed in the Notifications chat since it was last opened.
   unread?: boolean
   status?: Status | null
   // Transcript-inferred or agent-set group task status for sidebar roll-ups.
@@ -151,13 +149,6 @@ export type Live = { messages: LiveMessage[]; tools: LiveTool[] }
 
 export type Passkey = { id: string; label: string; current?: boolean }
 
-// A session that came in another way (Slack, Discord, cron, the CLI), from `/api/outside`.
-// source: Hermes's name for the way in; last_active: Unix seconds.
-export type OutsideRow = { id: string; title: string; source: string; last_active: number; running: boolean }
-
-// The ways in other than the portal that have sessions, and which of those sessions run a turn now.
-export type Outside = { sources: string[]; running: string[] }
-
 // The running agent's version and full build string, sent by the gateway as it links.
 export type AgentBuild = {
   version: string; build: string; queued?: string
@@ -175,7 +166,6 @@ export type Frame =
   | { kind: "alert"; session: string | null; title: string; body: string }
   | { kind: "profile.changed"; profile: string }
   | ({ kind: "backend.changed" } & Backends)
-  | ({ kind: "outside" } & Outside)
   | { kind: "machines.changed" }
   | { kind: "secrets.changed" }
   | { kind: "providers.changed" }

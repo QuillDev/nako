@@ -59,7 +59,7 @@ export function useMentionMenu(enabled: boolean, session?: string) {
         rememberGroups(known)
         const g = known.map(group => ({ key: `g:${group.id}`, label: group.name, ref: `@group:${group.id}`, group }))
         const s = sessions
-          .filter(r => r.id !== session && !r.notifications && !r.reviews && !r.machine)
+          .filter(r => r.id !== session && !r.notifications && !r.machine)
           .toSorted((a, b) => b.started_at - a.started_at)
           .map(r => ({ key: `s:${r.id}`, label: r.title || r.id, ref: `@session:${r.id}` }))
         setAll([...g, ...s])

@@ -157,7 +157,6 @@
     {
       "files": [
         "src/components/portal/chat-search.tsx",
-        "src/components/portal/elsewhere.tsx",
         "src/components/portal/html-viewer.tsx",
         "src/components/portal/mcp.tsx",
         "src/components/portal/mention-menu.tsx",
@@ -192,7 +191,6 @@
       "files": [
         "src/components/portal/chat-search.tsx",
         "src/components/portal/code-fullscreen.tsx",
-        "src/components/portal/elsewhere.tsx",
         "src/components/portal/table-menu.tsx"
       ],
       "rules": {
@@ -215,7 +213,6 @@
       "files": [
         "src/components/portal/chat-find.tsx",
         "src/components/portal/chat.tsx",
-        "src/components/portal/elsewhere.tsx",
         "src/components/portal/image-viewer.tsx",
         "src/components/portal/mention-menu.tsx",
         "src/components/portal/model-picker.tsx",
@@ -232,8 +229,7 @@
     {
       "files": [
         "src/components/portal/chat-find.tsx",
-        "src/components/portal/chat.tsx",
-        "src/components/portal/elsewhere.tsx"
+        "src/components/portal/chat.tsx"
       ],
       "rules": {
         "react/immutability": "off"
@@ -295,7 +291,6 @@
       "files": [
         "src/components/ai-elements/reasoning.tsx",
         "src/components/portal/chat-find.tsx",
-        "src/components/portal/elsewhere.tsx",
         "src/components/portal/mcp.tsx",
         "src/components/portal/mention-menu.tsx",
         "src/components/portal/mesh.tsx",

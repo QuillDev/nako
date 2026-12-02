@@ -26,7 +26,7 @@ function splitext(path: string): [string, string] {
 }
 
 /** `mimetypes.MimeTypes().guess_file_type(path)[0]`, with aiohttp's additions and no encodings. */
-function guessType(path: string) {
+export function guessType(path: string) {
   let [base, ext] = splitext(path);
   while (SUFFIXES[ext.toLowerCase()] !== undefined) [base, ext] = splitext(base + SUFFIXES[ext.toLowerCase()]);
   return TYPES[ext.toLowerCase()];

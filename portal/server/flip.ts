@@ -20,7 +20,9 @@ import { PyTimeoutError, portalOrigin, requireLogin, type Handler } from "./repl
 import { groupHandlers, groupRoutes } from "./routes/groups.ts";
 import { localApp } from "./routes/local.ts";
 import { messageRoutes } from "./routes/messages.ts";
-import { ShownFiles, sessionWriteRoutes, sessionsRoutes } from "./routes/sessions.ts";
+import { ShownFiles, fileRoutes, sessionWriteRoutes, sessionsRoutes } from "./routes/sessions.ts";
+import { changesRoutes } from "./routes/changes.ts";
+import { Sockets, loginRoutes } from "./routes/ws.ts";
 import { miscRoutes } from "./routes/misc.ts";
 import { MachineLoad } from "./machine/machine_load.ts";
 import { PRService } from "./prs/io.ts";
@@ -102,6 +104,9 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
   // hub.ts keeps titles as whatever the backend gave (api.ts says string); the routes only read them.
   const api = hub as unknown as HubApi;
   const groups = groupHandlers({ store, hub: api, inspector, readOnly: false, clock });
+  // The files each chat's transcript shows (`Portal.shown`), shared by opening a chat and /api/file.
+  const shown = new ShownFiles(clock);
+  const sockets = new Sockets(api);
 
   /** The calls the pass-through routes make, now over the link instead of the tap. */
   const agent = {
@@ -113,7 +118,11 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
 
   /** The public routes that need hub state. */
   const routes: Record<string, Handler> = {
-    ...sessionsRoutes(store, origin, hub, new ShownFiles(clock), { inspector }),
+    ...sessionsRoutes(store, origin, hub, shown, { inspector }),
+    ...fileRoutes(store, origin, hub, shown),
+    ...changesRoutes(store, origin, api),
+    // Signing out and removing a passkey close the sockets of the logins they end; /ws fills the list.
+    ...loginRoutes(store, origin, sockets),
     ...sessionWriteRoutes(store, origin, api, { prs }),
     ...messageRoutes(store, origin, api),
     ...miscRoutes(store, origin, api, { prs, machineLoad: load.available ? load : null, voice: new Voice(store, join(config.data, "voice")), setThreadMeta: groups.setThreadMeta }),
@@ -130,5 +139,5 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
     return server;
   }
 
-  return { hub, link, agent, routes, serveLocal };
+  return { hub, link, agent, routes, serveLocal, shown, sockets };
 }

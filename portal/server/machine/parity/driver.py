@@ -220,6 +220,15 @@ def run_job(case, base):
     machine_job.os.getpid = lambda: 4242
     machine_ops.uuid.uuid4 = Id
     saved_path = os.environ["PATH"]
+    # Every command's timeout, as the job passes it to subprocess.run.
+    timeouts = []
+    real_run = machine_job.subprocess.run
+
+    def recording_run(argv, *args, **kwargs):
+        timeouts.append([Path(str(argv[0])).name, kwargs.get("timeout")])
+        return real_run(argv, *args, **kwargs)
+
+    machine_job.subprocess.run = recording_run
     hub = Hub()
     ops = None
     spawned = []
@@ -258,6 +267,9 @@ def run_job(case, base):
             elif op == "path":
                 os.environ["PATH"] = step["value"]
                 out.append(None)
+            elif op == "timeouts":
+                out.append(encode(timeouts))
+                timeouts.clear()
             elif op == "chmod":
                 os.chmod(step["path"], 0o755)
                 out.append(None)
@@ -285,6 +297,7 @@ def run_job(case, base):
             task.cancel()
         loop.close()
     finally:
+        machine_job.subprocess.run = real_run
         os.environ["PATH"] = saved_path
         machine_job.UPDATE_TIMEOUT = saved_update
         machine_job.time.strftime, machine_job.time.time, machine_job.os.getpid, machine_ops.uuid.uuid4 = saved

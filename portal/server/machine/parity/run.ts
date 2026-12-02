@@ -10,6 +10,7 @@ import { RestartPanel, type Backend, type PanelPortal } from "../restart_panel.t
 import { Store } from "../../store/store.ts";
 import { JOB_FILE, JOB_STALE, KINDS, MachineOps, taskName, UPSTREAM } from "../machine_ops.ts";
 import { PyError } from "../py.ts";
+import { runProcess, type Runner } from "../process.ts";
 import type { Case, FileSpec, Step } from "./cases.ts";
 
 /** The tagged JSON driver.encode prints. Ints are bigint or whole numbers flagged by `ints`. */
@@ -190,7 +191,13 @@ async function runJob(c: Case, base: string, python: string) {
   const clock = new Clock();
   let stamps = 0, ids = 0;
   const stamp = () => `00:00:${String(++stamps).padStart(2, "0")}`;
-  const deps: JobDeps = { now: clock.tick, stamp, pid: () => 4242 };
+  // Every command's timeout, as the job hands it to the process runner.
+  const timeouts: unknown[] = [];
+  const recordingRun: Runner = (argv, timeout, mode) => {
+    timeouts.push([String(argv[0]).slice(String(argv[0]).lastIndexOf("/") + 1), timeout]);
+    return runProcess(argv, timeout, mode);
+  };
+  const deps: JobDeps = { now: clock.tick, stamp, pid: () => 4242, run: recordingRun };
   const hub = { connected: false as unknown };
   const spawned: string[] = [];
   let ops: MachineOps | undefined;
@@ -211,7 +218,7 @@ async function runJob(c: Case, base: string, python: string) {
         const path = step.path as string;
         out.push(existsSync(path) && lstatSync(path).isFile() ? new TextDecoder().decode(await Bun.file(path).bytes()) : null);
       } else if (step.op === "parse_version") out.push(attempt(() => parseVersion(step.text), true));
-      else if (step.op === "version") out.push(await attemptAsync(() => agentVersion(step.agent as unknown[]), true));
+      else if (step.op === "version") out.push(await attemptAsync(() => agentVersion(step.agent as unknown[], recordingRun), true));
       else if (step.op === "job") out.push(await attemptAsync(() => new Job(step.path as string, deps).main(), true));
       else if (step.op === "ops") {
         out.push(attempt(() => {
@@ -219,6 +226,7 @@ async function runJob(c: Case, base: string, python: string) {
             ...("agent" in step ? { agentName: step.agent as string } : {}),
             ...("platform" in step ? { platform: step.platform as string } : {}),
             clock: clock.tick,
+            run: recordingRun,
             spawn: jobPath => void spawned.push(jobPath),
             newId: () => `${String(++ids).padStart(4, "0")}${"a".repeat(28)}`.slice(0, 12),
             sleep: () => new Promise(() => {}),
@@ -228,6 +236,9 @@ async function runJob(c: Case, base: string, python: string) {
       } else if (step.op === "path") {
         process.env.PATH = step.value as string;
         out.push(null);
+      } else if (step.op === "timeouts") {
+        out.push(encode(timeouts.map(t => [(t as unknown[])[0], (t as unknown[])[1]]), true));
+        timeouts.length = 0;
       } else if (step.op === "chmod") {
         chmodSync(step.path as string, 0o755);
         out.push(null);

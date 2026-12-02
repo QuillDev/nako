@@ -364,7 +364,7 @@ export const JOB_CASES: Case[] = [
     fakeAgent("if sys.argv[1:] == ['--version']: print('Hermes Agent ' + state.read_text()); sys.exit(0)\n"
       + "if sys.argv[1:2] == ['update']: state.write_text('v0.23.0 · beta · commit 9999ffff'); print('updated'); sys.exit(0)\n"
       + answer(["gateway", "restart"], "restarted", 0) + "sys.exit(2)\n"),
-    jobFile({ kind: "update", channel: "beta" }), runJob, ...after,
+    jobFile({ kind: "update", channel: "beta" }), runJob, ...after, { op: "timeouts" },
   ]),
   job("a failed update still starts the gateway and marks the job failed", [
     fakeAgent(version("Hermes Agent v0.22.2") + "if sys.argv[1:2] == ['update']: print('network error'); sys.exit(1)\n" + answer(["gateway", "restart"], "back up", 0) + "sys.exit(2)\n"),
@@ -458,6 +458,7 @@ export const OPS_CASES: Case[] = [
     { op: "path", value: "$BASE/bin:/usr/bin:/bin" },
     jobFile({ kind: "restart", channel: null, platform: "windows", task: "Nako_Gateway_work" }), runJob, ...after,
     files({ task: "" }), jobFile({ kind: "start", channel: null, platform: "windows" }), runJob, ...after,
+    jobFile({ kind: "restart", channel: null, platform: "windows", task: "Nako_Gateway_work" }), runJob, ...after, { op: "timeouts" },
   ]),
   job("a windows job whose task never registers gives up", [
     fakeAgent(version("Nako Agent v1") + "sys.exit(0)\n"),
@@ -577,7 +578,7 @@ export const RELEASE_CASES: Case[] = [
   ]),
   rel("change titles: first line only, merges dropped, newest first", [
     installed("1.0.0", REPO_SCRIPT), check("2.0.0\n"),
-    commits("A\r\nbody", "Merge pull request #1", "merge lower", " Merge x", "", "B\n", "C\u2028D"), { op: "new" }, relView(),
+    commits("A\r\nbody", "Merge pull request #1", "Mergeable fix", "Merge", "merge lower", " Merge x", "", "B\n", "C\u2028D"), { op: "new" }, relView(),
   ]),
   rel("refs: a nightly's commit, else a v tag", [...["1.0.0", "0.4.0-nightly.2.bbbbbbb", "1.abcdef", "1.ABCDEF0", "1.0." + "a".repeat(41), "1.0." + "a".repeat(40), "1.abcdef0\n", "1.abcdef0\n\n", "abcdef0", ".abcdef0x"].map(version => ({ op: "ref", version }))]),
   rel("an update that is running: the grace period, then the service's word", [

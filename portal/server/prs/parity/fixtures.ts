@@ -54,6 +54,7 @@ function stateDb(path: string, fts: boolean) {
     ["lead-sess", "assistant", null, null, notCreated, 180],
     ["lead-sess", "tool", `${W}104`, "call_x", null, 181],
     ["lead-sess", "assistant", `${W}104 again`, null, null, 182.5],
+    ["s-desk", "user", `four links: ${W}107 ${W}301 ${W}302 ${W}303`, null, null, 44],
   ];
   const addMessage = db.prepare("INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls, timestamp) VALUES (?, ?, ?, ?, ?, ?)");
   for (const m of messages) addMessage.run(...m);

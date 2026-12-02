@@ -193,6 +193,8 @@ const readOnly: Json[][] = [
   ["api", "-X", "GET", "-X", "POST", "repos/a/b"],
   ["api", "-X", 5],
   ["api", 7],
+  ["api", "-X", "GET"],
+  ["api", "-f"],
 ];
 const readOnlyCases: Case[] = readOnly.map((args, i) => ({ name: `check_read_only ${i}`, fn: "check_read_only", args: [args] }));
 
@@ -274,6 +276,9 @@ const rehydrate: Case[] = [
   [prev, entry({ base_oid: "bbb0002", updated_at: "garbage" })],
   [{}, entry()],
 ].map(([p, e], i) => ({ name: `needs_rehydrate ${i}`, fn: "needs_rehydrate", args: [p as Json, e as Json, NOW] }));
+for (const [label, at] of [["exactly 14 days", "2025-11-17T14:40:00.500Z"], ["13.5 days", "2025-11-18T02:40:00.500Z"], ["14 days and a second", "2025-11-17T14:39:59.500Z"]]) {
+  rehydrate.push({ name: `needs_rehydrate base moved ${label} ago`, fn: "needs_rehydrate", args: [{ ...prev, updated_at: at }, entry({ base_oid: "bbb0002", updated_at: at }), NOW] });
+}
 rehydrate.push({ name: "needs_rehydrate entry missing keys", fn: "needs_rehydrate", args: [prev, { updated_at: "2026-11-27T12:00:00Z" }, NOW] });
 
 // --- normalize_pr ---
@@ -313,6 +318,7 @@ const normalizeCases: Case[] = [
       "mine",
     ],
   },
+  { name: "normalize_pr long thread comment", fn: "normalize_pr", args: [node(43, { threads: [{ isResolved: false, comments: { nodes: [{ author: { login: "bob" }, body: "t".repeat(300), url: "https://github.com/example-org/widgets/pull/43#c1" }] }, path: "a.ts", line: 3 }] }), "mine"] },
   { name: "normalize_pr minimal", fn: "normalize_pr", args: [{ number: 1, title: "t", url: "u", repository: { nameWithOwner: REPO } }, "review_requested"] },
   { name: "normalize_pr empty commits list", fn: "normalize_pr", args: [{ number: 1, title: "t", url: "u", repository: { nameWithOwner: REPO }, commits: { nodes: [] } }, "mine"] },
   { name: "normalize_pr commits none", fn: "normalize_pr", args: [{ number: 1, title: "t", url: "u", repository: { nameWithOwner: REPO }, commits: null }, "mine"] },
@@ -430,6 +436,18 @@ evalCases.push({ name: "evaluate_pr viewer is ΑΣ", fn: "evaluate_pr", args: [p
 evalCases.push({ name: "evaluate_pr viewer none", fn: "evaluate_pr", args: [pr(32), rel0, null, false] });
 evalCases.push({ name: "evaluate_pr reviews wrong type", fn: "evaluate_pr", args: [{ ...pr(33), reviews: 5 }, rel0, "alice", false] });
 evalCases.push({ name: "evaluate_pr mixed review times", fn: "evaluate_pr", args: [pr(34, { reviews: [review("bob", "APPROVED", "x", "y"), { author: "carol", state: "APPROVED", at: 5 }] }), rel0, "alice", false] });
+evalCases.push({
+  name: "review_summary latest pullfrog verdict wins",
+  fn: "review_summary",
+  args: [pr(36, { reviews: [review("pullfrog[bot]", "APPROVED", "2026-11-26T00:00:00Z", "old"), review("pullfrog[bot]", "CHANGES_REQUESTED", "2026-11-27T00:00:00Z", "old")] }), "alice", true],
+});
+evalCases.push({
+  name: "review_summary humans listed in name order",
+  fn: "review_summary",
+  args: [pr(37, { reviews: [review("carol", "APPROVED", "2026-11-26T00:00:00Z", "x"), review("bob", "APPROVED", "2026-11-27T00:00:00Z", "x"), review("dave", "CHANGES_REQUESTED", "2026-11-26T00:00:00Z", "x"), review("ann", "CHANGES_REQUESTED", "2026-11-27T00:00:00Z", "x")] }), "alice", false],
+});
+evalCases.push({ name: "quick_actions one human thread on a ready PR", fn: "quick_actions", args: [pr(38, { threads: [thread("bob")] }), rel0, "alice", false] });
+evalCases.push({ name: "quick_actions capped at three", fn: "quick_actions", args: [pr(39, { mergeable: "CONFLICTING", checks: [check("ci", "fail")], threads: [thread("bob")] }), { ...rel0, parent: `${REPO}#1` }, "alice", false] });
 evalCases.push({ name: "ci_summary direct", fn: "ci_summary", args: [pr(35, { checks: [check("VERCEL Preview Comments", "fail"), check("x", "pending"), check("y", "fail")] })] });
 evalCases.push({ name: "review_summary direct", fn: "review_summary", args: [pfChanges, "alice", true] });
 
@@ -461,6 +479,11 @@ const ownerCases: Case[] = [
       {},
       { "s-1": ["s-1", "desk", true, 1], "s-3": ["s-3", "old", false, 1], "s-4": ["s-4", "new", false, 2] },
     ],
+  },
+  {
+    name: "rank_inferred_owner activity tie keeps the first session",
+    fn: "rank_inferred_owner",
+    args: [{ x: { chat: "x", source: "cli", sessions: ["s-3", "s-4"], mentions: 1, created: false, last_at: 0 } }, {}, { "s-3": ["s-3", "first", false, 2], "s-4": ["s-4", "second", false, 2] }],
   },
   { name: "rank_inferred_owner unknown session", fn: "rank_inferred_owner", args: [{ x: { chat: "x", source: "tui", sessions: ["ghost"], mentions: 1, created: false, last_at: 0 } }, {}, {}] },
   { name: "rank_inferred_owner bad tuple", fn: "rank_inferred_owner", args: [{ x: { chat: "c", source: "portal", sessions: ["s"], mentions: 1, created: false, last_at: 0 } }, { c: ["s", "t"] }, {}] },
@@ -611,6 +634,7 @@ const ghCases: Case[] = [
     ["fails", { code: 1, stdout: "", stderr: "nope" }],
     ["unicode status", { stdout: "HTTP/2.0 ٣٠٤ x\r\n\r\n" }],
   ] as Array<[string, Json]>).map(([label, reply]) => ({ name: `gh_rest_conditional ${label}`, fn: "gh_rest_conditional", args: ["notifications?per_page=1", 'W/"old"'], gh: [{ when: ["notifications"], reply }] })),
+  { name: "gh_rest_conditional two-part status line", fn: "gh_rest_conditional", args: ["notifications?per_page=1", null], gh: [{ when: ["notifications"], reply: { stdout: "HTTP/2.0 304\r\n\r\n" } }] },
   { name: "gh_rest_conditional no etag", fn: "gh_rest_conditional", args: ["users/alice/events?per_page=1", null], gh: [{ when: ["events"], reply: etagReply(200, '"e1"') }] },
   {
     name: "search_prs pages",
@@ -629,6 +653,21 @@ const ghCases: Case[] = [
     gh: [
       { when: ["ids[]=PR_21"], reply: { code: 1, stderr: "HTTP 502: bad gateway" } },
       { when: ["ids[]=PR_0"], reply: { stdout: JSON.stringify({ data: { rateLimit: rl(1, 4900), nodes: [node(0, { id: "PR_0" }), node(1, { id: "PR_1" }), null, node(99, { id: "PR_unknown" }), { id: "x" }] } }) } },
+    ],
+  },
+  {
+    name: "hydrate_nodes default batch size and a long error",
+    fn: "hydrate_nodes",
+    args: [Array.from({ length: 21 }, (_, i) => ({ node_id: `PR_${i}`, source: "mine", key: `k${i}` }))],
+    gh: [{ when: ["ids[]=PR_20"], reply: { code: 1, stderr: "e".repeat(400) } }, { when: ["ids[]=PR_0"], reply: { stdout: JSON.stringify({ data: { nodes: [node(0, { id: "PR_0" })] } }) } }],
+  },
+  {
+    name: "search_prs default limit",
+    fn: "search_prs",
+    args: ["is:pr review-requested:alice", "review_requested"],
+    gh: [
+      { when: ["after=C2"], reply: { stdout: JSON.stringify({ data: { search: { pageInfo: { hasNextPage: false }, nodes: [node(300)] } } }) } },
+      { when: ["search(query"], reply: { stdout: JSON.stringify({ data: { search: { pageInfo: { hasNextPage: true, endCursor: "C2" }, nodes: Array.from({ length: 20 }, (_, k) => node(200 + k)) } } }) } },
     ],
   },
   { name: "hydrate_nodes empty", fn: "hydrate_nodes", args: [[], 20] },
@@ -710,6 +749,18 @@ const collectCases: Case[] = [
     args: ["alice", { ...prevSnap, merged: [{ repo: REPO, head: "x" }], merged_at: NOW - 10, merged_repos: [REPO] }, false],
     gh: [ok(idx([indexNode(10, { updatedAt: "2026-11-28T00:00:00Z" })]), ["mine: search"]), { when: ["ids[]="], reply: { code: 1, stderr: "secondary rate limit" } }],
   },
+  {
+    name: "collect_live reuses a fresh merged list for a stack repo",
+    fn: "collect_live",
+    args: ["alice", { ...prevSnap, prs: [pr(70, { base: "feat/base", rollup_state: "SUCCESS" })], merged: [{ repo: REPO, number: 69, head: "feat/base", merged_at: "2025-11-30T00:00:00Z" }], merged_at: NOW - 10, merged_repos: [REPO] }, false],
+    gh: [ok(idx([indexNode(70, { baseRefName: "feat/base" })]), ["mine: search"]), ok({ rateLimit: rl(1, 4000), repository: { pullRequests: { nodes: [] } } }, ["owner=example-org", "name=widgets"])],
+  },
+  {
+    name: "collect_live old snapshot without window_days skips the 304 gate",
+    fn: "collect_live",
+    args: ["alice", { ...prevSnap, window_days: undefined as unknown as Json }, true],
+    gh: [...etag304, ok(idx([]), ["mine: search"])],
+  },
   { name: "collect_live index rate limited", fn: "collect_live", args: ["alice", null, false], gh: [{ when: ["mine: search"], reply: { code: 1, stderr: "API rate limit exceeded" } }] },
   {
     name: "lookup_pr_states two chunks",
@@ -730,7 +781,7 @@ const fsCases: Case[] = [
   {
     name: "infer_pr_owners ranks chats",
     fn: "infer_pr_owners",
-    args: [[pr(101), pr(102), pr(103), pr(104), pr(105, { repo: API }), { key: `${REPO}#106`, repo: REPO, number: 106, url: "" }, pr(1010)], "$PATH:state.db"],
+    args: [[pr(101), pr(102), pr(103), pr(104), pr(105, { repo: API }), { key: `${REPO}#106`, repo: REPO, number: 106, url: "" }, pr(1010), pr(107)], "$PATH:state.db"],
   },
   { name: "infer_pr_owners no prs", fn: "infer_pr_owners", args: [[], "$PATH:state.db"] },
   { name: "infer_pr_owners missing db", fn: "infer_pr_owners", args: [[pr(101)], "$PATH:missing.db"] },
@@ -837,6 +888,51 @@ const serviceCases: Case[] = [
     steps: [{ op: "run", ticks: 60, watched: [true, true, true, true, true, true, true, true, true, false] }],
   },
 ];
+
+const ttlEdge = (name: string, extra: Record<string, Json>, advance: number): Case => ({
+  name: `service ${name} at +${advance}s`,
+  fn: "service",
+  viewer: "alice",
+  collector: [snap(801, extra), snap(802)],
+  steps: [{ op: "snapshot" }, { op: "advance", s: advance }, { op: "snapshot" }, { op: "idle" }, { op: "snapshot", passive: true }],
+});
+const RESET_SOON = "2025-12-01T14:50:00.500Z";
+serviceCases.push(
+  ...[59.5, 60.5].map(a => ttlEdge("default ttl", {}, a)),
+  ...[914.5, 915.5].map(a => ttlEdge("low quota with no reset time", { rate_limit: { remaining: 200 } }, a)),
+  ...[614.5, 615.5].map(a => ttlEdge("low quota resetting in ten minutes", { rate_limit: { remaining: 200, resetAt: RESET_SOON } }, a)),
+  ...[3599.5, 3600.5].map(a => ttlEdge("low quota capped at an hour", { rate_limit: { remaining: 200, resetAt: "2099-01-01T00:00:00Z" } }, a)),
+  ...[299.5, 300.5, 599.5, 600.5].map(a => ({
+    name: `service backoff after one rate-limited refresh at +${a}s`,
+    fn: "service",
+    viewer: "alice",
+    collector: [snap(901), { $raise: "API rate limit exceeded" }, snap(902)],
+    steps: [{ op: "snapshot" }, { op: "advance", s: 61 }, { op: "snapshot", refresh: true }, { op: "advance", s: a }, { op: "snapshot" }, { op: "idle" }],
+  }) as Case),
+  ...[1799.5, 1800.5].map(a => ({
+    name: `service backoff capped after two rate-limited refreshes at +${a}s`,
+    fn: "service",
+    viewer: "alice",
+    collector: [snap(911), { $raise: "API rate limit exceeded" }, { $raise: "secondary rate limit" }, snap(912)],
+    steps: [{ op: "snapshot" }, { op: "advance", s: 61 }, { op: "snapshot", refresh: true }, { op: "snapshot", refresh: true }, { op: "advance", s: a }, { op: "snapshot" }, { op: "idle" }],
+  }) as Case),
+  {
+    name: "service restart keeps the cached snapshot's age",
+    fn: "service",
+    viewer: "alice",
+    cache: true,
+    collector: [{ viewer: "alice", taken_at: NOW - 59.5, window_days: 30, prs: [pr(950)], merged: [] }, snap(951)],
+    steps: [{ op: "snapshot" }, { op: "restart" }, { op: "snapshot" }, { op: "idle" }],
+  },
+  {
+    name: "service restart with a cache just past the ttl",
+    fn: "service",
+    viewer: "alice",
+    cache: true,
+    collector: [{ viewer: "alice", taken_at: NOW - 60.5, window_days: 30, prs: [pr(960)], merged: [] }, snap(961)],
+    steps: [{ op: "snapshot" }, { op: "restart" }, { op: "snapshot" }, { op: "idle" }],
+  },
+);
 
 export const CASES: Case[] = [
   ...refs,

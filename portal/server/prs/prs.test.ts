@@ -85,7 +85,7 @@ async function runService(c: Dict, index: number) {
     new io.PRService(store, c.home ? (sub(c.home) as string) : null, {
       viewer: (c.viewer as string) ?? null,
       cachePath: c.cache ? join(work, `svc-${index}-bun.gz`) : null,
-      ttl: (c.ttl as number) ?? 60.0,
+      ...(c.ttl === undefined ? {} : { ttl: c.ttl as number }),
       readonly: (c.readonly as boolean) ?? false,
       collector: viewer => {
         const reply = script[Math.min(seen.calls.length, script.length - 1)] as Dict;

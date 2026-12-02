@@ -136,7 +136,7 @@ async def run_service(case, index):
             home=home,
             viewer=case.get("viewer"),
             cache_path=cache,
-            ttl=case.get("ttl", 60.0),
+            **({"ttl": case["ttl"]} if "ttl" in case else {}),
             readonly=case.get("readonly", False),
             collector=collector,
             link_lookup=lookup,
@@ -230,7 +230,7 @@ def run_case(case, index):
         ev = prs.evaluate_pr(*args)
         return prs.quick_actions_for(args[0], ev, args[1])
     if fn == "hydrate_nodes":
-        return prs._hydrate_nodes(args[0], batch_size=args[1])
+        return prs._hydrate_nodes(*args[:1], **({"batch_size": args[1]} if len(args) > 1 else {}))
     if fn == "check_read_only":
         return prs.check_read_only(args[0])
     name = {

@@ -17,10 +17,8 @@ import { Voice } from "../../voice/voice.ts";
 import { groupHandlers } from "../groups.ts";
 import { miscRoutes } from "../misc.ts";
 import { miscCases, session } from "./misc_cases.ts";
-import { routeParity } from "./recorded.ts";
+import { recorded } from "./recorded.ts";
 
-const here = import.meta.dir;
-const parity = routeParity("misc", "hub", "machine_load", "prs", "voice");
 const origin = portalOrigin("https://portal.example.test");
 const voice = { active: "example", providers: [{ id: "example", kind: "elevenlabs", secret: "EXAMPLE_VOICE_KEY", model: "example-model", voice: "example-voice", voice_name: "Example" }], speed: 1.0 };
 const proc = { stat: "cpu  100 0 40 900 0 0 0 0\n", meminfo: "MemTotal: 4000 kB\nMemAvailable: 1000 kB\n" };
@@ -144,25 +142,7 @@ test("misc routes match Python's replies, agent calls, broadcasts and saved sett
   const { server, calls } = fakeVoice();
   try {
     const base = server.url.origin;
-    const expected = await parity.answers(async () => {
-      const file = join(root, "cases.json");
-      writeFileSync(file, JSON.stringify({ cases: miscCases, base, voice, proc }));
-      // Async so the fake provider in this same process can answer the Python requests.
-      const run = Bun.spawn([parity.python, "-I", join(here, "misc_driver.py"), file, root], { stdout: "pipe", stderr: "pipe", env: { ...process.env, TMPDIR: root } });
-      const [stdout, stderr, exit] = await Promise.all([new Response(run.stdout).text(), new Response(run.stderr).text(), run.exited]);
-      if (exit !== 0) throw new Error(`misc_driver.py failed:\n${stderr}`);
-      const rows = stdout.trimEnd().split("\n").map(line => JSON.parse(line) as unknown[][]);
-      const voiceRequests = calls.splice(0);
-      expect(rows.length).toBe(miscCases.length);
-      return rows.map((responses, i) => {
-        for (const [j, reply] of responses.entries()) {
-          reply[5] = ordered(reply[5] as unknown[][]);
-          normalizeEncoding(reply, reply[2], miscCases[i]!.requests[j]!.method);
-        }
-        // Provider calls are compared in order across the whole run, not per request.
-        return i === rows.length - 1 ? { responses, voiceRequests } : { responses };
-      });
-    });
+    const expected = recorded<{ responses: unknown[][]; voiceRequests?: unknown[][] }>("misc");
     expect(expected.length).toBe(miscCases.length);
     for (const [i, c] of miscCases.entries()) {
       const actual = await runCase(c, join(root, `bun-${i}`), base);

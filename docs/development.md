@@ -1,12 +1,12 @@
 # Nako
 
-One repository, two independent services. `agent/` is the Bun runtime; `portal/` contains the web app, Electron and Android shells, and the transitional Python server. No Python agent is included or required to run the pair. The two services communicate over the existing authenticated loopback gateway link. One UI deployment serves all three clients.
+One repository, two independent services. `agent/` is the Bun runtime; `portal/` contains the Bun portal server, the web app, and the Electron and Android shells. Nothing in either service needs Python. The two services communicate over the existing authenticated loopback gateway link. One UI deployment serves all three clients.
 
-Generated from [nakokit](https://github.com/QuillDev/nakokit/tree/06a3417) with SQLite. Its example UI and API are replaced by the existing apps, not shipped as a second portal. The agent already uses Elysia, Eden, Zod and Kysely; the web client uses React 19, Vite 8, Tailwind 4 and nakomponents. Replacing the Python HTTP and socket handlers is the next stage, not a prerequisite for developing here.
+Generated from [nakokit](https://github.com/QuillDev/nakokit/tree/06a3417) with SQLite. Its example UI and API are replaced by the existing apps, not shipped as a second portal. The agent already uses Elysia, Eden, Zod and Kysely; the web client uses React 19, Vite 8, Tailwind 4 and nakomponents.
 
 ## Development
 
-From the repository root on Linux or macOS, install Bun 1.4.2, Node 26/npm and uv. Run `bun run setup`, then `bun run check`. The root check runs agent checks, checks the built Portal bundle against the committed assets, and runs the Python tests. Set `NAKO_TEST_POSTGRES_URL` to a disposable test database to include Postgres integration tests. CI runs no tests; whoever changes the code runs the checks that cover it before merging.
+From the repository root on Linux or macOS, install Bun 1.4.2 and Node 26/npm. Run `bun run setup`, then `bun run check`. The root check runs agent checks, runs the portal server checks, and checks the built Portal bundle against the committed assets. Set `NAKO_TEST_POSTGRES_URL` to a disposable test database to include Postgres integration tests. CI runs no tests; whoever changes the code runs the checks that cover it before merging.
 
 ## Branches
 

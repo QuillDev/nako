@@ -15,10 +15,8 @@ import { Store } from "../../store/store.ts";
 import { ShownFiles, fileRoutes } from "../sessions.ts";
 import { Sockets, loginRoutes, type SocketClient } from "../ws.ts";
 import { filesCases, fixtures, type FilesCase } from "./files_cases.ts";
-import { routeParity } from "./recorded.ts";
+import { recorded } from "./recorded.ts";
 
-const here = import.meta.dir;
-const parity = routeParity("files");
 const ORIGIN = "https://portal.example.test";
 const NOW = 1764633600.25;
 const SKIPPED = new Set(["date", "server", "content-length", "transfer-encoding", "connection", "keep-alive"]);
@@ -87,13 +85,7 @@ test("/api/file, signing out and removing a passkey answer as server.py's do in 
   try {
     const { home: fixtureHome } = fixtures(root);
     const cases = filesCases(root);
-    const expected = await parity.answers(() => {
-      const file = join(root, "cases.json");
-      writeFileSync(file, JSON.stringify(cases));
-      const run = Bun.spawnSync([parity.python, "-I", join(here, "files_driver.py"), file], { stdout: "pipe", stderr: "pipe", env: { ...process.env, HOME: fixtureHome } });
-      if (run.exitCode !== 0) throw new Error(`files_driver.py failed:\n${run.stderr.toString()}`);
-      return run.stdout.toString().split("\n").slice(0, -1).map((line) => line.replaceAll(root, "."));
-    });
+    const expected = recorded<string>("files");
     expect(expected.length).toBe(cases.length);
     process.env.HOME = fixtureHome;
     const differ = [];

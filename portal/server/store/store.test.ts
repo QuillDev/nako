@@ -1,24 +1,18 @@
 // Parity with the Python store: the same cases (cases.json) run through store.py (parity_driver.py)
 // and store.ts, each on its own copy of the same starting file, and the results, every table, the
-// schema and the pragmas must be equal. From portal/server, re-record with
-// PARITY_RECORD=1 bun test store/store.test.ts. Live mode uses portal/.venv (scripts/setup.sh)
-// or NAKO_PARITY_PYTHON. PARITY_NO_PYTHON=1 forces replay.
+// schema and the pragmas must be equal. Python's answers are recorded in expected.json.
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { PyFloat, pyFloat, pyParse, StoreError, type PyValue } from "./python.ts";
 import { NON_PRINTABLE } from "./unicode.ts";
 import { Store } from "./store.ts";
 import { hammer } from "./hammer.ts";
 
 const here = import.meta.dir;
-const python = process.env.NAKO_PARITY_PYTHON ?? resolve(here, "../../.venv/bin/python");
-const live = process.env.PARITY_NO_PYTHON !== "1" && existsSync(resolve(here, "../../dashboard/portal/store.py"));
-const record = process.env.PARITY_RECORD === "1";
 const expectedPath = join(here, "expected.json");
-const driver = join(here, "parity_driver.py");
 const casesPath = join(here, "cases.json");
 const BASE = 1764633600.25, STEP = 0.5;
 
@@ -44,12 +38,6 @@ const scenarios = (cases.get("scenarios") as Map<string, unknown>[]).map(s => ({
     op: o.get("op"), args: o.get("args"), kwargs: o.get("kwargs"), seconds: o.get("seconds"),
   }) as Op),
 }));
-
-function py(...args: string[]): unknown {
-  const out = Bun.spawnSync([python, "-I", driver, ...args], { stdout: "pipe", stderr: "pipe" });
-  if (out.exitCode !== 0) throw new Error(`parity_driver ${args[0]} failed: ${out.stderr.toString()}`);
-  return JSON.parse(out.stdout.toString());
-}
 
 /** The same tagged JSON parity_driver.encode prints. */
 function encode(value: unknown): unknown {
@@ -179,7 +167,6 @@ const nameForPrintable = "the non-printable table matches the Python that runs t
 const seeded = scenarios.findIndex(s => s.seed_ops);
 const pathAt = (root: string, i: number) => join(root, String(i), "portal.db");
 const recorded = () => readFileSync(expectedPath, "utf8").trimEnd().split("\n").map(line => JSON.parse(line) as Answer);
-const encodeAnswers = (answers: Answer[]) => answers.map(answer => JSON.stringify(answer)).join("\n") + "\n";
 
 function restoreSeed(path: string, seed: string) {
   mkdirSync(dirname(path), { recursive: true });
@@ -189,51 +176,33 @@ function restoreSeed(path: string, seed: string) {
 }
 
 test("the Bun store gives the same results and leaves the same file as store.py on every case", () => {
-  if (record && !live) throw new Error("re-record requires store.py");
   const root = mkdtempSync(join(tmpdir(), "nako-store-parity-"));
   try {
-    const start = join(root, "start"), pyRoot = join(root, "py"), bunRoot = join(root, "bun");
-    let answers: Answer[];
-    if (live) {
-      py("prepare", casesPath, start);
-      cpSync(start, pyRoot, { recursive: true });
-      cpSync(start, bunRoot, { recursive: true });
-      const results = py("run", casesPath, pyRoot) as unknown[];
-      expect(results.length).toBe(scenarios.length);
-      answers = scenarios.map((s, i) => ({ scenario: s.name, result: results[i],
-        ...(s.seed_ops ? { seed: readFileSync(pathAt(start, i)).toString("base64") } : {}) }));
-      answers.push({ scenario: nameForOpen, result: py("dump", pathAt(start, seeded)) });
-      answers.push({ scenario: nameForPrintable, result: py("printable") });
-    } else {
-      answers = recorded();
-      for (const [i, s] of scenarios.entries()) {
-        const path = pathAt(bunRoot, i);
-        mkdirSync(dirname(path), { recursive: true });
-        if (s.seed_sql) {
-          const db = new Database(path);
-          try {
-            db.exec(s.seed_sql);
-          } finally {
-            db.close();
-          }
+    const bunRoot = join(root, "bun");
+    const answers = recorded();
+    for (const [i, s] of scenarios.entries()) {
+      const path = pathAt(bunRoot, i);
+      mkdirSync(dirname(path), { recursive: true });
+      if (s.seed_sql) {
+        const db = new Database(path);
+        try {
+          db.exec(s.seed_sql);
+        } finally {
+          db.close();
         }
-        if (s.seed_ops) restoreSeed(path, answers[i].seed!);
       }
-    }
-    if (live && !record && encodeAnswers(answers) !== readFileSync(expectedPath, "utf8")) {
-      throw new Error("store fixture is stale; re-record with PARITY_RECORD=1 bun test store/store.test.ts");
+      if (s.seed_ops) restoreSeed(path, answers[i].seed!);
     }
     expect(answers.length).toBe(scenarios.length + 2);
     let compared = 0;
     scenarios.forEach((scenario, i) => {
       const path = pathAt(bunRoot, i);
       const result = runScenario(scenario, path);
-      const actual = { ...result, dump: live ? (py("dump", path) as unknown[])[0] : dump(path) };
+      const actual = { ...result, dump: dump(path) };
       expect<Answer>({ scenario: scenario.name, result: actual }).toEqual({ scenario: answers[i].scenario, result: answers[i].result });
       compared += scenario.ops.length;
     });
     console.log(`store parity: ${scenarios.length} scenarios, ${compared} calls, results and table dumps equal`);
-    if (record) writeFileSync(expectedPath, encodeAnswers(answers));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -243,29 +212,22 @@ test(nameForOpen, () => {
   const root = mkdtempSync(join(tmpdir(), "nako-store-open-"));
   try {
     const path = pathAt(root, seeded);
-    if (live) {
-      py("prepare", casesPath, root);
-      const before = py("dump", path);
-      new Store(path).close();
-      expect(py("dump", path)).toEqual(before);
-    } else {
-      const answers = recorded();
-      restoreSeed(path, answers[seeded].seed!);
-      const before = answers.find(answer => answer.scenario === nameForOpen)!.result;
-      expect<unknown>([dump(path)]).toEqual(before);
-      new Store(path).close();
-      expect<unknown>([dump(path)]).toEqual(before);
-    }
+    const answers = recorded();
+    restoreSeed(path, answers[seeded].seed!);
+    const before = answers.find(answer => answer.scenario === nameForOpen)!.result;
+    expect<unknown>([dump(path)]).toEqual(before);
+    new Store(path).close();
+    expect<unknown>([dump(path)]).toEqual(before);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test(`${live ? "Python and Bun" : "Two Bun writers"} writing one file at the same time lose nothing and never hit a busy error`, async () => {
+test(`Two Bun writers writing one file at the same time lose nothing and never hit a busy error`, async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-store-shared-"));
   const path = join(root, "portal.db"), count = 150;
   const store = new Store(path);
-  const writer = live ? [python, "-I", driver, "hammer"] : [process.execPath, join(here, "hammer.ts")];
+  const writer = [process.execPath, join(here, "hammer.ts")];
   try {
     const other = Bun.spawn([...writer, path, "py", String(count * 2)], { stdout: "pipe", stderr: "pipe" });
     const waitUntil = Date.now() + 20_000;
@@ -288,6 +250,6 @@ test(`${live ? "Python and Bun" : "Two Bun writers"} writing one file at the sam
 }, 60_000);
 
 test(nameForPrintable, () => {
-  const expected = live ? py("printable") : recorded().find(answer => answer.scenario === nameForPrintable)!.result;
+  const expected = recorded().find(answer => answer.scenario === nameForPrintable)!.result;
   expect(NON_PRINTABLE).toBe(expected as string);
 });

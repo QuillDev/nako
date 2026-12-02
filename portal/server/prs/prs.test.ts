@@ -1,13 +1,11 @@
 /**
  * Parity: every shared case runs through the real Python prs.py (parity/driver.py) and through this port,
- * and the two results must match, errors included. From portal/server, re-record with
- * PARITY_RECORD=1 bun test prs/prs.test.ts. Live mode uses portal/.venv (scripts/setup.sh) or
- * PRS_PARITY_PYTHON (Python 3.14). PARITY_NO_PYTHON=1 forces replay.
+ * and the two results must match, errors included. Python's answers are recorded in expected.json.
  */
 import { expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { type Dict, PyDict, PyError, iter, jsonDumps, jsonLoads, sorted } from "./py.ts";
 import * as logic from "./logic.ts";
 import * as io from "./io.ts";
@@ -15,12 +13,8 @@ import { type Case, CASES, NOW } from "./parity/cases.ts";
 import { buildFixtures } from "./parity/fixtures.ts";
 
 const HERE = import.meta.dir;
-const REPO = resolve(HERE, "../../..");
-const PYTHON = process.env.PRS_PARITY_PYTHON ?? join(REPO, "portal/.venv/bin/python");
 process.env.TZ = "America/Los_Angeles";
 
-const live = process.env.PARITY_NO_PYTHON !== "1" && existsSync(join(REPO, "portal/dashboard/portal/prs.py"));
-const record = process.env.PARITY_RECORD === "1";
 const expectedPath = join(HERE, "expected.json");
 const cacheSeedsPath = join(HERE, "parity/cache-seeds.json");
 let work: string;
@@ -210,11 +204,10 @@ function same(a: unknown, b: unknown, path = "$"): string | null {
 }
 
 test("the Bun PR tracker matches prs.py on every shared case", async () => {
-  if (record && !live) throw new Error("re-record requires prs.py");
   work = mkdtempSync(join(tmpdir(), "nako-prs-parity-"));
   try {
     const fakeGh = join(work, "gh");
-    const command = live ? [PYTHON, "-I", join(HERE, "parity/fake_gh.py")] : [process.execPath, join(HERE, "parity/fake-gh.ts")];
+    const command = [process.execPath, join(HERE, "parity/fake-gh.ts")];
     const shellQuote = (arg: string) => "'" + arg.replaceAll("'", "'\"'\"'") + "'";
     writeFileSync(fakeGh,
       `#!/bin/sh\nFAKE_GH_RULES=${shellQuote(join(work, "gh-rules.json"))} FAKE_GH_LOG=${shellQuote(join(work, "gh.log"))} exec ${command.map(shellQuote).join(" ")} "$@"\n`);
@@ -225,34 +218,12 @@ test("the Bun PR tracker matches prs.py on every shared case", async () => {
     const cases = (jsonLoads(spec) as { cases: Case[] }).cases;
     const cacheCases = cases.flatMap((c, i) => c.fn === "cache" ? [i] : []);
     const cacheSeed = (i: number) => join(work, `cache-${i}-py.gz`);
-    const recorded = record ? undefined : readFileSync(expectedPath, "utf8");
-    const recordedSeeds = record ? undefined : readFileSync(cacheSeedsPath, "utf8");
+
     const relativePaths = (text: string) => text.replaceAll(`${work}/`, "");
-    let liveText: string | undefined, seedText: string | undefined;
-    if (live) {
-      const casesPath = join(work, "cases.json");
-      writeFileSync(casesPath, spec);
-      // Bun's cache files must exist before Python tries to read them.
-      for (const i of cacheCases) {
-        const a = sub(cases[i]!.args) as unknown[];
-        io.saveDiskCache(join(work, `cache-${i}-bun.gz`), a[0], a[1], a[2] ? io.posixPath(a[2] as string) : null, () => {});
-      }
-      const py = Bun.spawnSync([PYTHON, "-I", join(HERE, "parity/driver.py"), casesPath, work, fakeGh], { env: { ...process.env } });
-      expect(new TextDecoder().decode(py.stderr)).toBe("");
-      expect(py.exitCode).toBe(0);
-      liveText = relativePaths(new TextDecoder().decode(py.stdout));
-      seedText = JSON.stringify(cacheCases.map(i => {
-        const gzip = readFileSync(cacheSeed(i));
-        // The gzip header contains wall-clock time; keep the rest of the Python-written file intact.
-        gzip.writeUInt32LE(0, 4);
-        return gzip.toString("base64");
-      })) + "\n";
-    } else {
-      const seeds = JSON.parse(recordedSeeds!) as string[];
-      expect(seeds.length).toBe(cacheCases.length);
-      cacheCases.forEach((i, j) => writeFileSync(cacheSeed(i), Buffer.from(seeds[j]!, "base64")));
-    }
-    const expected = (liveText ?? recorded!).split("\n").filter(Boolean);
+    const seeds = JSON.parse(readFileSync(cacheSeedsPath, "utf8")) as string[];
+    expect(seeds.length).toBe(cacheCases.length);
+    cacheCases.forEach((i, j) => writeFileSync(cacheSeed(i), Buffer.from(seeds[j]!, "base64")));
+    const expected = readFileSync(expectedPath, "utf8").split("\n").filter(Boolean);
     expect(expected.length).toBe(cases.length);
 
     const diffs: string[] = [];
@@ -271,12 +242,6 @@ test("the Bun PR tracker matches prs.py on every shared case", async () => {
     }
     console.log(`prs parity: ${cases.length} cases compared, ${cases.length - diffs.length} equal`);
     expect(diffs).toEqual([]);
-    if (record) {
-      writeFileSync(expectedPath, liveText!);
-      writeFileSync(cacheSeedsPath, seedText!);
-    } else if (liveText !== undefined && (liveText !== recorded || seedText !== recordedSeeds)) {
-      throw new Error("PR tracker fixture is stale; re-record with PARITY_RECORD=1 bun test prs/prs.test.ts");
-    }
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

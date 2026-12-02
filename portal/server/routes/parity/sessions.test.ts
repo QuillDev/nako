@@ -5,7 +5,7 @@
  * From portal/server: PARITY_RECORD=1 bun test routes/parity/sessions.test.ts
  * PARITY_NO_PYTHON=1 uses the recorded answers without starting Python. */
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hub } from "../../hub/hub.ts";
@@ -14,10 +14,8 @@ import { pyJson, pyParse } from "../../store/python.ts";
 import { Store } from "../../store/store.ts";
 import { ShownFiles, sessionsRoutes } from "../sessions.ts";
 import { scenarios, type Scenario } from "./sessions_cases.ts";
-import { routeParity } from "./recorded.ts";
+import { recorded } from "./recorded.ts";
 
-const here = import.meta.dir;
-const parity = routeParity("sessions", "hub");
 const ORIGIN = "https://portal.example.test";
 
 function backend(world: Scenario["world"], calls: unknown[]) {
@@ -72,13 +70,7 @@ async function runScenario(scenario: Scenario, root: string) {
 test("the chat routes answer as server.py's do in every scenario", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-sessions-parity-"));
   try {
-    const expected = await parity.answers(() => {
-      const file = join(root, "scenarios.json");
-      writeFileSync(file, JSON.stringify(scenarios));
-      const out = Bun.spawnSync([parity.python, "-I", join(here, "sessions_driver.py"), file], { stdout: "pipe", stderr: "pipe" });
-      if (out.exitCode !== 0) throw new Error(`sessions_driver.py failed:\n${out.stderr.toString()}`);
-      return out.stdout.toString().split("\n").slice(0, -1);
-    });
+    const expected = recorded<string>("sessions");
     expect(expected.length).toBe(scenarios.length);
     const differ = [];
     for (const [i, scenario] of scenarios.entries()) {

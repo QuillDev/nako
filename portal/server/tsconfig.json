@@ -15,5 +15,5 @@
     "noFallthroughCasesInSwitch": true,
     "types": ["bun"]
   },
-  "include": ["*.ts", "parity/*.ts", "transcript/**/*.ts"]
+  "include": ["*.ts", "parity/*.ts", "transcript/**/*.ts", "prs/**/*.ts"]
 }

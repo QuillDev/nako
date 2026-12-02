@@ -21,6 +21,9 @@ const JUDGE_CONTEXT_MESSAGES = 20;
 const SLACK_COMMANDS = new Set(["/stop", "/compact", "/status", "/model"]);
 /** Slack eats a leading "/" as its own slash command, so "!model" stands in for "/model". */
 const SLACK_ALIASES = new Map([["!model", "/model"]]);
+const NO_ACCESS_NOTE = "hi, you don't have access to me yet. ask {owner} to add you.";
+/** Someone without access hears the note at most once in this long. */
+const NO_ACCESS_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** The text with a leading alias swapped for the command it stands for, arguments kept. */
 function unalias(text: string): string {
@@ -75,6 +78,10 @@ export type SlackOptions = {
   adminUsers?: string[];
   /** Accept messages from other bots; the bot's own messages are always dropped. */
   allowBots?: boolean;
+  /** What someone not in `allowedUsers` hears when they DM or tag the bot; `{owner}` becomes the first admin's tag. */
+  noAccessNote?: string;
+  /** Also tell the home channel who asked without access. */
+  notifyAccessRequests?: boolean;
   profile?: string;
   fetch?: typeof fetch;
   apiUrl?: string;
@@ -508,8 +515,31 @@ export class SlackTransport {
     if (event.subtype && event.subtype !== "file_share" && event.subtype !== "thread_broadcast" && event.subtype !== "bot_message") return false;
     if (!this.#firstTime(`${event.channel}:${event.ts}`)) return false;
     const allowed = this.#options.allowedUsers ?? [];
-    if (!event.bot_id && allowed.length > 0 && !allowed.includes(sender)) return false;
+    if (!event.bot_id && allowed.length > 0 && !allowed.includes(sender)) {
+      void this.#tellNoAccess(event, sender).catch((error: unknown) => console.error("slack: sending the no-access note failed", error));
+      return false;
+    }
     return true;
+  }
+
+  /**
+   * Tells someone without access who DMs or tags the bot, once a week at most, who can let them in,
+   * and lets the home channel know they asked. Chatter the bot only overheard gets nothing.
+   */
+  async #tellNoAccess(event: SlackMessage, sender: string): Promise<void> {
+    if (event.channel_type !== "im" && !(this.#botUserId && event.text.includes(`<@${this.#botUserId}>`))) return;
+    const key = `slack-no-access:${this.#options.profile ?? this.runtime.profile}:${sender}`;
+    const told = Number(await this.runtime.store.getKv(key));
+    if (told && Date.now() - told < NO_ACCESS_COOLDOWN_MS) return;
+    await this.runtime.store.setKv(key, String(Date.now()));
+    const owner = this.#options.adminUsers?.[0];
+    const note = (this.#options.noAccessNote ?? NO_ACCESS_NOTE).replaceAll("{owner}", owner ? `<@${owner}>` : "the bot's owner");
+    await this.post(event.channel, note, event.channel_type === "im" ? null : event.thread_ts ?? event.ts);
+    const home = this.#options.homeChannel;
+    if ((this.#options.notifyAccessRequests ?? true) && home) {
+      const name = await this.#displayName(event);
+      await this.post(home, `<@${sender}>${name ? ` (${name})` : ""} messaged me without access. add them to SLACK_ALLOWED_USERS to let them in.`, this.#options.homeThread ?? null);
+    }
   }
 
   #freeResponse(event: SlackMessage): boolean {

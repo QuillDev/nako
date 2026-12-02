@@ -19,6 +19,7 @@ from yarl import URL
 BIG = 3 * 1024 * 1024 + 7
 # One fixed mtime with nanoseconds, so ETags carry a fraction and Last-Modified rounds up.
 MTIME = 1_700_000_000_123_456_789
+WHOLE = 1_700_000_000
 STATIC = {}
 
 
@@ -70,9 +71,17 @@ def build(h):
     locked = web / "locked.txt"
     locked.write_bytes(b"no read permission\n")
     locked.chmod(0)
+    # A compressed sibling that isn't a regular file: a symlink to one, and a folder.
+    (web / "linked.js").write_bytes(b"linked plain\n")
+    (web / "linked.js.gz").symlink_to(web / "script.js.gz")
+    (web / "folder.js").write_bytes(b"folder plain\n")
+    (web / "folder.js.gz").mkdir()
     for path in web.rglob("*"):
         if not path.is_symlink() and path.name != "pipe.txt":
             os.utime(path, ns=(MTIME, MTIME))
+    # A whole-second mtime, so If-Modified-Since can name it exactly.
+    (web / "whole.js").write_bytes(b"whole second\n")
+    os.utime(web / "whole.js", ns=(WHOLE * 10**9, WHOLE * 10**9))
     apk = bytes(range(256)) * 40
     for side in (h.a, h.b):
         for kind in ("android", "desktop"):
@@ -201,6 +210,8 @@ async def web_files(s):
     }.items():
         await s.both(f"/script.js, {name}", "/script.js", extra=extra)
     await s.both("/style.css, br accepted but only a .gz sibling", "/style.css", extra={"Accept-Encoding": "br"})
+    await s.both("/linked.js, gzip accepted, the .gz a symlink", "/linked.js", extra={"Accept-Encoding": "gzip"})
+    await s.both("/folder.js, gzip accepted, the .gz a folder", "/folder.js", extra={"Accept-Encoding": "gzip"})
     await s.both("/style.css, gzip accepted", "/style.css", extra={"Accept-Encoding": "gzip"})
     await s.both("the app page, gzip accepted (no sibling)", "/", extra={"Accept-Encoding": "gzip"})
     for method in ("POST", "PUT", "DELETE", "OPTIONS", "PATCH"):
@@ -305,6 +316,12 @@ async def conditionals(s):
     }
     for name, extra in cases.items():
         await s.both(f"conditional: {name}", path, extra=extra)
+    exact = email.utils.formatdate(WHOLE, usegmt=True)
+    await s.both("conditional: If-Modified-Since exactly the mtime", "/whole.js", extra={"If-Modified-Since": exact})
+    await s.both("conditional: If-Modified-Since a second before the mtime", "/whole.js", extra={"If-Modified-Since": email.utils.formatdate(WHOLE - 1, usegmt=True)})
+    await s.both("conditional: If-Modified-Since 31 February after the mtime", path, extra={"If-Modified-Since": "Thu, 31 Feb 2030 00:00:00 GMT"})
+    await s.both("conditional: If-Modified-Since 30 April after the mtime", path, extra={"If-Modified-Since": "Tue, 30 Apr 2030 00:00:00 GMT"})
+    await s.both("conditional: If-Modified-Since 31 April after the mtime", path, extra={"If-Modified-Since": "Wed, 31 Apr 2030 00:00:00 GMT"})
     await s.both("conditional: If-None-Match on the app fallback", "/settings", extra={"If-None-Match": etag(web / "index.html")})
     await s.both("conditional: If-None-Match on the service worker", "/sw.js", extra={"If-None-Match": etag(web / "sw.js")})
 
@@ -341,6 +358,10 @@ async def ranges(s):
         "a huge start": "bytes=99999999999999999999999-",
         "a huge end": "bytes=0-99999999999999999999999",
         "over 4,300 digits": "bytes=" + "1" * 4301 + "-",
+        "a start of 4,300 digits": "bytes=" + "0" * 4299 + "5-",
+        "a start of 4,301 digits": "bytes=" + "0" * 4300 + "5-",
+        "an end of 4,300 digits": "bytes=0-" + "0" * 4299 + "5",
+        "an end of 4,301 digits": "bytes=0-" + "0" * 4300 + "5",
         "non-ASCII digits": "bytes=\u0661-\u0662",
     }
     for name, value in cases.items():

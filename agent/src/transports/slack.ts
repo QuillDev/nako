@@ -12,6 +12,8 @@ import { voteOf } from "../db/votes.ts";
 import { SLACK_NO_REPLY } from "./slack-silence.ts";
 
 const API = "https://slack.com/api";
+// Slack rejects a JSON body on these with invalid_arguments; they only read form fields.
+const FORM_METHODS = new Set(["files.getUploadURLExternal"]);
 export const SLACK_LIMIT = 3900;
 /** The runtime and agent commands; other text starting with "/" is an ordinary message. */
 const SLACK_COMMANDS = new Set(["/stop", "/compact", "/status", "/model"]);
@@ -242,8 +244,9 @@ export class SlackTransport {
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const res = await this.#fetch(`${this.#api}/${method}`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json; charset=utf-8" },
-        body: JSON.stringify(body),
+        ...(FORM_METHODS.has(method)
+          ? { headers: { Authorization: `Bearer ${token}` }, body: new URLSearchParams(Object.entries(body).map(([k, v]) => [k, String(v)])) }
+          : { headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json; charset=utf-8" }, body: JSON.stringify(body) }),
       });
       if (res.status === 429) {
         await Bun.sleep(Number(res.headers.get("retry-after") ?? "1") * 1000);

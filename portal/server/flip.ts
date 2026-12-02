@@ -25,18 +25,30 @@ import { changesRoutes } from "./routes/changes.ts";
 import { Sockets, loginRoutes } from "./routes/ws.ts";
 import { miscRoutes } from "./routes/misc.ts";
 import { MachineLoad } from "./machine/machine_load.ts";
+import { MachineOps } from "./machine/machine_ops.ts";
+import { ownerRoutes, restartPanel } from "./routes/owner.ts";
 import { PRService } from "./prs/io.ts";
 import { Voice } from "./voice/voice.ts";
 import type { Store } from "./store/store.ts";
 
-export type FlipConfig = { data: string; origin: string; code: string; contact: string; home?: string | null; githubUser?: string | null };
-export type FlipOptions = { clock?: () => number; callTimeoutMs?: number; onStale?: () => void };
+export type FlipConfig = {
+  data: string; origin: string; code: string; contact: string; home?: string | null; githubUser?: string | null;
+  /** The command that runs the agent here (`hermes`), and what it calls itself (`agent`), as serve.py reads them. */
+  hermes?: unknown[] | null; agent?: string | null;
+};
+export type FlipOptions = {
+  clock?: () => number; callTimeoutMs?: number; onStale?: () => void;
+  /** The environments panel front-main builds, if the config names one (/api/me only says whether it's there). */
+  environments?: unknown;
+};
 
-/** Python's `Portal.gateway_changed` and `_reset_backend_readers`, without the machine panel (not ported yet). */
-function gatewayChanged(hub: Hub, store: Store, inspector: GroupInspector, prs: PRService | null) {
+/** Python's `Portal.gateway_changed` and `_reset_backend_readers`. */
+function gatewayChanged(hub: Hub, store: Store, inspector: GroupInspector, prs: PRService | null, ops: MachineOps) {
   return async (connected: boolean) => {
     inspector.reset();
     prs?.invalidateHome();
+    // The machine panel rereads the agent's version when one dials in (`ops.gateway_changed`).
+    void ops.gatewayChanged(connected)?.catch((error) => console.warn("portal: reading the agent version failed:", error));
     if (connected) {
       const saved = store.meta("profile", null);
       if (saved) {
@@ -89,7 +101,8 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
   };
   const inspector = new GroupInspector(activeHome, { previewHosts: previewHostsFor(config.origin), ownHosts: [origin.hostname], clock: options.clock });
   // serve.py tracks PRs only when `gh` is on PATH, and keeps the snapshot fresh while it runs.
-  const prs = Bun.which("gh")
+  // The parity harness gives the front its own tools on top of Python's PATH; `gh` is looked up on Python's.
+  const prs = Bun.which("gh", { PATH: process.env.PORTAL_PARITY_PATH ?? process.env.PATH ?? "" })
     ? new PRService({ session_prs: () => store.sessionPrs(), set_session_pr_state: (repo, number, state) => store.setSessionPrState(repo as string, Number(number), state as string), chat_groups: () => store.chatGroups() }, activeHome, {
       viewer: config.githubUser || null,
       cachePath: join(config.data, "prs-cache.json.gz"),
@@ -98,7 +111,6 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
     : null;
   if (prs) void prs.run(() => hub.clients.size > 0).catch((error) => console.warn("portal: PR sync stopped:", error));
   const load = new MachineLoad();
-  link.onChange = gatewayChanged(hub, store, inspector, prs);
   const clock = options.clock ?? (() => Date.now() / 1000);
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   // hub.ts keeps titles as whatever the backend gave (api.ts says string); the routes only read them.
@@ -107,6 +119,13 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
   // The files each chat's transcript shows (`Portal.shown`), shared by opening a chat and /api/file.
   const shown = new ShownFiles(clock);
   const sockets = new Sockets(api);
+  // This machine's agent, looked after from here: its version, gateway restarts, updates (serve.py MachineOps).
+  const ops = new MachineOps(config.data, home, config.hermes ?? null, api, { agentName: config.agent ?? null });
+  void ops.refresh().catch((error) => console.warn("portal: reading the agent version failed:", error));
+  const panel = restartPanel(store, api, ops);
+  // The restart watchdog runs for the server's life (Python's cleanup_ctx).
+  panel.lifecycle();
+  link.onChange = gatewayChanged(hub, store, inspector, prs, ops);
 
   /** The calls the pass-through routes make, now over the link instead of the tap. */
   const agent = {
@@ -123,6 +142,7 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
     ...changesRoutes(store, origin, api),
     // Signing out and removing a passkey close the sockets of the logins they end; /ws fills the list.
     ...loginRoutes(store, origin, sockets),
+    ...ownerRoutes(store, origin, { hub: api, backends: link, panel, shown, inspector, prs, environments: options.environments ?? null, machineLoad: load.available ? load : null }),
     ...sessionWriteRoutes(store, origin, api, { prs }),
     ...messageRoutes(store, origin, api),
     ...miscRoutes(store, origin, api, { prs, machineLoad: load.available ? load : null, voice: new Voice(store, join(config.data, "voice")), setThreadMeta: groups.setThreadMeta }),

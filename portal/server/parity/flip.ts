@@ -6,7 +6,7 @@
  * Then run the harness with it: `.venv/bin/python -I server/parity/harness.py --routes <out.json>`. */
 import type { Route } from "../front.ts";
 
-/** The public rows flip.ts serves (routes/sessions.ts, messages.ts, misc.ts, changes.ts, ws.ts and groups.ts), every method. */
+/** The public rows flip.ts serves (routes/sessions.ts, messages.ts, misc.ts, changes.ts, ws.ts, owner.ts and groups.ts), every method. */
 const PUBLIC = new Set([
   "/api/sessions", "/api/sessions/{session}",
   // routes/sessions.ts sessionWriteRoutes (#170) and routes/messages.ts (#172)
@@ -25,6 +25,8 @@ const PUBLIC = new Set([
   "/api/providers/{slug}/accounts/{account}/remove", "/api/secrets/{name}", "/api/secrets/{name}/remove",
   // fileRoutes and loginRoutes (#178)
   "/api/file", "/api/logout", "/api/passkeys/{id}/remove",
+  // routes/owner.ts (#179)
+  "/api/me", "/api/backend", "/api/gateway/restart", "/api/profile",
   "/api/sessions/{session}/group", "/api/groups", "/api/groups/{group}", "/api/groups/{group}/overview",
   "/api/groups/{group}/spawn", "/api/groups/{group}/broadcast", "/api/groups/{group}/archive-idle", "/api/groups/{group}/remove",
 ]);

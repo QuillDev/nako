@@ -278,7 +278,8 @@ class Side:
             port = free_pair()
             front = await asyncio.create_subprocess_exec(
                 shutil.which("bun"), str(PORTAL / "server" / "front-main.ts"), str(config), str(port), str(python_port), str(routes),
-                env={**env, "PATH": f"{env['PATH']}:{os.environ['PATH']}"}, stdout=asyncio.subprocess.PIPE, stderr=self.logs[1],
+                # The front needs the real PATH for its own tools; PORTAL_PARITY_PATH keeps Python's for what both look up.
+                env={**env, "PATH": f"{env['PATH']}:{os.environ['PATH']}", "PORTAL_PARITY_PATH": env["PATH"]}, stdout=asyncio.subprocess.PIPE, stderr=self.logs[1],
             )
             self.procs.append(front)
             await asyncio.wait_for(front.stdout.readline(), 10)

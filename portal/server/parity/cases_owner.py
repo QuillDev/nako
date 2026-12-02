@@ -27,6 +27,7 @@ async def backend(h):
     await h.same("GET /api/backend", "GET", "/api/backend", headers=h.headers(origin=None))
     for name, body in {"unknown backend": "{\"backend\": \"perl\"}", "no backend": "{}", "bad json": "{"}.items():
         await h.same(f"POST /api/backend {name}", "POST", "/api/backend", headers=h.headers(extra={"Content-Type": "application/json"}), body=body.encode())
+    await h.same("POST /api/backend not an object", "POST", "/api/backend", headers=h.headers(), json=[])
     await h.same("POST /api/backend the connected one", "POST", "/api/backend", headers=h.headers(), json={"backend": "python"})
     await signed_out(h, "GET", "/api/backend")
     await signed_out(h, "POST", "/api/backend", json={"backend": "python"})
@@ -43,6 +44,7 @@ async def restart(h):
 async def profile(h):
     for name, body in {"unknown profile": "{\"profile\": \"nope\"}", "bad json": "{"}.items():
         await h.same(f"POST /api/profile {name}", "POST", "/api/profile", headers=h.headers(extra={"Content-Type": "application/json"}), body=body.encode())
+    await h.same("POST /api/profile not an object", "POST", "/api/profile", headers=h.headers(), json=[])
     # A switch that succeeds clears the hub's inboxes, so the next chat list asks the agent for every
     # chat, the ones other pieces spawned with random ids too; that would break their frame checks.
     # routes/parity/owner.test.ts covers the switch itself.

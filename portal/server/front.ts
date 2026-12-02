@@ -56,7 +56,10 @@ async function forward(request: Request, upstream: string) {
     });
     // Bun sends a streamed body chunked. A body Python sized is read whole, so its Content-Length goes out as Python sent it.
     const body = answer.headers.has("content-length") && request.method !== "HEAD" ? await answer.arrayBuffer() : answer.body;
-    return new Response(body, { status: answer.status, statusText: answer.statusText, headers: passed(answer.headers, () => false) });
+    const reply = passed(answer.headers, () => false);
+    // Python closes the connection after a crash; the front closes its own too.
+    if (/(^|,)\s*close\s*(,|$)/i.test(answer.headers.get("connection") ?? "")) reply.set("Connection", "close");
+    return new Response(body, { status: answer.status, statusText: answer.statusText, headers: reply });
   } catch {
     return Response.json({ error: "The portal server isn't answering" }, { status: 502 });
   }

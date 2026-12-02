@@ -1025,7 +1025,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       }
     }
     await this.#runtime.store.setKv(`session_preset:${sessionId}`, parsed.presetId ?? "");
-    return { ...await this.sessionModel(profile, sessionId), providers: await this.models(profile) };
+    return this.sessionModel(profile, sessionId);
   }
 
   mcpServers(profile: string): Promise<unknown> {

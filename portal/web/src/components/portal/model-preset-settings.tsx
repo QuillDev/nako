@@ -74,7 +74,7 @@ function PresetForm({ value, preset, error, onCancel, onSave }: { value: ModelCh
   const [draft, setDraft] = useState(preset)
   const [previewInstructions, setPreviewInstructions] = useState(false)
   const { pick } = draft
-  const routes = value.providers.flatMap(({ provider, label, models }) => models.map(model => ({ provider, model, label })))
+  const routes = (value.providers ?? []).flatMap(({ provider, label, models }) => models.map(model => ({ provider, model, label })))
   const route = (provider: string, model: string) => JSON.stringify([provider, model])
   const selected = route(pick.provider, pick.model)
   const available = routes.some(item => route(item.provider, item.model) === selected)

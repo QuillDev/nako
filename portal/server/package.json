@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "tsc --noEmit && tsc --noEmit -p store && bun test chat.test.ts parity/routes.test.ts store/store.test.ts transcript/parity/parity.test.ts voice/voice.test.ts auth/push.test.ts auth/register.test.ts prs/prs.test.ts machine/machine.test.ts overview/parity/parity.test.ts"
+    "check": "tsc --noEmit && tsc --noEmit -p store && bun test chat.test.ts parity/routes.test.ts store/store.test.ts transcript/parity/parity.test.ts voice/voice.test.ts auth/push.test.ts auth/register.test.ts prs/prs.test.ts machine/machine.test.ts overview/parity/parity.test.ts hub/parity/link.test.ts"
   },
   "dependencies": {
     "ws": "8.22.0",

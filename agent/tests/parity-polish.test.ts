@@ -309,7 +309,7 @@ describe("messaging, groups, media uploads, effort, MCP config, migrator", () =>
       const slack = new SlackTransport(runtime, {
         botToken: "xoxb",
         appToken: "xapp",
-        fetch: (async (url: string | URL | Request) => {
+        fetch: (async (url: string | URL | Request, init?: RequestInit) => {
           const u = String(url);
           if (u.includes("upload-target")) {
             slackMethods.push("upload-put");
@@ -318,6 +318,8 @@ describe("messaging, groups, media uploads, effort, MCP config, migrator", () =>
           const method = u.split("/").pop()!;
           slackMethods.push(method);
           if (method === "files.getUploadURLExternal") {
+            // Like Slack, read only form fields here: a JSON body is missing filename and length.
+            if (!(init?.body instanceof URLSearchParams)) return new Response(JSON.stringify({ ok: false, error: "invalid_arguments" }), { status: 200 });
             return new Response(JSON.stringify({ ok: true, upload_url: "https://files.slack.test/upload-target", file_id: "F1" }), { status: 200 });
           }
           return new Response(JSON.stringify({ ok: true, ts: "1.1" }), { status: 200 });

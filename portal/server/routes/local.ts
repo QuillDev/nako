@@ -10,7 +10,7 @@ import type { Hub } from "../hub/api.ts";
 import { PyError, get as prGet, isDict as prIsDict, toInt } from "../prs/py.ts";
 import { parsePrRef } from "../prs/logic.ts";
 import { PyValueError } from "../pyjson.ts";
-import { HttpError, compile, find, json, readJson, serverError, unquotePath, type Handler } from "../reply.ts";
+import { HttpError, compile, find, json, readJson, serverError, unquotePath, unrouted, type Handler } from "../reply.ts";
 import { StoreError, pySlice, pyStr, pyStrip, pyTruthy } from "../store/python.ts";
 import type { Store } from "../store/store.ts";
 import { PyValueError as TranscriptValueError, pyLower } from "../transcript/py.ts";
@@ -18,9 +18,6 @@ import { connected, sessionParam, type GroupHandlers } from "./groups.ts";
 
 // Maximum tool result text returned by local transcript reads.
 const TOOL_RESULT_CHARS = 600;
-const TEXT_TYPE = "text/plain; charset=utf-8";
-/** aiohttp's Server header, from the Python the portal runs (3.14) and its aiohttp (3.14.5). */
-const AIOHTTP_SERVER = "Python/3.14 aiohttp/3.14.5";
 
 export type LocalDeps = { store: Store; hub: Hub; groups: GroupHandlers; gateway?: Handler };
 
@@ -161,20 +158,6 @@ const isValueError = (error: unknown) =>
   error instanceof PyValueError || error instanceof TranscriptValueError
   || (error instanceof StoreError && error.badRequest) || (error instanceof PyError && error.type === "ValueError");
 
-/** aiohttp's own 404, or its 405 with the path's methods in Allow. */
-function unrouted(table: ReturnType<typeof compile>, safePath: string) {
-  const allowed = new Set<string>();
-  for (const route of table) {
-    if (!route.pattern.test(safePath)) continue;
-    allowed.add(route.method);
-    if (route.method === "GET") allowed.add("HEAD");
-  }
-  // aiohttp names itself on the answers it writes on its own; the handlers' answers it leaves alone.
-  const headers = { "Content-Type": TEXT_TYPE, Server: AIOHTTP_SERVER };
-  if (!allowed.size) return new Response("404: Not Found", { status: 404, headers });
-  return new Response("405: Method Not Allowed", { status: 405, headers: { ...headers, Allow: [...allowed].sort().join(",") } });
-}
-
 /** `LocalAPI.local_app`: the loopback app, behind its token guard. */
 export function localApp(token: string, deps: LocalDeps) {
   const routes = sessionRoutes(deps);
@@ -185,7 +168,12 @@ export function localApp(token: string, deps: LocalDeps) {
     if ((request.headers.get("Authorization") ?? "") !== expected) return json({ error: "bad token" }, 401);
     const safePath = unquotePath(new URL(request.url).pathname, true);
     const route = find(table, request.method, safePath);
-    if (!route) return unrouted(table, safePath);
+    if (!route) {
+      const answer = unrouted(table, safePath);
+      // Bun writes no Date on a HEAD answer; aiohttp writes one on every answer.
+      if (request.method === "HEAD") answer.headers.set("Date", new Date().toUTCString());
+      return answer;
+    }
     try {
       return await route.handler(request, route.params);
     } catch (error) {

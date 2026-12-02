@@ -1,12 +1,14 @@
 """Exercise both real services on loopback with disposable homes and no provider accounts.
 
-    portal/.venv/bin/python scripts/smoke-pair.py [--front] [--release <dir>] [--portal-db <portal.db>]
+    portal/.venv/bin/python scripts/smoke-pair.py [--front | --alone] [--release <dir>] [--portal-db <portal.db>]
 
 `--front` runs the portal as a service would with `"front": true` in server.json (scripts/portal.sh:
 the Bun front before Python) and adds what only that mode has: a chat streamed over /ws, the 409
-stale-code handover and a restart of the pair. `--release` runs an installed release instead of
-this checkout. `--portal-db` copies that portal.db (never opening it) and checks the front reads
-the copy as Python alone does.
+stale-code handover and a restart of the pair. `--alone` runs it with `"front": "alone"` (Bun with
+no Python process) through the same set, plus a first start on an empty data dir whose setup link
+must register a passkey, and a crash that must exit non-zero. `--release` runs an installed release
+instead of this checkout. `--portal-db` copies that portal.db (never opening it) and checks the
+front (or, with `--alone`, Bun alone) reads the copy as Python alone does.
 """
 import argparse
 import asyncio
@@ -77,7 +79,8 @@ def stop(child):
 
 
 class Pair:
-    """One portal server (Python alone, or the front before it) on a data dir of its own."""
+    """One portal server (Python alone, the front before it, or Bun alone) on a data dir of its own.
+    `front` is server.json's setting: False, True or "alone"."""
 
     def __init__(self, root, data, front, cleanup, env, port=None):
         self.root, self.data, self.front, self.env = root, data, front, env
@@ -103,7 +106,7 @@ class Pair:
         with self.log.open('ab') as log:
             self.child = subprocess.Popen(argv, env=self.env, stdout=log, stderr=subprocess.STDOUT)
         wait(lambda: (self.data / 'local-url').is_file() and listening(self.port) and listening(self.port + 1), self.child, 60)
-        # Behind the front, Python's local-url names the front's loopback port, not its own.
+        # Behind the front, Python's local-url names the front's loopback port, not its own; Bun alone writes its own.
         assert (self.data / 'local-url').read_text().strip() == self.local, (self.data / 'local-url').read_text()
 
 
@@ -157,6 +160,69 @@ async def streamed(pair, login, session):
                 if frame.get('session') == session and 'profile: default' in json.dumps(frame):
                     return frames
     raise AssertionError('the reply never streamed over /ws')
+
+
+def python_running(config):
+    """Whether any Python portal server runs for this server.json (or the copy the front writes for Python)."""
+    found = subprocess.run(['pgrep', '-f', 'dashboard/serve.py'], capture_output=True, text=True).stdout.split()
+    lines = [Path(f'/proc/{pid}/cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace') for pid in found if Path(f'/proc/{pid}/cmdline').exists()]
+    return [line for line in lines if str(config.parent) in line]
+
+
+def first_start(root):
+    """Bun alone on an empty data dir (only the installer's local-token): it makes what serve.py makes on a
+    first start, and the setup link it writes registers a passkey once."""
+    sys.path.insert(0, str(root / 'portal/tests'))
+    from conftest import Authenticator
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
+        home = Path(tmp)
+        data = home / 'portal'
+        data.mkdir(mode=0o700)
+        (data / 'local-token').write_text(secrets.token_urlsafe())
+        pair = Pair(root, data, 'alone', cleanup, dict(HOME=tmp, PATH=os.environ['PATH']))
+        pair.write_config(home=str(home / 'agent'))
+        pair.start()
+        assert not python_running(pair.config), python_running(pair.config)
+        made = sorted(p.name for p in data.iterdir())
+        for name in ('portal.db', 'vapid.pem', 'local-url', 'setup-link'):
+            assert name in made, made
+        assert oct(data.stat().st_mode & 0o777) == '0o700' and oct((data / 'setup-link').stat().st_mode & 0o777) == '0o600'
+        assert oct((data / 'portal.db').stat().st_mode & 0o777) == '0o600' and oct((data / 'vapid.pem').stat().st_mode & 0o777) == '0o600'
+        link = (data / 'setup-link').read_text().strip()
+        assert link.startswith(pair.origin + '/#setup='), link
+        setup = link.split('#setup=', 1)[1]
+
+        def post(path, body, cookie=None):
+            headers = {'Origin': pair.origin, 'Content-Type': 'application/json', **({'Cookie': cookie} if cookie else {})}
+            try:
+                with urlopen(Request(pair.origin + path, data=json.dumps(body).encode(), headers=headers), timeout=10) as res:
+                    return res.status, res.headers, json.load(res)
+            except HTTPError as exc:
+                return exc.code, exc.headers, json.load(exc)
+
+        key = Authenticator(rp_id='localhost', origin=pair.origin)
+        status, _, options = post('/api/register/options', {'setup': setup})
+        assert status == 200, options
+        status, headers, body = post('/api/register/finish', {'challenge_id': options['challenge_id'], 'credential': key.create(options), 'label': 'smoke'})
+        assert status == 200 and body == {'ok': True}, (status, body)
+        cookie = headers['Set-Cookie'].split(';', 1)[0]
+        with urlopen(Request(pair.origin + '/api/passkeys', headers={'Cookie': cookie}), timeout=10) as res:
+            assert [p['label'] for p in json.load(res)] == ['smoke']
+        status, _, body = post('/api/register/options', {'setup': setup})
+        assert status == 403 and body == {'error': 'This setup link is invalid or used up.'}, (status, body)
+        print(f'Bun alone on an empty data dir made {", ".join(made)}; its setup link registered a passkey that signs in, once')
+        # A restart with a passkey registered writes no new setup link (serve.py's has_credentials check).
+        stop(pair.child)
+        (data / 'setup-link').unlink()
+        pair.start()
+        assert not (data / 'setup-link').exists()
+        # A crash of the Bun server exits the service's process non-zero, so the service starts it again.
+        bun = subprocess.run(['pgrep', '-f', f'front-main.ts {pair.config}'], capture_output=True, text=True).stdout.split()
+        assert len(bun) == 1, bun
+        os.kill(int(bun[0]), 9)
+        pair.child.wait(timeout=10)
+        assert pair.child.returncode not in (0, None), pair.child.returncode
+        print(f'with a passkey, a restart wrote no setup link; a killed Bun server exited the service non-zero ({pair.child.returncode})')
 
 
 def smoke(root, front):
@@ -224,7 +290,14 @@ def smoke(root, front):
         print('signed-in Portal found the historical tool failure through the agent gateway')
         print('portal created a chat, bun answered /status, and portal read the reply')
         python_polls, bun_polls, skipped = pollers(pair)
-        if not front:
+        if front == 'alone':
+            # No Python process at all; Bun runs PR sync itself.
+            assert not python_running(pair.config), python_running(pair.config)
+            assert not skipped and not python_polls, (skipped, python_polls)
+            if shutil.which('gh'):
+                assert bun_polls, 'Bun alone never started PR sync'
+            print(f'Bun alone: no Python process for this portal; Bun polled GitHub ({len(bun_polls)} line(s))')
+        elif not front:
             # Python alone skips nothing; with gh on PATH its PR sync tries GitHub (and fails,
             # signed out): one poller, Python.
             assert not skipped, skipped
@@ -232,13 +305,14 @@ def smoke(root, front):
                 assert python_polls and not bun_polls, (python_polls, bun_polls)
             print(f'Python alone ran its own PR sync ({len(python_polls)} line(s)) and skipped nothing')
             return
-        # Behind the front, Python starts no PR sync, restart watchdog or version check; only Bun polls.
-        assert len(skipped) == 1, skipped
-        assert not python_polls, python_polls
-        if shutil.which('gh'):
-            assert bun_polls, 'the Bun front never started PR sync'
-        print(f'behind the front, Python skipped PR sync, the restart watchdog and the version check; '
-              f'only Bun polled GitHub ({len(bun_polls)} line(s), none from Python)')
+        else:
+            # Behind the front, Python starts no PR sync, restart watchdog or version check; only Bun polls.
+            assert len(skipped) == 1, skipped
+            assert not python_polls, python_polls
+            if shutil.which('gh'):
+                assert bun_polls, 'the Bun front never started PR sync'
+            print(f'behind the front, Python skipped PR sync, the restart watchdog and the version check; '
+                  f'only Bun polled GitHub ({len(bun_polls)} line(s), none from Python)')
         frames = asyncio.run(streamed(pair, login, session))
         wait(lambda: len(answers(pair, token, transcript)) == 3, agent)
         print(f'/ws streamed the reply to a chat sent through the app ({len(frames)} frames: {sorted({f.get("type") or f["kind"] for f in frames})})')
@@ -258,6 +332,8 @@ def smoke(root, front):
             count = len(answers(pair, token, transcript))
             request(transcript + '/messages', token, {'text': '/status'})
             wait(lambda: len(answers(pair, token, transcript)) == count + 1, agent, 30)
+            if front == 'alone':
+                assert not python_running(pair.config), python_running(pair.config)
             print(f'the pair started again {how}; the agent redialed and the chat answered')
             if how == 'after the 409 handover':
                 # SIGTERM, as the service stops it: both children go and the pair exits 0.
@@ -265,8 +341,9 @@ def smoke(root, front):
                 assert pair.child.returncode == 0, pair.child.returncode
 
 
-def real_db(root, source):
-    """Python alone and the front each open their own copy of a real portal.db; signed-in reads must match."""
+def real_db(root, source, mode=True):
+    """Python alone and the front (`mode`: True, or "alone" for Bun alone) each open their own copy of a real
+    portal.db; signed-in reads must match."""
     reads = ['/api/me', '/api/groups', '/api/model-picks', '/api/passkeys', '/api/backend', '/api/inbox',
              '/api/sessions', '/api/environments', '/api/release', '/api/timings']
     seen = []
@@ -281,7 +358,7 @@ def real_db(root, source):
         # One login for both runs, and one port pair: the answers then differ only if the servers do.
         login = signed_in(base, root)
         port = ports(4)
-        for front in (False, True):
+        for front in (False, mode):
             with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
                 home = Path(tmp)
                 data = home / 'portal'
@@ -310,15 +387,20 @@ def real_db(root, source):
         if a != b:
             print(f'{path}: python {a[0]} {a[1][:600]!r}\n{path}: front  {b[0]} {b[1][:600]!r}', file=sys.stderr)
     assert not differ, f'the front read the real portal.db differently on {differ}'
-    print(f'a copy of {source.name} opened under Python alone and under the front: {len(reads)} signed-in reads equal')
+    print(f'a copy of {source.name} opened under Python alone and under {"Bun alone" if mode == "alone" else "the front"}: {len(reads)} signed-in reads equal')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--front', action='store_true')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--front', action='store_true')
+    modes.add_argument('--alone', action='store_true')
     parser.add_argument('--release', type=Path, default=ROOT)
     parser.add_argument('--portal-db', type=Path)
     args = parser.parse_args()
-    smoke(args.release.resolve(), args.front)
+    mode = 'alone' if args.alone else args.front
+    if args.alone:
+        first_start(args.release.resolve())
+    smoke(args.release.resolve(), mode)
     if args.portal_db:
-        real_db(args.release.resolve(), args.portal_db.resolve())
+        real_db(args.release.resolve(), args.portal_db.resolve(), mode or True)

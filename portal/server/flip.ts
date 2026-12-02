@@ -16,7 +16,7 @@ import { Hub, NEEDS_YOU, WORKING } from "./hub/hub.ts";
 import { GatewayLink, type GatewaySocket } from "./hub/link.ts";
 import { Offline } from "./overview/offline.ts";
 import { GroupInspector, previewHostsFor } from "./overview/overview.ts";
-import { PyTimeoutError, portalOrigin, requireLogin, type Handler } from "./reply.ts";
+import { PyTimeoutError, keepClose, portalOrigin, requireLogin, type Handler } from "./reply.ts";
 import { groupHandlers, groupRoutes } from "./routes/groups.ts";
 import { localApp } from "./routes/local.ts";
 import { messageRoutes } from "./routes/messages.ts";
@@ -156,7 +156,7 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
     let server: Server<GatewaySocket> | undefined;
     const gateway: Handler = (request) => link.handle(request, server!) as Response;
     const app = localApp(token, { store, hub: api, groups, gateway });
-    server = Bun.serve<GatewaySocket>({ hostname: "127.0.0.1", port, fetch: (request) => app(request), websocket: link.websocket });
+    server = Bun.serve<GatewaySocket>({ hostname: "127.0.0.1", port, fetch: async (request) => keepClose(request, await app(request)), websocket: link.websocket });
     return server;
   }
 

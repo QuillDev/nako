@@ -9,7 +9,8 @@ from portal.offline import Offline
 
 async def _start(world, payload, token=LOCAL_TOKEN):
     headers = {"Authorization": f"Bearer {token}"} if token else {}
-    return await world.http.post(str(world.local.make_url("/sessions")), json=payload, headers=headers)
+    world.store.put_model_preset({"id": "coding", "name": "Daily coding", "pick": {"provider": "fast", "model": "small"}})
+    return await world.http.post(str(world.local.make_url("/sessions")), json={"preset": "Daily coding", **payload}, headers=headers)
 
 
 async def test_a_script_starts_a_portal_thread_that_runs_the_brief(world):
@@ -17,9 +18,18 @@ async def test_a_script_starts_a_portal_thread_that_runs_the_brief(world):
     assert started.status == 200, await started.text()
     session = (await started.json())["session"]
     stored = world.hermes.sessions[session]
+    assert stored["model_options"]["presetId"] == "coding"
     assert stored["title"] == "Shell build"
     assert stored["chat"] in world.hermes.yolo
     assert stored["rows"][0]["text"] == "build the shell"
+
+
+async def test_spawning_requires_a_known_preset_before_creating_the_thread(world):
+    before = set(world.hermes.sessions)
+    for preset in (None, "fast/small"):
+        rejected = await _start(world, {"text": "work", "preset": preset})
+        assert rejected.status == 400
+    assert set(world.hermes.sessions) == before
 
 
 async def test_approvals_stay_on_unless_the_script_asks(world):
@@ -240,3 +250,17 @@ async def test_an_agent_reads_a_chat_and_its_tool_results_while_the_gateway_is_d
     assert [(t["name"], t["context"]) for t in state["tools"]] == [("terminal", "hermes update")]
     assert "v0.22.2 -> v0.22.5" in state["tools"][0]["result"]
     assert state["last_active"] == 1_700_000_160
+
+
+async def test_agent_edits_only_the_named_profiles_preset_and_portal_reads_the_change(world):
+    await world.sign_up()
+    headers = {"Authorization": f"Bearer {LOCAL_TOKEN}"}
+    url = str(world.local.make_url("/profiles/default/presets"))
+    created = await world.http.post(url, headers=headers, json={"action": "create", "name": "Daily coding", "pick": {"provider": "fast", "model": "tiny"}})
+    assert created.status == 200
+    edited = await world.http.post(url, headers=headers, json={"action": "edit", "preset": "daily coding", "instructions": "## Verify\nRun the checks."})
+    assert edited.status == 200
+    saved = (await (await world.http.get(world.url("/api/model-picks"))).json())["presets"][0]
+    assert saved["instructions"] == "## Verify\nRun the checks."
+    assert saved["pick"]["model"] == "tiny"
+    assert await (await world.http.get(str(world.local.make_url("/profiles/work/presets")), headers=headers)).json() == []

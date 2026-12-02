@@ -183,7 +183,8 @@ def smoke(root, front):
         agent_token = lambda: (home / 'agent/api-token').read_text().strip()
         linked = lambda: request(f'http://127.0.0.1:{api}/api/status', agent_token())['transports']['portal']
         wait(linked, agent)
-        session = request(local + '/sessions', token, {'title': 'sandbox', 'text': '/status'})['session']
+        request(local + '/profiles/default/presets', token, {'action': 'create', 'name': 'Smoke test', 'pick': {'provider': 'anthropic', 'model': 'claude-sonnet-5-5'}})
+        session = request(local + '/sessions', token, {'title': 'sandbox', 'text': '/status', 'preset': 'Smoke test'})['session']
         transcript = local + '/sessions/' + session
         wait(lambda: answers(pair, token, transcript), agent)
         # Seed a historic failure in the disposable transcript and exercise the signed-in gateway route.

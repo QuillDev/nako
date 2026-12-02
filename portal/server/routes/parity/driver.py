@@ -80,7 +80,7 @@ class FakeHub:
         return copy.deepcopy(self.state.get("sessions", []))
 
     async def create(self, text, files=(), title=None, cwd=None, yolo=False, archived=False, sender=None, model=None):
-        self.log.append(["create", text, list(files), title, cwd, yolo, archived, sender])
+        self.log.append(["create", text, list(files), title, cwd, yolo, archived, sender, model])
         if self.state.get("fail_create"):
             raise ValueError(self.state["fail_create"])
         self.created += 1

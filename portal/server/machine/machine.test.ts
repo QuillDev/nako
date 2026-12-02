@@ -69,3 +69,23 @@ test("a job file Python writes reads the same in Bun, and the reverse", async ()
     rmSync(root, { recursive: true, force: true });
   }
 }, 60_000);
+
+test("the capitalize and isalnum tables match the Python that runs the portal", async () => {
+  const { ALNUM, TITLE_EXCEPTIONS } = await import("./unicode.ts");
+  const script = [
+    "import json, sys",
+    "cs = [c for c in range(sys.maxunicode + 1) if not 0xD800 <= c <= 0xDFFF]",
+    "title = [[c, chr(c).title()] for c in cs if chr(c).title() != chr(c).upper()]",
+    "alnum = []",
+    "for c in range(sys.maxunicode + 1):",
+    "    if chr(c).isalnum():",
+    "        if alnum and alnum[-1][1] == c - 1: alnum[-1][1] = c",
+    "        else: alnum.append([c, c])",
+    "print(json.dumps([title, alnum]))",
+  ].join("\n");
+  const out = Bun.spawnSync([python, "-I", "-c", script], { stdout: "pipe", stderr: "pipe" });
+  if (out.exitCode !== 0) throw new Error(out.stderr.toString());
+  const [title, alnum] = JSON.parse(out.stdout.toString());
+  expect(TITLE_EXCEPTIONS).toEqual(title);
+  expect(ALNUM).toEqual(alnum);
+});

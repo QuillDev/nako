@@ -2,6 +2,9 @@
  * Each case is one Store and one clips folder; `responses` are the recorded provider replies, served
  * in order by a loopback server on each side. Every name, key and host here is made up. */
 
+import { createHash } from "node:crypto";
+import { pyJson } from "../store/python.ts";
+
 type Reply = { status: number; type: string; body: string };
 export type VoiceCase = {
   name: string;
@@ -22,6 +25,8 @@ const said = (text: string, step = 0.1, audio = `mp3:${text}`) => json(200, {
     character_end_times_seconds: Array.from(text, (_, i) => (i + 1) * step),
   },
 });
+/** voice.py's clip id for `spoken` in Fiona's voice on the default model. */
+const clipOf = (spoken: string) => createHash("sha256").update(pyJson(["elevenlabs", "fiona-id", "eleven_v3_conversational", spoken])).digest("hex");
 const KEY = { ELEVENLABS_API_KEY: "sk-made-up" };
 const fiona = { kind: "elevenlabs", voice: "fiona-id", voice_name: "Fiona" };
 const on = (extra: Record<string, unknown> = {}) => ({ op: "put_provider", args: [{ ...fiona, ...extra }] });
@@ -63,6 +68,9 @@ const PIECE_TEXTS: Array<[string, number?]> = [
   ["😀".repeat(12), 5],
   ["x.\n\n", 3],
   ["", 5],
+  ["aaaa. bbbb", 9],
+  ["aaaa. bbbbb", 9],
+  ["aaaa. bbb", 9],
 ];
 
 const WORDS: Array<[unknown[], number?]> = [
@@ -154,6 +162,13 @@ export function cases(): VoiceCase[] {
       ops: [on(), { op: "speak", args: [REPLY] }, { op: "speak", args: [REPLY] }, { op: "clip_path", args: ["$last"] }],
     },
     {
+      name: "a clip missing its timing file, or its audio, is made again",
+      secrets: KEY,
+      clips: { [`${clipOf("Hello there.")}.mp3`]: "stale audio", [`${clipOf("Second one.")}.json`]: "[[\"stale\", 0.0, 1.0]]" },
+      responses: [said("Hello there."), said("Second one.")],
+      ops: [on(), { op: "speak", args: ["Hello there."] }, { op: "speak", args: ["Second one."] }],
+    },
+    {
       name: "the longest reply read is cut, then sent in pieces with times carried across them",
       secrets: KEY,
       responses: [json(200, { audio_base64: "QQ==" }), said("bb", 0.5), said("cc", 0.25), said("dd", 1), said("ee", 2)],
@@ -176,7 +191,7 @@ export function cases(): VoiceCase[] {
         { status: 200, type: "application/json", body: "{\"audio_base64\": \"QQ=\"}" },
         { status: 200, type: "application/json", body: "{\"audio_base64\": \"Q\"}" },
         { status: 200, type: "application/json", body: "{\"audio_base64\": \"QQ==QU\"}" },
-        { status: 200, type: "application/json", body: "{\"audio_base64\": \"QQ\", \"alignment\": {\"characters\": \"ab\", \"character_start_times_seconds\": [0, 1, 2], \"character_end_times_seconds\": [1]}}" },
+        { status: 200, type: "application/json", body: "{\"audio_base64\": \"QQ==\", \"alignment\": {\"characters\": \"ab\", \"character_start_times_seconds\": [0, 1, 2], \"character_end_times_seconds\": [1]}}" },
         { status: 200, type: "text/plain", body: "{}" },
         { status: 200, type: "application/json", body: "\"just a string\"" },
         { status: 201, type: "application/json", body: "{}" },

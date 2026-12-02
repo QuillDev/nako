@@ -10,6 +10,7 @@ text it was sent, every backend call, every alert, and the hub's state after eac
 
 import asyncio
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -37,13 +38,46 @@ class Client:
 
 
 class Backend:
-    def __init__(self, calls, archived):
+    """The gateway as a script: canned answers per call, every call recorded."""
+
+    def __init__(self, calls, archived, world):
         self.calls = calls
         self.archived = archived
+        self.world = world
 
     def is_archived(self, session):
         self.calls.append(["is_archived", session])
         return self.archived.get(session, False)
+
+    def sessions(self):
+        self.calls.append(["sessions"])
+        return json.loads(json.dumps(self.world.get("sessions", [])))
+
+    def archived_sessions(self):
+        self.calls.append(["archived_sessions"])
+        return json.loads(json.dumps(self.world.get("archived_sessions", [])))
+
+    def search_sessions(self, query):
+        self.calls.append(["search_sessions", query])
+        return [{"id": "found", "query": query}]
+
+    def thread(self, session, cache=True):
+        self.calls.append(["thread", session] + ([] if cache else [cache]))
+        return json.loads(json.dumps(self.world.get("threads", {}).get(session)))
+
+    def chat_of(self, session):
+        self.calls.append(["chat_of", session])
+        return self.world.get("chats", {}).get(session)
+
+    def set_archived(self, session, archived):
+        self.calls.append(["set_archived", session, archived])
+
+    def set_title(self, session, title):
+        self.calls.append(["set_title", session, title])
+        self.world.setdefault("threads", {}).get(session, {})["title"] = title
+
+    def set_pinned(self, session, pinned):
+        self.calls.append(["set_pinned", session, pinned])
 
 
 async def drain(hub):
@@ -66,14 +100,20 @@ def state(hub, names):
         "sticker": hub.sticker(),
         "status_frames": hub.status_frames(),
         "seen": {s: hub.seen(s) for s in sorted(set(hub.status) | set(hub.viewing.values()))},
+        "titles": hub.titles,
+        "inboxes": None if hub.inboxes is None else sorted(hub.inboxes),
     }
 
 
 async def run(scenario):
     hub_module.SEND_TIMEOUT = scenario.get("send_timeout", 0.05)
     calls, alerts, frames, archived = [], [], {}, dict(scenario.get("archived", {}))
-    hub = Hub(Backend(calls, archived), alert=lambda s, t, x: alerts.append([s, t, x]))
-    clients, names, states, errors = {}, {}, [], []
+    hub = Hub(Backend(calls, archived, scenario.get("world", {})), alert=lambda s, t, x: alerts.append([s, t, x]))
+    clients, names, states, errors, results = {}, {}, [], [], []
+    for name, value in scenario.get("hub", {}).items():
+        setattr(hub, name, set(value) if name in ("running", "unread", "inboxes") and value is not None else value)
+    for session, status in scenario.get("statuses", {}).items():
+        hub.status[session] = status
     for step in scenario["steps"]:
         op = step["op"]
         try:
@@ -95,13 +135,18 @@ async def run(scenario):
                 hub.notify(step["session"], step["title"], step["text"])
             elif op == "archive":
                 archived[step["session"]] = step["archived"]
+            elif op == "call":
+                method = re.sub(r"(?<!^)(?=[A-Z])", "_", step["method"]).lower()
+                results.append(await getattr(hub, method)(*step.get("args", [])))
             else:
                 raise ValueError(f"unknown step {op}")
-        except Exception as error:  # noqa: BLE001 - recorded and compared
-            errors.append([op, type(error).__name__, str(error)])
+        except ValueError as error:
+            errors.append([op, "ValueError", str(error)])
+        except Exception:  # noqa: BLE001 - any other failure is a failed request either way
+            errors.append([op, "crash", ""])
         await drain(hub)
         states.append(state(hub, names))
-    return {"frames": frames, "calls": calls, "alerts": alerts, "states": states, "errors": errors}
+    return {"frames": frames, "calls": calls, "alerts": alerts, "states": states, "errors": errors, "results": results}
 
 
 def main():

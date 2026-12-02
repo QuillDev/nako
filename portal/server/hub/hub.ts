@@ -148,9 +148,13 @@ export class Hub {
     this.#mirrorSettle = options.mirrorSettle ?? MIRROR_SETTLE;
   }
 
-  /** asyncio's create_task: the work starts once the caller yields, not inside the call. */
+  /**
+   * asyncio's create_task: the work starts on the event loop's next turn, after the caller has run
+   * on to its next real wait. A microtask would start it sooner: a turn's sign-off would ask the
+   * agent for the thread before the link answered the agent's `turn_finished`, the other way round.
+   */
   spawn(work: () => Promise<void>) {
-    const task = Promise.resolve().then(work).catch((error) => this.#warn("portal: background task failed:", error));
+    const task = new Promise<void>((resolve) => setImmediate(resolve)).then(work).catch((error) => this.#warn("portal: background task failed:", error));
     this.tasks.add(task);
     void task.finally(() => this.tasks.delete(task));
   }

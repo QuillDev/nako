@@ -138,6 +138,27 @@ class StopScan {
   constructor(readonly index: number) {}
 }
 
+class NeedsScan {}
+const INDEX_KEY = /^(?:0|[1-9][0-9]*)$/;
+
+/** `loads(text, true)` through the native parser: the same values, or NeedsScan for input only the
+ * scanner reads right (bad JSON, an integer-like key a Map must keep in place, an oversized int). */
+function nativeStore(text: string): PyValue {
+  return JSON.parse(text, (_key, value, context?: { source?: string }) => {
+    if (typeof value === "number") {
+      const raw = context!.source!;
+      if (/[.eE]/.test(raw)) return Number.isInteger(value) ? new PyFloat(value) : value;
+      if (raw.replace("-", "").length > MAX_INT_DIGITS) throw new NeedsScan();
+      const big = BigInt(raw);
+      return big >= -(2n ** 53n) && big <= 2n ** 53n ? Number(big) : big;
+    }
+    if (value === null || typeof value !== "object" || Array.isArray(value) || value instanceof Map || value instanceof PyFloat) return value;
+    const keys = Object.keys(value);
+    if (keys.some((key) => INDEX_KEY.test(key))) throw new NeedsScan();
+    return new Map(keys.map((key) => [key, value[key]]));
+  }) as PyValue;
+}
+
 /**
  * `json.loads(text)` from CPython's C scanner. Positions count code points, as Python's do.
  * With `store`, values come back as store/python.ts holds them: objects as Maps (a JS object puts
@@ -145,6 +166,13 @@ class StopScan {
  * isinstance(x, int) see what Python sees.
  */
 export function loads(text: string, store = false): PyValue {
+  if (store) {
+    try {
+      return nativeStore(text);
+    } catch {
+      // The scanner below reads it, or fails with Python's message.
+    }
+  }
   const s = Array.from(text);
   const fail = (message: string, pos: number): never => {
     let line = 1, last = -1;

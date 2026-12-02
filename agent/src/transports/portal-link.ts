@@ -114,7 +114,6 @@ function toolMessage(row: MessageRow, call: CallInfo | undefined): Record<string
     context: toolContext(args),
     timestamp: row.timestamp,
     ...(row.tool_call_id ? { tool_call_id: row.tool_call_id } : {}),
-    ...(Object.keys(args).length > 0 ? { args } : {}),
     result: (row.content ?? "").slice(0, RESULT_CHARS),
   };
 }

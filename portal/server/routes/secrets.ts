@@ -7,7 +7,7 @@ import type { AgentCall } from "../agent-link.ts";
 import { json, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
 
-const MISSING = "The agent-secrets plugin isn't installed";
+export const MISSING_SECRETS = "The agent-secrets plugin isn't installed";
 
 export function secretsRoutes(store: Store, origin: Origin, call: AgentCall): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
@@ -17,13 +17,13 @@ export function secretsRoutes(store: Store, origin: Origin, call: AgentCall): Re
     "GET /api/secrets": async (request) => {
       signedIn(request);
       const listed = await call("secrets");
-      if (listed === null) return json({ error: MISSING }, 404);
+      if (listed === null) return json({ error: MISSING_SECRETS }, 404);
       return json(listed);
     },
     "GET /api/secrets/{name}": async (request, params) => {
       signedIn(request);
       // `_secrets`: whether the plugin is installed is its own call, before the read.
-      if ((await call("secrets")) === null) return json({ error: MISSING }, 404);
+      if ((await call("secrets")) === null) return json({ error: MISSING_SECRETS }, 404);
       const name = params.name!;
       const value = await call("secret", name);
       if (value === null) return json({ error: `No secret named ${name}` }, 404);

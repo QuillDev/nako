@@ -50,7 +50,9 @@ async function slackWorld(extra: string, slackExtra = "") {
     ].join("\n\n") + "\n\n", { headers: { "content-type": "text/event-stream" } });
   };
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
-  runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch });
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch, portalApiCall: async () => [
+    { id: "work", name: "Daily work", instructions: "CHECK-RESULT", pick: { provider: "openai", model: "gpt-5.4", effort: "", speed: "" } },
+  ] });
   const posts: Array<{ channel: string; text: string; thread_ts?: string }> = [];
   let sockets: ServerWebSocket<undefined>[] = [];
   const server = Bun.serve<undefined>({ port: 0, hostname: "127.0.0.1",
@@ -152,10 +154,11 @@ test("a channel with a pinned model runs its chats on that model, effort and spe
     await until(() => world.calls.length === 2);
     expect(world.calls[1]).toMatchObject({ model: "gpt-5.4", effort: undefined, tier: undefined });
 
-    world.send({ user: "UQUILL", channel: "CFREE", text: "/model openai/gpt-5.4", thread_ts: "900.1", parent_user_id: "UBOT" });
-    await until(() => world.posts.length === 3);
-    world.send({ user: "UQUILL", channel: "CFREE", text: "and staging?", thread_ts: "900.1", parent_user_id: "UBOT" });
+    world.send({ user: "UQUILL", channel: "CFREE", text: "!model daily work" });
+    await until(() => world.posts.some(p => p.channel === "CFREE" && p.text.includes("switched this chat to Daily work")));
+    world.send({ user: "UQUILL", channel: "CFREE", text: "and staging?" });
     await until(() => world.calls.length === 3);
     expect(world.calls[2]).toMatchObject({ model: "gpt-5.4", effort: undefined, tier: undefined });
+    expect(world.calls[2]!.instructions).toContain("CHECK-RESULT");
   } finally { await world.stop(); }
 });

@@ -82,6 +82,7 @@ export type RunTurnOptions = {
   sessionId: string;
   routes: ModelRoute[];
   systemPrompt: string;
+  presetInstructions?: string;
   /** Appended to the session before the first round; omit to continue from stored history. */
   userMessage?: string;
   tools?: ToolSchemaSpec[];
@@ -390,7 +391,7 @@ class TurnRunner {
     const usageBefore = { ...this.#usage };
     let error = "";
     try {
-      for await (const { route, event } of streamWithFallback(this.#opts.routes, request, onFallback)) {
+      for await (const { route, event } of streamWithFallback(this.#opts.routes, request, onFallback, this.#opts.presetInstructions)) {
         this.#lastRoute = route;
         if (parts.saw(event)) continue;
         if (event.type === "text-delta" || event.type === "reasoning-delta" || event.type === "tool-call" || event.type === "provider-tool-start") firstToken();

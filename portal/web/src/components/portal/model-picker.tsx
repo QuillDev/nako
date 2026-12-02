@@ -11,14 +11,14 @@ import { modelProviderKey, presetDetails, presetMatches, refreshModelPicks, togg
 import { favoriteId, type ModelFavorite } from "@/lib/model-favorites"
 
 export const modelChoice = d.object({
-  provider: d.string(), model: d.string(),
+  provider: d.string(), model: d.string(), presetId: d.string().optional(),
   cacheRates6h: d.array(d.object({ provider: d.string(), rate: d.number() })).optional(),
   providers: d.array(d.object({ provider: d.string(), label: d.string(), models: d.array(d.string()) })),
   effort: d.string().optional(), speed: d.string().optional(),
   efforts: d.array(d.string()).optional(), speeds: d.array(d.string()).optional(), overridden: d.boolean().optional(),
 })
 export type ModelChoice = Infer<typeof modelChoice>
-export type ModelSelection = { provider?: string; model?: string; effort?: string; speed?: string; reset?: true }
+export type ModelSelection = { presetId?: string; provider?: string; model?: string; effort?: string; speed?: string; reset?: true }
 type Pick = ModelSelection
 
 function ModelPlaceholder() {
@@ -147,7 +147,7 @@ export function ModelPicker({ value, onPick, label = "Model", disabled = false, 
             {presets.map(item => {
               const available = catalog.get(modelProviderKey(item.pick.provider))?.models.includes(item.pick.model)
               return <CommandItem key={item.id} value={`${item.name} ${item.id}`} keywords={[presetDetails(item)]}
-                disabled={saving || !available} className="min-h-11" onSelect={() => void save(item.pick)}>
+                disabled={saving || !available} className="min-h-11" onSelect={() => void save({ ...item.pick, presetId: item.id })}>
                 <PresetIcon icon={item.icon} />
                 <span className="min-w-0 flex-1"><span className="block truncate">{item.name}</span>
                   <span className="block truncate text-xs text-muted-foreground">{available ? presetDetails(item) : "Model unavailable"}</span></span>
@@ -213,11 +213,11 @@ export function useComposerModel(session: string | undefined, running: boolean, 
     return () => { controller.abort(); clearInterval(timer); document.removeEventListener("visibilitychange", refresh) }
   }, [path, session, running])
 
-  const value = loaded && !session ? { ...loaded, ...selection, overridden: Object.keys(selection).length > 0 } : loaded
+  const value = loaded && !session ? { ...loaded, ...selection, presetId: Object.keys(selection).length ? selection.presetId : loaded.presetId, overridden: Object.keys(selection).length > 0 } : loaded
   const otherRoute = loaded && !session && selection.model !== undefined && (selection.model !== loaded.model || selection.provider !== loaded.provider)
   async function pick(body: ModelSelection) {
     if (!session) {
-      setSelection(body.reset ? {} : body.model !== undefined ? body : { ...selection, ...body })
+      setSelection(body.reset ? {} : body.model !== undefined ? body : { ...selection, ...body, presetId: undefined })
       return
     }
     let raw = await api<unknown>(path, { method: "POST", body })

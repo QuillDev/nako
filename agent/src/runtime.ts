@@ -74,6 +74,7 @@ export type TurnRequest = {
   workdir?: string | null;
   model?: string | null;
   provider?: string | null;
+  preset?: string | null;
   enabledToolsets?: string[] | null;
   reasoningEffort?: string | null;
   signal: AbortSignal;
@@ -176,6 +177,7 @@ export type InboundMessage = {
   workdir?: string | null;
   model?: string | null;
   provider?: string | null;
+  preset?: string | null;
   enabledToolsets?: string[] | null;
   reasoningEffort?: string | null;
   /** What sent it when that wasn't a person typing: a background process ending. */
@@ -192,7 +194,7 @@ function senderOf(message: InboundMessage): MessageSender {
 export type TurnTrigger = "message" | "cron" | "process" | "resume";
 
 /** What a turn runs with besides its transcript; saved with a paused turn so it resumes the same way. */
-type TurnSettings = Pick<InboundMessage, "platform" | "chatId" | "replyThread" | "workdir" | "model" | "provider" | "enabledToolsets" | "reasoningEffort">;
+type TurnSettings = Pick<InboundMessage, "platform" | "chatId" | "replyThread" | "workdir" | "model" | "provider" | "preset" | "enabledToolsets" | "reasoningEffort">;
 
 const RESUME_PREFIX = "resume_turn:";
 
@@ -502,8 +504,8 @@ export class NakoRuntime {
   }
 
   async #savePaused(sessionId: string, profile: string, settings: TurnSettings): Promise<void> {
-    const { platform, chatId, replyThread, workdir, model, provider, enabledToolsets, reasoningEffort } = settings;
-    const record = { profile, platform, chatId, replyThread, workdir, model, provider, enabledToolsets, reasoningEffort };
+    const { platform, chatId, replyThread, workdir, model, provider, preset, enabledToolsets, reasoningEffort } = settings;
+    const record = { profile, platform, chatId, replyThread, workdir, model, provider, preset, enabledToolsets, reasoningEffort };
     await this.store.setKv(`${RESUME_PREFIX}${sessionId}`, JSON.stringify(record));
   }
 
@@ -556,6 +558,7 @@ export class NakoRuntime {
           workdir: settings.workdir,
           model: settings.model,
           provider: settings.provider,
+          preset: settings.preset,
           enabledToolsets: settings.enabledToolsets,
           reasoningEffort: settings.reasoningEffort,
           signal: controller.signal,

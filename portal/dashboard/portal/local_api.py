@@ -18,6 +18,13 @@ TOOL_RESULT_CHARS = 600
 class LocalAPI:
     """Local routes bound to the owning portal and its hub state."""
 
+    def spawn_pick(self, body):
+        profile = self.store.meta("profile", "default")
+        if body.get("profile", profile) != profile:
+            raise ValueError("Switch Portal to the spawning profile first")
+        preset = self.store.find_preset(body.get("preset"), profile)
+        return {**preset["pick"], "presetId": preset["id"]}
+
     def local_app(self, token, link=None):
         """Starts chats for scripts on this machine (an agent handing work to a new thread), and
         is where the gateway dials in (`link`).
@@ -48,8 +55,9 @@ class LocalAPI:
         async def start(request):
             body, text = await brief(request)
             hub = await self._hub()
+            pick = self.spawn_pick(body)
             started = await hub.create(
-                text, title=body.get("title") or None, cwd=body.get("cwd") or None, yolo=bool(body.get("yolo")), archived=bool(body.get("archived")), sender=body.get("from") or None
+                text, model=pick, title=body.get("title") or None, cwd=body.get("cwd") or None, yolo=bool(body.get("yolo")), archived=bool(body.get("archived")), sender=body.get("from") or None
             )
             return web.json_response(started)
 
@@ -96,6 +104,27 @@ class LocalAPI:
             return web.json_response(await hub.interrupt(session))
 
         app = web.Application(client_max_size=MAX_BODY, middlewares=[guard])
+        async def presets(request):
+            profile = request.match_info["profile"]
+            if request.method == "GET":
+                return web.json_response(self.store.model_picks(profile)["presets"])
+            body = await request.json()
+            action = body.get("action")
+            if action == "create":
+                value = {"id": secrets.token_hex(16), "name": body.get("name"), "pick": body.get("pick")}
+            elif action in ("edit", "remove"):
+                value = self.store.find_preset(body.get("preset"), profile)
+                if action == "remove":
+                    return web.json_response(self.store.remove_model_preset(value["id"], profile)["presets"])
+                if "pick" in body:
+                    value["pick"] = {**value["pick"], **body["pick"]}
+            else:
+                raise ValueError("Choose create, edit or remove")
+            value.update({k: body[k] for k in ("name", "icon", "instructions") if k in body})
+            return web.json_response(self.store.put_model_preset(value, profile)["presets"])
+
+        app.router.add_get("/profiles/{profile}/presets", presets)
+        app.router.add_post("/profiles/{profile}/presets", presets)
         app.router.add_post("/sessions", start)
         app.router.add_get("/sessions/{session}", read)
         app.router.add_post("/sessions/{session}/messages", send)

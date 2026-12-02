@@ -1235,7 +1235,8 @@ class Portal(AuthRoutes, LocalAPI):
                 }
             )
         hub = await self._hub()
-        created = await hub.create(composed, title=title, sender=body.get("from") or None)
+        pick = self.spawn_pick(body) if not request.path.startswith("/api/") or body.get("preset") else None
+        created = await hub.create(composed, title=title, model=pick, sender=body.get("from") or None)
         chat = await asyncio.to_thread(hub.backend.chat_of, created["session"])
         if chat:
             self.store.set_chat_group(chat, group["id"])

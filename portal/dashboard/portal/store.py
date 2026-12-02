@@ -132,6 +132,7 @@ def _model_preset(value):
         "name": name,
         "icon": _text(value.get("icon", ""), "icon", most=32, required=False),
         "pick": _model_route(value.get("pick"), tuned=True),
+        **({"instructions": _text(value["instructions"], "instructions", most=16000, required=False)} if "instructions" in value else {}),
     }
 
 
@@ -273,14 +274,29 @@ class Store:
     # Model presets and favorites: the owner's picks in the model picker, kept here so every
     # device sees the same ones and a cleared browser loses none of them.
 
-    def model_picks(self):
-        return {"presets": self.meta("model_presets", []), "favorites": self.meta("model_favorites", [])}
+    def preset_key(self, profile=None):
+        profile = profile or self.meta("profile", "default")
+        return "model_presets" if profile == "default" else f"model_presets:{profile}"
 
-    def put_model_preset(self, preset):
+    def model_picks(self, profile=None):
+        return {"presets": self.meta(self.preset_key(profile), []), "favorites": self.meta("model_favorites", [])}
+
+    def find_preset(self, name, profile=None):
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Choose a preset by name")
+        rows = self.model_picks(profile)["presets"]
+        by_id = [p for p in rows if p["id"] == name]
+        matches = by_id or [p for p in rows if p["name"].casefold() == name.strip().casefold()]
+        if len(matches) != 1:
+            raise ValueError("Unknown or ambiguous preset: " + name)
+        return matches[0]
+
+    def put_model_preset(self, preset, profile=None):
         """Add a preset, or replace the one with its id."""
         preset = _model_preset(preset)
+        key = self.preset_key(profile)
         with self.lock:
-            presets = self._meta_locked("model_presets")
+            presets = self._meta_locked(key)
             ids = [p["id"] for p in presets]
             if preset["id"] in ids:
                 presets[ids.index(preset["id"])] = preset
@@ -288,14 +304,15 @@ class Store:
                 raise ValueError(f"Keep it to {MODEL_PICKS_MAX} presets")
             else:
                 presets.append(preset)
-            self._set_meta_locked("model_presets", presets)
-        return self.model_picks()
+            self._set_meta_locked(key, presets)
+        return self.model_picks(profile)
 
-    def remove_model_preset(self, preset_id):
+    def remove_model_preset(self, preset_id, profile=None):
+        key = self.preset_key(profile)
         with self.lock:
-            presets = self._meta_locked("model_presets")
-            self._set_meta_locked("model_presets", [p for p in presets if p["id"] != preset_id])
-        return self.model_picks()
+            presets = self._meta_locked(key)
+            self._set_meta_locked(key, [p for p in presets if p["id"] != preset_id])
+        return self.model_picks(profile)
 
     def toggle_model_favorite(self, favorite):
         """Star a model (with or without tuning), or unstar it if it's already starred."""

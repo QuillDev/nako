@@ -1163,6 +1163,27 @@
  },
  {
   "listener": "local",
+  "method": "HEAD",
+  "path": "/profiles/{profile}/presets",
+  "pattern": "/profiles/(?<profile>[^{}/]+)/presets",
+  "mode": "native"
+ },
+ {
+  "listener": "local",
+  "method": "GET",
+  "path": "/profiles/{profile}/presets",
+  "pattern": "/profiles/(?<profile>[^{}/]+)/presets",
+  "mode": "native"
+ },
+ {
+  "listener": "local",
+  "method": "POST",
+  "path": "/profiles/{profile}/presets",
+  "pattern": "/profiles/(?<profile>[^{}/]+)/presets",
+  "mode": "native"
+ },
+ {
+  "listener": "local",
   "method": "POST",
   "path": "/sessions",
   "pattern": "/sessions",

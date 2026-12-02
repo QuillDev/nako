@@ -281,7 +281,8 @@ export function groupHandlers({ store, hub, inspector, readOnly, clock }: GroupD
     const composed = inheritGoal && group.goal ? `[Group goal: ${group.name}]\n${group.goal}\n\n${text}` : text;
     if (dryRun) return reply({ dry_run: true, read_only: readOnly, group, title, composed_text: composed });
     const live = connected(hub);
-    const created = await live.create(composed, [], title, null, false, false, or(get(body, "from"), null));
+    const pick = !new URL(request.url).pathname.startsWith("/api/") || pyTruthy(get(body, "preset")) ? store.spawnPick(body) : null;
+    const created = await live.create(composed, [], title, null, false, false, or(get(body, "from"), null), pick);
     const chat = await live.backend("chat_of", get(created, "session"));
     if (pyTruthy(chat)) store.setChatGroup(chat as string, group.id);
     await changed();

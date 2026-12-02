@@ -250,6 +250,7 @@ export async function* streamWithFallback(
   routes: ModelRoute[],
   req: Omit<CompletionRequest, "model">,
   onFallback?: (from: ModelRoute, error: unknown) => void | Promise<void>,
+  presetInstructions?: string,
 ): AsyncGenerator<RoutedEvent> {
   if (routes.length === 0) throw new Error("No model routes configured");
   let lastError: unknown;
@@ -257,7 +258,7 @@ export async function* streamWithFallback(
     for (let attempt = 0; ; attempt++) {
       let started = false;
       try {
-        for await (const event of route.client.stream({ ...req, model: route.model })) {
+        for await (const event of route.client.stream({ ...req, model: route.model, ...(i === 0 && presetInstructions ? { systemPrompt: [req.systemPrompt, presetInstructions].filter(Boolean).join("\n\n") } : {}) })) {
           started = true;
           yield { route, event };
         }

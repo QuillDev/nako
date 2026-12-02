@@ -5,10 +5,11 @@
  * `AgentCall`.
  */
 import { PyValueError } from "../pyjson.ts";
-import { PyFloat, pyEq, pyJson, pyTruthy } from "../store/python.ts";
-import { FROM_THREAD_PREVIEW, openedMessages, progressView, requestView } from "../transcript/transcript.ts";
-import { PyCrash, get, item, mustStr, pyLen, pyStrip, truthy } from "../transcript/py.ts";
-import type { AgentCall, Alert, ChatStatus, Frame, HubClient, HubRequest, Json, LiveMessage, LiveTool, QueuedMessage, StatusFrame, StickerFrame } from "./api.ts";
+import { PyFloat, pyEq, pyJson, pyStr, pyTruthy } from "../store/python.ts";
+import { FROM_THREAD_PREVIEW, SESSION_ID, fromThreadLine, openedMessages, preview, processLabel, progressView, requestView, splitSignOff, withoutQuietReplies } from "../transcript/transcript.ts";
+import { PyCrash, get, isMapping, item, mustStr, pyLen, pyStrip, truthy } from "../transcript/py.ts";
+import { pyFloatOf } from "../voice/voice.ts";
+import type { AgentCall, Alert, ChatStatus, Frame, HubClient, HubRequest, Json, LiveMessage, LiveTool, QueuedMessage, StatusFrame, StickerFrame, Upload } from "./api.ts";
 
 export const WORKING = "working";
 export const NEEDS_YOU = "needs you";
@@ -19,6 +20,11 @@ export const SEND_CONCURRENCY = 32;
 /** The thread cron posts and other deliveries to `portal` land in, like a bot's DM elsewhere. */
 export const INBOX = "inbox";
 export const CHANNELS = new Set([INBOX]);
+export const MAX_FILE = 25 * 1024 * 1024;
+/** Seconds a running turn's chat -> session lookup is trusted before asking the gateway again. */
+export const TURN_SESSION_TTL = 2.0;
+/** A post outside a turn is mirrored into the transcript just after the send returns. */
+export const MIRROR_SETTLE = 1.0;
 
 /** A backend answer as plain objects: the link parses dicts into Maps, the transcript steps spread rows. */
 function plain(value: unknown): unknown {
@@ -69,6 +75,13 @@ function within<T>(work: Promise<T>, seconds: number) {
 }
 
 export type HubOptions = {
+  /** time.time() and time.monotonic(), in seconds. */
+  now?: () => number;
+  monotonic?: () => number;
+  /** uuid.uuid4().hex */
+  uuid?: () => string;
+  /** Seconds a post outside a turn waits for its mirrored row (MIRROR_SETTLE). */
+  mirrorSettle?: number;
   alert?: Alert;
   /** Seconds a socket gets to take a frame before it's dropped (SEND_TIMEOUT). */
   sendTimeout?: number;
@@ -113,12 +126,26 @@ export class Hub {
   readonly #slots = new Slots(SEND_CONCURRENCY);
   readonly #sendTimeout: number;
   readonly #warn: (message: string, error: unknown) => void;
+  readonly #now: () => number;
+  readonly #monotonic: () => number;
+  readonly #uuid: () => string;
+  readonly #mirrorSettle: number;
+  /** Each running chat's last streamed reply, for the turn's alert and sign-off. */
+  readonly lastText = new Map<string, unknown>();
+  /** Cached provider/model lists from the gateway, cleared when providers, profile or gateway change. */
+  readonly #modelsCache = new Map<string, unknown>();
+  readonly #modelsLocks = new Map<string, Slots>();
+  #modelsGen = 0;
 
   constructor(backend: AgentCall, options: HubOptions = {}) {
     this.backend = backend;
     this.alert = options.alert ?? (() => {});
     this.#sendTimeout = options.sendTimeout ?? SEND_TIMEOUT;
     this.#warn = options.warn ?? ((message, error) => console.warn(message, error));
+    this.#now = options.now ?? (() => Date.now() / 1000);
+    this.#monotonic = options.monotonic ?? (() => performance.now() / 1000);
+    this.#uuid = options.uuid ?? (() => crypto.randomUUID().replaceAll("-", ""));
+    this.#mirrorSettle = options.mirrorSettle ?? MIRROR_SETTLE;
   }
 
   /** asyncio's create_task: the work starts once the caller yields, not inside the call. */
@@ -186,7 +213,7 @@ export class Hub {
     return false;
   }
 
-  async send(clients: Iterable<HubClient>, message: Frame) {
+  async sendFrames(clients: Iterable<HubClient>, message: Frame) {
     const targets = [...clients];
     if (!targets.length) return;
     const raw = pyJson(message);
@@ -201,7 +228,7 @@ export class Hub {
   }
 
   async broadcast(message: Frame) {
-    await this.send(this.clients, message);
+    await this.sendFrames(this.clients, message);
     if (message.kind === "status") {
       const sticker = this.sticker();
       const shown = this.shownSticker;
@@ -364,6 +391,353 @@ export class Hub {
     await this.backend("set_pinned", session, pinned);
     await this.broadcast({ kind: "sessions.changed" });
   }
+
+  async publish(session: string, message: Record<string, unknown>) {
+    await this.sendFrames(this.subscribers.get(session) ?? [], { session, ...message } as Frame);
+  }
+
+  async event(session: string, type: string, payload: unknown = null) {
+    await this.publish(session, { kind: "event", type, payload: truthy(payload) ? payload : {} });
+  }
+
+  async create(text: unknown, files: Upload[] = [], title: unknown = null, cwd: unknown = null, yolo: unknown = false, archived: unknown = false, sender: unknown = null, model: unknown = null) {
+    const chat = this.#uuid().slice(0, 16);
+    const session = (truthy(cwd) ? await this.backend("new_thread", chat, title, cwd) : await this.backend("new_thread", chat, title)) as string;
+    if (truthy(model)) {
+      const selected = await this.setSessionModel(session, model);
+      if (truthy(get(selected, "confirmation"))) return { session, ...plainObject(selected) };
+    }
+    // Work handed off to run out of sight (a review that reports back when done).
+    if (truthy(archived)) await this.backend("set_archived", session, true);
+    // Thread-scoped, like Shift+Tab in Desktop: approvals stay on everywhere else.
+    if (truthy(yolo)) await this.backend("set_yolo", chat);
+    const submitted = await this.send(session, text, files, sender);
+    await this.broadcast({ kind: "sessions.changed" });
+    return { session, ...submitted };
+  }
+
+  /** Hand a Desktop chat to the portal: it becomes a portal thread with its history intact. */
+  async adopt(session: string) {
+    const chat = this.#uuid().slice(0, 16);
+    const adopted = await this.backend("adopt", chat, session);
+    await this.broadcast({ kind: "sessions.changed" });
+    return { session: adopted };
+  }
+
+  async chatOf(session: string) {
+    const chat = await this.backend("chat_of", session);
+    if (chat === null || chat === undefined) throw new PyValueError("This chat isn't a portal thread, so it can't take new messages here");
+    return chat;
+  }
+
+  /**
+   * A message into a thread. `sender`:
+   * the thread it came from, when another thread sent it; the person's own messages have none.
+   */
+  async send(session: string, text: unknown, files: Upload[] = [], sender: unknown = null, clientId: unknown = null): Promise<Record<string, unknown>> {
+    files = [...files];
+    text = pyStrip(truthy(text) ? pyStr(text) : "");
+    if (!text && !files.length) throw new PyValueError("Nothing to send");
+    for (const upload of files) if (upload.data.length > MAX_FILE) throw new PyValueError("Files must be under 25 MiB");
+    const chat = await this.chatOf(session);
+    const command = (text as string).startsWith("/");
+    // A `/command` stays a command: the gateway only runs one that starts the message.
+    if (command) {
+      this.commandTurns.add(chat as string);
+      this.turnSessions.delete(chat as string);
+    }
+    let ack: unknown;
+    if (sender !== null && !command) {
+      if (!SESSION_ID.test(pyStr(sender))) throw new PyValueError("The sending thread's id isn't a session id");
+      const title = await this.backend("title_of", pyStr(sender));
+      text = fromThreadLine(pyStr(sender), title) + (text as string);
+      ack = await this.backend("inbound", chat, text, files, clientId, { type: "thread", id: pyStr(sender) });
+    } else if (clientId !== null) {
+      ack = await this.backend("inbound", chat, text, files, clientId);
+    } else {
+      ack = await this.backend("inbound", chat, text, files);
+    }
+    const delivery = isMapping(ack) ? get(ack, "delivery") : null;
+    if (delivery === "queued") {
+      const entry = {
+        // `ack.get("id") or client_id or uuid4().hex`: a fresh id only when neither is there.
+        id: pyStr(truthy(get(ack, "id")) ? get(ack, "id") : truthy(clientId) ? clientId : this.#uuid()),
+        text: pyStr(or(get(ack, "text"), text)),
+        timestamp: asFloat(pyFloatOf(or(get(ack, "timestamp"), this.#now()))),
+      };
+      this.running.add(session);
+      if (!this.progress.has(session)) this.progress.set(session, { messages: new Map(), tools: new Map() });
+      let pending = this.queued.get(session);
+      if (!pending) this.queued.set(session, (pending = []));
+      if (!pending.some((existing) => existing.id === entry.id)) pending.push(entry as QueuedMessage);
+      await this.setStatus(session, WORKING);
+      await this.event(session, "message.queued", entry);
+      return { status: "queued", id: entry.id, timestamp: entry.timestamp };
+    }
+    if (delivery === "started") {
+      this.running.add(session);
+      if (!this.progress.has(session)) this.progress.set(session, { messages: new Map(), tools: new Map() });
+      await this.setStatus(session, WORKING);
+      const result: Record<string, unknown> = { status: "started", id: pyStr(or(get(ack, "id"), or(clientId, ""))) };
+      if (get(ack, "row_id") !== null) result.row_id = get(ack, "row_id");
+      if (get(ack, "timestamp") !== null) result.timestamp = get(ack, "timestamp");
+      return result;
+    }
+    await this.setStatus(session, WORKING);
+    return { status: "sent" };
+  }
+
+  async interrupt(session: string) {
+    await this.backend("inbound", await this.chatOf(session), "/stop", []);
+    return { ok: true as const };
+  }
+
+  async commands() {
+    return this.backend("commands");
+  }
+
+  /** The chat's background processes, running first, each with a short label for its command. */
+  async processes(session: string) {
+    const rows = listOf(plain(await this.backend("processes", session))).map((p) => [p, !truthy(item(p, "running")), -numeric(item(p, "started_at"))] as const);
+    rows.sort((a, b) => (a[1] !== b[1] ? Number(a[1]) - Number(b[1]) : a[2] - b[2]));
+    return rows.map(([p]) => ({ ...(p as Record<string, unknown>), label: processLabel(item(p, "command")) }));
+  }
+
+  async processLog(session: string, procId: unknown, lines: unknown = 200) {
+    return this.backend("process_log", session, procId, lines);
+  }
+
+  invalidateModels() {
+    this.#modelsGen += 1;
+    this.#modelsCache.clear();
+  }
+
+  async cachedModels(key: string, method: "models" | "sign_off_models") {
+    const cached = this.#modelsCache.get(key);
+    if (cached !== undefined && cached !== null) return cached;
+    let lock = this.#modelsLocks.get(key);
+    if (!lock) this.#modelsLocks.set(key, (lock = new Slots(1)));
+    return lock.run(async () => {
+      const again = this.#modelsCache.get(key);
+      if (again !== undefined && again !== null) return again;
+      const gen = this.#modelsGen;
+      const rows = await this.backend(method);
+      if (this.#modelsGen === gen) this.#modelsCache.set(key, rows);
+      return rows;
+    });
+  }
+
+  async models() {
+    return this.cachedModels("models", "models");
+  }
+
+  async signOffModels() {
+    return this.cachedModels("sign_off_models", "sign_off_models");
+  }
+
+  async sessionModel(session: string) {
+    if (!truthy(await this.backend("chat_of", session))) throw new PyValueError("No chat with that id");
+    const [current, providers] = await Promise.all([this.backend("session_model", session), this.models()]);
+    if (current === null || current === undefined) throw new PyValueError("model-controls is not enabled");
+    return { ...plainObject(current), providers };
+  }
+
+  async setSessionModel(session: string, body: unknown): Promise<Record<string, unknown>> {
+    if (this.running.has(session)) throw new PyValueError("Wait for this turn to finish");
+    const result = await this.backend("set_session_model", session, body);
+    if (truthy(get(result, "confirmation"))) return plainObject(result);
+    await this.broadcast({ kind: "model.changed", session });
+    return this.sessionModel(session);
+  }
+
+  /** A `/command` is an ordinary message to the gateway, which runs it and answers in the chat. */
+  async command(session: string, text: unknown) {
+    await this.send(session, text);
+    return { output: null, sent: true as const };
+  }
+
+  // What the gateway does in a thread (called over the link)
+
+  async sessionOf(chat: string) {
+    return (await this.backend("session_of", chat)) as string | null;
+  }
+
+  /** Follow a mid-turn session rotation (e.g. context compaction) to the new child session. */
+  rotateTurn(chat: string, prev: string | null, session: string | null) {
+    if (prev === null || session === null || prev === session) return;
+    if (this.running.has(prev)) {
+      this.running.delete(prev);
+      this.running.add(session);
+      const progress = this.progress.get(prev) ?? { messages: new Map(), tools: new Map() };
+      this.progress.delete(prev);
+      this.progress.set(session, progress);
+    }
+    if (this.queued.has(prev)) {
+      const items = this.queued.get(prev)!;
+      this.queued.delete(prev);
+      this.queued.set(session, items);
+    }
+    if (!this.commandTurns.has(chat) && this.running.has(session)) this.turnSessions.set(chat, [session, this.#monotonic() + TURN_SESSION_TTL]);
+  }
+
+  async streamingSession(chat: string) {
+    const cached = this.turnSessions.get(chat);
+    const now = this.#monotonic();
+    if (cached !== undefined && cached[1] > now && this.running.has(cached[0])) return cached[0];
+    const session = await this.sessionOf(chat);
+    if (cached !== undefined) this.rotateTurn(chat, cached[0], session);
+    if (session !== null && this.running.has(session) && !this.commandTurns.has(chat)) this.turnSessions.set(chat, [session, now + TURN_SESSION_TTL]);
+    return session;
+  }
+
+  async turnStarted(chat: string) {
+    const session = await this.sessionOf(chat);
+    if (session === null) return;
+    if (this.commandTurns.has(chat)) {
+      this.commandTurns.delete(chat);
+      this.turnSessions.delete(chat);
+    } else {
+      this.turnSessions.set(chat, [session, this.#monotonic() + TURN_SESSION_TTL]);
+    }
+    this.running.add(session);
+    this.progress.set(session, { messages: new Map(), tools: new Map() });
+    await this.setStatus(session, WORKING);
+    await this.event(session, "message.start");
+  }
+
+  async turnFinished(chat: string, outcome: unknown) {
+    const started = this.turnSessions.get(chat);
+    this.turnSessions.delete(chat);
+    // Always resolve fresh: context compaction or /new can rotate chat -> child session mid-turn.
+    const session = await this.sessionOf(chat);
+    if (started !== undefined && started[0] !== session) {
+      this.running.delete(started[0]);
+      this.progress.delete(started[0]);
+      this.queued.delete(started[0]);
+    }
+    if (session === null) return;
+    // An archived chat is out of sight on purpose; it doesn't ping when a turn ends.
+    const quiet = pyTruthy(await this.backend("is_archived", session));
+    this.running.delete(session);
+    this.progress.delete(session);
+    this.queued.delete(session);
+    const failed = outcome === "failure";
+    if (![...this.requests.values()].some((r) => r.session === session)) await this.setStatus(session, failed ? FAILED : DONE, quiet);
+    await this.event(session, "message.complete", { status: failed ? "error" : "complete" });
+    const title = or(this.titles.get(session), "Nako") as string;
+    const reply = this.lastText.has(session) ? this.lastText.get(session) : "";
+    this.lastText.delete(session);
+    if (failed && !quiet) {
+      this.notify(session, title, "hit an error");
+    } else if (outcome === "success") {
+      if (!quiet) this.notify(session, title, preview(reply) || "done");
+      if (this.signOffOn) this.spawn(() => this.signOff(session, reply));
+    }
+  }
+
+  /**
+   * Nako's one-liner about the turn that just ended: her own line from the saved reply when she
+   * wrote one, otherwise a small model writes it. Best effort: without one the chat says "done".
+   */
+  async signOff(session: string, sent: unknown) {
+    let line: unknown;
+    try {
+      const reply = or(await this.lastReply(session), sent);
+      const [clean, own] = splitSignOff(reply);
+      line = own;
+      if (!truthy(line) && pyStrip(clean)) line = await this.backend("sign_off", clean);
+    } catch {
+      return;
+    }
+    if (truthy(line) && !this.running.has(session)) await this.event(session, "signoff", { text: line });
+  }
+
+  /** The turn's reply as saved, not as last streamed: the final send can land after the turn ends. */
+  async lastReply(session: string) {
+    const thread = or(plain(await this.backend("thread", session)), {});
+    const last = withoutQuietReplies(or(get(thread, "messages"), [])).slice(-1);
+    return last.length && get(last[0], "role") === "assistant" ? or(get(last[0], "text"), "") : "";
+  }
+
+  /** A tool call starting ("running") or ending ("done"/"failed") in a running turn, for the live view. */
+  async tool(session: string, callId: unknown, name: unknown, context: unknown, state: unknown) {
+    if (!this.running.has(session)) return;
+    const tool = { id: callId, name, context, state } as LiveTool;
+    const progress = this.progress.get(session);
+    if (progress) progress.tools.set(truthy(callId) ? (callId as string) : `#${progress.tools.size}`, tool);
+    await this.event(session, "tool", tool);
+  }
+
+  /** A queued message was picked up by the running turn and persisted as steered. */
+  async messageSteered(chat: string, messageId: unknown, rowId: unknown = null) {
+    const session = (await this.streamingSession(chat)) || (await this.sessionOf(chat));
+    if (session === null) return;
+    const mid = truthy(messageId) ? pyStr(messageId) : "";
+    if (this.queued.has(session) && mid) {
+      const remaining = this.queued.get(session)!.filter((entry) => entry.id !== mid);
+      if (remaining.length) this.queued.set(session, remaining);
+      else this.queued.delete(session);
+    }
+    const payload: Record<string, unknown> = { id: mid };
+    if (rowId !== null) payload.row_id = rowId;
+    await this.event(session, "message.steered", payload);
+  }
+
+  /** Restore running turns, live tools and queued messages after a reconnect or a portal restart. */
+  async syncTurns(turns: unknown) {
+    for (const turn of truthy(turns) ? listOf(plain(turns)) : []) {
+      const session = pyStr(or(get(turn, "session"), ""));
+      if (!session) continue;
+      const chat = get(turn, "chat");
+      if (truthy(chat)) this.turnSessions.set(pyStr(chat), [session, this.#monotonic() + TURN_SESSION_TTL]);
+      this.running.add(session);
+      let progress = this.progress.get(session);
+      if (!progress) this.progress.set(session, (progress = { messages: new Map(), tools: new Map() }));
+      const tools = progress.tools;
+      for (const entry of truthy(get(turn, "tools")) ? listOf(get(turn, "tools")) : []) {
+        const callId = pyStr(or(get(entry, "callId"), or(get(entry, "id"), "")));
+        tools.set(callId || `#${tools.size}`, {
+          id: callId,
+          name: pyStr(or(get(entry, "name"), "tool")),
+          context: pyStr(or(get(entry, "context"), "")),
+          state: pyStr(or(get(entry, "state"), "running")),
+        });
+      }
+      const queued = (truthy(get(turn, "queued")) ? listOf(get(turn, "queued")) : [])
+        .filter((q) => truthy(get(q, "id")))
+        .map((q) => ({ id: pyStr(or(get(q, "id"), "")), text: pyStr(or(get(q, "text"), "")), timestamp: asFloat(pyFloatOf(or(get(q, "timestamp"), this.#now()))) }) as QueuedMessage);
+      if (queued.length) this.queued.set(session, queued);
+      else this.queued.delete(session);
+      if (![...this.requests.values()].some((r) => r.session === session)) await this.setStatus(session, WORKING);
+      await this.event(session, "turn.synced", { running: true, live: progressView(progress), queued: [...(this.queued.get(session) ?? [])] });
+    }
+  }
+
+  /**
+   * A message the gateway sent or edited. Inside a turn it shows live until the reply is saved;
+   * outside one (a cron post, a message from another platform) it's a notification.
+   */
+  async outgoing(chat: string, messageId: string, text: unknown) {
+    const session = await this.streamingSession(chat);
+    if (session === null) return;
+    this.lastText.set(session, text);
+    const shown = splitSignOff(text)[0];
+    // Read before anything is shown, so the alert goes out as soon as the message does.
+    const quiet = !this.running.has(session) && pyTruthy(await this.backend("is_archived", session));
+    const progress = this.progress.get(session);
+    if (this.running.has(session) && progress) {
+      // `after`: how many tool calls had started when its text last changed, as the app counts.
+      const was = progress.messages.get(messageId);
+      const after = was && was.text === shown ? was.after : progress.tools.size;
+      progress.messages.set(messageId, { id: messageId, text: shown, after });
+    }
+    await this.event(session, "gateway.message", { id: messageId, text: shown });
+    if (this.running.has(session)) return;
+    if (!quiet) this.notify(session, or(this.titles.get(session), "Nako") as string, preview(text) || "new message");
+    await new Promise((resolve) => setTimeout(resolve, this.#mirrorSettle * 1000));
+    await this.event(session, "message.complete", { status: "complete" });
+    await this.broadcast({ kind: "sessions.changed" });
+  }
 }
 
 /** `for row in rows` over a backend list. */
@@ -371,3 +745,14 @@ function listOf(value: unknown): unknown[] {
   if (!Array.isArray(value)) throw new PyCrash("not a list");
   return value;
 }
+
+/** `{**value}` for a backend dict (a Map off the link, a plain object in tests). */
+function plainObject(value: unknown): Record<string, unknown> {
+  const out = plain(value);
+  if (!isMapping(out)) throw new PyCrash("not a dict");
+  return out as Record<string, unknown>;
+}
+
+/** A Python float as json.dumps writes it: a whole number keeps its ".0". */
+const asFloat = (value: number) => (Number.isInteger(value) ? new PyFloat(value) : value);
+

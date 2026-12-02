@@ -7,13 +7,16 @@ import { front, type Route } from "./front.ts";
 import { Ceremonies, loginRoutes } from "./login.ts";
 import { portal, portalOrigin } from "./reply.ts";
 import { accountRoutes } from "./routes/account.ts";
+import { agentRoutes } from "./routes/agent.ts";
 import { mcpRoutes } from "./routes/mcp.ts";
 import { signupRoutes } from "./routes/signup.ts";
 import { secretsRoutes } from "./routes/secrets.ts";
 import { servicesRoutes } from "./routes/services.ts";
+import { voiceRoutes } from "./routes/voice.ts";
 import { Environments } from "./machine/environments.ts";
 import { ReleaseUpdate } from "./machine/release_update.ts";
 import { Offline } from "./overview/offline.ts";
+import { providersRoutes } from "./routes/providers.ts";
 import { Store } from "./store/store.ts";
 
 // Listens where the Python server would (port and port+1) and passes every forwarded route to it on
@@ -50,6 +53,8 @@ if (routes.some((route) => route.mode === "native")) {
       data: config.data, androidCert: cert, androidReleaseDir: config.android_release_dir || undefined, desktopReleaseDir: config.desktop_release_dir || undefined,
     }),
     ...secretsRoutes(store, portalOrigin(config.origin), link.call),
+    ...voiceRoutes(store, portalOrigin(config.origin), config.data, link),
+    ...agentRoutes(store, portalOrigin(config.origin), link.call),
     ...mcpRoutes(store, portalOrigin(config.origin), link.call),
     ...servicesRoutes(store, portalOrigin(config.origin), {
       environments: config.environments_command ? new Environments(config.environments_command, { stopCommand: config.environments_stop_command ?? null }) : null,
@@ -58,6 +63,7 @@ if (routes.some((route) => route.mode === "native")) {
       // serve.py: the agent's home is the config's, else the folder holding the portal's data.
       offline: new Offline(() => config.home || dirname(config.data)),
     }),
+    ...providersRoutes(store, portalOrigin(config.origin), link.call),
   });
 }
 front("public", port, `http://127.0.0.1:${python}`, routes, native);

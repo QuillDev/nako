@@ -79,6 +79,12 @@ async def quiet_links(h, mark, idle=1.0, limit=30.0):
     raise TimeoutError("the agent links didn't go quiet")
 
 
+async def settled(h, mark, idle=0.3):
+    """After a step that starts or stops a turn (a spawn, a message, a stop): waits until that turn
+    has ended on both sides before the next compared read, so neither side reads it mid-turn."""
+    await quiet_links(h, mark, idle=idle)
+
+
 def settle_frames(h, name, mark):
     """Compares the agent link frames these cases caused, then takes them out of the shared log.
 
@@ -103,13 +109,13 @@ def settle_frames(h, name, mark):
 async def run(h: Harness):
     mark = {side.name: len(side.frames) for side in (h.a, h.b)}
     try:
-        await cases(h)
+        await cases(h, mark)
     finally:
         await quiet_links(h, mark)
         settle_frames(h, "groups", mark)
 
 
-async def cases(h: Harness):
+async def cases(h: Harness, mark):
     seed(h)
     write = {"headers": h.headers()}
     read = {"headers": h.headers(origin=None)}
@@ -126,9 +132,11 @@ async def cases(h: Harness):
     await masked(h, "GET /api/groups with members", "GET", "/api/groups", **read)
     await masked(h, "POST /api/groups/{g}/spawn dry run", "POST", f"/api/groups/{GROUP_ID}/spawn", json={"text": "count bins", "dry_run": True}, **write)
     await masked(h, "POST /api/groups/{g}/spawn", "POST", f"/api/groups/{GROUP_ID}/spawn", json={"text": "count bins", "title": "bins"}, **write)
+    await settled(h, mark)
     await masked(h, "POST /api/groups/{g}/spawn empty", "POST", f"/api/groups/{GROUP_ID}/spawn", json={"text": " "}, **write)
     await masked(h, "POST /api/groups/{g}/broadcast dry run", "POST", f"/api/groups/{GROUP_ID}/broadcast", json={"text": "status?", "dry_run": True}, **write)
     await masked(h, "POST /api/groups/{g}/broadcast to one", "POST", f"/api/groups/{GROUP_ID}/broadcast", json={"text": "status?", "sessions": [BIG]}, **write)
+    await settled(h, mark)
     await masked(h, "POST /api/groups/{g}/broadcast bad scope", "POST", f"/api/groups/{GROUP_ID}/broadcast", json={"text": "x", "scope": "all"}, **write)
     await masked(h, "POST /api/groups/{g}/archive-idle dry run", "POST", f"/api/groups/{GROUP_ID}/archive-idle", json={"dry_run": True}, **write)
     await masked(h, "POST /api/groups/{g}/archive-idle no body", "POST", f"/api/groups/{GROUP_ID}/archive-idle", json={"sessions": [], "dry_run": True}, **write)

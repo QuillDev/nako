@@ -24,7 +24,7 @@ export function copyableText(text: unknown) {
 }
 
 /** sqlite3.OperationalError: the SQLite result codes Python's sqlite3 raises it for. */
-class OperationalError extends Error {}
+export class OperationalError extends Error {}
 const OPERATIONAL = new Set([1, 3, 4, 5, 6, 8, 9, 10, 13, 14, 15, 16, 17]);
 function sql<T>(run: () => T): T {
   try {
@@ -199,12 +199,7 @@ function run(db: Database, rawQuery: string, query: string) {
     }
     // Fall back to substring scan when FTS didn't already fill the page (or isn't present).
     if (picked.size < PAGE_LIMIT) {
-      try {
-        collect("");
-      } catch (error) {
-        if (error instanceof OperationalError) throw new PyCrash(error.message);
-        throw error;
-      }
+      collect("");
     }
   }
   if (!picked.size) return [];

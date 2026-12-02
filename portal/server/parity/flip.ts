@@ -6,7 +6,7 @@
  * Then run the harness with it: `.venv/bin/python -I server/parity/harness.py --routes <out.json>`. */
 import type { Route } from "../front.ts";
 
-/** The public rows flip.ts serves (routes/sessions.ts, routes/messages.ts and routes/groups.ts), every method. */
+/** The public rows flip.ts serves (routes/sessions.ts, messages.ts, misc.ts, changes.ts, ws.ts and groups.ts), every method. */
 const PUBLIC = new Set([
   "/api/sessions", "/api/sessions/{session}",
   // routes/sessions.ts sessionWriteRoutes (#170) and routes/messages.ts (#172)
@@ -14,6 +14,17 @@ const PUBLIC = new Set([
   "/api/sessions/{session}/command", "/api/sessions/{session}/stop", "/api/sessions/{session}/archive",
   "/api/sessions/{session}/pin", "/api/sessions/{session}/title", "/api/sessions/{session}/votes",
   "/api/sessions/{session}/prs", "/api/requests/{request}", "/api/sessions/{session}/messages",
+  // routes/misc.ts (#176)
+  "/api/model", "/api/signoff", "/api/prs", "/api/machine-load", "/api/voice/speak", "/api/voice/providers/{provider}/options",
+  "/api/sessions/{session}/meta",
+  // routes/changes.ts (#177)
+  "/api/mcp/catalog/{name}/install", "/api/mcp/servers", "/api/mcp/servers/{name}/enabled", "/api/mcp/servers/{name}/remove",
+  "/api/mcp/servers/{name}/tools", "/api/mcp/servers/{name}/signin", "/api/mcp/signin/{flow}", "/api/mcp/signin/{flow}/cancel",
+  "/api/providers/{slug}/key", "/api/providers/{slug}/remove", "/api/providers/{slug}/signin", "/api/providers/{slug}/signin/{session}",
+  "/api/providers/{slug}/accounts/signin/{attempt}", "/api/providers/{slug}/accounts/signin/{attempt}/code",
+  "/api/providers/{slug}/accounts/{account}/remove", "/api/secrets/{name}", "/api/secrets/{name}/remove",
+  // fileRoutes and loginRoutes (#178)
+  "/api/file", "/api/logout", "/api/passkeys/{id}/remove",
   "/api/sessions/{session}/group", "/api/groups", "/api/groups/{group}", "/api/groups/{group}/overview",
   "/api/groups/{group}/spawn", "/api/groups/{group}/broadcast", "/api/groups/{group}/archive-idle", "/api/groups/{group}/remove",
 ]);

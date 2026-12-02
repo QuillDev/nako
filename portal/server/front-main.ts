@@ -31,7 +31,7 @@ const config = z.object({
   home: z.string().nullish(), environments_command: z.string().nullish(), environments_stop_command: z.string().nullish(),
   // Python serves dashboard/web beside serve.py; only the parity harness names another one.
   web_root: z.string().nullish(),
-  code: z.string().nullish(), contact: z.string().nullish(),
+  code: z.string().nullish(), contact: z.string().nullish(), github_user: z.string().nullish(),
 }).parse(await Bun.file(configPath).json());
 const port = z.coerce.number().int().min(1).max(65534).parse(portArg);
 const python = z.coerce.number().int().min(1).max(65534).parse(pythonArg);
@@ -49,7 +49,7 @@ const timeout = process.env.PORTAL_PARITY_CALL_TIMEOUT ? Number(process.env.PORT
 const owned = routes.some((route) => route.listener === "local" && route.path === "/gateway" && route.mode === "native");
 const tap = new AgentLink(() => store.meta("backend", "python"), timeout);
 const bun = owned
-  ? flip({ data: config.data, origin: config.origin, code: config.code ?? "", contact: config.contact ?? "", home: config.home }, store, {
+  ? flip({ data: config.data, origin: config.origin, code: config.code ?? "", contact: config.contact ?? "", home: config.home, githubUser: config.github_user }, store, {
     clock: parityClock(), callTimeoutMs: timeout, onStale: () => process.exit(0),
   })
   : null;

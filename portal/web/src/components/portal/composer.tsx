@@ -21,7 +21,7 @@ import { Chip } from "@/components/ui/chip"
 import { GROUP_HEX } from "./groups"
 import { MentionMenu, placeCaret, useMentionMenu } from "./mention-menu"
 import { isCommand, SlashMenu, useSlashMenu } from "./slash-menu"
-import { ComposerCacheRate, type ModelSelection, useComposerModel } from "./model-picker"
+import { type ModelSelection, useComposerModel } from "./model-picker"
 
 const MAX_FILE = 25 * 1024 * 1024
 
@@ -185,7 +185,7 @@ function composerPlaceholder(attachedTarget: AttachedTarget | undefined, running
 function ComposerBody({ session, placeholder, running, inChat, attached, attachedTarget, commands, send, command, stop, setError }: ComposerProps) {
   const [sending, setSending] = useState(false)
   const [model, setModel] = useState<ModelSelection>({})
-  const { picker, value } = useComposerModel(session, running, model, setModel)
+  const { picker } = useComposerModel(session, running, model, setModel)
   const box = useRef<HTMLDivElement>(null)
   const targeted = Boolean(attachedTarget)
   const { textInput } = usePromptInputController()
@@ -276,7 +276,6 @@ function ComposerBody({ session, placeholder, running, inChat, attached, attache
           <PromptInputSubmit className="rounded-full" disabled={sending} status={sending ? "submitted" : undefined} />
         </InputGroupAddon>
       </PromptInput>
-      {value && <ComposerCacheRate value={value} />}
     </div>
   )
 }

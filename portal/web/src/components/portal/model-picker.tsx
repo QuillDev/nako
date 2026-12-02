@@ -232,16 +232,3 @@ export function useComposerModel(session: string | undefined, running: boolean, 
   const picker = value ? <ModelPicker label="this chat" session chips disabled={running} canSavePreset={!otherRoute} value={value} onPick={pick} /> : value === null ? <ModelPlaceholder /> : null
   return { picker, value }
 }
-
-const formatRate = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 })
-
-export function ComposerCacheRate({ value }: { value: ModelChoice }) {
-  const provider = value.providers.find(item => item.provider === value.provider)?.label || value.provider
-  const sample = value.cacheRates6h?.find(item => item.provider === value.provider)
-  const detail = sample ? "Share of reported input tokens served from cache" :
-    value.cacheRates6h ? "No measured input tokens" : "Cache measurements unavailable"
-  return <div className="px-3 pt-1 text-right text-[11px] leading-4 text-muted-foreground tabular-nums"
-    title={`${detail} for ${provider} across this profile’s Portal chats in the past six hours.`}>
-    {provider} cache · 6h <span className="font-medium">{sample ? formatRate.format(sample.rate) : "—"}</span>
-  </div>
-}

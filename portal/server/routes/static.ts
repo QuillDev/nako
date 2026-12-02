@@ -19,7 +19,7 @@ const TYPES: Record<string, string> = mimetypes.types;
 const SUFFIXES: Record<string, string> = mimetypes.suffixes;
 
 /** `posixpath.splitext` */
-function splitext(path: string): [string, string] {
+export function splitext(path: string): [string, string] {
   const sep = path.lastIndexOf("/"), dot = path.lastIndexOf(".");
   if (dot > sep) for (let i = sep + 1; i < dot; i++) if (path[i] !== ".") return [path.slice(0, dot), path.slice(dot)];
   return [path, ""];

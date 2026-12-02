@@ -41,7 +41,9 @@ export function bareResponse(request: Request, status: number, headers: Record<s
     await controller.flush();
     controller.close();
   } } as unknown as UnderlyingDefaultSource);
-  return new Response(body, { status, headers: { ...headers, "Content-Type": "application/octet-stream" } });
+  // aiohttp's default type only where the handler set none.
+  const typed = Object.keys(headers).some((name) => name.toLowerCase() === "content-type");
+  return new Response(body, { status, headers: typed ? headers : { ...headers, "Content-Type": "application/octet-stream" } });
 }
 
 /** `web.json_response(value, status=status)` */

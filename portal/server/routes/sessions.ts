@@ -2,15 +2,18 @@
  * The public chat routes, answering as server.py does: the chat list and one chat's transcript
  * page. Each takes the hub (hub/api.ts), the store and, for grouped chats, the group inspector.
  */
+import { readFileSync, statSync } from "node:fs";
 import { LinkConnectionError } from "../../../agent/src/transports/portal-peer.ts";
 import { SqliteError } from "../overview/db.ts";
 import { STATUS_IDLE, STATUS_NEEDS_YOU, STATUS_WORKING, type InspectOptions, type Thread } from "../overview/overview.ts";
 import { PyValueError } from "../pyjson.ts";
-import { httpError, json, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { httpError, json, readJson, requireLogin, urlsplit, type Handler, type Origin } from "../reply.ts";
+import { fileResponse, splitext } from "./static.ts";
+import mimetypes from "./mimetypes.json";
 import { PyFloat, isDict, pyEq, pyGet, pySlice, pyStr, pyStrip, pyTruthy, type Dict } from "../store/python.ts";
 import type { Store } from "../store/store.ts";
 import { shownFiles } from "../transcript/media.ts";
-import { PyLibraryValueError, pyIntText } from "../transcript/py.ts";
+import { PyLibraryValueError, WORD_CLASS, pyIntText, pySplit } from "../transcript/py.ts";
 import { DIGITS } from "../transcript/unicode-tables.ts";
 import { SESSION_ID, forApp, page } from "../transcript/transcript.ts";
 import type { Hub } from "../hub/api.ts";
@@ -68,6 +71,13 @@ export class ShownFiles {
     for (const [key, [until]] of [...this.#shown]) if (until < now) this.#shown.delete(key);
     this.#shown.set(session, [now + SHOWN_FILES_TTL, files]);
     return files;
+  }
+
+  /** `_shown_files`: the remembered files while they last and hold `wanted`; else the transcript read again. */
+  async files(session: string, wanted: string, read: () => Promise<unknown>) {
+    const [expires, files] = this.#shown.get(session) ?? [0, new Set<string>()];
+    if (expires >= this.clock() && files.has(wanted)) return files;
+    return this.remember(session, await read());
   }
 }
 
@@ -299,6 +309,132 @@ export function sessionWriteRoutes(store: Store, origin: Origin, hub: WritesHub,
       if (!hub.connected) throw new LinkConnectionError("offline");
       const result = pyGet(object(raw), "result");
       return json(await hub.answer(params.request!, pyTruthy(result) ? result : new Map()));
+    },
+  };
+}
+
+/** One file's size limit for /api/file (server.py MAX_FILE). */
+const MAX_SHOWN_FILE = 25 * 1024 * 1024;
+const SHOWN_FILE_CACHE = "private, max-age=86400";
+// `SESSION_ID.fullmatch`: unlike `.match`, a trailing newline doesn't pass.
+const SESSION_ID_FULL = new RegExp(`^[${WORD_CLASS}.\\-]{1,120}$`, "u");
+
+/** `PureWindowsPath(raw).name`: the last part, splitting on both slashes, after any UNC drive. */
+export function windowsName(raw: string) {
+  const norm = raw.replaceAll("/", "\\");
+  let tail = norm;
+  if (norm.startsWith("\\\\")) {
+    const start = norm.slice(0, 8).toUpperCase() === "\\\\?\\UNC\\" ? 8 : 2;
+    const index = norm.indexOf("\\", start);
+    const index2 = index < 0 ? -1 : norm.indexOf("\\", index + 1);
+    if (index2 < 0) return "";
+    tail = norm.slice(index2 + 1);
+  } else if (norm.startsWith("\\")) tail = norm.slice(1);
+  else if (norm[1] === ":") tail = norm.slice(norm[2] === "\\" ? 3 : 2);
+  const parts = tail.split("\\").filter((part) => part !== "" && part !== ".");
+  return parts.at(-1) ?? "";
+}
+
+/** `Path(raw).expanduser()` as a string: `~/` from HOME, repeated and trailing slashes and `.` parts dropped. */
+function expandedPath(raw: string) {
+  const home = process.env.HOME ?? "";
+  const text = raw.startsWith("~/") ? home.replace(/\/+$/, "") + raw.slice(1) : raw;
+  const root = /^\/\/(?!\/)/.test(text) ? "//" : text.startsWith("/") ? "/" : "";
+  const parts = text.split("/").filter((part) => part !== "" && part !== ".");
+  return root + parts.join("/") || ".";
+}
+
+// The process-wide mimetypes db `mimetypes.guess_type` reads: Python's defaults, then each mime.types file it finds.
+const KNOWN_FILES = ["/etc/mime.types", "/etc/httpd/mime.types", "/etc/httpd/conf/mime.types", "/etc/apache/mime.types", "/etc/apache2/mime.types",
+  "/usr/local/etc/httpd/conf/mime.types", "/usr/local/lib/netscape/mime.types", "/usr/local/etc/httpd/conf/mime.types", "/usr/local/etc/mime.types"];
+const AIOHTTP_ONLY = [".Z", ".br", ".bz2", ".xz"];
+const ENCODINGS = new Set([".gz", ".Z", ".bz2", ".xz", ".br"]);
+let globalTypes: Map<string, string> | null = null;
+
+function mimeDb() {
+  if (globalTypes) return globalTypes;
+  const types = new Map(Object.entries(mimetypes.types).filter(([ext]) => !AIOHTTP_ONLY.includes(ext)));
+  for (const file of KNOWN_FILES) {
+    let text: string;
+    try {
+      if (!statSync(file).isFile()) continue;
+      text = readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of text.split(/(?<=\n)/)) {
+      const words = pySplit(line);
+      const comment = words.findIndex((word) => word.startsWith("#"));
+      if (comment >= 0) words.splice(comment);
+      if (!words.length) continue;
+      for (const suffix of words.slice(1)) types.set(`.${suffix}`, words[0]!);
+    }
+  }
+  return (globalTypes = types);
+}
+
+/** `mimetypes.guess_type(name)[0]` for a file name (no slashes), with the host's mime.types read in. */
+export function globalGuessType(name: string): string | null {
+  let path = name;
+  const split = urlsplit(name);
+  if (split.scheme.length > 1) {
+    if (split.scheme === "data") return split.path.includes(",") ? "text/plain" : null;
+    path = URL_PARAMS.has(split.scheme) && split.path.includes(";") ? split.path.slice(0, split.path.indexOf(";")) : split.path;
+  }
+  let [base, ext] = splitext(path);
+  while (mimetypes.suffixes[ext.toLowerCase() as keyof typeof mimetypes.suffixes] !== undefined) [base, ext] = splitext(base + mimetypes.suffixes[ext.toLowerCase() as keyof typeof mimetypes.suffixes]);
+  if (ENCODINGS.has(ext)) [base, ext] = splitext(base);
+  return mimeDb().get(ext.toLowerCase()) ?? null;
+}
+const URL_PARAMS = new Set(["", "ftp", "hdl", "prospero", "http", "imap", "https", "shttp", "rtsp", "rtsps", "rtspu", "sip", "sips", "mms", "sftp", "tel"]);
+
+/** `urllib.parse.quote(name, safe="")` */
+const quoteAll = (name: string) => Array.from(Buffer.from(name, "utf8")).map((byte) => (/[A-Za-z0-9_.\-~]/.test(String.fromCharCode(byte)) ? String.fromCharCode(byte) : `%${byte.toString(16).toUpperCase().padStart(2, "0")}`)).join("");
+
+/** `_file_response`: pictures, sound, PDFs and HTML open in place; `download` saves any of them. */
+function shownFileResponse(request: Request, path: string, raw: string, download: boolean) {
+  const name = windowsName(raw);
+  const kind = globalGuessType(name) ?? "application/octet-stream";
+  const inline = /^(image|audio|video)\//.test(kind) || kind === "application/pdf" || kind === "text/html";
+  const disposition = inline && !download ? "inline" : "attachment";
+  const plain = Array.from(name, (c) => (c.codePointAt(0)! >= 32 && c.codePointAt(0)! < 127 && c !== '"' && c !== "\\" ? c : "_")).join("");
+  return fileResponse(request, path, {
+    "Content-Type": kind === "text/html" ? "text/html; charset=utf-8" : kind,
+    "Content-Disposition": `${disposition}; filename="${plain}"; filename*=UTF-8''${quoteAll(name)}`,
+    "Cache-Control": SHOWN_FILE_CACHE,
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": kind === "text/html" && !download ? "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'self'" : "sandbox",
+  });
+}
+
+/** `readable`: a regular file (symlinks followed) of at most 25 MiB; any error reading it is no. */
+function readable(path: string) {
+  try {
+    const st = statSync(path);
+    return st.isFile() && st.size <= MAX_SHOWN_FILE;
+  } catch {
+    return false;
+  }
+}
+
+export type FileHub = Pick<Hub, "connected"> & { open(session: string): Promise<unknown> };
+
+/** GET /api/file: a file the chat's transcript shows (a reply's MEDIA: tag or an image the user attached), and nothing else. */
+export function fileRoutes(store: Store, origin: Origin, hub: FileHub, shown: ShownFiles): Record<string, Handler> {
+  const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
+  return {
+    "GET /api/file": async (request) => {
+      requireLogin(store, request, cookie);
+      const query = new URL(request.url).searchParams;
+      const session = query.get("session") ?? "", raw = query.get("path") ?? "";
+      if (!SESSION_ID_FULL.test(session)) throw httpError(404);
+      if (!hub.connected) throw new LinkConnectionError("offline");
+      if (!raw.startsWith("/") && !raw.startsWith("~/")) throw httpError(404);
+      const path = expandedPath(raw);
+      const files = await shown.files(session, raw, async () => ((await hub.open(session)) as Record<string, unknown>).messages);
+      if (!files.has(raw)) throw httpError(404);
+      if (!readable(path)) throw httpError(404);
+      return shownFileResponse(request, path, raw, query.get("download") === "1");
     },
   };
 }

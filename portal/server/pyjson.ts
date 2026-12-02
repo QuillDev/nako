@@ -34,7 +34,7 @@ function utf8(bytes: Uint8Array) {
     }
     i += need + 1;
   }
-  return new TextDecoder().decode(bytes);
+  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
 }
 
 function decodeCharset(bytes: Uint8Array, charset: string | undefined) {
@@ -64,6 +64,9 @@ export function loadsBody(bytes: Uint8Array, contentType: string | null): PyValu
 
 const WS = " \t\n\r";
 const MAX_INT_DIGITS = 4300;
+// Python 3.14 runs out of C stack (a RecursionError, so a 500) past this many nested arrays or
+// objects (measured near 65,185 levels; the exact point moves with how much C stack is in use).
+const MAX_DEPTH = 65185;
 
 class StopScan {
   constructor(readonly index: number) {}
@@ -156,55 +159,13 @@ export function loads(text: string): PyValue {
     return [big >= -(2n ** 53n) && big <= 2n ** 53n ? Number(big) : big, i];
   }
 
-  function object(start: number): [PyDict, number] {
-    const out: PyDict = Object.create(null);
-    let i = skip(start);
-    if (i > end || s[i] !== "}") {
-      for (;;) {
-        if (i > end || s[i] !== '"') fail("Expecting property name enclosed in double quotes", i);
-        const [key, afterKey] = string(i + 1);
-        i = skip(afterKey);
-        if (i > end || s[i] !== ":") fail("Expecting ':' delimiter", i);
-        const [value, afterValue] = scan(skip(i + 1));
-        out[key] = value;
-        i = skip(afterValue);
-        if (i <= end && s[i] === "}") break;
-        if (i > end || s[i] !== ",") fail("Expecting ',' delimiter", i);
-        const comma = i;
-        i = skip(i + 1);
-        if (i <= end && s[i] === "}") fail("Illegal trailing comma before end of object", comma);
-      }
-    }
-    return [out, i + 1];
-  }
-
-  function array(start: number): [PyValue[], number] {
-    const out: PyValue[] = [];
-    let i = skip(start);
-    if (i > end || s[i] !== "]") {
-      for (;;) {
-        const [value, after] = scan(i);
-        out.push(value);
-        i = skip(after);
-        if (i <= end && s[i] === "]") break;
-        if (i > end || s[i] !== ",") fail("Expecting ',' delimiter", i);
-        const comma = i;
-        i = skip(i + 1);
-        if (i <= end && s[i] === "]") fail("Illegal trailing comma before end of array", comma);
-      }
-    }
-    if (i > end || s[i] !== "]") fail("Expecting value", end);
-    return [out, i + 1];
-  }
-
   const word = (i: number, text: string) => s.slice(i, i + text.length).join("") === text && i + text.length - 1 < s.length;
 
-  function scan(i: number): [PyValue, number] {
+  /** One value that isn't a container. */
+  function scalar(i: number): [PyValue, number] {
     if (i >= s.length) throw new StopScan(i);
     switch (s[i]) {
       case '"': return string(i + 1);
-      case "{": return object(i + 1);
-      case "[": return array(i + 1);
       case "n": if (word(i, "null")) return [null, i + 4]; break;
       case "t": if (word(i, "true")) return [true, i + 4]; break;
       case "f": if (word(i, "false")) return [false, i + 5]; break;
@@ -213,6 +174,66 @@ export function loads(text: string): PyValue {
       case "-": if (word(i, "-Infinity")) return [-Infinity, i + 9]; break;
     }
     return number(i);
+  }
+
+  type Open = { list: PyValue[] } | { dict: PyDict; key: string };
+
+  /** The C scanner's recursion, as a loop: the same checks in the same order. */
+  function scan(start: number): [PyValue, number] {
+    const stack: Open[] = [];
+    let i = start;
+    for (;;) {
+      // Read one value at i, or open a container and read its first member.
+      let value: PyValue;
+      if (s[i] === "{" || s[i] === "[") {
+        if (stack.length >= MAX_DEPTH) throw new Error("maximum recursion depth exceeded while decoding JSON");
+        const isDict = s[i] === "{";
+        i = skip(i + 1);
+        if (isDict) {
+          if (i <= end && s[i] === "}") { value = Object.create(null) as PyDict; i++; }
+          else {
+            if (i > end || s[i] !== '"') fail("Expecting property name enclosed in double quotes", i);
+            const [key, afterKey] = string(i + 1);
+            i = skip(afterKey);
+            if (i > end || s[i] !== ":") fail("Expecting ':' delimiter", i);
+            stack.push({ dict: Object.create(null) as PyDict, key });
+            i = skip(i + 1);
+            continue;
+          }
+        } else if (i <= end && s[i] === "]") { value = []; i++; }
+        else { stack.push({ list: [] }); continue; }
+      } else {
+        [value, i] = scalar(i);
+      }
+      // Hand the value to the containers it closes, until one wants another member.
+      for (;;) {
+        const top = stack.at(-1);
+        if (!top) return [value, i];
+        if ("list" in top) top.list.push(value);
+        else top.dict[top.key] = value;
+        i = skip(i);
+        const close = "list" in top ? "]" : "}";
+        if (i <= end && s[i] === close) {
+          stack.pop();
+          value = "list" in top ? top.list : top.dict;
+          i++;
+          continue;
+        }
+        if (i > end || s[i] !== ",") fail("Expecting ',' delimiter", i);
+        const comma = i;
+        i = skip(i + 1);
+        if (i <= end && s[i] === close) fail(`Illegal trailing comma before end of ${"list" in top ? "array" : "object"}`, comma);
+        if ("dict" in top) {
+          if (i > end || s[i] !== '"') fail("Expecting property name enclosed in double quotes", i);
+          const [key, afterKey] = string(i + 1);
+          i = skip(afterKey);
+          if (i > end || s[i] !== ":") fail("Expecting ':' delimiter", i);
+          top.key = key;
+          i = skip(i + 1);
+        }
+        break;
+      }
+    }
   }
 
   let value: PyValue, after: number;

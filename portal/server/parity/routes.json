@@ -886,28 +886,28 @@
   "method": "HEAD",
   "path": "/api/mcp",
   "pattern": "/api/mcp",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/mcp",
   "pattern": "/api/mcp",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "HEAD",
   "path": "/api/mcp/catalog",
   "pattern": "/api/mcp/catalog",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/mcp/catalog",
   "pattern": "/api/mcp/catalog",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
@@ -942,7 +942,7 @@
   "method": "POST",
   "path": "/api/mcp/servers/{name}/test",
   "pattern": "/api/mcp/servers/(?<name>[^{}/]+)/test",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
@@ -984,14 +984,14 @@
   "method": "HEAD",
   "path": "/api/mcp/oauth/callback/{name}",
   "pattern": "/api/mcp/oauth/callback/(?<name>[^{}/]+)",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/mcp/oauth/callback/{name}",
   "pattern": "/api/mcp/oauth/callback/(?<name>[^{}/]+)",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",

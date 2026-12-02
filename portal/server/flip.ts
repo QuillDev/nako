@@ -21,15 +21,20 @@ import { groupHandlers, groupRoutes } from "./routes/groups.ts";
 import { localApp } from "./routes/local.ts";
 import { messageRoutes } from "./routes/messages.ts";
 import { ShownFiles, sessionWriteRoutes, sessionsRoutes } from "./routes/sessions.ts";
+import { miscRoutes } from "./routes/misc.ts";
+import { MachineLoad } from "./machine/machine_load.ts";
+import { PRService } from "./prs/io.ts";
+import { Voice } from "./voice/voice.ts";
 import type { Store } from "./store/store.ts";
 
-export type FlipConfig = { data: string; origin: string; code: string; contact: string; home?: string | null };
+export type FlipConfig = { data: string; origin: string; code: string; contact: string; home?: string | null; githubUser?: string | null };
 export type FlipOptions = { clock?: () => number; callTimeoutMs?: number; onStale?: () => void };
 
-/** Python's `Portal.gateway_changed`, without the machine panel (not ported yet). */
-function gatewayChanged(hub: Hub, store: Store, inspector: GroupInspector) {
+/** Python's `Portal.gateway_changed` and `_reset_backend_readers`, without the machine panel (not ported yet). */
+function gatewayChanged(hub: Hub, store: Store, inspector: GroupInspector, prs: PRService | null) {
   return async (connected: boolean) => {
     inspector.reset();
+    prs?.invalidateHome();
     if (connected) {
       const saved = store.meta("profile", null);
       if (saved) {
@@ -81,7 +86,17 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
     search_sessions: (text) => offline.searchSessions(text),
   };
   const inspector = new GroupInspector(activeHome, { previewHosts: previewHostsFor(config.origin), ownHosts: [origin.hostname], clock: options.clock });
-  link.onChange = gatewayChanged(hub, store, inspector);
+  // serve.py tracks PRs only when `gh` is on PATH, and keeps the snapshot fresh while it runs.
+  const prs = Bun.which("gh")
+    ? new PRService({ session_prs: () => store.sessionPrs(), set_session_pr_state: (repo, number, state) => store.setSessionPrState(repo as string, Number(number), state as string), chat_groups: () => store.chatGroups() }, activeHome, {
+      viewer: config.githubUser || null,
+      cachePath: join(config.data, "prs-cache.json.gz"),
+      onUpdate: () => hub.broadcast({ kind: "prs.changed" }),
+    })
+    : null;
+  if (prs) void prs.run(() => hub.clients.size > 0).catch((error) => console.warn("portal: PR sync stopped:", error));
+  const load = new MachineLoad();
+  link.onChange = gatewayChanged(hub, store, inspector, prs);
   const clock = options.clock ?? (() => Date.now() / 1000);
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   // hub.ts keeps titles as whatever the backend gave (api.ts says string); the routes only read them.
@@ -99,9 +114,9 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
   /** The public routes that need hub state. */
   const routes: Record<string, Handler> = {
     ...sessionsRoutes(store, origin, hub, new ShownFiles(clock), { inspector }),
-    // PR tracking needs `gh` (serve.py skips it without one); not ported into the flip yet.
-    ...sessionWriteRoutes(store, origin, api, { prs: null }),
+    ...sessionWriteRoutes(store, origin, api, { prs }),
     ...messageRoutes(store, origin, api),
+    ...miscRoutes(store, origin, api, { prs, machineLoad: load.available ? load : null, voice: new Voice(store, join(config.data, "voice")), setThreadMeta: groups.setThreadMeta }),
     ...groupRoutes(groups, (request) => requireLogin(store, request, cookie)),
   };
 

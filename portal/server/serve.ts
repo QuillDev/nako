@@ -16,27 +16,35 @@ const check = args[0] === "--check";
 const [python, configPath] = check ? args.slice(1) : args;
 if (!python || !configPath) throw new Error("Usage: bun portal/server/serve.ts [--check] <python> <server.json>");
 
-const raw = await Bun.file(configPath).json();
-const config = z.object({ data: z.string(), port: z.number().int().min(1).max(65532), front_python_port: z.number().int().min(1).max(65534).optional() }).parse(raw);
-const pattern = z.string().refine((value) => {
-  try {
-    new RegExp(value);
-    return true;
-  } catch {
-    return false;
-  }
-}, "not a valid pattern");
-z.array(z.object({ listener: z.enum(["public", "local"]), method: z.string(), path: z.string(), pattern, mode: z.enum(["forwarded", "native"]) }))
-  .parse(await Bun.file(join(import.meta.dir, "parity/routes.json")).json());
-const built = await Bun.build({ entrypoints: [join(import.meta.dir, "front-main.ts")], target: "bun" });
-if (!built.success) throw new Error(built.logs.map(String).join("; ") || "front-main.ts doesn't build");
+// What the front needs before it takes the ports; with --check, one line saying what's wrong.
+async function ready() {
+  const raw: Record<string, unknown> = await Bun.file(configPath).json();
+  const config = z.object({ data: z.string(), port: z.number().int().min(1).max(65532), front_python_port: z.number().int().min(1).max(65534).optional() }).parse(raw);
+  const pattern = z.string().refine((value) => {
+    try {
+      new RegExp(value);
+      return true;
+    } catch {
+      return false;
+    }
+  }, "not a valid pattern");
+  z.array(z.object({ listener: z.enum(["public", "local"]), method: z.string(), path: z.string(), pattern, mode: z.enum(["forwarded", "native"]) }))
+    .parse(await Bun.file(join(import.meta.dir, "parity/routes.json")).json());
+  const built = await Bun.build({ entrypoints: [join(import.meta.dir, "front-main.ts")], target: "bun" });
+  if (!built.success) throw new Error(built.logs.map(String).join("; ") || "front-main.ts doesn't build");
+  const pythonPort = config.front_python_port ?? config.port + 2;
+  if (Math.abs(pythonPort - config.port) < 2) throw new Error("front_python_port overlaps the portal's own ports");
+  return { raw, port: config.port, pythonPort, data: config.data };
+}
+const { raw, port, pythonPort, data } = await ready().catch((error: unknown) => {
+  if (!check) throw error;
+  console.error(String(error instanceof z.ZodError ? z.prettifyError(error) : error).replaceAll("\n", " "));
+  process.exit(1);
+});
 if (check) process.exit(0);
 
-const port = config.port;
-const pythonPort = config.front_python_port ?? port + 2;
-if (Math.abs(pythonPort - port) < 2) throw new Error("front_python_port overlaps the portal's own ports");
 // Python's copy of the settings: its own ports, and a local-url naming the front's loopback port.
-const pythonConfig = join(config.data, "server-python.json");
+const pythonConfig = join(data, "server-python.json");
 writeFileSync(pythonConfig, JSON.stringify({ ...raw, port: pythonPort, local_url: `http://127.0.0.1:${port + 1}` }, null, 2), { mode: 0o600 });
 
 const children: Subprocess[] = [];

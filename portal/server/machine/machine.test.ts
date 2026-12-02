@@ -5,7 +5,7 @@ import { expect, test } from "bun:test";
 import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { ALL_CASES as CASES, ROUND_READ, ROUND_WRITE, type Case } from "./parity/cases.ts";
+import { EVERY_CASE as CASES, ROUND_READ, ROUND_WRITE, type Case } from "./parity/cases.ts";
 import { runCases } from "./parity/run.ts";
 
 const here = import.meta.dir;

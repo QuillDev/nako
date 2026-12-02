@@ -17,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "dashboard"))
 
-from portal import environments, machine_job, machine_load, machine_ops  # noqa: E402
+from portal import environments, machine_job, machine_load, machine_ops, release_update  # noqa: E402
 
 
 def encode(value):
@@ -289,7 +289,76 @@ def run_job(case, base):
     return {"steps": out, "clock_calls": clock.calls, "consts": encode(consts)}
 
 
-RUNNERS = {"machine_load": run_load, "environments": run_env, "machine_job": run_job}
+class FakeWorld:
+    """The service manager and GitHub as a case scripts them: each command or url answers from a table
+    (the last answer repeats), and every call is recorded."""
+
+    def __init__(self):
+        self.answers = {}
+        self.calls = []
+
+    def run(self, argv):
+        key = " ".join(argv)
+        self.calls.append(key)
+        for prefix, answers in self.answers.items():
+            if key.endswith(prefix) or prefix in key:
+                answer = answers.pop(0) if len(answers) > 1 else answers[0]
+                if answer.get("files"):
+                    put(self.base, answer["files"])
+                return answer["code"], answer["out"]
+        raise AssertionError(key)
+
+    def fetch(self, url):
+        self.calls.append(url)
+        answer = self.answers.get("fetch", [{"body": {}}])[0]
+        if "error" in answer:
+            kind, text = answer["error"]
+            raise {"OSError": OSError, "ValueError": ValueError, "KeyError": KeyError, "TypeError": TypeError}[kind](text)
+        return answer["body"]
+
+
+def run_release(case, base):
+    return asyncio.run(_run_release(case, base))
+
+
+async def _run_release(case, base):
+    clock = Clock()
+    world = FakeWorld()
+    world.base = base
+    update = None
+    out = []
+    for raw in case["steps"]:
+        step = sub(raw, base)
+        op = step["op"]
+        if "now" in step:
+            clock.now = float(step["now"])
+        if op == "files":
+            put(base, step["files"])
+            out.append(None)
+        elif op == "answer":
+            world.answers[step["key"]] = step["answers"]
+            out.append(None)
+        elif op == "new":
+            update = release_update.ReleaseUpdate(step.get("root", str(base)), run=world.run, fetch=world.fetch, platform=step.get("platform", "linux"), clock=clock)
+            out.append(None)
+        elif op == "view":
+            out.append(await attempt_async(lambda step=step, update=update: update.view(step.get("fresh", False))))
+        elif op == "start":
+            out.append(await attempt_async(update.start))
+        elif op == "calls":
+            out.append(list(world.calls))
+            world.calls.clear()
+        elif op == "ref":
+            out.append(attempt(lambda step=step: release_update._ref(step["version"])))
+        elif op == "state":
+            out.append(encode([update.latest, update.checked, update.error, update.target, update.started]))
+        else:
+            raise SystemExit(f"unknown op {op}")
+    consts = [release_update.CHECK_EVERY, release_update.START_GRACE]
+    return {"steps": out, "clock_calls": clock.calls, "consts": encode(consts)}
+
+
+RUNNERS = {"machine_load": run_load, "environments": run_env, "machine_job": run_job, "release_update": run_release}
 
 
 def main():

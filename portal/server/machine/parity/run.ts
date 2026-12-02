@@ -5,6 +5,7 @@ import { PyFloat, pyFloat, StoreError } from "../../store/python.ts";
 import { Environments, exec, MAX_ITEMS, MAX_LINKS, parse, STATUSES } from "../environments.ts";
 import { agentVersion, Job, type JobDeps, LOG_TAIL, parseVersion, STEP_TIMEOUT, UPDATE_TIMEOUT } from "../machine_job.ts";
 import { MachineLoad, WARN_AT, WINDOW } from "../machine_load.ts";
+import { CHECK_EVERY, ref, ReleaseUpdate, START_GRACE } from "../release_update.ts";
 import { JOB_FILE, JOB_STALE, KINDS, MachineOps, taskName, UPSTREAM } from "../machine_ops.ts";
 import { PyError } from "../py.ts";
 import type { Case, FileSpec, Step } from "./cases.ts";
@@ -249,7 +250,72 @@ async function runJob(c: Case, base: string, python: string) {
   return { steps: out, clock_calls: clock.calls, consts: encode(consts) };
 }
 
-const RUNNERS: Record<string, (c: Case, base: string, python: string) => object | Promise<object>> = { machine_load: runLoad, environments: runEnv, machine_job: runJob };
+type Answer = { code?: number; out?: string; files?: Record<string, FileSpec>; body?: unknown; error?: [string, string] };
+
+/** The service manager and GitHub as a case scripts them, matching driver.FakeWorld answer for answer. */
+class FakeWorld {
+  answers = new Map<string, Answer[]>();
+  calls: string[] = [];
+  constructor(readonly base: string) {}
+  run = async (argv: string[]): Promise<[number, string]> => {
+    const key = argv.join(" ");
+    this.calls.push(key);
+    for (const [prefix, answers] of this.answers) {
+      if (key.endsWith(prefix) || key.includes(prefix)) {
+        const answer = answers.length > 1 ? answers.shift()! : answers[0]!;
+        if (answer.files && Object.keys(answer.files).length) put(this.base, answer.files);
+        return [answer.code!, answer.out!];
+      }
+    }
+    throw new Error(`no answer for ${key}`);
+  };
+  fetch = (url: string): unknown => {
+    this.calls.push(url);
+    const answer = (this.answers.get("fetch") ?? [{ body: {} }])[0]!;
+    if (answer.error) {
+      const [kind, text] = answer.error;
+      throw new PyError(kind, kind === "KeyError" ? `'${text}'` : text);
+    }
+    return toPy(answer.body);
+  };
+}
+
+/** A case's JSON as Python's json.loads gives it: objects as Maps, so key order and types hold. */
+const toPy = (v: unknown): unknown =>
+  Array.isArray(v) ? v.map(toPy) : v && typeof v === "object" ? new Map(Object.entries(v).map(([k, x]) => [k, toPy(x)])) : v;
+
+async function runRelease(c: Case, base: string, python: string) {
+  const clock = new Clock();
+  const world = new FakeWorld(base);
+  let update: ReleaseUpdate | undefined;
+  const out: unknown[] = [];
+  for (const raw of c.steps) {
+    const step = sub(raw, base, python) as Step;
+    if (step.now !== undefined) clock.now = step.now;
+    if (step.op === "files") {
+      put(base, step.files as Record<string, FileSpec>);
+      out.push(null);
+    } else if (step.op === "answer") {
+      world.answers.set(step.key as string, structuredClone(step.answers as Answer[]));
+      out.push(null);
+    } else if (step.op === "new") {
+      update = new ReleaseUpdate((step.root as string | undefined) ?? base, { run: world.run, fetch: world.fetch, platform: (step.platform as string | undefined) ?? "linux", clock: clock.tick });
+      out.push(null);
+    } else if (step.op === "view") out.push(await attemptAsync(() => update!.view(step.fresh ?? false), true));
+    else if (step.op === "start") out.push(await attemptAsync(() => update!.start(), true));
+    else if (step.op === "calls") {
+      out.push([...world.calls]);
+      world.calls.length = 0;
+    } else if (step.op === "ref") out.push(attempt(() => ref(step.version as string), true));
+    else if (step.op === "state") out.push(encode([update!.latest, update!.checked, update!.error, update!.target, update!.started]));
+    else throw new Error(`unknown op ${step.op}`);
+  }
+  return { steps: out, clock_calls: clock.calls, consts: encode([new Int(CHECK_EVERY), new Int(START_GRACE)]) };
+}
+
+const RUNNERS: Record<string, (c: Case, base: string, python: string) => object | Promise<object>> = {
+  machine_load: runLoad, environments: runEnv, machine_job: runJob, release_update: runRelease,
+};
 
 export async function runCases(cases: Case[], root: string, python: string, keep = false): Promise<string[]> {
   const lines: string[] = [];

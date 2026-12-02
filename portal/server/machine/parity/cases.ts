@@ -510,3 +510,115 @@ export const ROUND_READ: Case[] = [
   job("read the update back", [ops({ agent: "nako" }), { ...view, now: 170 }, { op: "ops_running", now: 170 }, start("restart", undefined, 171), jobText]),
   job("read the running restart back", [ops(), { ...view, now: 210 }, { op: "ops_running", now: 210 }, start("update", undefined, 211), { ...view, now: 2900 }]),
 ];
+
+// release_update. The service manager and GitHub answer from each case's table; installing a release
+// moves the `current` files, as the real update job would.
+const rel = (name: string, steps: Step[]): Case => ({ name, module: "release_update", steps });
+const installed = (version: string | null, extra: Record<string, FileSpec> = {}) => files({ "current/VERSION": version === null ? null : version + "\n", ...extra });
+const check = (...outs: Array<string | [number, string]>): Step => ({
+  op: "answer", key: "--check", answers: outs.map(o => (typeof o === "string" ? { code: 0, out: o } : { code: o[0], out: o[1] })),
+});
+const service = (key: string, ...answers: Array<{ code: number; out: string; files?: Record<string, FileSpec> }>): Step => ({ op: "answer", key, answers });
+const linuxStart = (installs: string | null, code = 0, out = "") =>
+  service("start --no-block nako-update.service", { code, out, ...(installs === null ? {} : { files: { "current/VERSION": installs + "\n" } }) });
+const inactive = service("is-active nako-update.service", { code: 3, out: "inactive\n" });
+const relView = (now?: number, fresh?: unknown): Step => ({ op: "view", ...(now === undefined ? {} : { now }), ...(fresh === undefined ? {} : { fresh }) });
+const relCalls: Step = { op: "calls" };
+const relState: Step = { op: "state" };
+const REPO_SCRIPT = { "current/scripts/install.sh": "#!/bin/bash\nrepo=https://github.com/example/nako/releases\n" };
+const commits = (...messages: unknown[]) => ({ op: "answer", key: "fetch", answers: [{ body: { commits: messages.map(message => ({ commit: { message } })) } }] });
+
+export const RELEASE_CASES: Case[] = [
+  // The pytest cases.
+  rel("an update runs only for a newer release and says when it failed", [
+    installed("0.4.0-nightly.1"), check("0.4.0-nightly.1\n"), inactive, linuxStart("0.4.0-nightly.2"), { op: "new" },
+    relView(0), { op: "start", now: 0 }, relCalls,
+    check("0.4.0-nightly.2\n"), relView(60), { op: "start", now: 60 }, { op: "start", now: 61 }, relCalls,
+    relView(120), relCalls,
+    check("0.4.0-nightly.3\n"), linuxStart(null), relView(180), { op: "start", now: 180 }, relView(240), relState, relCalls,
+  ]),
+  rel("a waiting update lists the commits it brings, asking GitHub once per pair", [
+    installed("0.4.0-nightly.1.aaaaaaa", REPO_SCRIPT), check("0.4.0-nightly.2.bbbbbbb\n"),
+    commits("Fix the composer\n\nbody", "Merge branch x", "Add patch notes"), { op: "new" },
+    relView(0), relView(1, true), relCalls,
+  ]),
+
+  // The view for each state.
+  rel("no installed release: no view and no update", [{ op: "new" }, relView(), { op: "start" }, relCalls, installed("", {}), relView(), installed("  \n"), relView(), relCalls]),
+  rel("an installed VERSION that is a folder or undecodable", [files({ "current/VERSION": { dir: true } }), { op: "new" }, relView(), files({ "current/VERSION": { hex: "31ff" } }), relView()]),
+  rel("up to date", [installed("1.0.0"), check("1.0.0\n"), { op: "new" }, relView(0), { op: "start", now: 1 }, relCalls]),
+  rel("the check is reused for 55 seconds, then asked again", [
+    installed("1.0.0"), check("1.0.0\n", "1.0.1\n", "1.0.2\n"), { op: "new" },
+    relView(10), relView(64.999), relCalls, relView(65), relCalls, relView(66, 1), relView(67, ""), relView(68, []), relCalls,
+  ]),
+  rel("the check takes the last non-blank line and ignores a failing or empty run", [
+    installed("1.0.0"), { op: "new" },
+    check("noise\n  1.0.5  \n\n"), relView(0), relState,
+    check([1, "1.0.9\n"]), relView(100), relState,
+    check("   \n"), relView(200), relState,
+    check("a\rb\u2028c\n"), relView(300), relState,
+  ]),
+  rel("update available but no install script: no change list", [installed("1.0.0"), check("1.1.0\n"), { op: "new" }, relView(), relCalls]),
+  rel("an install script without a GitHub repo line", [installed("1.0.0", { "current/scripts/install.sh": "repo=https://gitlab.example.test/a/b/releases\n repo=https://github.com/a/b/releases\nrepo=https://github.com/a b/c/releases\n" }), check("1.1.0\n"), { op: "new" }, relView(), relCalls]),
+  rel("the repo line can sit anywhere in the script", [installed("1.0.0", { "current/scripts/install.sh": "x\r\nrepo=https://github.com/o/r/releases/x\n" }), check("1.1.0.abcdef0\n"), commits(), { op: "new" }, relView(), relCalls]),
+  rel("GitHub failing leaves the change list unknown and asks again next time", [
+    installed("1.0.0", REPO_SCRIPT), check("1.1.0\n"), { op: "new" },
+    { op: "answer", key: "fetch", answers: [{ error: ["OSError", "offline"] }] }, relView(0),
+    { op: "answer", key: "fetch", answers: [{ error: ["ValueError", "bad json"] }] }, relView(1, true),
+    commits("One"), relView(2, true), relCalls,
+  ]),
+  rel("a malformed compare response", [
+    installed("1.0.0", REPO_SCRIPT), check("1.1.0\n"), { op: "new" },
+    { op: "answer", key: "fetch", answers: [{ body: [] }] }, relView(0),
+    { op: "answer", key: "fetch", answers: [{ body: { commits: 5 } }] }, relView(1),
+    { op: "answer", key: "fetch", answers: [{ body: { commits: [{}] } }] }, relView(2),
+    { op: "answer", key: "fetch", answers: [{ body: { commits: [{ commit: { message: 5 } }] } }] }, relView(3),
+    { op: "answer", key: "fetch", answers: [{ body: { other: 1 } }] }, relView(4), relCalls,
+  ]),
+  rel("change titles: first line only, merges dropped, newest first", [
+    installed("1.0.0", REPO_SCRIPT), check("2.0.0\n"),
+    commits("A\r\nbody", "Merge pull request #1", "merge lower", " Merge x", "", "B\n", "C\u2028D"), { op: "new" }, relView(),
+  ]),
+  rel("refs: a nightly's commit, else a v tag", [...["1.0.0", "0.4.0-nightly.2.bbbbbbb", "1.abcdef", "1.ABCDEF0", "1.0." + "a".repeat(41), "1.0." + "a".repeat(40), "1.abcdef0\n", "1.abcdef0\n\n", "abcdef0", ".abcdef0x"].map(version => ({ op: "ref", version }))]),
+  rel("an update that is running: the grace period, then the service's word", [
+    installed("1.0.0"), check("1.1.0\n"), linuxStart(null),
+    service("is-active nako-update.service", { code: 0, out: "activating\n" }, { code: 0, out: " active \n" }, { code: 0, out: "reloading" }, { code: 3, out: "failed\n" }),
+    { op: "new" }, relView(0), { op: "start", now: 0 }, relView(14.999), relCalls, relView(15), relView(16), relView(17), relCalls, relView(18), relState, relCalls,
+  ]),
+  rel("a failed job keeps its error until the next start clears it", [
+    installed("1.0.0"), check("1.1.0\n"), linuxStart(null), inactive, { op: "new" },
+    relView(0), { op: "start", now: 0 }, relView(100), relView(101), relState,
+    linuxStart("1.1.0"), { op: "start", now: 102 }, relView(200), relState,
+  ]),
+  rel("the job finishing on another version than the target", [
+    installed("1.0.0"), check("1.2.0\n"), linuxStart("1.1.0"), inactive, { op: "new" }, relView(0), { op: "start", now: 0 }, relView(100), relState,
+  ]),
+  rel("the release disappears while an update runs", [
+    installed("1.0.0"), check("1.1.0\n"), linuxStart(null), inactive, { op: "new" }, relView(0), { op: "start", now: 0 },
+    installed(null), relView(100), relState, { op: "start", now: 101 },
+  ]),
+  rel("a start the service refuses says why", [
+    installed("1.0.0"), check("1.1.0\n"), { op: "new" },
+    linuxStart(null, 1, "Unit nako-update.service not found.\n"), relView(0), { op: "start", now: 0 },
+    linuxStart(null, 5, "  "), { op: "start", now: 1 }, relState, relCalls,
+  ]),
+  rel("macOS: bootstrap then kickstart, the last exit decides, running means 'state = running'", [
+    installed("1.0.0"), check("1.1.0\n"), { op: "new", platform: "darwin" },
+    service("bootstrap", { code: 5, out: "already loaded" }), service("kickstart", { code: 0, out: "" }),
+    service("launchctl print", { code: 0, out: "state = running\n" }, { code: 1, out: "state = running" }, { code: 0, out: "state = waiting" }),
+    relView(0), { op: "start", now: 0 }, relView(20), relView(21), relCalls,
+  ]),
+  rel("macOS: a refused kickstart fails the start even when bootstrap worked", [
+    installed("1.0.0"), check("1.1.0\n"), { op: "new", platform: "darwin" },
+    service("bootstrap", { code: 0, out: "" }), service("kickstart", { code: 3, out: "no such job\n" }), relView(0), { op: "start", now: 0 },
+  ]),
+  rel("Windows: powershell check, schtasks run and a CSV status", [
+    installed("1.0.0"), { op: "new", platform: "win32" },
+    service("-Check", { code: 0, out: "1.1.0\r\n" }), service("/Run /TN nako-update", { code: 0, out: "SUCCESS" }),
+    service("/Query /TN nako-update", { code: 0, out: '"\\nako-update","N/A","Running"\r\n' }, { code: 1, out: "Ready" }),
+    relView(0), { op: "start", now: 0 }, relView(20), relView(21), relCalls,
+  ]),
+  rel("a root given as a relative path with dots", [installed("3.0.0"), check("3.0.0\n"), { op: "new", root: "$BASE/./x/.." }, relView(), relCalls]),
+];
+
+export const EVERY_CASE: Case[] = [...ALL_CASES, ...RELEASE_CASES];

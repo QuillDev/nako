@@ -28,13 +28,13 @@ function reply(text: string, readPath?: string): Response {
   return new Response(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
 }
 
-test("a Discord guest gets their own chat with only web search, no owner memory and no file uploads, while the owner keeps everything", async () => {
+test("a Discord guest gets their own chat with only web search, no owner-only instructions and no file uploads, while the owner keeps everything", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-discord-guest-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   ensureProfileDirs(root);
   writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\nDISCORD_OWNER_USERS=OWNER\n");
   writeFileSync(join(root, "config.yaml"), "model:\n  provider: anthropic\n  default: claude-sonnet-5-5\n");
-  writeFileSync(join(root, "memories", "USER.md"), "owner lives at 12 secret lane");
+  writeFileSync(join(root, "SOUL.md"), "You are Nako.\n\n<!-- owner only below -->\n\nowner lives at 12 secret lane");
   const secretFile = join(root, "private.txt");
   writeFileSync(secretFile, "the-private-bytes");
 

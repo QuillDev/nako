@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import YAML from "yaml";
@@ -53,13 +53,6 @@ export const AppConfigSchema = z
       .object({
         cwd: z.string().optional(),
         timeout: z.number().optional(),
-      })
-      .passthrough()
-      .optional(),
-    memory: z
-      .object({
-        user_profile_enabled: z.boolean().optional(),
-        user_char_limit: z.number().optional(),
       })
       .passthrough()
       .optional(),
@@ -181,6 +174,27 @@ export function ensureProfileDirs(profileHome: string): void {
     mkdirSync(sub ? join(profileHome, sub) : profileHome, { recursive: true, mode: 0o700 });
   }
   if (isNew) writeFileSync(join(profileHome, "SOUL.md"), DEFAULT_SOUL, { mode: 0o600 });
+}
+
+/** Everything in SOUL.md after this line is for the owner's chats; a guest's chat stops reading here. */
+export const OWNER_ONLY_MARK = "<!-- owner only below -->";
+
+/** Profiles used to keep standing rules in memory files the agent could rewrite; their entries join SOUL.md once. */
+export function foldMemoryIntoSoul(profileHome: string): void {
+  const entries: string[] = [];
+  const files = ["USER.md", "MEMORY.md"].map((name) => join(profileHome, "memories", name)).filter((path) => existsSync(path));
+  for (const path of files) {
+    for (const entry of readFileSync(path, "utf8").trim().split(/\n§\n/).map((e) => e.trim()).filter(Boolean)) {
+      if (!entries.includes(entry)) entries.push(entry);
+    }
+  }
+  if (entries.length) {
+    const soulPath = join(profileHome, "SOUL.md");
+    const soul = existsSync(soulPath) ? readFileSync(soulPath, "utf8").trimEnd() : "";
+    const head = soul.includes(OWNER_ONLY_MARK) ? soul : `${soul}\n\n${OWNER_ONLY_MARK}\n\n## Standing rules`;
+    writeFileSync(soulPath, `${head}\n\n${entries.map((e) => `- ${e}`).join("\n")}\n`, { mode: 0o600 });
+  }
+  for (const path of files) renameSync(path, `${path}.folded`);
 }
 
 export function parseEnvFile(content: string): Record<string, string> {

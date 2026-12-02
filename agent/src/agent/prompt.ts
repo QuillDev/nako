@@ -1,25 +1,15 @@
-/** Builds the system prompt: the profile instructions, memory, skills index and platform instructions for a new conversation. */
+/** Builds the system prompt: the profile instructions, skills index and platform instructions for a new conversation. */
 import { loadSoulPrompt } from "../config/index.ts";
-import type { MemoryStore } from "../memory/store.ts";
 import type { SkillsStore } from "../skills/store.ts";
 
 export type BuildSystemPromptOptions = {
   profileHome: string;
-  memory?: MemoryStore;
   skills?: SkillsStore;
   /** Defaults to SOUL.md in the profile home. */
   soul?: string;
-  userProfileEnabled?: boolean;
   /** Appended verbatim after everything else (platform hints, caller additions). */
   extra?: string;
 };
-
-const RULE = "═".repeat(46);
-
-function memoryBlock(title: string, rendered: { text: string; chars: number; limit: number }): string {
-  const pct = rendered.limit > 0 ? Math.round((rendered.chars / rendered.limit) * 100) : 0;
-  return [RULE, `${title} [${pct}% — ${rendered.chars.toLocaleString("en-US")}/${rendered.limit.toLocaleString("en-US")} chars]`, RULE, rendered.text].join("\n");
-}
 
 function skillsIndex(skills: SkillsStore): string {
   const list = skills.list();
@@ -48,10 +38,6 @@ export function buildSystemPrompt(opts: BuildSystemPromptOptions): string {
   const soul = opts.soul ?? loadSoulPrompt(opts.profileHome);
   if (soul) sections.push(soul);
 
-  if (opts.memory && opts.userProfileEnabled !== false) {
-    const rendered = opts.memory.render();
-    if (rendered.text) sections.push(memoryBlock("USER PROFILE (who the user is and their standing rules)", rendered));
-  }
   if (opts.skills) {
     const index = skillsIndex(opts.skills);
     if (index) sections.push(index);

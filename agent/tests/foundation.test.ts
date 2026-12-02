@@ -1,12 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildSystemPrompt } from "../src/agent/prompt.ts";
 import { ensureProfileDirs, getProfileHome, listProfiles, parseEnvFile } from "../src/config/index.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { SessionStore } from "../src/db/sessions.ts";
-import { MemoryStore } from "../src/memory/store.ts";
 import { SkillsStore } from "../src/skills/store.ts";
 import { Fernet, generateFernetKey } from "../src/vault/fernet.ts";
 import { SecretsVault } from "../src/vault/vault.ts";
@@ -170,41 +168,7 @@ describe("Fernet + SecretsVault", () => {
   });
 });
 
-describe("MemoryStore & SkillsStore & Profiles", () => {
-  test("a profile's old notes file joins its profile once, without repeating entries", () => {
-    const home = makeTempDir("nako-mem-");
-    mkdirSync(join(home, "memories"), { recursive: true });
-    writeFileSync(join(home, "memories", "USER.md"), "No em dashes\n§\nAsk before prod\n");
-    writeFileSync(join(home, "memories", "MEMORY.md"), "Host clock is UTC\n§\nAsk before prod\n");
-    expect(new MemoryStore(home).readEntries()).toEqual(["No em dashes", "Ask before prod", "Host clock is UTC"]);
-    expect(existsSync(join(home, "memories", "MEMORY.md"))).toBe(false);
-    expect(readFileSync(join(home, "memories", "MEMORY.md.folded"), "utf8")).toBe("Host clock is UTC\n§\nAsk before prod\n");
-    // Opening the profile again changes nothing.
-    expect(new MemoryStore(home).readEntries()).toEqual(["No em dashes", "Ask before prod", "Host clock is UTC"]);
-    expect(buildSystemPrompt({ profileHome: home, soul: "You are Nako.", memory: new MemoryStore(home) })).toBe(
-      ["You are Nako.", "", "═".repeat(46), "USER PROFILE (who the user is and their standing rules) [2% — 50/2,200 chars]", "═".repeat(46), "No em dashes\n§\nAsk before prod\n§\nHost clock is UTC"].join("\n"),
-    );
-  });
-
-  test("applies atomic memory batches and enforces char budget", () => {
-    const home = makeTempDir("nako-mem-");
-    const mem = new MemoryStore(home, 60);
-    mem.apply([
-      { action: "add", content: "First fact" },
-      { action: "add", content: "Second fact" },
-    ]);
-    expect(mem.readEntries()).toEqual(["First fact", "Second fact"]);
-
-    mem.apply([
-      { action: "patch", old_text: "First", content: "Updated" },
-      { action: "remove", old_text: "Second fact" },
-    ]);
-    expect(mem.readEntries()).toEqual(["Updated fact"]);
-
-    expect(() => mem.apply([{ action: "add", content: "x".repeat(80) }])).toThrow();
-    expect(mem.readEntries()).toEqual(["Updated fact"]);
-  });
-
+describe("SkillsStore & Profiles", () => {
   test("discovers, views, and patches skills", () => {
     const home = makeTempDir("nako-skills-");
     const skills = new SkillsStore(home);

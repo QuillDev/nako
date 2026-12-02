@@ -2,11 +2,10 @@ import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "
 import { basename, dirname, join } from "node:path";
 import YAML from "yaml";
 import { z } from "zod";
-import { type AppConfig, type McpServerConfig, loadProfileConfig, loadProfileEnv, slackSettings } from "../config/index.ts";
+import { type AppConfig, type McpServerConfig, foldMemoryIntoSoul, loadProfileConfig, loadProfileEnv, OWNER_ONLY_MARK, slackSettings } from "../config/index.ts";
 import { McpManager, type McpServerStatus } from "../mcp/manager.ts";
 import { McpTokenStore } from "../mcp/oauth.ts";
 import { type McpSignInSnapshot, McpSignIns } from "../mcp/signin.ts";
-import { MemoryStore } from "../memory/store.ts";
 import { accountSettings, claudeInfo } from "../providers/accounts.ts";
 import { ProviderSignIns } from "../providers/signin.ts";
 import { ClaudeResets, claudeResetLogin } from "../providers/claude-resets.ts";
@@ -137,7 +136,6 @@ type ProfileContext = {
   auth: AuthLoader;
   registry: ProviderRegistry;
   claudeResets: ClaudeResets;
-  memory: MemoryStore;
   skills: SkillsStore;
   tools: BuiltinTools;
   mcp: McpManager;
@@ -175,7 +173,6 @@ const TOOLSET_BY_TOOL: Record<string, string> = {
   execute_code: "code_execution",
   image_generate: "image_gen",
   cronjob_manage: "cronjob",
-  memory: "memory",
   skills_list: "skills",
   skill_view: "skills",
   skill_manage: "skills",
@@ -393,7 +390,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       baseUrls: this.#options.baseUrls,
     });
     registry.claude.warmer.onEdge = (sessionId) => void this.#runtime.whenIdle(sessionId, () => this.#compactAtCacheEdge(profile, sessionId));
-    const memory = new MemoryStore(profileHome, config.memory?.user_char_limit);
+    foldMemoryIntoSoul(profileHome);
     const skills = new SkillsStore(profileHome);
     const vault = this.#runtime.vault(profile);
 
@@ -401,7 +398,6 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       profileHome,
       config,
       env,
-      memory,
       skills,
       sessions: this.#runtime.store,
       vault,
@@ -441,7 +437,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       fetch: this.#options.fetch,
     });
 
-    ctx = { profile, profileHome, config, env, auth, registry, claudeResets: new ClaudeResets(this.#options.fetch ?? fetch), memory, skills, tools, mcp, modelsCache: null };
+    ctx = { profile, profileHome, config, env, auth, registry, claudeResets: new ClaudeResets(this.#options.fetch ?? fetch), skills, tools, mcp, modelsCache: null };
     this.#contexts.set(profile, ctx);
 
     if ((this.#options.connectMcp ?? true) && Object.keys(config.mcp_servers ?? {}).length > 0) {
@@ -554,7 +550,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     return null;
   }
 
-  /** A Discord chat a guest opened; it gets no tools, memory or skills. */
+  /** A Discord chat a guest opened; it gets no tools, skills or owner-only instructions. */
   #guest(request: TurnRequest, ctx: ProfileContext): boolean {
     return request.session.source === "discord" && discordGuest(request.session.user_id, discordOwners(ctx.env));
   }
@@ -584,10 +580,8 @@ class WiredAgentFacade implements AgentRuntimeFacade {
             : undefined;
     return this.#runtime.store.sessionPrompt(request.session.id, request.profile, () => buildSystemPrompt({
       profileHome: request.profileHome,
-      soul: request.systemPrompt,
-      memory: guest ? undefined : ctx.memory,
+      soul: guest ? request.systemPrompt.split(OWNER_ONLY_MARK)[0]!.trimEnd() : request.systemPrompt,
       skills: guest ? undefined : ctx.skills,
-      userProfileEnabled: ctx.config.memory?.user_profile_enabled,
       extra,
     }));
   }

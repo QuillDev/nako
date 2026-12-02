@@ -52,6 +52,11 @@ export function miscRoutes(store: Store, origin: Origin, hub: MiscHub, services:
     if (current === null) throw httpError(404, "model-controls is not enabled");
     return json(fields(current).set("providers", providers));
   };
+  const judge = async () => {
+    const [current, providers] = await Promise.all([hub.backend("slack_judge"), hub.models()]);
+    if (current === null) throw httpError(404, "The Slack judge isn't available here");
+    return json(fields(current).set("provider", "").set("model", "").set("providers", providers));
+  };
   const signoff = async () => {
     const [current, providers] = await Promise.all([hub.backend("sign_off_model"), hub.signOffModels()]);
     const view = new Map<string, unknown>([["on", hub.signOffOn]]);
@@ -65,6 +70,11 @@ export function miscRoutes(store: Store, origin: Origin, hub: MiscHub, services:
       await model(); // Even a malformed write first reads both the current model and its catalog.
       await hub.backend("set_model_options", await readJson(request, true));
       return model();
+    }),
+    "GET /api/slack-judge": auth(judge),
+    "POST /api/slack-judge": auth(async (request) => {
+      await hub.backend("set_slack_judge", await readJson(request, true));
+      return judge();
     }),
     "GET /api/signoff": auth(signoff),
     "POST /api/signoff": auth(async (request) => {

@@ -53,8 +53,10 @@ export function PresetIcon({ icon }: { icon?: string }) {
   return icon ? <span aria-hidden="true" className="grid size-5 shrink-0 place-items-center overflow-hidden text-sm leading-none">{icon}</span> : null
 }
 
-export function ModelPicker({ value, onPick, label = "Model", disabled = false, session = false, canSavePreset = true, chips = false, named = session }: {
+export function ModelPicker({ value, onPick, label = "Model", disabled = false, session = false, canSavePreset = true, chips = false, named = session, resettable = session, unset = "automatic" }: {
   value: ModelChoice; onPick: (pick: Pick) => Promise<unknown>; label?: string; disabled?: boolean; session?: boolean; canSavePreset?: boolean; named?: boolean;
+  // Offers "use default", which sends `{ reset: true }`; `unset` names what is used with nothing picked.
+  resettable?: boolean; unset?: string;
   // Effort and speed as their own buttons beside the model; the composer hides the ones that don't fit.
   chips?: boolean;
 }) {
@@ -133,11 +135,11 @@ export function ModelPicker({ value, onPick, label = "Model", disabled = false, 
   return <><Popover.Root open={open} onOpenChange={show}>
     <Popover.Trigger asChild><Button aria-label={label} disabled={disabled} className="max-w-48 justify-between gap-2 font-normal" size="sm" variant={session ? "ghost" : "outline"}>
       {presetsOnly && <PresetIcon icon={activePreset?.icon} />}
-      <span className="truncate">{activePreset?.name || value.model || "automatic"}</span><ChevronDownIcon className="size-3 shrink-0 text-muted-foreground" />
+      <span className="truncate">{activePreset?.name || value.model || unset}</span><ChevronDownIcon className="size-3 shrink-0 text-muted-foreground" />
     </Button></Popover.Trigger>
     <DropdownContent align={session ? "start" : "end"} side={session ? "top" : "bottom"} className="w-80" aria-label={label}>
       <div className="flex items-center justify-between px-3 pt-3 text-xs text-muted-foreground"><span>{label}</span>
-        {session && <button disabled={saving || !value.overridden} className="disabled:opacity-40 hover:text-foreground" onClick={() => void save({ reset: true })}>use default</button>}
+        {resettable && <button disabled={saving || !value.overridden} className="disabled:opacity-40 hover:text-foreground" onClick={() => void save({ reset: true })}>use default</button>}
       </div>
       {presetsOnly ? <>
         <Command label="Model presets" loop>

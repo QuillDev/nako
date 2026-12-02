@@ -12,9 +12,9 @@ import { ClaudeResets, claudeResetLogin } from "../providers/claude-resets.ts";
 import { agyUsage, codexResetAccount, codexUsage, elevenLabsUsage, openRouterUsage, redeemCodexReset } from "../providers/usage.ts";
 import { AuthLoader } from "../providers/auth.ts";
 import type { FetchLike } from "../providers/http.ts";
-import { canonicalProviderId, contextWindowFor, type ModelRoute, PROVIDERS, ProviderRegistry } from "../providers/registry.ts";
+import { canonicalProviderId, contextWindowFor, type ModelRoute, PROVIDERS, ProviderRegistry, streamWithFallback } from "../providers/registry.ts";
 import type { AgentToolHost, ToolCall, ToolContext, ToolSchemaSpec } from "../providers/types.ts";
-import type { AgentRuntimeFacade, CommandInfo, NakoRuntime, TurnCallbacks, TurnOutput, TurnRequest } from "../runtime.ts";
+import type { AgentRuntimeFacade, CommandInfo, NakoRuntime, SlackJudgeInput, SlackVerdict, TurnCallbacks, TurnOutput, TurnRequest } from "../runtime.ts";
 import { SkillsStore } from "../skills/store.ts";
 import type { CronJob } from "../tools/cron.ts";
 import { makePortalCaller, type PortalApiCall } from "../tools/groups.ts";
@@ -30,6 +30,15 @@ import { span } from "../trace.ts";
 
 /** A chat compacts at its cache edge once its context is at least this share of the compaction threshold. */
 const CACHE_EDGE_CONTEXT_SHARE = 0.5;
+
+const SLACK_JUDGE_TIMEOUT_MS = 20_000;
+const SLACK_JUDGE_PROMPT = [
+  "You are the judge who decides whether Nako, an AI assistant in a Slack workspace, should respond to or take action on a message.",
+  "The message didn't tag Nako; it reached Nako because it was posted in a channel Nako watches or in a thread Nako is part of.",
+  "You see the instructions Nako follows in this channel, the recent messages, and the new message. Answer RESPOND when the message asks Nako something, follows up on Nako's work or reply, needs an action Nako owns, or the channel instructions say Nako should speak up. Answer SKIP for acknowledgments, people talking to each other, and anything Nako would only echo.",
+  "When unsure, answer RESPOND: Nako can still stay silent after reading it.",
+  "Reply with RESPOND or SKIP alone on the first line, then one short line giving the reason.",
+].join("\n");
 
 const BUILTIN_COMMANDS: CommandInfo[] = [
   { name: "stop", description: "Stop the running turn", skill: false },
@@ -632,7 +641,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   /** The turn's model: the request's, else the chat's, else the one `slack.channel_models` pins for its channel. */
-  #turnModel(request: TurnRequest, ctx: ProfileContext) {
+  #turnModel(request: Pick<TurnRequest, "session" | "provider" | "model">, ctx: ProfileContext) {
     const { session } = request;
     const pinned = session.source === "slack" && !session.model && !session.provider
       ? slackSettings(ctx.config).channelModels[(session.chat_id ?? "").split(":")[0]!]
@@ -645,7 +654,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     };
   }
 
-  async #resolveEffort(request: TurnRequest, ctx: ProfileContext, channelEffort?: string): Promise<string | undefined> {
+  async #resolveEffort(request: Pick<TurnRequest, "session" | "reasoningEffort">, ctx: ProfileContext, channelEffort?: string): Promise<string | undefined> {
     if (request.reasoningEffort) return request.reasoningEffort;
     const saved = await this.#runtime.store.getKv(`session_effort:${request.session.id}`);
     if (saved) return saved;
@@ -1116,6 +1125,67 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       this.#runtime.emit("mcp_changed");
     }
     return outcome;
+  }
+
+  async judgeSlack(profile: string, input: SlackJudgeInput): Promise<SlackVerdict | null> {
+    const ctx = this.#getContext(profile);
+    const slack = slackSettings(ctx.config);
+    const pick = await this.#judgePick(profile, ctx, input.sessionId);
+    const routes = this.#resolveRoutes(ctx, pick.provider, pick.model);
+    if (routes.length === 0) return null;
+    const rules = [slack.append, slack.channelPrompts[input.channel]].filter(Boolean).join("\n\n");
+    const prompt = [
+      `[Channel instructions Nako follows here]\n${rules || "(none)"}`,
+      `[Recent messages, oldest first]\n${input.recent || "(none)"}`,
+      `[New message]\n${input.message}`,
+    ].join("\n\n");
+    let text = "";
+    try {
+      for await (const { route, event } of streamWithFallback(routes, {
+        sessionId: input.sessionId,
+        source: "slack",
+        systemPrompt: SLACK_JUDGE_PROMPT,
+        messages: [{ role: "user", content: prompt }],
+        maxTokens: 200,
+        reasoningEffort: pick.effort || undefined,
+        signal: AbortSignal.timeout(SLACK_JUDGE_TIMEOUT_MS),
+      })) {
+        if (event.type === "text-delta") text += event.text;
+        else if (event.type === "usage") await this.#runtime.store.recordUsage({ sessionId: input.sessionId, model: route.model, provider: route.provider, ...event.usage, cacheable: false });
+      }
+    } catch (error) {
+      console.error("slack judge: couldn't decide", error);
+      return null;
+    }
+    const [first = "", ...rest] = text.trim().split("\n");
+    const verdict = first.trim().toUpperCase();
+    if (verdict !== "RESPOND" && verdict !== "SKIP") return null;
+    return { respond: verdict === "RESPOND", reason: rest.join(" ").trim() };
+  }
+
+  /** The judge's model: the preset picked in Settings, else whatever the chat itself runs on. */
+  async #judgePick(profile: string, ctx: ProfileContext, sessionId: string): Promise<{ provider?: string; model?: string; effort?: string }> {
+    const { presetId } = await this.slackJudge(profile);
+    if (presetId) {
+      const preset = (await this.#presets(profile)).find(p => p.id === presetId);
+      if (preset) return preset.pick;
+      console.error(`slack judge: preset ${presetId} is gone; using the chat's model`);
+    }
+    const session = await this.#runtime.store.getSession(sessionId);
+    if (!session) return {};
+    const pick = this.#turnModel({ session }, ctx);
+    return { provider: pick.provider, model: pick.model, effort: await this.#resolveEffort({ session }, ctx, pick.effort) };
+  }
+
+  async slackJudge(profile: string): Promise<{ presetId?: string }> {
+    return { presetId: await this.#runtime.store.getKv(`slack_judge_preset:${profile}`) || undefined };
+  }
+
+  async setSlackJudge(profile: string, body: unknown): Promise<void> {
+    const parsed = ModelBodySchema.parse(body ?? {});
+    if (!parsed.reset && !parsed.presetId) throw new Error("Pick a preset for the judge");
+    if (parsed.presetId && !(await this.#presets(profile)).some(p => p.id === parsed.presetId)) throw new Error("No preset with that ID");
+    await this.#runtime.store.setKv(`slack_judge_preset:${profile}`, parsed.reset ? "" : parsed.presetId!);
   }
 
   commands(profile: string): Promise<CommandInfo[]> {

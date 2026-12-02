@@ -38,12 +38,25 @@ async function slackWorld(extra: string, slackExtra = "") {
     extra,
   ].join("\n"));
   const calls: ModelCall[] = [];
+  const judged: string[] = [];
+  const judgePrompts: string[] = [];
+  const judgeModels: string[] = [];
   const fetch: FetchLike = async (_url, init) => {
     const body = JSON.parse(String(init?.body));
     const last = JSON.stringify(body.input.at(-1));
     const said = JSON.parse(last).content?.[0]?.text ?? last;
-    calls.push({ instructions: body.instructions, said, history: JSON.stringify(body.input), model: body.model, effort: body.reasoning?.effort, tier: body.service_tier });
-    const reply = said.includes("lunch") ? "NO_REPLY" : `heard ${calls.length}`;
+    let reply: string;
+    if (String(body.instructions).startsWith("You are the judge")) {
+      if (said.includes("JUDGE-DOWN")) return new Response(JSON.stringify({ error: { message: "bad request" } }), { status: 400 });
+      // The judge skips lunch talk and lets everything else through.
+      judged.push(said.split("\n").at(-1)!);
+      judgePrompts.push(said);
+      judgeModels.push(body.model);
+      reply = said.includes("lunch") ? "SKIP\nnot for nako" : "RESPOND\na question";
+    } else {
+      calls.push({ instructions: body.instructions, said, history: JSON.stringify(body.input), model: body.model, effort: body.reasoning?.effort, tier: body.service_tier });
+      reply = said.includes("NO_REPLY-BAIT") ? "NO_REPLY" : `heard ${calls.length}`;
+    }
     return new Response([
       `data: ${JSON.stringify({ type: "response.output_text.delta", delta: reply })}`,
       'data: {"type":"response.completed","response":{"usage":{"input_tokens":5,"output_tokens":1}}}',
@@ -52,8 +65,10 @@ async function slackWorld(extra: string, slackExtra = "") {
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch, portalApiCall: async () => [
     { id: "work", name: "Daily work", instructions: "CHECK-RESULT", pick: { provider: "openai", model: "gpt-5.4", effort: "", speed: "" } },
+    { id: "quick", name: "Quick judge", pick: { provider: "openai", model: "gpt-5.4-mini", effort: "low", speed: "" } },
   ] });
   const posts: Array<{ channel: string; text: string; thread_ts?: string }> = [];
+  const eyes: string[] = [];
   let sockets: ServerWebSocket<undefined>[] = [];
   const server = Bun.serve<undefined>({ port: 0, hostname: "127.0.0.1",
     async fetch(req, local) {
@@ -66,6 +81,8 @@ async function slackWorld(extra: string, slackExtra = "") {
         return Response.json(user === "UQUILL" ? { ok: true, user: { id: user, name: "quill", profile: { display_name: "Quill" } } } : { ok: false, error: "user_not_found" });
       }
       if (url.pathname === "/chat.postMessage") { posts.push(await req.json()); return Response.json({ ok: true, ts: `900.${posts.length}` }); }
+      if (url.pathname === "/reactions.add") { eyes.push((await req.json()).timestamp); return Response.json({ ok: true }); }
+      if (url.pathname === "/conversations.history") return Response.json({ ok: true, messages: [{ ts: "1.0", user: "UQUILL", text: "EARLIER-CHATTER" }] });
       return Response.json({ ok: false });
     }, websocket: { open(ws) { sockets = [...sockets, ws]; ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
   });
@@ -76,7 +93,7 @@ async function slackWorld(extra: string, slackExtra = "") {
   await slack.start(); await until(() => sockets.length === 1);
   let n = 0;
   return {
-    calls, posts,
+    calls, posts, judged, eyes, judgePrompts, judgeModels, runtime,
     send(event: SlackEvent) {
       n += 1;
       sockets.at(-1)!.send(JSON.stringify({ type: "events_api", envelope_id: `e${n}`, payload: { event: {
@@ -87,7 +104,7 @@ async function slackWorld(extra: string, slackExtra = "") {
   };
 }
 
-test("a free-response channel hears untagged chatter, knows who spoke, and answers top-level or stays silent", async () => {
+test("in a free-response channel the judge picks which untagged messages get a turn and eyes; skipped ones stay in the chat's history", async () => {
   const world = await slackWorld("");
   try {
     world.send({ user: "UQUILL", channel: "CFREE", text: "is the deploy green?" });
@@ -98,17 +115,37 @@ test("a free-response channel hears untagged chatter, knows who spoke, and answe
     expect(world.calls[0]!.instructions).toContain("FREE-CHANNEL-RULES");
     expect(world.calls[0]!.instructions).toContain("GLOBAL-SLACK-RULES");
     expect(world.calls[0]!.instructions).not.toContain("WORK-CHANNEL-RULES");
+    // The judge read the channel's rules and what was said before.
+    expect(world.judgePrompts[0]).toContain("FREE-CHANNEL-RULES");
+    expect(world.judgePrompts[0]).toContain("EARLIER-CHATTER");
 
     world.send({ user: "UQUILL", channel: "CFREE", text: "anyone want lunch" });
-    await until(() => world.calls.length === 2);
+    await until(() => world.judged.length === 2);
     // A reply under the bot's top-level post stays in its thread and continues the channel's chat.
     world.send({ user: "UQUILL", channel: "CFREE", text: "and staging?", thread_ts: "900.1", parent_user_id: "UBOT" });
     await until(() => world.posts.length === 2);
     expect(world.posts).toEqual([
       { channel: "CFREE", text: "heard 1" },
-      { channel: "CFREE", thread_ts: "900.1", text: "heard 3" },
+      { channel: "CFREE", thread_ts: "900.1", text: "heard 2" },
     ]);
-    expect(world.calls[2]!.history).toContain("is the deploy green?");
+    expect(world.calls).toHaveLength(2);
+    expect(world.calls[1]!.history).toContain("is the deploy green?");
+    expect(world.calls[1]!.history).toContain("anyone want lunch");
+    expect(world.eyes).toEqual(["100.1", "100.3"]);
+  } finally { await world.stop(); }
+});
+
+test("a tag skips the judge and gets eyes, and a judge that can't answer lets the message through", async () => {
+  const world = await slackWorld("");
+  try {
+    world.send({ user: "UQUILL", channel: "CFREE", text: "<@UBOT> lunch plans?" });
+    await until(() => world.posts.length === 1);
+    expect(world.judged).toEqual([]);
+    expect(world.eyes).toEqual(["100.1"]);
+
+    world.send({ user: "UQUILL", channel: "CFREE", text: "JUDGE-DOWN is staging up?" });
+    await until(() => world.posts.length === 2);
+    expect(world.eyes).toEqual(["100.1", "100.2"]);
   } finally { await world.stop(); }
 });
 
@@ -137,8 +174,9 @@ test("other bots are heard unless allow_bots is off, and the bot's own messages 
       world.send({ bot_id: "BOTHER", subtype: "bot_message", channel: "CFREE", text: "alert: deploy failed" });
       world.send({ user: "UOTHERBOT", bot_id: "BOTHER2", channel: "CFREE", text: "<@UBOT> can you look?" });
       await Bun.sleep(300);
-      expect([setting, world.calls.map(c => c.said.split("\n").at(-1))]).toEqual([setting, heard ? ["alert: deploy failed", "can you look?"] : []]);
-      if (heard) expect(world.calls[1]!.said).toContain("from <@UOTHERBOT>");
+      // The untagged alert waits on the judge, so the tagged message can reach the agent first.
+      expect([setting, world.calls.map(c => c.said.split("\n").at(-1)).toSorted()]).toEqual([setting, heard ? ["alert: deploy failed", "can you look?"] : []]);
+      if (heard) expect(world.calls.find(c => c.said.endsWith("can you look?"))!.said).toContain("from <@UOTHERBOT>");
     } finally { await world.stop(); }
   }
 });
@@ -161,4 +199,23 @@ test("a channel with a pinned model runs its chats on that model, effort and spe
     expect(world.calls[2]).toMatchObject({ model: "gpt-5.4", effort: undefined, tier: undefined });
     expect(world.calls[2]!.instructions).toContain("CHECK-RESULT");
   } finally { await world.stop(); }
+});
+
+test("the judge runs on the chat's own model unless a judge preset is picked", async () => {
+  const unset = await slackWorld("", "  channel_models: { CFREE: { provider: openai, model: gpt-6.2-astra } }");
+  try {
+    unset.send({ user: "UQUILL", channel: "CFREE", text: "is the deploy green?" });
+    await until(() => unset.posts.length === 1);
+    expect(unset.judgeModels).toEqual(["gpt-6.2-astra"]);
+  } finally { await unset.stop(); }
+
+  const set = await slackWorld("", "  channel_models: { CFREE: { provider: openai, model: gpt-6.2-astra } }");
+  try {
+    await set.runtime.facade.setSlackJudge!("default", { presetId: "quick" });
+    expect(await set.runtime.facade.slackJudge!("default")).toEqual({ presetId: "quick" });
+    set.send({ user: "UQUILL", channel: "CFREE", text: "is the deploy green?" });
+    await until(() => set.posts.length === 1);
+    expect(set.judgeModels).toEqual(["gpt-5.4-mini"]);
+    expect(set.calls[0]!.model).toBe("gpt-6.2-astra");
+  } finally { await set.stop(); }
 });

@@ -47,6 +47,8 @@ const HELP = `nako-bun: the Nako Bun runtime
   trace report [--days <n>] [--source <s>] [--session <id>]   where turn time goes, why tools fail, time per task
   trace calls [--days <n>] [--tool <name>] [--min-ms <n>] [--failed] [--waiting] [--group] [--json] [--limit <n>]   tool calls with what they ran
   secret list | set <name> [--note <text>] | get <name> | remove <name> | run <name> -- <command...>   [--profile <name>]
+  slack post <channel>[:<thread_ts>] [--file <path>]... [--blocks <json file>] < message   post markdown through the Slack connector; prints the ts
+  slack edit <channel> <ts> [--blocks <json file>] < message | delete <channel> <ts> | download <file id or url> [--dir <dir>]   [--profile <name>]
   profile list | create <name>
   status
   auth
@@ -131,8 +133,8 @@ function forceStop(runtime: NakoRuntime): void {
 }
 
 /** Sends a message to a platform's chat, as the send_message tool asks. */
-function messageSender(deliverers: Record<string, Deliverer>, portalLink: () => PortalLink | null) {
-  return async (args: { target: string; message: string; platform?: string; chatId?: string }) => {
+function messageSender(deliverers: Record<string, Deliverer>, portalLink: () => PortalLink | null, slackLink: () => SlackTransport | null) {
+  return async (args: { target: string; message: string; blocks?: Array<Record<string, unknown>>; platform?: string; chatId?: string }) => {
     const raw = args.target.trim();
     const resolved = raw === "origin" && args.platform ? `${args.platform}${args.chatId ? `:${args.chatId}` : ""}` : raw;
     const colon = resolved.indexOf(":");
@@ -149,6 +151,12 @@ function messageSender(deliverers: Record<string, Deliverer>, portalLink: () => 
     const threadColon = platform === "slack" && rest ? rest.indexOf(":") : -1;
     const chatId = threadColon > 0 && rest ? rest.slice(0, threadColon) : rest;
     const threadId = threadColon > 0 && rest ? rest.slice(threadColon + 1) : null;
+    const slack = platform === "slack" ? slackLink() : null;
+    if (slack) {
+      // Straight to the connector, so the caller gets the ts values it needs to edit the message later.
+      const ts = await slack.send(chatId, args.message, threadId, args.blocks);
+      return { ok: true, platform, chat_id: chatId, ts };
+    }
     await deliver({ platform, chatId, threadId }, args.message, {
       id: "send_message",
       schedule: { kind: "once", run_at: new Date().toISOString() },
@@ -257,7 +265,7 @@ async function serve(argv: string[]): Promise<void> {
   const directory = resolve(import.meta.dir, "..");
   const build = readBuildInfo();
 
-  const sendMessage = messageSender(deliverers, () => portal);
+  const sendMessage = messageSender(deliverers, () => portal, () => slack);
 
   const makeScheduler = (prof: string): CronScheduler => {
     const home = runtime.profileHome(prof);
@@ -295,6 +303,7 @@ async function serve(argv: string[]): Promise<void> {
     connectMcp: !values["no-mcp"],
     portalDir,
     onSendMessage: sendMessage,
+    slackActions: () => slack,
     runCronJob: (job, ctx) => (schedulers.get(ctx.profileName) ?? makeScheduler(ctx.profileName)).runJob(job as unknown as SchedulerCronJob),
     // The chat hears about it as a message: it joins a running turn, or starts one. A chat with nowhere to reply (a cron run) is skipped.
     onProcessExit: (exit) => {
@@ -642,6 +651,48 @@ async function traceCommand(argv: string[]): Promise<void> {
   });
 }
 
+/** What a script piped in, minus its last newline; nothing at a terminal. */
+async function pipedText(): Promise<string> {
+  return (process.stdin.isTTY ? "" : await new Response(Bun.stdin.stream()).text()).replace(/\r?\n$/, "");
+}
+
+/** Posts, edits, deletes or downloads in Slack through the same connector the gateway uses, for scripts. */
+async function slackCommand(argv: string[]): Promise<void> {
+  const [sub, ...rest] = argv;
+  const { values, positionals } = parseArgs({
+    args: rest,
+    allowPositionals: true,
+    options: { profile: { type: "string" }, file: { type: "string", multiple: true }, blocks: { type: "string" }, dir: { type: "string" } },
+  });
+  const home = getProfileHome(validateProfileName(values.profile ?? "default"), getRootHome());
+  const env: Record<string, string | undefined> = { ...loadProfileEnv(home), ...process.env };
+  if (!env.SLACK_BOT_TOKEN) fail("SLACK_BOT_TOKEN isn't set for this profile");
+  const blocks = values.blocks ? z.array(z.record(z.string(), z.unknown())).parse(JSON.parse(readFileSync(values.blocks, "utf8"))) : undefined;
+  await withRuntime(values.profile, async (runtime) => {
+    const slack = new SlackTransport(runtime, { botToken: env.SLACK_BOT_TOKEN!, appToken: env.SLACK_APP_TOKEN ?? "", homeChannel: env.SLACK_HOME_CHANNEL ?? null });
+    const [target, ts] = positionals;
+    if (sub === "post") {
+      if (!target) fail("slack post <channel>[:<thread_ts>] [--file <path>]... [--blocks <json>] < message");
+      const message = [await pipedText(), ...(values.file ?? []).map((p) => `MEDIA:${resolve(p)}`)].filter(Boolean).join("\n");
+      if (!message.trim() && !blocks?.length) fail("Nothing to post: pipe the message on stdin");
+      console.log(JSON.stringify({ ok: true, ts: await slack.send(target, message, null, blocks) }));
+    } else if (sub === "edit") {
+      if (!target || !ts) fail("slack edit <channel> <ts> [--blocks <json>] < message");
+      await slack.update(target, ts, await pipedText(), blocks);
+      console.log(JSON.stringify({ ok: true, ts }));
+    } else if (sub === "delete") {
+      if (!target || !ts) fail("slack delete <channel> <ts>");
+      await slack.remove(target, ts);
+      console.log(JSON.stringify({ ok: true, ts }));
+    } else if (sub === "download") {
+      if (!target) fail("slack download <file id or url> [--dir <dir>]");
+      console.log(JSON.stringify({ ok: true, path: await slack.downloadFile(target, resolve(values.dir ?? ".")) }));
+    } else {
+      fail(`Unknown slack command "${sub ?? ""}"`);
+    }
+  });
+}
+
 async function secretCommand(argv: string[]): Promise<void> {
   const split = argv.indexOf("--");
   const head = split === -1 ? argv : argv.slice(0, split);
@@ -840,6 +891,9 @@ export async function main(argv: string[]): Promise<number | null> {
         return 0;
       case "secret":
         await secretCommand(rest);
+        return 0;
+      case "slack":
+        await slackCommand(rest);
         return 0;
       case "profile":
         profileCommand(rest);

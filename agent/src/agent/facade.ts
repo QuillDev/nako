@@ -19,7 +19,7 @@ import { SkillsStore } from "../skills/store.ts";
 import type { CronJob } from "../tools/cron.ts";
 import type { PortalApiCall } from "../tools/groups.ts";
 import { type BuiltinToolDeps, type BuiltinTools, createBuiltinTools, ToolRegistry } from "../tools/index.ts";
-import type { SendMessageFn } from "../tools/messaging.ts";
+import type { SendMessageFn, SlackActions } from "../tools/messaging.ts";
 import { COMPACTION_THRESHOLD, compactIfNeeded, estimateTokens, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
 import { MACHINE_SOURCES } from "../providers/claude-cache-warmer.ts";
 import { runAgentTurn } from "./loop.ts";
@@ -150,6 +150,7 @@ export type AgentFacadeOptions = {
   portalDir?: string;
   portalApiCall?: PortalApiCall;
   onSendMessage?: SendMessageFn;
+  slackActions?: () => SlackActions | null;
   runCronJob?: (job: CronJob, ctx: ToolContext) => Promise<unknown>;
   onProcessExit?: BuiltinToolDeps["onProcessExit"];
 };
@@ -182,6 +183,8 @@ const TOOLSET_BY_TOOL: Record<string, string> = {
   secret_request: "secrets",
   secret_share: "secrets",
   send_message: "messaging",
+  slack_message: "messaging",
+  slack_file_download: "messaging",
   mcp_signin: "connections",
   group_list: "groups",
   group_overview: "groups",
@@ -404,6 +407,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       portalDir: this.#options.portalDir,
       portalApiCall: this.#options.portalApiCall,
       onSendMessage: this.#options.onSendMessage,
+      slackActions: this.#options.slackActions,
       mcpSignIn: {
         // A pasted link finishes the sign-in, so a loopback address works for any server.
         start: (p, server) => this.mcpStartSignin(p, server, "http://127.0.0.1:8765/mcp/oauth/callback") as Promise<McpSignInSnapshot>,

@@ -2,8 +2,8 @@
  * Slack over Socket Mode (receive) and the Web API (send). A DM is one chat; in a
  * channel each thread is its own chat, and replies go into that thread.
  */
-import { readFileSync } from "node:fs";
-import { basename } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { z } from "zod";
 import type { InboundMessage, NakoRuntime, TurnSink } from "../runtime.ts";
 import { chunkText, extractMediaLines, TURN_FAILED_NOTE } from "./discord.ts";
@@ -287,20 +287,65 @@ export class SlackTransport {
     });
   }
 
-  /** Posts text (and uploads any `MEDIA:/path` files), split to Slack's size; `threadTs` replies in that thread. */
-  async post(channel: string, rawText: string, threadTs?: string | null): Promise<string[]> {
+  /**
+   * Posts text (and uploads any `MEDIA:/path` files), split to Slack's size; `threadTs` replies in that thread.
+   * `blocks` (Block Kit, e.g. a chart) post as one message with the text as its fallback.
+   */
+  async post(channel: string, rawText: string, threadTs?: string | null, blocks?: Array<Record<string, unknown>>): Promise<string[]> {
     const { text, media } = extractMediaLines(rawText);
     const ids: string[] = [];
-    if (text) {
-      for (const message of slackPosts(slackMentions(text, this.#names))) {
-        const sent = await this.#call("chat.postMessage", { channel, ...message, ...(threadTs ? { thread_ts: threadTs } : {}) });
-        ids.push(String(sent.ts));
-      }
+    const messages = blocks?.length
+      ? [{ text: slackMrkdwn(slackMentions(text, this.#names)).slice(0, SLACK_LIMIT), blocks }]
+      : text ? slackPosts(slackMentions(text, this.#names)) : [];
+    for (const message of messages) {
+      const sent = await this.#call("chat.postMessage", { channel, ...message, ...(threadTs ? { thread_ts: threadTs } : {}) });
+      ids.push(String(sent.ts));
     }
     for (const filePath of media) {
       await this.#uploadFile(channel, filePath, threadTs);
     }
     return ids;
+  }
+
+  /** Rewrites the message at `ts` with new markdown, converted the same way a post is; it must fit in one message. */
+  async update(channel: string, ts: string, text: string, blocks?: Array<Record<string, unknown>>): Promise<void> {
+    const posts = blocks?.length
+      ? [{ text: slackMrkdwn(slackMentions(text, this.#names)).slice(0, SLACK_LIMIT), blocks }]
+      : slackPosts(slackMentions(text, this.#names));
+    if (posts.length !== 1) throw new Error("That text needs more than one Slack message, so it can't replace a single message");
+    // Without `blocks: []` an edit of a table message would keep the old table under the new text.
+    await this.#call("chat.update", { channel, ts, blocks: [], ...posts[0] });
+  }
+
+  /** Deletes the bot's message at `ts`. */
+  async remove(channel: string, ts: string): Promise<void> {
+    await this.#call("chat.delete", { channel, ts });
+  }
+
+  /** Saves a Slack file (by id, or its `url_private_download`) into `dir` and returns the path. */
+  async downloadFile(file: string, dir: string): Promise<string> {
+    let url = file;
+    let name = basename(new URL(file, "https://files.slack.com").pathname) || "file";
+    if (!/^https?:/.test(file)) {
+      // files.info rejects a JSON body.
+      const res = await this.#fetch(`${this.#api}/files.info`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${this.#options.botToken}` },
+        body: new URLSearchParams({ file }),
+      });
+      const info = z.looseObject({ ok: z.boolean(), error: z.string().optional(), file: z.looseObject({ name: z.string().optional(), url_private_download: z.string().optional() }).optional() })
+        .parse(await res.json());
+      if (!info.ok || !info.file?.url_private_download) throw new Error(`Slack files.info failed: ${info.error ?? "no download url"}`);
+      url = info.file.url_private_download;
+      name = info.file.name ?? name;
+    }
+    const res = await this.#fetch(url, { headers: { Authorization: `Bearer ${this.#options.botToken}` } });
+    // Slack answers a bad token or a missing scope with its sign-in page, not an error status.
+    if (!res.ok || (res.headers.get("content-type") ?? "").startsWith("text/html")) throw new Error(`Slack file download failed: HTTP ${res.status}`);
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, basename(name));
+    writeFileSync(path, new Uint8Array(await res.arrayBuffer()));
+    return path;
   }
 
   /** Marks a message as seen with :eyes: and returns how to clear it; neither step ever fails the turn. */
@@ -318,11 +363,16 @@ export class SlackTransport {
 
   /** Delivers text (cron, notifications) to `channel` or `channel:thread`, or the home channel. */
   async deliver(target: string | null, text: string, threadTs?: string | null): Promise<void> {
-    if (text.trim() === SLACK_NO_REPLY) return;
+    await this.send(target, text, threadTs);
+  }
+
+  /** Like `deliver`, with optional Block Kit blocks, and returns the ts of each message posted. */
+  async send(target: string | null, text: string, threadTs?: string | null, blocks?: Array<Record<string, unknown>>): Promise<string[]> {
+    if (text.trim() === SLACK_NO_REPLY && !blocks?.length) return [];
     const raw = target ?? this.#options.homeChannel;
     if (!raw) throw new Error("Set SLACK_HOME_CHANNEL to deliver there");
     const [channel, thread] = raw.split(":");
-    await this.post(channel!, text, threadTs ?? thread ?? (target ? null : this.#options.homeThread));
+    return this.post(channel!, text, threadTs ?? thread ?? (target ? null : this.#options.homeThread), blocks);
   }
 
   async #connect(): Promise<void> {

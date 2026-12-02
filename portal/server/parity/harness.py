@@ -41,12 +41,12 @@ PORTAL = HERE.parents[1]
 sys.path[:0] = [str(PORTAL / "tests"), str(PORTAL / "dashboard")]
 
 from conftest import Authenticator, Backend, FakeGateway, HubOverLink, cbor  # noqa: E402
+from cryptography.hazmat.primitives import hashes  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa  # noqa: E402
 from portal import link as link_module  # noqa: E402
 from portal import push  # noqa: E402
 from portal.link import GatewayClient  # noqa: E402
 from portal.store import Store  # noqa: E402
-from cryptography.hazmat.primitives import hashes  # noqa: E402
-from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa  # noqa: E402
 
 ORIGIN = "https://portal.example.test"
 HOST = "portal.example.test"
@@ -248,7 +248,7 @@ class Side:
         self.clock.write_text("0")
         env["PORTAL_PARITY_CLOCK_FILE"] = str(self.clock)
         env["PORTAL_PARITY_CALL_TIMEOUT"] = str(CALL_TIMEOUT)
-        config.write_text(json.dumps({"data": str(self.data), "origin": ORIGIN, "contact": "mailto:owner@example.test", "port": python_port, "code": CODE, "home": env["HOME"], "android_cert_sha256": ANDROID_CERT, "android_release_dir": str(self.root / "android"), "desktop_release_dir": str(self.root / "desktop"), "environments_command": str(self.root.parent / "fakes" / "envs.sh"), "environments_stop_command": str(self.root.parent / "fakes" / "envs-stop.sh")}))
+        config.write_text(json.dumps({"data": str(self.data), "origin": ORIGIN, "contact": "mailto:owner@example.test", "port": python_port, "code": CODE, "home": env["HOME"], "android_cert_sha256": ANDROID_CERT, "android_release_dir": str(self.root / "android"), "desktop_release_dir": str(self.root / "desktop"), "environments_command": str(self.root.parent / "fakes" / "envs.sh"), "environments_stop_command": str(self.root.parent / "fakes" / "envs-stop.sh"), "web_root": str(self.root.parent / "web")}))
         self.procs.append(await asyncio.create_subprocess_exec(
             str(PORTAL / ".venv" / "bin" / "python"), str(HERE / "python_clock.py"), str(config),
             env=env, stdout=asyncio.subprocess.DEVNULL, stderr=self.logs[0],
@@ -336,6 +336,9 @@ def seed(root):
     store.db.close()
     push.Vapid(data / "vapid.pem", "mailto:owner@example.test")
     (data / "local-token").write_text(TOKEN)
+    # One made-up web app both servers serve (python_clock.py points Python at it); cases_static.py adds files.
+    (root / "web").mkdir()
+    (root / "web" / "index.html").write_bytes(b"<!doctype html><title>made-up app</title>\n")
     files = root / "files"
     files.mkdir()
     report = files / "report.pdf"

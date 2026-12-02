@@ -28,6 +28,22 @@ export class HttpError extends Error {
   }
 }
 
+/**
+ * Raised where aiohttp fails after the handler returned (inside a FileResponse's prepare): it closes
+ * the connection with no answer, and so does the front.
+ */
+export class DropConnection extends Error {}
+
+/** An empty answer as aiohttp's `StreamResponse.prepare` sends one with no length set: chunked, with aiohttp's default type. */
+export function bareResponse(request: Request, status: number, headers: Record<string, string>) {
+  if (request.method === "HEAD") return new Response(null, { status, headers });
+  const body = new ReadableStream({ type: "direct", async pull(controller: { flush(): Promise<void>; close(): void }) {
+    await controller.flush();
+    controller.close();
+  } } as unknown as UnderlyingDefaultSource);
+  return new Response(body, { status, headers: { ...headers, "Content-Type": "application/octet-stream" } });
+}
+
 /** `web.json_response(value, status=status)` */
 export function json(value: unknown, status = 200) {
   return new Response(pyJson(value), { status, headers: { "Content-Type": JSON_TYPE } });
@@ -300,22 +316,27 @@ export function unquotePath(raw: string, safe: boolean) {
   return out;
 }
 
+/** The path aiohttp matches routes on (`URL.path_safe`). */
+export const routePath = (request: Request) => unquotePath(new URL(request.url).pathname, true);
+
 export type Compiled = { method: string; pattern: RegExp; names: string[]; handler: Handler };
 
-/** Route keys \`METHOD /path/{name}\` as aiohttp matches them: each {name} one segment without braces. */
+/** Route keys \`METHOD /path/{name}\` as aiohttp matches them: each {name} one segment without braces, {name:regex} the regex. */
 export function compile(routes: Record<string, Handler>): Compiled[] {
   return Object.entries(routes).map(([key, handler]) => {
     const [method, template] = key.split(" ", 2) as [string, string];
     const names: string[] = [];
-    const source = template.split(/(\{\w+\})/).map((part) => {
-      const name = /^\{(\w+)\}$/.exec(part)?.[1];
+    const source = template.split(/(\{\w+(?::[^{}]+)?\})/).map((part) => {
+      const [, name, regex] = /^\{(\w+)(?::([^{}]+))?\}$/.exec(part) ?? [];
       if (!name) return part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       names.push(name);
-      return "([^{}/]+)";
+      return `(${regex ?? "[^{}/]+"})`;
     }).join("");
     return { method, pattern: new RegExp(`^${source}$`), names, handler };
   });
 }
+
+const catchAll = (route: Compiled) => route.pattern.source.endsWith("(.*)$");
 
 export function find(table: Compiled[], method: string, safePath: string) {
   for (const want of method === "HEAD" ? ["HEAD", "GET"] : [method]) {
@@ -329,7 +350,9 @@ export function find(table: Compiled[], method: string, safePath: string) {
 
 /** The portal's public app for the given routes ("METHOD /path"), answering as Python's would. */
 export function portal(origin: Origin, routes: Record<string, Handler>) {
-  const table = compile(routes);
+  // Python registers its catch-all (`/{path:.*}`) last, so every named route wins over it. Keep that
+  // whatever order the route maps were merged in.
+  const table = compile(routes).sort((a, b) => Number(catchAll(a)) - Number(catchAll(b)));
   return async (request: Request) => {
     const raw = new URL(request.url).pathname;
     const path = unquotePath(raw, false);
@@ -349,6 +372,7 @@ export function portal(origin: Origin, routes: Record<string, Handler>) {
       else if (error instanceof PyValueError || (error instanceof StoreError && error.badRequest)) response = json({ error: error.message }, 400);
       else if (error instanceof LinkConnectionError) response = json({ error: "Nako is offline right now" }, 503);
       else if (error instanceof PyTimeoutError) return gatewayTimeout();
+      else if (error instanceof DropConnection) throw error;
       else return serverError(request);
     }
     // Bun writes no Date on a HEAD answer; aiohttp writes one on every answer.

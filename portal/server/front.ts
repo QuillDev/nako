@@ -3,6 +3,7 @@ import type { RawData } from "ws";
 import type { IncomingMessage } from "node:http";
 import type { ServerWebSocket } from "bun";
 import type { Agent, AgentLink } from "./agent-link.ts";
+import { DropConnection, routePath } from "./reply.ts";
 
 export type Listener = "public" | "local";
 export type Route = { listener: Listener; method: string; path: string; pattern: string; mode: "forwarded" | "native" };
@@ -105,8 +106,17 @@ export function front(listener: Listener, port: number, upstream: string, routes
     maxRequestBodySize: MAX_BODY,
     idleTimeout: 0,
     async fetch(request, server) {
-      const path = new URL(request.url).pathname;
-      if (native && routeFor(routes, listener, request.method, path)?.mode === "native") return native(request);
+      // aiohttp matches routes on the decoded path (keeping %2F and %25), not the raw one.
+      if (native && routeFor(routes, listener, request.method, routePath(request))?.mode === "native") {
+        try {
+          return await native(request);
+        } catch (error) {
+          if (!(error instanceof DropConnection)) throw error;
+          // Closes the connection unanswered, as aiohttp does.
+          server.timeout(request, 1);
+          return new Promise<Response>(() => {});
+        }
+      }
       if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return forward(request, upstream);
       const url = new URL(request.url);
       const relay: Partial<Relay> = { query: url.searchParams, gateway: link !== undefined && url.pathname === "/gateway" };

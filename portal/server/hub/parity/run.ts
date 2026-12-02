@@ -1,7 +1,8 @@
 /** Runs hub scenarios through the port the way driver.py runs them through Python's Hub. */
 import { pyJson } from "../../store/python.ts";
 import { PyValueError } from "../../pyjson.ts";
-import type { ChatStatus, Frame, HubClient, HubRequest, LiveMessage, LiveTool, QueuedMessage } from "../api.ts";
+import { PyFloat } from "../../store/python.ts";
+import type { ChatStatus, Frame, HubClient, HubRequest, LiveMessage, LiveTool, QueuedMessage, Upload } from "../api.ts";
 import { Hub } from "../hub.ts";
 
 export type Step =
@@ -11,11 +12,19 @@ export type Step =
   | { op: "broadcast"; frame: Frame }
   | { op: "notify"; session: string; title: string; text: string }
   | { op: "archive"; session: string; archived: boolean }
-  | { op: "call"; method: string; args?: unknown[] };
+  | { op: "call"; method: string; args?: unknown[]; files?: [string, number][] }
+  | { op: "gather"; calls: { method: string; args?: unknown[] }[] }
+  | { op: "tick"; seconds: number }
+  | { op: "world"; key: string; value: unknown }
+  | { op: "set"; name: "signOffOn" | "connected"; value: unknown };
 type Thread = { title?: unknown; messages?: unknown; source?: unknown } | null;
-export type World = { sessions?: unknown[]; archived_sessions?: unknown[]; threads?: Record<string, Thread>; chats?: Record<string, unknown> };
+export type World = {
+  sessions?: unknown[]; archived_sessions?: unknown[]; threads?: Record<string, Thread>; chats?: Record<string, unknown>;
+  titles_of?: Record<string, unknown>; sessions_of?: Record<string, unknown>; processes?: unknown[]; sign_off?: unknown; sign_off_error?: boolean;
+  session_model?: unknown; set_model_result?: unknown; acks?: unknown[];
+};
 type Progress = Record<string, { messages: Record<string, LiveMessage>; tools: Record<string, LiveTool> }>;
-export type Seed = { running?: string[]; unread?: string[]; inboxes?: string[] | null; connected?: boolean; titles?: Record<string, unknown>; queued?: Record<string, QueuedMessage[]>; progress?: Progress; requests?: Record<string, HubRequest> };
+export type Seed = { turn_sessions?: Record<string, [string, number]>; command_turns?: string[]; running?: string[]; unread?: string[]; inboxes?: string[] | null; connected?: boolean; titles?: Record<string, unknown>; queued?: Record<string, QueuedMessage[]>; progress?: Progress; requests?: Record<string, HubRequest> };
 export type Scenario = { name: string; send_timeout?: number; archived?: Record<string, boolean>; world?: World; hub?: Seed; statuses?: Record<string, ChatStatus>; steps: Step[] };
 
 class Client implements HubClient {
@@ -52,6 +61,12 @@ function state(hub: Hub, names: Map<HubClient, string>) {
     status_frames: hub.statusFrames(),
     seen: Object.fromEntries(sessions.map((s) => [s, hub.seen(s)])),
     titles: hub.titles,
+    running: [...hub.running].sort(),
+    queued: hub.queued,
+    progress: Object.fromEntries(sortedBy([...hub.progress], ([s]) => s).map(([s, p]) => [s, { messages: [...p.messages], tools: [...p.tools] }])),
+    turn_sessions: Object.fromEntries(sortedBy([...hub.turnSessions], ([c]) => c).map(([c, v]) => [c, [v[0], new PyFloat(v[1])]])),
+    command_turns: [...hub.commandTurns].sort(),
+    last_text: hub.lastText,
     inboxes: hub.inboxes === null ? null : [...hub.inboxes].sort(),
   };
 }
@@ -76,11 +91,46 @@ export async function runScenario(scenario: Scenario) {
       return null;
     },
     set_pinned: () => null,
+    set_yolo: () => null,
+    title_of: (session: string) => world.titles_of?.[session] ?? null,
+    session_of: (chat: string) => world.sessions_of?.[chat] ?? null,
+    commands: () => [{ name: "/status" }],
+    processes: () => copy(world.processes ?? []),
+    process_log: () => ({ lines: ["x"], total_chars: 1 }),
+    sign_off: () => {
+      if (world.sign_off_error) throw new Error("no model");
+      return world.sign_off ?? null;
+    },
+    models: () => [{ provider: "acme", models: ["m1"] }],
+    session_model: () => copy(world.session_model),
+    set_session_model: () => copy(world.set_model_result ?? {}),
+    new_thread: (chat: string) => {
+      const session = `new-${chat}`;
+      (world.chats ??= {})[session] = chat;
+      return session;
+    },
+    adopt: (_chat: string, session: string) => `adopted-${session}`,
+    inbound: () => (world.acks?.length ? world.acks.shift() : null),
   };
+  // The call as driver.py records it: files by name and size, trailing ids only when given.
+  const recorded = (method: string, args: unknown[]) => {
+    if (method === "new_thread" && args.length === 3 && args[2] === undefined) return [method, ...args.slice(0, 2)];
+    if (method !== "inbound") return [method, ...args];
+    const [chat, text, files, clientId, sender] = args as [unknown, unknown, Upload[], unknown, unknown];
+    const shown = files.map((f) => [f.filename, f.data.length]);
+    const tail = args.length > 3 ? (sender !== undefined ? [clientId, sender] : [clientId]) : [];
+    return [method, chat, text, shown, ...tail];
+  };
+  let now = 1764633600.5, mono = 1000.0, ids = 0;
   const hub = new Hub(async (method, ...args) => {
-    calls.push([method, ...args]);
-    return backend[method]!(...args);
-  }, { alert: (s, t, x) => alerts.push([s, t, x]), sendTimeout: scenario.send_timeout ?? 0.05, warn: () => {} });
+    calls.push(recorded(method, args));
+    const result = backend[method]!(...args);
+    await Promise.resolve();
+    return result;
+  }, {
+    alert: (s, t, x) => alerts.push([s, t, x]), sendTimeout: scenario.send_timeout ?? 0.05, warn: () => {},
+    now: () => now, monotonic: () => mono, uuid: () => (++ids).toString(16).padStart(32, "0"), mirrorSettle: 0,
+  });
   seed(hub, scenario);
   const results: unknown[] = [];
   const clients = new Map<string, Client>(), names = new Map<HubClient, string>();
@@ -101,7 +151,20 @@ export async function runScenario(scenario: Scenario) {
         case "broadcast": await hub.broadcast(step.frame); break;
         case "notify": hub.notify(step.session, step.title, step.text); break;
         case "archive": archived.set(step.session, step.archived); break;
-        case "call": results.push(await (hub as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>)[step.method]!(...(step.args ?? []))); break;
+        case "call": {
+          let args = step.args ?? [];
+          if (step.files) args = [args[0], args[1], step.files.map(([filename, size]) => ({ filename, data: new Uint8Array(size).fill(120) })), ...args.slice(2)];
+          results.push(await (hub as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>)[step.method]!(...args));
+          break;
+        }
+        case "gather": {
+          const target = hub as unknown as Record<string, (...args: unknown[]) => unknown>;
+          results.push(await Promise.all(step.calls.map(async (call) => target[call.method]!(...(call.args ?? []))) ));
+          break;
+        }
+        case "tick": mono += step.seconds; now += step.seconds; break;
+        case "world": (world as Record<string, unknown>)[step.key] = structuredClone(step.value); break;
+        case "set": (hub as unknown as Record<string, unknown>)[step.name] = step.value; break;
       }
     } catch (error) {
       errors.push(error instanceof PyValueError ? [step.op, "ValueError", error.message] : [step.op, "crash", ""]);
@@ -116,6 +179,8 @@ export async function runScenario(scenario: Scenario) {
 function seed(hub: Hub, scenario: Scenario) {
   const given = scenario.hub ?? {};
   for (const s of given.running ?? []) hub.running.add(s);
+  for (const [c, v] of Object.entries(given.turn_sessions ?? {})) hub.turnSessions.set(c, v);
+  for (const c of given.command_turns ?? []) hub.commandTurns.add(c);
   for (const s of given.unread ?? []) hub.unread.add(s);
   if (given.inboxes !== undefined) hub.inboxes = given.inboxes === null ? null : new Set(given.inboxes);
   if (given.connected !== undefined) hub.connected = given.connected;

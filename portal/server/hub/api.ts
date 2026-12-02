@@ -130,8 +130,8 @@ export type Opened = {
   last_active: number | null;
 };
 
-/** An uploaded file as `send` takes it: `data` is the raw bytes (25 MiB at most). */
-export type Upload = { name: string; data: Uint8Array } & Record<string, unknown>;
+/** An uploaded file as `send` takes it (server.py's multipart read): `data` is the raw bytes (25 MiB at most). */
+export type Upload = { filename: string; content_type?: string; data: Uint8Array };
 
 export type Sent =
   | { status: "queued"; id: string; timestamp: number }

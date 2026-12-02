@@ -8,7 +8,7 @@ import { pyItem, pyTruthy, isDict, pyGet } from "../store/python.ts";
 import { BOL, pySplitlines, pyStrip, SPACE_CLASS } from "../transcript/py.ts";
 import { typeName } from "../prs/py.ts";
 import { readText } from "./machine_load.ts";
-import { isOSError, isTimeout, runProcess } from "./process.ts";
+import { isOSError, isTimeout, runProcess, type Runner } from "./process.ts";
 import { joinPath, PyError, pyPath } from "./py.ts";
 
 // The app asks once a minute; a check this recent answers for every open tab.
@@ -37,22 +37,28 @@ const REPO = new RegExp(`${BOL}repo=https://github\\.com/([^/${SPACE_CLASS}]+/[^
 export type Run = (argv: string[]) => Promise<[number, string]>;
 export type Fetch = (url: string) => unknown;
 
-/** subprocess.run(argv, capture_output=True, text=True, timeout=60): OSError and timeouts become (1, str(error)). */
-export const run: Run = async argv => {
+/** subprocess.run(argv, capture_output=True, text=True, timeout=60): OSError and timeouts become (1, str(error)).
+ * `runner` is the process runner, swappable so tests can see what it is handed. */
+export const runWith = (runner: Runner = runProcess): Run => async argv => {
   try {
-    const done = await runProcess(argv, RUN_TIMEOUT, { capture: "text" });
+    const done = await runner(argv, RUN_TIMEOUT, { capture: "text" });
     return [done.returncode, done.stdout!];
   } catch (error) {
     if (isOSError(error) || isTimeout(error)) return [1, (error as PyError).message];
     throw error;
   }
 };
+export const run: Run = runWith();
+
+/** One HTTP GET with an Accept header and a timeout in seconds. */
+export type Get = (url: string, accept: string, timeout: number) => Promise<Response>;
+const realGet: Get = (url, accept, timeout) => fetch(url, { headers: { Accept: accept }, signal: AbortSignal.timeout(timeout * 1000) });
 
 /** GET a GitHub API url as JSON. Network and HTTP failures are OSErrors, a bad body a ValueError. */
-export const fetchJson: Fetch = async url => {
+export const fetchWith = (get: Get = realGet): Fetch => async url => {
   let response: Response;
   try {
-    response = await fetch(url, { headers: { Accept: "application/vnd.github+json" }, signal: AbortSignal.timeout(FETCH_TIMEOUT * 1000) });
+    response = await get(url, "application/vnd.github+json", FETCH_TIMEOUT);
   } catch (error) {
     throw new PyError("URLError", `<urlopen error ${String(error)}>`);
   }
@@ -60,6 +66,7 @@ export const fetchJson: Fetch = async url => {
   const { loadJson } = await import("./machine_job.ts");
   return loadJson(new TextDecoder().decode(await response.arrayBuffer()));
 };
+export const fetchJson: Fetch = fetchWith();
 
 const CAUGHT = new Set(["OSError", "FileNotFoundError", "PermissionError", "URLError", "HTTPError", "TimeoutError", "ValueError", "JSONDecodeError", "UnicodeDecodeError"]);
 

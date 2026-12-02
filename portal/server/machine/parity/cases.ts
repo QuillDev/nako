@@ -619,6 +619,13 @@ export const RELEASE_CASES: Case[] = [
     service("/Query /TN nako-update", { code: 0, out: '"\\nako-update","N/A","Running"\r\n' }, { code: 1, out: "Ready" }),
     relView(0), { op: "start", now: 0 }, relView(20), relView(21), relCalls,
   ]),
+  rel("the real runner passes a 60 second timeout and returns exit code and stdout", [
+    { op: "real_run", argv: ["$PY", "-I", "-c", "import sys; print('1.2.3'); sys.exit(3)"] },
+    { op: "real_run", argv: ["$BASE/missing-command"] },
+  ]),
+  rel("the real GitHub fetch asks for JSON with a 10 second timeout", [
+    { op: "real_fetch", url: "https://api.github.com/repos/o/r/compare/v1...v2", body: '{"commits": [{"commit": {"message": "A"}}]}' },
+  ]),
   rel("a root given as a relative path with dots", [installed("3.0.0"), check("3.0.0\n"), { op: "new", root: "$BASE/./x/.." }, relView(), relCalls]),
 ];
 

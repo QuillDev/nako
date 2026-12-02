@@ -1,3 +1,5 @@
+import { PyFloat } from "./store/python.ts";
+
 /** `json.loads` and aiohttp's `request.json()` as the Python portal runs them, error messages included. */
 
 /** Raised where Python raises a ValueError: the portal answers 400 with its message. */
@@ -5,9 +7,10 @@ export class PyValueError extends Error {}
 
 /** A parsed JSON object, keys in document order (a later duplicate wins, as in a Python dict). */
 export type PyDict = { [key: string]: PyValue };
-export type PyValue = null | boolean | number | bigint | string | PyValue[] | PyDict;
+/** A whole-number float (1.0) stays a PyFloat, so str() of it reads "1.0" as in Python. */
+export type PyValue = null | boolean | number | bigint | string | PyFloat | PyValue[] | PyDict;
 
-export const isDict = (value: unknown): value is PyDict => typeof value === "object" && value !== null && !Array.isArray(value);
+export const isDict = (value: unknown): value is PyDict => typeof value === "object" && value !== null && !Array.isArray(value) && !(value instanceof PyFloat);
 
 const UTF8_ALIASES = new Set(["utf_8", "utf8", "u8", "utf", "cp65001", "utf8_ucs2", "utf8_ucs4"]);
 const LATIN1_ALIASES = new Set(["latin_1", "latin1", "iso8859_1", "iso_8859_1", "8859", "cp819", "l1", "latin", "iso_ir_100", "csisolatin1", "iso_8859_1_1987", "ibm819"]);
@@ -55,6 +58,71 @@ function decodeCharset(bytes: Uint8Array, charset: string | undefined) {
 export function charsetOf(contentType: string | null) {
   const match = contentType?.match(/;\s*charset\s*=\s*(?:"([^"]*)"|([^;\s]*))/i);
   return match ? (match[1] ?? match[2]) : undefined;
+}
+
+/** `bytes.decode(encoding, "surrogatepass")` for the UTFs `json.detect_encoding` picks. */
+function decodeUtf(raw: Uint8Array, encoding: string) {
+  const units: number[] = [];
+  if (encoding.startsWith("utf-8")) {
+    let i = encoding === "utf-8-sig" ? 3 : 0;
+    while (i < raw.length) {
+      const lead = raw[i]!;
+      const need = lead < 0x80 ? 0 : lead >= 0xc2 && lead <= 0xdf ? 1 : lead >= 0xe0 && lead <= 0xef ? 2 : lead >= 0xf0 && lead <= 0xf4 ? 3 : -1;
+      if (need < 0) throw new PyValueError("invalid start byte");
+      // surrogatepass lets ED A0..BF through as a lone surrogate.
+      const low = lead === 0xe0 ? 0xa0 : lead === 0xf0 ? 0x90 : 0x80;
+      const high = lead === 0xf4 ? 0x8f : 0xbf;
+      let code = need === 0 ? lead : lead & (0x3f >> need);
+      for (let k = 1; k <= need; k++) {
+        const byte = raw[i + k];
+        if (byte === undefined || (k === 1 ? byte < low || byte > high : byte < 0x80 || byte > 0xbf)) throw new PyValueError("invalid continuation byte");
+        code = (code << 6) | (byte & 0x3f);
+      }
+      i += need + 1;
+      if (code > 0xffff) units.push(0xd800 + ((code - 0x10000) >> 10), 0xdc00 + ((code - 0x10000) & 0x3ff));
+      else units.push(code);
+    }
+  } else {
+    const size = encoding.startsWith("utf-16") ? 2 : 4;
+    let little = encoding.endsWith("le");
+    let i = 0;
+    if (encoding === "utf-16" || encoding === "utf-32") {
+      little = raw[0] === 0xff;
+      i = size;
+    }
+    if ((raw.length - i) % size) throw new PyValueError("truncated data");
+    const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    for (; i < raw.length; i += size) {
+      const code = size === 2 ? view.getUint16(i, little) : view.getUint32(i, little);
+      if (code > 0x10ffff) throw new PyValueError("code point not in range(0x110000)");
+      if (code > 0xffff) units.push(0xd800 + ((code - 0x10000) >> 10), 0xdc00 + ((code - 0x10000) & 0x3ff));
+      else units.push(code);
+    }
+  }
+  let out = "";
+  for (let i = 0; i < units.length; i += 8192) out += String.fromCharCode(...units.slice(i, i + 8192));
+  return out;
+}
+
+/** `json.detect_encoding`: which UTF a JSON document in bytes is written in. */
+function detectEncoding(b: Uint8Array) {
+  const starts = (...bytes: number[]) => bytes.every((byte, i) => b[i] === byte);
+  if (starts(0x00, 0x00, 0xfe, 0xff) || starts(0xff, 0xfe, 0x00, 0x00)) return "utf-32";
+  if (starts(0xfe, 0xff) || starts(0xff, 0xfe)) return "utf-16";
+  if (starts(0xef, 0xbb, 0xbf)) return "utf-8-sig";
+  if (b.length >= 4) {
+    if (!b[0]) return b[1] ? "utf-16-be" : "utf-32-be";
+    if (!b[1]) return b[2] || b[3] ? "utf-16-le" : "utf-32-le";
+  } else if (b.length === 2) {
+    if (!b[0]) return "utf-16-be";
+    if (!b[1]) return "utf-16-le";
+  }
+  return "utf-8";
+}
+
+/** `json.loads(raw_bytes)`: the UTF detected, decoded with surrogatepass. A decode error is a ValueError too. */
+export function loadsBytes(raw: Uint8Array): PyValue {
+  return loads(decodeUtf(raw, detectEncoding(raw)));
 }
 
 /** aiohttp's `request.text()` then `json.loads`, failing the way they fail. */
@@ -150,7 +218,7 @@ export function loads(text: string): PyValue {
       else i = back;
     }
     const raw = s.slice(start, i).join("");
-    if (float) return [Number(raw), i];
+    if (float) return [Number.isInteger(Number(raw)) ? new PyFloat(Number(raw)) : Number(raw), i];
     const digits = raw.replace("-", "").length;
     if (digits > MAX_INT_DIGITS) {
       throw new PyValueError(`Exceeds the limit (${MAX_INT_DIGITS} digits) for integer string conversion: value has ${digits} digits; use sys.set_int_max_str_digits() to increase the limit`);

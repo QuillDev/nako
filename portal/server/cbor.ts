@@ -86,8 +86,7 @@ export function decode(data: Uint8Array, offset = 0, depth = 0): [CborValue, num
       const [key, afterKey] = decode(data, at, depth + 1);
       const [value, afterValue] = decode(data, afterKey, depth + 1);
       const hashed = hashKey(key);
-      if (!map.entries.has(hashed)) map.entries.set(hashed, value);
-      else map.entries.set(hashed, value);
+      map.entries.set(hashed, value);
       at = afterValue;
     }
     return [map, at];

@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { front, type Route } from "./front.ts";
@@ -16,7 +17,10 @@ let native;
 if (routes.some((route) => route.mode === "native")) {
   const db = new Database(join(config.data, "portal.db"), { readwrite: true, create: false });
   db.run("PRAGMA busy_timeout=5000");
-  native = loginApp(db, config.origin, config.android_cert_sha256 ?? undefined);
+  // The parity harness moves both servers' clocks by the seconds in this file; nothing else sets it.
+  const offsetFile = process.env.PORTAL_PARITY_CLOCK_FILE;
+  const clock = offsetFile ? () => Date.now() / 1000 + Number(readFileSync(offsetFile, "utf8") || 0) : undefined;
+  native = loginApp(db, config.origin, config.android_cert_sha256 ?? undefined, clock);
 }
 front("public", port, `http://127.0.0.1:${python}`, routes, native);
 front("local", port + 1, `http://127.0.0.1:${python + 1}`, routes);

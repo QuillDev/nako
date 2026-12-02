@@ -19,6 +19,7 @@ import asyncio
 import base64
 import copy
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -41,6 +42,8 @@ from portal import link as link_module  # noqa: E402
 from portal import push  # noqa: E402
 from portal.link import GatewayClient  # noqa: E402
 from portal.store import Store  # noqa: E402
+from cryptography.hazmat.primitives import hashes  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa  # noqa: E402
 
 ORIGIN = "https://portal.example.test"
 HOST = "portal.example.test"
@@ -49,6 +52,31 @@ TOKEN = "parity-local-token"
 CHAT = "20261024_020202_aaaaaa"
 BIG = "20261024_020202_bbbbbb"
 MAX_FILE = 25 * 1024 * 1024
+# Passkeys whose stored public key is something sign-in must refuse (or, for tiny-rsa, can't verify against).
+STORED_KEYS = {
+    "unsupported key type": cbor({1: 1, 3: -8, -1: 6, -2: b"x" * 32}),
+    "short EC2 x": cbor({1: 2, 3: -7, -1: 1, -2: b"x" * 31, -3: b"y" * 32}),
+    "EC2 point off the curve": cbor({1: 2, 3: -7, -1: 1, -2: b"\x01" * 32, -3: b"\x02" * 32}),
+    "RSA n not bytes": cbor({1: 3, 3: -257, -1: 5, -2: b"\x03"}),
+    "RSA n under 3": cbor({1: 3, 3: -257, -1: b"\x02", -2: b"\x03"}),
+    "RSA e not under n": cbor({1: 3, 3: -257, -1: b"\x05", -2: b"\x07"}),
+    "RSA even e": cbor({1: 3, 3: -257, -1: b"\xff" * 32, -2: b"\x04"}),
+    "tiny-rsa": cbor({1: 3, 3: -257, -1: b"\x0f", -2: b"\x03"}),
+    "trailing bytes": cbor({1: 2}) + b"\x00",
+    "truncated map": b"\xa5\x01",
+    "not a map": cbor([1, 2]),
+    "nested too deep": b"\x81" * 40 + b"\x01",
+    "indefinite length": b"\xbf\xff",
+    "bad length size": b"\xbc",
+    "truncated length": b"\xb9\x00",
+    "truncated string": b"\x58\x10ab",
+    "invalid UTF-8 text": b"\x61\xff",
+    "unhashable key": b"\xa1\x80\x01",
+    "CBOR tag": b"\xc0\x01",
+    "unsupported simple": b"\xf8\x20",
+    "truncated float": b"\xfb\x00",
+    "empty": b"",
+}
 # A made-up Android signing certificate, so passkeys from the app's origin are accepted too.
 ANDROID_CERT = ":".join(f"{i:02X}" for i in range(32))
 
@@ -175,9 +203,12 @@ class Side:
         for key in ("HOME", "XDG_DATA_HOME", "PATH"):
             Path(env[key]).mkdir(parents=True, exist_ok=True)
         config = self.root / "server.json"
+        self.clock = self.root / "clock-offset"
+        self.clock.write_text("0")
+        env["PORTAL_PARITY_CLOCK_FILE"] = str(self.clock)
         config.write_text(json.dumps({"data": str(self.data), "origin": ORIGIN, "contact": "mailto:owner@example.test", "port": python_port, "code": CODE, "home": env["HOME"], "android_cert_sha256": ANDROID_CERT}))
         self.procs.append(await asyncio.create_subprocess_exec(
-            str(PORTAL / ".venv" / "bin" / "python"), str(PORTAL / "dashboard" / "serve.py"), str(config),
+            str(PORTAL / ".venv" / "bin" / "python"), str(HERE / "python_clock.py"), str(config),
             env=env, stdout=asyncio.subprocess.DEVNULL, stderr=self.logs[0],
         ))
         await reachable(python_port)
@@ -240,6 +271,17 @@ def seed(root):
     numbers = spare.key.public_key().public_numbers()
     store.add_credential(spare.credential_id, cbor({1: 2, 3: -7, -1: 1, -2: numbers.x.to_bytes(32, "big"), -3: numbers.y.to_bytes(32, "big")}), 0, "spare")
     key.spare = spare
+    key.rsa = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    numbers = key.rsa.public_key().public_numbers()
+    store.add_credential(b"rsa-passkey", cbor({1: 3, 3: -257, -1: numbers.n.to_bytes(256, "big"), -2: numbers.e.to_bytes(3, "big")}), 0, "rsa")
+    key.loose = Authenticator(rp_id=HOST, origin=ORIGIN)
+    numbers = key.loose.key.public_key().public_numbers()
+    x, y = numbers.x.to_bytes(32, "big"), numbers.y.to_bytes(32, "big")
+    # alg -7 as a CBOR half float and crv as true: Python's dict compares them equal to -7 and 1.
+    loose = bytes([0xA5]) + cbor(1) + cbor(2) + cbor(3) + b"\xf9\xc7\x00" + cbor(-1) + b"\xf5" + cbor(-2) + cbor(x) + cbor(-3) + cbor(y)
+    store.add_credential(b"loose-passkey", loose, 0, "loose")
+    for name, cose in STORED_KEYS.items():
+        store.add_credential(name.encode(), cose, 0, name)
     login = store.start_login(key.credential_id)
     store.db.close()
     push.Vapid(data / "vapid.pem", "mailto:owner@example.test")
@@ -520,7 +562,103 @@ async def login_edges(h: Harness):
     }
     for name, origin in origins.items():
         await h.same(f"403 POST /api/login/options with {name}", "POST", "/api/login/options", headers=h.headers(cookie=False, origin=origin))
+    await login_refusals(h)
     await h.same("403 POST /api/login/finish with an Origin from the old address", "POST", "/api/login/finish", headers=h.headers(cookie=False, origin="https://old.example.test", extra={"Host": "old.example.test"}), json=finish)
+
+
+def b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def assertion(ceremony, *, credential_id, sign, count, flags=0x05, rp_id=HOST, client=None, client_bytes=None, attested=b"", challenge=None, **change):
+    """A sign-in answer built by hand: signed with `sign`, so only what the caller changed is wrong."""
+    data = {"type": "webauthn.get", "challenge": ceremony["publicKey"]["challenge"] if challenge is None else challenge, "origin": ORIGIN, **(client or {})}
+    client_json = client_bytes if client_bytes is not None else json.dumps(data).encode()
+    auth = hashlib.sha256(rp_id.encode()).digest() + bytes([flags]) + count.to_bytes(4, "big") + attested
+    signature = sign(auth + hashlib.sha256(client_json).digest())
+    credential = {"id": b64(credential_id), "clientDataJSON": b64(client_json), "authenticatorData": b64(auth), "signature": b64(signature)}
+    return {"challenge_id": ceremony["challenge_id"], "credential": {**credential, **change}}
+
+
+async def login_refusals(h: Harness):
+    """Every refusal in the sign-in check, each reached with only that one thing wrong."""
+    key = h.key
+    ec_sign = lambda k: lambda message: k.sign(message, ec.ECDSA(hashes.SHA256()))  # noqa: E731
+    counts = iter(range(100, 10_000))
+
+    def own(**options):
+        return lambda ceremony: assertion(ceremony, credential_id=key.credential_id, sign=ec_sign(key.key), count=next(counts), **options)
+
+    cases = {
+        "200 a plain hand-built sign-in": own(),
+        "400 user verification flag clear": own(flags=0x01),
+        "400 user presence flag clear": own(flags=0x04),
+        "400 crossOrigin true": own(client={"crossOrigin": True}),
+        "400 crossOrigin a non-empty string": own(client={"crossOrigin": "no"}),
+        "200 crossOrigin 0": own(client={"crossOrigin": 0}),
+        "400 signed over another challenge": own(challenge=b64(b"\x07" * 32)),
+        "400 challenge that is a number": own(challenge=5),
+        "400 authenticator data for another RP id": own(rp_id="other.example.test"),
+        "400 registration ceremony type": own(client={"type": "webauthn.create"}),
+        "400 no ceremony type": own(client_bytes=b'{"challenge": "x", "origin": "' + ORIGIN.encode() + b'"}'),
+        "500 origin that is a list": own(client={"origin": [ORIGIN]}),
+        "400 credential id null": own(id=None),
+        "400 client data null": own(clientDataJSON=None),
+        "400 signature with a byte appended": None,
+        "400 AT flag, attested data too short": own(flags=0x45, attested=b"\x00" * 10),
+        "400 AT flag, credential id truncated": own(flags=0x45, attested=b"\x00" * 16 + b"\x00\x20" + b"short"),
+        "400 AT flag, key not CBOR": own(flags=0x45, attested=b"\x00" * 16 + b"\x00\x01" + b"k" + b"\xa5"),
+        "400 AT flag, key not a map": own(flags=0x45, attested=b"\x00" * 16 + b"\x00\x01" + b"k" + cbor([1])),
+    }
+    numbers = key.key.public_key().public_numbers()
+    cose = cbor({1: 2, 3: -7, -1: 1, -2: numbers.x.to_bytes(32, "big"), -3: numbers.y.to_bytes(32, "big")})
+    cases["200 AT flag with attested data"] = own(flags=0x45, attested=b"\x00" * 16 + len(key.credential_id).to_bytes(2, "big") + key.credential_id + cose)
+
+    def appended(ceremony):
+        answer = own()(ceremony)
+        raw = base64.urlsafe_b64decode(answer["credential"]["signature"] + "==")
+        answer["credential"]["signature"] = b64(raw + b"\x00")
+        return answer
+    cases["400 signature with a byte appended"] = appended
+
+    def utf16(ceremony):
+        text = json.dumps({"type": "webauthn.get", "challenge": ceremony["publicKey"]["challenge"], "origin": ORIGIN})
+        return own(client_bytes=text.encode("utf-16"))(ceremony)
+    cases["200 client data in UTF-16"] = utf16
+    cases["400 client data with a UTF-8 surrogate"] = lambda c: own(client_bytes=json.dumps({"type": "webauthn.get", "challenge": c["publicKey"]["challenge"]}).encode()[:-1] + b', "origin": "\xed\xa0\x80"}')(c)
+    cases["400 client data in UTF-32 with a code point past U+10FFFF"] = own(client_bytes=b"\x00\x00\x11\x00" * 2)
+
+    rsa_sign = lambda message: key.rsa.sign(message, padding.PKCS1v15(), hashes.SHA256())  # noqa: E731
+    cases["200 RS256 passkey"] = lambda c: assertion(c, credential_id=b"rsa-passkey", sign=rsa_sign, count=1)
+    cases["400 RS256 passkey, bad signature"] = lambda c: assertion(c, credential_id=b"rsa-passkey", sign=lambda m: b"\x01" * 256, count=2)
+    cases["200 stored key with a float alg and crv true"] = lambda c: assertion(c, credential_id=b"loose-passkey", sign=ec_sign(key.loose.key), count=1)
+    for name in STORED_KEYS:
+        cases[f"stored key: {name}"] = lambda c, name=name: assertion(c, credential_id=name.encode(), sign=ec_sign(key.key), count=1)
+
+    for name, sign in cases.items():
+        h.result(f"POST /api/login/finish: {name}", await ceremony_pair(h, sign))
+
+    # Ceremony A answered with ceremony B's challenge, then B still finishes.
+    answers = []
+    for side in (h.a, h.b):
+        first, second = [json.loads((await h.call(side, "POST", "/api/login/options", headers=h.headers(cookie=False)))[2]) for _ in range(2)]
+        count = next(counts)
+        crossed = assertion(first, credential_id=key.credential_id, sign=ec_sign(key.key), count=count, challenge=second["publicKey"]["challenge"])
+        answers.append([await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False), json=payload) for payload in (
+            crossed, assertion(second, credential_id=key.credential_id, sign=ec_sign(key.key), count=count + 1))])
+    h.result("400 POST /api/login/finish ceremony A with B's challenge, then B signs in", [d for pair in zip(*answers, strict=True) for d in compare_http(*pair, native=True)])
+
+    # Expiry: a ceremony lives 300 seconds. Move both servers' clocks, then finish.
+    for offset, name in ((290, "200 finished after 290 seconds"), (301, "400 finished after 301 seconds")):
+        answers = []
+        for side in (h.a, h.b):
+            ceremony = json.loads((await h.call(side, "POST", "/api/login/options", headers=h.headers(cookie=False)))[2])
+            side.clock.write_text(str(offset))
+            try:
+                answers.append(await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False), json=own()(ceremony)))
+            finally:
+                side.clock.write_text("0")
+        h.result(f"POST /api/login/finish {name}", compare_http(*answers, native=True))
 
 
 async def main():

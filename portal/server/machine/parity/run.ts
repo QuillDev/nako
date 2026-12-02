@@ -1,0 +1,193 @@
+// Runs the shared cases through the port, printing the same lines driver.py prints.
+import { existsSync, lstatSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { pyFloat } from "../../store/python.ts";
+import { Environments, exec, MAX_ITEMS, MAX_LINKS, parse, STATUSES } from "../environments.ts";
+import { MachineLoad, WARN_AT, WINDOW } from "../machine_load.ts";
+import { PyError } from "../py.ts";
+import type { Case, FileSpec, Step } from "./cases.ts";
+
+/** The tagged JSON driver.encode prints. Ints are bigint or whole numbers flagged by `ints`. */
+export function encode(value: unknown): unknown {
+  if (value === null || value === undefined || typeof value === "boolean" || typeof value === "string") return value ?? null;
+  if (typeof value === "bigint") return { int: intText(value) };
+  if (typeof value === "number") return { float: pyFloat(value) };
+  if (value instanceof Int) return { int: String(value.value) };
+  if (Array.isArray(value)) return value.map(encode);
+  return Object.fromEntries(Object.entries(value as object).map(([k, v]) => [k, encode(v)]));
+}
+
+/** str(int): CPython refuses past 4300 digits, as json.dumps on the route would too. */
+function intText(value: bigint): string {
+  const text = value.toString();
+  if (text.replace("-", "").length > 4300) {
+    throw new PyError("ValueError", "Exceeds the limit (4300 digits) for integer string conversion; use sys.set_int_max_str_digits() to increase the limit");
+  }
+  return text;
+}
+
+/** A JS number that Python holds as an int. */
+export class Int {
+  constructor(readonly value: number) {}
+}
+
+export function put(base: string, files: Record<string, FileSpec>) {
+  for (const [name, spec] of Object.entries(files)) {
+    const path = join(base, name);
+    if (existsSync(path) || isLink(path)) rmSync(path, { recursive: true, force: true });
+    if (spec === null) continue;
+    mkdirSync(dirname(path), { recursive: true });
+    if (typeof spec === "string") writeFileSync(path, spec);
+    else if ("hex" in spec) writeFileSync(path, Buffer.from(spec.hex, "hex"));
+    else mkdirSync(path);
+  }
+}
+
+const isLink = (path: string) => {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
+};
+
+export function attempt(call: () => unknown) {
+  try {
+    return { ok: encode(call()) };
+  } catch (error) {
+    if (!(error instanceof PyError)) throw error;
+    return { error: [error.type, error.message] };
+  }
+}
+
+/** What Python raises using `load` after its constructor failed (it is still None). */
+const loaded = (load: MachineLoad | undefined, attr: string) => {
+  if (!load) throw new PyError("AttributeError", `'NoneType' object has no attribute '${attr}'`);
+  return load;
+};
+
+class Clock {
+  now = 0;
+  calls = 0;
+  tick = () => {
+    this.calls++;
+    return this.now;
+  };
+}
+
+function runLoad(c: Case, base: string) {
+  const clock = new Clock();
+  let load: MachineLoad | undefined;
+  const out: unknown[] = [];
+  for (const step of c.steps as Step[]) {
+    if (step.now !== undefined) clock.now = step.now;
+    if (step.op === "files") {
+      put(base, step.files as Record<string, FileSpec>);
+      out.push(null);
+    } else if (step.op === "new") {
+      const proc = join(base, (step.proc as string | undefined) ?? "proc");
+      const window = step.window as number | undefined;
+      out.push(attempt(() => {
+        load = new MachineLoad(proc, { clock: clock.tick, ...(window === undefined ? {} : { window }) });
+        return load.available;
+      }));
+    } else if (step.op === "available") out.push(attempt(() => loaded(load, "available").available));
+    else if (step.op === "read") out.push(attempt(() => loaded(load, "read").read()));
+    else if (step.op === "samples") out.push(attempt(() => loaded(load, "samples").samples));
+    else throw new Error(`unknown op ${step.op}`);
+  }
+  return { steps: out, clock_calls: clock.calls, consts: encode([new Int(WARN_AT), WINDOW]) };
+}
+
+/** json.dumps's default ASCII escaping: every unit past 0x7e as \\uXXXX, as driver.py prints. */
+const asciiJson = (value: unknown) =>
+  JSON.stringify(value).replace(/[\u007f-\uffff]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
+
+/** $BASE is the case's folder, $PY the Python the driver runs under. */
+function sub(value: unknown, base: string, python: string): unknown {
+  if (typeof value === "string") return value.replaceAll("$BASE", base).replaceAll("$PY", python);
+  if (Array.isArray(value)) return value.map(v => sub(v, base, python));
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, sub(v, base, python)]));
+  return value;
+}
+
+async function attemptAsync(make: () => Promise<unknown>) {
+  try {
+    return { ok: encode(await make()) };
+  } catch (error) {
+    if (!(error instanceof PyError)) throw error;
+    return { error: [error.type, error.message] };
+  }
+}
+
+async function waitFile(path: string) {
+  for (let i = 0; i < 500; i++) {
+    if (existsSync(path)) return true;
+    await Bun.sleep(20);
+  }
+  return false;
+}
+
+/** The python version of `env.x` when the constructor failed and env is still None. */
+const made = (env: Environments | undefined, attr: string) => {
+  if (!env) throw new PyError("AttributeError", `'NoneType' object has no attribute '${attr}'`);
+  return env;
+};
+
+async function runEnv(c: Case, base: string, python: string) {
+  const clock = new Clock();
+  let env: Environments | undefined;
+  const tasks = new Map<string, Promise<unknown>>();
+  const out: unknown[] = [];
+  const call = async (step: Step): Promise<unknown> => {
+    if (step.op === "new") {
+      return attemptAsync(async () => {
+        env = new Environments(step.command, {
+          clock: clock.tick,
+          ...("stop_command" in step ? { stopCommand: step.stop_command } : {}),
+          ...("ttl" in step ? { ttl: step.ttl as number } : {}),
+          ...("timeout" in step ? { timeout: step.timeout as number } : {}),
+          ...("stop_timeout" in step ? { stopTimeout: step.stop_timeout as number } : {}),
+        });
+        return [env.args, env.stopArgs, env.ttl, env.timeout, env.stopTimeout];
+      });
+    }
+    if (step.op === "read") return attemptAsync(() => made(env, "read").read());
+    if (step.op === "stop") return attemptAsync(() => made(env, "stop").stop(step.name as string));
+    if (step.op === "parse") return attemptAsync(async () => parse(step.raw as string));
+    if (step.op === "exec") return attemptAsync(() => exec(step.argv as string[], step.timeout as number));
+    throw new Error(`unknown op ${step.op}`);
+  };
+  for (const raw of c.steps) {
+    const step = sub(raw, base, python) as Step;
+    if (step.now !== undefined) clock.now = step.now;
+    if (step.op === "files") {
+      put(base, step.files as Record<string, FileSpec>);
+      out.push(null);
+    } else if (step.op === "start") {
+      tasks.set(step.id as string, call(step.call as Step));
+      await Promise.resolve();
+      out.push(null);
+    } else if (step.op === "await") {
+      out.push(await tasks.get(step.id as string));
+      tasks.delete(step.id as string);
+    } else if (step.op === "wait_file") out.push(await waitFile(step.path as string));
+    else if (step.op === "text") out.push(existsSync(step.path as string) ? await Bun.file(step.path as string).text() : null);
+    else if (step.op === "state") out.push(encode([env!.cached === null, new Int(env!.generation), env!.running === null]));
+    else out.push(await call(step));
+  }
+  return { steps: out, clock_calls: clock.calls, consts: encode([new Int(MAX_ITEMS), new Int(MAX_LINKS), [...STATUSES]]) };
+}
+
+const RUNNERS: Record<string, (c: Case, base: string, python: string) => object | Promise<object>> = { machine_load: runLoad, environments: runEnv };
+
+export async function runCases(cases: Case[], root: string, python: string): Promise<string[]> {
+  const lines: string[] = [];
+  for (const [i, c] of cases.entries()) {
+    const base = join(root, String(i));
+    rmSync(base, { recursive: true, force: true });
+    mkdirSync(base, { recursive: true });
+    lines.push(asciiJson({ case: c.name, ...(await RUNNERS[c.module]!(c, base, python)) }));
+  }
+  return lines;
+}

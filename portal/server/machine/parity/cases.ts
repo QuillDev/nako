@@ -1,0 +1,322 @@
+// Shared parity cases: driver.py runs each through the Python module, run.ts through the port.
+// A file spec is text, {hex} bytes, {dir: true} a folder, or null to remove it.
+export type FileSpec = string | { hex: string } | { dir: true } | null;
+export type Step = { op: string; now?: number; [key: string]: unknown };
+export type Case = { name: string; module: string; steps: Step[] };
+
+const KB_PER_GIB = 1024 * 1024;
+const meminfo = (totalGib: number, availableGib: number) =>
+  `MemTotal:       ${totalGib * KB_PER_GIB} kB\nMemFree:         ${KB_PER_GIB} kB\nMemAvailable:   ${availableGib * KB_PER_GIB} kB\n`;
+/** /proc/stat with the busy jiffies split between user and system, as the pytest FakeProc writes it. */
+const stat = (busy: number, idle: number) => `cpu  ${Math.floor(busy / 2)} 0 ${busy - Math.floor(busy / 2)} ${idle} 0 0 0 0 0 0\ncpu0 1 2 3 4\n`;
+const files = (f: Record<string, FileSpec>, now?: number): Step => ({ op: "files", files: f, ...(now === undefined ? {} : { now }) });
+const proc = (mem: FileSpec, st: FileSpec) => files({ "proc/meminfo": mem, "proc/stat": st });
+const load = (name: string, steps: Step[]): Case => ({ name, module: "machine_load", steps });
+const read = (now?: number): Step => ({ op: "read", ...(now === undefined ? {} : { now }) });
+const samples: Step = { op: "samples" };
+const fresh = (now = 1000): Step => ({ op: "new", now });
+const memOnly = (text: string) => [proc(text, stat(0, 0)), fresh(), read(1001)];
+const statOnly = (text: string) => [proc(meminfo(8, 4), text), fresh(), read(1001), samples];
+
+export const LOAD_CASES: Case[] = [
+  // The pytest cases.
+  load("memory in use leaves out what the kernel can reclaim", [proc(meminfo(125, 26), stat(0, 0)), fresh(), read()]),
+  load("cpu is the busy share over the last minute (default window)", [
+    proc(meminfo(128, 32), stat(0, 0)), fresh(1000),
+    proc(meminfo(128, 32), stat(900, 100)), read(1030), samples,
+    proc(meminfo(128, 32), stat(1150, 850)), read(1090), samples,
+    read(1095), samples,
+  ]),
+  load("the first reading already has a cpu share", [proc(meminfo(128, 32), stat(0, 0)), fresh(1000), proc(meminfo(128, 32), stat(60, 40)), read(1002)]),
+  load("no proc means nothing to read", [fresh(), { op: "available" }, samples, read()]),
+  load("memory at 75 percent", [proc(meminfo(128, 32), stat(0, 0)), fresh(), read()]),
+
+  // Availability: both files must be regular files.
+  load("meminfo missing", [proc(null, stat(0, 0)), fresh(), samples, read()]),
+  load("stat missing", [proc(meminfo(8, 4), null), fresh(), samples, read()]),
+  load("meminfo is a folder", [files({ "proc/meminfo": { dir: true }, "proc/stat": stat(0, 0) }), fresh(), read()]),
+  load("files appear after start, then go away", [
+    fresh(), samples, proc(meminfo(8, 4), stat(3, 1)), { op: "available" }, read(1001), samples,
+    files({ "proc/meminfo": null }), { op: "available" }, read(1002), samples,
+  ]),
+  load("stat turns into a folder", [proc(meminfo(8, 4), stat(1, 1)), fresh(), files({ "proc/stat": { dir: true } }), read(1001), samples]),
+  load("a proc path given with a trailing slash and dot parts", [proc(meminfo(8, 2), stat(1, 3)), { op: "new", now: 5, proc: "./proc/./" }, read(6), files({ "proc/stat": null }), read(7)]),
+
+  // Malformed meminfo.
+  load("meminfo without MemTotal", memOnly("MemFree: 100 kB\nMemAvailable: 50 kB\n")),
+  load("meminfo with a word for a number", memOnly("MemTotal: lots kB\n")),
+  load("meminfo with only MemFree to go on", memOnly("MemTotal: 1000 kB\nMemFree: 250 kB\n")),
+  load("meminfo with neither available nor free", memOnly("MemTotal: 1000 kB\n")),
+  load("meminfo with a zero total", memOnly("MemTotal: 0 kB\nMemAvailable: 0 kB\n")),
+  load("meminfo prefers MemAvailable over MemFree in any order", memOnly("MemAvailable: 100 kB\nMemTotal: 400 kB\nMemFree: 300 kB\n")),
+  load("meminfo with lines lacking colons, values or a unit", memOnly("garbage line\n\nMemTotal:\nMemTotal: 200\nOdd: 1 2 3\n:\nMemAvailable:    \t 150 kB extra\n")),
+  load("meminfo with a key repeated (the last wins)", memOnly("MemTotal: 100 kB\nMemTotal: 300 kB\nMemAvailable: 30 kB\nMemAvailable: 60 kB\n")),
+  load("meminfo with unicode digits, signs and spaces", memOnly("MemTotal:\u3000\u0664\u0660\u0660 kB\nMemAvailable:\u2003+1_00\u00a0kB\n")),
+  load("meminfo with a bad underscore", memOnly("MemTotal: 1__0 kB\n")),
+  load("meminfo with carriage returns and form feeds", memOnly("MemTotal: 900 kB\rMemAvailable: 100 kB\r\nX\fMemFree: 3 kB\x1c\n")),
+  load("meminfo that isn't UTF-8", [proc({ hex: "4d656d546f74616c3a2031ff206b420a" }, stat(0, 0)), fresh(), read(1001)]),
+  load("meminfo with a negative available", memOnly("MemTotal: 100 kB\nMemAvailable: -100 kB\n")),
+  load("memory percent halves round to even (2.5 down, 3.5 up, 0.5 down)", [
+    proc("MemTotal: 200 kB\nMemAvailable: 195 kB\n", stat(0, 0)), fresh(), read(1001),
+    proc("MemTotal: 200 kB\nMemAvailable: 193 kB\n", stat(0, 0)), read(1002),
+    proc("MemTotal: 200 kB\nMemAvailable: 199 kB\n", stat(0, 0)), read(1003),
+    proc("MemTotal: 3 kB\nMemAvailable: 1 kB\n", stat(0, 0)), read(1004),
+  ]),
+  load("memory past float precision", memOnly(`MemTotal: ${"9".repeat(40)} kB\nMemAvailable: ${"3".repeat(39)} kB\n`)),
+  load("memory beyond the float range", memOnly(`MemTotal: 1 kB\nMemAvailable: -${"9".repeat(400)} kB\n`)),
+  load("a number over 4300 digits", memOnly(`MemTotal: ${"1".repeat(4301)} kB\n`)),
+  load("a 4300-digit number is still read", memOnly(`MemTotal: ${"1".repeat(4300)} kB\nMemAvailable: ${"1".repeat(4300)} kB\n`)),
+  load("a negative total still divides", memOnly("MemTotal: -4 kB\nMemAvailable: 1 kB\n")),
+  load("a result of exactly 4300 digits prints, 4301 does not", [
+    proc(`MemTotal: ${"1".repeat(4297)} kB\nMemAvailable: 0 kB\n`, stat(0, 0)), fresh(), read(1001),
+    proc(`MemTotal: ${"1".repeat(4298)} kB\nMemAvailable: 0 kB\n`, stat(0, 0)), read(1002),
+  ]),
+  load("a long bad literal is cut in the message", memOnly(`MemTotal: ${"x".repeat(300)} kB\n`)),
+
+  // Malformed /proc/stat.
+  load("stat without a cpu line", statOnly("cpu0 1 2 3 4\nintr 5\n")),
+  load("stat with a tab after cpu", statOnly("cpu\t1 2 3 4\n")),
+  load("stat with too few cpu values", [proc(meminfo(8, 4), "cpu  1 2 3\n"), fresh(), samples]),
+  load("stat with exactly four values (no iowait)", [proc(meminfo(8, 4), "cpu 0 0 0 0\n"), fresh(), proc(meminfo(8, 4), "cpu 10 20 30 40\n"), read(1001), samples]),
+  load("stat with five values counts iowait as idle", [proc(meminfo(8, 4), "cpu 0 0 0 0 0\n"), fresh(), proc(meminfo(8, 4), "cpu 10 0 0 40 50\n"), read(1001), samples]),
+  load("stat with guest columns left out of the total", [
+    proc(meminfo(8, 4), "cpu 0 0 0 0 0 0 0 0 0 0\n"), fresh(),
+    proc(meminfo(8, 4), "cpu 1 2 3 4 5 6 7 8 900 1000\n"), read(1001), samples,
+  ]),
+  load("stat with a word among the numbers", statOnly("cpu 1 2 x 4\n")),
+  load("stat where cpu0 comes first", [proc(meminfo(8, 4), "cpu0 9 9 9 9\ncpu  1 1 1 1\n"), fresh(), samples]),
+  load("stat that isn't UTF-8", [proc(meminfo(8, 4), { hex: "6370752020c3" }), fresh(), samples]),
+
+  // CPU share and the window.
+  load("no jiffies spent means no cpu share", [proc(meminfo(8, 4), stat(5, 5)), fresh(), read(1001)]),
+  load("counters that went backwards mean no cpu share", [proc(meminfo(8, 4), stat(50, 50)), fresh(), proc(meminfo(8, 4), "cpu 1 0 1 1 0 0 0 0\n"), read(1001)]),
+  load("cpu percent halves round to even", [
+    proc(meminfo(8, 4), stat(0, 0)), fresh(),
+    proc(meminfo(8, 4), stat(5, 195)), read(1001),
+    proc(meminfo(8, 4), stat(7, 393)), read(1002),
+  ]),
+  load("the window keeps exactly one sample at or before its start", [
+    proc(meminfo(8, 4), stat(0, 0)), fresh(0),
+    proc(meminfo(8, 4), stat(10, 10)), read(30), samples,
+    proc(meminfo(8, 4), stat(20, 40)), read(60), samples,
+    proc(meminfo(8, 4), stat(30, 50)), read(61), samples,
+    proc(meminfo(8, 4), stat(60, 60)), read(90), samples,
+    proc(meminfo(8, 4), stat(60, 100)), read(150), samples,
+    read(150.5), samples, read(1000), samples,
+  ]),
+  load("a custom window", [
+    proc(meminfo(8, 4), stat(0, 0)), { op: "new", now: 0, window: 10 },
+    proc(meminfo(8, 4), stat(10, 0)), read(5), samples,
+    proc(meminfo(8, 4), stat(10, 10)), read(15), samples,
+    proc(meminfo(8, 4), stat(20, 10)), read(25), samples,
+  ]),
+  load("a zero window keeps the oldest two samples", [
+    proc(meminfo(8, 4), stat(0, 0)), { op: "new", now: 0, window: 0 },
+    proc(meminfo(8, 4), stat(10, 10)), read(1), samples,
+    proc(meminfo(8, 4), stat(30, 10)), read(2), samples,
+    read(2), samples,
+  ]),
+  load("a reading whose memory fails still keeps its cpu sample", [
+    proc(meminfo(8, 4), stat(0, 0)), fresh(),
+    proc("MemFree: 1 kB\n", stat(1, 1)), read(1001), samples,
+    proc(meminfo(8, 4), stat(2, 2)), read(1002), samples,
+  ]),
+  load("huge jiffy counters", [
+    proc(meminfo(8, 4), `cpu ${"1".repeat(30)} 0 0 0\n`), fresh(),
+    proc(meminfo(8, 4), `cpu ${"1".repeat(30)}7 0 0 ${"3".repeat(31)}\n`), read(1001), samples,
+  ]),
+];
+
+
+// Environments. $BASE is the case's folder, $PY the Python running the driver (the fake commands
+// are small Python scripts both sides run the same way).
+const env = (name: string, steps: Step[]): Case => ({ name, module: "environments", steps });
+const printer = (output: string, { exit = 0, stderr = "" } = {}) =>
+  `import sys\nopen(${JSON.stringify("$BASE/runs")}, 'a').write('x')\nsys.stdout.write(${JSON.stringify(output)})\nsys.stderr.write(${JSON.stringify(stderr)})\nsys.exit(${exit})\n`;
+const cmd = (script = "envs.py") => ["$PY", "-I", `$BASE/${script}`];
+const script = (name: string, body: string) => files({ [name]: body });
+const lists = (output: string, opts?: { exit?: number; stderr?: string }) => script("envs.py", printer(output, opts));
+const listed = (envs: unknown[], extra: Record<string, unknown> = {}) => JSON.stringify({ environments: envs, ...extra });
+const newEnv = (extra: Record<string, unknown> = {}): Step => ({ op: "new", command: cmd(), ...extra });
+const readEnv = (now?: number): Step => ({ op: "read", ...(now === undefined ? {} : { now }) });
+const parse = (raw: string): Step => ({ op: "parse", raw });
+const runs: Step = { op: "text", path: "$BASE/runs" };
+const stopper = "import sys\nopen(" + JSON.stringify("$BASE/stopped") + ", 'a').write(sys.argv[-1] + '\\n')\n";
+const STOP = { stop_command: [...cmd("stop.py"), "--keep-data"] };
+const many = (n: number, f: (i: number) => unknown) => Array.from({ length: n }, (_, i) => f(i));
+
+export const ENV_CASES: Case[] = [
+  // The pytest cases.
+  env("the page lists what the command prints", [
+    lists(JSON.stringify({
+      title: "Stacks",
+      environments: [
+        { name: "feature-x", status: "running", session: "20261104_101500_ab12cd", links: [
+          { label: "app", url: "https://feature-x.example.test/" },
+          { label: "local file", url: "file:///etc/passwd" },
+          { label: "script", url: "javascript:alert(1)" },
+        ] },
+        { name: "half-up", status: "partial", detail: "3 of 7 running", session: "../../etc" },
+        { name: "odd", status: "exploded" },
+        { status: "running" },
+      ],
+      links: [{ label: "sign in", url: "https://gate.example.test/key" }],
+    })), newEnv(), readEnv(),
+  ]),
+  env("the title defaults when the command gives none", [lists(listed([])), newEnv(), readEnv()]),
+  env("a failing command says why (its last stderr line)", [lists("", { exit: 3, stderr: "warming up\nstate dir missing\n" }), newEnv(), readEnv()]),
+  env("output that isn't the expected JSON is an error", [lists("stack-a running\n"), newEnv(), readEnv()]),
+  env("a missing program is an error, not a crash", [{ op: "new", command: ["$BASE/nope"] }, readEnv()]),
+  env("reads close together run the command once", [lists(listed([])), newEnv({ ttl: 60 }), readEnv(), readEnv(), readEnv(), runs]),
+  env("a slow command times out", [script("slow.py", "import time\ntime.sleep(5)\n"), { op: "new", command: cmd("slow.py"), timeout: 0.3 }, readEnv()]),
+  env("memory shows only for a non-negative int", [lists(listed([
+    { name: "big", status: "running", memory: 6_500_000_000 },
+    { name: "odd", status: "running", memory: "lots" },
+    { name: "negative", status: "running", memory: -1 },
+    { name: "zero", status: "running", memory: 0 },
+    { name: "bool", status: "running", memory: true },
+    { name: "float", status: "running", memory: 1.5 },
+    { name: "huge", status: "running", memory: 10n ** 30n },
+  ].map(e => JSON.parse(JSON.stringify(e, (_k, v) => (typeof v === "bigint" ? Number(v) : v)))))), newEnv(), readEnv()]),
+  env("stop runs the owner's command with the name last", [
+    lists(listed([{ name: "old-feature", status: "running" }, { name: "done", status: "stopped" }])), script("stop.py", stopper),
+    newEnv(STOP), { op: "stop", name: "old-feature" }, { op: "text", path: "$BASE/stopped" }, { op: "state" },
+  ]),
+  env("stop only runs for environments the list shows running or partial", [
+    lists(listed([{ name: "done", status: "stopped" }, { name: "half", status: "partial" }])), script("stop.py", stopper),
+    newEnv(STOP), { op: "stop", name: "done" }, { op: "stop", name: "made-up" }, { op: "text", path: "$BASE/stopped" },
+    { op: "stop", name: "half" }, { op: "text", path: "$BASE/stopped" },
+  ]),
+  env("without a stop command nothing can be stopped", [lists(listed([{ name: "a", status: "running" }])), newEnv(), { op: "stop", name: "a" }]),
+  env("a failing stop says why", [
+    lists(listed([{ name: "a", status: "running" }])), script("fail.py", "import sys\nsys.stderr.write('unit is busy\\n')\nsys.exit(1)\n"),
+    newEnv({ stop_command: cmd("fail.py") }), { op: "stop", name: "a" }, { op: "state" },
+  ]),
+  env("a stop after the cache expired re-reads the list first", [
+    lists(listed([{ name: "a", status: "running" }])), script("stop.py", stopper), newEnv({ ...STOP, ttl: 5 }),
+    readEnv(0), lists(listed([{ name: "a", status: "stopped" }])), { op: "stop", name: "a", now: 4.9 }, { op: "text", path: "$BASE/stopped" },
+    readEnv(4.9), runs,
+  ]),
+  env("the cache lasts exactly ttl seconds", [
+    lists(listed([{ name: "a", status: "running" }])), newEnv({ ttl: 5 }),
+    readEnv(10), readEnv(14.999), runs, readEnv(15), runs,
+  ]),
+  env("a stop drops an in-flight read started before it finished", [
+    files({ "state.json": listed([{ name: "a", status: "running" }]) }),
+    script("list.py", [
+      "import pathlib, sys, time",
+      "base = pathlib.Path(" + JSON.stringify("$BASE") + ")",
+      "state = (base / 'state.json').read_text()",
+      "if (base / 'stop-started').exists() and not (base / 'release-poll').exists():",
+      "    (base / 'poll-started').write_text('1')",
+      "    while not (base / 'release-poll').exists(): time.sleep(0.02)",
+      "sys.stdout.write(state)",
+    ].join("\n") + "\n"),
+    script("stop.py", [
+      "import json, pathlib, time",
+      "base = pathlib.Path(" + JSON.stringify("$BASE") + ")",
+      "(base / 'stop-started').write_text('1')",
+      "while not (base / 'release-stop').exists(): time.sleep(0.02)",
+      "(base / 'state.json').write_text(json.dumps({'environments': [{'name': 'a', 'status': 'stopped'}]}))",
+    ].join("\n") + "\n"),
+    { op: "new", command: cmd("list.py"), stop_command: cmd("stop.py"), ttl: 5, now: 0 },
+    readEnv(),
+    { op: "start", id: "stop", call: { op: "stop", name: "a" } }, { op: "wait_file", path: "$BASE/stop-started" },
+    { op: "start", id: "poll", call: { op: "read" }, now: 10 }, { op: "wait_file", path: "$BASE/poll-started" },
+    files({ "release-stop": "1" }), { op: "await", id: "stop" }, { op: "state" },
+    files({ "release-poll": "1" }), { op: "await", id: "poll" }, { op: "state" },
+    readEnv(),
+  ]),
+  env("two reads at once share one run", [
+    script("envs.py", "import sys, time\nopen(" + JSON.stringify("$BASE/runs") + ", 'a').write('x')\ntime.sleep(0.2)\nsys.stdout.write('{\"environments\": []}')\n"),
+    newEnv(), { op: "start", id: "a", call: { op: "read" } }, { op: "start", id: "b", call: { op: "read" } },
+    { op: "await", id: "a" }, { op: "await", id: "b" }, runs, { op: "state" },
+  ]),
+  env("a failed read is not cached", [lists("nope"), newEnv(), readEnv(), lists(listed([])), readEnv(), runs]),
+
+  // Commands as text: shlex rules, ~ expansion, empty commands.
+  env("a command string is split like a shell", [{ op: "new", command: `"$PY" -I '$BASE/envs.py' a\\ b "c d" 'e"f' "g\\"h" i\\\\j "\\k" ''`, stop_command: "stop --now x" }]),
+  env("~ expands to HOME", [{ op: "new", command: "~/bin/envs --json", stop_command: ["~", "~nosuchuser-xyz/x", 3] }]),
+  env("the defaults: 5s cache, 20s run, 60s stop", [{ op: "new", command: "x", stop_command: "y" }]),
+  env("a session of exactly 120 and 1 characters", [parse(listed([{ name: "a", session: "s".repeat(120) }, { name: "b", session: "s" }, { name: "c", session: "s".repeat(121) }]))]),
+  env("a name of exactly 120, a detail of 200, a label of 60, a title of 40", [parse(listed([{ name: "n".repeat(121), detail: "d".repeat(201), links: [{ label: "l".repeat(61), url: "https://x.example.test" }] }], { title: "t".repeat(41) }))]),
+  env("an unclosed quote", [{ op: "new", command: "envs 'oops" }]),
+  env("a trailing backslash", [{ op: "new", command: "envs \\" }]),
+  env("an empty command", [{ op: "new", command: "" }]),
+  env("a blank command", [{ op: "new", command: " \t\n" }]),
+  env("an empty list", [{ op: "new", command: [] }]),
+  env("an empty stop command means none", [{ op: "new", command: "x", stop_command: "" }, { op: "new", command: "x", stop_command: [] }]),
+  env("a blank stop command is refused", [{ op: "new", command: "x", stop_command: "  " }]),
+  env("an empty program name", [{ op: "new", command: [""] }, readEnv()]),
+  env("a program that isn't executable", [files({ "plain.txt": "x" }), { op: "new", command: ["$BASE/plain.txt"] }, readEnv()]),
+  env("a program that is a folder", [files({ folder: { dir: true } }), { op: "new", command: ["$BASE/folder"] }, readEnv()]),
+  env("a bare name not on PATH", [{ op: "new", command: ["nako-no-such-command-xyz"] }, readEnv()]),
+  env("a script with no interpreter line", [files({ "noshebang.sh": "echo hi\n" }), { op: "exec", argv: ["/bin/chmod", "+x", "$BASE/noshebang.sh"], timeout: 10 },
+    { op: "new", command: ["$BASE/noshebang.sh"] }, readEnv()]),
+  env("a null byte in an argument", [{ op: "exec", argv: ["/bin/echo", "a\u0000b"], timeout: 5 }]),
+
+  // Exit codes, stderr and output decoding.
+  env("a failure with empty stderr names the exit code", [lists("", { exit: 7 }), newEnv(), readEnv()]),
+  env("a failure with blank stderr names the exit code", [lists("", { exit: 1, stderr: "  \n \n" }), newEnv(), readEnv()]),
+  env("a killed command shows the negative signal", [script("kill.py", "import os, signal\nos.kill(os.getpid(), signal.SIGTERM)\n"), { op: "new", command: cmd("kill.py") }, readEnv()]),
+  env("a long stderr line is cut at 200 characters", [lists("", { exit: 1, stderr: "é".repeat(150) + "x".repeat(100) + "\n" }), newEnv(), readEnv()]),
+  env("stderr that isn't UTF-8 is replaced", [script("bad.py", "import sys\nsys.stderr.buffer.write(b'bad \\xff\\xfe byte\\r\\nlast \\xc3 line\\r')\nsys.exit(2)\n"), { op: "new", command: cmd("bad.py") }, readEnv()]),
+  env("stdout that isn't UTF-8 is replaced before parsing", [script("bad.py", "import sys\nsys.stdout.buffer.write(b'{\"environments\": [{\"name\": \"a\\xff\", \"status\": \"running\"}]}')\n"), { op: "new", command: cmd("bad.py") }, readEnv()]),
+  env("stdout with carriage returns is kept as is", [lists('{"environments":\r\n[{"name": "a\\r\\nb", "detail": "x\ry"}]}'), newEnv(), readEnv()]),
+  env("a failure shows the program's base name", [script("fail.py", "import sys\nsys.exit(4)\n"), { op: "new", command: cmd("fail.py") }, readEnv()]),
+  env("the timeout text uses :g", [
+    script("slow.py", "import time\ntime.sleep(5)\n"),
+    { op: "exec", argv: cmd("slow.py"), timeout: 0.25 }, { op: "exec", argv: cmd("slow.py"), timeout: 0.0001 },
+    { op: "exec", argv: cmd("slow.py"), timeout: 0 }, { op: "exec", argv: cmd("slow.py"), timeout: -1 },
+    // A timeout at or below zero fires at once on both sides, so these reach the :g edges.
+    ...[-1234567.0, -123456.7, -999999.4, -999999.6, -0.00001, -0.0001234567, -1e16, -2.5].map(timeout => ({ op: "exec", argv: cmd("slow.py"), timeout })),
+  ]),
+  env("exec returns stdout as text", [{ op: "exec", argv: ["$PY", "-I", "-c", "print('hi é')"], timeout: 10 }]),
+
+  // parse: refusals with Python's json error text.
+  ...["", " ", "x", "{", '{"a"', '{"a":', '{"a":1,}', "[1,]", "[1 2]", '"ab', '"\\q"', '"\\u12"', "1 2", "\ufeff{}", "01", "[-]",
+    "1".repeat(4301), "-Infinity", "NaN", "null", "[]", '"environments"', "3", '{"environments": {}}', '{"environments": null}',
+    '{"Environments": []}', "[[" + "]]", '{"environments": [], "environments": "x"}', '{"environments": "x", "environments": []}']
+    .map((raw, i) => env(`parse refusal ${i}: ${JSON.stringify(raw).slice(0, 40)}`, [parse(raw)])),
+
+  // parse: the shapes kept.
+  env("parse keeps the command's order and skips bad items", [parse(listed([
+    "a string", 5, null, [], { name: "" }, { name: "   " }, { name: null }, { name: [] }, { name: {} },
+    { name: "z" }, { name: "a", status: "partial" }, { name: "z", status: "running" }, { name: 0 }, { name: false }, { name: true },
+    { name: 1.5 }, { name: 1e300 }, { name: -0.0 }, { name: 12345678901234567890 },
+  ]))]),
+  env("parse squashes and cuts text fields", [parse(listed([
+    { name: " a \t b\n\u3000c\u0085d\u200be ", detail: "x".repeat(199) + "é😀z" },
+    { name: "n".repeat(119) + "😀😀", detail: " ", status: "RUNNING" },
+    { name: "é".repeat(130), detail: 7 },
+  ], { title: "  T\u00a0i  t l e " + "t".repeat(40) }))]),
+  env("parse title from other types", [parse(listed([], { title: 0 })), parse(listed([], { title: 12.5 })), parse(listed([], { title: true })), parse(listed([], { title: [] })), parse(listed([], { title: "" })), parse('{"environments": [], "title": 1e16}'), parse('{"environments": [], "title": 1.0}'), parse('{"environments": [], "title": 1E-7}')]),
+  env("parse statuses are exact", [parse(listed(["running", "partial", "stopped", "Running", " running", null, 1, ["running"]].map((status, i) => ({ name: `e${i}`, status }))))]),
+  env("parse sessions must be word characters, dots or dashes", [parse(listed([
+    "20261104_101500_ab12cd", "a.b-c", "x".repeat(120), "x".repeat(121), "", "a b", "a/b", "../../etc", "ünï_çødé", "١٢٣", "a\n", "a\u00b2", "a\u2160",
+    "ab😀", 5, null, "a\u0300", "\u00aa", "_", "a\u200c",
+  ].map((session, i) => ({ name: `s${i}`, session }))))]),
+  env("parse caps the list at 200 items before skipping", [parse(listed([...many(5, () => ({})), ...many(200, i => ({ name: `e${i}` }))]))]),
+  env("parse keeps 200 items, not 201", [parse(listed(many(201, i => ({ name: `e${i}` }))))]),
+  env("parse caps links at 20 counting only kept ones", [parse(listed([{ name: "a", links: [...many(3, () => ({ url: "ftp://x.example.test" })), ...many(21, i => ({ url: `https://h${i}.example.test` }))] }]))]),
+  env("parse keeps 20 page links, not 21", [parse(listed([], { links: many(21, i => ({ label: `l${i}`, url: `http://p${i}.example.test` })) }))]),
+  env("parse link labels and urls", [parse(listed([], { links: [
+    { url: "https://Host.Example.Test:8443/x" }, { label: "", url: "HTTPS://UP.example.test" }, { label: "  ", url: "http://user:pw@Name.example.test" },
+    { label: 5, url: "https://five.example.test" }, { label: "l".repeat(70), url: "https://long.example.test" }, { url: "  https://pad.example.test  " },
+    { url: "https:no-slashes" }, { url: "https://" }, { url: "https://[::1]:80/" }, { url: "https://[FE80::1%Zone]/" }, { url: "http://ÉCOLE.example.test" },
+    { url: "\u0001https://c0.example.test" }, { url: "ht\ttp://tab.example.test" }, { url: "javascript:alert(1)" }, { url: "mailto:a@example.test" },
+    { url: "//no-scheme.example.test" }, { url: "1http://digit.example.test" }, { url: "https" }, { url: 0 }, { url: false }, { url: [] }, { url: null }, {},
+    "https://plain-string.example.test", { url: 12 }, { url: "https://a.example.test#frag" }, { url: "https://a.example.test?q=1" }, { url: "https://@" },
+    { url: "https://:8080" }, { url: "https://h.example.test:port" }, { label: null, url: "https://x" }, { label: [], url: "https://y" },
+  ] }))]),
+  env("parse links that aren't a list", [parse(listed([{ name: "a", links: { url: "https://x.example.test" } }], { links: "https://y.example.test" }))]),
+  ...[
+    "https://[::1", "https://::1]", "https://a[::1]", "https://[::1]x", "https://[1.2.3.4]", "https://[v1.x]", "https://[v1.]", "https://[vz.x]", "https://[nope]",
+    "https://[::1%]", "https://[::1%a%b]", "https://[1::2::3]", "https://[1:2:3:4:5:6:7:8:9]", "https://[:1:2:3:4:5:6:7]", "https://[1:2:3:4:5:6:7:]",
+    "https://[12345::]", "https://[::ffff:1.2.3.4]", "https://[::ffff:1.2.3.256]", "https://[::ffff:01.2.3.4]", "https://[1:2:3:4:5:6:7::]", "https://[::]",
+    "https://u@[::1]:80", "https://[::1]@host", "https://ex\u2100ample.test", "https://ex\uff03ample.test", "https://exa\u00e9mple.test", "https://[::1]]",
+    `https://[${"1:".repeat(30)}1]`, "https://[v1.x\n]",
+  ].map((url, i) => env(`parse bracketed or odd host ${i}: ${url.slice(0, 30)}`, [parse(listed([], { links: [{ url }] }))])),
+];
+
+export const CASES: Case[] = [...LOAD_CASES, ...ENV_CASES];

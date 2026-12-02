@@ -10,6 +10,10 @@ import { pyTypeName } from "./store/python.ts";
 export class PyTypeError extends Error {
   override name = "TypeError";
 }
+/** Python's ValueError, named as Python names it (push logs the class name). */
+export class ValueErrorNamed extends PyValueError {
+  override name = "ValueError";
+}
 /** `binascii.Error`, a ValueError subclass, for a bad length or padding. */
 export class BinasciiError extends PyValueError {
   override name = "Error";
@@ -20,7 +24,7 @@ const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789
 /** `base64.b64decode(text)` for a str. */
 export function b64decode(text: unknown): Uint8Array {
   if (typeof text !== "string") throw new PyTypeError(`argument should be a bytes-like object or ASCII string, not '${pyTypeName(text)}'`);
-  for (const ch of text) if (ch.codePointAt(0)! > 0x7f) throw new PyValueError("string argument should contain only ASCII characters");
+  for (const ch of text) if (ch.codePointAt(0)! > 0x7f) throw new ValueErrorNamed("string argument should contain only ASCII characters");
   const out: number[] = [];
   let quad = 0, left = 0, pads = 0, data = 0;
   for (const ch of text) {
@@ -46,6 +50,6 @@ export function b64decode(text: unknown): Uint8Array {
 /** `base64.urlsafe_b64decode(text)`: `-` and `_` read as `+` and `/`, which stay valid too. */
 export function urlsafeB64decode(text: unknown): Uint8Array {
   if (typeof text !== "string") return b64decode(text);
-  for (const ch of text) if (ch.codePointAt(0)! > 0x7f) throw new PyValueError("string argument should contain only ASCII characters");
+  for (const ch of text) if (ch.codePointAt(0)! > 0x7f) throw new ValueErrorNamed("string argument should contain only ASCII characters");
   return b64decode(text.replaceAll("-", "+").replaceAll("_", "/"));
 }

@@ -79,6 +79,11 @@ export class ShownFiles {
     if (expires >= this.clock() && files.has(wanted)) return files;
     return this.remember(session, await read());
   }
+
+  /** `shown.clear()`: a profile or backend switch forgets every chat's files. */
+  clear() {
+    this.#shown.clear();
+  }
 }
 
 export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, shown: ShownFiles, { inspector = null }: SessionsOptions = {}): Record<string, Handler> {

@@ -6,6 +6,9 @@ import { front, type Route } from "./front.ts";
 import { loginRoutes } from "./login.ts";
 import { portal, portalOrigin } from "./reply.ts";
 import { accountRoutes } from "./routes/account.ts";
+import { servicesRoutes } from "./routes/services.ts";
+import { Environments } from "./machine/environments.ts";
+import { ReleaseUpdate } from "./machine/release_update.ts";
 import { Store } from "./store/store.ts";
 
 // Listens where the Python server would (port and port+1) and passes every forwarded route to it on
@@ -14,6 +17,7 @@ const [configPath, portArg, pythonArg, routesArg] = process.argv.slice(2);
 if (!configPath || !portArg || !pythonArg) throw new Error("Usage: bun portal/server/front-main.ts <server.json> <port> <python-port> [routes.json]");
 const config = z.object({
   data: z.string(), origin: z.url(), android_cert_sha256: z.string().nullish(), android_release_dir: z.string().nullish(), desktop_release_dir: z.string().nullish(),
+  environments_command: z.unknown(), environments_stop_command: z.unknown(),
 }).parse(await Bun.file(configPath).json());
 const port = z.coerce.number().int().min(1).max(65534).parse(portArg);
 const python = z.coerce.number().int().min(1).max(65534).parse(pythonArg);
@@ -31,6 +35,10 @@ if (routes.some((route) => route.mode === "native")) {
     ...loginRoutes(db, config.origin, cert, clock),
     ...accountRoutes(store, portalOrigin(config.origin), {
       data: config.data, androidCert: cert, androidReleaseDir: config.android_release_dir || undefined, desktopReleaseDir: config.desktop_release_dir || undefined,
+    }),
+    ...servicesRoutes(store, portalOrigin(config.origin), {
+      environments: config.environments_command ? new Environments(config.environments_command, { stopCommand: config.environments_stop_command ?? null }) : null,
+      releaseUpdate: new ReleaseUpdate(),
     }),
   });
 }

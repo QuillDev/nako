@@ -333,21 +333,21 @@
   "method": "HEAD",
   "path": "/api/environments",
   "pattern": "/api/environments",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/environments",
   "pattern": "/api/environments",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "POST",
   "path": "/api/environments/{name}/stop",
   "pattern": "/api/environments/(?<name>[^{}/]+)/stop",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
@@ -396,21 +396,21 @@
   "method": "HEAD",
   "path": "/api/release",
   "pattern": "/api/release",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/release",
   "pattern": "/api/release",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "POST",
   "path": "/api/release/update",
   "pattern": "/api/release/update",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",

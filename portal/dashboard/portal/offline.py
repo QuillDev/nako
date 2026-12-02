@@ -1,6 +1,6 @@
 """A chat's transcript read straight from Hermes's session store, for when no gateway is connected.
 
-The gateway is what normally reads transcripts (`HermesBackend.thread`). When it's down (it
+The gateway is what normally reads transcripts (its `thread` call over the link). When it's down (it
 crashed, an update stopped it, it was never started), the portal server still has to show what a
 chat did: the person reading it in the app, or another machine's agent following a task it handed
 over. So the server reads `state.db` itself.

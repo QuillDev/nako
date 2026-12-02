@@ -3,12 +3,8 @@ they outlive a restart."""
 
 from __future__ import annotations
 
-import asyncio
-import importlib.util
-import json
 import sqlite3
 import time
-from pathlib import Path
 
 import pytest
 from conftest import LOCAL_TOKEN
@@ -16,27 +12,18 @@ from portal.group_overview import GroupInspector
 from portal.store import Store
 
 pytestmark = pytest.mark.asyncio
-ROOT = Path(__file__).resolve().parents[1]
 
 
-def _load(name, file):
-    spec = importlib.util.spec_from_file_location(name, ROOT / file)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+async def _local(world, method, path, body=None):
+    """The portal's loopback API, as the agent's group tools call it."""
+    response = await world.http.request(method, str(world.local.make_url(path)), json=body, headers={"Authorization": f"Bearer {LOCAL_TOKEN}"})
+    return response.status, await response.json()
 
 
-def _tools(world):
-    """The agent's group tools, pointed at the portal's loopback API the way the plugin wires them."""
-    mesh = _load("mesh_tools_for_groups", "mesh_tools.py")
-    mesh._api = lambda *_: (str(world.local.make_url("")).rstrip("/"), LOCAL_TOKEN)
-    tools = _load("groups_tools_under_test", "groups_tools.py")
-    tools.CALL = lambda method, path, body=None: mesh._call(method, path, body)
-
-    async def call(name, args=None, session=None):
-        return json.loads(await asyncio.to_thread(tools.TOOL_HANDLERS[name], args or {}, session_id=session))
-
-    return call
+async def _ok(world, method, path, body=None):
+    status, data = await _local(world, method, path, body)
+    assert status == 200, (path, data)
+    return data
 
 
 async def _sidebar(world):
@@ -49,24 +36,21 @@ async def test_the_agent_groups_chats_and_the_sidebar_shows_them_after_a_restart
     here = world.hermes.add_session("20261103_090000_aaaaaa", "fix stock check")
     world.hermes.add_session("20261103_090100_bbbbbb", "picking PR review")
     world.hermes.add_session("20261103_090200_cccccc", "tax forms")
-    tool = _tools(world)
 
     # The agent puts the chat it runs in, and another, into a new group.
-    created = await tool("group_add", {"group": "Warehouse app", "create": True}, session=here)
-    assert "error" not in created, created
-    await tool("group_add", {"group": "warehouse APP", "sessions": ["20261103_090100_bbbbbb"]})
+    await _ok(world, "POST", "/groups", {"name": "Warehouse app"})
+    await _ok(world, "POST", f"/sessions/{here}/group", {"group": "Warehouse app"})
+    await _ok(world, "POST", "/sessions/20261103_090100_bbbbbb/group", {"group": "warehouse APP"})
     assert await _sidebar(world) == {"fix stock check": "Warehouse app", "picking PR review": "Warehouse app", "tax forms": None}
 
-    listed = await tool("group_list", session=here)
-    assert listed["this_chat"] == here
-    [group] = listed["groups"]
+    [group] = await _ok(world, "GET", "/groups")
     assert (group["name"], group["color"]) == ("Warehouse app", "blue")
     assert sorted(c["title"] for c in group["chats"]) == ["fix stock check", "picking PR review"]
 
     # A second group takes the next free color; moving a chat there takes it out of the first.
-    assert (await tool("group_create", {"name": "Billing"}))["color"] == "green"
-    await tool("group_add", {"group": "Billing", "sessions": ["20261103_090100_bbbbbb"]})
-    await tool("group_update", {"group": "Billing", "name": "Billing migration", "color": "teal"})
+    assert (await _ok(world, "POST", "/groups", {"name": "Billing"}))["color"] == "green"
+    await _ok(world, "POST", "/sessions/20261103_090100_bbbbbb/group", {"group": "Billing"})
+    await _ok(world, "POST", "/groups/Billing", {"name": "Billing migration", "color": "teal"})
     rows = await (await world.http.get(world.url("/api/sessions"))).json()
     review = next(r for r in rows if r["title"] == "picking PR review")
     assert (review["group"]["name"], review["group"]["color"]) == ("Billing migration", "teal")
@@ -78,31 +62,30 @@ async def test_the_agent_groups_chats_and_the_sidebar_shows_them_after_a_restart
     assert {g["name"] for g in restarted.chat_groups().values()} == {"Warehouse app", "Billing migration"}
 
     # Taking a chat out, and deleting a group, leave the chats in the list ungrouped.
-    await tool("group_remove", session=here)
-    await tool("group_delete", {"group": "Billing migration"})
+    await _ok(world, "POST", f"/sessions/{here}/group", {"group": None})
+    await _ok(world, "POST", "/groups/Billing%20migration/remove", {})
     assert await _sidebar(world) == {"fix stock check": None, "picking PR review": None, "tax forms": None}
-    assert [g["name"] for g in (await tool("group_list"))["groups"]] == ["Warehouse app"]
+    assert [g["name"] for g in await _ok(world, "GET", "/groups")] == ["Warehouse app"]
 
 
 async def test_bad_group_changes_are_refused_and_change_nothing(world):
     await world.sign_up()
     chat = world.hermes.add_session("20261103_100000_dddddd", "assembly labels")
-    tool = _tools(world)
-    await tool("group_create", {"name": "Home server", "color": "orange"})
+    await _ok(world, "POST", "/groups", {"name": "Home server", "color": "orange"})
     before = (world.store.groups(), world.store.chat_groups())
 
-    for name, args, session in [
-        ("group_create", {"name": "home SERVER"}, None),
-        ("group_create", {"name": "   "}, None),
-        ("group_create", {"name": "Media", "color": "pink"}, None),
-        ("group_update", {"group": "Nope", "name": "x"}, None),
-        ("group_update", {"group": "Home server", "color": "magenta"}, None),
-        ("group_add", {"group": "Nope"}, chat),
-        ("group_add", {"group": "Home server", "sessions": ["20261103_100000_notreal"]}, None),
-        ("group_delete", {"group": "Nope"}, None),
+    for path, body in [
+        ("/groups", {"name": "home SERVER"}),
+        ("/groups", {"name": "   "}),
+        ("/groups", {"name": "Media", "color": "pink"}),
+        ("/groups/Nope", {"name": "x"}),
+        ("/groups/Home%20server", {"color": "magenta"}),
+        (f"/sessions/{chat}/group", {"group": "Nope"}),
+        ("/sessions/20261103_100000_notreal/group", {"group": "Home server"}),
+        ("/groups/Nope/remove", {}),
     ]:
-        result = await tool(name, args, session=session)
-        assert "error" in result, (name, args, result)
+        status, result = await _local(world, "POST", path, body)
+        assert status >= 400 and "error" in result, (path, body, status, result)
     assert (world.store.groups(), world.store.chat_groups()) == before
 
 
@@ -130,26 +113,27 @@ async def test_group_goal_overview_sorting_and_thread_metadata(world):
     s_wait = world.hermes.add_session("20261104_090200_wait01", "waiting on checks")
     s_need = world.hermes.add_session("20261104_090300_need01", "blocked on input")
     s_done = world.hermes.add_session("20261104_090400_done01", "finished cleanup")
-    tool = _tools(world)
 
-    made = await tool("group_create", {"name": "Nightly Refactor", "goal": "Unify web apps onto Bun and oxlint."})
+    made = await _ok(world, "POST", "/groups", {"name": "Nightly Refactor", "goal": "Unify web apps onto Bun and oxlint."})
     assert made["goal"] == "Unify web apps onto Bun and oxlint."
-    await tool("group_add", {"group": made["id"], "sessions": [s_idle, s_work, s_wait, s_need, s_done]})
+    for s in [s_idle, s_work, s_wait, s_need, s_done]:
+        await _ok(world, "POST", f"/sessions/{s}/group", {"group": made['id']})
 
-    await tool("group_thread_update", {"session": s_work, "task_state": "working", "summary": "Running bun check"})
-    await tool(
-        "group_thread_update",
+    await _ok(world, "POST", f"/sessions/{s_work}/meta", {"task_state": "working", "summary": "Running bun check"})
+    await _ok(
+        world,
+        "POST",
+        f"/sessions/{s_wait}/meta",
         {
-            "session": s_wait,
             "task_state": "waiting",
             "summary": "Waiting on GitHub CI",
             "links": [{"label": "portal#214", "url": "https://github.com/QuillDev/portal/pull/214", "kind": "pr"}],
         },
     )
-    await tool("group_thread_update", {"session": s_need, "task_state": "needs_you", "summary": "Need ok on schema"})
-    await tool("group_thread_update", {"session": s_done, "task_state": "done", "summary": "Merged and verified"})
+    await _ok(world, "POST", f"/sessions/{s_need}/meta", {"task_state": "needs_you", "summary": "Need ok on schema"})
+    await _ok(world, "POST", f"/sessions/{s_done}/meta", {"task_state": "done", "summary": "Merged and verified"})
 
-    overview = await tool("group_overview", {"group": "nightly refactor"})
+    overview = await _ok(world, "GET", "/groups/nightly%20refactor")
     assert overview["group"]["goal"] == "Unify web apps onto Bun and oxlint."
     assert [t["id"] for t in overview["threads"]] == [s_need, s_work, s_wait, s_idle, s_done]
     assert overview["counts"]["needs_you"] == 1
@@ -162,9 +146,9 @@ async def test_group_goal_overview_sorting_and_thread_metadata(world):
     assert wait_row["links"] == [{"label": "portal#214", "url": "https://github.com/QuillDev/portal/pull/214", "kind": "pr"}]
 
     # Updating and clearing the goal persists across store reloads.
-    await tool("group_update", {"group": made["id"], "goal": "Ship green CI across repos."})
+    await _ok(world, "POST", f"/groups/{made['id']}", {"goal": "Ship green CI across repos."})
     assert Store(world.store.path).group(made["id"])["goal"] == "Ship green CI across repos."
-    await tool("group_update", {"group": made["id"], "goal": ""})
+    await _ok(world, "POST", f"/groups/{made['id']}", {"goal": ""})
     assert Store(world.store.path).group(made["id"])["goal"] == ""
 
 
@@ -176,13 +160,13 @@ async def test_group_spawn_broadcast_and_archive_idle_behaviors(world):
     s_need = world.hermes.add_session("20261105_090300_need01", "needs decision")
     s_work = world.hermes.add_session("20261105_090400_work01", "active build")
     world.hermes.set_pinned(s_pinned, True)
-    tool = _tools(world)
 
-    group = await tool("group_create", {"name": "Release Prep", "goal": "Keep changes small and verified."})
-    await tool("group_add", {"group": group["id"], "sessions": [s_idle, s_done, s_pinned, s_need, s_work]})
-    await tool("group_thread_update", {"session": s_done, "task_state": "done"})
-    await tool("group_thread_update", {"session": s_need, "task_state": "needs_you"})
-    await tool("group_thread_update", {"session": s_work, "task_state": "working"})
+    group = await _ok(world, "POST", "/groups", {"name": "Release Prep", "goal": "Keep changes small and verified."})
+    for s in [s_idle, s_done, s_pinned, s_need, s_work]:
+        await _ok(world, "POST", f"/sessions/{s}/group", {"group": group['id']})
+    await _ok(world, "POST", f"/sessions/{s_done}/meta", {"task_state": "done"})
+    await _ok(world, "POST", f"/sessions/{s_need}/meta", {"task_state": "needs_you"})
+    await _ok(world, "POST", f"/sessions/{s_work}/meta", {"task_state": "working"})
 
     # Dry-run spawn previews the composed prompt without creating a thread.
     before_count = len(world.hermes.sessions)
@@ -234,7 +218,7 @@ async def test_group_spawn_broadcast_and_archive_idle_behaviors(world):
 
     # Archive-idle dry-run selects only unpinned idle/done threads and leaves them unarchived.
     # Mark the newly spawned thread as working so we verify active threads are skipped.
-    await tool("group_thread_update", {"session": new_sid, "task_state": "working"})
+    await _ok(world, "POST", f"/sessions/{new_sid}/meta", {"task_state": "working"})
     dry_arch = await (await world.post(f"/api/groups/{group['id']}/archive-idle", {"dry_run": True})).json()
     assert {t["id"] for t in dry_arch["targets"]} == {s_idle, s_done}
     assert not world.hermes.sessions[s_idle]["archived"]
@@ -354,20 +338,20 @@ async def test_group_lead_session_lifecycle_and_local_api(world):
     lead = world.hermes.add_session("20261106_090000_lead01", "orchestrate POCs")
     worker_a = world.hermes.add_session("20261106_090100_work01", "worker: PRs")
     worker_b = world.hermes.add_session("20261106_090200_work02", "worker: context")
-    tool = _tools(world)
 
     # Creating a group with lead_session automatically includes the lead chat and persists across restarts.
-    created = await tool("group_create", {"name": "Synthesis", "lead_session": lead})
+    created = await _ok(world, "POST", "/groups", {"name": "Synthesis", "lead_session": lead})
     assert created["lead_session"] == lead
-    await tool("group_add", {"group": created["id"], "sessions": [worker_a, worker_b]})
-    await tool("group_thread_update", {"session": worker_a, "task_state": "working", "summary": "Running checks"})
-    await tool("group_thread_update", {"session": worker_b, "task_state": "idle", "summary": "Done drafting"})
+    for s in [worker_a, worker_b]:
+        await _ok(world, "POST", f"/sessions/{s}/group", {"group": created['id']})
+    await _ok(world, "POST", f"/sessions/{worker_a}/meta", {"task_state": "working", "summary": "Running checks"})
+    await _ok(world, "POST", f"/sessions/{worker_b}/meta", {"task_state": "idle", "summary": "Done drafting"})
 
     restarted = Store(world.store.path)
     assert restarted.group(created["id"])["lead_session"] == lead
 
     # GET /local/groups/<id> separates lead from child workers and computes child_counts.
-    state = await tool("group_overview", {"group": created["id"]})
+    state = await _ok(world, "GET", f"/groups/{created['id']}")
     assert state["lead_session"] == lead
     assert state["lead"]["id"] == lead
     assert state["lead"]["is_lead"] is True
@@ -385,10 +369,10 @@ async def test_group_lead_session_lifecycle_and_local_api(world):
     assert world.hermes.sessions[worker_b]["archived"] is True
 
     # Promoting another chat updates lead_session; removing the lead from the group clears lead_session.
-    promoted = await tool("group_update", {"group": created["id"], "lead_session": worker_a})
+    promoted = await _ok(world, "POST", f"/groups/{created['id']}", {"lead_session": worker_a})
     assert promoted["lead_session"] == worker_a
-    await tool("group_remove", {"sessions": [worker_a]})
-    after_remove = await tool("group_overview", {"group": created["id"]})
+    await _ok(world, "POST", f"/sessions/{worker_a}/group", {"group": None})
+    after_remove = await _ok(world, "GET", f"/groups/{created['id']}")
     assert after_remove["lead_session"] is None
     assert after_remove["lead"] is None
 

@@ -1,7 +1,6 @@
 /**
  * Agent tools for linking GitHub PRs to Portal chats.
- * Talks to the portal server's loopback HTTP API (`<portalDir>/local-url` + `local-token`),
- * matching `prs_tools.py` in nako-portal.
+ * Talks to the portal server's loopback HTTP API (`<portalDir>/local-url` + `local-token`).
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";

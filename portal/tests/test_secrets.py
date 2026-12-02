@@ -1,12 +1,8 @@
 """The portal as the place the agent-secrets plugin asks for secrets and shows them."""
 
-import asyncio
-import importlib.util
 import json
-import sys
 
-import pytest
-from conftest import ORIGIN, ROOT, next_message
+from conftest import ORIGIN, next_message
 
 VALUE = "sk_test_51Hx-not-a-real-key"
 
@@ -107,59 +103,3 @@ async def test_a_shared_secret_line_reads_as_its_name_in_a_notification(world):
 
 
 # The adapter's half, against a stand-in for the agent-secrets API.
-
-
-class SecretsApi:
-    def __init__(self):
-        self.answers = []
-        self.open = {"sec-1"}
-
-    def answer(self, request_id, value=None, *, declined=False):
-        if request_id not in self.open:
-            return False
-        self.open.discard(request_id)
-        self.answers.append((request_id, value, declined))
-        return True
-
-
-def _plugin(monkeypatch, api):
-    monkeypatch.setitem(sys.modules, "agent_secrets", api)
-    spec = importlib.util.spec_from_file_location("nako_portal_secrets_test", ROOT / "__init__.py")
-    plugin = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(plugin)
-    return plugin
-
-
-async def test_the_adapter_hands_the_answer_to_agent_secrets(monkeypatch, tmp_path):
-    api = SecretsApi()
-    backend = _plugin(monkeypatch, api).HermesBackend(adapter=None, home=tmp_path)
-    await backend.resolve(_card(), {"value": VALUE})
-    assert api.answers == [("sec-1", VALUE, False)]
-    with pytest.raises(ValueError, match="no longer open"):
-        await backend.resolve(_card(), {"value": VALUE})
-
-
-async def test_the_surface_shows_a_card_in_the_chat_that_asked(monkeypatch):
-    plugin = _plugin(monkeypatch, SecretsApi())
-    sent = []
-
-    class Backend:
-        @staticmethod
-        def chat_of(session):
-            return {"20261101_080808_cccccc": "chat-abc"}.get(session)
-
-    class Adapter:
-        backend = Backend()
-
-        async def _hub(self, method, *args):
-            sent.append((method, *args))
-            return True
-
-    surface = plugin.SecretSurface(Adapter(), asyncio.get_running_loop())
-    request = {"id": "sec-9", "name": "GH_TOKEN", "note": "repo access", "replace": False}
-    # agent-secrets calls it from the agent's tool thread.
-    assert await asyncio.to_thread(surface.ask, "20261101_080808_cccccc", request) is True
-    assert sent == [("ask", "chat-abc", {"id": "sec-9", "method": "secret", "params": {"name": "GH_TOKEN", "note": "repo access", "replace": False}, "private": {"secret_request": "sec-9"}})]
-    assert await asyncio.to_thread(surface.ask, "20261101_090909_dddddd", request) is False
-    assert len(sent) == 1
-    assert surface.show_line("GH_TOKEN") == "SECRET:GH_TOKEN"

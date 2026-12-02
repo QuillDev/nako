@@ -1,43 +1,22 @@
 import asyncio
-import importlib.util
-from pathlib import Path
 
 from conftest import ORIGIN, next_message
 
-ROOT = Path(__file__).resolve().parents[1]
 
-
-def plugin_hooks():
-    spec = importlib.util.spec_from_file_location("nako_portal_live_tools_test", ROOT / "__init__.py")
-    plugin = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(plugin)
-
-    class Ctx:
-        def __init__(self):
-            self.hooks = {}
-
-        def register_hook(self, name, callback):
-            self.hooks[name] = callback
-
-        def register_platform(self, **entry):
-            pass
-
-    ctx = Ctx()
-    plugin.register(ctx)
-    return plugin, ctx.hooks
+async def tool(world, session, call_id, name, context="", state=None, status=None):
+    """A tool call starting (state "running") or ending, told to the hub over the link the way the
+    agent reports it: the call's id, name, a one-line preview and its state."""
+    await world.client.tell("tool", session, call_id, name, context, state or ("failed" if status == "error" else "done"))
 
 
 async def test_tool_calls_in_a_running_turn_reach_the_open_chat_live(world):
     sid = world.hermes.add_session("20261025_101010_cccccc", "flaky ci", messages=[("user", "why is shard 3 red")])
-    plugin, hooks = plugin_hooks()
-    plugin._LIVE_TOOLS.update(link=world.client, loop=asyncio.get_running_loop())
     release = asyncio.Event()
 
     async def turn(chat, session):
         await world.hub.turn_started(chat)
-        # The agent runs tools on its own thread, like Hermes does.
-        await asyncio.to_thread(hooks["pre_tool_call"], tool_name="terminal", args={"command": "gh run list"}, session_id=session, tool_call_id="call-1")
-        await asyncio.to_thread(hooks["post_tool_call"], tool_name="terminal", args={"command": "gh run list"}, session_id=session, tool_call_id="call-1", status="error")
+        await tool(world, session, "call-1", "terminal", "gh run list", "running")
+        await tool(world, session, "call-1", "terminal", "gh run list", status="error")
         await release.wait()
         await world.hub.turn_finished(chat, "success")
 
@@ -58,7 +37,7 @@ async def test_tool_calls_in_a_running_turn_reach_the_open_chat_live(world):
     await next_message(ws, lambda m: m.get("type") == "message.complete")
 
     # Outside a turn (another surface's agent, a finished chat) nothing is sent.
-    await asyncio.to_thread(hooks["pre_tool_call"], tool_name="terminal", args={}, session_id=sid, tool_call_id="call-2")
+    await tool(world, sid, "call-2", "terminal", "", "running")
     try:
         stray = await next_message(ws, lambda m: m.get("type") == "tool", timeout=0.3)
     except TimeoutError:
@@ -75,21 +54,19 @@ async def test_a_chat_opened_after_a_mid_turn_compaction_keeps_the_conversation_
     sid = world.hermes.add_session(
         "20261025_121212_eeeeee", "premio", messages=[("user", "list the sftp folders"), ("assistant", "13 folders, mostly order files")]
     )
-    plugin, hooks = plugin_hooks()
-    plugin._LIVE_TOOLS.update(link=world.client, loop=asyncio.get_running_loop())
     compacted, release = asyncio.Event(), asyncio.Event()
 
     async def turn(chat, session):
         await world.hub.turn_started(chat)
         await world.hub.outgoing(chat, "progress-1", "pulling a few samples first")
         world.hermes._row(session, "assistant", "pulling a few samples first")
-        await asyncio.to_thread(hooks["pre_tool_call"], tool_name="process", args={"action": "wait"}, session_id=session, tool_call_id="call-1")
+        await tool(world, session, "call-1", "process", "wait", "running")
         # Hermes compacts the context: the display read keeps every row and adds the restated request.
         world.hermes._row(session, "user", RESTATED + "\nyes, push it to the wms")
         compacted.set()
         await release.wait()
-        await asyncio.to_thread(hooks["post_tool_call"], tool_name="process", args={}, session_id=session, tool_call_id="call-1")
-        await asyncio.to_thread(hooks["pre_tool_call"], tool_name="terminal", args={"command": "bun test"}, session_id=session, tool_call_id="call-2")
+        await tool(world, session, "call-1", "process")
+        await tool(world, session, "call-2", "terminal", "bun test", "running")
         world.hermes._row(session, "assistant", "pushed")
         await world.hub.turn_finished(chat, "success")
 

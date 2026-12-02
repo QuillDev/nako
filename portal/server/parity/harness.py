@@ -158,6 +158,8 @@ class Side:
         self.name, self.data, self.fake, self.root = name, data, fake, root
         self.procs = []
         self.frames = []
+        # Each process writes its log here; a failed run keeps them with PARITY_KEEP=1.
+        self.logs = [(root / "python.log").open("wb"), (root / "bun.log").open("wb")]
 
     async def start(self, python_port, routes):
         env = {"HOME": str(self.root / "home"), "XDG_DATA_HOME": str(self.root / "xdg"), "LANG": "C.UTF-8", "PATH": str(self.root / "bin")}
@@ -167,7 +169,7 @@ class Side:
         config.write_text(json.dumps({"data": str(self.data), "origin": ORIGIN, "contact": "mailto:owner@example.test", "port": python_port, "code": CODE, "home": env["HOME"]}))
         self.procs.append(await asyncio.create_subprocess_exec(
             str(PORTAL / ".venv" / "bin" / "python"), str(PORTAL / "dashboard" / "serve.py"), str(config),
-            env=env, stdout=asyncio.subprocess.DEVNULL, stderr=open(self.root / "python.log", "wb"),  # noqa: SIM115
+            env=env, stdout=asyncio.subprocess.DEVNULL, stderr=self.logs[0],
         ))
         await reachable(python_port)
         await reachable(python_port + 1)
@@ -176,7 +178,7 @@ class Side:
             port = free_pair()
             front = await asyncio.create_subprocess_exec(
                 shutil.which("bun"), str(PORTAL / "server" / "front-main.ts"), str(config), str(port), str(python_port), str(routes),
-                env={**env, "PATH": os.environ["PATH"]}, stdout=asyncio.subprocess.PIPE, stderr=open(self.root / "bun.log", "wb"),  # noqa: SIM115
+                env={**env, "PATH": os.environ["PATH"]}, stdout=asyncio.subprocess.PIPE, stderr=self.logs[1],
             )
             self.procs.append(front)
             await asyncio.wait_for(front.stdout.readline(), 10)
@@ -200,6 +202,8 @@ class Side:
             if proc.returncode is None:
                 proc.terminate()
             await proc.wait()
+        for log in self.logs:
+            log.close()
 
 
 async def reachable(port):

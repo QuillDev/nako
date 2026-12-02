@@ -320,3 +320,60 @@ export const ENV_CASES: Case[] = [
 ];
 
 export const CASES: Case[] = [...LOAD_CASES, ...ENV_CASES];
+
+// machine_job and machine_ops. The fake agent is a Python script that logs its argv to calls.jsonl
+// and behaves as each case says; both sides run it with the same Python.
+const job = (name: string, steps: Step[]): Case => ({ name, module: "machine_job", steps });
+const fakeAgent = (behavior: string) => files({
+  "agent.py": [
+    "import json, pathlib, sys",
+    `calls = pathlib.Path(${JSON.stringify("$BASE/calls.jsonl")})`,
+    `state = pathlib.Path(${JSON.stringify("$BASE/ver")})`,
+    "with calls.open('a') as f: f.write(json.dumps(sys.argv[1:]) + chr(10))",
+  ].join("\n") + "\n" + behavior,
+});
+const AGENT = ["$PY", "$BASE/agent.py"];
+const jobFile = (state: Record<string, unknown>, raw?: string) => files({
+  "job.log": "",
+  "job.json": raw ?? JSON.stringify({ id: "j1", status: "starting", hermes: AGENT, platform: "linux", log: "$BASE/job.log", ...state }),
+});
+const runJob: Step = { op: "job", path: "$BASE/job.json", now: 1764633600.5 };
+const after: Step[] = [{ op: "text", path: "$BASE/job.json" }, { op: "text", path: "$BASE/calls.jsonl" }, { op: "text", path: "$BASE/job.log" }];
+const version = (line: string) => `if sys.argv[1:] == ['--version']: print(${JSON.stringify(line)}); sys.exit(0)\n`;
+const answer = (args: string[], out: string, code: number) => `if sys.argv[1:] == ${JSON.stringify(args)}: print(${JSON.stringify(out)}); sys.exit(${code})\n`;
+
+export const JOB_CASES: Case[] = [
+  // The pytest cases.
+  job("parse_version reads standard, rebranded and minimal lines", [
+    { op: "parse_version", text: "noise\nHermes Agent v0.22.5 (2026.9.24) · stable · commit 3333bbbb4444\n" },
+    { op: "parse_version", text: "Nako Agent v1.2.0-rc1 (2026.11.01) · main · git deadbeef1234" },
+    { op: "parse_version", text: "Hermes Agent v0.9.0" },
+    { op: "parse_version", text: "" },
+    { op: "parse_version", text: "not a version line" },
+  ]),
+  job("a start job runs gateway start without restarting", [
+    fakeAgent(version("Hermes Agent v0.22.2 (2026.9.1) · stable · commit 1111aaaa") + "print('gateway started'); sys.exit(0)\n"),
+    jobFile({ kind: "start", channel: null }), runJob, ...after,
+  ]),
+  job("a restart falls back to gateway start when restart fails", [
+    fakeAgent(version("Hermes Agent v0.22.2") + answer(["gateway", "restart"], "not running", 1) + answer(["gateway", "start"], "started fresh", 0) + "sys.exit(2)\n"),
+    jobFile({ kind: "restart", channel: null }), runJob, ...after,
+  ]),
+  job("an update passes the channel, records both versions and restarts", [
+    files({ ver: "v0.22.2 · stable · commit 1111aaaa" }),
+    fakeAgent("if sys.argv[1:] == ['--version']: print('Hermes Agent ' + state.read_text()); sys.exit(0)\n"
+      + "if sys.argv[1:2] == ['update']: state.write_text('v0.23.0 · beta · commit 9999ffff'); print('updated'); sys.exit(0)\n"
+      + answer(["gateway", "restart"], "restarted", 0) + "sys.exit(2)\n"),
+    jobFile({ kind: "update", channel: "beta" }), runJob, ...after,
+  ]),
+  job("a failed update still starts the gateway and marks the job failed", [
+    fakeAgent(version("Hermes Agent v0.22.2") + "if sys.argv[1:2] == ['update']: print('network error'); sys.exit(1)\n" + answer(["gateway", "restart"], "back up", 0) + "sys.exit(2)\n"),
+    jobFile({ kind: "update", channel: null }), runJob, ...after,
+  ]),
+  job("a missing command marks the job failed cleanly", [
+    files({ "job.log": "", "job.json": JSON.stringify({ id: "j1", kind: "restart", channel: null, status: "starting", hermes: ["$BASE/does-not-exist"], platform: "linux", log: "$BASE/job.log" }) }),
+    runJob, { op: "text", path: "$BASE/job.json" }, { op: "text", path: "$BASE/job.log" },
+  ]),
+];
+
+export const ALL_CASES: Case[] = [...CASES, ...JOB_CASES];

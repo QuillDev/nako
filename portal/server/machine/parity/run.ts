@@ -1,9 +1,11 @@
 // Runs the shared cases through the port, printing the same lines driver.py prints.
 import { existsSync, lstatSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { pyFloat } from "../../store/python.ts";
+import { PyFloat, pyFloat } from "../../store/python.ts";
 import { Environments, exec, MAX_ITEMS, MAX_LINKS, parse, STATUSES } from "../environments.ts";
+import { agentVersion, Job, LOG_TAIL, parseVersion, STEP_TIMEOUT, UPDATE_TIMEOUT } from "../machine_job.ts";
 import { MachineLoad, WARN_AT, WINDOW } from "../machine_load.ts";
+import { JOB_FILE, JOB_STALE, KINDS, MachineOps, taskName, UPSTREAM } from "../machine_ops.ts";
 import { PyError } from "../py.ts";
 import type { Case, FileSpec, Step } from "./cases.ts";
 
@@ -13,7 +15,9 @@ export function encode(value: unknown): unknown {
   if (typeof value === "bigint") return { int: intText(value) };
   if (typeof value === "number") return { float: pyFloat(value) };
   if (value instanceof Int) return { int: String(value.value) };
+  if (value instanceof PyFloat) return { float: pyFloat(value.value) };
   if (Array.isArray(value)) return value.map(encode);
+  if (value instanceof Map) return Object.fromEntries([...value].map(([k, v]) => [k, encode(v)]));
   return Object.fromEntries(Object.entries(value as object).map(([k, v]) => [k, encode(v)]));
 }
 
@@ -179,7 +183,67 @@ async function runEnv(c: Case, base: string, python: string) {
   return { steps: out, clock_calls: clock.calls, consts: encode([new Int(MAX_ITEMS), new Int(MAX_LINKS), [...STATUSES]]) };
 }
 
-const RUNNERS: Record<string, (c: Case, base: string, python: string) => object | Promise<object>> = { machine_load: runLoad, environments: runEnv };
+async function runJob(c: Case, base: string, python: string) {
+  const clock = new Clock();
+  let stamps = 0, ids = 0;
+  const stamp = () => `00:00:${String(++stamps).padStart(2, "0")}`;
+  const deps = { now: clock.tick, stamp, pid: () => 4242 };
+  const hub = { connected: false as unknown };
+  const spawned: string[] = [];
+  let ops: MachineOps | undefined;
+  const savedPath = process.env.PATH;
+  const out: unknown[] = [];
+  const opsOf = (attr: string) => {
+    if (!ops) throw new PyError("AttributeError", `'NoneType' object has no attribute '${attr}'`);
+    return ops;
+  };
+  try {
+    for (const raw of c.steps) {
+      const step = sub(raw, base, python) as Step;
+      if (step.now !== undefined) clock.now = step.now;
+      if (step.op === "files") {
+        put(base, step.files as Record<string, FileSpec>);
+        out.push(null);
+      } else if (step.op === "text") {
+        const path = step.path as string;
+        out.push(existsSync(path) && lstatSync(path).isFile() ? new TextDecoder().decode(await Bun.file(path).bytes()) : null);
+      } else if (step.op === "parse_version") out.push(attempt(() => parseVersion(step.text)));
+      else if (step.op === "version") out.push(await attemptAsync(() => agentVersion(step.agent as unknown[])));
+      else if (step.op === "job") out.push(await attemptAsync(() => new Job(step.path as string, deps).main()));
+      else if (step.op === "ops") {
+        out.push(attempt(() => {
+          ops = new MachineOps(step.data as string, step.home as string, (step.hermes as unknown[] | undefined) ?? null, hub, {
+            ...("agent" in step ? { agentName: step.agent as string } : {}),
+            ...("platform" in step ? { platform: step.platform as string } : {}),
+            clock: clock.tick,
+            spawn: jobPath => void spawned.push(jobPath),
+            newId: () => `${String(++ids).padStart(4, "0")}${"a".repeat(28)}`.slice(0, 12),
+            sleep: () => new Promise(() => {}),
+          });
+          return [ops.agent, ops.agentName, ops.platform, ops.jobPath];
+        }));
+      } else if (step.op === "path") {
+        process.env.PATH = step.value as string;
+        out.push(null);
+      } else if (step.op === "connected") {
+        hub.connected = step.value;
+        out.push(null);
+      } else if (step.op === "ops_job") out.push(attempt(() => opsOf("job").job()));
+      else if (step.op === "ops_running") out.push(attempt(() => opsOf("running").running()));
+      else if (step.op === "ops_refresh") out.push(await attemptAsync(() => opsOf("refresh").refresh()));
+      else if (step.op === "ops_start") out.push(await attemptAsync(() => opsOf("start").start(step.kind, step.channel ?? null)));
+      else if (step.op === "spawned") out.push([...spawned]);
+      else if (step.op === "task_name") out.push(attempt(() => taskName(step.home as string, step.agent as string)));
+      else throw new Error(`unknown op ${step.op}`);
+    }
+  } finally {
+    process.env.PATH = savedPath;
+  }
+  const consts = [new Int(UPDATE_TIMEOUT), new Int(STEP_TIMEOUT), new Int(LOG_TAIL), JOB_FILE, [...KINDS], new Int(JOB_STALE), UPSTREAM];
+  return { steps: out, clock_calls: clock.calls, consts: encode(consts) };
+}
+
+const RUNNERS: Record<string, (c: Case, base: string, python: string) => object | Promise<object>> = { machine_load: runLoad, environments: runEnv, machine_job: runJob };
 
 export async function runCases(cases: Case[], root: string, python: string): Promise<string[]> {
   const lines: string[] = [];

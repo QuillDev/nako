@@ -17,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "dashboard"))
 
-from portal import environments, machine_load  # noqa: E402
+from portal import environments, machine_job, machine_load, machine_ops  # noqa: E402
 
 
 def encode(value):
@@ -190,7 +190,98 @@ async def _run_env(case, base):
     return {"steps": out, "clock_calls": clock.calls, "consts": encode([environments.MAX_ITEMS, environments.MAX_LINKS, list(environments.STATUSES)])}
 
 
-RUNNERS = {"machine_load": run_load, "environments": run_env}
+class Hub:
+    connected = False
+
+
+def run_job(case, base):
+    """machine_job.Job and machine_ops.MachineOps with the clock, pid, ids and log stamps injected."""
+    clock = Clock()
+    stamps = [0]
+
+    def stamp(_fmt):
+        stamps[0] += 1
+        return f"00:00:{stamps[0]:02d}"
+
+    saved = machine_job.time.strftime, machine_job.time.time, machine_job.os.getpid, machine_ops.uuid.uuid4
+    ids = [0]
+
+    class Id:
+        def __init__(self):
+            ids[0] += 1
+            self.hex = f"{ids[0]:04d}" + "a" * 28
+
+    machine_job.time.strftime = stamp
+    machine_job.time.time = clock
+    machine_job.os.getpid = lambda: 4242
+    machine_ops.uuid.uuid4 = Id
+    saved_path = os.environ["PATH"]
+    hub = Hub()
+    ops = None
+    spawned = []
+    out = []
+    try:
+        loop = asyncio.new_event_loop()
+        for raw in case["steps"]:
+            step = sub(raw, base)
+            op = step["op"]
+            if "now" in step:
+                clock.now = float(step["now"])
+            if op == "files":
+                put(base, step["files"])
+                out.append(None)
+            elif op == "text":
+                path = Path(step["path"])
+                out.append(path.read_bytes().decode("utf-8", "replace") if path.is_file() else None)
+            elif op == "parse_version":
+                out.append(attempt(lambda step=step: machine_job.parse_version(step["text"])))
+            elif op == "version":
+                out.append(attempt(lambda step=step: machine_job.hermes_version(step["agent"])))
+            elif op == "job":
+                out.append(attempt(lambda step=step: machine_job.Job(step["path"]).main()))
+            elif op == "ops":
+                kwargs = {k: step[k] for k in ("agent", "platform") if k in step}
+                # The default clock is bound when the module loads, so it is passed in.
+                kwargs["clock"] = clock
+
+                def make(step=step, kwargs=kwargs):
+                    nonlocal ops
+                    ops = machine_ops.MachineOps(step["data"], step["home"], step.get("hermes"), hub, **kwargs)
+                    ops._spawn = lambda: spawned.append(str(ops.job_path))
+                    return [ops.hermes, ops.agent, ops.platform, str(ops.job_path)]
+
+                out.append(attempt(make))
+            elif op == "path":
+                os.environ["PATH"] = step["value"]
+                out.append(None)
+            elif op == "connected":
+                hub.connected = step["value"]
+                out.append(None)
+            elif op == "ops_job":
+                out.append(attempt(ops.job))
+            elif op == "ops_running":
+                out.append(attempt(ops.running))
+            elif op == "ops_refresh":
+                out.append(attempt(lambda: loop.run_until_complete(ops.refresh())))
+            elif op == "ops_start":
+                out.append(attempt(lambda step=step: loop.run_until_complete(ops.start(step["kind"], step.get("channel")))))
+            elif op == "spawned":
+                out.append(list(spawned))
+            elif op == "task_name":
+                out.append(attempt(lambda step=step: machine_ops._task_name(step["home"], step["agent"])))
+            else:
+                raise SystemExit(f"unknown op {op}")
+        for task in asyncio.all_tasks(loop):
+            task.cancel()
+        loop.close()
+    finally:
+        os.environ["PATH"] = saved_path
+        machine_job.time.strftime, machine_job.time.time, machine_job.os.getpid, machine_ops.uuid.uuid4 = saved
+    consts = [machine_job.UPDATE_TIMEOUT, machine_job.STEP_TIMEOUT, machine_job.LOG_TAIL, machine_ops.JOB_FILE, list(machine_ops.KINDS), machine_ops.JOB_STALE, machine_ops.UPSTREAM]
+    return {"steps": out, "clock_calls": clock.calls, "consts": encode(consts)}
+
+
+RUNNERS = {"machine_load": run_load, "environments": run_env, "machine_job": run_job}
 
 
 def main():

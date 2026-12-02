@@ -819,6 +819,7 @@ export type PRServiceOptions = {
 };
 
 type Raw = Dict;
+/** A task created with asyncio.ensure_future first runs on a later loop turn, not inside its creator. */
 const tick = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
 /** Caches read-only GitHub PR snapshots with disk persistence, delta refresh, and rate-limit backoff. */
@@ -941,7 +942,6 @@ export class PRService {
     if (this.diskLoaded || this.raw !== null) return this.raw !== null;
     this.diskLoaded = true;
     if (this.cachePath !== null) {
-      await tick();
       const cached = loadDiskCache(this.cachePath, this.warn);
       if (cached !== null) {
         const [raw, inferred, cachedDb] = cached;
@@ -961,7 +961,6 @@ export class PRService {
       }
     }
     if (this.seedDb !== null) {
-      await tick();
       const seed = loadSeedSnapshot(this.seedDb, this.warn);
       if (seed !== null) {
         this.raw = seed;
@@ -1008,7 +1007,6 @@ export class PRService {
     for (const key of due.keys()) this.linkChecked.set(key as string, now);
     let states: unknown;
     try {
-      await tick();
       states = await this.linkLookup(due.values());
     } catch (error) {
       this.warn(`prs: could not look up linked PRs: ${errorText(error)}`);
@@ -1027,13 +1025,11 @@ export class PRService {
     const [raw, stale, refreshing, error] = await this.loadRaw(opts.refresh ?? false, opts.passive ?? false);
     const stateDb = this.stateDb();
     if (stateDb !== this.inferredDb) {
-      await tick();
       this.inferred = stateDb && isFile(stateDb) ? inferPrOwners(iter(or(get(raw, "prs"), [])), stateDb) : null;
       this.inferredDb = stateDb;
     }
     const explicit = await this.store.session_prs();
     const chatGroups = await this.store.chat_groups();
-    await tick();
     const meta = sessionMeta(stateDb);
     return assembleView(raw, {
       explicit_links: explicit,
@@ -1104,7 +1100,6 @@ export class PRService {
       inferred = {};
       for (const k of prKeys) put(inferred, str(k), get(this.inferred, k));
     } else if (stateDb && isFile(stateDb)) {
-      await tick();
       inferred = inferPrOwners(iter(or(get(raw, "prs"), [])), stateDb);
     } else {
       inferred = {};
@@ -1123,7 +1118,6 @@ export class PRService {
       this.backoffUntil = 0;
     }
     if (this.cachePath !== null) {
-      await tick();
       saveDiskCache(this.cachePath, raw, inferred, stateDb, this.warn);
     }
     await this.settleLinks(raw);

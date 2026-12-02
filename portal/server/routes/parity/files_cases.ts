@@ -1,6 +1,6 @@
 /** Cases for /api/file, signing out and removing a passkey. File paths point into a fixture tree
  * built by `fixtures(root)`; every path check the route makes gets its own request. */
-import { chmodSync, closeSync, mkdirSync, openSync, symlinkSync, writeFileSync, ftruncateSync } from "node:fs";
+import { chmodSync, closeSync, mkdirSync, openSync, readdirSync, symlinkSync, utimesSync, writeFileSync, ftruncateSync } from "node:fs";
 import { join } from "node:path";
 
 type Step = { method?: string; path: string; login?: "current" | "second" | "other" | null; origin?: string | null; headers?: Record<string, string> } | { hub: { connected?: boolean; transcripts?: Record<string, unknown[]> } };
@@ -37,6 +37,12 @@ export function fixtures(root: string) {
   symlinkSync(join(files, "dir"), join(files, "link-to-dir"));
   Bun.spawnSync(["mkfifo", join(files, "pipe")]);
   writeFileSync(join(home, "doc.pdf"), "in the home folder");
+  // The HTTP answers include ETag and Last-Modified, so pin the source mtime.
+  for (const dir of [files, home]) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isFile()) utimesSync(join(dir, entry.name), 1764633600, 1764633600);
+    }
+  }
   return { files, home };
 }
 

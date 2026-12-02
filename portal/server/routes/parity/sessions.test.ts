@@ -1,20 +1,23 @@
 /** Exact parity with server.py's chat routes: every scenario in sessions_cases.ts runs through the real
  * Python portal (sessions_driver.py) and through routes/sessions.ts over hub/hub.ts, with the same
  * scripted backend; answers, backend calls and stored read marks must be the same text.
- * Needs the portal's Python (`bash scripts/setup.sh`); NAKO_PARITY_PYTHON picks another one. */
+ * Needs the portal's Python (`bash scripts/setup.sh`); NAKO_PARITY_PYTHON picks another one.
+ * From portal/server: PARITY_RECORD=1 bun test routes/parity/sessions.test.ts
+ * PARITY_NO_PYTHON=1 uses the recorded answers without starting Python. */
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { Hub } from "../../hub/hub.ts";
 import { portal, portalOrigin } from "../../reply.ts";
 import { pyJson, pyParse } from "../../store/python.ts";
 import { Store } from "../../store/store.ts";
 import { ShownFiles, sessionsRoutes } from "../sessions.ts";
 import { scenarios, type Scenario } from "./sessions_cases.ts";
+import { routeParity } from "./recorded.ts";
 
 const here = import.meta.dir;
-const python = process.env.NAKO_PARITY_PYTHON ?? resolve(here, "../../../.venv/bin/python");
+const parity = routeParity("sessions", "hub");
 const ORIGIN = "https://portal.example.test";
 
 function backend(world: Scenario["world"], calls: unknown[]) {
@@ -69,11 +72,13 @@ async function runScenario(scenario: Scenario, root: string) {
 test("the chat routes answer as server.py's do in every scenario", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-sessions-parity-"));
   try {
-    const file = join(root, "scenarios.json");
-    writeFileSync(file, JSON.stringify(scenarios));
-    const out = Bun.spawnSync([python, "-I", join(here, "sessions_driver.py"), file], { stdout: "pipe", stderr: "pipe" });
-    if (out.exitCode !== 0) throw new Error(`sessions_driver.py failed:\n${out.stderr.toString()}`);
-    const expected = out.stdout.toString().split("\n").slice(0, -1);
+    const expected = await parity.answers(() => {
+      const file = join(root, "scenarios.json");
+      writeFileSync(file, JSON.stringify(scenarios));
+      const out = Bun.spawnSync([parity.python, "-I", join(here, "sessions_driver.py"), file], { stdout: "pipe", stderr: "pipe" });
+      if (out.exitCode !== 0) throw new Error(`sessions_driver.py failed:\n${out.stderr.toString()}`);
+      return out.stdout.toString().split("\n").slice(0, -1);
+    });
     expect(expected.length).toBe(scenarios.length);
     const differ = [];
     for (const [i, scenario] of scenarios.entries()) {

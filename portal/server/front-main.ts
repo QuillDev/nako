@@ -4,10 +4,11 @@ import { join } from "node:path";
 import { z } from "zod";
 import { AgentLink } from "./agent-link.ts";
 import { front, type Route } from "./front.ts";
-import { loginRoutes } from "./login.ts";
+import { Ceremonies, loginRoutes } from "./login.ts";
 import { portal, portalOrigin } from "./reply.ts";
 import { accountRoutes } from "./routes/account.ts";
 import { mcpRoutes } from "./routes/mcp.ts";
+import { signupRoutes } from "./routes/signup.ts";
 import { secretsRoutes } from "./routes/secrets.ts";
 import { servicesRoutes } from "./routes/services.ts";
 import { Environments } from "./machine/environments.ts";
@@ -38,8 +39,12 @@ if (routes.some((route) => route.mode === "native")) {
   db.run("PRAGMA busy_timeout=5000");
   const clock = parityClock();
   const cert = config.android_cert_sha256 ?? undefined;
+  const store = new Store(join(config.data, "portal.db"), { clock });
+  // Sign-in and registration share one table of pending ceremonies, as in Python.
+  const ceremonies = new Ceremonies(clock ?? (() => Date.now() / 1000));
   native = portal(portalOrigin(config.origin), {
-    ...loginRoutes(db, config.origin, cert, clock),
+    ...loginRoutes(db, config.origin, cert, clock, ceremonies),
+    ...signupRoutes(store, portalOrigin(config.origin), ceremonies, cert),
     ...accountRoutes(store, portalOrigin(config.origin), {
       data: config.data, androidCert: cert, androidReleaseDir: config.android_release_dir || undefined, desktopReleaseDir: config.desktop_release_dir || undefined,
     }),

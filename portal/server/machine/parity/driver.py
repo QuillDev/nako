@@ -108,9 +108,9 @@ def run_load(case, base):
 
 
 def sub(value, base):
-    """$BASE is the case's folder, $PY the Python running this driver."""
+    """$BASE is the case's folder, $BUN the Bun executable for the fake commands."""
     if isinstance(value, str):
-        return value.replace("$BASE", str(base)).replace("$PY", sys.executable)
+        return value.replace("$BASE", str(base)).replace("$BUN", os.environ["PARITY_BUN"])
     if isinstance(value, list):
         return [sub(v, base) for v in value]
     if isinstance(value, dict):

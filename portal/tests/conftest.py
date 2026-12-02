@@ -760,7 +760,7 @@ async def world(tmp_path, monkeypatch):
     link = GatewayLink(SERVER_CODE, store=store)
     hub = Hub(link, alert=lambda *a: alerts.append(a))
     link.serve(hub)
-    portal = Portal(hub, store, origin=ORIGIN, web_root=ROOT / "dashboard" / "web")
+    portal = Portal(hub, store, origin=ORIGIN, web_root=ROOT / "web-dist")
     link.on_change = portal.gateway_changed
     portal_server = TestServer(portal.app())
     await portal_server.start_server()

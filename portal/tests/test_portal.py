@@ -111,7 +111,7 @@ async def test_https_logout_deletes_host_cookie_with_secure_attribute(world):
     from aiohttp.test_utils import TestServer
     from portal.server import Portal
 
-    portal = Portal(world.hub, world.store, origin="https://portal.test", web_root=ROOT / "dashboard" / "web")
+    portal = Portal(world.hub, world.store, origin="https://portal.test", web_root=ROOT / "web-dist")
     server = TestServer(portal.app())
     await server.start_server()
     try:
@@ -370,7 +370,7 @@ async def test_a_delivered_html_file_opens_inline_in_sandbox_and_downloads_as_at
 
 
 async def test_built_files_are_kept_by_the_browser_and_the_page_is_always_checked(world):
-    built = next((ROOT / "dashboard" / "web" / "assets").iterdir()).name
+    built = next((ROOT / "web-dist" / "assets").iterdir()).name
     asset = await world.http.get(world.url(f"/assets/{built}"))
     assert (asset.status, asset.headers["Cache-Control"]) == (200, "public, max-age=31536000, immutable")
     # The page and the service worker name the current build, so they're checked on every load.

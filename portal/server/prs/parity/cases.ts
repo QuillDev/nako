@@ -798,7 +798,7 @@ const fsCases: Case[] = [
   { name: "load_seed_snapshot missing", fn: "load_seed_snapshot", args: ["$PATH:missing.db"] },
   ...["cache-garbage.gz", "cache-notjson.gz", "cache-noprs.gz", "cache-list.gz", "cache-odd.gz", "missing.gz"].map(f => ({ name: `load_disk_cache ${f}`, fn: "load_disk_cache", args: [`$PATH:${f}`] })),
   { name: "load_disk_cache none", fn: "load_disk_cache", args: [null] },
-  { name: "cache round trip full", fn: "cache", args: [{ viewer: "alice", taken_at: NOW, prs: [pr(1, { title: "Ünïcode ✨ \u2028 \"quotes\"" })], merged: [], nan: "NaN" }, { [`${REPO}#1`]: { session: "s", title: "t", source: "portal", archived: false, explicit: false }, [`${REPO}#2`]: null }, "/tmp/nako-parity-home/state.db"] },
+  { name: "cache round trip full", fn: "cache", args: [{ viewer: "alice", taken_at: NOW, prs: [pr(1, { title: "Ünïcode ✨ \u2028 \"quotes\"" })], merged: [], nan: "NaN" }, { [`${REPO}#1`]: { session: "s", title: "t", source: "portal", archived: false, explicit: false }, [`${REPO}#2`]: null }, "/parity-home/state.db"] },
   { name: "cache round trip no inferred", fn: "cache", args: [{ prs: [] }, null, null] },
 ];
 

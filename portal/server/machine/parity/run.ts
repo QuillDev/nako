@@ -5,7 +5,7 @@ import { PyFloat, pyFloat, StoreError } from "../../store/python.ts";
 import { Environments, exec, MAX_ITEMS, MAX_LINKS, parse, STATUSES } from "../environments.ts";
 import { agentVersion, Job, type JobDeps, LOG_TAIL, parseVersion, STEP_TIMEOUT, UPDATE_TIMEOUT } from "../machine_job.ts";
 import { MachineLoad, WARN_AT, WINDOW } from "../machine_load.ts";
-import { CHECK_EVERY, ref, ReleaseUpdate, START_GRACE } from "../release_update.ts";
+import { CHECK_EVERY, fetchWith, ref, ReleaseUpdate, runWith, START_GRACE } from "../release_update.ts";
 import { RestartPanel, type Backend, type PanelPortal } from "../restart_panel.ts";
 import { Store } from "../../store/store.ts";
 import { JOB_FILE, JOB_STALE, KINDS, MachineOps, taskName, UPSTREAM } from "../machine_ops.ts";
@@ -111,11 +111,11 @@ function runLoad(c: Case, base: string) {
 const asciiJson = (value: unknown) =>
   JSON.stringify(value).replace(/[\u007f-\uffff]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
 
-/** $BASE is the case's folder, $PY the Python the driver runs under. */
-function sub(value: unknown, base: string, python: string): unknown {
-  if (typeof value === "string") return value.replaceAll("$BASE", base).replaceAll("$PY", python);
-  if (Array.isArray(value)) return value.map(v => sub(v, base, python));
-  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, sub(v, base, python)]));
+/** $BASE is the case's folder, $BUN the Bun executable for the fake commands. */
+function sub(value: unknown, base: string, bun: string): unknown {
+  if (typeof value === "string") return value.replaceAll("$BASE", base).replaceAll("$BUN", bun);
+  if (Array.isArray(value)) return value.map(v => sub(v, base, bun));
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, sub(v, base, bun)]));
   return value;
 }
 
@@ -136,13 +136,13 @@ async function waitFile(path: string) {
   return false;
 }
 
-/** The python version of `env.x` when the constructor failed and env is still None. */
+/** The Python version of `env.x` when the constructor failed and env is still None. */
 const made = (env: Environments | undefined, attr: string) => {
   if (!env) throw new PyError("AttributeError", `'NoneType' object has no attribute '${attr}'`);
   return env;
 };
 
-async function runEnv(c: Case, base: string, python: string) {
+async function runEnv(c: Case, base: string, bun: string) {
   const clock = new Clock();
   let env: Environments | undefined;
   const tasks = new Map<string, Promise<unknown>>();
@@ -167,7 +167,7 @@ async function runEnv(c: Case, base: string, python: string) {
     throw new Error(`unknown op ${step.op}`);
   };
   for (const raw of c.steps) {
-    const step = sub(raw, base, python) as Step;
+    const step = sub(raw, base, bun) as Step;
     if (step.now !== undefined) clock.now = step.now;
     if (step.op === "files") {
       put(base, step.files as Record<string, FileSpec>);
@@ -187,7 +187,7 @@ async function runEnv(c: Case, base: string, python: string) {
   return { steps: out, clock_calls: clock.calls, consts: encode([new Int(MAX_ITEMS), new Int(MAX_LINKS), [...STATUSES]]) };
 }
 
-async function runJob(c: Case, base: string, python: string) {
+async function runJob(c: Case, base: string, bun: string) {
   const clock = new Clock();
   let stamps = 0, ids = 0;
   const stamp = () => `00:00:${String(++stamps).padStart(2, "0")}`;
@@ -209,7 +209,7 @@ async function runJob(c: Case, base: string, python: string) {
   };
   try {
     for (const raw of c.steps) {
-      const step = sub(raw, base, python) as Step;
+      const step = sub(raw, base, bun) as Step;
       if (step.now !== undefined) clock.now = step.now;
       if (step.op === "files") {
         put(base, step.files as Record<string, FileSpec>);
@@ -297,13 +297,13 @@ class FakeWorld {
 const toPy = (v: unknown): unknown =>
   Array.isArray(v) ? v.map(toPy) : v && typeof v === "object" ? new Map(Object.entries(v).map(([k, x]) => [k, toPy(x)])) : v;
 
-async function runRelease(c: Case, base: string, python: string) {
+async function runRelease(c: Case, base: string, bun: string) {
   const clock = new Clock();
   const world = new FakeWorld(base);
   let update: ReleaseUpdate | undefined;
   const out: unknown[] = [];
   for (const raw of c.steps) {
-    const step = sub(raw, base, python) as Step;
+    const step = sub(raw, base, bun) as Step;
     if (step.now !== undefined) clock.now = step.now;
     if (step.op === "files") {
       put(base, step.files as Record<string, FileSpec>);
@@ -320,6 +320,23 @@ async function runRelease(c: Case, base: string, python: string) {
       out.push([...world.calls]);
       world.calls.length = 0;
     } else if (step.op === "ref") out.push(attempt(() => ref(step.version as string), true));
+    else if (step.op === "real_run") {
+      // The module's own runner, with the timeout it hands the process runner recorded.
+      const seen: unknown[] = [];
+      const runner = runWith((argv, timeout, mode) => {
+        seen.push(new Int(timeout));
+        return runProcess(argv, timeout, mode);
+      });
+      out.push([await attemptAsync(() => runner(step.argv as string[]), true), encode(seen)]);
+    } else if (step.op === "real_fetch") {
+      // The module's own GitHub fetch, answered locally, with the url, Accept and timeout recorded.
+      const seen: unknown[] = [];
+      const fetcher = fetchWith(async (url, accept, timeout) => {
+        seen.push([url, accept, new Int(timeout)]);
+        return new Response(step.body as string);
+      });
+      out.push([await attemptAsync(async () => fetcher(step.url as string), true), encode(seen)]);
+    }
     else if (step.op === "state") out.push(encode([update!.latest, update!.checked, update!.error, update!.target, update!.started]));
     else throw new Error(`unknown op ${step.op}`);
   }
@@ -383,7 +400,7 @@ class FakeOps {
 
 class Stop {}
 
-async function runPanel(c: Case, base: string, python: string) {
+async function runPanel(c: Case, base: string, bun: string) {
   const clock = new Clock();
   let mono = 0, sleeps = 0, limit: number | null = null;
   const sleep = async (seconds: number) => {
@@ -402,7 +419,7 @@ async function runPanel(c: Case, base: string, python: string) {
   const out: unknown[] = [];
   try {
     for (const raw of c.steps) {
-      const step = sub(raw, base, python) as Step;
+      const step = sub(raw, base, bun) as Step;
       if (step.now !== undefined) clock.now = step.now;
       if (step.op === "live") {
         gateway.live = toPy(step.value);
@@ -453,17 +470,17 @@ async function runPanel(c: Case, base: string, python: string) {
   return { steps: out, clock_calls: clock.calls };
 }
 
-const RUNNERS: Record<string, (c: Case, base: string, python: string) => object | Promise<object>> = {
+const RUNNERS: Record<string, (c: Case, base: string, bun: string) => object | Promise<object>> = {
   machine_load: runLoad, environments: runEnv, machine_job: runJob, release_update: runRelease, restart_panel: runPanel,
 };
 
-export async function runCases(cases: Case[], root: string, python: string, keep = false): Promise<string[]> {
+export async function runCases(cases: Case[], root: string, bun: string, keep = false): Promise<string[]> {
   const lines: string[] = [];
   for (const [i, c] of cases.entries()) {
     const base = join(root, String(i));
     if (!keep) rmSync(base, { recursive: true, force: true });
     mkdirSync(base, { recursive: true });
-    lines.push(asciiJson({ case: c.name, ...(await RUNNERS[c.module]!(c, base, python)) }));
+    lines.push(asciiJson({ case: c.name, ...(await RUNNERS[c.module]!(c, base, bun)) }));
   }
   return lines;
 }

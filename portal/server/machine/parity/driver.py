@@ -8,6 +8,7 @@ way: ints are {"int": str}, floats {"float": repr}. An exception is {"error": [c
 """
 
 import asyncio
+import io
 import json
 import os
 import shutil
@@ -107,9 +108,9 @@ def run_load(case, base):
 
 
 def sub(value, base):
-    """$BASE is the case's folder, $PY the Python running this driver."""
+    """$BASE is the case's folder, $BUN the Bun executable for the fake commands."""
     if isinstance(value, str):
-        return value.replace("$BASE", str(base)).replace("$PY", sys.executable)
+        return value.replace("$BASE", str(base)).replace("$BUN", os.environ["PARITY_BUN"])
     if isinstance(value, list):
         return [sub(v, base) for v in value]
     if isinstance(value, dict):
@@ -366,6 +367,36 @@ async def _run_release(case, base):
             world.calls.clear()
         elif op == "ref":
             out.append(attempt(lambda step=step: release_update._ref(step["version"])))
+        elif op == "real_run":
+            # The module's own runner, with the timeout it hands subprocess.run recorded.
+            seen = []
+            real_run = release_update.subprocess.run
+
+            def recording_run(argv, *args, seen=seen, real_run=real_run, **kwargs):
+                seen.append(kwargs.get("timeout"))
+                return real_run(argv, *args, **kwargs)
+
+            release_update.subprocess.run = recording_run
+            try:
+                result = attempt(lambda step=step: release_update._run(step["argv"]))
+            finally:
+                release_update.subprocess.run = real_run
+            out.append([result, encode(seen)])
+        elif op == "real_fetch":
+            # The module's own GitHub fetch, answered locally, with the url, Accept and timeout recorded.
+            seen = []
+            real_urlopen = release_update.urllib.request.urlopen
+
+            def recording_urlopen(request, *args, seen=seen, step=step, **kwargs):
+                seen.append([request.full_url, request.get_header("Accept"), kwargs.get("timeout")])
+                return io.BytesIO(step["body"].encode())
+
+            release_update.urllib.request.urlopen = recording_urlopen
+            try:
+                result = attempt(lambda step=step: release_update._fetch(step["url"]))
+            finally:
+                release_update.urllib.request.urlopen = real_urlopen
+            out.append([result, encode(seen)])
         elif op == "state":
             out.append(encode([update.latest, update.checked, update.error, update.target, update.started]))
         else:

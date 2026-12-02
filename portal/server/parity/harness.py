@@ -207,7 +207,7 @@ class Side:
         self.clock = self.root / "clock-offset"
         self.clock.write_text("0")
         env["PORTAL_PARITY_CLOCK_FILE"] = str(self.clock)
-        config.write_text(json.dumps({"data": str(self.data), "origin": ORIGIN, "contact": "mailto:owner@example.test", "port": python_port, "code": CODE, "home": env["HOME"], "android_cert_sha256": ANDROID_CERT, "android_release_dir": str(self.root / "android"), "desktop_release_dir": str(self.root / "desktop")}))
+        config.write_text(json.dumps({"data": str(self.data), "origin": ORIGIN, "contact": "mailto:owner@example.test", "port": python_port, "code": CODE, "home": env["HOME"], "android_cert_sha256": ANDROID_CERT, "android_release_dir": str(self.root / "android"), "desktop_release_dir": str(self.root / "desktop"), "environments_command": str(self.root.parent / "fakes" / "envs.sh"), "environments_stop_command": str(self.root.parent / "fakes" / "envs-stop.sh")}))
         self.procs.append(await asyncio.create_subprocess_exec(
             str(PORTAL / ".venv" / "bin" / "python"), str(HERE / "python_clock.py"), str(config),
             env=env, stdout=asyncio.subprocess.DEVNULL, stderr=self.logs[0],
@@ -219,7 +219,7 @@ class Side:
             port = free_pair()
             front = await asyncio.create_subprocess_exec(
                 shutil.which("bun"), str(PORTAL / "server" / "front-main.ts"), str(config), str(port), str(python_port), str(routes),
-                env={**env, "PATH": os.environ["PATH"]}, stdout=asyncio.subprocess.PIPE, stderr=self.logs[1],
+                env={**env, "PATH": f"{env['PATH']}:{os.environ['PATH']}"}, stdout=asyncio.subprocess.PIPE, stderr=self.logs[1],
             )
             self.procs.append(front)
             await asyncio.wait_for(front.stdout.readline(), 10)

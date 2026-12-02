@@ -19,6 +19,8 @@ import { connected, sessionParam, type GroupHandlers } from "./groups.ts";
 // Maximum tool result text returned by local transcript reads.
 const TOOL_RESULT_CHARS = 600;
 const TEXT_TYPE = "text/plain; charset=utf-8";
+/** aiohttp's Server header, from the Python the portal runs (3.14) and its aiohttp (3.14.5). */
+const AIOHTTP_SERVER = "Python/3.14 aiohttp/3.14.5";
 
 export type LocalDeps = { store: Store; hub: Hub; groups: GroupHandlers; gateway?: Handler };
 
@@ -151,8 +153,10 @@ function unrouted(table: ReturnType<typeof compile>, safePath: string) {
     allowed.add(route.method);
     if (route.method === "GET") allowed.add("HEAD");
   }
-  if (!allowed.size) return new Response("404: Not Found", { status: 404, headers: { "Content-Type": TEXT_TYPE } });
-  return new Response("405: Method Not Allowed", { status: 405, headers: { "Content-Type": TEXT_TYPE, Allow: [...allowed].sort().join(",") } });
+  // aiohttp names itself on the answers it writes on its own; the handlers' answers it leaves alone.
+  const headers = { "Content-Type": TEXT_TYPE, Server: AIOHTTP_SERVER };
+  if (!allowed.size) return new Response("404: Not Found", { status: 404, headers });
+  return new Response("405: Method Not Allowed", { status: 405, headers: { ...headers, Allow: [...allowed].sort().join(",") } });
 }
 
 /** `LocalAPI.local_app`: the loopback app, behind its token guard. */

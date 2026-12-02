@@ -83,7 +83,7 @@ async def in_flight(h: Harness):
     (sa, fa, pa, _), (sb, fb, pb, _) = runs
     h.result("two tap calls answered out of order: the slow one", compare_http(sa, sb, native=True))
     h.result("two tap calls answered out of order: the fast one", compare_http(fa, fb, native=True))
-    h.result("a forwarded agent read while a tap call waits", compare_http(pa, pb))
+    h.result("a forwarded agent read while a tap call waits", compare_http(pa, pb, native=h.native("GET", f"/api/sessions/{CHAT}")))
 
 
 async def slow(h: Harness):

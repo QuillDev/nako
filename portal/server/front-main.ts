@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { AgentLink } from "./agent-link.ts";
+import { flip } from "./flip.ts";
 import { front, type Route } from "./front.ts";
 import { Ceremonies, loginRoutes } from "./login.ts";
 import { portal, portalOrigin } from "./reply.ts";
@@ -30,6 +31,7 @@ const config = z.object({
   home: z.string().nullish(), environments_command: z.string().nullish(), environments_stop_command: z.string().nullish(),
   // Python serves dashboard/web beside serve.py; only the parity harness names another one.
   web_root: z.string().nullish(),
+  code: z.string().nullish(), contact: z.string().nullish(),
 }).parse(await Bun.file(configPath).json());
 const port = z.coerce.number().int().min(1).max(65534).parse(portArg);
 const python = z.coerce.number().int().min(1).max(65534).parse(pythonArg);
@@ -42,7 +44,16 @@ const routes: Route[] = await Bun.file(routesArg ?? new URL("parity/routes.json"
 const store = new Store(join(config.data, "portal.db"), { clock: parityClock() });
 // The parity harness shortens the agent call timeout on both servers; nothing else sets it.
 const timeout = process.env.PORTAL_PARITY_CALL_TIMEOUT ? Number(process.env.PORTAL_PARITY_CALL_TIMEOUT) * 1000 : undefined;
-const link = new AgentLink(() => store.meta("backend", "python"), timeout);
+// The flip: a table marking the loopback `/gateway` native hands the agent's link, the hub and the
+// routes that need it to Bun (flip.ts). Every other table leaves the link with Python.
+const owned = routes.some((route) => route.listener === "local" && route.path === "/gateway" && route.mode === "native");
+const tap = new AgentLink(() => store.meta("backend", "python"), timeout);
+const bun = owned
+  ? flip({ data: config.data, origin: config.origin, code: config.code ?? "", contact: config.contact ?? "", home: config.home }, store, {
+    clock: parityClock(), callTimeoutMs: timeout, onStale: () => process.exit(0),
+  })
+  : null;
+const link = bun ? bun.agent : tap;
 let native;
 if (routes.some((route) => route.mode === "native")) {
   const db = new Database(join(config.data, "portal.db"), { readwrite: true, create: false });
@@ -70,6 +81,7 @@ if (routes.some((route) => route.mode === "native")) {
       offline: new Offline(() => config.home || dirname(config.data)),
     }),
     ...providersRoutes(store, portalOrigin(config.origin), link.call),
+    ...bun?.routes,
     // Last: its /{path:.*} takes whatever no route above names, as in Python's route order.
     ...staticRoutes(store, portalOrigin(config.origin), {
       webRoot: config.web_root ?? fileURLToPath(new URL("../dashboard/web", import.meta.url)),
@@ -79,5 +91,6 @@ if (routes.some((route) => route.mode === "native")) {
   });
 }
 front("public", port, `http://127.0.0.1:${python}`, routes, native);
-front("local", port + 1, `http://127.0.0.1:${python + 1}`, routes, undefined, link);
+if (bun) bun.serveLocal(port + 1);
+else front("local", port + 1, `http://127.0.0.1:${python + 1}`, routes, undefined, tap);
 console.log(`http://127.0.0.1:${port}`);

@@ -11,9 +11,9 @@
 import type { Server, ServerWebSocket } from "bun";
 import { timingSafeEqual } from "node:crypto";
 import { LinkConnectionError, Peer, ValueError, type ErrorKind, type ReadFrame } from "../../../agent/src/transports/portal-peer.ts";
-import { PyValueError } from "../pyjson.ts";
+import { PyValueError, loads } from "../pyjson.ts";
 import { json } from "../reply.ts";
-import { PyFloat, StoreError, pyJson, pyParse, pyStr, pyStrip, pyTruthy } from "../store/python.ts";
+import { PyFloat, StoreError, pyJson, pyStr, pyStrip, pyTruthy } from "../store/python.ts";
 import type { Store } from "../store/store.ts";
 import type { Hub, HubCall, Json } from "./api.ts";
 
@@ -117,7 +117,8 @@ function pythonArgs(name: string, raw: unknown): unknown[] {
 function readPython(text: string): ReadFrame | null {
   let frame: unknown;
   try {
-    frame = pyParse(text);
+    // pyjson's reader: the store's chokes on a long string (a 30 MiB transcript row).
+    frame = loads(text, true);
   } catch {
     return null;
   }
@@ -190,6 +191,8 @@ export type GatewayLinkOptions = {
   maxFrame?: number;
   /** Call ids (Python's `secrets.token_hex(8)`). */
   newId?: () => string;
+  /** What a call the agent never answered fails with (Python's TimeoutError by default). */
+  timedOut?: (method: string) => Error;
 };
 
 /**
@@ -216,6 +219,7 @@ export class GatewayLink {
   readonly #callTimeoutMs: number;
   readonly #maxFrame: number;
   readonly #newId: (() => string) | undefined;
+  readonly #timedOut: (method: string) => Error;
 
   constructor(code: string | null, options: GatewayLinkOptions = {}) {
     this.code = code;
@@ -226,6 +230,7 @@ export class GatewayLink {
     this.#callTimeoutMs = options.callTimeoutMs ?? CALL_TIMEOUT_MS;
     this.#maxFrame = options.maxFrame ?? MAX_FRAME;
     this.#newId = options.newId;
+    this.#timedOut = options.timedOut ?? (() => new LinkTimeoutError(""));
     const saved = this.store ? this.store.meta("backend", DEFAULT_BACKEND) : DEFAULT_BACKEND;
     this.active = (BACKENDS as readonly unknown[]).includes(saved) ? (saved as BackendName) : DEFAULT_BACKEND;
   }
@@ -361,7 +366,7 @@ export class GatewayLink {
       invoke: (method, call, args) => method(...(pythonArgs(call, args) as never[])),
       errorKind: pythonKind,
       newId: this.#newId,
-      timedOut: () => new LinkTimeoutError(""),
+      timedOut: this.#timedOut,
       onBroken: () => ws.terminate(),
     });
     entry = { ws, peer };
@@ -425,7 +430,13 @@ export class GatewayLink {
       if (read) return read(...args);
       throw new LinkConnectionError("Nako is offline");
     }
-    return entry.peer.call(method, ...args);
+    try {
+      return await entry.peer.call(method, ...args);
+    } catch (error) {
+      // The agent's refusal is Python's ValueError: the routes answer it 400 with its message.
+      if (error instanceof ValueError) throw new PyValueError(error.message);
+      throw error;
+    }
   }
 
   /** A message from the person, as the agent sees it; files go as base64. The trailing arguments

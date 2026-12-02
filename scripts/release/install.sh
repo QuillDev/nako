@@ -23,6 +23,7 @@ actual=$( (sha256sum "$archive" 2>/dev/null || shasum -a 256 "$archive") | cut -
 mkdir "$stage/app"
 tar -xzf "$archive" -C "$stage/app"
 (cd "$stage/app/agent" && bun install --frozen-lockfile --production)
+(cd "$stage/app/portal/server" && bun install --frozen-lockfile --production)
 # Build the venv at its final path: console entry points contain absolute paths.
 mkdir "$dest"
 trap 'rm -rf -- "$dest" "$stage"' EXIT

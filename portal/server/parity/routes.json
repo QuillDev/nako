@@ -487,14 +487,14 @@
   "method": "HEAD",
   "path": "/api/search",
   "pattern": "/api/search",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/search",
   "pattern": "/api/search",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",

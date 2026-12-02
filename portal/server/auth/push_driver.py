@@ -1,7 +1,7 @@
 """Runs push parity cases through the real Python push.py and prints one JSON line per case.
 
 python -I push_driver.py run <cases.json> <root>     one line per case
-python -I push_driver.py load <pem path> <subject>    the public key Python reads from a key file
+python -I push_driver.py load <pem path> <subject> <scalar>    public key; scalar used only if creating
 
 Every source of chance is injected: each new P-256 key (the VAPID key, each push's sender key) is
 the next scalar from the case, each salt is the next 16-byte pattern, the clock is the case's.
@@ -135,6 +135,8 @@ def run_case(case, root):
 
 def main():
     if sys.argv[1] == "load":
+        # Only fixture keys may be persisted by this driver. Loading an existing key does not use this.
+        push.ec.generate_private_key = lambda curve: ec.derive_private_key(int(sys.argv[4], 16), curve)
         try:
             vapid = push.Vapid(Path(sys.argv[2]), sys.argv[3])
             sys.stdout.write(json.dumps({"public_key": vapid.public_key}))

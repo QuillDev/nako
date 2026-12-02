@@ -1,0 +1,431 @@
+"""Sends the same requests to the Python portal server and to the Bun front, and compares answers.
+
+Run from `portal/`: `.venv/bin/python -I server/parity/harness.py [--routes <routes.json>]`.
+
+Two Python servers start on free loopback ports against identical copies of one seeded
+`portal.db` (A: reached directly; B: reached only through `front-main.ts`). Each gets the same fake
+agent, dialled in on its loopback listener (for B, through the front's loopback listener). Every
+check runs on A, then on B, and must match: status, body bytes and headers for HTTP, the handshake
+and the data frame sequence for sockets, and the link frames each fake agent saw. A value may
+differ only through NORMALIZE below. Exits 1 when anything else differs.
+
+`--routes` hands the front another route table, so a native route is checked before it's flipped.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import copy
+import json
+import os
+import re
+import shutil
+import socket
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+import aiohttp
+
+HERE = Path(__file__).resolve().parent
+PORTAL = HERE.parents[1]
+sys.path[:0] = [str(PORTAL / "tests"), str(PORTAL / "dashboard")]
+
+from conftest import Authenticator, Backend, FakeGateway, HubOverLink, cbor  # noqa: E402
+from portal import link as link_module  # noqa: E402
+from portal import push  # noqa: E402
+from portal.link import GatewayClient  # noqa: E402
+from portal.store import Store  # noqa: E402
+
+ORIGIN = "https://portal.example.test"
+HOST = "portal.example.test"
+CODE = "parity-code"
+TOKEN = "parity-local-token"
+CHAT = "20261024_020202_aaaaaa"
+BIG = "20261024_020202_bbbbbb"
+MAX_FILE = 25 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class Normalize:
+    where: str  # "header": a response header; "body": raw response bytes; "link": an agent link frame
+    name: str  # the header name, or the JSON key whose string value is replaced
+    reason: str
+
+
+# The only values allowed to differ between the two servers. Each is fresh per run by design.
+NORMALIZE = (
+    Normalize("header", "date", "the clock at answer time"),
+    Normalize("header", "set-cookie", "a sign-in sets a fresh random login token"),
+    Normalize("header", "sec-websocket-accept", "derived from the client's random handshake key"),
+    Normalize("header", "connection", "per hop, and its tokens are case-insensitive: Bun writes 'Upgrade' on a 101, aiohttp 'upgrade'"),
+    Normalize("body", "challenge_id", "a random id per passkey ceremony"),
+    Normalize("body", "challenge", "a random WebAuthn challenge per ceremony"),
+    Normalize("link", "id", "a random id per call over the agent link"),
+)
+COOKIE = re.compile(r"^((?:__Host-)?portal)=[^;]*")
+
+
+def normalized_headers(raw):
+    out = {}
+    for name, value in raw:
+        name, value = name.decode("latin-1").lower(), value.decode("latin-1")
+        rule = next((n for n in NORMALIZE if n.where == "header" and n.name == name), None)
+        if rule is not None:
+            value = COOKIE.sub(r"\1=<token>", value) if name == "set-cookie" else value.lower() if name == "connection" else "<normalized>"
+        out.setdefault(name, []).append(value)
+    return out
+
+
+def normalized_body(body: bytes):
+    for rule in NORMALIZE:
+        if rule.where == "body":
+            body = re.sub(rb'("' + rule.name.encode() + rb'":\s*)"[^"]*"', rb'\1"<normalized>"', body)
+    return body
+
+
+def normalized_link(frame: str):
+    data = json.loads(frame)
+    for rule in NORMALIZE:
+        if rule.where == "link" and rule.name in data:
+            data[rule.name] = "<normalized>"
+    return data
+
+
+def free_pair():
+    """Two free loopback ports in a row: a portal listens on port and port+1."""
+    while True:
+        with socket.socket() as first:
+            first.bind(("127.0.0.1", 0))
+            port = first.getsockname()[1]
+            if port >= 65535:
+                continue
+            with socket.socket() as second:
+                try:
+                    second.bind(("127.0.0.1", port + 1))
+                except OSError:
+                    continue
+            return port
+
+
+class StreamingGateway(FakeGateway):
+    """The fake agent, answering a message the way a streamed reply arrives: growing edits, then the end."""
+
+    async def _turn(self, chat, sid):
+        await self.hub.turn_started(chat)
+        for end in (5, 11, len(self.reply)):
+            await self.hub.outgoing(chat, "reply-1", self.reply[:end])
+        self._row(sid, "assistant", self.reply)
+        await self.hub.turn_finished(chat, "success")
+
+
+class RecordingPeer(link_module.Peer):
+    """The agent's end of the link, keeping every frame it sends and receives."""
+
+    frames: list
+
+    def __init__(self, ws, methods, authorize=None):
+        super().__init__(_Recorded(ws, self), methods, authorize)
+
+
+class _Recorded:
+    def __init__(self, ws, peer):
+        self._ws, self._peer = ws, peer
+
+    def __getattr__(self, name):
+        return getattr(self._ws, name)
+
+    async def send_str(self, data):
+        self._peer.frames.append(("sent", normalized_link(data)))
+        await self._ws.send_str(data)
+
+    def __aiter__(self):
+        return self._messages()
+
+    async def _messages(self):
+        async for message in self._ws:
+            if message.type == aiohttp.WSMsgType.TEXT:
+                self._peer.frames.append(("received", normalized_link(message.data)))
+            yield message
+
+
+class Side:
+    """One Python server, its fake agent, and the address requests go to."""
+
+    def __init__(self, name, data, fake, root):
+        self.name, self.data, self.fake, self.root = name, data, fake, root
+        self.procs = []
+        self.frames = []
+
+    async def start(self, python_port, routes):
+        env = {"HOME": str(self.root / "home"), "XDG_DATA_HOME": str(self.root / "xdg"), "LANG": "C.UTF-8", "PATH": str(self.root / "bin")}
+        for key in ("HOME", "XDG_DATA_HOME", "PATH"):
+            Path(env[key]).mkdir(parents=True, exist_ok=True)
+        config = self.root / "server.json"
+        config.write_text(json.dumps({"data": str(self.data), "origin": ORIGIN, "contact": "mailto:owner@example.test", "port": python_port, "code": CODE, "home": env["HOME"]}))
+        self.procs.append(await asyncio.create_subprocess_exec(
+            str(PORTAL / ".venv" / "bin" / "python"), str(PORTAL / "dashboard" / "serve.py"), str(config),
+            env=env, stdout=asyncio.subprocess.DEVNULL, stderr=open(self.root / "python.log", "wb"),  # noqa: SIM115
+        ))
+        await reachable(python_port)
+        await reachable(python_port + 1)
+        port = python_port
+        if routes is not None:
+            port = free_pair()
+            front = await asyncio.create_subprocess_exec(
+                shutil.which("bun"), str(PORTAL / "server" / "front-main.ts"), str(config), str(port), str(python_port), str(routes),
+                env={**env, "PATH": os.environ["PATH"]}, stdout=asyncio.subprocess.PIPE, stderr=open(self.root / "bun.log", "wb"),  # noqa: SIM115
+            )
+            self.procs.append(front)
+            await asyncio.wait_for(front.stdout.readline(), 10)
+        self.url = f"http://127.0.0.1:{port}"
+        self.local = f"http://127.0.0.1:{port + 1}"
+
+    async def dial(self, http):
+        """The fake agent dials the loopback listener, as the real gateway does."""
+        client = GatewayClient(self.local + link_module.GATEWAY_PATH, TOKEN, CODE, Backend(self.fake))
+        self.fake.hub = HubOverLink(client)
+        self.task = asyncio.get_running_loop().create_task(client.run(http))
+        await asyncio.wait_for(client.connected_event.wait(), 10)
+        client.peer.frames = self.frames
+        await asyncio.sleep(0.3)
+
+    async def stop(self):
+        if getattr(self, "task", None) is not None:
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+        for proc in self.procs:
+            if proc.returncode is None:
+                proc.terminate()
+            await proc.wait()
+
+
+async def reachable(port):
+    for _ in range(200):
+        try:
+            _, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.close()
+            return
+        except OSError:
+            await asyncio.sleep(0.05)
+    raise RuntimeError(f"nothing listens on {port}")
+
+
+def seed(root):
+    """One portal.db with a passkey and a login, one fake agent with chats, and the files they point at."""
+    data = root / "seed"
+    data.mkdir()
+    store = Store(data / "portal.db")
+    key = Authenticator(rp_id=HOST, origin=ORIGIN)
+    numbers = key.key.public_key().public_numbers()
+    cose = cbor({1: 2, 3: -7, -1: 1, -2: numbers.x.to_bytes(32, "big"), -3: numbers.y.to_bytes(32, "big")})
+    store.add_credential(key.credential_id, cose, 0, "phone")
+    login = store.start_login(key.credential_id)
+    store.db.close()
+    push.Vapid(data / "vapid.pem", "mailto:owner@example.test")
+    (data / "local-token").write_text(TOKEN)
+    files = root / "files"
+    files.mkdir()
+    report = files / "report.pdf"
+    report.write_bytes(b"%PDF-1.4\n" + bytes(range(256)) * 512)
+    fake = StreamingGateway()
+    fake.image_dir = files
+    fake.add_session(CHAT, "parity chat", messages=[("user", "hello"), ("assistant", f"here it is MEDIA:{report}")], last_active=1_700_000_000)
+    # A transcript bigger than any one frame the server sends the agent, so the agent's answer is a big frame.
+    fake.add_session(BIG, "big chat", messages=[("user", "big"), ("assistant", "x" * (30 * 1024 * 1024))], last_active=1_700_000_001)
+    for session in fake.sessions.values():
+        session["started_at"] = 1_700_000_000
+    return data, fake, key, login, report
+
+
+class Harness:
+    def __init__(self, a, b, http, key, login, report):
+        self.a, self.b, self.http = a, b, http
+        self.key, self.login, self.report = key, login, report
+        self.failed = []
+
+    def result(self, name, diffs):
+        print(("FAIL " if diffs else "PASS ") + name)
+        for diff in diffs:
+            print("     " + diff)
+        if diffs:
+            self.failed.append(name)
+
+    def headers(self, cookie=True, origin=ORIGIN, extra=None):
+        headers = {"Host": HOST, **(extra or {})}
+        if origin:
+            headers["Origin"] = origin
+        if cookie:
+            headers["Cookie"] = f"__Host-portal={self.login}"
+        return headers
+
+    async def call(self, side, method, path, *, local=False, body=None, **options):
+        base = side.local if local else side.url
+        data = body() if callable(body) else body
+        async with self.http.request(method, base + path, data=data, **options) as response:
+            return response.status, response.raw_headers, await response.read()
+
+    async def same(self, name, method, path, *, local=False, body=None, **options):
+        """One request to each server; the answers must match."""
+        answers = [await self.call(side, method, path, local=local, body=body, **options) for side in (self.a, self.b)]
+        self.result(name, compare_http(*answers))
+        return answers
+
+    async def same_socket(self, name, path, *, send, after=None, **options):
+        """One socket to each server: the handshake, then every data frame until it goes quiet."""
+        runs = []
+        for side in (self.a, self.b):
+            ws = await self.http.ws_connect(side.url + path, autoping=True, max_msg_size=0, **options)
+            frames = [("handshake", ws._response.status, normalized_headers(ws._response.raw_headers))]
+            frames += await quiet(ws)
+            for frame in send:
+                await ws.send_str(json.dumps(frame))
+            if after is not None:
+                frames.append(("http", *(await after(side))))
+            frames += await quiet(ws)
+            await ws.close()
+            frames.append(("close", ws.close_code))
+            runs.append(frames)
+        diffs = [f"frame {i}: python {x!r:.300} | front {y!r:.300}" for i, (x, y) in enumerate(zip(*runs, strict=False)) if x != y]
+        if len(runs[0]) != len(runs[1]):
+            diffs.append(f"frame count: python {len(runs[0])} | front {len(runs[1])}")
+        self.result(f"{name} ({len(runs[0])} frames)", diffs)
+
+
+def compare_http(a, b):
+    diffs = []
+    if a[0] != b[0]:
+        diffs.append(f"status: python {a[0]} | front {b[0]}")
+    ha, hb = normalized_headers(a[1]), normalized_headers(b[1])
+    for name in sorted(set(ha) | set(hb)):
+        if ha.get(name) != hb.get(name):
+            diffs.append(f"header {name}: python {ha.get(name)} | front {hb.get(name)}")
+    ba, bb = normalized_body(a[2]), normalized_body(b[2])
+    if ba != bb:
+        diffs.append(f"body ({len(a[2])} | {len(b[2])} bytes): python {ba[:200]!r} | front {bb[:200]!r}")
+    return diffs
+
+
+async def quiet(ws, idle=1.0):
+    frames = []
+    while True:
+        try:
+            message = await asyncio.wait_for(ws.receive(), idle)
+        except TimeoutError:
+            return frames
+        if message.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSING):
+            return frames
+        frames.append(("frame", message.type.name, message.data if len(message.data or "") < 4096 else f"<{len(message.data)} bytes>"))
+
+
+async def forwarded(h: Harness):
+    """A forwarded sample of every transport."""
+    await h.same("GET / (the app page)", "GET", "/", headers=h.headers(cookie=False, origin=None))
+    await h.same("GET /api/me signed out", "GET", "/api/me", headers=h.headers(cookie=False, origin=None))
+    await h.same("JSON GET /api/sessions", "GET", "/api/sessions", headers=h.headers(origin=None))
+    await h.same("401 GET /api/sessions signed out", "GET", "/api/sessions", headers=h.headers(cookie=False, origin=None))
+    await h.same("JSON POST /api/sessions/{s}/title", "POST", f"/api/sessions/{CHAT}/title", headers=h.headers(), json={"title": "renamed"})
+    await h.same("403 bad origin POST /api/sessions/{s}/title", "POST", f"/api/sessions/{CHAT}/title", headers=h.headers(origin="https://elsewhere.example.test"), json={"title": "x"})
+    await h.same("403 moved portal (same host, other scheme)", "POST", f"/api/sessions/{CHAT}/title", headers=h.headers(origin=f"http://{HOST}"), json={"title": "x"})
+    await h.same("download GET /api/file", "GET", f"/api/file?session={CHAT}&path={h.report}&download=1", headers=h.headers(origin=None))
+    await h.same("inline GET /api/file", "GET", f"/api/file?session={CHAT}&path={h.report}", headers=h.headers(origin=None))
+    await h.same("big agent answer GET /api/sessions/{big}", "GET", f"/api/sessions/{BIG}", headers=h.headers(origin=None))
+    await h.same("401 /ws signed out", "GET", "/ws", headers=h.headers(cookie=False, extra={"Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}))
+    await h.same("403 /ws bad origin", "GET", "/ws", headers=h.headers(origin="https://elsewhere.example.test", extra={"Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}))
+
+    upload = bytes(range(256)) * ((MAX_FILE - 4096) // 256)
+
+    def form():
+        data = aiohttp.FormData()
+        data.add_field("text", "see attached")
+        data.add_field("file", upload, filename="big.bin", content_type="application/octet-stream")
+        return data
+
+    async def send(side):
+        status, raw, body = await h.call(side, "POST", f"/api/sessions/{CHAT}/messages", headers=h.headers(), body=form)
+        return status, normalized_headers(raw), body
+
+    await h.same_socket(f"/ws with a {len(upload) // 1024} KiB upload and a streamed reply", "/ws", headers=h.headers(), send=[{"watch": CHAT}], after=send)
+
+    def too_big():
+        data = aiohttp.FormData()
+        data.add_field("file", b"\0" * (MAX_FILE + 1), filename="too-big.bin", content_type="application/octet-stream")
+        return data
+
+    await h.same("400 upload over 25 MiB", "POST", f"/api/sessions/{CHAT}/messages", headers=h.headers(), body=too_big)
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    await h.same("loopback 401 bad token GET /groups", "GET", "/groups", local=True, headers={"Authorization": "Bearer wrong"})
+    await h.same("loopback JSON GET /groups", "GET", "/groups", local=True, headers=auth)
+    await h.same("loopback JSON GET /sessions/{s}", "GET", f"/sessions/{CHAT}", local=True, headers=auth)
+    # The front's loopback listener carried B's whole agent link; the agents must have seen the same frames.
+    a, b = h.a.frames, h.b.frames
+    diffs = [f"frame {i}: python {x!r:.300} | front {y!r:.300}" for i, (x, y) in enumerate(zip(a, b, strict=False)) if x != y]
+    if len(a) != len(b):
+        diffs.append(f"frame count: python {len(a)} | front {len(b)}")
+    biggest = max((len(json.dumps(f)) for f in a), default=0)
+    h.result(f"agent link /gateway frames ({len(a)} frames, biggest {biggest // (1024 * 1024)} MiB)", diffs)
+
+
+async def login(h: Harness):
+    """POST /api/login/options and /api/login/finish, the routes login.ts serves natively."""
+    options = await h.same("POST /api/login/options", "POST", "/api/login/options", headers=h.headers(cookie=False))
+    await h.same("403 bad origin POST /api/login/options", "POST", "/api/login/options", headers=h.headers(cookie=False, origin="https://elsewhere.example.test"))
+    finished = []
+    for side, (_, _, body) in zip((h.a, h.b), options, strict=True):
+        ceremony = json.loads(body)
+        payload = {"challenge_id": ceremony["challenge_id"], "credential": h.key.get(ceremony, count=1)}
+        finished.append((payload, await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False), json=payload)))
+    h.result("POST /api/login/finish signs in", compare_http(finished[0][1], finished[1][1]))
+    replays = [await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False), json=payload) for side, (payload, _) in zip((h.a, h.b), finished, strict=True)]
+    h.result("400 POST /api/login/finish replayed", compare_http(*replays))
+    await h.same("400 POST /api/login/finish unknown challenge", "POST", "/api/login/finish", headers=h.headers(cookie=False), json={"challenge_id": "gone", "credential": finished[0][0]["credential"]})
+    await h.same("400 POST /api/login/finish not JSON", "POST", "/api/login/finish", headers=h.headers(cookie=False), body=b"{")
+    await h.same("400 POST /api/login/finish empty object", "POST", "/api/login/finish", headers=h.headers(cookie=False), json={})
+    unknown = [await h.call(side, "POST", "/api/login/options", headers=h.headers(cookie=False)) for side in (h.a, h.b)]
+    stranger = Authenticator(rp_id=HOST, origin=ORIGIN)
+    strangers = [await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False), json={"challenge_id": json.loads(o[2])["challenge_id"], "credential": stranger.get(json.loads(o[2]))}) for side, o in zip((h.a, h.b), unknown, strict=True)]
+    h.result("403 POST /api/login/finish unregistered passkey", compare_http(*strangers))
+
+
+async def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--routes", type=Path, default=HERE / "routes.json")
+    routes = parser.parse_args().routes.resolve()
+    link_module.Peer = RecordingPeer
+    with tempfile.TemporaryDirectory(prefix="portal-parity-", delete=not os.environ.get("PARITY_KEEP")) as tmp:
+        print(f"work dir: {tmp}")
+        root = Path(tmp)
+        data, fake, key, login_token, report = seed(root)
+        sides = []
+        for name, behind in (("python", None), ("front", routes)):
+            (root / name).mkdir()
+            shutil.copytree(data, root / name / "data")
+            side = Side(name, root / name / "data", copy.deepcopy(fake), root / name)
+            side.fake.image_dir = fake.image_dir
+            await side.start(free_pair(), behind)
+            sides.append(side)
+        timeout = aiohttp.ClientTimeout(total=120)
+        try:
+            async with (
+                aiohttp.ClientSession(auto_decompress=False, cookie_jar=aiohttp.DummyCookieJar(), timeout=timeout) as http,
+                aiohttp.ClientSession() as agents,
+            ):
+                for side in sides:
+                    await side.dial(agents)
+                h = Harness(*sides, http, key, login_token, report)
+                await forwarded(h)
+                await login(h)
+                # Last: a gateway running other code makes Python hand over to a fresh server and exit.
+                await h.same("loopback 409 /gateway with other code", "GET", "/gateway?code=other", local=True, headers={"Authorization": f"Bearer {TOKEN}"})
+        finally:
+            for side in sides:
+                await side.stop()
+        print(f"normalized: {', '.join(f'{n.where} {n.name} ({n.reason})' for n in NORMALIZE)}")
+        print(f"{len(h.failed)} failed" if h.failed else "all matched")
+        return 1 if h.failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))

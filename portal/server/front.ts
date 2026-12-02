@@ -52,7 +52,9 @@ async function forward(request: Request, upstream: string) {
       decompress: false,
       timeout: false,
     });
-    return new Response(answer.body, { status: answer.status, statusText: answer.statusText, headers: passed(answer.headers, () => false) });
+    // Bun sends a streamed body chunked. A body Python sized is read whole, so its Content-Length goes out as Python sent it.
+    const body = answer.headers.has("content-length") && request.method !== "HEAD" ? await answer.arrayBuffer() : answer.body;
+    return new Response(body, { status: answer.status, statusText: answer.statusText, headers: passed(answer.headers, () => false) });
   } catch {
     return Response.json({ error: "The portal server isn't answering" }, { status: 502 });
   }
@@ -79,12 +81,12 @@ function dial(request: Request, upstream: string, relay: Partial<Relay>) {
     });
     ws.on("open", () => resolve(handshake));
     ws.on("close", (code, reason) => relay.client?.close(closeCode(code), reason.toString()));
-    ws.on("unexpected-response", (req, res) => {
+    ws.on("unexpected-response", (_req, res) => {
       const chunks: Buffer[] = [];
       res.on("data", (chunk: Buffer) => chunks.push(chunk));
       res.on("end", () => {
         resolve(new Response(Buffer.concat(chunks), { status: res.statusCode, statusText: res.statusMessage, headers: responseHeaders(res.headers, () => false) }));
-        req.destroy();
+        ws.terminate();
       });
     });
     ws.on("error", () => resolve(Response.json({ error: "The portal server isn't answering" }, { status: 502 })));

@@ -934,6 +934,44 @@ serviceCases.push(
   },
 );
 
+// One tick under, at and over each refresh threshold, driven by the injected clocks.
+const mergedEdge = (age: number): Case => ({
+  name: `collect_live merged list ${age}s old`,
+  fn: "collect_live",
+  args: ["alice", { ...prevSnap, prs: [pr(70, { base: "feat/base", rollup_state: "SUCCESS" })], merged: [{ repo: REPO, number: 69, head: "feat/base", merged_at: "2025-11-30T00:00:00Z" }], merged_at: NOW - age, merged_repos: [REPO] }, false],
+  gh: [ok(idx([indexNode(70, { baseRefName: "feat/base" })]), ["mine: search"]), ok({ rateLimit: rl(1, 4000), repository: { pullRequests: { nodes: [] } } }, ["owner=example-org", "name=widgets"])],
+});
+const quotaEdge = (remaining: number): Case => ({
+  name: `service ${remaining} points left at +60.5s`,
+  fn: "service",
+  viewer: "alice",
+  collector: [snap(970, { rate_limit: { remaining } }), snap(971)],
+  steps: [{ op: "snapshot" }, { op: "advance", s: 60.5 }, { op: "snapshot" }, { op: "idle" }, { op: "snapshot", passive: true }],
+});
+const pendingCiEdge = (advance: number): Case => ({
+  name: `service pending CI with a 300s ttl at +${advance}s`,
+  fn: "service",
+  viewer: "alice",
+  ttl: 300,
+  collector: [{ viewer: "alice", taken_at: NOW, prs: [pr(980, { checks: [check("ci", "pending")] })], merged: [] }, snap(981)],
+  steps: [{ op: "snapshot" }, { op: "advance", s: advance }, { op: "snapshot" }, { op: "idle" }, { op: "snapshot", passive: true }],
+});
+const recheckEdge = (advance: number): Case => ({
+  name: `service rechecks a still-open link after ${advance}s`,
+  fn: "service",
+  viewer: "alice",
+  links: [link("chat-990", 990)],
+  lookup: { [`${REPO}#990`]: "open" },
+  collector: [{ viewer: "alice", taken_at: NOW, prs: [], merged: [] }],
+  steps: [{ op: "snapshot", refresh: true }, { op: "advance", s: advance }, { op: "snapshot", refresh: true }],
+});
+const edgeCases: Case[] = [
+  ...[899.5, 900, 900.5].map(mergedEdge),
+  ...[499, 500, 501].map(quotaEdge),
+  ...[89.5, 90, 90.5].map(pendingCiEdge),
+  ...[899.5, 900, 900.5].map(recheckEdge),
+];
+
 export const CASES: Case[] = [
   ...refs,
   ...readOnlyCases,
@@ -948,4 +986,5 @@ export const CASES: Case[] = [
   ...collectCases,
   ...fsCases,
   ...serviceCases,
+  ...edgeCases,
 ];

@@ -104,6 +104,33 @@ class StopRun(Exception):
     pass
 
 
+async def run_loop(svc, step, clock):
+    """Run PRService.run with a sleep that advances the injected clock and stops after step["ticks"] sleeps."""
+    ticks = [0]
+    watched = step["watched"]
+    real = asyncio
+
+    class Loop:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        @staticmethod
+        async def sleep(seconds):
+            clock[0] += seconds
+            ticks[0] += 1
+            if ticks[0] >= step["ticks"]:
+                raise StopRun
+            await real.sleep(0)
+
+    prs.asyncio = Loop()
+    try:
+        await svc.run(lambda: watched[min(ticks[0], len(watched) - 1)])
+    except StopRun:
+        pass
+    finally:
+        prs.asyncio = real
+
+
 async def run_service(case, index):
     clock = [case.get("clock", 1000.0)]
     store = Store(case.get("links", []), case.get("groups", {}))
@@ -163,29 +190,7 @@ async def run_service(case, index):
             await asyncio.sleep(0)
             continue
         if op == "run":
-            ticks = [0]
-            watched = step["watched"]
-            real = asyncio
-
-            class Loop:
-                def __getattr__(self, name):
-                    return getattr(real, name)
-
-                @staticmethod
-                async def sleep(seconds):
-                    clock[0] += seconds
-                    ticks[0] += 1
-                    if ticks[0] >= step["ticks"]:
-                        raise StopRun
-                    await real.sleep(0)
-
-            prs.asyncio = Loop()
-            try:
-                await svc.run(lambda: watched[min(ticks[0], len(watched) - 1)])
-            except StopRun:
-                pass
-            finally:
-                prs.asyncio = real
+            await run_loop(svc, step, clock)
             out.append({"op": "run", "calls": seen["calls"]})
             continue
         if op == "snapshot":

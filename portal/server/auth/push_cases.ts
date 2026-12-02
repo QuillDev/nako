@@ -143,7 +143,12 @@ export function cases(): PushCase[] {
 
 /** Key files: one Python or another tool wrote, and the ones Python refuses. */
 export function keyFileCases(): PushCase[] {
-  const p384 = generateKeyPairSync("ec", { namedCurve: "P-384" }).privateKey;
+  // This throwaway key's bytes are part of the expected answer; use the same scalar every run.
+  const d = Buffer.alloc(48, 0x35);
+  const ecdh = createECDH("secp384r1");
+  ecdh.setPrivateKey(d);
+  const point = ecdh.getPublicKey();
+  const p384 = createPrivateKey({ format: "jwk", key: { kty: "EC", crv: "P-384", d: d.toString("base64url"), x: point.subarray(1, 49).toString("base64url"), y: point.subarray(49).toString("base64url") } });
   const ed = generateKeyPairSync("ed25519").privateKey;
   const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey;
   const own = keyFromScalar(scalar(0x33));

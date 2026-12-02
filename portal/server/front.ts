@@ -2,11 +2,12 @@ import WebSocket from "ws";
 import type { RawData } from "ws";
 import type { IncomingMessage } from "node:http";
 import type { ServerWebSocket } from "bun";
+import type { Agent, AgentLink } from "./agent-link.ts";
 
 export type Listener = "public" | "local";
 export type Route = { listener: Listener; method: string; path: string; pattern: string; mode: "forwarded" | "native" };
 export type Native = (request: Request) => Response | Promise<Response>;
-type Relay = { upstream: WebSocket; held: { data: RawData; binary: boolean }[]; client?: ServerWebSocket<Relay> };
+type Relay = { upstream: WebSocket; held: { data: RawData; binary: boolean }[]; client?: ServerWebSocket<Relay>; query: URLSearchParams; gateway: boolean; agent?: Agent };
 
 // Per-hop headers: each side of the front speaks its own connection.
 const HOP = new Set(["connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer", "upgrade"]);
@@ -93,8 +94,11 @@ function dial(request: Request, upstream: string, relay: Partial<Relay>) {
   });
 }
 
-/** One listener in front of one Python listener: native routes answer here, everything else goes through. */
-export function front(listener: Listener, port: number, upstream: string, routes: Route[], native?: Native) {
+/**
+ * One listener in front of one Python listener: native routes answer here, everything else goes through.
+ * With `link`, the agent sockets relayed on `/gateway` also carry the calls native routes make.
+ */
+export function front(listener: Listener, port: number, upstream: string, routes: Route[], native?: Native, link?: AgentLink) {
   return Bun.serve<Relay>({
     hostname: "127.0.0.1",
     port,
@@ -104,7 +108,8 @@ export function front(listener: Listener, port: number, upstream: string, routes
       const path = new URL(request.url).pathname;
       if (native && routeFor(routes, listener, request.method, path)?.mode === "native") return native(request);
       if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return forward(request, upstream);
-      const relay: Partial<Relay> = {};
+      const url = new URL(request.url);
+      const relay: Partial<Relay> = { query: url.searchParams, gateway: link !== undefined && url.pathname === "/gateway" };
       const answer = await dial(request, upstream, relay);
       if (answer instanceof Response) return answer;
       if (server.upgrade(request, { headers: answer, data: relay as Relay })) return undefined;
@@ -115,13 +120,16 @@ export function front(listener: Listener, port: number, upstream: string, routes
       maxPayloadLength: MAX_FRAME,
       open(ws) {
         ws.data.client = ws;
+        if (ws.data.gateway && link) ws.data.agent = link.connected(ws.data.query, (frame) => ws.send(frame));
         for (const { data, binary } of ws.data.held.splice(0)) ws.send(binary ? (data as Buffer) : data.toString());
         if (ws.data.upstream.readyState === WebSocket.CLOSED) ws.close();
       },
       message(ws, message) {
+        if (ws.data.agent && link?.received(ws.data.agent, message)) return;
         ws.data.upstream.send(message);
       },
       close(ws, code, reason) {
+        if (ws.data.agent) link?.closed(ws.data.agent);
         const upstream = ws.data.upstream;
         const passedCode = closeCode(code);
         if (passedCode === undefined) upstream.terminate();

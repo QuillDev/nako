@@ -753,14 +753,14 @@
   "method": "HEAD",
   "path": "/api/secrets",
   "pattern": "/api/secrets",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/secrets",
   "pattern": "/api/secrets",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",

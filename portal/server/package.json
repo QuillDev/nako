@@ -8,10 +8,12 @@
   "dependencies": {
     "@simplewebauthn/server": "^14.1.0",
     "elysia": "1.4.32",
+    "ws": "8.22.0",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",
+    "@types/ws": "^8.18.2",
     "typescript": "7.0.2"
   }
 }

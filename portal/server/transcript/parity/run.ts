@@ -1,9 +1,7 @@
 /** The Bun half of the parity check: runs the same cases as driver.py through the port and prints
  * each result the way driver.py does (Python's json.dumps text), so the two compare as strings. */
-import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync, readlinkSync } from "node:fs";
 import { relative } from "node:path";
-import { Attachments, MAX_FILE, MAX_FILES, decodeAttachment, readAttachment, validPath } from "../attachments.ts";
 import { EXTS, IMAGE_EXTS, isImage, mediaPaths, shownFiles, userImagePaths, MEDIA, USER_IMAGE } from "../media.ts";
 import { PyCrash, PyFloat, PyLibraryValueError, PyOSError, PyValueError, compareStr, isDict, pyCasefold, pyJsonDumps, pyLen, pyLower, pySplit, pySplitlines, pyStrip, pyUpper } from "../py.ts";
 import { PAGE_LIMIT, copyableText, searchSessions } from "../search.ts";
@@ -11,7 +9,7 @@ import { SIGN_OFF_OPEN, SIGN_OFF_TAG, splitSignOff, withoutSignOffForOverview, w
 import * as hub from "../transcript.ts";
 import { UNICODE_VERSION } from "../unicode-tables.ts";
 
-export type Call = { fn: string; args?: unknown[]; kwargs?: Record<string, unknown>; home?: string };
+export type Call = { fn: string; args?: unknown[]; kwargs?: Record<string, unknown> };
 export type Case = Call | { name?: string; scenario: { root: string; fixture: unknown[]; steps: Call[] } };
 
 const REGEXES: Record<string, RegExp> = {
@@ -40,11 +38,6 @@ function regex(name: string, mode: string, text: string) {
   return text.replace(new RegExp(re.source, `${flags}g`), "<X>");
 }
 
-let attachments: Attachments | null = null;
-const box = () => {
-  if (!attachments) throw new PyCrash("no Attachments");
-  return attachments;
-};
 type Fn = (args: unknown[], kwargs: Record<string, unknown>, call: Call) => unknown;
 const one = (f: (x: never) => unknown): Fn => (args) => f(args[0] as never);
 const str = (x: unknown) => {
@@ -56,8 +49,6 @@ const window = (kw: Record<string, unknown>) => ({ before: (kw.before ?? null) a
 const FUNCTIONS: Record<string, Fn> = {
   unicode_version: () => UNICODE_VERSION,
   constants: () => ({
-    "attachments.MAX_FILE": MAX_FILE,
-    "attachments.MAX_FILES": MAX_FILES,
     "media.EXTS": EXTS,
     "media.IMAGE_EXTS": [...IMAGE_EXTS].sort(compareStr),
     "search._PAGE_LIMIT": PAGE_LIMIT,
@@ -106,26 +97,6 @@ const FUNCTIONS: Record<string, Fn> = {
   "media.shown_files": one(shownFiles),
   "search.copyable_text": one(copyableText),
   "search.search_sessions": (a) => searchSessions(str(a[0]), str(a[1])),
-  "attachments.valid_path": one(validPath),
-  "attachments.decode_attachment": one(decodeAttachment),
-  "attachments.read_attachment": (a, _kw, call) => readAttachment(a[0], { home: call.home! }),
-  "attachments.read_attachment_digest": (a, _kw, call) => {
-    const read = readAttachment(a[0], { home: call.home! });
-    return [read.path, read.data.length, createHash("sha256").update(read.data).digest("hex")];
-  },
-  "attachments.decode_attachment_digest": (a) => {
-    const [path, data] = decodeAttachment(a[0]);
-    return [path, data.length, createHash("sha256").update(data).digest("hex")];
-  },
-  Attachments: (a) => {
-    attachments = new Attachments(str(a[0]), () => "0123456789abcdef");
-    return null;
-  },
-  "Attachments.view": (a) => box().view(a[0]),
-  "Attachments.sessions": () => box().sessions(),
-  "Attachments.save": (a, kw) => box().save(a[0], (a[1] ?? kw.opened ?? null) as Record<string, unknown> | null, a[2] ?? kw.item ?? null),
-  "Attachments.file": (a) => box().file(a[0], a[1]),
-  "Attachments.delivered": (a) => box().delivered(a[0]),
 };
 
 /** driver.py's norm(): sets become sorted lists, bytes `{"bytes": hex}`, Maps plain dicts. */
@@ -180,7 +151,6 @@ export function runCases(cases: Case[]) {
   process.umask(0o022);
   return cases.map((c) => {
     if ("scenario" in c) {
-      attachments = null;
       const steps = c.scenario.steps.map(call);
       return pyJsonDumps({ steps, disk: snapshot(c.scenario.root) });
     }

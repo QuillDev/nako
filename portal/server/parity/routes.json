@@ -1024,41 +1024,6 @@
  {
   "listener": "public",
   "method": "HEAD",
-  "path": "/api/mesh",
-  "pattern": "/api/mesh",
-  "mode": "forwarded"
- },
- {
-  "listener": "public",
-  "method": "GET",
-  "path": "/api/mesh",
-  "pattern": "/api/mesh",
-  "mode": "forwarded"
- },
- {
-  "listener": "public",
-  "method": "POST",
-  "path": "/api/mesh/machines",
-  "pattern": "/api/mesh/machines",
-  "mode": "forwarded"
- },
- {
-  "listener": "public",
-  "method": "POST",
-  "path": "/api/mesh/plugin-source",
-  "pattern": "/api/mesh/plugin\\-source",
-  "mode": "forwarded"
- },
- {
-  "listener": "public",
-  "method": "POST",
-  "path": "/api/mesh/machines/{machine}/remove",
-  "pattern": "/api/mesh/machines/(?<machine>[^{}/]+)/remove",
-  "mode": "forwarded"
- },
- {
-  "listener": "public",
-  "method": "HEAD",
   "path": "/api/push/key",
   "pattern": "/api/push/key",
   "mode": "forwarded"
@@ -1185,62 +1150,6 @@
  {
   "listener": "public",
   "method": "HEAD",
-  "path": "/mesh",
-  "pattern": "/mesh",
-  "mode": "forwarded"
- },
- {
-  "listener": "public",
-  "method": "GET",
-  "path": "/mesh",
-  "pattern": "/mesh",
-  "mode": "forwarded"
- },
- {
-  "listener": "public",
-  "method": "HEAD",
-  "path": "/mesh/setup/{code}",
-  "pattern": "/mesh/setup/(?<code>[^{}/]+)",
-  "mode": "forwarded"
- },
- {
-  "listener": "public",
-  "method": "GET",
-  "path": "/mesh/setup/{code}",
-  "pattern": "/mesh/setup/(?<code>[^{}/]+)",
-  "mode": "forwarded"
- },
- {
-  "listener": "public",
-  "method": "HEAD",
-  "path": "/mesh/setup/{code}/status",
-  "pattern": "/mesh/setup/(?<code>[^{}/]+)/status",
-  "mode": "forwarded"
- },
- {
-  "listener": "public",
-  "method": "GET",
-  "path": "/mesh/setup/{code}/status",
-  "pattern": "/mesh/setup/(?<code>[^{}/]+)/status",
-  "mode": "forwarded"
- },
- {
-  "listener": "public",
-  "method": "HEAD",
-  "path": "/mesh/setup/{code}/{kind}",
-  "pattern": "/mesh/setup/(?<code>[^{}/]+)/(?<kind>sh|ps1)",
-  "mode": "forwarded"
- },
- {
-  "listener": "public",
-  "method": "GET",
-  "path": "/mesh/setup/{code}/{kind}",
-  "pattern": "/mesh/setup/(?<code>[^{}/]+)/(?<kind>sh|ps1)",
-  "mode": "forwarded"
- },
- {
-  "listener": "public",
-  "method": "HEAD",
   "path": "/{path}",
   "pattern": "/(?<path>.*)",
   "mode": "forwarded"
@@ -1292,76 +1201,6 @@
   "method": "POST",
   "path": "/sessions/{session}/handoff",
   "pattern": "/sessions/(?<session>[^{}/]+)/handoff",
-  "mode": "forwarded"
- },
- {
-  "listener": "local",
-  "method": "HEAD",
-  "path": "/mesh/machines",
-  "pattern": "/mesh/machines",
-  "mode": "forwarded"
- },
- {
-  "listener": "local",
-  "method": "GET",
-  "path": "/mesh/machines",
-  "pattern": "/mesh/machines",
-  "mode": "forwarded"
- },
- {
-  "listener": "local",
-  "method": "HEAD",
-  "path": "/mesh/machines/{machine}/sessions",
-  "pattern": "/mesh/machines/(?<machine>[^{}/]+)/sessions",
-  "mode": "forwarded"
- },
- {
-  "listener": "local",
-  "method": "GET",
-  "path": "/mesh/machines/{machine}/sessions",
-  "pattern": "/mesh/machines/(?<machine>[^{}/]+)/sessions",
-  "mode": "forwarded"
- },
- {
-  "listener": "local",
-  "method": "POST",
-  "path": "/sessions/{session}/answer",
-  "pattern": "/sessions/(?<session>[^{}/]+)/answer",
-  "mode": "forwarded"
- },
- {
-  "listener": "local",
-  "method": "POST",
-  "path": "/mesh/machines/{machine}/sessions",
-  "pattern": "/mesh/machines/(?<machine>[^{}/]+)/sessions",
-  "mode": "forwarded"
- },
- {
-  "listener": "local",
-  "method": "POST",
-  "path": "/mesh/machines/{machine}/gateway/restart",
-  "pattern": "/mesh/machines/(?<machine>[^{}/]+)/gateway/restart",
-  "mode": "forwarded"
- },
- {
-  "listener": "local",
-  "method": "POST",
-  "path": "/mesh/machines/{machine}/update",
-  "pattern": "/mesh/machines/(?<machine>[^{}/]+)/update",
-  "mode": "forwarded"
- },
- {
-  "listener": "local",
-  "method": "HEAD",
-  "path": "/mesh/machines/{machine}/job",
-  "pattern": "/mesh/machines/(?<machine>[^{}/]+)/job",
-  "mode": "forwarded"
- },
- {
-  "listener": "local",
-  "method": "GET",
-  "path": "/mesh/machines/{machine}/job",
-  "pattern": "/mesh/machines/(?<machine>[^{}/]+)/job",
   "mode": "forwarded"
  },
  {

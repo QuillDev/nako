@@ -71,7 +71,7 @@ function regexCases(): Call[] {
     ["FROM_THREAD_PREVIEW", "[From another thread, not typed by the user: \"cut off"], ["FROM_THREAD_PREVIEW", "[From another thread, not typed by the user: \"t\" (session a)]\n\nhello"],
     ["FROM_THREAD_PREVIEW", "[From another thread, not typed by the user: \"cut\n"], ["FROM_THREAD_PREVIEW", "[From another thread, not typed by the user: \"cut\n\n"], ["FROM_THREAD_PREVIEW", "[From another thread, not typed by the user: x]\x1c\x85 rest"],
     ["SESSION_ID", "20261202_021033_aaaaaa"], ["SESSION_ID", "abc\n"], ["SESSION_ID", "abc\n\n"], ["SESSION_ID", "abc\r"], ["SESSION_ID", "é"], ["SESSION_ID", "\u1c89"], ["SESSION_ID", "a/b"], ["SESSION_ID", ""],
-    ["SESSION_ID", "a".repeat(120)], ["SESSION_ID", "a".repeat(121)], ["SESSION_ID", `${"a".repeat(120)}\n`], ["SESSION_ID", "mesh.box.20261202_x"], ["SESSION_ID", "\u{16ea0}"],
+    ["SESSION_ID", "a".repeat(120)], ["SESSION_ID", "a".repeat(121)], ["SESSION_ID", `${"a".repeat(120)}\n`], ["SESSION_ID", "box.20261202_x"], ["SESSION_ID", "\u{16ea0}"],
     ["SECRET_LINE", "a\nSECRET:KEY\nb"], ["SECRET_LINE", "SECRET:KEY\r\n"], ["SECRET_LINE", "\x1cSECRET:KEY\x85"], ["SECRET_LINE", "\ufeffSECRET:KEY"], ["SECRET_LINE", "x\u2028SECRET:KEY"], ["SECRET_LINE", "SECRET:KEY\n"],
     ["SETUP_STEP", "P=scripts/poll.sh"], ["SETUP_STEP", "é=1"], ["SETUP_STEP", "cd\x1c/x"], ["SETUP_STEP", "cd\ufeff/x"], ["SETUP_STEP", ". ./env"], ["SETUP_STEP", "export\x85A"],
   ];
@@ -282,115 +282,6 @@ function searchEdges(root: string): Case {
   };
 }
 
-function attachmentScenarios(root: string): Case[] {
-  const dir = `${root}/att`, home = `${dir}/home`, store = `${dir}/store`;
-  const read = (path: string): Call => ({ fn: "attachments.read_attachment", args: [path], home });
-  const b64 = (text: string) => Buffer.from(text).toString("base64");
-  const opened = (messages: unknown[], extra: Record<string, unknown> = {}) => ({ session: "mesh.box.s1", title: "t", messages, ...extra });
-  const shot = `${dir}/files/shot.png`, report = `${dir}/files/report.pdf`;
-  // Base64 at the size cuts: exactly 25 MiB decoded, one byte over, and text one quad past the
-  // longest that can hold 25 MiB (the length check comes before decoding).
-  const MAX = 25 * 1024 * 1024, longest = Math.floor((MAX + 2) / 3) * 4;
-  const edges = [Buffer.alloc(MAX, 7).toString("base64"), Buffer.alloc(MAX + 1, 7).toString("base64"), "QUFB".repeat(longest / 4), "QUFB".repeat(longest / 4 + 1), `${"QUFB".repeat(longest / 4 - 1)}QQ==`,
-    "!".repeat(longest), "!".repeat(longest + 1), "!".repeat(longest + 4)];
-  const msgs = [{ role: "assistant", text: `here MEDIA:${shot} and MEDIA:${report}` }, { role: "user", text: `@image:${dir}/files/up.jpg` }];
-  const paths = ["/tmp/x.png", "~/x.png", "C:\\x.png", "c:/x.png", "C:x.png", "\\\\srv\\share", "//srv/share", "/a/../b", "/a/..", "..\\x", "/a:b", "C:\\a:b", "rel/x", "", "/x\n", "/x\x1f", "/é😀",
-    "/a b.png", "/a\x20", "/".padEnd(4096, "a"), "/".padEnd(4097, "a"), `/${"a".repeat(4094)}${EMOJI}`, `/${"a".repeat(4095)}${EMOJI}`, `/${EMOJI.repeat(2048)}`, "~user/x", "\\x", "C:\\..\\x", "/a/./b", 5, null, ["/x"]];
-  const decode = [{ path: "/x.png", data: b64("hi") }, { path: "/x.png", data: "aGk" }, { path: "/x.png", data: "aGk=\n" }, { path: "/x.png", data: "=aGk=" }, { path: "/x.png", data: "" }, { path: "/x.png", data: "é" },
-    { path: "/x.png", data: 5 }, { path: "rel", data: "aGk=" }, { data: "aGk=" }, "nope", null, { path: "/x.png", data: "aGk=aGk=" }, { path: "/x.png", data: "aG=k" }];
-  return [{
-    scenario: {
-      root: dir,
-      fixture: [
-        { path: shot, kind: "file", text: "image" }, { path: report, kind: "file", hex: "00ff10" }, { path: `${dir}/files/up.jpg`, kind: "file", text: "up" },
-        { path: `${home}/notes.txt`, kind: "file", text: "home file" }, { path: `${dir}/files/link.png`, kind: "symlink", target: shot }, { path: `${dir}/linkdir`, kind: "symlink", target: `${dir}/files` },
-        { path: `${dir}/files/fifo.png`, kind: "fifo" }, { path: `${dir}/files/big.png`, kind: "file", size: 25 * 1024 * 1024 + 1 }, { path: `${dir}/files/edge.png`, kind: "file", size: 25 * 1024 * 1024 },
-        { path: `${dir}/files/locked.png`, kind: "file", text: "x", mode: 0 }, { path: `${store}/bad/${"0".repeat(64)}/x`, kind: "file", text: "x" },
-      ],
-      steps: [
-        ...paths.map((p) => c("attachments.valid_path", p)), ...decode.map((d) => c("attachments.decode_attachment", d)),
-        { fn: "attachments.read_attachment_digest", args: [`${dir}/files/edge.png`], home }, { fn: "attachments.read_attachment_digest", args: [`${dir}/files/big.png`], home },
-        ...edges.map((data) => c("attachments.decode_attachment_digest", { path: "/x.png", data })),
-        read(shot), read(report), read("~/notes.txt"), read(`${dir}/files/link.png`), read(`${dir}/linkdir/shot.png`), read(`${dir}/files/fifo.png`), read(`${dir}/files/big.png`),
-        read(`${dir}/files/missing.png`), read(`${dir}/files`), read("rel/x.png"), read(`${dir}/files/../files/shot.png`), read(`${dir}//files/./shot.png`), read(`${dir}/files/shot.png/`),
-        c("Attachments", store),
-        c("Attachments.view", "mesh.box.s1"), c("Attachments.view", "bad id"), c("Attachments.view", "ok\n"), c("Attachments.view", 5), c("Attachments.sessions"),
-        kw("Attachments.save", ["mesh.box.s1"], { opened: opened(msgs, { archived: true }) }),
-        kw("Attachments.save", ["mesh.box.s1"], { item: { path: shot, data: b64("image") } }),
-        kw("Attachments.save", ["mesh.box.s1"], { item: { path: report, data: "AP8Q" } }),
-        kw("Attachments.save", ["mesh.box.s1"], { item: { path: `${dir}/files/up.jpg`, data: b64("up") } }),
-        kw("Attachments.save", ["mesh.box.s1"], { item: { path: "/not/shown.png", data: b64("x") } }),
-        kw("Attachments.save", ["mesh.box.s1"], { item: { path: shot, data: "!!" } }),
-        kw("Attachments.save", ["mesh.box.s1"], { opened: opened(msgs) }),
-        c("Attachments.view", "mesh.box.s1"), c("Attachments.file", "mesh.box.s1", shot), c("Attachments.file", "mesh.box.s1", report), c("Attachments.file", "mesh.box.s1", "/not/shown.png"),
-        c("Attachments.file", "mesh.box.s1", 5), c("Attachments.file", "other", shot), c("Attachments.delivered", "mesh.box.s1"), c("Attachments.delivered", "other"), c("Attachments.sessions"),
-        kw("Attachments.save", ["mesh.box.s2"], { opened: opened([{ role: "assistant", text: "MEDIA:C:\\shots\\wé ird:name?.png" }], { session: "mesh.box.s2" }) }),
-        kw("Attachments.save", ["mesh.box.s2"], { item: { path: "C:\\shots\\wé ird:name?.png", data: b64("win") } }),
-        kw("Attachments.save", ["mesh.box.s3"], { opened: { session: "", messages: [] } }), kw("Attachments.save", ["mesh.box.s4"], { opened: { session: "s4" } }),
-        c("Attachments.sessions"), c("Attachments.delivered", "mesh.box.s2"),
-        ...["a".repeat(120), "a".repeat(121), "\u{1d518}".repeat(120), "\u{1d518}".repeat(121), "ok\n"].flatMap((sid) => [kw("Attachments.save", [sid], { opened: { session: sid } }), c("Attachments.view", sid)]),
-      ],
-    },
-  }, {
-    // A store holding views Python wrote by hand: bad JSON, odd numbers, key order, wrong shapes.
-    scenario: {
-      root: `${root}/att-views`,
-      fixture: [
-        { path: `${root}/att-views/store/${sha("a")}.json`, kind: "file", text: '{"opened": {"session": "a", "archived": false, "n": 4.0, "big": 1e400, "s": "\\ud800", "2": 1, "1": 2}, "files": {"x": "nope"}}' },
-        { path: `${root}/att-views/store/${sha("b")}.json`, kind: "file", text: "{not json" }, { path: `${root}/att-views/store/${sha("c")}.json`, kind: "file", hex: "ff" },
-        { path: `${root}/att-views/store/${sha("d")}.json`, kind: "file", text: '{"opened": {"session": "d", "messages": [{"role": "assistant", "text": "MEDIA:/x.png"}]}, "files": {"/x.png": 5}}' },
-        { path: `${root}/att-views/store/${sha("e")}.json`, kind: "file", text: '[1, 2]' },
-        { path: `${root}/att-views/store/${sha("f")}.json`, kind: "file", text: `{"opened": {"session": "f", "messages": [{"role": "assistant", "text": "MEDIA:/x.png MEDIA:/y.png MEDIA:/z.png"}]}, "files": {"/x.png": "${"a".repeat(63)}/x", "/y.png": "${"a".repeat(65)}/y", "/z.png": "${"a".repeat(64)}/z"}}` },
-        { path: `${root}/att-views/store/${"a".repeat(63)}/x`, kind: "file", text: "x" }, { path: `${root}/att-views/store/${"a".repeat(65)}/y`, kind: "file", text: "y" },
-        { path: `${root}/att-views/store/${"a".repeat(64)}/z`, kind: "file", text: "z" },
-      ],
-      steps: [c("Attachments", `${root}/att-views/store`), c("Attachments.view", "a"), c("Attachments.view", "b"), c("Attachments.view", "c"), c("Attachments.view", "d"), c("Attachments.file", "d", "/x.png"),
-        c("Attachments.delivered", "a"), c("Attachments.delivered", "d"), kw("Attachments.save", ["a"], { opened: { session: "a", t: 1.5 } }), c("Attachments.view", "a"), c("Attachments.view", "e"), c("Attachments.file", "e", "/x.png"),
-        c("Attachments.file", "f", "/x.png"), c("Attachments.file", "f", "/y.png"), c("Attachments.file", "f", "/z.png"), c("Attachments.delivered", "f")],
-    },
-  }];
-}
-/** The stored file name: Python cuts it to 160 code points after replacing anything but `\w. -`.
- * Names at 159, 160 and 161 code points, with an astral letter (two UTF-16 units) or a combining
- * mark at the cut, land on disk under their cut name, which the disk snapshot compares. Python's
- * attachments.py has no file cap per session (MAX_FILES is mesh.py's), so 32 and 33 saves both land. */
-function nameScenario(root: string): Case {
-  const dir = `${root}/att-names`, store = `${dir}/store`;
-  const astral = "\u{1d518}"; // MATHEMATICAL FRAKTUR CAPITAL U: a letter, so \w keeps it.
-  const names = [
-    "a".repeat(158) + astral, // 159
-    "a".repeat(159) + astral, // 160, the astral letter is the last kept code point
-    "a".repeat(159) + astral + "b", // 161, the cut drops "b"
-    "a".repeat(160) + astral, // 161, the cut drops the astral letter whole
-    "a".repeat(158) + "e\u0301x", // 161, the combining mark becomes "_" and stays, "x" goes
-    "a".repeat(159) + EMOJI, // 160, the emoji becomes "_"
-    `${"b".repeat(150)}${FAMILY}${COMBINING}${FLAG}tail`, // replaced marks straddle the cut
-  ];
-  const files = Array.from({ length: 33 }, (_, i) => `${dir}/many/f${i}.png`);
-  const said = [...names.map((n) => `MEDIA:"${dir}/n/${n}"`), ...files.map((f) => `MEDIA:${f}`)].join("\n");
-  const save = (session: string, path: string, data: string) => kw("Attachments.save", [session], { item: { path, data: Buffer.from(data).toString("base64") } });
-  return {
-    scenario: {
-      root: dir,
-      fixture: [],
-      steps: [
-        c("constants"),
-        c("Attachments", store),
-        kw("Attachments.save", ["names"], { opened: { session: "names", messages: [{ role: "assistant", text: said }] } }),
-        ...names.map((n, i) => save("names", `${dir}/n/${n}`, `name ${i}`)),
-        ...files.slice(0, 32).map((f, i) => save("names", f, `file ${i}`)),
-        c("Attachments.delivered", "names"),
-        save("names", files[32]!, "file 32"),
-        c("Attachments.delivered", "names"),
-        ...names.map((n) => c("Attachments.file", "names", `${dir}/n/${n}`)),
-      ],
-    },
-  };
-}
-function sha(session: string) {
-  return new Bun.CryptoHasher("sha256").update(session).digest("hex");
-}
-
 /** A seeded generator (mulberry32), so every run builds the same transcripts. */
 function random(seed: number) {
   let a = seed >>> 0;
@@ -459,6 +350,6 @@ export function cases(root: string): Case[] {
   return [
     c("unicode_version"),
     ...signOffCases(), ...previewCases(), ...regexCases(), ...unicodeCases(), ...rowsCases(), ...smallCases(), ...mediaCases(), ...copyCases(),
-    ...randomCases(), ...searchScenarios(root), ...attachmentScenarios(root), nameScenario(root),
+    ...randomCases(), ...searchScenarios(root),
   ];
 }

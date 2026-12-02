@@ -11,7 +11,6 @@ Errors: a ValueError keeps its message (the app shows it); a ValueError raised i
 KeyError, IndexError and RuntimeError are all "crash" (a failed request either way).
 """
 
-import hashlib
 import json
 import os
 import shutil
@@ -24,7 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "dashboard"))
 
-from portal import attachments, group_overview, hub, media, search, voice  # noqa: E402
+from portal import group_overview, hub, media, search, voice  # noqa: E402
 
 REGEXES = {
     "CRON_DELIVERY": hub.CRON_DELIVERY,
@@ -69,18 +68,9 @@ def app_page(messages, posts=False, before=None, since=None, limit=hub.PAGE_MESS
     return [start, [hub.for_app(m) for m in shown]]
 
 
-state = {}
-
-
-def new_attachments(root):
-    state["attachments"] = attachments.Attachments(root)
-
-
 def constants():
-    """The limits other modules read from these (mesh.py caps deliveries at MAX_FILES), compared as values."""
+    """The limits other modules read from these, compared as values."""
     return {
-        "attachments.MAX_FILE": attachments.MAX_FILE,
-        "attachments.MAX_FILES": attachments.MAX_FILES,
         "media.EXTS": media.EXTS,
         "media.IMAGE_EXTS": sorted(media.IMAGE_EXTS),
         "search._PAGE_LIMIT": search._PAGE_LIMIT,
@@ -90,22 +80,6 @@ def constants():
         "hub.SILENCE_MARKERS": sorted(hub.SILENCE_MARKERS),
         "hub.ANSWERABLE": sorted(hub.ANSWERABLE),
     }
-
-
-def digest_read(item):
-    return [item["path"], len(item["data"]), hashlib.sha256(item["data"].encode()).hexdigest()]
-
-
-def digest_decoded(pair):
-    return [pair[0], len(pair[1]), hashlib.sha256(pair[1]).hexdigest()]
-
-
-def with_home(fn):
-    def run(*args, home):
-        os.environ["HOME"] = home
-        return fn(*args)
-
-    return run
 
 
 FUNCTIONS = {
@@ -147,18 +121,6 @@ FUNCTIONS = {
     "media.shown_files": media.shown_files,
     "search.copyable_text": search.copyable_text,
     "search.search_sessions": search.search_sessions,
-    "attachments.valid_path": attachments.valid_path,
-    "attachments.decode_attachment": attachments.decode_attachment,
-    "attachments.read_attachment": with_home(attachments.read_attachment),
-    # Files at the 25 MiB edge: compared by length and digest instead of 35 MB of text.
-    "attachments.read_attachment_digest": with_home(lambda raw: digest_read(attachments.read_attachment(raw))),
-    "attachments.decode_attachment_digest": lambda entry: digest_decoded(attachments.decode_attachment(entry)),
-    "Attachments": new_attachments,
-    "Attachments.view": lambda *a: state["attachments"].view(*a),
-    "Attachments.sessions": lambda: list(state["attachments"].sessions()),
-    "Attachments.save": lambda *a, **kw: state["attachments"].save(*a, **kw),
-    "Attachments.file": lambda *a: state["attachments"].file(*a),
-    "Attachments.delivered": lambda *a: state["attachments"].delivered(*a),
 }
 
 
@@ -179,8 +141,6 @@ def norm(value):
 def call(case):
     try:
         kwargs = dict(case.get("kwargs") or {})
-        if "home" in case:
-            kwargs["home"] = case["home"]
         return {"ok": norm(FUNCTIONS[case["fn"]](*case.get("args", []), **kwargs))}
     except OSError as error:
         return {"error": "OSError", "errno": error.errno}
@@ -251,7 +211,6 @@ def main():
                 Path(root).mkdir(parents=True)
                 build(case["scenario"]["fixture"])
                 continue
-            state.clear()
             steps = [call(step) for step in case["scenario"]["steps"]]
             out.write(json.dumps({"steps": steps, "disk": snapshot(root)}) + "\n")
         elif mode == "run":

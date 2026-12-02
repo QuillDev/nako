@@ -66,6 +66,11 @@ export const LOAD_CASES: Case[] = [
   load("memory beyond the float range", memOnly(`MemTotal: 1 kB\nMemAvailable: -${"9".repeat(400)} kB\n`)),
   load("a number over 4300 digits", memOnly(`MemTotal: ${"1".repeat(4301)} kB\n`)),
   load("a 4300-digit number is still read", memOnly(`MemTotal: ${"1".repeat(4300)} kB\nMemAvailable: ${"1".repeat(4300)} kB\n`)),
+  load("a negative total still divides", memOnly("MemTotal: -4 kB\nMemAvailable: 1 kB\n")),
+  load("a result of exactly 4300 digits prints, 4301 does not", [
+    proc(`MemTotal: ${"1".repeat(4297)} kB\nMemAvailable: 0 kB\n`, stat(0, 0)), fresh(), read(1001),
+    proc(`MemTotal: ${"1".repeat(4298)} kB\nMemAvailable: 0 kB\n`, stat(0, 0)), read(1002),
+  ]),
   load("a long bad literal is cut in the message", memOnly(`MemTotal: ${"x".repeat(300)} kB\n`)),
 
   // Malformed /proc/stat.
@@ -104,6 +109,12 @@ export const LOAD_CASES: Case[] = [
     proc(meminfo(8, 4), stat(10, 0)), read(5), samples,
     proc(meminfo(8, 4), stat(10, 10)), read(15), samples,
     proc(meminfo(8, 4), stat(20, 10)), read(25), samples,
+  ]),
+  load("a zero window keeps the oldest two samples", [
+    proc(meminfo(8, 4), stat(0, 0)), { op: "new", now: 0, window: 0 },
+    proc(meminfo(8, 4), stat(10, 10)), read(1), samples,
+    proc(meminfo(8, 4), stat(30, 10)), read(2), samples,
+    read(2), samples,
   ]),
   load("a reading whose memory fails still keeps its cpu sample", [
     proc(meminfo(8, 4), stat(0, 0)), fresh(),

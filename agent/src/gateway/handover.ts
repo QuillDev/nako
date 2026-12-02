@@ -48,6 +48,11 @@ const LOST_MS = 10_000;
 const CANDIDATE_MS = 120_000;
 // Exit status that asks the service manager to start Nako again (EX_TEMPFAIL).
 export const RESTART_EXIT = 75;
+// The unit's notify socket is for Nako only. Commands chats run inherit this process's environment,
+// and one of them reporting STOPPING=1 there (a test Postgres does on shutdown) puts the whole
+// service into a stop that kills every running turn once the stop timeout runs out.
+const notifySocket = process.env.NOTIFY_SOCKET;
+delete process.env.NOTIFY_SOCKET;
 
 /**
  * Whether a new release can take over beside this process. Under systemd that needs the unit's
@@ -56,7 +61,7 @@ export const RESTART_EXIT = 75;
  */
 function canHandOverInPlace(): boolean {
   if (process.platform === "win32") return false;
-  if (process.env.NOTIFY_SOCKET) return true;
+  if (notifySocket) return true;
   return !process.env.INVOCATION_ID && (process.env.XPC_SERVICE_NAME ?? "0") === "0";
 }
 
@@ -114,8 +119,8 @@ export class Handover {
     // A failure from here on exits; the previous Nako sees it and takes ingress back.
     await this.#options.takeIngress(taken.discord);
     this.#options.publish();
-    if (process.env.NOTIFY_SOCKET) {
-      const told = spawnSync("systemd-notify", [`MAINPID=${process.pid}`], { encoding: "utf8" });
+    if (notifySocket) {
+      const told = spawnSync("systemd-notify", [`MAINPID=${process.pid}`], { encoding: "utf8", env: { ...process.env, NOTIFY_SOCKET: notifySocket } });
       if (told.status !== 0) throw new Error(`systemd refused the new main process: ${told.stderr.trim()}`);
     }
     await callEndpoint(previous, "ready", this.state());
@@ -150,7 +155,7 @@ export class Handover {
       // Its own process group, so a signal meant for this one doesn't reach it.
       detached: true,
       stdio: ["ignore", "inherit", "inherit"],
-      env: { ...process.env, NAKO_HANDOVER_FROM: JSON.stringify(this.#options.endpoint()) },
+      env: { ...process.env, NOTIFY_SOCKET: notifySocket, NAKO_HANDOVER_FROM: JSON.stringify(this.#options.endpoint()) },
     });
     child.unref();
     const exited = new Promise<void>(resolve => child.once("exit", () => resolve()));

@@ -42,7 +42,7 @@ function fakeModel(root: string) {
     const name = blocks.map((b) => /gate (\w+)/.exec(b.text ?? "")?.[1]).findLast(Boolean);
     const command = name
       ? `touch ${root}/${name}.started; while [ ! -f ${root}/${name}.release ]; do sleep 0.05; done; echo ${name}-done-on-$PPID`
-      : "echo quick-done-on-$PPID";
+      : "systemd-notify STOPPING=1 2>/dev/null; echo quick-done-on-$PPID";
     return sse([usage, { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: `toolu_${++calls}`, name: "terminal" } },
       { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify({ command }) } },
       { type: "content_block_stop", index: 0 }, ...end("tool_use")]);
@@ -189,7 +189,7 @@ test("a release that fails after taking over gives ingress back to the one still
   const broken = release("bad");
   const handover = join(broken, "src", "gateway", "handover.ts");
   const text = await Bun.file(handover).text();
-  await Bun.write(handover, text.replace("    this.#options.publish();\n    if (process.env.NOTIFY_SOCKET)", "    throw new Error(\"broken release\");\n    if (process.env.NOTIFY_SOCKET)"));
+  await Bun.write(handover, text.replace("    this.#options.publish();\n    if (notifySocket)", "    throw new Error(\"broken release\");\n    if (notifySocket)"));
 
   const handed = await handoff(broken);
   expect(handed.code).toBe(1);
@@ -198,4 +198,34 @@ test("a release that fails after taking over gives ingress back to the one still
   expect(await portal.call("inbound", "chat-after", "hello", [], "m1")).toMatchObject({ delivery: "started" });
   await until(() => portal.replies("chat-after").length > 0);
   expect(portal.replies("chat-after")[0]).toContain(`quick-done-on-${first.pid}`);
+}, 60_000);
+
+test("a command a chat runs can't tell the service manager to stop Nako", async () => {
+  const { root, home, portal, release } = setup();
+  // Stands in for systemd's notify socket: it records every message that reaches it.
+  const socket = join(root, "notify.sock");
+  const listener = spawn("python3", ["-I", "-c", [
+    "import socket, sys",
+    "s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); s.bind(sys.argv[1])",
+    "open(sys.argv[1] + '.ready', 'w').close()",
+    "while True:",
+    "  data = s.recv(4096)",
+    "  open(sys.argv[1] + '.got', 'ab').write(data + b'\\n')",
+  ].join("\n"), socket]);
+  cleanups.push(() => { listener.kill("SIGKILL"); });
+  await until(() => existsSync(`${socket}.ready`));
+  const agent = release("1.0");
+  const env: Record<string, string | undefined> = { ...process.env, NAKO_BUN_HOME: home, NOTIFY_SOCKET: socket };
+  delete env.INVOCATION_ID;
+  for (const key of Object.keys(env)) if (/^(SLACK|DISCORD)_/.test(key)) delete env[key];
+  const child = spawn(process.execPath, [join(agent, "bin", "nako-bun.ts"), "serve", "--port", "0", "--portal-dir", join(root, "portal"), "--no-mcp"],
+    { env, stdio: "ignore" });
+  cleanups.push(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+  await until(() => portal.hub.some((c) => c.call === "release_queued"));
+
+  // The chat's command reports STOPPING=1, the way a test Postgres does when it shuts down.
+  await portal.call("inbound", "chat-db", "hello", [], "m1");
+  await until(() => portal.replies("chat-db").length > 0);
+  expect(portal.replies("chat-db")[0]).toContain("quick-done-on-");
+  expect(existsSync(`${socket}.got`)).toBe(false);
 }, 60_000);

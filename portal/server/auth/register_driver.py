@@ -12,7 +12,7 @@ import json
 import sys
 from pathlib import Path
 
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric import ec
 
 PORTAL = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(PORTAL / "tests"), str(PORTAL / "dashboard")]
@@ -39,9 +39,19 @@ def ec_cose(change=None, scalar=7):
 
 
 def rsa_cose(e=None, n=None):
-    numbers = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key().public_numbers()
-    n_bytes = n if n is not None else numbers.n.to_bytes(256, "big")
-    e_bytes = e if e is not None else numbers.e.to_bytes(3, "big")
+    # Fixed public modulus from a generated 2048-bit RSA test key, so ceremonies can be re-recorded.
+    modulus = bytes.fromhex(
+        "bccd9a6ca41e68ecf69e50febae1b2619b97aa0c0363213769d9b7f17541d45f"
+        "354292cf511c07e11563167b92606d1f230768320a2ffffc289e4b561c5ef4ec"
+        "3345d5a18400b9a507b046c4fff654320d437071006fa3bd2ef1cc8a17b2e637"
+        "db23d6f4d02d0ff4ac36918c1801afac8ec7d9b888cd73b7b73aa725af7e43a1"
+        "c869704181481b538bd593b75cb0ec3220145faa376c0e4bbcccd48d91ed621b"
+        "fa13c9257e00a17a3febb710745d560b6a66589b32eac950bf8c5a73216e92ab"
+        "03d292872c165cd2688d6e7cb6bf01280cebefa44396bbd1196befd557226c70"
+        "f958ce1215bb2acb273286511d709301cbb7b6b1d0933844900831ff622793a5"
+    )
+    n_bytes = n if n is not None else modulus
+    e_bytes = e if e is not None else b"\x01\x00\x01"
     return cbor({1: 3, 3: -257, -1: n_bytes, -2: e_bytes})
 
 

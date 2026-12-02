@@ -144,14 +144,14 @@
   "method": "HEAD",
   "path": "/api/profile",
   "pattern": "/api/profile",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/profile",
   "pattern": "/api/profile",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
@@ -186,14 +186,14 @@
   "method": "HEAD",
   "path": "/api/model/options",
   "pattern": "/api/model/options",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/model/options",
   "pattern": "/api/model/options",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
@@ -221,77 +221,77 @@
   "method": "HEAD",
   "path": "/api/errors",
   "pattern": "/api/errors",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/errors",
   "pattern": "/api/errors",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "HEAD",
   "path": "/api/timings",
   "pattern": "/api/timings",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/timings",
   "pattern": "/api/timings",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "HEAD",
   "path": "/api/timings/{turn}",
   "pattern": "/api/timings/(?<turn>[^{}/]+)",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/timings/{turn}",
   "pattern": "/api/timings/(?<turn>[^{}/]+)",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "HEAD",
   "path": "/api/votes",
   "pattern": "/api/votes",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/votes",
   "pattern": "/api/votes",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "HEAD",
   "path": "/api/usage",
   "pattern": "/api/usage",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/usage",
   "pattern": "/api/usage",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "POST",
   "path": "/api/usage/reset",
   "pattern": "/api/usage/reset",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
@@ -417,14 +417,14 @@
   "method": "POST",
   "path": "/api/register/options",
   "pattern": "/api/register/options",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "POST",
   "path": "/api/register/finish",
   "pattern": "/api/register/finish",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
@@ -592,14 +592,14 @@
   "method": "HEAD",
   "path": "/api/commands",
   "pattern": "/api/commands",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/commands",
   "pattern": "/api/commands",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
@@ -886,28 +886,28 @@
   "method": "HEAD",
   "path": "/api/mcp",
   "pattern": "/api/mcp",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/mcp",
   "pattern": "/api/mcp",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "HEAD",
   "path": "/api/mcp/catalog",
   "pattern": "/api/mcp/catalog",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/mcp/catalog",
   "pattern": "/api/mcp/catalog",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
@@ -942,7 +942,7 @@
   "method": "POST",
   "path": "/api/mcp/servers/{name}/test",
   "pattern": "/api/mcp/servers/(?<name>[^{}/]+)/test",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
@@ -984,14 +984,14 @@
   "method": "HEAD",
   "path": "/api/mcp/oauth/callback/{name}",
   "pattern": "/api/mcp/oauth/callback/(?<name>[^{}/]+)",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/mcp/oauth/callback/{name}",
   "pattern": "/api/mcp/oauth/callback/(?<name>[^{}/]+)",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",

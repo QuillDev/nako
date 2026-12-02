@@ -128,21 +128,27 @@ export const LOAD_CASES: Case[] = [
 ];
 
 
-// Environments. $BASE is the case's folder, $PY the Python running the driver (the fake commands
-// are small Python scripts both sides run the same way).
+// Environments. $BASE is the case's folder; $BUN runs the same fake commands on both sides.
 const env = (name: string, steps: Step[]): Case => ({ name, module: "environments", steps });
 const printer = (output: string, { exit = 0, stderr = "" } = {}) =>
-  `import sys\nopen(${JSON.stringify("$BASE/runs")}, 'a').write('x')\nsys.stdout.write(${JSON.stringify(output)})\nsys.stderr.write(${JSON.stringify(stderr)})\nsys.exit(${exit})\n`;
-const cmd = (script = "envs.py") => ["$PY", "-I", `$BASE/${script}`];
+  `import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify("$BASE/runs")}, "x");
+process.stdout.write(${JSON.stringify(output)});
+process.stderr.write(${JSON.stringify(stderr)});
+process.exit(${exit});
+`;
+const cmd = (script = "envs.js") => ["$BUN", `$BASE/${script}`];
 const script = (name: string, body: string) => files({ [name]: body });
-const lists = (output: string, opts?: { exit?: number; stderr?: string }) => script("envs.py", printer(output, opts));
+const lists = (output: string, opts?: { exit?: number; stderr?: string }) => script("envs.js", printer(output, opts));
 const listed = (envs: unknown[], extra: Record<string, unknown> = {}) => JSON.stringify({ environments: envs, ...extra });
 const newEnv = (extra: Record<string, unknown> = {}): Step => ({ op: "new", command: cmd(), ...extra });
 const readEnv = (now?: number): Step => ({ op: "read", ...(now === undefined ? {} : { now }) });
 const parse = (raw: string): Step => ({ op: "parse", raw });
 const runs: Step = { op: "text", path: "$BASE/runs" };
-const stopper = "import sys\nopen(" + JSON.stringify("$BASE/stopped") + ", 'a').write(sys.argv[-1] + '\\n')\n";
-const STOP = { stop_command: [...cmd("stop.py"), "--keep-data"] };
+const stopper = `import { appendFileSync } from "node:fs";
+appendFileSync("$BASE/stopped", process.argv.at(-1) + "\\n");
+`;
+const STOP = { stop_command: [...cmd("stop.js"), "--keep-data"] };
 const many = (n: number, f: (i: number) => unknown) => Array.from({ length: n }, (_, i) => f(i));
 
 export const ENV_CASES: Case[] = [
@@ -168,7 +174,7 @@ export const ENV_CASES: Case[] = [
   env("output that isn't the expected JSON is an error", [lists("stack-a running\n"), newEnv(), readEnv()]),
   env("a missing program is an error, not a crash", [{ op: "new", command: ["$BASE/nope"] }, readEnv()]),
   env("reads close together run the command once", [lists(listed([])), newEnv({ ttl: 60 }), readEnv(), readEnv(), readEnv(), runs]),
-  env("a slow command times out", [script("slow.py", "import time\ntime.sleep(5)\n"), { op: "new", command: cmd("slow.py"), timeout: 0.3 }, readEnv()]),
+  env("a slow command times out", [script("slow.js", "await Bun.sleep(5000);\n"), { op: "new", command: cmd("slow.js"), timeout: 0.3 }, readEnv()]),
   env("memory shows only for a non-negative int", [lists(listed([
     { name: "big", status: "running", memory: 6_500_000_000 },
     { name: "odd", status: "running", memory: "lots" },
@@ -179,21 +185,21 @@ export const ENV_CASES: Case[] = [
     { name: "huge", status: "running", memory: 10n ** 30n },
   ].map(e => JSON.parse(JSON.stringify(e, (_k, v) => (typeof v === "bigint" ? Number(v) : v)))))), newEnv(), readEnv()]),
   env("stop runs the owner's command with the name last", [
-    lists(listed([{ name: "old-feature", status: "running" }, { name: "done", status: "stopped" }])), script("stop.py", stopper),
+    lists(listed([{ name: "old-feature", status: "running" }, { name: "done", status: "stopped" }])), script("stop.js", stopper),
     newEnv(STOP), { op: "stop", name: "old-feature" }, { op: "text", path: "$BASE/stopped" }, { op: "state" },
   ]),
   env("stop only runs for environments the list shows running or partial", [
-    lists(listed([{ name: "done", status: "stopped" }, { name: "half", status: "partial" }])), script("stop.py", stopper),
+    lists(listed([{ name: "done", status: "stopped" }, { name: "half", status: "partial" }])), script("stop.js", stopper),
     newEnv(STOP), { op: "stop", name: "done" }, { op: "stop", name: "made-up" }, { op: "text", path: "$BASE/stopped" },
     { op: "stop", name: "half" }, { op: "text", path: "$BASE/stopped" },
   ]),
   env("without a stop command nothing can be stopped", [lists(listed([{ name: "a", status: "running" }])), newEnv(), { op: "stop", name: "a" }]),
   env("a failing stop says why", [
-    lists(listed([{ name: "a", status: "running" }])), script("fail.py", "import sys\nsys.stderr.write('unit is busy\\n')\nsys.exit(1)\n"),
-    newEnv({ stop_command: cmd("fail.py") }), { op: "stop", name: "a" }, { op: "state" },
+    lists(listed([{ name: "a", status: "running" }])), script("fail.js", "console.error('unit is busy'); process.exit(1);\n"),
+    newEnv({ stop_command: cmd("fail.js") }), { op: "stop", name: "a" }, { op: "state" },
   ]),
   env("a stop after the cache expired re-reads the list first", [
-    lists(listed([{ name: "a", status: "running" }])), script("stop.py", stopper), newEnv({ ...STOP, ttl: 5 }),
+    lists(listed([{ name: "a", status: "running" }])), script("stop.js", stopper), newEnv({ ...STOP, ttl: 5 }),
     readEnv(0), lists(listed([{ name: "a", status: "stopped" }])), { op: "stop", name: "a", now: 4.9 }, { op: "text", path: "$BASE/stopped" },
     readEnv(4.9), runs,
   ]),
@@ -203,23 +209,20 @@ export const ENV_CASES: Case[] = [
   ]),
   env("a stop drops an in-flight read started before it finished", [
     files({ "state.json": listed([{ name: "a", status: "running" }]) }),
-    script("list.py", [
-      "import pathlib, sys, time",
-      "base = pathlib.Path(" + JSON.stringify("$BASE") + ")",
-      "state = (base / 'state.json').read_text()",
-      "if (base / 'stop-started').exists() and not (base / 'release-poll').exists():",
-      "    (base / 'poll-started').write_text('1')",
-      "    while not (base / 'release-poll').exists(): time.sleep(0.02)",
-      "sys.stdout.write(state)",
-    ].join("\n") + "\n"),
-    script("stop.py", [
-      "import json, pathlib, time",
-      "base = pathlib.Path(" + JSON.stringify("$BASE") + ")",
-      "(base / 'stop-started').write_text('1')",
-      "while not (base / 'release-stop').exists(): time.sleep(0.02)",
-      "(base / 'state.json').write_text(json.dumps({'environments': [{'name': 'a', 'status': 'stopped'}]}))",
-    ].join("\n") + "\n"),
-    { op: "new", command: cmd("list.py"), stop_command: cmd("stop.py"), ttl: 5, now: 0 },
+    script("list.js", `import { existsSync } from "node:fs";
+const state = await Bun.file("$BASE/state.json").text();
+if (existsSync("$BASE/stop-started") && !existsSync("$BASE/release-poll")) {
+  await Bun.write("$BASE/poll-started", "1");
+  while (!existsSync("$BASE/release-poll")) await Bun.sleep(20);
+}
+process.stdout.write(state);
+`),
+    script("stop.js", `import { existsSync } from "node:fs";
+await Bun.write("$BASE/stop-started", "1");
+while (!existsSync("$BASE/release-stop")) await Bun.sleep(20);
+await Bun.write("$BASE/state.json", JSON.stringify({ environments: [{ name: "a", status: "stopped" }] }));
+`),
+    { op: "new", command: cmd("list.js"), stop_command: cmd("stop.js"), ttl: 5, now: 0 },
     readEnv(),
     { op: "start", id: "stop", call: { op: "stop", name: "a" } }, { op: "wait_file", path: "$BASE/stop-started" },
     { op: "start", id: "poll", call: { op: "read" }, now: 10 }, { op: "wait_file", path: "$BASE/poll-started" },
@@ -228,14 +231,18 @@ export const ENV_CASES: Case[] = [
     readEnv(),
   ]),
   env("two reads at once share one run", [
-    script("envs.py", "import sys, time\nopen(" + JSON.stringify("$BASE/runs") + ", 'a').write('x')\ntime.sleep(0.2)\nsys.stdout.write('{\"environments\": []}')\n"),
+    script("envs.js", `import { appendFileSync } from "node:fs";
+appendFileSync("$BASE/runs", "x");
+await Bun.sleep(200);
+process.stdout.write('{"environments": []}');
+`),
     newEnv(), { op: "start", id: "a", call: { op: "read" } }, { op: "start", id: "b", call: { op: "read" } },
     { op: "await", id: "a" }, { op: "await", id: "b" }, runs, { op: "state" },
   ]),
   env("a failed read is not cached", [lists("nope"), newEnv(), readEnv(), lists(listed([])), readEnv(), runs]),
 
   // Commands as text: shlex rules, ~ expansion, empty commands.
-  env("a command string is split like a shell", [{ op: "new", command: `"$PY" -I '$BASE/envs.py' a\\ b "c d" 'e"f' "g\\"h" i\\\\j "\\k" ''`, stop_command: "stop --now x" }]),
+  env("a command string is split like a shell", [{ op: "new", command: `"$BUN" '$BASE/envs.js' a\\ b "c d" 'e"f' "g\\"h" i\\\\j "\\k" ''`, stop_command: "stop --now x" }]),
   env("~ expands to HOME", [{ op: "new", command: "~/bin/envs --json", stop_command: ["~", "~nosuchuser-xyz/x", 3] }]),
   env("the defaults: 5s cache, 20s run, 60s stop", [{ op: "new", command: "x", stop_command: "y" }]),
   env("a session of exactly 120 and 1 characters", [parse(listed([{ name: "a", session: "s".repeat(120) }, { name: "b", session: "s" }, { name: "c", session: "s".repeat(121) }]))]),
@@ -258,20 +265,20 @@ export const ENV_CASES: Case[] = [
   // Exit codes, stderr and output decoding.
   env("a failure with empty stderr names the exit code", [lists("", { exit: 7 }), newEnv(), readEnv()]),
   env("a failure with blank stderr names the exit code", [lists("", { exit: 1, stderr: "  \n \n" }), newEnv(), readEnv()]),
-  env("a killed command shows the negative signal", [script("kill.py", "import os, signal\nos.kill(os.getpid(), signal.SIGTERM)\n"), { op: "new", command: cmd("kill.py") }, readEnv()]),
+  env("a killed command shows the negative signal", [script("kill.js", `process.kill(process.pid, "SIGTERM");`), { op: "new", command: cmd("kill.js") }, readEnv()]),
   env("a long stderr line is cut at 200 characters", [lists("", { exit: 1, stderr: "é".repeat(150) + "x".repeat(100) + "\n" }), newEnv(), readEnv()]),
-  env("stderr that isn't UTF-8 is replaced", [script("bad.py", "import sys\nsys.stderr.buffer.write(b'bad \\xff\\xfe byte\\r\\nlast \\xc3 line\\r')\nsys.exit(2)\n"), { op: "new", command: cmd("bad.py") }, readEnv()]),
-  env("stdout that isn't UTF-8 is replaced before parsing", [script("bad.py", "import sys\nsys.stdout.buffer.write(b'{\"environments\": [{\"name\": \"a\\xff\", \"status\": \"running\"}]}')\n"), { op: "new", command: cmd("bad.py") }, readEnv()]),
+  env("stderr that isn't UTF-8 is replaced", [script("bad.js", `process.stderr.write(Buffer.from("62616420fffe20627974650d0a6c61737420c3206c696e650d", "hex")); process.exit(2);`), { op: "new", command: cmd("bad.js") }, readEnv()]),
+  env("stdout that isn't UTF-8 is replaced before parsing", [script("bad.js", `process.stdout.write(Buffer.from('{"environments": [{"name": "a\\xff", "status": "running"}]}', "latin1"));`), { op: "new", command: cmd("bad.js") }, readEnv()]),
   env("stdout with carriage returns is kept as is", [lists('{"environments":\r\n[{"name": "a\\r\\nb", "detail": "x\ry"}]}'), newEnv(), readEnv()]),
-  env("a failure shows the program's base name", [script("fail.py", "import sys\nsys.exit(4)\n"), { op: "new", command: cmd("fail.py") }, readEnv()]),
+  env("a failure shows the program's base name", [script("fail.js", "process.exit(4);\n"), { op: "new", command: cmd("fail.js") }, readEnv()]),
   env("the timeout text uses :g", [
-    script("slow.py", "import time\ntime.sleep(5)\n"),
-    { op: "exec", argv: cmd("slow.py"), timeout: 0.25 }, { op: "exec", argv: cmd("slow.py"), timeout: 0.0001 },
-    { op: "exec", argv: cmd("slow.py"), timeout: 0 }, { op: "exec", argv: cmd("slow.py"), timeout: -1 },
+    script("slow.js", "await Bun.sleep(5000);\n"),
+    { op: "exec", argv: cmd("slow.js"), timeout: 0.25 }, { op: "exec", argv: cmd("slow.js"), timeout: 0.0001 },
+    { op: "exec", argv: cmd("slow.js"), timeout: 0 }, { op: "exec", argv: cmd("slow.js"), timeout: -1 },
     // A timeout at or below zero fires at once on both sides, so these reach the :g edges.
-    ...[-1234567.0, -123456.7, -999999.4, -999999.6, -0.00001, -0.0001234567, -1e16, -2.5].map(timeout => ({ op: "exec", argv: cmd("slow.py"), timeout })),
+    ...[-1234567.0, -123456.7, -999999.4, -999999.6, -0.00001, -0.0001234567, -1e16, -2.5].map(timeout => ({ op: "exec", argv: cmd("slow.js"), timeout })),
   ]),
-  env("exec returns stdout as text", [{ op: "exec", argv: ["$PY", "-I", "-c", "print('hi é')"], timeout: 10 }]),
+  env("exec returns stdout as text", [{ op: "exec", argv: ["$BUN", "-e", "console.log('hi é')"], timeout: 10 }]),
 
   // parse: refusals with Python's json error text.
   ...["", " ", "x", "{", '{"a"', '{"a":', '{"a":1,}', "[1,]", "[1 2]", '"ab', '"\\q"', '"\\u12"', "1 2", "\ufeff{}", "01", "[-]",
@@ -321,26 +328,25 @@ export const ENV_CASES: Case[] = [
 
 export const CASES: Case[] = [...LOAD_CASES, ...ENV_CASES];
 
-// machine_job and machine_ops. The fake agent is a Python script that logs its argv to calls.jsonl
-// and behaves as each case says; both sides run it with the same Python.
+// machine_job and machine_ops. Both sides run the same fake agent, which logs its argv to calls.jsonl.
 const job = (name: string, steps: Step[]): Case => ({ name, module: "machine_job", steps });
 const fakeAgent = (behavior: string) => files({
-  "agent.py": [
-    "import json, pathlib, sys",
-    `calls = pathlib.Path(${JSON.stringify("$BASE/calls.jsonl")})`,
-    `state = pathlib.Path(${JSON.stringify("$BASE/ver")})`,
-    "with calls.open('a') as f: f.write(json.dumps(sys.argv[1:]) + chr(10))",
-  ].join("\n") + "\n" + behavior,
+  "agent.js": `import { appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const state = "$BASE/ver";
+const quoted = args.map(arg => JSON.stringify(arg).replace(/[^\\x20-\\x7e]/g, c => "\\\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")));
+appendFileSync("$BASE/calls.jsonl", "[" + quoted.join(", ") + "]\\n");
+` + behavior,
 });
-const AGENT = ["$PY", "$BASE/agent.py"];
+const AGENT = ["$BUN", "$BASE/agent.js"];
 const jobFile = (state: Record<string, unknown>, raw?: string) => files({
   "job.log": "",
   "job.json": raw ?? JSON.stringify({ id: "j1", status: "starting", hermes: AGENT, platform: "linux", log: "$BASE/job.log", ...state }),
 });
 const runJob: Step = { op: "job", path: "$BASE/job.json", now: 1764633600.5 };
 const after: Step[] = [{ op: "text", path: "$BASE/job.json" }, { op: "text", path: "$BASE/calls.jsonl" }, { op: "text", path: "$BASE/job.log" }];
-const version = (line: string) => `if sys.argv[1:] == ['--version']: print(${JSON.stringify(line)}); sys.exit(0)\n`;
-const answer = (args: string[], out: string, code: number) => `if sys.argv[1:] == ${JSON.stringify(args)}: print(${JSON.stringify(out)}); sys.exit(${code})\n`;
+const version = (line: string) => `if (args.length === 1 && args[0] === "--version") { console.log(${JSON.stringify(line)}); process.exit(0); }\n`;
+const answer = (args: string[], out: string, code: number) => `if (JSON.stringify(args) === ${JSON.stringify(JSON.stringify(args))}) { console.log(${JSON.stringify(out)}); process.exit(${code}); }\n`;
 
 export const JOB_CASES: Case[] = [
   // The pytest cases.
@@ -352,22 +358,22 @@ export const JOB_CASES: Case[] = [
     { op: "parse_version", text: "not a version line" },
   ]),
   job("a start job runs gateway start without restarting", [
-    fakeAgent(version("Hermes Agent v0.22.2 (2026.9.1) · stable · commit 1111aaaa") + "print('gateway started'); sys.exit(0)\n"),
+    fakeAgent(version("Hermes Agent v0.22.2 (2026.9.1) · stable · commit 1111aaaa") + "console.log('gateway started'); process.exit(0);\n"),
     jobFile({ kind: "start", channel: null }), runJob, ...after,
   ]),
   job("a restart falls back to gateway start when restart fails", [
-    fakeAgent(version("Hermes Agent v0.22.2") + answer(["gateway", "restart"], "not running", 1) + answer(["gateway", "start"], "started fresh", 0) + "sys.exit(2)\n"),
+    fakeAgent(version("Hermes Agent v0.22.2") + answer(["gateway", "restart"], "not running", 1) + answer(["gateway", "start"], "started fresh", 0) + "process.exit(2);\n"),
     jobFile({ kind: "restart", channel: null }), runJob, ...after,
   ]),
   job("an update passes the channel, records both versions and restarts", [
     files({ ver: "v0.22.2 · stable · commit 1111aaaa" }),
-    fakeAgent("if sys.argv[1:] == ['--version']: print('Hermes Agent ' + state.read_text()); sys.exit(0)\n"
-      + "if sys.argv[1:2] == ['update']: state.write_text('v0.23.0 · beta · commit 9999ffff'); print('updated'); sys.exit(0)\n"
-      + answer(["gateway", "restart"], "restarted", 0) + "sys.exit(2)\n"),
+    fakeAgent("if (args.length === 1 && args[0] === '--version') { console.log('Hermes Agent ' + await Bun.file(state).text()); process.exit(0); }\n"
+      + "if (args[0] === 'update') { await Bun.write(state, 'v0.23.0 · beta · commit 9999ffff'); console.log('updated'); process.exit(0); }\n"
+      + answer(["gateway", "restart"], "restarted", 0) + "process.exit(2);\n"),
     jobFile({ kind: "update", channel: "beta" }), runJob, ...after, { op: "timeouts" },
   ]),
   job("a failed update still starts the gateway and marks the job failed", [
-    fakeAgent(version("Hermes Agent v0.22.2") + "if sys.argv[1:2] == ['update']: print('network error'); sys.exit(1)\n" + answer(["gateway", "restart"], "back up", 0) + "sys.exit(2)\n"),
+    fakeAgent(version("Hermes Agent v0.22.2") + "if (args[0] === 'update') { console.log('network error'); process.exit(1); }\n" + answer(["gateway", "restart"], "back up", 0) + "process.exit(2);\n"),
     jobFile({ kind: "update", channel: null }), runJob, ...after,
   ]),
   job("a missing command marks the job failed cleanly", [
@@ -393,8 +399,8 @@ export const OPS_CASES: Case[] = [
     { op: "parse_version", text: 5 }, { op: "parse_version", text: null }, { op: "parse_version", text: ["Nako Agent v1"] },
   ]),
   job("version from a command: missing, failing, slow output, undecodable", [
-    fakeAgent("sys.stdout.buffer.write(b'Nako Agent v1\\xff')\n"), { op: "version", agent: AGENT },
-    fakeAgent("print('Nako Agent v2'); sys.exit(3)\n"), { op: "version", agent: AGENT },
+    fakeAgent("process.stdout.write(Buffer.from('Nako Agent v1\\xff', 'latin1'));\n"), { op: "version", agent: AGENT },
+    fakeAgent("console.log('Nako Agent v2'); process.exit(3);\n"), { op: "version", agent: AGENT },
     { op: "version", agent: ["$BASE/missing"] }, { op: "version", agent: ["$BASE"] },
   ]),
   job("the task name is the capitalized agent name, with the profile when home is one", [
@@ -448,11 +454,11 @@ export const OPS_CASES: Case[] = [
   job("start when the data folder can't be made", [files({ data: "a file" }), ops(), start("restart")]),
   job("refresh keeps the last version when a read fails", [
     fakeAgent(version("Nako Agent v1.0 (2026.1.1) · stable · git abcdef01")), ops(), { op: "ops_refresh" }, view,
-    fakeAgent("sys.exit(1)\n"), { op: "ops_refresh" }, view,
+    fakeAgent("process.exit(1);\n"), { op: "ops_refresh" }, view,
     ops({ hermes: null }), { op: "ops_refresh" },
   ]),
   job("a windows job installs the task, stops the gateway and runs the task", [
-    fakeAgent(version("Nako Agent v1") + answer(["gateway", "install", "--if-missing", "--start-on-login", "--no-start-now"], "installed", 0) + "sys.exit(0)\n"),
+    fakeAgent(version("Nako Agent v1") + answer(["gateway", "install", "--if-missing", "--start-on-login", "--no-start-now"], "installed", 0) + "process.exit(0);\n"),
     files({ "bin/schtasks": "#!/bin/sh\necho \"schtasks $*\" >> " + JSON.stringify("$BASE/calls.jsonl") + "\ncase \"$1\" in /Query) test -e " + JSON.stringify("$BASE/task") + " ;; /Run) exit 0 ;; esac\n" }),
     { op: "chmod", path: "$BASE/bin/schtasks" },
     { op: "path", value: "$BASE/bin:/usr/bin:/bin" },
@@ -461,13 +467,13 @@ export const OPS_CASES: Case[] = [
     jobFile({ kind: "restart", channel: null, platform: "windows", task: "Nako_Gateway_work" }), runJob, ...after, { op: "timeouts" },
   ]),
   job("a windows job whose task never registers gives up", [
-    fakeAgent(version("Nako Agent v1") + "sys.exit(0)\n"),
+    fakeAgent(version("Nako Agent v1") + "process.exit(0);\n"),
     files({ "bin/schtasks": "#!/bin/sh\nexit 1\n" }), { op: "chmod", path: "$BASE/bin/schtasks" },
     { op: "path", value: "$BASE/bin:/usr/bin:/bin" },
     jobFile({ kind: "update", channel: "", platform: "windows", task: "" }), runJob, ...after,
   ]),
   job("a windows job with no schtasks at all", [
-    fakeAgent(version("Nako Agent v1") + "sys.exit(0)\n"), { op: "path", value: "$BASE/empty" },
+    fakeAgent(version("Nako Agent v1") + "process.exit(0);\n"), { op: "path", value: "$BASE/empty" },
     jobFile({ kind: "restart", channel: null, platform: "windows", task: "T" }), runJob, ...after,
   ]),
   job("job files the runner can't use", [
@@ -482,18 +488,18 @@ export const OPS_CASES: Case[] = [
     { op: "job", path: "$BASE/missing.json" },
   ]),
   job("a job with odd argv items and a string agent", [
-    fakeAgent(version("Nako Agent v1") + "sys.exit(0)\n"),
+    fakeAgent(version("Nako Agent v1") + "process.exit(0);\n"),
     files({ "job.log": "", "job.json": JSON.stringify({ kind: "update", channel: 7, hermes: AGENT, platform: "posix", log: "$BASE/job.log" }) }), runJob, ...after,
-    files({ "job.log": "", "job.json": JSON.stringify({ kind: "restart", hermes: "$PY", platform: "posix", log: "$BASE/job.log" }) }), runJob, { op: "text", path: "$BASE/job.json" },
+    files({ "job.log": "", "job.json": JSON.stringify({ kind: "restart", hermes: "$BUN", platform: "posix", log: "$BASE/job.log" }) }), runJob, { op: "text", path: "$BASE/job.json" },
     files({ "job.log": "", "job.json": JSON.stringify({ kind: "restart", hermes: [], platform: "posix", log: "$BASE/job.log" }) }), runJob, { op: "text", path: "$BASE/job.json" },
   ]),
   job("a job keeps unknown fields and key order, and cuts the log tail at 4000", [
-    fakeAgent(version("Nako Agent v1") + "print('é' * 5000); sys.exit(0)\n"),
+    fakeAgent(version("Nako Agent v1") + "console.log('é'.repeat(5000)); process.exit(0);\n"),
     files({ "job.log": "", "job.json": JSON.stringify({ zz: { nested: [1, 2.5, null] }, kind: "start", log: "$BASE/job.log", hermes: AGENT, platform: "posix", id: "keep", started_at: 1.0, n: 10 ** 20 }) }),
     runJob, ...after,
   ]),
   job("a step that runs past its timeout gives up", [
-    fakeAgent(version("Nako Agent v1") + "import time\nif sys.argv[1:2] == ['update']: time.sleep(5)\nsys.exit(0)\n"),
+    fakeAgent(version("Nako Agent v1") + "if (args[0] === 'update') await Bun.sleep(5000);\nprocess.exit(0);\n"),
     jobFile({ kind: "update", channel: null }), { op: "patch_timeout", value: 0.3 }, runJob, ...after,
   ]),
 ];
@@ -502,7 +508,7 @@ export const ALL_CASES: Case[] = [...CASES, ...JOB_CASES, ...OPS_CASES];
 
 // A job one side starts and runs, then reads back by each side.
 const ROUND_AGENT = version("Nako Agent v1.0 (2026.1.1) · stable · git abcdef01")
-  + "if sys.argv[1:2] == ['update']: print('updated é'); sys.exit(0)\n" + answer(["gateway", "restart"], "restarted", 0) + "sys.exit(2)\n";
+  + "if (args[0] === 'update') { console.log('updated é'); process.exit(0); }\n" + answer(["gateway", "restart"], "restarted", 0) + "process.exit(2);\n";
 export const ROUND_WRITE: Case[] = [
   job("start an update and run it", [fakeAgent(ROUND_AGENT), ops({ agent: "nako" }), start("update", "beta", 100.25), { op: "job", path: "$BASE/data/mesh-job.json", now: 160.5 }, jobText]),
   job("start a restart and leave it running", [fakeAgent(ROUND_AGENT), files({ "data/mesh-job-restart.log": "busy\r\n" }), ops(), start("restart", undefined, 200), jobText]),
@@ -620,7 +626,7 @@ export const RELEASE_CASES: Case[] = [
     relView(0), { op: "start", now: 0 }, relView(20), relView(21), relCalls,
   ]),
   rel("the real runner passes a 60 second timeout and returns exit code and stdout", [
-    { op: "real_run", argv: ["$PY", "-I", "-c", "import sys; print('1.2.3'); sys.exit(3)"] },
+    { op: "real_run", argv: ["$BUN", "-e", "console.log('1.2.3'); process.exit(3)"] },
     { op: "real_run", argv: ["$BASE/missing-command"] },
   ]),
   rel("the real GitHub fetch asks for JSON with a 10 second timeout", [

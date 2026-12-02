@@ -289,16 +289,18 @@ export class SlackTransport {
 
   /**
    * Posts text (and uploads any `MEDIA:/path` files), split to Slack's size; `threadTs` replies in that thread.
-   * `blocks` (Block Kit, e.g. a chart) post as one message with the text as its fallback.
+   * `blocks` (Block Kit, e.g. a chart) post as one message with the text as its fallback; `noPreviews` turns off link previews.
    */
-  async post(channel: string, rawText: string, threadTs?: string | null, blocks?: Array<Record<string, unknown>>): Promise<string[]> {
+  async post(channel: string, rawText: string, threadTs?: string | null, blocks?: Array<Record<string, unknown>>, noPreviews = false): Promise<string[]> {
     const { text, media } = extractMediaLines(rawText);
     const ids: string[] = [];
     const messages = blocks?.length
       ? [{ text: slackMrkdwn(slackMentions(text, this.#names)).slice(0, SLACK_LIMIT), blocks }]
       : text ? slackPosts(slackMentions(text, this.#names)) : [];
     for (const message of messages) {
-      const sent = await this.#call("chat.postMessage", { channel, ...message, ...(threadTs ? { thread_ts: threadTs } : {}) });
+      const sent = await this.#call("chat.postMessage", {
+        channel, ...message, ...(threadTs ? { thread_ts: threadTs } : {}), ...(noPreviews ? { unfurl_links: false, unfurl_media: false } : {}),
+      });
       ids.push(String(sent.ts));
     }
     for (const filePath of media) {
@@ -367,12 +369,12 @@ export class SlackTransport {
   }
 
   /** Like `deliver`, with optional Block Kit blocks, and returns the ts of each message posted. */
-  async send(target: string | null, text: string, threadTs?: string | null, blocks?: Array<Record<string, unknown>>): Promise<string[]> {
+  async send(target: string | null, text: string, threadTs?: string | null, blocks?: Array<Record<string, unknown>>, noPreviews = false): Promise<string[]> {
     if (text.trim() === SLACK_NO_REPLY && !blocks?.length) return [];
     const raw = target ?? this.#options.homeChannel;
     if (!raw) throw new Error("Set SLACK_HOME_CHANNEL to deliver there");
     const [channel, thread] = raw.split(":");
-    return this.post(channel!, text, threadTs ?? thread ?? (target ? null : this.#options.homeThread), blocks);
+    return this.post(channel!, text, threadTs ?? thread ?? (target ? null : this.#options.homeThread), blocks, noPreviews);
   }
 
   async #connect(): Promise<void> {

@@ -1,8 +1,9 @@
-"""Adding a passkey (routes/signup.ts): setup links, signed-in adds, the label cut, used links.
+"""Adding a passkey (routes/signup.ts), and the desktop app's browser sign-in (still forwarded).
 
 Every request goes to both servers in the same order, so their portal.db copies move together.
-The new owner's WebAuthn user id is random and not normalized, so the one case that makes it
-checks its shape and that it was stored; every other case runs with a fixed id.
+Two answers carry a fresh random value the harness doesn't normalize: the new owner's WebAuthn
+user id (only on the very first ceremony) and the desktop handoff code. Those two are checked for
+shape on each side, and every other byte of those answers is compared as usual.
 """
 
 from __future__ import annotations
@@ -12,12 +13,15 @@ import hashlib
 import json
 import re
 import sqlite3
+from urllib.parse import quote
 
-from harness import HOST, ORIGIN, Authenticator, Harness, assertion, compare_http, ec, hashes
+from harness import HOST, ORIGIN, Authenticator, Harness, Store, assertion, compare_http, ec, hashes
 
 ELSEWHERE = "https://elsewhere.example.test"
 SETUP_TTL = 3600
+HANDOFF_TTL = 120
 OPTIONS, FINISH = "/api/register/options", "/api/register/finish"
+LINK, SESSION = "/api/desktop/link", "/api/desktop/session"
 
 
 def b64(raw: bytes) -> str:
@@ -228,7 +232,84 @@ async def crossed_ceremonies(h: Harness):
     await both(h, "400 a registration ceremony can't finish a sign-in, and is spent by the try", register_into_login)
 
 
+async def desktop(h: Harness):
+    verifier = "parity-desktop-verifier-0123456789-abcdefghijklmnop"
+    challenge = b64(hashlib.sha256(verifier.encode()).digest())
+    await h.same("401 POST /api/desktop/link signed out", "POST", LINK, headers=h.headers(cookie=False), json={"challenge": challenge})
+    await h.same("401 POST /api/desktop/link unknown login", "POST", LINK, headers=headers(h, False, cookie="__Host-portal=nope"), json={"challenge": challenge})
+    for label, origin in (("bad origin", ELSEWHERE), ("moved portal", f"http://{HOST}"), ("no origin", None)):
+        await h.same(f"403 POST /api/desktop/link {label}", "POST", LINK, headers=h.headers(origin=origin), json={"challenge": challenge})
+    for name, value in (("missing", ...), ("empty", ""), ("42 chars", "a" * 42), ("44 chars", "a" * 44), ("a bad character", "a" * 42 + "="),
+                        ("a number", 5), ("a list", ["a" * 43]), ("43 chars and a space", "a" * 43 + " ")):
+        body = {} if value is ... else {"challenge": value}
+        await h.same(f"400 POST /api/desktop/link challenge {name}", "POST", LINK, headers=h.headers(), json=body)
+    await h.same("400 POST /api/desktop/link not JSON", "POST", LINK, headers=h.headers(), body=b"{")
+    await h.same("500 POST /api/desktop/link JSON list", "POST", LINK, headers=h.headers(), json=[])
+    await h.same("401 POST /api/desktop/link signed out, not JSON", "POST", LINK, headers=h.headers(cookie=False), body=b"{")
+    await h.same("GET /api/desktop/session no code", "GET", SESSION, headers=h.headers(cookie=False, origin=None))
+    await h.same("GET /api/desktop/session unknown code", "GET", f"{SESSION}?code=nope&verifier={verifier}", headers=h.headers(cookie=False, origin=None))
+    await h.same("HEAD /api/desktop/session unknown code", "HEAD", f"{SESSION}?code=nope&verifier={verifier}", headers=h.headers(cookie=False, origin=None))
+    await h.same("POST /api/desktop/session", "POST", SESSION, headers=h.headers(), json={})
+
+    async def link(side, value=challenge, cookie=None):
+        hdrs = headers(h, cookie is None, cookie=cookie)
+        status, raw, body = await h.call(side, "POST", LINK, headers=hdrs, json={"challenge": value})
+        code = json.loads(body)["code"] if status == 200 else None
+        return (status, raw, body), code
+
+    def code_shape(answers_codes):
+        return [f"code {code!r} is not 43 base64url characters" for code in answers_codes if not re.fullmatch(r"[A-Za-z0-9_-]{43}", code or "")]
+
+    async def session(side, code, given=verifier, method="GET"):
+        return await h.call(side, method, f"{SESSION}?code={quote(code)}&verifier={quote(given)}", headers=h.headers(cookie=False, origin=None), allow_redirects=False)
+
+    async def handoff(name, steps, value=challenge, at=0):
+        """Link on each side, then the steps (each a session call with that side's own code); every answer must match."""
+        runs, codes = [], []
+        for side in (h.a, h.b):
+            first, code = await link(side, value)
+            codes.append(code)
+            if at:
+                side.clock.write_text(str(at))
+            try:
+                runs.append([(first[0], first[1], b"<code>")] + [await step(side, code) for step in steps])
+            finally:
+                side.clock.write_text("0")
+        diffs = [d for pair in zip(*runs, strict=True) for d in compare_http(*pair, native=True)] + code_shape(codes)
+        h.result(name, diffs)
+
+    ok = lambda side, code: session(side, code)  # noqa: E731
+    await handoff("GET /api/desktop/session signs the app in, once (collected twice fails)", [ok, ok])
+    await handoff("GET /api/desktop/session wrong verifier fails and spends the code", [lambda s, c: session(s, c, "wrong"), ok])
+    await handoff("GET /api/desktop/session verifier with a trailing byte", [lambda s, c: session(s, c, verifier + "x")])
+    await handoff("GET /api/desktop/session after 119 seconds", [ok], at=119)
+    await handoff("GET /api/desktop/session after 121 seconds", [ok], at=121)
+    await handoff("HEAD /api/desktop/session collects it too", [lambda s, c: session(s, c, method="HEAD"), ok])
+    odd = "plus+space é/?&=x"
+    await handoff("GET /api/desktop/session verifier with + and non-ASCII", [lambda s, c: session(s, c, odd)], value=b64(hashlib.sha256(odd.encode()).digest()))
+    newline = "a" * 43 + "\n"
+    await handoff("GET /api/desktop/session challenge with a trailing newline (Python's $ allows it)", [lambda s, c: session(s, c, "anything")], value=newline)
+
+    # The app's signed-in browser lost its passkey before the app collected.
+    token = {}
+    for side in (h.a, h.b):
+        with db(side) as conn:
+            conn.execute("INSERT INTO credentials (id, cose_key, sign_count, label, created_at) VALUES (?, ?, 0, 'gone', 0)", (b"desktop-gone", b"\xa0"))
+        store = Store(side.data / "portal.db")
+        token[side.name] = store.start_login(b"desktop-gone")
+        store.db.close()
+    runs, codes = [], []
+    for side in (h.a, h.b):
+        first, code = await link(side, cookie=f"__Host-portal={token[side.name]}")
+        codes.append(code)
+        with db(side) as conn:
+            conn.execute("DELETE FROM credentials WHERE id=?", (b"desktop-gone",))
+        runs.append([(first[0], first[1], b"<code>"), await session(side, code)])
+    h.result("GET /api/desktop/session after the approving passkey was removed", [d for pair in zip(*runs, strict=True) for d in compare_http(*pair, native=True)] + code_shape(codes))
+
+
 async def run(h: Harness):
     await register_options(h)
     await register_finish(h)
     await crossed_ceremonies(h)
+    await desktop(h)

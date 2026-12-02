@@ -1,18 +1,26 @@
 /**
  * Adding a passkey (`POST /api/register/options`, `POST /api/register/finish`), answering as
- * auth_routes.py does: with a setup link when nobody is signed in, or as the signed-in owner.
+ * auth_routes.py does: with a setup link when nobody is signed in, or as the signed-in owner. And the
+ * desktop app's sign-in through the browser (`POST /api/desktop/link`, `GET /api/desktop/session`):
+ * the signed-in browser approves a PKCE challenge, the app trades the one-time code and its verifier
+ * for its own login.
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { verifyRegistration } from "../auth/register.ts";
 import { CHALLENGE_TTL, type Ceremonies } from "../login.ts";
 import { androidOrigin, b64url, unb64url } from "../webauthn.ts";
-import { httpError, json, readJson, cookies, setCookie, type Handler, type Origin } from "../reply.ts";
+import { httpError, json, readJson, cookies, requireLogin, setCookie, type Handler, type Origin } from "../reply.ts";
+import { PyValueError } from "../pyjson.ts";
 import { isDict, pyGet, pySlice, pyStr, pyTruthy } from "../store/python.ts";
 import { LOGIN_TTL, type Store } from "../store/store.ts";
 
 const ES256 = -7;
 const RS256 = -257;
 const LABEL_MAX = 60;
+// How long the desktop app has to collect a browser-approved sign-in.
+const HANDOFF_TTL = 120;
+// Python's re: $ also matches before a final newline.
+const PKCE_CHALLENGE = /^[A-Za-z0-9_-]{43}\n?$/;
 
 /** `body.get(...)` on JSON that isn't an object is an AttributeError in Python: a 500. */
 function object(body: unknown) {
@@ -33,6 +41,10 @@ export function signupRoutes(store: Store, origin: Origin, ceremonies: Ceremonie
   const origins = new Set([origin.origin]);
   if (androidCert) origins.add(androidOrigin(androidCert));
   const signedIn = (request: Request) => store.login(cookies(request).get(cookie));
+  // Desktop sign-ins the browser approved, waiting for the app: code -> challenge, passkey, expiry.
+  const handoffs = new Map<string, { challenge: string; credential: Uint8Array; expires: number }>();
+  const clock = store.clock;
+  const redirect = (location: string) => new Response(null, { status: 303, headers: { Location: location } });
 
   return {
     "POST /api/register/options": async (request) => {
@@ -79,6 +91,32 @@ export function signupRoutes(store: Store, origin: Origin, ceremonies: Ceremonie
       store.addCredential(registered.credentialId, registered.coseKey, registered.signCount, label);
       const response = json({ ok: true });
       setCookie(response, cookie, store.startLogin(registered.credentialId), { maxAge: LOGIN_TTL, secure });
+      return response;
+    },
+    "POST /api/desktop/link": async (request) => {
+      const credential = requireLogin(store, request, cookie);
+      const body = object(await readJson(request, true));
+      const challenge = pyStr(pyTruthy(pyGet(body, "challenge")) ? pyGet(body, "challenge") : "");
+      if (!PKCE_CHALLENGE.test(challenge)) throw new PyValueError("That sign-in request is malformed");
+      const now = clock();
+      for (const [code, entry] of handoffs) if (entry.expires < now) handoffs.delete(code);
+      const code = randomBytes(32).toString("base64url");
+      handoffs.set(code, { challenge, credential, expires: now + HANDOFF_TTL });
+      return json({ code });
+    },
+    "GET /api/desktop/session": (request) => {
+      const query = new URL(request.url).searchParams;
+      const code = query.get("code") ?? "";
+      const entry = handoffs.get(code);
+      handoffs.delete(code);
+      const proof = Buffer.from(b64url(createHash("sha256").update(query.get("verifier") ?? "", "utf8").digest()));
+      const challenge = Buffer.from(entry?.challenge ?? "");
+      const valid = entry !== undefined && entry.expires >= clock()
+        && proof.length === challenge.length && timingSafeEqual(proof, challenge)
+        && store.credential(entry.credential) !== null;
+      if (!valid) return redirect("/#signin=failed");
+      const response = redirect("/");
+      setCookie(response, cookie, store.startLogin(entry.credential), { maxAge: LOGIN_TTL, secure });
       return response;
     },
   };

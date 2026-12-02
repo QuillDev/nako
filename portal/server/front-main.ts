@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { AgentLink } from "./agent-link.ts";
 import { front, type Route } from "./front.ts";
@@ -17,6 +18,7 @@ import { Environments } from "./machine/environments.ts";
 import { ReleaseUpdate } from "./machine/release_update.ts";
 import { Offline } from "./overview/offline.ts";
 import { providersRoutes } from "./routes/providers.ts";
+import { staticRoutes } from "./routes/static.ts";
 import { Store } from "./store/store.ts";
 
 // Listens where the Python server would (port and port+1) and passes every forwarded route to it on
@@ -26,6 +28,8 @@ if (!configPath || !portArg || !pythonArg) throw new Error("Usage: bun portal/se
 const config = z.object({
   data: z.string(), origin: z.url(), android_cert_sha256: z.string().nullish(), android_release_dir: z.string().nullish(), desktop_release_dir: z.string().nullish(),
   home: z.string().nullish(), environments_command: z.string().nullish(), environments_stop_command: z.string().nullish(),
+  // Python serves dashboard/web beside serve.py; only the parity harness names another one.
+  web_root: z.string().nullish(),
 }).parse(await Bun.file(configPath).json());
 const port = z.coerce.number().int().min(1).max(65534).parse(portArg);
 const python = z.coerce.number().int().min(1).max(65534).parse(pythonArg);
@@ -66,6 +70,12 @@ if (routes.some((route) => route.mode === "native")) {
       offline: new Offline(() => config.home || dirname(config.data)),
     }),
     ...providersRoutes(store, portalOrigin(config.origin), link.call),
+    // Last: its /{path:.*} takes whatever no route above names, as in Python's route order.
+    ...staticRoutes(store, portalOrigin(config.origin), {
+      webRoot: config.web_root ?? fileURLToPath(new URL("../dashboard/web", import.meta.url)),
+      androidReleaseDir: config.android_release_dir || undefined,
+      desktopReleaseDir: config.desktop_release_dir || undefined,
+    }),
   });
 }
 front("public", port, `http://127.0.0.1:${python}`, routes, native);

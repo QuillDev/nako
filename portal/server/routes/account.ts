@@ -60,7 +60,7 @@ function manifest(path: string) {
 }
 
 /** `_published_release`: the Android release CI published, or null when anything about it is off. */
-function androidRelease(dir: string | undefined) {
+export function androidRelease(dir: string | undefined) {
   if (!dir) return null;
   const found = manifest(join(dir, "android-release.json"));
   if (!found) return null;
@@ -71,7 +71,7 @@ function androidRelease(dir: string | undefined) {
 }
 
 /** `_published_desktop`: the version and, per platform, the file and its updater signature. */
-function desktopRelease(dir: string | undefined) {
+export function desktopRelease(dir: string | undefined) {
   if (!dir) return null;
   const found = manifest(join(dir, "desktop-release.json"));
   const version = found?.get("version"), platforms = found?.get("platforms");

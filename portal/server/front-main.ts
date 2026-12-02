@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { z } from "zod";
 import { AgentLink } from "./agent-link.ts";
 import { front, type Route } from "./front.ts";
@@ -15,6 +15,7 @@ import { servicesRoutes } from "./routes/services.ts";
 import { voiceRoutes } from "./routes/voice.ts";
 import { Environments } from "./machine/environments.ts";
 import { ReleaseUpdate } from "./machine/release_update.ts";
+import { Offline } from "./overview/offline.ts";
 import { providersRoutes } from "./routes/providers.ts";
 import { Store } from "./store/store.ts";
 
@@ -24,7 +25,7 @@ const [configPath, portArg, pythonArg, routesArg] = process.argv.slice(2);
 if (!configPath || !portArg || !pythonArg) throw new Error("Usage: bun portal/server/front-main.ts <server.json> <port> <python-port> [routes.json]");
 const config = z.object({
   data: z.string(), origin: z.url(), android_cert_sha256: z.string().nullish(), android_release_dir: z.string().nullish(), desktop_release_dir: z.string().nullish(),
-  environments_command: z.unknown(), environments_stop_command: z.unknown(),
+  home: z.string().nullish(), environments_command: z.unknown(), environments_stop_command: z.unknown(),
 }).parse(await Bun.file(configPath).json());
 const port = z.coerce.number().int().min(1).max(65534).parse(portArg);
 const python = z.coerce.number().int().min(1).max(65534).parse(pythonArg);
@@ -58,6 +59,9 @@ if (routes.some((route) => route.mode === "native")) {
     ...servicesRoutes(store, portalOrigin(config.origin), {
       environments: config.environments_command ? new Environments(config.environments_command, { stopCommand: config.environments_stop_command ?? null }) : null,
       releaseUpdate: new ReleaseUpdate(),
+      call: link.call,
+      // serve.py: the agent's home is the config's, else the folder holding the portal's data.
+      offline: new Offline(() => config.home || dirname(config.data)),
     }),
     ...providersRoutes(store, portalOrigin(config.origin), link.call),
   });

@@ -10,8 +10,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 
-from harness import Harness
+from harness import Harness, compare_http
 
 ELSEWHERE = "https://elsewhere.example.test"
 
@@ -120,6 +121,134 @@ async def release(h: Harness):
     await h.same(f"POST {update} while updating", "POST", update, headers=h.headers())
 
 
+def answer(h, name, fn):
+    """The same agent answer to one call on both sides (None: the agent has no such call)."""
+    for side in (h.a, h.b):
+        methods = side.client.peer.methods
+        if fn is None:
+            methods.pop(name, None)
+            continue
+
+        async def run(*args, _fn=fn):
+            return _fn(*args)
+
+        methods[name] = run
+
+
+async def step(h, name, method, path, **options):
+    """One request per side, plus the agent link frames it caused on each side."""
+    before = (len(h.a.frames), len(h.b.frames))
+    answers = await h.same(name, method, path, **options)
+    a, b = h.a.frames[before[0]:], h.b.frames[before[1]:]
+    diffs = [f"frame {i}: python {x!r:.300} | front {y!r:.300}" for i, (x, y) in enumerate(zip(a, b, strict=False)) if x != y]
+    if len(a) != len(b):
+        diffs.append(f"frame count: python {len(a)} | front {len(b)}")
+    h.result(f"{name}: agent link frames ({len(a)})", diffs)
+    return answers
+
+
+def state_db(home):
+    """A session store with portal chats the search finds."""
+    home.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(home / "state.db") as db:
+        db.executescript(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL, chat_id TEXT, started_at REAL NOT NULL, ended_at REAL, title TEXT, archived INTEGER NOT NULL DEFAULT 0);"
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT, timestamp REAL NOT NULL, active INTEGER NOT NULL DEFAULT 1);"
+        )
+        for i, (title, text) in enumerate([("Garden", "planting tomatoes today"), ("Trip", "Tomatoes at the market\nMEDIA:/x.png"), ("Old", "nothing here")]):
+            db.execute("INSERT INTO sessions (id, source, chat_id, started_at, title) VALUES (?, 'portal', ?, 1700000000, ?)", (f"s{i}", f"c{i}", title))
+            db.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)", (f"s{i}", text, 1700000000 + i))
+
+
+async def search(h: Harness):
+    path = "/api/search"
+    reads = {"headers": h.headers(origin=None)}
+    await guarded(h, "GET", path + "?q=tomato")
+    for label, q in {"no query": "", "one letter": "?q=a", "one letter in spaces": "?q=%20a%20", "one emoji": "?q=%F0%9F%98%80", "empty": "?q="}.items():
+        await step(h, f"GET {path} {label}", "GET", path + q, **reads)
+    await step(h, f"GET {path} agent has no session store", "GET", path + "?q=tomato", **reads)
+    for side in (h.a, h.b):
+        side.fake.search_home = side.root / "search-home"
+        state_db(side.fake.search_home)
+    for label, q in {"two letters": "?q=to", "a word": "?q=tomato", "upper case": "?q=TOMATO", "emoji and letter": "?q=%F0%9F%98%80x", "no match": "?q=zzz", "hidden line only": "?q=media"}.items():
+        await step(h, f"GET {path} {label}", "GET", path + q, **reads)
+    answer(h, "search_sessions", lambda q: (_ for _ in ()).throw(ValueError(f"bad query {q}")))
+    await step(h, f"400 GET {path} agent refuses", "GET", path + "?q=tomato", **reads)
+
+
+async def errors(h: Harness):
+    path = "/api/errors"
+    reads = {"headers": h.headers(origin=None)}
+    await guarded(h, "GET", path)
+    answer(h, "agent_errors", None)
+    await step(h, f"400 GET {path} agent has no error log", "GET", path, **reads)
+    answer(h, "agent_errors", lambda *args: [{"id": 7, "args": list(args), "at": 1700000000.5}])
+    cursors = {
+        "no cursor": "",
+        "cursor 1": "?before=1",
+        "cursor 2**53 - 1": f"?before={2**53 - 1}",
+        "16 digits": "?before=1234567890123456",
+        "shell off": "?shell=0",
+        "shell off with a cursor": "?before=5&shell=0",
+        "shell 1": "?shell=1",
+        "shell no": "?shell=no",
+    }
+    for label, q in cursors.items():
+        await step(h, f"GET {path} {label}", "GET", path + q, **reads)
+    bad = {"empty cursor": "?before=", "cursor 0": "?before=0", "cursor 2**53": f"?before={2**53}", "17 digits": "?before=12345678901234567",
+           "letters": "?before=abc", "a sign": "?before=%2B1", "a space": "?before=%201", "Arabic digit": "?before=%D9%A5", "a decimal point": "?before=1.5"}
+    for label, q in bad.items():
+        await step(h, f"400 GET {path} {label}", "GET", path + q, **reads)
+
+
+async def timings(h: Harness):
+    path = "/api/timings"
+    reads = {"headers": h.headers(origin=None)}
+    await guarded(h, "GET", path)
+    await guarded(h, "GET", path + "/5")
+    answer(h, "turn_timings", None)
+    answer(h, "turn_timeline", None)
+    await step(h, f"404 GET {path} agent records no timing", "GET", path, **reads)
+    await step(h, f"404 GET {path}/5 agent records no timing", "GET", path + "/5", **reads)
+    answer(h, "turn_timings", lambda *args: {"turns": [{"id": 1, "args": list(args)}]})
+    good = {
+        "no query": "",
+        "a session": "?session=chat-1",
+        "empty session": "?session=",
+        "session of 200": "?session=" + "s" * 200,
+        "200 emoji": "?session=" + "%F0%9F%98%80" * 200,
+        "before 1.5": "?before=1.5",
+        "before 5": "?before=5",
+        "before 1e3": "?before=1e3",
+        "before with spaces": "?before=%205%20",
+        "before with an underscore": "?before=1_0",
+        "before an Arabic digit": "?before=%D9%A5",
+        "before just under 2**53": f"?before={2**53 - 1}",
+        "empty before": "?before=",
+    }
+    for label, q in good.items():
+        await step(h, f"GET {path} {label}", "GET", path + q, **reads)
+    bad = {"session of 201": "?session=" + "s" * 201, "201 emoji": "?session=" + "%F0%9F%98%80" * 201, "before 0": "?before=0", "before negative": "?before=-1",
+           "before 2**53": f"?before={2**53}", "before letters": "?before=abc", "before inf": "?before=inf", "before nan": "?before=nan"}
+    for label, q in bad.items():
+        await step(h, f"400 GET {path} {label}", "GET", path + q, **reads)
+    answer(h, "turn_timings", lambda *args: (_ for _ in ()).throw(LookupError("gone")))
+    await step(h, f"500 GET {path} agent fails another way", "GET", path, **reads)
+    answer(h, "turn_timings", lambda *args: (_ for _ in ()).throw(ValueError("old Nako")))
+    await step(h, f"404 GET {path} agent raises a ValueError", "GET", path, **reads)
+
+    answer(h, "turn_timeline", lambda turn: {"turn": turn, "steps": [{"name": "model", "ms": 12.5}]})
+    for label, turn in {"0": "0", "5": "5", "16 digits": "9999999999999999", "leading zeros": "007"}.items():
+        await step(h, f"GET {path}/{{turn}} {label}", "GET", f"{path}/{turn}", **reads)
+    for label, turn in {"17 digits": "12345678901234567", "letters": "abc", "a sign": "%2B5", "Arabic digit": "%D9%A5", "negative": "-5"}.items():
+        await step(h, f"400 GET {path}/{{turn}} {label}", "GET", f"{path}/{turn}", **reads)
+    answer(h, "turn_timeline", lambda turn: None)
+    await step(h, f"404 GET {path}/5 no timing saved", "GET", path + "/5", **reads)
+
+
 async def run(h: Harness):
     await environments(h)
     await release(h)
+    await search(h)
+    await errors(h)
+    await timings(h)

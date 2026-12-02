@@ -47,6 +47,12 @@ async def quiet_links(h, mark, idle=1.0, limit=30.0):
     raise TimeoutError("the agent links didn't go quiet")
 
 
+async def settled(h, mark, idle=0.3):
+    """After a step that starts or stops a turn (a spawn, a message, a stop): waits until that turn
+    has ended on both sides before the next compared read, so neither side reads it mid-turn."""
+    await quiet_links(h, mark, idle=idle)
+
+
 def settle_frames(h, name, mark):
     """Compares the agent link frames these cases caused, then takes them out of the shared log.
 
@@ -71,13 +77,13 @@ def settle_frames(h, name, mark):
 async def run(h: Harness):
     mark = {side.name: len(side.frames) for side in (h.a, h.b)}
     try:
-        await cases(h)
+        await cases(h, mark)
     finally:
         await quiet_links(h, mark)
         settle_frames(h, "loopback", mark)
 
 
-async def cases(h: Harness):
+async def cases(h: Harness, mark):
     auth = {"headers": {"Authorization": f"Bearer {TOKEN}"}}
 
     async def same(name, method, path, **options):
@@ -96,10 +102,13 @@ async def cases(h: Harness):
     await same("GET /sessions/{s} unknown", "GET", "/sessions/20261024_000000_ffffff")
     await same("GET /sessions/{s} bad id", "GET", "/sessions/bad%20id")
     await same("POST /sessions", "POST", "/sessions", json={"text": "hand this off", "title": "handed", "from": CHAT})
+    await settled(h, mark)
     await same("POST /sessions empty", "POST", "/sessions", json={"text": "  "})
     await same("POST /sessions not JSON", "POST", "/sessions", body=b"{")
     await same("POST /sessions/{s}/messages", "POST", f"/sessions/{BIG}/messages", json={"text": "a follow-up", "from": CHAT})
+    await settled(h, mark)
     await same("POST /sessions/{s}/stop", "POST", f"/sessions/{BIG}/stop")
+    await settled(h, mark)
     await same("POST /sessions/{s}/handoff unknown", "POST", "/sessions/20261024_000000_ffffff/handoff")
     await same("POST /sessions/{s}/meta", "POST", f"/sessions/{CHAT}/meta", json={"task_state": "waiting", "summary": "on hold"})
     await same("POST /sessions/{s}/meta not an object", "POST", f"/sessions/{CHAT}/meta", json=[1])

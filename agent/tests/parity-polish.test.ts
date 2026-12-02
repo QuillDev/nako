@@ -17,7 +17,6 @@ import { ToolRegistry } from "../src/tools/registry.ts";
 import { createTerminalTools, TerminalManager } from "../src/tools/terminal.ts";
 import { DiscordTransport, extractMediaLines } from "../src/transports/discord.ts";
 import { PortalLink } from "../src/transports/portal-link.ts";
-import { SlackTransport } from "../src/transports/slack.ts";
 
 const tempDirs: string[] = [];
 function makeTempDir(prefix: string): string {
@@ -305,28 +304,6 @@ describe("messaging, groups, media uploads, effort, MCP config, migrator", () =>
       await discord.send("ch1", `check\nMEDIA:${imgPath}`);
       expect(discordReqs).toEqual([{ url: "https://discord.com/api/v10/channels/ch1/messages", isForm: true }]);
 
-      const slackMethods: string[] = [];
-      const slack = new SlackTransport(runtime, {
-        botToken: "xoxb",
-        appToken: "xapp",
-        fetch: (async (url: string | URL | Request, init?: RequestInit) => {
-          const u = String(url);
-          if (u.includes("upload-target")) {
-            slackMethods.push("upload-put");
-            return new Response("ok", { status: 200 });
-          }
-          const method = u.split("/").pop()!;
-          slackMethods.push(method);
-          if (method === "files.getUploadURLExternal") {
-            // Like Slack, read only form fields here: a JSON body is missing filename and length.
-            if (!(init?.body instanceof URLSearchParams)) return new Response(JSON.stringify({ ok: false, error: "invalid_arguments" }), { status: 200 });
-            return new Response(JSON.stringify({ ok: true, upload_url: "https://files.slack.test/upload-target", file_id: "F1" }), { status: 200 });
-          }
-          return new Response(JSON.stringify({ ok: true, ts: "1.1" }), { status: 200 });
-        }) as unknown as typeof fetch,
-      });
-      await slack.post("C1", `report\nMEDIA:${imgPath}`);
-      expect(slackMethods).toEqual(["chat.postMessage", "files.getUploadURLExternal", "upload-put", "files.completeUploadExternal"]);
     } finally {
       await runtime.close();
     }

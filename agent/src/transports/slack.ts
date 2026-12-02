@@ -13,7 +13,7 @@ import { SLACK_NO_REPLY } from "./slack-silence.ts";
 
 const API = "https://slack.com/api";
 // Slack rejects a JSON body on these with invalid_arguments; they only read form fields.
-const FORM_METHODS = new Set(["files.getUploadURLExternal"]);
+const FORM_METHODS = new Set(["files.getUploadURLExternal", "files.info"]);
 export const SLACK_LIMIT = 3900;
 /** The runtime and agent commands; other text starting with "/" is an ordinary message. */
 const SLACK_COMMANDS = new Set(["/stop", "/compact", "/status", "/model"]);
@@ -166,6 +166,13 @@ function tableBlock({ align, rows }: MarkdownTable): Record<string, unknown> {
   };
 }
 
+/** The ts of the message a file (from `files.info`) was shared as in `channel`, once Slack has shared it. */
+function sharedTs(info: Record<string, unknown>, channel: string): string[] {
+  const shares = z.looseObject({ shares: z.record(z.string(), z.record(z.string(), z.array(z.looseObject({ ts: z.string() })))).optional() }).catch({}).parse(info.file).shares;
+  const ts = shares?.public?.[channel]?.[0]?.ts ?? shares?.private?.[channel]?.[0]?.ts;
+  return ts ? [ts] : [];
+}
+
 /**
  * The messages that post `text`: plain mrkdwn chunks, or, when it holds markdown tables, Block Kit
  * messages with the prose in sections and each table as a table block, in order. A table past
@@ -274,20 +281,33 @@ export class SlackTransport {
     this.#ws = null;
   }
 
-  async #uploadFile(channel: string, filePath: string, threadTs?: string | null): Promise<void> {
-    const bytes = readFileSync(filePath);
-    const filename = basename(filePath);
-    const start = await this.#call("files.getUploadURLExternal", { filename, length: bytes.byteLength });
-    const uploadUrl = String(start.upload_url ?? "");
-    const fileId = String(start.file_id ?? "");
-    if (!uploadUrl || !fileId) throw new Error("Slack files.getUploadURLExternal returned no upload_url");
-    const up = await this.#fetch(uploadUrl, { method: "POST", body: bytes });
-    if (!up.ok) throw new Error(`Slack file upload failed: HTTP ${up.status}`);
+  /** Uploads the files and shares them as one message, with `comment` (mrkdwn) above them when given. */
+  async #uploadFiles(channel: string, filePaths: string[], threadTs?: string | null, comment?: string): Promise<string[]> {
+    const files: Array<{ id: string; title: string }> = [];
+    for (const filePath of filePaths) {
+      const bytes = readFileSync(filePath);
+      const filename = basename(filePath);
+      const start = await this.#call("files.getUploadURLExternal", { filename, length: bytes.byteLength });
+      const uploadUrl = String(start.upload_url ?? "");
+      const fileId = String(start.file_id ?? "");
+      if (!uploadUrl || !fileId) throw new Error("Slack files.getUploadURLExternal returned no upload_url");
+      const up = await this.#fetch(uploadUrl, { method: "POST", body: bytes });
+      if (!up.ok) throw new Error(`Slack file upload failed: HTTP ${up.status}`);
+      files.push({ id: fileId, title: filename });
+    }
     await this.#call("files.completeUploadExternal", {
-      files: [{ id: fileId, title: filename }],
+      files,
       channel_id: channel,
       ...(threadTs ? { thread_ts: threadTs } : {}),
+      ...(comment ? { initial_comment: comment } : {}),
     });
+    // Slack shares the files a moment after the upload completes; the share carries the message ts.
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const ts = sharedTs(await this.#call("files.info", { file: files[0]!.id }), channel);
+      if (ts.length) return ts;
+      await Bun.sleep(500);
+    }
+    return [];
   }
 
   /**
@@ -300,15 +320,16 @@ export class SlackTransport {
     const messages = blocks?.length
       ? [{ text: slackMrkdwn(slackMentions(text, this.#names)).slice(0, SLACK_LIMIT), blocks }]
       : text ? slackPosts(slackMentions(text, this.#names)) : [];
+    // Text that fits one plain message rides on the files as their comment, so they post as one message.
+    const comment = media.length && messages.length === 1 && !("blocks" in messages[0]!) ? messages[0]!.text : undefined;
+    if (comment !== undefined) return this.#uploadFiles(channel, media, threadTs, comment);
     for (const message of messages) {
       const sent = await this.#call("chat.postMessage", {
         channel, ...message, ...(threadTs ? { thread_ts: threadTs } : {}), ...(noPreviews ? { unfurl_links: false, unfurl_media: false } : {}),
       });
       ids.push(String(sent.ts));
     }
-    for (const filePath of media) {
-      await this.#uploadFile(channel, filePath, threadTs);
-    }
+    if (media.length) await this.#uploadFiles(channel, media, threadTs);
     return ids;
   }
 

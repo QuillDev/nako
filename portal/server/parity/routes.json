@@ -795,14 +795,14 @@
   "method": "HEAD",
   "path": "/api/providers",
   "pattern": "/api/providers",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/providers",
   "pattern": "/api/providers",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
@@ -844,7 +844,7 @@
   "method": "POST",
   "path": "/api/providers/{slug}/accounts/signin",
   "pattern": "/api/providers/(?<slug>[^{}/]+)/accounts/signin",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
@@ -872,7 +872,7 @@
   "method": "POST",
   "path": "/api/providers/{slug}/accounts/signin/{attempt}/cancel",
   "pattern": "/api/providers/(?<slug>[^{}/]+)/accounts/signin/(?<attempt>[^{}/]+)/cancel",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",

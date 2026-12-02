@@ -1,4 +1,15 @@
-"""Exercise both real services on loopback with disposable homes and no provider accounts."""
+"""Exercise both real services on loopback with disposable homes and no provider accounts.
+
+    portal/.venv/bin/python scripts/smoke-pair.py [--front] [--release <dir>] [--portal-db <portal.db>]
+
+`--front` runs the portal as a service would with `"front": true` in server.json (scripts/portal.sh:
+the Bun front before Python) and adds what only that mode has: a chat streamed over /ws, the 409
+stale-code handover and a restart of the pair. `--release` runs an installed release instead of
+this checkout. `--portal-db` copies that portal.db (never opening it) and checks the front reads
+the copy as Python alone does.
+"""
+import argparse
+import asyncio
 import json
 import os
 import secrets
@@ -17,85 +28,157 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def ports():
-    for _ in range(100):
-        with socket.socket() as a, socket.socket() as b:
-            a.bind(('127.0.0.1', 0))
-            port = a.getsockname()[1]
+def ports(count=2):
+    """`count` free loopback ports in a row; the first is returned."""
+    for _ in range(200):
+        with ExitStack() as held:
+            first = held.enter_context(socket.socket())
+            first.bind(('127.0.0.1', 0))
+            port = first.getsockname()[1]
             try:
-                b.bind(('127.0.0.1', port + 1))
+                for n in range(1, count):
+                    held.enter_context(socket.socket()).bind(('127.0.0.1', port + n))
                 return port
             except OSError:
                 continue
-    raise RuntimeError('no free loopback port pair')
+    raise RuntimeError('no free loopback ports')
 
 
 def request(url, token, body=None):
     req = Request(url, headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'},
                   data=json.dumps(body).encode() if body is not None else None)
-    with urlopen(req, timeout=3) as res:
+    with urlopen(req, timeout=10) as res:
         return json.load(res)
 
 
-def wait(check, child):
-    for _ in range(120):
-        if child.poll() is not None:
+def wait(check, child, seconds=12):
+    """`check()` true within `seconds`; `child` (None: no process to watch) must not exit meanwhile."""
+    for _ in range(int(seconds * 10)):
+        if child is not None and child.poll() is not None:
             raise RuntimeError(f'service exited: {child.returncode}')
         try:
             if check():
                 return
-        except (FileNotFoundError, URLError):
+        except (FileNotFoundError, URLError, ConnectionError, HTTPError):
             pass
         time.sleep(0.1)
     raise TimeoutError('service did not respond in time')
 
 
 def stop(child):
+    if child.poll() is not None:
+        return
     child.terminate()
     try:
-        child.wait(timeout=5)
+        child.wait(timeout=10)
     except subprocess.TimeoutExpired:
         child.kill()
         child.wait()
 
 
-def smoke():
+class Pair:
+    """One portal server (Python alone, or the front before it) on a data dir of its own."""
+
+    def __init__(self, root, data, front, cleanup, env, port=None):
+        self.root, self.data, self.front, self.env = root, data, front, env
+        # The front takes port and port+1; Python behind it takes port+2 and port+3.
+        self.port = port or ports(4)
+        self.local = f'http://127.0.0.1:{self.port + 1}'
+        self.origin = f'http://localhost:{self.port}'
+        self.config = data / 'server.json'
+        cleanup.callback(lambda: self.child and stop(self.child))
+        self.child = None
+
+    def write_config(self, **extra):
+        self.config.write_text(json.dumps(dict(data=str(self.data), origin=self.origin, port=self.port,
+                                               contact='mailto:test@example.test', code='sandbox',
+                                               front=self.front, **extra)))
+
+    def start(self):
+        (self.data / 'local-url').unlink(missing_ok=True)
+        argv = ['bash', self.root / 'scripts/portal.sh', self.config] if self.front else \
+            [self.root / 'portal/.venv/bin/python', self.root / 'portal/dashboard/serve.py', self.config]
+        self.child = subprocess.Popen(argv, env=self.env)
+        wait(lambda: (self.data / 'local-url').is_file() and listening(self.port) and listening(self.port + 1), self.child, 60)
+        # Behind the front, Python's local-url names the front's loopback port, not its own.
+        assert (self.data / 'local-url').read_text().strip() == self.local, (self.data / 'local-url').read_text()
+
+
+def listening(port):
+    with socket.socket() as probe:
+        probe.settimeout(0.5)
+        return probe.connect_ex(('127.0.0.1', port)) == 0
+
+
+def signed_in(data, root):
+    """A login on this portal.db, made the way the app's sign-in makes one."""
+    sys.path.insert(0, str(root / 'portal/dashboard'))
+    from portal.store import Store
+    store = Store(data / 'portal.db')
+    store.add_credential(b'smoke', b'fixture', 0, 'fixture')
+    login = store.start_login(b'smoke')
+    store.db.close()
+    return login
+
+
+def answers(pair, token, transcript):
+    return [m for m in request(transcript + '?last=20', token)['messages'] if m['role'] == 'assistant' and 'profile: default' in m['text']]
+
+
+async def streamed(pair, login, session):
+    """Watch the chat over /ws, send /status through the app's message route, and collect what streams."""
+    import aiohttp
+    headers = {'Cookie': 'portal=' + login, 'Origin': pair.origin}
+    async with aiohttp.ClientSession() as http, http.ws_connect(pair.origin + '/ws', headers=headers) as ws:
+        await ws.send_json({'watch': session})
+        form = aiohttp.FormData()
+        form.add_field('text', '/status')
+        async with http.post(f'{pair.origin}/api/sessions/{session}/messages', data=form, headers=headers) as sent:
+            assert sent.status == 200, (sent.status, await sent.text())
+        frames = []
+        async with asyncio.timeout(30):
+            async for message in ws:
+                frame = json.loads(message.data)
+                if frame.get('session') == session:
+                    frames.append(frame)
+                if frame.get('session') == session and 'profile: default' in json.dumps(frame):
+                    return frames
+    raise AssertionError('the reply never streamed over /ws')
+
+
+def smoke(root, front):
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
         home = Path(tmp)
         data = home / 'portal'
         data.mkdir(mode=0o700)
-        port = ports()
+        env = dict(HOME=tmp, PATH=os.environ['PATH'], NAKO_BUN_HOME=str(home / 'agent'))
+        pair = Pair(root, data, front, cleanup, env)
         api = ports()
-        while api in (port, port + 1):
+        while api in range(pair.port, pair.port + 4):
             api = ports()
-        local = f'http://127.0.0.1:{port + 1}'
-        origin = f'http://localhost:{port}'
+        local, origin = pair.local, pair.origin
         token = secrets.token_urlsafe()
         (data / 'local-token').write_text(token)
-        config = data / 'server.json'
-        config.write_text(json.dumps(dict(data=str(data), home=str(home / 'agent'), origin=origin,
-                                          port=port, contact='mailto:test@example.test', code='sandbox')))
-        env = dict(HOME=tmp, PATH=os.environ['PATH'], NAKO_BUN_HOME=str(home / 'agent'))
-        portal = subprocess.Popen([ROOT / 'portal/.venv/bin/python', ROOT / 'portal/dashboard/serve.py', config], env=env)
-        cleanup.callback(stop, portal)
-        wait(lambda: (data / 'local-url').is_file(), portal)
-        agent = subprocess.Popen([shutil.which('bun'), ROOT / 'agent/bin/nako-bun.ts', 'serve', '--port', str(api),
+        pair.write_config(home=str(home / 'agent'))
+        pair.start()
+        agent = subprocess.Popen([shutil.which('bun'), root / 'agent/bin/nako-bun.ts', 'serve', '--port', str(api),
                                   '--portal-dir', data, '--no-cron', '--no-mcp', '--no-discord', '--no-slack'], env=env)
         cleanup.callback(stop, agent)
-        wait(lambda: request(f'http://127.0.0.1:{api}/api/status', (home / 'agent/api-token').read_text().strip())['transports']['portal'], agent)
+        # `handoff` below replaces the agent with a process this script didn't start: stop whatever
+        # still serves this disposable home, so no agent outlives the run.
+        cleanup.callback(lambda: subprocess.run(['pkill', '-f', f'portal-dir {data} '], check=False))
+        agent_token = lambda: (home / 'agent/api-token').read_text().strip()
+        linked = lambda: request(f'http://127.0.0.1:{api}/api/status', agent_token())['transports']['portal']
+        wait(linked, agent)
         session = request(local + '/sessions', token, {'title': 'sandbox', 'text': '/status'})['session']
         transcript = local + '/sessions/' + session
-        wait(lambda: any(m['role'] == 'assistant' and 'profile: default' in m['text'] for m in request(transcript, token)['messages']), agent)
+        wait(lambda: answers(pair, token, transcript), agent)
         # Seed a historic failure in the disposable transcript and exercise the signed-in gateway route.
         with sqlite3.connect(home / 'agent/state.db') as state:
             state.execute("INSERT INTO messages(session_id, role, tool_name, content, timestamp) VALUES (?, 'tool', 'terminal', ?, ?)",
                           (session, '{"exit_code":7,"output":"test"}', time.time()))
-        sys.path.insert(0, str(ROOT / 'portal/dashboard'))
-        from portal.store import Store
-        store = Store(data / 'portal.db')
-        store.add_credential(b'smoke', b'fixture', 0, 'fixture')
-        login = store.start_login(b'smoke')
-        url = f'http://127.0.0.1:{port}/api/errors'
+        login = signed_in(data, root)
+        url = f'http://127.0.0.1:{pair.port}/api/errors'
         try:
             urlopen(url, timeout=3)
         except HTTPError as exc:
@@ -114,17 +197,100 @@ def smoke():
         assert before['active'] == 'bun'
         restarted = signed('/api/gateway/restart', {'action': 'start'})
         assert restarted['phase'] == 'done' and restarted['online']
-        promoted = subprocess.run([shutil.which('bun'), ROOT / 'agent/bin/nako-bun.ts', 'handoff'],
+        promoted = subprocess.run([shutil.which('bun'), root / 'agent/bin/nako-bun.ts', 'handoff'],
                                   env=env, capture_output=True, check=True, timeout=10)
         assert promoted.stdout
         assert signed('/api/backend')['active'] == 'bun'
+        # The process started above hands over to the new one and exits once its turns end; from
+        # here the agent is watched through its API, not that process.
+        agent = None
         request(transcript + '/messages', token, {'text': '/status'})
-        wait(lambda: len([m for m in request(transcript + '?last=10', token)['messages']
-                          if m['role'] == 'assistant' and 'profile: default' in m['text']]) == 2, agent)
+        wait(lambda: len(answers(pair, token, transcript)) == 2, agent)
         print('Portal and release CLI each promoted a new gateway; the original chat answered again')
         print('signed-in Portal found the historical tool failure through the agent gateway')
         print('portal created a chat, bun answered /status, and portal read the reply')
+        if not front:
+            return
+        frames = asyncio.run(streamed(pair, login, session))
+        wait(lambda: len(answers(pair, token, transcript)) == 3, agent)
+        print(f'/ws streamed the reply to a chat sent through the app ({len(frames)} frames: {sorted({f.get("type") or f["kind"] for f in frames})})')
+        # A Python gateway on other code is told 409 and the pair exits for its service to start again.
+        try:
+            urlopen(Request(local + '/gateway?code=stale', headers={'Authorization': 'Bearer ' + token}), timeout=3)
+        except HTTPError as exc:
+            assert exc.code == 409 and json.load(exc) == {'error': 'restart', 'code': 'sandbox'}
+        else:
+            raise AssertionError('a stale gateway was let in')
+        pair.child.wait(timeout=15)
+        assert pair.child.returncode != 0, pair.child.returncode
+        print(f'a stale gateway got 409 and the pair exited ({pair.child.returncode}) for its service to restart it')
+        for how in ('after the 409 handover', 'after a plain stop'):
+            pair.start()
+            wait(linked, agent, 30)
+            count = len(answers(pair, token, transcript))
+            request(transcript + '/messages', token, {'text': '/status'})
+            wait(lambda: len(answers(pair, token, transcript)) == count + 1, agent, 30)
+            print(f'the pair started again {how}; the agent redialed and the chat answered')
+            if how == 'after the 409 handover':
+                # SIGTERM, as the service stops it: both children go and the pair exits 0.
+                stop(pair.child)
+                assert pair.child.returncode == 0, pair.child.returncode
+
+
+def real_db(root, source):
+    """Python alone and the front each open their own copy of a real portal.db; signed-in reads must match."""
+    reads = ['/api/me', '/api/groups', '/api/model-picks', '/api/passkeys', '/api/backend', '/api/inbox',
+             '/api/sessions', '/api/environments', '/api/release', '/api/timings']
+    seen = []
+    with tempfile.TemporaryDirectory() as base:
+        base = Path(base)
+        # Copied as files: the source is never opened as a database, so nothing touches its WAL.
+        for suffix in ('', '-wal', '-shm'):
+            if Path(str(source) + suffix).exists():
+                shutil.copy2(str(source) + suffix, base / f'portal.db{suffix}')
+        with sqlite3.connect(base / 'portal.db') as copy:
+            assert copy.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+        # One login for both runs, and one port pair: the answers then differ only if the servers do.
+        login = signed_in(base, root)
+        port = ports(4)
+        for front in (False, True):
+            with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
+                home = Path(tmp)
+                data = home / 'portal'
+                data.mkdir(mode=0o700)
+                for file in base.glob('portal.db*'):
+                    shutil.copy2(file, data / file.name)
+                (data / 'local-token').write_text(secrets.token_urlsafe())
+                env = dict(HOME=tmp, PATH=os.environ['PATH'])
+                pair = Pair(root, data, front, cleanup, env, port)
+                pair.write_config(home=str(home / 'agent'))
+                pair.start()
+                answers = []
+                for path in reads:
+                    req = Request(pair.origin + path, headers={'Cookie': 'portal=' + login})
+                    try:
+                        with urlopen(req, timeout=10) as res:
+                            answers.append((path, res.status, res.read()))
+                    except HTTPError as exc:
+                        answers.append((path, exc.code, exc.read()))
+                seen.append(answers)
+                stop(pair.child)
+                # The next run takes the same ports once these are free.
+                wait(lambda: not any(listening(port + n) for n in range(4)), None, 15)
+    differ = [path for (path, *a), (_, *b) in zip(*seen) if a != b]
+    for (path, *a), (_, *b) in zip(*seen):
+        if a != b:
+            print(f'{path}: python {a[0]} {a[1][:600]!r}\n{path}: front  {b[0]} {b[1][:600]!r}', file=sys.stderr)
+    assert not differ, f'the front read the real portal.db differently on {differ}'
+    print(f'a copy of {source.name} opened under Python alone and under the front: {len(reads)} signed-in reads equal')
 
 
 if __name__ == '__main__':
-    smoke()
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--front', action='store_true')
+    parser.add_argument('--release', type=Path, default=ROOT)
+    parser.add_argument('--portal-db', type=Path)
+    args = parser.parse_args()
+    smoke(args.release.resolve(), args.front)
+    if args.portal_db:
+        real_db(args.release.resolve(), args.portal_db.resolve())

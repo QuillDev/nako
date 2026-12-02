@@ -255,6 +255,34 @@ describe("messaging, groups, media uploads, effort, MCP config, migrator", () =>
     ]);
   });
 
+  test("spawn_thread starts a working portal thread and follows up on one", async () => {
+    const reqs: Array<{ method: string; path: string; body: unknown }> = [];
+    const tools = createGroupTools({
+      portalDir: "/unused",
+      call: async (method, path, body) => {
+        reqs.push({ method, path, body });
+        return path === "/sessions" ? { session: "sess-new" } : { ok: true };
+      },
+    });
+    const spawn = tools.find((t) => t.name === "spawn_thread")!;
+    const ctx = { sessionId: "sess-lead", profileName: "default", profileHome: "/tmp", cwd: "/tmp", platform: "portal" };
+    expect(await spawn.execute({ brief: "fix the bug end to end", title: "bug" }, ctx)).toEqual({ session_id: "sess-new" });
+    expect(await spawn.execute({ brief: "also check ci", to: "sess-new" }, ctx)).toEqual({ session_id: "sess-new" });
+    await spawn.execute({ brief: "look at this", title: "review api#1" }, ctx);
+    await spawn.execute({ brief: "look at this" }, { ...ctx, platform: "slack" });
+    expect(reqs).toEqual([
+      { method: "POST", path: "/sessions", body: { text: "fix the bug end to end", title: "bug", cwd: undefined, yolo: true, archived: false, from: "sess-lead" } },
+      { method: "POST", path: "/sessions/sess-new/messages", body: { text: "also check ci", from: "sess-lead" } },
+      { method: "POST", path: "/sessions", body: { text: "look at this", title: "review api#1", cwd: undefined, yolo: true, archived: true, from: "sess-lead" } },
+      { method: "POST", path: "/sessions", body: { text: "look at this", title: undefined, cwd: undefined, yolo: true, archived: true, from: "sess-lead" } },
+    ]);
+
+    const registry = new ToolRegistry();
+    for (const t of tools) registry.register(t);
+    const found = (await registry.call("tool_search", { queries: ["spin up thread"] }, ctx)) as { results: Array<{ tools: Array<{ name: string }> }> };
+    expect(found.results[0]!.tools[0]!.name).toBe("spawn_thread");
+  });
+
   test("Discord and Slack extract MEDIA:/path and upload files", async () => {
     const dir = makeTempDir("media-upload-");
     const imgPath = join(dir, "chart.png");

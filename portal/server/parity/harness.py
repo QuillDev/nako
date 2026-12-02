@@ -509,11 +509,11 @@ async def login_edges(h: Harness):
     # 4,096 sign-ins started and left: Python keeps every one (no cap), so the first still finishes.
     first = []
     for side in (h.a, h.b):
-        status, _, body = await h.call(side, "POST", "/api/login/options", headers=h.headers(cookie=False))
+        _, _, body = await h.call(side, "POST", "/api/login/options", headers=h.headers(cookie=False))
         first.append(json.loads(body))
         await asyncio.gather(*(h.call(side, "POST", "/api/login/options", headers=h.headers(cookie=False)) for _ in range(4100)))
     late = []
-    for count, (side, ceremony) in enumerate(zip((h.a, h.b), first, strict=True)):
+    for side, ceremony in zip((h.a, h.b), first, strict=True):
         payload = signed(h.key, count=40)(ceremony)
         late.append(await h.call(side, "POST", "/api/login/finish", headers=h.headers(cookie=False), json=payload))
     h.result("POST /api/login/finish after 4,100 pending sign-ins", compare_http(*late, native=True))
@@ -706,7 +706,8 @@ async def main():
         finally:
             for side in sides:
                 await side.stop()
-        print(f"normalized: {', '.join(f'{n.where} {n.name}{' (native routes only)' if n.native_only else ''} ({n.reason})' for n in NORMALIZE)}")
+        notes = [f"{n.where} {n.name}{' (native routes only)' if n.native_only else ''} ({n.reason})" for n in NORMALIZE]
+        print(f"normalized: {', '.join(notes)}")
         print(f"{len(h.failed)} failed" if h.failed else "all matched")
         return 1 if h.failed else 0
 

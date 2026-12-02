@@ -228,15 +228,6 @@ export function ChatPrs({ session }: { session: string }) {
             </div>
           </>
         )}
-        <DropdownMenuSeparator className="my-0 bg-border/50" />
-        <div className="p-1">
-          <DropdownMenuItem
-            className="text-muted-foreground text-xs hover:text-foreground"
-            onSelect={() => navigate("#/reviews")}
-          >
-            All PRs &amp; reviews
-          </DropdownMenuItem>
-        </div>
       </DropdownMenuContent>
     </DropdownMenu>
   )

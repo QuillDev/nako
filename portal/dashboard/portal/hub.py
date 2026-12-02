@@ -69,9 +69,7 @@ TURN_SESSION_TTL = 2.0
 PREVIEW_CHARS = 280
 # The thread cron posts and other deliveries to `portal` land in, like a bot's DM elsewhere.
 INBOX = "inbox"
-# A second thread like it, for code-review status posts (`portal:reviews`).
-REVIEWS = "reviews"
-CHANNELS = {INBOX, REVIEWS}
+CHANNELS = {INBOX}
 # Hermes labels every cron post it mirrors into a chat with this.
 CRON_DELIVERY = re.compile(r"^\[Cron delivery: ([^\]\n]+)\]?\n?")
 # A message sent while a turn runs is steered into it with a note for the model saying where it
@@ -122,7 +120,7 @@ class Hub:
         self.requests = {}
         self.running = set()
         self.titles = {}
-        # The Notifications and Reviews chats the last listing found; None until the first listing.
+        # The Notifications chats the last listing found; None until the first listing.
         self.inboxes = None
         self.last_text = {}
         # What a running turn has shown so far (its messages and tool calls), so a chat opened
@@ -142,10 +140,6 @@ class Hub:
         self.elsewhere = lambda: ()
         # The last sticker frame sent, so one goes out only when what she shows changes.
         self.shown_sticker = None
-        # Sessions that came in another way (Slack, cron...), as the gateway last said: which ways
-        # in there are and which of those sessions run a turn now. The app only watches them, so
-        # they stay out of `status`: no alerts, no unread marks, nothing on the sticker.
-        self.outside_now = {"sources": [], "running": []}
         # Cached provider/model lists from the gateway, cleared when providers, profile or gateway change.
         self._models_cache = {}
         self._models_locks = {}
@@ -333,8 +327,6 @@ class Hub:
                     "source": "portal",
                     # The thread posts to `portal` land in; the sidebar keeps it on top.
                     "notifications": row.get("chat_id") == INBOX,
-                    # Where review threads post their status; it sits under Notifications.
-                    "reviews": row.get("chat_id") == REVIEWS,
                     "pinned": bool(row.get("pinned")),
                     "status": self.status.get(session),
                     # A turn ended here while you weren't looking; opening the chat clears it.
@@ -343,23 +335,6 @@ class Hub:
             )
         self.inboxes = inboxes
         return rows
-
-    def outside_frame(self):
-        return {"kind": "outside", **self.outside_now}
-
-    async def outside(self, state):
-        """The gateway's word on sessions from other ways in (`outside_now`)."""
-        state = {"sources": [str(s) for s in state.get("sources") or []], "running": [str(s) for s in state.get("running") or []]}
-        if state == self.outside_now:
-            return
-        self.outside_now = state
-        await self.broadcast(self.outside_frame())
-
-    async def outside_sessions(self, source=None, offset=0):
-        """A page of sessions from other ways in, latest first, each saying whether it runs now."""
-        rows = await asyncio.to_thread(self.backend.outside_sessions, source, offset)
-        running = set(self.outside_now["running"])
-        return [{**row, "running": row["id"] in running} for row in rows]
 
     async def _portal_only(self, session):
         """Changing a chat is for portal threads; a session from elsewhere is only read here."""
@@ -425,7 +400,7 @@ class Hub:
             if selected.get("confirmation"):
                 return {"session": session, **selected}
         if archived:
-            # Work handed off to run out of sight (a review that reports to Reviews when done).
+            # Work handed off to run out of sight (a review that reports back when done).
             await asyncio.to_thread(self.backend.set_archived, session, True)
         if yolo:
             # Thread-scoped, like Shift+Tab in Desktop: approvals stay on everywhere else.
@@ -656,8 +631,6 @@ class Hub:
         chat = await asyncio.to_thread(self.backend.chat_of, session) if archived else None
         if chat == INBOX:
             raise ValueError("The Notifications chat can't be archived")
-        if chat == REVIEWS:
-            raise ValueError("The Reviews chat can't be archived")
         await asyncio.to_thread(self.backend.set_archived, session, archived)
         if archived and session in self.unread:
             # Archiving a finished chat you never opened puts it away: it stops counting as unread.

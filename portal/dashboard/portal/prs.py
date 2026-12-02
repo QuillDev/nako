@@ -540,13 +540,12 @@ def collect_live(
     viewer: str | None = None,
     *,
     previous: dict | None = None,
-    include_older: bool = False,
     allow_conditional: bool = False,
 ) -> dict:
     """Collect a fresh read-only GitHub snapshot via 304 gate + 30-day delta index + nodes(ids) hydration."""
     started = time.time()
     me = viewer or graphql(VIEWER_QUERY)["viewer"]["login"]
-    window_days = 0 if include_older else DEFAULT_WINDOW_DAYS
+    window_days = DEFAULT_WINDOW_DAYS
 
     # 0. Free 304 Not Modified gate on background refreshes when no CI is pending and cache is recent.
     prev_etags = (previous or {}).get("etags") if isinstance(previous, dict) else None
@@ -1492,20 +1491,6 @@ def assemble_view(
     }
 
 
-def review_chat_prompt(pr: dict) -> tuple[str, str]:
-    """Title and initial prompt for starting a review chat on a coworker's PR."""
-    repo_short = pr["repo"].split("/")[-1]
-    title = f"Review {repo_short}#{pr['number']}: {pr['title']}"[:80]
-    prompt = (
-        f"Review PR {pr['repo']}#{pr['number']} ({pr['url']})\n\n"
-        f"Title: {pr['title']}\n"
-        f"Author: {pr['author']}\n"
-        f"Branches: {pr['base']} <- {pr['head']}\n\n"
-        "Inspect the diff, CI status, and any open review threads, then summarize bugs, risks, and whether it looks ready."
-    )
-    return title, prompt
-
-
 class PRService:
     """Caches read-only GitHub PR snapshots with disk persistence, delta refresh, and rate-limit backoff."""
 
@@ -1543,7 +1528,6 @@ class PRService:
         self._running: asyncio.Future | None = None
         self._last_error: str | None = None
         self._disk_loaded = False
-        self._include_older = False
         self._rate_limit_strikes = 0
         self._backoff_until = 0.0
         self._tried_at = float("-inf")
@@ -1684,11 +1668,7 @@ class PRService:
                 repo, number = due[key]
                 await asyncio.to_thread(self.store.set_session_pr_state, repo, number, state)
 
-    async def snapshot(self, *, refresh: bool = False, passive: bool = False, include_older: bool = False) -> dict:
-        if include_older:
-            self._include_older = True
-            if self._raw is not None and int(self._raw.get("window_days") or 0) > 0:
-                refresh = True
+    async def snapshot(self, *, refresh: bool = False, passive: bool = False) -> dict:
         raw, stale, refreshing, error = await self._load_raw(refresh=refresh, passive=passive)
         state_db = self._state_db()
         if state_db != self._inferred_db:
@@ -1765,7 +1745,6 @@ class PRService:
                 collect_live,
                 viewer,
                 previous=self._raw,
-                include_older=self._include_older,
                 allow_conditional=not manual,
             )
         else:

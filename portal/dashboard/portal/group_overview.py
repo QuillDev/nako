@@ -17,7 +17,7 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .hub import CRON_DELIVERY, FROM_THREAD, INBOX, NEEDS_YOU, REVIEWS, WORKING
+from .hub import CRON_DELIVERY, FROM_THREAD, INBOX, NEEDS_YOU, WORKING
 
 # A running turn that has reported nothing for this long is considered stalled (needs attention).
 SILENT_AFTER = 10 * 60
@@ -253,7 +253,7 @@ def classify_thread(
 def is_background_thread(*, archived: bool, title: str, parent: dict | None, chat_id: str | None) -> bool:
     if archived:
         return True
-    if chat_id in (REVIEWS, INBOX):
+    if chat_id == INBOX:
         return True
     return bool(parent is not None and REVIEW_TITLE.search(title or ""))
 

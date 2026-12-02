@@ -80,7 +80,7 @@ export function startChat(db: Database, origin: URL, localToken: string, port: n
     if (path !== "/api/sessions" && !match) return reply({ error: "not found" }, 404);
     if (req.method === "GET" && path === "/api/sessions") {
       const rows = await call("sessions") as Frame[];
-      return reply(rows.map(r => ({ ...r, chat: r.chat_id, title: r.title || r.preview || "untitled", status: live.has(String(r.id)) ? "working" : null, finished: false, notifications: r.chat_id === "inbox", reviews: r.chat_id === "reviews" })));
+      return reply(rows.map(r => ({ ...r, chat: r.chat_id, title: r.title || r.preview || "untitled", status: live.has(String(r.id)) ? "working" : null, finished: false, notifications: r.chat_id === "inbox" })));
     }
     const sid = match?.[1];
     const existing = sid ? await call("chat_of", sid) : null;

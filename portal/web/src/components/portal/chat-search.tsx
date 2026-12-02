@@ -1,7 +1,7 @@
 // Cmd/Ctrl+K or the sidebar's Find row: find a chat by title, archived ones included. Picking an
 // archived chat brings it back to the list and opens it. It grows out of the Find row when that's on
 // screen (input over the row, list unfolding below), else it sits near the top of the window.
-import { ArchiveIcon, BellIcon, GitPullRequestIcon, MessageSquareIcon } from "lucide-react";
+import { ArchiveIcon, BellIcon, MessageSquareIcon } from "lucide-react";
 import { LoadingRows } from "./screen-loading";
 import { Dialog as DialogPrimitive } from "radix-ui";
 import { type CSSProperties, memo, useEffect, useMemo, useRef, useState } from "react";
@@ -178,7 +178,7 @@ export const ChatSearch = memo(function ChatSearch({
                     onSelect={() => pick(s.id, false)}
                     value={`chat:${s.id}`}
                   >
-                    {s.notifications ? <BellIcon /> : s.reviews ? <GitPullRequestIcon /> : <MessageSquareIcon />}
+                    {s.notifications ? <BellIcon /> : <MessageSquareIcon />}
                     <span className="min-w-0 flex-1 truncate">{s.title}</span>
                     {s.machine && <span className="shrink-0 text-xs text-muted-foreground">{s.machine}</span>}
                   </CommandItem>

@@ -11,7 +11,6 @@ import { randomUUID } from "node:crypto";
 import { readBuildInfo } from "../build-info.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { sql } from "kysely";
 import { z } from "zod";
 import type { MessageRow, SessionRow } from "../db/schemas.ts";
 import type { MessageSender } from "../db/sessions.ts";
@@ -24,9 +23,7 @@ import { LinkConnectionError, Peer, ValueError } from "./portal-peer.ts";
 export { CALL_TIMEOUT_MS, LinkConnectionError, Peer, ValueError } from "./portal-peer.ts";
 export const HOME_CHANNEL = "inbox";
 export const NEW_THREAD = "new";
-export const CHANNELS: Record<string, string> = { inbox: "Notifications", reviews: "Reviews" };
-const NOT_OUTSIDE = ["portal", "tool"];
-const OUTSIDE_PAGE = 50;
+export const CHANNELS: Record<string, string> = { inbox: "Notifications" };
 const RESULT_CHARS = 2000;
 const CONTEXT_CHARS = 80;
 
@@ -34,7 +31,7 @@ const CONTEXT_CHARS = 80;
 const TIMINGS_PAGE = 50;
 
 export const BACKEND_SYNC = [
-  "agent_errors", "turn_timings", "turn_timeline", "search_sessions", "sessions", "outside_sessions", "archived_sessions", "thread", "chat_of", "title_of",
+  "agent_errors", "turn_timings", "turn_timeline", "search_sessions", "sessions", "archived_sessions", "thread", "chat_of", "title_of",
   "session_of", "set_title", "set_archived", "is_archived", "set_pinned", "set_yolo", "commands", "processes",
   "process_log", "sign_off", "sign_off_models", "sign_off_model", "set_sign_off_model", "profiles", "use_profile",
   "models", "model", "usage", "use_reset", "secrets", "secret", "set_secret", "remove_secret", "providers",
@@ -46,7 +43,7 @@ export const BACKEND_SYNC = [
 ] as const;
 export const BACKEND_ASYNC = ["restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "resolve", "set_session_model"] as const;
 export const HUB_CALLS = [
-  "turn_started", "turn_finished", "outgoing", "ask", "tool", "message_steered", "sync_turns", "outside",
+  "turn_started", "turn_finished", "outgoing", "ask", "tool", "message_steered", "sync_turns",
   "sessions_changed", "secrets_changed", "providers_changed", "mcp_changed", "release_queued",
 ] as const;
 
@@ -515,27 +512,6 @@ export class PortalLink {
         this.#listRows(await store.listSessions({ source: "portal", profileName: rt.profile, limit: 300 })),
       archived_sessions: async () =>
         this.#listRows(await store.listSessions({ source: "portal", archived: true, profileName: rt.profile, limit: 300 })),
-      outside_sessions: async (source?: string | null, offset?: number) => {
-        let q = db
-          .selectFrom("sessions")
-          .selectAll()
-          .where("source", "not in", NOT_OUTSIDE)
-          .where("profile_name", "=", rt.profile)
-          .where("hidden", "=", 0);
-        if (source) q = q.where("source", "=", source);
-        const rows = await q
-          .orderBy(sql`COALESCE(last_activity_at, started_at)`, "desc")
-          .limit(OUTSIDE_PAGE)
-          .offset(Math.max(0, Number(offset) || 0))
-          .execute();
-        const previews = await this.#previews(rows.map((r) => r.id));
-        return rows.map((r) => ({
-          id: r.id,
-          title: r.title || previews.get(r.id) || "untitled",
-          source: r.source,
-          last_active: Number(r.last_activity_at ?? r.started_at) || 0,
-        }));
-      },
       thread: async (session: string) => {
         const row = await this.#portalSession(String(session));
         if (!row || row.source === "tool") return null;

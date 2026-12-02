@@ -69,8 +69,8 @@ export function OpeningScreen({ route }: { route: Route }) {
     </AuthScreen>
   }
   return <><span role="status" className="sr-only">Opening portal…</span><div inert><DrawerLayout list={route.view === "list"} sidebar={<aside className="flex w-full flex-col border-r bg-sidebar"><div className="flex h-[88px] flex-col justify-evenly px-4"><Skeleton className="h-4 w-20" /><Skeleton className="h-3 w-24" /></div><LoadingRows label="Loading chats…" /></aside>}>
-    <main className="relative flex min-w-0 flex-1 flex-col">{route.view === "settings" ? <SettingsFrame page={route.page} hasEnvironments={false}><SettingsPlaceholder page={route.page} /></SettingsFrame> : <><PageHeader title={route.view === "outside" ? "Elsewhere" : route.view === "chat" ? "Chat" : "New chat"} />
-      {route.view === "outside" ? <div className="mx-auto w-full max-w-3xl px-2 md:px-4"><LoadingRows label="Loading sessions…" columns /></div> : route.view === "chat" ? <><div className="mx-auto w-full max-w-3xl flex-1 p-4"><LoadingRows label="Loading conversation…" /></div><ComposerPlaceholder /></> : <div className="flex min-h-0 flex-1 flex-col md:justify-center md:pb-[16vh]"><div className="grid flex-1 place-items-center md:flex-none md:pb-7"><Skeleton className="h-11 w-56" /></div><ComposerPlaceholder /></div>}
+    <main className="relative flex min-w-0 flex-1 flex-col">{route.view === "settings" ? <SettingsFrame page={route.page} hasEnvironments={false}><SettingsPlaceholder page={route.page} /></SettingsFrame> : <><PageHeader title={route.view === "chat" ? "Chat" : "New chat"} />
+      {route.view === "chat" ? <><div className="mx-auto w-full max-w-3xl flex-1 p-4"><LoadingRows label="Loading conversation…" /></div><ComposerPlaceholder /></> : <div className="flex min-h-0 flex-1 flex-col md:justify-center md:pb-[16vh]"><div className="grid flex-1 place-items-center md:flex-none md:pb-7"><Skeleton className="h-11 w-56" /></div><ComposerPlaceholder /></div>}
     </>}</main>
   </DrawerLayout></div></>
 }

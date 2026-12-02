@@ -36,7 +36,7 @@ from .local_api import MAX_BODY, SESSION_ID, LocalAPI
 from .local_api import TOOL_RESULT_CHARS as TOOL_RESULT_CHARS
 from .media import media_paths, shown_files
 from .mesh import parse as remote
-from .prs import parse_pr_ref, review_chat_prompt
+from .prs import parse_pr_ref
 from .restart_panel import RestartPanel
 from .voice import Voice
 from .voice import kinds as voice_kinds
@@ -193,8 +193,6 @@ class Portal(AuthRoutes, LocalAPI):
         self.hub.progress.clear()
         self.hub.queued.clear()
         self.hub.requests.clear()
-        # Nothing says what runs elsewhere without a gateway; it says again once one is back.
-        await self.hub.outside({"sources": self.hub.outside_now["sources"], "running": []})
         for session, status in list(self.hub.status.items()):
             if status in (WORKING, NEEDS_YOU):
                 del self.hub.status[session]
@@ -248,7 +246,6 @@ class Portal(AuthRoutes, LocalAPI):
         r.add_post("/api/environments/{name}/stop", self._auth(self.stop_environment))
         r.add_get("/api/prs", self._auth(self.list_prs))
         r.add_get("/api/sessions/{session}/prs", self._auth(self.session_prs))
-        r.add_post("/api/prs/review-chat", self._auth(self.start_review_chat))
         r.add_get("/api/machine-load", self._auth(self.read_machine_load))
         r.add_get("/api/release", self._auth(self.release))
         r.add_post("/api/release/update", self._auth(self.update_release))
@@ -263,7 +260,6 @@ class Portal(AuthRoutes, LocalAPI):
         r.add_get("/api/search", self.search)
         r.add_post("/api/sessions", self.create)
         r.add_get("/api/sessions/{session}", self.open)
-        r.add_get("/api/outside", self.outside)
         r.add_get("/api/sessions/{session}/model", self.session_model)
         r.add_post("/api/sessions/{session}/model", self.set_session_model)
         r.add_post("/api/sessions/{session}/messages", self.send)
@@ -458,10 +454,7 @@ class Portal(AuthRoutes, LocalAPI):
             raise web.HTTPNotFound(text=json.dumps({"error": "PR tracking is not enabled"}), content_type="application/json")
         refresh = request.query.get("refresh") in ("1", "true", "yes")
         passive = request.query.get("passive") in ("1", "true", "yes")
-        include_older = request.query.get("include_older") in ("1", "true", "yes")
-        response = web.json_response(
-            await self.prs.snapshot(refresh=refresh, passive=passive, include_older=include_older)
-        )
+        response = web.json_response(await self.prs.snapshot(refresh=refresh, passive=passive))
         response.enable_compression()
         return response
 
@@ -474,59 +467,6 @@ class Portal(AuthRoutes, LocalAPI):
         return web.json_response(
             {"session": session, "prs": await self.prs.for_session(session, refresh=refresh, passive=not refresh)}
         )
-
-    async def start_review_chat(self, request):
-        """Start a review chat for a PR (or return a preview plan in read-only mode)."""
-        if self.prs is None:
-            raise web.HTTPNotFound(text=json.dumps({"error": "PR tracking is not enabled"}), content_type="application/json")
-        body = await request.json()
-        repo, number, url = parse_pr_ref(body)
-        view = await self.prs.snapshot()
-        key = f"{repo}#{number}"
-        pr = next((p for p in view["prs"] if p["key"] == key), None)
-        if pr is None:
-            pr = {
-                "key": key,
-                "repo": repo,
-                "number": number,
-                "url": url,
-                "title": str(body.get("title") or key),
-                "author": str(body.get("author") or ""),
-                "base": str(body.get("base") or "main"),
-                "head": str(body.get("head") or ""),
-            }
-        title, prompt = review_chat_prompt(pr)
-        custom_prompt = str(body.get("prompt") or "").strip()
-        action_label = str(body.get("action_label") or "").strip()
-        if custom_prompt:
-            prompt = custom_prompt
-            short_repo = pr["repo"].split("/")[-1]
-            prefix = f"{action_label}: " if action_label else ""
-            title = f"{prefix}{short_repo}#{pr['number']} {pr['title']}"[:120]
-        if self.prs.readonly:
-            return web.json_response({
-                "preview": True,
-                "pr": key,
-                "title": title,
-                "prompt": prompt,
-                "url": pr["url"],
-            })
-        hub = await self._hub()
-        created = await hub.create(prompt, title=title)
-        sid = created.get("session")
-        if sid:
-            self.store.attach_session_pr(
-                sid,
-                repo=pr["repo"],
-                number=pr["number"],
-                url=pr["url"],
-                title=pr["title"],
-                branch=pr.get("head") or "",
-                base=pr.get("base") or "",
-                state="open",
-            )
-            await self.hub.broadcast({"kind": "prs.changed"})
-        return web.json_response({"preview": False, "session": sid, "title": title, "pr": key})
 
     async def local_session_prs(self, request):
         """Loopback API: list explicit PRs attached to a chat session."""
@@ -924,19 +864,10 @@ class Portal(AuthRoutes, LocalAPI):
                     meta = thread_meta.get(chat) or {}
                     row["group_status"] = self._fallback_status(row, meta.get("task_state"))
             # A post nobody has opened the chat for since: the sidebar marks it.
-            row["unread"] = (row["notifications"] or row["reviews"]) and row["message_count"] > self.store.meta(f"seen:{row['id']}", 0)
+            row["unread"] = row["notifications"] and row["message_count"] > self.store.meta(f"seen:{row['id']}", 0)
         if mesh_rows:
             rows = [*rows, *mesh_rows]
         return web.json_response(rows)
-
-    async def outside(self, request):
-        """Sessions that came in another way (Slack, cron, the CLI...), a page at a time, latest
-        first; `source` keeps one way in, `offset` skips the pages already shown."""
-        self._require(request)
-        hub = await self._hub()
-        query = request.query
-        offset = _index(query.get("offset", "0"))
-        return web.json_response(await hub.outside_sessions(query.get("source") or None, offset))
 
     async def open(self, request):
         self._require(request)
@@ -945,10 +876,10 @@ class Portal(AuthRoutes, LocalAPI):
         opened = await hub.open(inner)
         if hub is self.hub:
             self._remember_shown(session, opened["messages"])
-        # Only the Notifications and Reviews chats keep a read mark, so other chats skip relisting every chat.
+        # Only the Notifications chat keeps a read mark, so other chats skip relisting every chat.
         if hub is self.hub and hub.connected and (hub.inboxes is None or session in hub.inboxes):
             listed = next((row for row in await hub.sessions() if row["id"] == session), None)
-            if listed and (listed["notifications"] or listed["reviews"]):
+            if listed and listed["notifications"]:
                 self.store.set_meta(f"seen:{session}", listed["message_count"])
         query = request.query
         window = {key: _index(query[key]) for key in ("before", "since") if key in query}
@@ -1929,8 +1860,6 @@ class Portal(AuthRoutes, LocalAPI):
             # That's all of them: apps from before the sticker frame drop anything else they hold.
             await client.send({"kind": "status.synced"})
             await client.send(self.hub.sticker())
-            # What runs elsewhere (Slack, cron...), which the app only watches.
-            await client.send(self.hub.outside_frame())
             async for message in ws:
                 if client.revoked or self.store.login(token) != credential:
                     await ws.close(code=1008, message=b"Login revoked")

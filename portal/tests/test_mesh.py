@@ -635,18 +635,6 @@ UPDATE_CHAT = [
 ]
 
 
-def _tools_module(world):
-    """The agent's mesh tools, pointed at the hub's loopback API."""
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("mesh_tools_under_test", Path(__file__).resolve().parents[1] / "mesh_tools.py")
-    tools = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(tools)
-    tools._api = lambda: (str(world.local.make_url("")).rstrip("/"), LOCAL_TOKEN)
-    tools.POLL = 0.1
-    return tools
-
-
 async def test_the_hub_reads_a_machines_chat_while_its_gateway_is_down(mesh, tmp_path):
     session = "20261101_120000_aa11bb22"
     home = tmp_path / "laptop-home"
@@ -667,12 +655,6 @@ async def test_the_hub_reads_a_machines_chat_while_its_gateway_is_down(mesh, tmp
     assert "v0.22.2 -> v0.22.5" in state["tools"][0]["result"]
     assert state["last_active"] == 1_700_000_160
 
-    # What the hub's agent gets from mesh_read: the gateway is down, and when the chat last moved.
-    read = json.loads(await asyncio.to_thread(_tools_module(mesh).TOOL_HANDLERS["mesh_read"], {"session": remote}))
-    assert read["gateway"] is False
-    assert read["latest_reply"] == "Updating now."
-    assert "gateway is down" in read["note"] and "2023-11-14 22:16:00 UTC" in read["note"]
-    assert "v0.22.5" in read["tool_calls"][0]["result"]
 
 
 async def test_the_app_on_the_hub_opens_a_machines_chat_while_its_gateway_is_down(mesh, tmp_path):
@@ -796,11 +778,22 @@ async def test_mesh_restart_gateway_brings_a_dead_gateway_back_through_the_windo
     await _join_with_ops(mesh, fake_hermes, tmp_path, monkeypatch, platform="windows")
     await mesh.machine.gateway.stop(mesh.machine.hub)
     await until(lambda: _laptop(mesh.mesh.machines())["gateway"] is False)
-    tools = _tools_module(mesh)
-    result = json.loads(await asyncio.to_thread(tools.TOOL_HANDLERS["mesh_restart_gateway"], {"machine": MACHINE, "wait_seconds": 20}))
-    assert result["gateway"] is True, result
-    assert result["status"] == "done"
-    assert result["hermes_now"].startswith("Hermes Agent v0.22.2")
+    restarted = await mesh.http.post(_local(mesh, f"/mesh/machines/{MACHINE}/gateway/restart"), json={}, headers=AUTH)
+    assert restarted.status == 200, await restarted.text()
+
+    async def finished():
+        state = await (await mesh.http.get(_local(mesh, f"/mesh/machines/{MACHINE}/job"), headers=AUTH)).json()
+        return state if state["job"]["status"] not in ("starting", "running") and state["gateway"] else None
+
+    state = None
+    for _ in range(400):
+        state = await finished()
+        if state:
+            break
+        await asyncio.sleep(0.05)
+    assert state, "the restart never finished with the gateway back"
+    assert state["job"]["status"] == "done"
+    assert state["hermes"]["line"].startswith("Hermes Agent v0.22.2")
     assert _laptop(mesh.mesh.machines())["gateway"] is True
 
 

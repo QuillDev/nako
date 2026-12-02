@@ -1,10 +1,7 @@
 """Message search through the authenticated HTTP/link path and the offline reader."""
-import importlib.util
 import sqlite3
-from types import SimpleNamespace
 
 import pytest
-from conftest import ROOT
 from portal.offline import Offline
 from portal.search import search_sessions
 
@@ -105,14 +102,6 @@ def test_limit_latest_match_and_old_schema(tmp_path):
     assert len(rows) == 20
     assert [row["at"] for row in rows] == list(reversed(range(10, 30)))
     assert all(row["archived"] is False for row in rows)
-
-
-def test_hermes_backend_uses_selected_profile(search_home):
-    spec = importlib.util.spec_from_file_location("search_test_plugin", ROOT / "__init__.py")
-    plugin = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(plugin)
-    backend = SimpleNamespace(_home=lambda: search_home)
-    assert len(plugin.HermesBackend.search_sessions(backend, "apricot")) == 2
 
 
 def test_offline_searches_profile_homes_and_missing_database(search_home):
@@ -228,4 +217,3 @@ def test_case_sensitive_or_incompatible_trigram_falls_back(tmp_path):
             CREATE TRIGGER messages_fts_trigram_insert AFTER INSERT ON messages BEGIN SELECT 1; END;
         """)
     assert [r["id"] for r in search_sessions(tmp_path, "mixedcase")] == ["main"]
-

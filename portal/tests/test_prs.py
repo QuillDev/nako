@@ -1,16 +1,14 @@
 """PR management in Portal: read-only GitHub guard, deterministic status & stack grouping,
-explicit session PR attachments (loopback API + tools), and Portal web routes.
+explicit session PR attachments (loopback API), and Portal web routes.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
-import sys
 import time
 
 import pytest
-from conftest import LOCAL_TOKEN, ROOT, next_message
+from conftest import LOCAL_TOKEN, next_message
 from portal.prs import (
     PRService,
     ReadOnlyViolation,
@@ -18,9 +16,6 @@ from portal.prs import (
     check_read_only,
     parse_pr_ref,
 )
-
-sys.path.insert(0, str(ROOT))
-import prs_tools
 
 
 def _pr(
@@ -384,30 +379,6 @@ async def test_pr_owner_attaches_group_lead_session(tmp_path, world):
     solo_owner = by_num[5150]["owner"]
     assert solo_owner["session"] == "solo-sess"
     assert solo_owner.get("lead_session") is None
-
-
-def test_prs_tools_contract_roundtrip(monkeypatch):
-    calls = []
-
-    def fake_call(method, path, body=None):
-        calls.append((method, path, body))
-        if method == "GET":
-            return [{"repo": "acme/api", "number": 4921}]
-        return {"ok": True, "path": path}
-
-    monkeypatch.setattr(prs_tools, "CALL", fake_call)
-    attach_out = json.loads(prs_tools.TOOL_HANDLERS["pr_attach"]({"pr": "acme/api#4921", "branch": "feat/x"}, session_id="s1"))
-    list_out = json.loads(prs_tools.TOOL_HANDLERS["pr_list"]({}, session_id="s1"))
-    detach_out = json.loads(prs_tools.TOOL_HANDLERS["pr_detach"]({"pr": "https://github.com/acme/api/pull/4921"}, session_id="s1"))
-
-    assert attach_out["ok"] is True
-    assert list_out["session"] == "s1" and list_out["prs"][0]["number"] == 4921
-    assert detach_out["ok"] is True
-    assert calls == [
-        ("POST", "/sessions/s1/prs", {"pr": "acme/api#4921", "branch": "feat/x"}),
-        ("GET", "/sessions/s1/prs", None),
-        ("DELETE", "/sessions/s1/prs/acme/api/4921", None),
-    ]
 
 
 def test_collect_live_delta_reuses_unchanged_prs_and_only_hydrates_changed(monkeypatch):

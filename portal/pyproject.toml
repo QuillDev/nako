@@ -15,7 +15,3 @@ select = [
     "ISC004", "N999", "PIE", "PLW1510", "RET501", "RUF012", "RUF059", "RUF100",
     "SIM102", "SIM115", "SIM117", "SIM905", "TRY004", "FURB167",
 ]
-
-[tool.ruff.lint.per-file-ignores]
-# The plugin is loaded by path; checkout directory names need not be Python identifiers.
-"__init__.py" = ["N999"]

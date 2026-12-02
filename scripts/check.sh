@@ -11,5 +11,5 @@ fi
 # A locally signed-in gh would make the standalone Portal tests refresh real PRs.
 test_home=$(mktemp -d)
 trap 'rm -rf "$test_home"' EXIT
-(cd portal && .venv/bin/ruff check __init__.py plugin_*.py groups_tools.py mesh_tools.py provider_accounts.py dashboard tests && env -i HOME="$test_home" PATH="$PATH" LANG=C.UTF-8 .venv/bin/python -m pytest -q)
+(cd portal && .venv/bin/ruff check dashboard tests && env -i HOME="$test_home" PATH="$PATH" LANG=C.UTF-8 .venv/bin/python -m pytest -q)
 portal/.venv/bin/python scripts/smoke-pair.py

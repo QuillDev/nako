@@ -1,10 +1,10 @@
 # Nako Portal
 
-A private, passkey-protected portal for Hermes. Create and continue portal-native chats, inspect external sessions in read-only mode, and manage the gateway from the web, desktop or Android app.
+A private, passkey-protected portal for Nako. Create and continue portal-native chats, inspect external sessions in read-only mode, and manage the gateway from the web, desktop or Android app.
 
 ## Architecture
 
-- `plugin.yaml` and `__init__.py` register the Hermes plugin and its portal messaging platform. The gateway adapter connects to a separate local portal server.
+- `dashboard/serve.py` starts the standalone portal server (systemd/launchd run it from the installed release). The Bun agent in `../agent` dials its loopback link.
 - `dashboard/portal/` contains the Python HTTP/WebSocket server, authentication, storage and gateway link. `web/` contains the React/TypeScript UI; its production build is served from `dashboard/web/`.
 - `desktop/` is an Electron shell with browser sign-in, notifications, a floating companion and signed updates. Linux AppImage and Windows builds update from the portal; the macOS app updates through Homebrew.
 - `android/` is a Kotlin WebView shell with a direct alert socket, an optional bubble and APK updates.
@@ -13,7 +13,7 @@ The shells load the portal's web app from the configured server. UI deployments 
 
 ## Local development
 
-Install this checkout as the `nako-portal` plugin in your Hermes environment. Configure `plugins.entries.nako-portal.settings.origin` with the portal's externally reachable HTTPS origin, then restart the Hermes gateway. Set up a passkey in the portal before signing in from another device. The gateway starts the portal server; the native apps connect to its origin, not to a bundled development server.
+Run `scripts/setup.sh` from the repo root, then see `docs/development.md` for running the portal server and the Bun agent together. Set up a passkey in the portal before signing in from another device. The native apps connect to the server's origin, not to a bundled development server.
 
 For desktop development, use a current Node.js/npm supported by the dependencies:
 

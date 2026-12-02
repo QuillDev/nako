@@ -1,5 +1,7 @@
 /**
- * The agent's secrets, answering as server.py does: the list, a call to the agent through the link tap.
+ * The agent's secrets, answering as server.py does: the list and one value, each a call to the agent
+ * through the link tap. Setting and removing stay in Python: they tell every open app through the
+ * hub's broadcast (`hub.secrets_changed`).
  */
 import type { AgentCall } from "../agent-link.ts";
 import { json, requireLogin, type Handler, type Origin } from "../reply.ts";
@@ -17,6 +19,15 @@ export function secretsRoutes(store: Store, origin: Origin, call: AgentCall): Re
       const listed = await call("secrets");
       if (listed === null) return json({ error: MISSING }, 404);
       return json(listed);
+    },
+    "GET /api/secrets/{name}": async (request, params) => {
+      signedIn(request);
+      // `_secrets`: whether the plugin is installed is its own call, before the read.
+      if ((await call("secrets")) === null) return json({ error: MISSING }, 404);
+      const name = params.name!;
+      const value = await call("secret", name);
+      if (value === null) return json({ error: `No secret named ${name}` }, 404);
+      return json({ name, value });
     },
   };
 }

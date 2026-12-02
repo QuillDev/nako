@@ -767,14 +767,14 @@
   "method": "HEAD",
   "path": "/api/secrets/{name}",
   "pattern": "/api/secrets/(?<name>[^{}/]+)",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/secrets/{name}",
   "pattern": "/api/secrets/(?<name>[^{}/]+)",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",

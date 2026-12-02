@@ -36,7 +36,9 @@ function parityClock() {
 }
 const routes: Route[] = await Bun.file(routesArg ?? new URL("parity/routes.json", import.meta.url).pathname).json();
 const store = new Store(join(config.data, "portal.db"), { clock: parityClock() });
-const link = new AgentLink(() => store.meta("backend", "python"));
+// The parity harness shortens the agent call timeout on both servers; nothing else sets it.
+const timeout = process.env.PORTAL_PARITY_CALL_TIMEOUT ? Number(process.env.PORTAL_PARITY_CALL_TIMEOUT) * 1000 : undefined;
+const link = new AgentLink(() => store.meta("backend", "python"), timeout);
 let native;
 if (routes.some((route) => route.mode === "native")) {
   const db = new Database(join(config.data, "portal.db"), { readwrite: true, create: false });

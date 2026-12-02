@@ -1,13 +1,14 @@
 /** `json.loads` and aiohttp's `request.json()` as the Python portal runs them, error messages included. */
+import { PyFloat } from "./store/python.ts";
 
 /** Raised where Python raises a ValueError: the portal answers 400 with its message. */
 export class PyValueError extends Error {}
 
 /** A parsed JSON object, keys in document order (a later duplicate wins, as in a Python dict). */
 export type PyDict = { [key: string]: PyValue };
-export type PyValue = null | boolean | number | bigint | string | PyValue[] | PyDict;
+export type PyValue = null | boolean | number | bigint | string | PyFloat | PyValue[] | PyDict;
 
-export const isDict = (value: unknown): value is PyDict => typeof value === "object" && value !== null && !Array.isArray(value);
+export const isDict = (value: unknown): value is PyDict => typeof value === "object" && value !== null && !Array.isArray(value) && !(value instanceof PyFloat);
 
 const UTF8_ALIASES = new Set(["utf_8", "utf8", "u8", "utf", "cp65001", "utf8_ucs2", "utf8_ucs4"]);
 const LATIN1_ALIASES = new Set(["latin_1", "latin1", "iso8859_1", "iso_8859_1", "8859", "cp819", "l1", "latin", "iso_ir_100", "csisolatin1", "iso_8859_1_1987", "ibm819"]);
@@ -122,9 +123,9 @@ export function loadsBytes(raw: Uint8Array): PyValue {
   return loads(decodeUtf(raw, detectEncoding(raw)));
 }
 
-/** aiohttp's `request.text()` then `json.loads`, failing the way they fail. */
-export function loadsBody(bytes: Uint8Array, contentType: string | null): PyValue {
-  return loads(decodeCharset(bytes, charsetOf(contentType)));
+/** aiohttp's `request.text()` then `json.loads`, failing the way they fail. `store` as in `loads`. */
+export function loadsBody(bytes: Uint8Array, contentType: string | null, store = false): PyValue {
+  return loads(decodeCharset(bytes, charsetOf(contentType)), store);
 }
 
 const WS = " \t\n\r";
@@ -137,8 +138,13 @@ class StopScan {
   constructor(readonly index: number) {}
 }
 
-/** `json.loads(text)` from CPython's C scanner. Positions count code points, as Python's do. */
-export function loads(text: string): PyValue {
+/**
+ * `json.loads(text)` from CPython's C scanner. Positions count code points, as Python's do.
+ * With `store`, values come back as store/python.ts holds them: objects as Maps (a JS object puts
+ * integer-like keys first) and whole-number floats (1.0, 1e20) as PyFloat, so str() and
+ * isinstance(x, int) see what Python sees.
+ */
+export function loads(text: string, store = false): PyValue {
   const s = Array.from(text);
   const fail = (message: string, pos: number): never => {
     let line = 1, last = -1;
@@ -215,7 +221,10 @@ export function loads(text: string): PyValue {
       else i = back;
     }
     const raw = s.slice(start, i).join("");
-    if (float) return [Number(raw), i];
+    if (float) {
+      const value = Number(raw);
+      return [store && Number.isInteger(value) ? new PyFloat(value) : value, i];
+    }
     const digits = raw.replace("-", "").length;
     if (digits > MAX_INT_DIGITS) {
       throw new PyValueError(`Exceeds the limit (${MAX_INT_DIGITS} digits) for integer string conversion: value has ${digits} digits; use sys.set_int_max_str_digits() to increase the limit`);
@@ -242,6 +251,11 @@ export function loads(text: string): PyValue {
   }
 
   type Open = { list: PyValue[] } | { dict: PyDict; key: string };
+  const newDict = () => (store ? new Map() : Object.create(null)) as PyDict;
+  const put = (dict: PyDict, key: string, value: PyValue) => {
+    if (dict instanceof Map) dict.set(key, value);
+    else dict[key] = value;
+  };
 
   /** The C scanner's recursion, as a loop: the same checks in the same order. */
   function scan(start: number): [PyValue, number] {
@@ -255,13 +269,13 @@ export function loads(text: string): PyValue {
         const isDict = s[i] === "{";
         i = skip(i + 1);
         if (isDict) {
-          if (i <= end && s[i] === "}") { value = Object.create(null) as PyDict; i++; }
+          if (i <= end && s[i] === "}") { value = newDict(); i++; }
           else {
             if (i > end || s[i] !== '"') fail("Expecting property name enclosed in double quotes", i);
             const [key, afterKey] = string(i + 1);
             i = skip(afterKey);
             if (i > end || s[i] !== ":") fail("Expecting ':' delimiter", i);
-            stack.push({ dict: Object.create(null) as PyDict, key });
+            stack.push({ dict: newDict(), key });
             i = skip(i + 1);
             continue;
           }
@@ -275,7 +289,7 @@ export function loads(text: string): PyValue {
         const top = stack.at(-1);
         if (!top) return [value, i];
         if ("list" in top) top.list.push(value);
-        else top.dict[top.key] = value;
+        else put(top.dict, top.key, value);
         i = skip(i);
         const close = "list" in top ? "]" : "}";
         if (i <= end && s[i] === close) {

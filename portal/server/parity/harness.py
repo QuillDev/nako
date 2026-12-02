@@ -20,6 +20,7 @@ import base64
 import copy
 import gzip
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -206,7 +207,7 @@ class Side:
         self.clock = self.root / "clock-offset"
         self.clock.write_text("0")
         env["PORTAL_PARITY_CLOCK_FILE"] = str(self.clock)
-        config.write_text(json.dumps({"data": str(self.data), "origin": ORIGIN, "contact": "mailto:owner@example.test", "port": python_port, "code": CODE, "home": env["HOME"], "android_cert_sha256": ANDROID_CERT}))
+        config.write_text(json.dumps({"data": str(self.data), "origin": ORIGIN, "contact": "mailto:owner@example.test", "port": python_port, "code": CODE, "home": env["HOME"], "android_cert_sha256": ANDROID_CERT, "android_release_dir": str(self.root / "android"), "desktop_release_dir": str(self.root / "desktop")}))
         self.procs.append(await asyncio.create_subprocess_exec(
             str(PORTAL / ".venv" / "bin" / "python"), str(HERE / "python_clock.py"), str(config),
             env=env, stdout=asyncio.subprocess.DEVNULL, stderr=self.logs[0],
@@ -673,6 +674,16 @@ async def login_refusals(h: Harness):
         h.result(f"POST /api/login/finish {name}", compare_http(*answers, native=True))
 
 
+async def piece_cases(h: Harness):
+    """Each route piece's cases (`cases_<piece>.py` beside this file), in name order: `run(h)`."""
+    sys.modules.setdefault("harness", sys.modules[__name__])
+    for path in sorted(HERE.glob("cases_*.py")):
+        spec = importlib.util.spec_from_file_location(path.stem, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        await module.run(h)
+
+
 async def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--routes", type=Path, default=HERE / "routes.json")
@@ -701,6 +712,7 @@ async def main():
                 h = Harness(*sides, http, key, login_token, report, json.loads(routes.read_text()))
                 await forwarded(h)
                 await login(h)
+                await piece_cases(h)
                 # Last: a gateway running other code makes Python hand over to a fresh server and exit.
                 await h.same("loopback 409 /gateway with other code", "GET", "/gateway?code=other", local=True, headers={"Authorization": f"Bearer {TOKEN}"})
         finally:

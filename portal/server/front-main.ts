@@ -3,13 +3,18 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { front, type Route } from "./front.ts";
-import { loginApp } from "./login.ts";
+import { loginRoutes } from "./login.ts";
+import { portal, portalOrigin } from "./reply.ts";
+import { accountRoutes } from "./routes/account.ts";
+import { Store } from "./store/store.ts";
 
 // Listens where the Python server would (port and port+1) and passes every forwarded route to it on
 // pythonPort and pythonPort+1. Routes marked native in parity/routes.json answer here instead.
 const [configPath, portArg, pythonArg, routesArg] = process.argv.slice(2);
 if (!configPath || !portArg || !pythonArg) throw new Error("Usage: bun portal/server/front-main.ts <server.json> <port> <python-port> [routes.json]");
-const config = z.object({ data: z.string(), origin: z.url(), android_cert_sha256: z.string().nullish() }).parse(await Bun.file(configPath).json());
+const config = z.object({
+  data: z.string(), origin: z.url(), android_cert_sha256: z.string().nullish(), android_release_dir: z.string().nullish(), desktop_release_dir: z.string().nullish(),
+}).parse(await Bun.file(configPath).json());
 const port = z.coerce.number().int().min(1).max(65534).parse(portArg);
 const python = z.coerce.number().int().min(1).max(65534).parse(pythonArg);
 const routes: Route[] = await Bun.file(routesArg ?? new URL("parity/routes.json", import.meta.url).pathname).json();
@@ -20,7 +25,14 @@ if (routes.some((route) => route.mode === "native")) {
   // The parity harness moves both servers' clocks by the seconds in this file; nothing else sets it.
   const offsetFile = process.env.PORTAL_PARITY_CLOCK_FILE;
   const clock = offsetFile ? () => Date.now() / 1000 + Number(readFileSync(offsetFile, "utf8") || 0) : undefined;
-  native = loginApp(db, config.origin, config.android_cert_sha256 ?? undefined, clock);
+  const cert = config.android_cert_sha256 ?? undefined;
+  const store = new Store(join(config.data, "portal.db"), { clock });
+  native = portal(portalOrigin(config.origin), {
+    ...loginRoutes(db, config.origin, cert, clock),
+    ...accountRoutes(store, portalOrigin(config.origin), {
+      data: config.data, androidCert: cert, androidReleaseDir: config.android_release_dir || undefined, desktopReleaseDir: config.desktop_release_dir || undefined,
+    }),
+  });
 }
 front("public", port, `http://127.0.0.1:${python}`, routes, native);
 front("local", port + 1, `http://127.0.0.1:${python + 1}`, routes);

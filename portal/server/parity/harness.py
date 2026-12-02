@@ -41,12 +41,12 @@ PORTAL = HERE.parents[1]
 sys.path[:0] = [str(PORTAL / "tests"), str(PORTAL / "dashboard")]
 
 from conftest import Authenticator, Backend, FakeGateway, HubOverLink, cbor  # noqa: E402
+from cryptography.hazmat.primitives import hashes  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa  # noqa: E402
 from portal import link as link_module  # noqa: E402
 from portal import push  # noqa: E402
 from portal.link import GatewayClient  # noqa: E402
 from portal.store import Store  # noqa: E402
-from cryptography.hazmat.primitives import hashes  # noqa: E402
-from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa  # noqa: E402
 
 ORIGIN = "https://portal.example.test"
 HOST = "portal.example.test"
@@ -106,7 +106,24 @@ NORMALIZE = (
     Normalize("body", "challenge", "a random WebAuthn challenge per ceremony"),
     Normalize("link", "id", "a random id per call over the agent link"),
     Normalize("header", "server", "names the server software; the Bun front doesn't claim to be Python's aiohttp", native_only=True),
+    Normalize("header", "content-length", "on a HEAD answer only, 'Content-Length: 0' equals no Content-Length: Bun always writes one, aiohttp doesn't on an empty answer", native_only=True),
 )
+# Cases allowed to differ, by name, each with its reason. One prints KNOWN with both answers and
+# doesn't fail the run; cases_static.py checks that neither side served a file from outside the web root.
+_CLEANED = "Bun.serve cleans .. and backslashes out of the path before any handler runs; neither side reaches outside the web root"
+KNOWN_DIFFERENCES = {
+    f"{method} {case}": _CLEANED
+    for method in ("GET", "HEAD")
+    for case in (
+        "traversal: .. out and back in",
+        "traversal: .. after a file name with a dot",
+        "traversal: .. after a folder with a dot",
+        "traversal: raw backslashes",
+        "traversal: raw backslashes, no dot",
+        "desktop: ..",
+        "desktop: encoded ..",
+    )
+}
 COOKIE = re.compile(r"^((?:__Host-)?portal)=[^;]*")
 
 
@@ -114,7 +131,8 @@ def normalized_headers(raw, native=False):
     out = {}
     for name, value in raw:
         name, value = name.decode("latin-1").lower(), value.decode("latin-1")
-        rule = next((n for n in NORMALIZE if n.where == "header" and n.name == name and (native or not n.native_only)), None)
+        # Content-Length is only ever compared away in compare_http (a HEAD answer's 0), never replaced here.
+        rule = next((n for n in NORMALIZE if n.where == "header" and n.name == name and n.name != "content-length" and (native or not n.native_only)), None)
         if rule is not None and rule.name == "server":
             continue
         if rule is not None:
@@ -248,7 +266,7 @@ class Side:
         self.clock.write_text("0")
         env["PORTAL_PARITY_CLOCK_FILE"] = str(self.clock)
         env["PORTAL_PARITY_CALL_TIMEOUT"] = str(CALL_TIMEOUT)
-        config.write_text(json.dumps({"data": str(self.data), "origin": ORIGIN, "contact": "mailto:owner@example.test", "port": python_port, "code": CODE, "home": env["HOME"], "android_cert_sha256": ANDROID_CERT, "android_release_dir": str(self.root / "android"), "desktop_release_dir": str(self.root / "desktop"), "environments_command": str(self.root.parent / "fakes" / "envs.sh"), "environments_stop_command": str(self.root.parent / "fakes" / "envs-stop.sh")}))
+        config.write_text(json.dumps({"data": str(self.data), "origin": ORIGIN, "contact": "mailto:owner@example.test", "port": python_port, "code": CODE, "home": env["HOME"], "android_cert_sha256": ANDROID_CERT, "android_release_dir": str(self.root / "android"), "desktop_release_dir": str(self.root / "desktop"), "environments_command": str(self.root.parent / "fakes" / "envs.sh"), "environments_stop_command": str(self.root.parent / "fakes" / "envs-stop.sh"), "web_root": str(self.root.parent / "web")}))
         self.procs.append(await asyncio.create_subprocess_exec(
             str(PORTAL / ".venv" / "bin" / "python"), str(HERE / "python_clock.py"), str(config),
             env=env, stdout=asyncio.subprocess.DEVNULL, stderr=self.logs[0],
@@ -336,6 +354,9 @@ def seed(root):
     store.db.close()
     push.Vapid(data / "vapid.pem", "mailto:owner@example.test")
     (data / "local-token").write_text(TOKEN)
+    # One made-up web app both servers serve (python_clock.py points Python at it); cases_static.py adds files.
+    (root / "web").mkdir()
+    (root / "web" / "index.html").write_bytes(b"<!doctype html><title>made-up app</title>\n")
     files = root / "files"
     files.mkdir()
     report = files / "report.pdf"
@@ -358,10 +379,11 @@ class Harness:
         self.failed = []
 
     def result(self, name, diffs):
-        print(("FAIL " if diffs else "PASS ") + name)
+        known = bool(diffs) and name in KNOWN_DIFFERENCES
+        print(("KNOWN " if known else "FAIL " if diffs else "PASS ") + name + (f" ({KNOWN_DIFFERENCES[name]})" if known else ""))
         for diff in diffs:
             print("     " + diff)
-        if diffs:
+        if diffs and not known:
             self.failed.append(name)
 
     def headers(self, cookie=True, origin=ORIGIN, extra=None):
@@ -388,7 +410,7 @@ class Harness:
     async def same(self, name, method, path, *, local=False, body=None, **options):
         """One request to each server; the answers must match."""
         answers = [await self.call(side, method, path, local=local, body=body, **options) for side in (self.a, self.b)]
-        self.result(name, compare_http(*answers, native=self.native(method, path, local)))
+        self.result(name, compare_http(*answers, native=self.native(method, path, local), method=method))
         return answers
 
     async def same_socket(self, name, path, *, send, after=None, **options):
@@ -412,11 +434,15 @@ class Harness:
         self.result(f"{name} ({len(runs[0])} frames)", diffs)
 
 
-def compare_http(a, b, native=False):
+def compare_http(a, b, native=False, method=None):
     diffs = []
     if a[0] != b[0]:
         diffs.append(f"status: python {a[0]} | front {b[0]}")
     ha, hb = normalized_headers(a[1], native), normalized_headers(b[1], native)
+    if native and method == "HEAD":
+        for headers in (ha, hb):
+            if headers.get("content-length") == ["0"]:
+                del headers["content-length"]
     for name in sorted(set(ha) | set(hb)):
         if ha.get(name) != hb.get(name):
             diffs.append(f"header {name}: python {ha.get(name)} | front {hb.get(name)}")

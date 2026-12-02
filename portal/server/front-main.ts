@@ -12,6 +12,7 @@ import { mcpRoutes } from "./routes/mcp.ts";
 import { signupRoutes } from "./routes/signup.ts";
 import { secretsRoutes } from "./routes/secrets.ts";
 import { servicesRoutes } from "./routes/services.ts";
+import { voiceRoutes } from "./routes/voice.ts";
 import { Environments } from "./machine/environments.ts";
 import { ReleaseUpdate } from "./machine/release_update.ts";
 import { Store } from "./store/store.ts";
@@ -50,6 +51,7 @@ if (routes.some((route) => route.mode === "native")) {
       data: config.data, androidCert: cert, androidReleaseDir: config.android_release_dir || undefined, desktopReleaseDir: config.desktop_release_dir || undefined,
     }),
     ...secretsRoutes(store, portalOrigin(config.origin), link.call),
+    ...voiceRoutes(store, portalOrigin(config.origin), config.data, link),
     ...agentRoutes(store, portalOrigin(config.origin), link.call),
     ...mcpRoutes(store, portalOrigin(config.origin), link.call),
     ...servicesRoutes(store, portalOrigin(config.origin), {

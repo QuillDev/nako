@@ -67,28 +67,28 @@
   "method": "HEAD",
   "path": "/api/voice",
   "pattern": "/api/voice",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "GET",
   "path": "/api/voice",
   "pattern": "/api/voice",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "POST",
   "path": "/api/voice/providers",
   "pattern": "/api/voice/providers",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "POST",
   "path": "/api/voice/providers/{provider}/remove",
   "pattern": "/api/voice/providers/(?<provider>[^{}/]+)/remove",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
@@ -109,14 +109,14 @@
   "method": "POST",
   "path": "/api/voice/active",
   "pattern": "/api/voice/active",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
   "method": "POST",
   "path": "/api/voice/speed",
   "pattern": "/api/voice/speed",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",
@@ -137,7 +137,7 @@
   "method": "GET",
   "path": "/api/voice/clips/{clip}",
   "pattern": "/api/voice/clips/(?<clip>[^{}/]+)",
-  "mode": "forwarded"
+  "mode": "native"
  },
  {
   "listener": "public",

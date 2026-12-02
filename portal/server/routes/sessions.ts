@@ -6,8 +6,8 @@ import { LinkConnectionError } from "../../../agent/src/transports/portal-peer.t
 import { SqliteError } from "../overview/db.ts";
 import { STATUS_IDLE, STATUS_NEEDS_YOU, STATUS_WORKING, type InspectOptions, type Thread } from "../overview/overview.ts";
 import { PyValueError } from "../pyjson.ts";
-import { json, requireLogin, type Handler, type Origin } from "../reply.ts";
-import { PyFloat } from "../store/python.ts";
+import { httpError, json, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { PyFloat, isDict, pyEq, pyGet, pySlice, pyStr, pyStrip, pyTruthy, type Dict } from "../store/python.ts";
 import type { Store } from "../store/store.ts";
 import { shownFiles } from "../transcript/media.ts";
 import { PyLibraryValueError, pyIntText } from "../transcript/py.ts";
@@ -146,6 +146,159 @@ export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, s
       opened.messages = rows.map(forApp);
       opened.start = start;
       return json(opened);
+    },
+  };
+}
+
+/** The hub as the chat edit routes use it (hub/api.ts names). */
+export type WritesHub = Pick<Hub, "connected" | "running" | "backend"> & {
+  sessionModel(session: string): Promise<unknown>;
+  setSessionModel(session: string, body: unknown): Promise<unknown>;
+  processes(session: string): Promise<unknown>;
+  processLog(session: string, procId: string, lines: number): Promise<unknown>;
+  command(session: string, text: string): Promise<unknown>;
+  interrupt(session: string): Promise<unknown>;
+  archive(session: string, archived: boolean): Promise<unknown>;
+  pin(session: string, pinned: boolean): Promise<unknown>;
+  rename(session: string, title: string): Promise<unknown>;
+  answer(requestId: string, result: unknown): Promise<unknown>;
+};
+/** `prs.PRService` as the chat routes use it, or null when PR tracking is off (no `gh`). */
+export type SessionPrs = { forSession(session: string, opts: { refresh: boolean; passive: boolean }): Promise<unknown> };
+
+const PROCESS_ID = /^proc_[0-9a-f]{1,32}$/;
+const TITLE_MAX = 200;
+const truthyFlag = (raw: string | null) => raw === "1" || raw === "true" || raw === "yes";
+
+/** `body.get(...)` on JSON that isn't an object is an AttributeError in Python: a 500. */
+function object(body: unknown): Dict {
+  if (!isDict(body)) throw new TypeError("body is not an object");
+  return body;
+}
+
+/** `isinstance(row, int) and not isinstance(row, bool)` */
+const isInt = (value: unknown) => typeof value === "bigint" || (typeof value === "number" && Number.isInteger(value));
+
+/**
+ * The chat edits and per-chat reads, as server.py answers them: model, stop, /command, background
+ * processes, archive, pin, title, votes, PRs, and answering a request Nako asked.
+ */
+export function sessionWriteRoutes(store: Store, origin: Origin, hub: WritesHub, { prs = null }: { prs?: SessionPrs | null } = {}): Record<string, Handler> {
+  const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
+  const signedIn = (request: Request) => requireLogin(store, request, cookie);
+  /** `_target(_session(request))`: the id checked first, then the gateway. */
+  function target(params: Record<string, string>) {
+    const session = params.session!;
+    if (!SESSION_ID.test(session)) throw new PyValueError("bad session id");
+    if (!hub.connected) throw new LinkConnectionError("offline");
+    return session;
+  }
+  /** `hub.session_model`, a ValueError being a plain 404. */
+  async function sessionModel(session: string) {
+    try {
+      return await hub.sessionModel(session);
+    } catch (error) {
+      if (error instanceof PyValueError) throw httpError(404);
+      throw error;
+    }
+  }
+  /** `_votes`: a backend call once the gateway is there. */
+  function votes(method: string, ...args: unknown[]) {
+    if (!hub.connected) throw new LinkConnectionError("offline");
+    return hub.backend(method as never, ...args);
+  }
+
+  return {
+    "GET /api/sessions/{session}/model": async (request, params) => {
+      signedIn(request);
+      return json(await sessionModel(target(params)));
+    },
+    "POST /api/sessions/{session}/model": async (request, params) => {
+      signedIn(request);
+      const session = target(params);
+      await sessionModel(session);
+      if (hub.running.has(session)) throw httpError(409, "Wait for this turn to finish");
+      try {
+        return json(await hub.setSessionModel(session, await readJson(request, true)));
+      } catch (error) {
+        if (error instanceof PyValueError) throw httpError(400, error.message);
+        throw error;
+      }
+    },
+    "GET /api/sessions/{session}/processes": async (request, params) => {
+      signedIn(request);
+      return json(await hub.processes(target(params)));
+    },
+    "GET /api/sessions/{session}/processes/{process}/log": async (request, params) => {
+      signedIn(request);
+      const session = target(params);
+      if (!PROCESS_ID.test(params.process!)) throw new PyValueError("bad process id");
+      const log = await hub.processLog(session, params.process!, 200);
+      if (log === null || log === undefined) throw httpError(404);
+      return json(log);
+    },
+    "POST /api/sessions/{session}/command": async (request, params) => {
+      signedIn(request);
+      const session = target(params);
+      const text = pyGet(object(await readJson(request, true)), "text");
+      return json(await hub.command(session, pyTruthy(text) ? pyStr(text) : ""));
+    },
+    "POST /api/sessions/{session}/stop": async (request, params) => {
+      signedIn(request);
+      return json(await hub.interrupt(target(params)));
+    },
+    "POST /api/sessions/{session}/archive": async (request, params) => {
+      signedIn(request);
+      const session = target(params);
+      const body = object(await readJson(request, true));
+      return json(await hub.archive(session, pyTruthy(pyGet(body, "archived", true))));
+    },
+    "POST /api/sessions/{session}/pin": async (request, params) => {
+      signedIn(request);
+      const session = target(params);
+      const body = object(await readJson(request, true));
+      await hub.pin(session, pyTruthy(pyGet(body, "pinned", true)));
+      return json({ ok: true });
+    },
+    "POST /api/sessions/{session}/title": async (request, params) => {
+      signedIn(request);
+      const session = target(params);
+      const raw = pyGet(object(await readJson(request, true)), "title");
+      const title = pySlice(pyStrip(pyTruthy(raw) ? pyStr(raw) : ""), TITLE_MAX);
+      if (!title) throw new PyValueError("Give it a title");
+      return json(await hub.rename(session, title));
+    },
+    "GET /api/sessions/{session}/votes": async (request, params) => {
+      signedIn(request);
+      const session = params.session!;
+      if (!SESSION_ID.test(session)) throw new PyValueError("bad session id");
+      return json(await votes("chat_votes", session));
+    },
+    "POST /api/sessions/{session}/votes": async (request, params) => {
+      signedIn(request);
+      const session = params.session!;
+      if (!SESSION_ID.test(session)) throw new PyValueError("bad session id");
+      const body = object(await readJson(request, true));
+      const row = pyGet(body, "row_id"), vote = pyGet(body, "vote");
+      // `vote in (1, -1, 0)`: True, 1.0 and 0.0 pass too, and go to the agent as sent.
+      if (!isInt(row) || ![1, -1, 0].some((allowed) => pyEq(vote, allowed))) throw new PyValueError("Give a reply and a vote");
+      await votes("set_vote", session, row, vote);
+      return json({ ok: true });
+    },
+    "GET /api/sessions/{session}/prs": async (request, params) => {
+      signedIn(request);
+      if (prs === null) throw httpError(404, "PR tracking is not enabled");
+      const session = params.session!;
+      if (!SESSION_ID.test(session)) throw new PyValueError("bad session id");
+      const refresh = truthyFlag(new URL(request.url).searchParams.get("refresh"));
+      return json({ session, prs: await prs.forSession(session, { refresh, passive: !refresh }) });
+    },
+    "POST /api/requests/{request}": async (request, params) => {
+      signedIn(request);
+      const raw = await readJson(request, true);
+      if (!hub.connected) throw new LinkConnectionError("offline");
+      const result = pyGet(object(raw), "result");
+      return json(await hub.answer(params.request!, pyTruthy(result) ? result : new Map()));
     },
   };
 }

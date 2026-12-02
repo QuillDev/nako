@@ -4,19 +4,18 @@ import { createHash, randomBytes } from "node:crypto";
 import { isDict, PyValueError } from "./pyjson.ts";
 import { httpError, json, portal, portalOrigin, readJson, setCookie, type Handler } from "./reply.ts";
 import { pyStr, pyTruthy } from "./store/python.ts";
-import { androidOrigin, b64url, unb64url, verifyAssertion } from "./webauthn.ts";
+import { androidOrigin, b64url, get, unb64url, verifyAssertion } from "./webauthn.ts";
 
 const CHALLENGE_TTL = 300;
 const LOGIN_TTL = 30 * 24 * 3600;
 
 /** The two login routes, keyed "METHOD /path", for a portal with this origin. */
-export function loginRoutes(db: Database, configuredOrigin: string, androidCert?: string): Record<string, Handler> {
+export function loginRoutes(db: Database, configuredOrigin: string, androidCert?: string, clock = () => Date.now() / 1000): Record<string, Handler> {
   const origin = portalOrigin(configuredOrigin);
   const origins = new Set([origin.origin]);
   if (androidCert) origins.add(androidOrigin(androidCert));
   const secure = origin.scheme === "https";
   const cookie = secure ? "__Host-portal" : "portal";
-  const clock = () => Date.now() / 1000;
   // Pending ceremonies, in memory like Python's: a restart forgets them.
   const challenges = new Map<string, { challenge: Uint8Array; expires: number }>();
 
@@ -45,19 +44,19 @@ export function loginRoutes(db: Database, configuredOrigin: string, androidCert?
       const body = await readJson(request);
       // body.get(...) on JSON that isn't an object is an AttributeError in Python: a 500.
       if (!isDict(body)) throw new TypeError("body is not an object");
-      const cid = pyTruthy(body.challenge_id ?? null) ? pyStr(body.challenge_id!) : "";
+      const cid = pyStr(pyTruthy(get(body, "challenge_id")) ? get(body, "challenge_id") : "");
       const entry = challenges.get(cid);
       challenges.delete(cid);
       if (!entry || entry.expires < clock()) throw new PyValueError("That sign-in attempt expired. Try again.");
-      const given = pyTruthy(body.credential ?? null) ? body.credential! : {};
+      const given = pyTruthy(get(body, "credential")) ? get(body, "credential") : {};
       if (!isDict(given)) throw new TypeError("credential is not an object");
-      const id = unb64url(given.id ?? "");
+      const id = unb64url(get(given, "id", ""));
       const stored = credential.get(id);
       if (!stored) throw httpError(403, "This passkey isn't registered here.");
       const count = verifyAssertion({
-        clientDataJSON: unb64url(given.clientDataJSON ?? ""),
-        authenticatorData: unb64url(given.authenticatorData ?? ""),
-        signature: unb64url(given.signature ?? ""),
+        clientDataJSON: unb64url(get(given, "clientDataJSON", "")),
+        authenticatorData: unb64url(get(given, "authenticatorData", "")),
+        signature: unb64url(get(given, "signature", "")),
         challenge: entry.challenge,
         origins,
         rpId: origin.hostname,
@@ -73,6 +72,6 @@ export function loginRoutes(db: Database, configuredOrigin: string, androidCert?
 }
 
 /** The login routes on their own, behind the portal's guard and replies. */
-export function loginApp(db: Database, configuredOrigin: string, androidCert?: string) {
-  return portal(portalOrigin(configuredOrigin), loginRoutes(db, configuredOrigin, androidCert));
+export function loginApp(db: Database, configuredOrigin: string, androidCert?: string, clock?: () => number) {
+  return portal(portalOrigin(configuredOrigin), loginRoutes(db, configuredOrigin, androidCert, clock));
 }

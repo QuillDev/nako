@@ -296,6 +296,7 @@ export function pyJsonDumps(value: unknown): string {
   if (value === false) return "false";
   if (value instanceof PyFloat) return `${pyNumber(value.value)}${Number.isInteger(value.value) && !Object.is(value.value, -0) && Math.abs(value.value) < 1e16 ? ".0" : ""}`;
   if (typeof value === "number") return Number.isNaN(value) ? "NaN" : !Number.isFinite(value) ? (value > 0 ? "Infinity" : "-Infinity") : pyNumber(value);
+  if (typeof value === "bigint") return value.toString();
   if (typeof value === "string") return jsonString(value);
   if (Array.isArray(value)) return `[${value.map(pyJsonDumps).join(", ")}]`;
   if (isDict(value)) return `{${Object.entries(value).map(([k, v]) => `${jsonString(k)}: ${pyJsonDumps(v)}`).join(", ")}}`;

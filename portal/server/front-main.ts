@@ -11,6 +11,7 @@ import { secretsRoutes } from "./routes/secrets.ts";
 import { servicesRoutes } from "./routes/services.ts";
 import { Environments } from "./machine/environments.ts";
 import { ReleaseUpdate } from "./machine/release_update.ts";
+import { providersRoutes } from "./routes/providers.ts";
 import { Store } from "./store/store.ts";
 
 // Listens where the Python server would (port and port+1) and passes every forwarded route to it on
@@ -47,6 +48,7 @@ if (routes.some((route) => route.mode === "native")) {
       environments: config.environments_command ? new Environments(config.environments_command, { stopCommand: config.environments_stop_command ?? null }) : null,
       releaseUpdate: new ReleaseUpdate(),
     }),
+    ...providersRoutes(store, portalOrigin(config.origin), link.call),
   });
 }
 front("public", port, `http://127.0.0.1:${python}`, routes, native);

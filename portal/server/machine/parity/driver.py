@@ -295,10 +295,12 @@ RUNNERS = {"machine_load": run_load, "environments": run_env, "machine_job": run
 def main():
     cases = json.loads(Path(sys.argv[1]).read_text())
     root = Path(sys.argv[2])
+    keep = sys.argv[3:] == ["--keep"]
     for i, case in enumerate(cases):
         base = root / str(i)
-        shutil.rmtree(base, ignore_errors=True)
-        base.mkdir(parents=True)
+        if not keep:
+            shutil.rmtree(base, ignore_errors=True)
+        base.mkdir(parents=True, exist_ok=True)
         result = {"case": case["name"], **RUNNERS[case["module"]](case, base)}
         sys.stdout.write(json.dumps(result, separators=(",", ":")) + "\n")
 

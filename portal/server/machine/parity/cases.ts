@@ -498,3 +498,15 @@ export const OPS_CASES: Case[] = [
 ];
 
 export const ALL_CASES: Case[] = [...CASES, ...JOB_CASES, ...OPS_CASES];
+
+// A job one side starts and runs, then reads back by each side.
+const ROUND_AGENT = version("Nako Agent v1.0 (2026.1.1) · stable · git abcdef01")
+  + "if sys.argv[1:2] == ['update']: print('updated é'); sys.exit(0)\n" + answer(["gateway", "restart"], "restarted", 0) + "sys.exit(2)\n";
+export const ROUND_WRITE: Case[] = [
+  job("start an update and run it", [fakeAgent(ROUND_AGENT), ops({ agent: "nako" }), start("update", "beta", 100.25), { op: "job", path: "$BASE/data/mesh-job.json", now: 160.5 }, jobText]),
+  job("start a restart and leave it running", [fakeAgent(ROUND_AGENT), files({ "data/mesh-job-restart.log": "busy\r\n" }), ops(), start("restart", undefined, 200), jobText]),
+];
+export const ROUND_READ: Case[] = [
+  job("read the update back", [ops({ agent: "nako" }), { ...view, now: 170 }, { op: "ops_running", now: 170 }, start("restart", undefined, 171), jobText]),
+  job("read the running restart back", [ops(), { ...view, now: 210 }, { op: "ops_running", now: 210 }, start("update", undefined, 211), { ...view, now: 2900 }]),
+];

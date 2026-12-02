@@ -251,11 +251,11 @@ async function runJob(c: Case, base: string, python: string) {
 
 const RUNNERS: Record<string, (c: Case, base: string, python: string) => object | Promise<object>> = { machine_load: runLoad, environments: runEnv, machine_job: runJob };
 
-export async function runCases(cases: Case[], root: string, python: string): Promise<string[]> {
+export async function runCases(cases: Case[], root: string, python: string, keep = false): Promise<string[]> {
   const lines: string[] = [];
   for (const [i, c] of cases.entries()) {
     const base = join(root, String(i));
-    rmSync(base, { recursive: true, force: true });
+    if (!keep) rmSync(base, { recursive: true, force: true });
     mkdirSync(base, { recursive: true });
     lines.push(asciiJson({ case: c.name, ...(await RUNNERS[c.module]!(c, base, python)) }));
   }

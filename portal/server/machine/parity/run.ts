@@ -5,7 +5,7 @@ import { PyFloat, pyFloat, StoreError } from "../../store/python.ts";
 import { Environments, exec, MAX_ITEMS, MAX_LINKS, parse, STATUSES } from "../environments.ts";
 import { agentVersion, Job, type JobDeps, LOG_TAIL, parseVersion, STEP_TIMEOUT, UPDATE_TIMEOUT } from "../machine_job.ts";
 import { MachineLoad, WARN_AT, WINDOW } from "../machine_load.ts";
-import { CHECK_EVERY, ref, ReleaseUpdate, START_GRACE } from "../release_update.ts";
+import { CHECK_EVERY, fetchWith, ref, ReleaseUpdate, runWith, START_GRACE } from "../release_update.ts";
 import { RestartPanel, type Backend, type PanelPortal } from "../restart_panel.ts";
 import { Store } from "../../store/store.ts";
 import { JOB_FILE, JOB_STALE, KINDS, MachineOps, taskName, UPSTREAM } from "../machine_ops.ts";
@@ -320,6 +320,23 @@ async function runRelease(c: Case, base: string, python: string) {
       out.push([...world.calls]);
       world.calls.length = 0;
     } else if (step.op === "ref") out.push(attempt(() => ref(step.version as string), true));
+    else if (step.op === "real_run") {
+      // The module's own runner, with the timeout it hands the process runner recorded.
+      const seen: unknown[] = [];
+      const runner = runWith((argv, timeout, mode) => {
+        seen.push(new Int(timeout));
+        return runProcess(argv, timeout, mode);
+      });
+      out.push([await attemptAsync(() => runner(step.argv as string[]), true), encode(seen)]);
+    } else if (step.op === "real_fetch") {
+      // The module's own GitHub fetch, answered locally, with the url, Accept and timeout recorded.
+      const seen: unknown[] = [];
+      const fetcher = fetchWith(async (url, accept, timeout) => {
+        seen.push([url, accept, new Int(timeout)]);
+        return new Response(step.body as string);
+      });
+      out.push([await attemptAsync(async () => fetcher(step.url as string), true), encode(seen)]);
+    }
     else if (step.op === "state") out.push(encode([update!.latest, update!.checked, update!.error, update!.target, update!.started]));
     else throw new Error(`unknown op ${step.op}`);
   }

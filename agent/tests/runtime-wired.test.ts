@@ -45,7 +45,9 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
 
     const targetFile = join(workdir, "hello.txt");
     let callNum = 0;
-    const mockFetch = async () => {
+    let wire = "";
+    const mockFetch = async (_url: unknown, options?: { body?: string }) => {
+      wire = options?.body ?? "";
       callNum += 1;
       if (callNum === 1) {
         return sse([
@@ -82,7 +84,8 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
 
     const db = await openDatabase(":memory:");
     const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
-    runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: null });
+    const preset = { id: "coding", name: "Daily coding", instructions: "Run the copper check.", pick: { provider: "anthropic", model: "claude-sonnet-5-5", effort: "high", speed: "" } };
+    runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: null, portalApiCall: async () => [preset] });
     cleanups.push(() => runtime.close());
 
     const link = new PortalLink(runtime);
@@ -150,6 +153,18 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
 
     const statusOut = await runtime.handleInbound({ platform: "portal", chatId: "chat-wired", text: "/status" });
     expect(statusOut.text).toContain("claude-opus-5-5");
+    const say = (text: string) => runtime.handleInbound({ platform: "portal", chatId: "chat-wired", text });
+    expect((await say("!model daily coding")).text).toContain("Daily coding");
+    expect((await say("!model anthropic/claude-sonnet-5-5")).outcome).toBe("failure");
+    await say("Check the work");
+    expect(wire).toContain("Run the copper check.");
+    preset.instructions = "Run the silver check.";
+    await say("Check again");
+    expect(wire).toContain("Run the silver check.");
+    expect(wire).not.toContain("Run the copper check.");
+    await say("!model reset");
+    await say("Check without a preset");
+    expect(wire).not.toContain("Run the silver check.");
   });
 
   test("routes secret_request tool through Portal ask/resolve and saves into vault", async () => {

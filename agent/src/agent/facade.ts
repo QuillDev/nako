@@ -17,7 +17,7 @@ import type { AgentToolHost, ToolCall, ToolContext, ToolSchemaSpec } from "../pr
 import type { AgentRuntimeFacade, CommandInfo, NakoRuntime, TurnCallbacks, TurnOutput, TurnRequest } from "../runtime.ts";
 import { SkillsStore } from "../skills/store.ts";
 import type { CronJob } from "../tools/cron.ts";
-import type { PortalApiCall } from "../tools/groups.ts";
+import { makePortalCaller, type PortalApiCall } from "../tools/groups.ts";
 import { type BuiltinToolDeps, type BuiltinTools, createBuiltinTools, ToolRegistry } from "../tools/index.ts";
 import type { SendMessageFn, SlackActions } from "../tools/messaging.ts";
 import { COMPACTION_THRESHOLD, compactIfNeeded, estimateTokens, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
@@ -35,7 +35,7 @@ const BUILTIN_COMMANDS: CommandInfo[] = [
   { name: "stop", description: "Stop the running turn", skill: false },
   { name: "compact", description: "Summarize older turns to free context space", skill: false },
   { name: "status", description: "Show profile, active model, and connected MCP servers", skill: false },
-  { name: "model", description: "Switch this chat's model (/model provider/model or /model reset)", skill: false },
+  { name: "model", description: "Switch this chat to a named preset (/model preset name or /model reset)", skill: false },
 ];
 
 const PROVIDER_META: Record<
@@ -115,7 +115,10 @@ const ELEVENLABS = {
 const EFFORT_PROVIDERS = new Set(["anthropic", "claude-subscription", "openai", "openai-codex"]);
 const MODELS_TTL_MS = 60_000;
 
+const PresetsSchema = z.array(z.object({ id: z.string(), name: z.string(), instructions: z.string().optional(), pick: z.object({ provider: z.string(), model: z.string(), effort: z.string(), speed: z.string() }) }));
+
 const ModelBodySchema = z.looseObject({
+  presetId: z.string().optional(),
   provider: z.string().optional(),
   model: z.string().optional(),
   effort: z.string().optional(),
@@ -186,6 +189,8 @@ const TOOLSET_BY_TOOL: Record<string, string> = {
   slack_message: "messaging",
   slack_file_download: "messaging",
   mcp_signin: "connections",
+  preset_manage: "presets",
+  spawn_thread: "groups",
   group_list: "groups",
   group_overview: "groups",
   group_create: "groups",
@@ -492,8 +497,25 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     return { provider, model: ctx.config.model?.default || "" };
   }
 
+  async #presets(profile: string) {
+    const call = this.#options.portalApiCall ?? makePortalCaller(this.#options.portalDir ?? join(this.#runtime.profileHome("default"), "nako-portal"));
+    return PresetsSchema.parse(await call("GET", `/profiles/${encodeURIComponent(profile)}/presets`));
+  }
+
+  async #presetSelection(profile: string, body: unknown) {
+    const parsed = ModelBodySchema.parse(body ?? {});
+    if (!parsed.presetId) return parsed;
+    const preset = (await this.#presets(profile)).find(p => p.id === parsed.presetId);
+    if (!preset) throw new Error("No preset with that ID");
+    return ModelBodySchema.parse({ ...preset.pick, presetId: preset.id });
+  }
+
+  async #presetId(profile: string, sessionId: string, overridden: boolean) {
+    return await this.#runtime.store.getKv(`session_preset:${sessionId}`) || (!overridden && await this.#runtime.store.getKv(`profile_preset:${profile}`)) || undefined;
+  }
+
   async #handleSlashCommand(request: TurnRequest, ctx: ProfileContext): Promise<TurnOutput | null> {
-    const trimmed = request.text.trim();
+    const trimmed = request.text.trim().replace(/^!model(?=\s|$)/, "/model");
     if (!trimmed.startsWith("/")) return null;
     const [cmd, ...rest] = trimmed.split(/\s+/);
     const arg = rest.join(" ").trim();
@@ -533,19 +555,21 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     }
 
     if (cmd === "/model") {
+      if (this.#guest(request, ctx)) return { text: "preset selection is owner-only.", outcome: "failure" };
+      if (arg.toLowerCase() === "reset") {
+        await this.setSessionModel(request.profile, request.session.id, { reset: true });
+        return { text: "reset this chat to the profile default.", outcome: "success" };
+      }
+      const presets = await this.#presets(request.profile);
       if (!arg) {
-        const cur = this.#resolveRoutes(ctx, request.session.provider, request.session.model)[0];
-        return { text: cur ? `current model: ${cur.provider}/${cur.model}` : "no model configured.", outcome: "success" };
+        const id = await this.#presetId(request.profile, request.session.id, Boolean(request.session.model || request.session.provider));
+        return { text: `current preset: ${presets.find(p => p.id === id)?.name ?? "none"}. available presets: ${presets.map(p => p.name).join(", ") || "none"}.`, outcome: "success" };
       }
-      if (arg === "reset") {
-        await this.#runtime.store.setSessionModel(request.session.id, null, null);
-        return { text: "reset this chat to the profile default model.", outcome: "success" };
-      }
-      const slash = arg.indexOf("/");
-      const provider = slash > 0 ? canonicalProviderId(arg.slice(0, slash)) : (this.#resolveRoutes(ctx)[0]?.provider ?? null);
-      const model = slash > 0 ? arg.slice(slash + 1) : arg;
-      await this.#runtime.store.setSessionModel(request.session.id, model, provider);
-      return { text: `switched this chat to ${provider ? `${provider}/` : ""}${model}.`, outcome: "success" };
+      const matches = presets.filter(p => p.name.toLowerCase() === arg.toLowerCase());
+      if (matches.length !== 1) return { text: `unknown or ambiguous preset: ${arg}. use !model to list presets.`, outcome: "failure" };
+      const preset = matches[0]!;
+      await this.setSessionModel(request.profile, request.session.id, { presetId: preset.id });
+      return { text: `switched this chat to ${preset.name}.`, outcome: "success" };
     }
 
     return null;
@@ -656,13 +680,31 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     };
   }
 
+  #instructionsFor(preset: z.infer<typeof PresetsSchema>[number] | undefined, route: ModelRoute) {
+    return preset && canonicalProviderId(preset.pick.provider) === route.provider && preset.pick.model === route.model ? preset.instructions : undefined;
+  }
+
+  async #turnPreset(request: TurnRequest, ctx: ProfileContext) {
+    const pick = this.#turnModel(request, ctx);
+    if (this.#guest(request, ctx)) return { pick };
+    if (request.preset) {
+      const presets = await this.#presets(request.profile);
+      const matches = presets.filter(p => p.id === request.preset || p.name.toLowerCase() === request.preset!.toLowerCase());
+      if (matches.length !== 1) throw new Error(`Unknown or ambiguous preset: ${request.preset}`);
+      const preset = matches[0]!;
+      return { pick: preset.pick, preset };
+    }
+    const id = await this.#presetId(request.profile, request.session.id, Boolean(pick.model || pick.provider));
+    return { pick, preset: id ? (await this.#presets(request.profile)).find(p => p.id === id) : undefined };
+  }
+
   async runTurn(turn: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
     const ctx = this.#getContext(turn.profile);
     const request = this.#scoped(turn, ctx);
     const slash = await this.#handleSlashCommand(request, ctx);
     if (slash) return slash;
 
-    const pick = this.#turnModel(request, ctx);
+    const { pick, preset } = await this.#turnPreset(request, ctx);
     const routes = this.#resolveRoutes(ctx, pick.provider, pick.model);
     if (routes.length === 0) {
       return {
@@ -686,6 +728,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         sessionId: request.session.id,
         routes,
         systemPrompt,
+        presetInstructions: this.#instructionsFor(preset, routes[0]!),
         tools: specs,
         agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, cwd, callbacks) : undefined,
         executor: {
@@ -902,7 +945,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const ctx = this.#getContext(profile);
     const cur = this.#defaultModelOf(ctx);
     const effort = typeof ctx.config.model?.reasoning_effort === "string" ? ctx.config.model.reasoning_effort : "";
-    return { ...cur, ...(effort ? { effort } : {}), speed: this.#profileSpeed(ctx), ...optionsFor(cur.provider, cur.model),
+    return { ...cur, presetId: await this.#runtime.store.getKv(`profile_preset:${profile}`) || undefined, ...(effort ? { effort } : {}), speed: this.#profileSpeed(ctx), ...optionsFor(cur.provider, cur.model),
       cacheRates6h: await this.#runtime.store.portalCacheRates(profile) };
   }
 
@@ -911,32 +954,34 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   async setModelOptions(profile: string, body: unknown): Promise<void> {
-    const parsed = ModelBodySchema.parse(body ?? {});
+    const parsed = await this.#presetSelection(profile, body);
     const ctx = this.#getContext(profile);
     const cur = this.#defaultModelOf(ctx);
     const provider = canonicalProviderId(parsed.provider ?? cur.provider);
     const model = parsed.model ?? cur.model;
     if (!provider || !model) throw new Error("Pick a provider and model");
     updateConfigModel(ctx.profileHome, provider, model, parsed.effort, parsed.speed);
+    await this.#runtime.store.setKv(`profile_preset:${profile}`, parsed.presetId ?? "");
     await this.#reloadProfile(profile);
     this.#runtime.emit("providers_changed");
   }
 
-  async sessionModel(profile: string, sessionId: string): Promise<unknown> {
+  async sessionModel(profile: string, sessionId: string) {
     const ctx = this.#getContext(profile);
     const session = await this.#runtime.store.getSession(sessionId);
-    if (!session) throw new Error("No chat with that id");
+    if (!session || (session.profile_name ?? "default") !== profile) throw new Error("No chat with that id");
     const def = this.#defaultModelOf(ctx);
     const provider = session.provider ? canonicalProviderId(session.provider) : def.provider;
     const model = session.model ?? def.model;
     const savedEffort = await this.#runtime.store.getKv(`session_effort:${sessionId}`);
     const defaultEffort = typeof ctx.config.model?.reasoning_effort === "string" ? ctx.config.model.reasoning_effort : "";
-    const effort = savedEffort ?? defaultEffort;
+    const effort = savedEffort || defaultEffort;
     return {
       provider,
       model,
       ...(effort ? { effort } : {}),
       cacheRates6h: await this.#runtime.store.portalCacheRates(profile),
+      presetId: await this.#presetId(profile, sessionId, Boolean(session.model || session.provider)),
       overridden: Boolean(session.model || session.provider || savedEffort),
       speed: await this.#sessionSpeed(ctx, sessionId),
       ...optionsFor(provider, model),
@@ -950,9 +995,9 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   async setSessionModel(profile: string, sessionId: string, body: unknown): Promise<unknown> {
-    const parsed = ModelBodySchema.parse(body ?? {});
+    const parsed = await this.#presetSelection(profile, body);
     const session = await this.#runtime.store.getSession(sessionId);
-    if (!session) throw new Error("No chat with that id");
+    if (!session || (session.profile_name ?? "default") !== profile) throw new Error("No chat with that id");
     const ctx = this.#getContext(profile);
     const def = this.#defaultModelOf(ctx);
     if (parsed.reset) {
@@ -970,22 +1015,8 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         await this.#runtime.store.setKv(`session_effort:${sessionId}`, parsed.effort);
       }
     }
-    const providers = await this.models(profile);
-    const updated = (await this.#runtime.store.getSession(sessionId))!;
-    const provider = updated.provider ? canonicalProviderId(updated.provider) : def.provider;
-    const model = updated.model ?? def.model;
-    const savedEffort = await this.#runtime.store.getKv(`session_effort:${sessionId}`);
-    const defaultEffort = typeof ctx.config.model?.reasoning_effort === "string" ? ctx.config.model.reasoning_effort : "";
-    const effort = savedEffort || defaultEffort;
-    return {
-      provider,
-      model,
-      ...(effort ? { effort } : {}),
-      providers,
-      overridden: Boolean(updated.model || updated.provider || savedEffort),
-      speed: await this.#sessionSpeed(ctx, sessionId),
-      ...optionsFor(provider, model),
-    };
+    await this.#runtime.store.setKv(`session_preset:${sessionId}`, parsed.presetId ?? "");
+    return { ...await this.sessionModel(profile, sessionId), providers: await this.models(profile) };
   }
 
   mcpServers(profile: string): Promise<unknown> {

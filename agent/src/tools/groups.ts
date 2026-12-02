@@ -12,7 +12,7 @@ const TASK_STATES = ["working", "needs_you", "waiting", "idle", "done"] as const
 
 export type PortalApiCall = (method: string, path: string, body?: unknown) => Promise<unknown>;
 
-function makePortalCaller(portalDir: string): PortalApiCall {
+export function makePortalCaller(portalDir: string): PortalApiCall {
   return async (method, path, body) => {
     const urlPath = join(portalDir, "local-url");
     const tokenPath = join(portalDir, "local-token");
@@ -49,6 +49,13 @@ export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall
   const call = deps.call ?? makePortalCaller(deps.portalDir);
 
   return [
+    defineTool({
+      name: "preset_manage",
+      description: "List, create, edit or remove this profile's named presets. Instructions are Markdown. For edit, supply the preset name or ID and only the fields to change. Does not switch the current chat.",
+      deferred: true,
+      parameters: z.object({ action: z.enum(["list", "create", "edit", "remove"]), preset: z.string().optional(), name: z.string().optional(), icon: z.string().optional(), instructions: z.string().max(16000).optional(), pick: z.object({ provider: z.string().optional(), model: z.string().optional(), effort: z.string().optional(), speed: z.string().optional() }).optional() }),
+      execute: async (args, ctx) => call(args.action === "list" ? "GET" : "POST", `/profiles/${q(ctx.profileName)}/presets`, args.action === "list" ? undefined : args),
+    }),
     defineTool({
       name: "group_list",
       description: "List the chat groups in the portal sidebar with id, name, color, lead_session, goal, counts and chats.",
@@ -157,24 +164,26 @@ export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall
     defineTool({
       name: "spawn_thread",
       description:
-        "Start a working portal thread that runs the brief as its first turn, or with `to` send a follow-up to an existing thread (queues or steers it if busy). Use this to spin up, delegate to or nudge another thread; send_message only posts. Returns session_id.",
+        "Start a working portal thread that runs the brief as its first turn using a required named preset, or with `to` send a follow-up to an existing thread (queues or steers it if busy). Use this to spin up, delegate to or nudge another thread; send_message only posts. Returns session_id.",
       deferred: true,
       parameters: z.object({
         brief: z.string().min(1),
+        preset: z.string().trim().min(1).optional(),
         title: z.string().optional(),
         cwd: z.string().optional(),
         to: z.string().optional(),
         archived: z.boolean().optional(),
       }),
-      execute: async ({ brief, title, cwd, to, archived }, ctx) => {
+      execute: async ({ brief, preset, title, cwd, to, archived }, ctx) => {
         const from = ctx.sessionId || undefined;
         if (to) {
           await call("POST", `/sessions/${q(to)}/messages`, { text: brief, from });
           return { session_id: to };
         }
+        if (!preset) throw new Error("Choose a preset for the new thread");
         // Quill's rule: review threads and threads started for a Slack request start archived.
         const archive = archived ?? (ctx.platform === "slack" || /\b(re-?)?review/.test(`${title ?? ""}\n${brief.slice(0, 400)}`.toLowerCase()));
-        const started = (await call("POST", "/sessions", { text: brief, title, cwd, yolo: true, archived: archive, from })) as { session?: string };
+        const started = (await call("POST", "/sessions", { text: brief, preset, profile: ctx.profileName, title, cwd, yolo: true, archived: archive, from })) as { session?: string };
         if (!started.session) throw new Error("Portal returned no session id");
         return { session_id: started.session };
       },

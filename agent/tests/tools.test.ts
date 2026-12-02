@@ -301,7 +301,7 @@ describe("skills, sessions, todo, cron", () => {
     const legacy = { id: "19a3c3167e8a", name: "email-watch", prompt: "watch", schedule: { kind: "interval", minutes: 15, display: "every 15m" }, enabled: true, state: "scheduled", next_run_at: null, fire_claim: { by: "python" }, last_dispatch: { kind: "on_time" } };
     writeFileSync(join(home, "cron/jobs.json"), JSON.stringify({ jobs: [legacy], updated_at: "2026-11-01T00:00:00+00:00" }));
 
-    const created = await call("cronjob_manage", { action: "create", name: "standup", prompt: "post standup", schedule: "0 17 * * 1-5", timezone: "America/Los_Angeles", deliver: "slack" });
+    const created = await call("cronjob_manage", { action: "create", name: "standup", prompt: "post standup", preset: "Daily coding", schedule: "0 17 * * 1-5", timezone: "America/Los_Angeles", deliver: "slack" });
     expect(created.created).toMatchObject({ name: "standup", schedule: "0 17 * * 1-5", enabled: true, deliver: "slack" });
     expect(new Date(created.created.next_run_at).getTime()).toBeGreaterThan(Date.now());
 
@@ -314,7 +314,7 @@ describe("skills, sessions, todo, cron", () => {
 
     expect((await call("cronjob_manage", { action: "remove", job_id: created.created.id })).removed).toBe(created.created.id);
     expect((await call("cronjob_manage", { action: "list" })).jobs.map((j: Any) => j.name)).toEqual(["email-watch"]);
-    expect((await call("cronjob_manage", { action: "create", prompt: "x", schedule: "whenever" })).error).toContain("Unrecognized schedule");
+    expect((await call("cronjob_manage", { action: "create", prompt: "x", preset: "Daily coding", schedule: "whenever" })).error).toContain("Unrecognized schedule");
   });
 
   test("cron expressions fire on the next matching local time", () => {

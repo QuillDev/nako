@@ -77,8 +77,8 @@ class FakeHub {
     return clone(this.state.sessions ?? []);
   }
 
-  async create(text: unknown, files: unknown[] = [], title: unknown = null, cwd: unknown = null, yolo = false, archived = false, sender: unknown = null) {
-    this.log.push(["create", text, [...files], title ?? null, cwd ?? null, yolo, archived, sender ?? null]);
+  async create(text: unknown, files: unknown[] = [], title: unknown = null, cwd: unknown = null, yolo = false, archived = false, sender: unknown = null, model: unknown = null) {
+    this.log.push(["create", text, [...files], title ?? null, cwd ?? null, yolo, archived, sender ?? null, model]);
     if (this.state.fail_create) throw new PyValueError(this.state.fail_create);
     this.created++;
     const session = `20261202_000000_${this.created.toString(16).padStart(6, "0")}`;

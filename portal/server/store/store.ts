@@ -4,6 +4,7 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
+import { pyCasefold } from "../transcript/py.ts";
 import { dirname } from "node:path";
 import {
   checkUtf8, isDict, pyAppend, pyContains, pyCount, pyEq, pyGet, pyItem, pyIter, pyJson, pyParse, pyLen, pyRepr, pySlice, pySplitlines,
@@ -97,7 +98,7 @@ CREATE INDEX IF NOT EXISTS idx_session_prs_pr ON session_prs(repo, number);
 
 export type Group = { id: string; name: string; color: string; goal: string; lead_session: string | null };
 export type ModelRoute = { provider: string; model: string; effort?: string; speed?: string };
-export type ModelPreset = { id: string; name: string; icon: string; pick: ModelRoute };
+export type ModelPreset = { id: string; name: string; icon: string; instructions?: string; pick: ModelRoute };
 export type ThreadLink = { label: string; url: string; kind: string };
 export type ThreadMeta = { task_state: string | null; summary: string; links: unknown };
 export type InboxRow = { id: number; chat: string; text: string; created_at: number };
@@ -150,7 +151,7 @@ function modelPreset(value: unknown): ModelPreset {
   if (!isDict(value)) throw valueError("A preset needs a name and a model");
   const name = pyStrip(text(pyGet(value, "name"), "name", MODEL_PRESET_NAME_MAX));
   const id = text(pyGet(value, "id"), "id", 64);
-  return { id, name, icon: text(pyGet(value, "icon", ""), "icon", 32, false), pick: modelRoute(pyGet(value, "pick"), true) };
+  return { id, name, icon: text(pyGet(value, "icon", ""), "icon", 32, false), pick: modelRoute(pyGet(value, "pick"), true), ...(pyContains(value, "instructions") ? { instructions: text(pyGet(value, "instructions"), "instructions", 16000, false) } : {}) };
 }
 
 const groupOf = (r: Row): Group => ({
@@ -386,28 +387,50 @@ export class Store {
   // Model presets and favorites: the owner's picks in the model picker, kept here so every
   // device sees the same ones and a cleared browser loses none of them.
 
-  modelPicks(): { presets: unknown; favorites: unknown } {
-    return { presets: this.meta("model_presets", []), favorites: this.meta("model_favorites", []) };
+  private presetKey(profile = this.meta("profile", "default")) {
+    return profile === "default" ? "model_presets" : `model_presets:${profile}`;
+  }
+
+  modelPicks(profile?: string): { presets: unknown; favorites: unknown } {
+    return { presets: this.meta(this.presetKey(profile), []), favorites: this.meta("model_favorites", []) };
   }
 
   /** Add a preset, or replace the one with its id. */
-  putModelPreset(value: unknown): { presets: unknown; favorites: unknown } {
+  putModelPreset(value: unknown, profile?: string): { presets: unknown; favorites: unknown } {
     const preset = modelPreset(value);
-    const presets = this.metaList("model_presets");
+    const presets = this.metaList(this.presetKey(profile));
     const ids = pyIter(presets).map(p => pyItem(p, "id"));
     const at = ids.findIndex(id => pyEq(id, preset.id));
     if (at >= 0) (presets as unknown[])[at] = preset;
     else if (pyCount(presets) >= MODEL_PICKS_MAX) throw valueError(`Keep it to ${MODEL_PICKS_MAX} presets`);
     else pyAppend(presets, preset);
-    this.setMeta("model_presets", presets);
-    return this.modelPicks();
+    this.setMeta(this.presetKey(profile), presets);
+    return this.modelPicks(profile);
   }
 
-  removeModelPreset(presetId: unknown): { presets: unknown; favorites: unknown } {
-    const presets = this.metaList("model_presets");
-    this.setMeta("model_presets", pyIter(presets).filter(p => !pyEq(pyItem(p, "id"), presetId)));
-    return this.modelPicks();
+  removeModelPreset(presetId: unknown, profile?: string): { presets: unknown; favorites: unknown } {
+    const presets = this.metaList(this.presetKey(profile));
+    this.setMeta(this.presetKey(profile), pyIter(presets).filter(p => !pyEq(pyItem(p, "id"), presetId)));
+    return this.modelPicks(profile);
   }
+
+  findPreset(name: unknown, profile?: string): ModelPreset {
+    if (typeof name !== "string" || !pyStrip(name)) throw valueError("Choose a preset by name");
+    const rows = pyIter(this.modelPicks(profile).presets);
+    const ids = rows.filter(p => pyItem(p, "id") === name);
+    const matches = ids.length ? ids : rows.filter(p => pyCasefold(pyItem(p, "name") as string) === pyCasefold(pyStrip(name)));
+    if (matches.length !== 1) throw valueError(`Unknown or ambiguous preset: ${name}`);
+    return modelPreset(matches[0]);
+  }
+
+  spawnPick(body: Parameters<typeof pyGet>[0]) {
+    const profile = this.meta("profile", "default") as string;
+    if (pyGet(body, "profile", profile) !== profile) throw valueError("Switch Portal to the spawning profile first");
+    const preset = this.findPreset(pyGet(body, "preset"), profile);
+    return { ...preset.pick, presetId: preset.id };
+  }
+
+  newPresetId() { return this.tokenHex(16); }
 
   /** Star a model (with or without tuning), or unstar it if it's already starred. */
   toggleModelFavorite(value: unknown): { presets: unknown; favorites: unknown } {

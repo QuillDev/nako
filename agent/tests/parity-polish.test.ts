@@ -53,6 +53,7 @@ describe("cron parity", () => {
       {
         action: "create",
         name: "ping-origin",
+        preset: "Daily coding",
         prompt: "say hi",
         schedule: "every 10m",
         deliver: "origin",
@@ -265,15 +266,15 @@ describe("messaging, groups, media uploads, effort, MCP config, migrator", () =>
     });
     const spawn = tools.find((t) => t.name === "spawn_thread")!;
     const ctx = { sessionId: "sess-lead", profileName: "default", profileHome: "/tmp", cwd: "/tmp", platform: "portal" };
-    expect(await spawn.execute({ brief: "fix the bug end to end", title: "bug" }, ctx)).toEqual({ session_id: "sess-new" });
+    expect(await spawn.execute({ brief: "fix the bug end to end", preset: "Coding", title: "bug" }, ctx)).toEqual({ session_id: "sess-new" });
     expect(await spawn.execute({ brief: "also check ci", to: "sess-new" }, ctx)).toEqual({ session_id: "sess-new" });
-    await spawn.execute({ brief: "look at this", title: "review api#1" }, ctx);
-    await spawn.execute({ brief: "look at this" }, { ...ctx, platform: "slack" });
+    await spawn.execute({ brief: "look at this", preset: "Coding", title: "review api#1" }, ctx);
+    await spawn.execute({ brief: "look at this", preset: "Coding" }, { ...ctx, platform: "slack" });
     expect(reqs).toEqual([
-      { method: "POST", path: "/sessions", body: { text: "fix the bug end to end", title: "bug", cwd: undefined, yolo: true, archived: false, from: "sess-lead" } },
+      { method: "POST", path: "/sessions", body: { text: "fix the bug end to end", preset: "Coding", profile: "default", title: "bug", cwd: undefined, yolo: true, archived: false, from: "sess-lead" } },
       { method: "POST", path: "/sessions/sess-new/messages", body: { text: "also check ci", from: "sess-lead" } },
-      { method: "POST", path: "/sessions", body: { text: "look at this", title: "review api#1", cwd: undefined, yolo: true, archived: true, from: "sess-lead" } },
-      { method: "POST", path: "/sessions", body: { text: "look at this", title: undefined, cwd: undefined, yolo: true, archived: true, from: "sess-lead" } },
+      { method: "POST", path: "/sessions", body: { text: "look at this", preset: "Coding", profile: "default", title: "review api#1", cwd: undefined, yolo: true, archived: true, from: "sess-lead" } },
+      { method: "POST", path: "/sessions", body: { text: "look at this", preset: "Coding", profile: "default", title: undefined, cwd: undefined, yolo: true, archived: true, from: "sess-lead" } },
     ]);
 
     const registry = new ToolRegistry();

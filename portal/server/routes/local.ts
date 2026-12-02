@@ -62,11 +62,27 @@ function spoken(m: Record<string, unknown>) {
 
 function sessionRoutes({ store, hub, groups }: LocalDeps): Record<string, Handler> {
   return {
+    "GET /profiles/{profile}/presets": (_request, params) => json(store.modelPicks(params.profile).presets),
+    "POST /profiles/{profile}/presets": async (request, { profile }) => {
+      const raw = await readJson(request, true);
+      const body = raw instanceof Map ? Object.fromEntries(raw) : object(raw);
+      const action = body.action;
+      let value: Record<string, unknown>;
+      if (action === "create") value = { id: store.newPresetId(), name: body.name, pick: body.pick };
+      else if (action === "edit" || action === "remove") {
+        const preset = store.findPreset(body.preset, profile);
+        if (action === "remove") return json(store.removeModelPreset(preset.id, profile).presets);
+        value = { ...preset };
+        if (Object.hasOwn(body, "pick")) value.pick = { ...preset.pick, ...Object.fromEntries(body.pick as Map<string, unknown>) };
+      } else throw new PyValueError("Choose create, edit or remove");
+      for (const key of ["name", "icon", "instructions"]) if (Object.hasOwn(body, key)) value[key] = body[key];
+      return json(store.putModelPreset(value, profile).presets);
+    },
     "POST /sessions": async (request) => {
       const { body, text } = await brief(request);
       const live = connected(hub);
       return json(await live.create(text, [], or(get(body, "title"), null) as string | null, or(get(body, "cwd"), null) as string | null,
-        pyTruthy(get(body, "yolo")), pyTruthy(get(body, "archived")), or(get(body, "from"), null)));
+        pyTruthy(get(body, "yolo")), pyTruthy(get(body, "archived")), or(get(body, "from"), null), store.spawnPick(body)));
     },
     /** Where a chat stands, for an agent following it: running or not, open questions, its last
      * few messages (?last=, default 4) and with ?tools=N the last N tool calls among them. */

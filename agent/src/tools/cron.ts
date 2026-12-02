@@ -165,6 +165,7 @@ function summary(job: CronJob) {
     last_run_at: job.last_run_at ?? null,
     last_status: job.last_status ?? null,
     deliver: job.deliver ?? null,
+    preset: job.preset ?? null,
   };
 }
 
@@ -179,8 +180,7 @@ const CronArgsSchema = z.object({
   failure_deliver: z.string().optional(),
   attach_to_session: z.boolean().optional(),
   skills: z.array(z.string()).optional(),
-  model: z.string().optional(),
-  provider: z.string().optional(),
+  preset: z.string().trim().min(1).optional(),
   script: z.string().optional(),
   monitor_script: z.string().optional(),
   no_agent: z.boolean().optional(),
@@ -209,8 +209,7 @@ function newJob(args: CronArgs, schedule: CronSchedule, created: Date, ctx: Tool
   const skills = args.skills ?? [];
   const defaults: Record<string, unknown> = {
     skill: skills[0] ?? null,
-    model: null,
-    provider: null,
+    preset: null,
     base_url: null,
     script: null,
     monitor_script: null,
@@ -256,8 +255,7 @@ const EDITABLE = [
   "failure_deliver",
   "attach_to_session",
   "skills",
-  "model",
-  "provider",
+  "preset",
   "script",
   "monitor_script",
   "no_agent",
@@ -294,13 +292,14 @@ export function createCronTools(deps: {
     defineTool({
       name: "cronjob_manage",
       description:
-        "Schedule recurring or one-off agent tasks: create, list, edit, pause, resume, remove, run. Schedules: 'every 15m' / '2h' / '1d', a 5-field cron expression (with optional timezone), or an ISO timestamp for a one-off.",
+        "Schedule recurring or one-off agent tasks: create, list, edit, pause, resume, remove, run. New agent jobs require a named preset; script-only jobs do not. Schedules: 'every 15m' / '2h' / '1d', a 5-field cron expression (with optional timezone), or an ISO timestamp for a one-off.",
       parameters: CronArgsSchema,
       execute: async (args, ctx) => {
         const file = store.read();
         if (args.action === "list") return { jobs: file.jobs.map(summary) };
 
         if (args.action === "create") {
+          if (!args.no_agent && !args.preset) return { error: "Choose a named preset for the scheduled agent" };
           if (!args.prompt && !args.script) return { error: "create needs a prompt or a script" };
           if (!args.schedule) return { error: "create needs a schedule" };
           checkTimezone(args.timezone);
@@ -316,6 +315,7 @@ export function createCronTools(deps: {
 
         switch (args.action) {
           case "edit":
+            if (args.no_agent === false && !args.preset && !job.preset) return { error: "Choose a preset to enable the agent" };
             editJob(job, args, now());
             break;
           case "pause":

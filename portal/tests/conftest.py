@@ -111,7 +111,7 @@ class Authenticator:
 
 def validate_model_options(body):
     """Validate every field before any part of a selection is written."""
-    if not isinstance(body, dict) or not body or set(body) - {"provider", "model", "effort", "speed", "reset", "confirm"}:
+    if not isinstance(body, dict) or not body or set(body) - {"provider", "model", "effort", "speed", "reset", "confirm", "presetId"}:
         raise ValueError("Invalid model settings")
     for key in ("provider", "model", "effort", "speed"):
         if key in body and not isinstance(body[key], str):

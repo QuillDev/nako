@@ -125,8 +125,8 @@ export function generateSessionId(now = new Date()): string {
   return `${stamp}_${randomBytes(4).toString("hex")}`;
 }
 
-export type TranscriptRow = Pick<MessageRow, "id" | "role" | "content" | "tool_calls" | "tool_call_id" | "tool_name" | "display_kind" | "reasoning" | "timestamp" | "sender_type" | "sender_id">;
-const transcriptFields = ["id", "role", "tool_calls", "tool_call_id", "tool_name", "display_kind", "reasoning", "timestamp", "sender_type", "sender_id"] as const;
+export type TranscriptRow = Pick<MessageRow, "id" | "role" | "content" | "tool_calls" | "tool_call_id" | "tool_name" | "display_kind" | "finish_reason" | "reasoning" | "timestamp" | "sender_type" | "sender_id">;
+const transcriptFields = ["id", "role", "tool_calls", "tool_call_id", "tool_name", "display_kind", "finish_reason", "reasoning", "timestamp", "sender_type", "sender_id"] as const;
 
 // The same whitespace as String.trim() in projectThread. Keep whitespace-only rows out
 // of the boundary/lookaround queries without retrieving their contents.

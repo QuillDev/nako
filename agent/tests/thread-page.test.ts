@@ -58,3 +58,21 @@ test("bounded raw pages reconstruct a Notifications transcript across sparse ids
     await db.close();
   }
 });
+
+test("a finished reply stays marked final when an unsolicited update follows it", async () => {
+  const db = await openDatabase(":memory:");
+  try {
+    const store = new SessionStore(db);
+    const session = await store.createSession({ source: "portal", chatId: "chat" });
+    const append = (role: string, content: string, extra = {}) => store.appendMessage({ sessionId: session.id, role, content, ...extra });
+    await append("user", "Extend the backfill");
+    await append("assistant", "Checking", { finishReason: "tool_calls", toolCalls: '[{"id":"check","name":"check","arguments":{}}]' });
+    await append("tool", "Ready", { toolCallId: "check" });
+    await append("assistant", "Extending the backfill", { finishReason: "stop" });
+    await append("assistant", "Progress update");
+    const { messages } = await readThreadPage(store, session, null, null);
+    expect(messages.filter(m => m.ended).map(m => m.text)).toEqual(["Extending the backfill", "Progress update"]);
+  } finally {
+    await db.close();
+  }
+});

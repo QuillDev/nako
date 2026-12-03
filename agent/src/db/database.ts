@@ -287,6 +287,26 @@ const SQLITE_SCHEMA_STATEMENTS = [
     PRIMARY KEY (platform, channel, message_id, voter)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_reply_votes_at ON reply_votes(voted_at)`,
+  `CREATE TABLE IF NOT EXISTS platform_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at REAL NOT NULL,
+    profile TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    message_id TEXT,
+    thread_id TEXT,
+    user_id TEXT,
+    user_name TEXT,
+    text TEXT,
+    detail TEXT,
+    reason TEXT,
+    target_id TEXT,
+    session_id TEXT,
+    raw TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_events_at ON platform_events(at)`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_events_message ON platform_events(platform, channel, message_id)`,
 ];
 
 const POSTGRES_SCHEMA_STATEMENTS = [
@@ -428,6 +448,26 @@ const POSTGRES_SCHEMA_STATEMENTS = [
     PRIMARY KEY (platform, channel, message_id, voter)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_reply_votes_at ON reply_votes(voted_at)`,
+  `CREATE TABLE IF NOT EXISTS platform_events (
+    id BIGSERIAL PRIMARY KEY,
+    at DOUBLE PRECISION NOT NULL,
+    profile TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    message_id TEXT,
+    thread_id TEXT,
+    user_id TEXT,
+    user_name TEXT,
+    text TEXT,
+    detail TEXT,
+    reason TEXT,
+    target_id TEXT,
+    session_id TEXT,
+    raw TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_events_at ON platform_events(at)`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_events_message ON platform_events(platform, channel, message_id)`,
 ];
 
 export function isPostgresUrl(target: string): boolean {

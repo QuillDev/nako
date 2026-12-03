@@ -151,4 +151,9 @@ export interface Database {
   turn_spans: TurnSpanRow;
   reply_messages: { platform: string; channel: string; message_id: string; session_id: string; row_id: number | null };
   reply_votes: ReplyVoteRow;
+  platform_events: {
+    id: Generated<number>; at: number; profile: string; platform: string; kind: string; channel: string;
+    message_id: string | null; thread_id: string | null; user_id: string | null; user_name: string | null; text: string | null;
+    detail: string | null; reason: string | null; target_id: string | null; session_id: string | null; raw: string | null;
+  };
 }

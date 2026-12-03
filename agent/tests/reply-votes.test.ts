@@ -26,6 +26,11 @@ async function runtimeAnswering(text: string) {
   return runtime;
 }
 
+/** The platform log as kind, detail and the message each row is about, oldest first. */
+const logged = async (runtime: NakoRuntime) =>
+  (await runtime.store.db.selectFrom("platform_events").select(["kind", "detail", "message_id", "target_id", "user_id"]).orderBy("id").execute())
+    .map((r) => [r.kind, r.detail, r.message_id ?? r.target_id, r.user_id]);
+
 const summary = async (runtime: NakoRuntime) => {
   const { karma, votes } = await runtime.votes.list("default");
   return { karma, votes: votes.map((v) => ({ platform: v.platform, vote: v.vote, voter: v.voter, text: v.text, linked: v.session !== null })) };
@@ -86,6 +91,37 @@ test("thumbs on the bot's Slack replies count as votes, old replies included, an
   react("reaction_removed", "USAM", "-1", "50.0");
   await until(async () => (await runtime.votes.list("default")).votes.length === 1);
   expect((await summary(runtime)).karma).toBe(1);
+
+  // Untagged chatter in a channel gets no turn but still lands in the log, with why; so do later edits and deletes.
+  event({ type: "message", user: "UHUMAN", channel: "C1", channel_type: "channel", text: "lunch anyone", ts: "2.0" });
+  await until(async () => (await logged(runtime)).length === 11);
+  event({ type: "message", subtype: "message_changed", channel: "C1", message: { ts: "2.0", user: "UHUMAN", text: "lunch anyone?" }, previous_message: { ts: "2.0", user: "UHUMAN" } });
+  event({ type: "message", subtype: "message_deleted", channel: "C1", deleted_ts: "2.0", previous_message: { ts: "2.0", user: "UHUMAN" } });
+  // A post outside a turn (cron, send_message) is logged as the bot's, and its own edit shows up once.
+  const [cron] = await slack.send("C1", "nightly replay: 0 mismatches");
+  await slack.update("C1", cron!, "nightly replay: 0 mismatches, all clear");
+  event({ type: "message", subtype: "message_changed", channel: "C1", message: { ts: cron, user: "UBOT", text: "nightly replay: 0 mismatches, all clear" }, previous_message: { ts: cron, user: "UBOT" } });
+  react("reaction_added", "USAM", "rocket", cron!);
+  await until(async () => (await logged(runtime)).length === 16);
+  // Every reaction is kept, any emoji, on anyone's message, in the order it happened.
+  expect(await logged(runtime)).toEqual([
+    ["message", null, "1.0", "UHUMAN"],
+    ["decision", "turn", "1.0", "UHUMAN"],
+    ["sent", null, "101.0", "UBOT"],
+    ["decision", "replied", "101.0", null],
+    ["reaction_added", "+1::skin-tone-3", "101.0", "UALEX"],
+    ["reaction_added", "-1", "50.0", "USAM"],
+    ["reaction_added", "+1", "60.0", "USAM"],
+    ["reaction_added", "tada", "101.0", "URILEY"],
+    ["reaction_removed", "-1", "50.0", "USAM"],
+    ["message", null, "2.0", "UHUMAN"],
+    ["decision", "ignored", "2.0", "UHUMAN"],
+    ["edited", null, "2.0", "UHUMAN"],
+    ["deleted", null, "2.0", "UHUMAN"],
+    ["sent", null, "102.0", "UBOT"],
+    ["edited", null, "102.0", "UBOT"],
+    ["reaction_added", "rocket", "102.0", "USAM"],
+  ]);
 });
 
 const reaction = (user: string, emoji: string, author?: string) =>
@@ -139,4 +175,30 @@ test("thumbs on the bot's Discord replies count as votes, and taking one off tak
   dispatch("MESSAGE_REACTION_REMOVE", reaction("RILEY", "👎🏽"));
   await until(async () => (await runtime.votes.list("default")).votes.length === 1);
   expect((await summary(runtime)).karma).toBe(1);
+
+  dispatch("MESSAGE_REACTION_ADD", reaction("SAM", "🐢", "BOT"));
+  dispatch("MESSAGE_CREATE", { id: "u2", channel_id: "G1", guild_id: "S1", content: "lunch anyone", author: { id: "SAM", username: "sam" } });
+  await until(async () => (await logged(runtime)).length === 11);
+  dispatch("MESSAGE_UPDATE", { id: "u2", channel_id: "G1", content: "lunch anyone?", author: { id: "SAM", username: "sam" } });
+  dispatch("MESSAGE_UPDATE", { id: "u2", channel_id: "G1", embeds: [] });
+  dispatch("MESSAGE_DELETE", { id: "u2", channel_id: "G1" });
+  await discord.deliver("G1", "nightly replay: 0 mismatches");
+  await until(async () => (await logged(runtime)).length === 14);
+  // The bot's own reactions stay out, an embed loading isn't an edit; everyone else's are kept, any emoji.
+  expect(await logged(runtime)).toEqual([
+    ["message", null, "u1", "OWNER"],
+    ["decision", "turn", "u1", "OWNER"],
+    ["sent", null, "m1", "BOT"],
+    ["edited", null, "m1", "BOT"],
+    ["decision", "replied", "m1", null],
+    ["reaction_added", "👍", "m1", "SAM"],
+    ["reaction_added", "👎🏽", "m1", "RILEY"],
+    ["reaction_removed", "👎🏽", "m1", "RILEY"],
+    ["reaction_added", "🐢", "m1", "SAM"],
+    ["message", null, "u2", "SAM"],
+    ["decision", "ignored", "u2", "SAM"],
+    ["edited", null, "u2", "SAM"],
+    ["deleted", null, "u2", null],
+    ["sent", null, "m2", "BOT"],
+  ]);
 });

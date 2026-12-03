@@ -8,6 +8,7 @@ import { z } from "zod";
 import type { InboundMessage, NakoRuntime, TurnSink } from "../runtime.ts";
 import { chunkText, extractMediaLines, TURN_FAILED_NOTE } from "./discord.ts";
 
+import type { PlatformEvent } from "../db/platform-log.ts";
 import { voteOf } from "../db/votes.ts";
 import { SLACK_NO_REPLY } from "./slack-silence.ts";
 
@@ -17,6 +18,8 @@ const FORM_METHODS = new Set(["files.getUploadURLExternal", "files.info"]);
 export const SLACK_LIMIT = 3900;
 /** How many earlier messages the judge reads before deciding. */
 const JUDGE_CONTEXT_MESSAGES = 20;
+/** A second copy of a message already handled; logged once, not twice. */
+const DUPLICATE = "duplicate";
 /** The runtime and agent commands; other text starting with "/" is an ordinary message. */
 const SLACK_COMMANDS = new Set(["/stop", "/compact", "/status", "/model"]);
 /** Slack eats a leading "/" as its own slash command, so "!model" stands in for "/model". */
@@ -55,6 +58,16 @@ const MessageEventSchema = z.looseObject({
 });
 
 type SlackMessage = z.infer<typeof MessageEventSchema>;
+
+/** Someone's edit or delete of a message, which Slack sends as a message event with a subtype. */
+const ChangeEventSchema = z.looseObject({
+  type: z.literal("message"),
+  subtype: z.enum(["message_changed", "message_deleted"]),
+  channel: z.string(),
+  deleted_ts: z.string().optional(),
+  message: z.looseObject({ ts: z.string(), text: z.string().default(""), user: z.string().optional(), bot_id: z.string().optional(), thread_ts: z.string().optional() }).optional(),
+  previous_message: z.looseObject({ ts: z.string(), user: z.string().optional(), bot_id: z.string().optional() }).optional(),
+});
 
 const ReactionEventSchema = z.looseObject({
   type: z.enum(["reaction_added", "reaction_removed"]),
@@ -331,15 +344,26 @@ export class SlackTransport {
       : text ? slackPosts(slackMentions(text, this.#names)) : [];
     // Text that fits one plain message rides on the files as their comment, so they post as one message.
     const comment = media.length && messages.length === 1 && !("blocks" in messages[0]!) ? messages[0]!.text : undefined;
-    if (comment !== undefined) return this.#uploadFiles(channel, media, threadTs, comment);
+    if (comment !== undefined) {
+      const shared = await this.#uploadFiles(channel, media, threadTs, comment);
+      for (const ts of shared) await this.#logSent(channel, ts, threadTs, rawText);
+      return shared;
+    }
     for (const message of messages) {
       const sent = await this.#call("chat.postMessage", {
         channel, ...message, ...(threadTs ? { thread_ts: threadTs } : {}), ...(noPreviews ? { unfurl_links: false, unfurl_media: false } : {}),
       });
       ids.push(String(sent.ts));
+      await this.#logSent(channel, String(sent.ts), threadTs, message.text);
     }
-    if (media.length) await this.#uploadFiles(channel, media, threadTs);
+    if (media.length) {
+      for (const ts of await this.#uploadFiles(channel, media, threadTs)) await this.#logSent(channel, ts, threadTs, media.map((m) => `MEDIA:${m}`).join("\n"));
+    }
     return ids;
+  }
+
+  #logSent(channel: string, ts: string, threadTs: string | null | undefined, text: string): Promise<void> {
+    return this.#log({ kind: "sent", channel, messageId: ts, threadId: threadTs, userId: this.#botUserId, text });
   }
 
   /** Rewrites the message at `ts` with new markdown, converted the same way a post is; it must fit in one message. */
@@ -350,11 +374,13 @@ export class SlackTransport {
     if (posts.length !== 1) throw new Error("That text needs more than one Slack message, so it can't replace a single message");
     // Without `blocks: []` an edit of a table message would keep the old table under the new text.
     await this.#call("chat.update", { channel, ts, blocks: [], ...posts[0] });
+    await this.#log({ kind: "edited", channel, messageId: ts, userId: this.#botUserId, text });
   }
 
   /** Deletes the bot's message at `ts`. */
   async remove(channel: string, ts: string): Promise<void> {
     await this.#call("chat.delete", { channel, ts });
+    await this.#log({ kind: "deleted", channel, messageId: ts, userId: this.#botUserId });
   }
 
   /** Saves a Slack file (by id, or its `url_private_download`) into `dir` and returns the path. */
@@ -457,11 +483,31 @@ export class SlackTransport {
     const event = z.looseObject({ event: z.unknown() }).safeParse(envelope.payload);
     const reaction = event.success ? ReactionEventSchema.safeParse(event.data.event) : null;
     if (reaction?.success) {
-      void this.#onReaction(reaction.data).catch((error: unknown) => console.error("slack: saving a vote failed", error));
+      const r = reaction.data;
+      // The bot's own :eyes: stay out; everyone else's reactions are kept, any emoji.
+      if (r.user !== this.#botUserId) void this.#log({ kind: r.type, channel: r.item.channel, targetId: r.item.ts, userId: r.user, detail: r.reaction, raw: r });
+      void this.#onReaction(r).catch((error: unknown) => console.error("slack: saving a vote failed", error));
+      return;
+    }
+    const change = event.success ? ChangeEventSchema.safeParse(event.data.event) : null;
+    if (change?.success) {
+      void this.#onChange(change.data);
       return;
     }
     const message = event.success ? MessageEventSchema.safeParse(event.data.event) : null;
     if (message?.success) void this.#onMessage(message.data);
+  }
+
+  /** Logs someone's edit or delete; the bot's own were logged when it made them. */
+  async #onChange(event: z.infer<typeof ChangeEventSchema>): Promise<void> {
+    const author = event.message ?? event.previous_message;
+    if (author && (author.user === this.#botUserId || (!!author.bot_id && author.bot_id === this.#botId))) return;
+    if (event.subtype === "message_changed") {
+      const m = event.message;
+      await this.#log({ kind: "edited", channel: event.channel, messageId: m?.ts, threadId: m?.thread_ts, userId: m?.user ?? m?.bot_id, text: m?.text, raw: event });
+    } else {
+      await this.#log({ kind: "deleted", channel: event.channel, messageId: event.deleted_ts ?? event.previous_message?.ts, userId: event.previous_message?.user, raw: event });
+    }
   }
 
   /** A 👍 or 👎 on one of the bot's messages is a vote on that reply; taking it off takes the vote back. */
@@ -507,19 +553,30 @@ export class SlackTransport {
     return `slack-reply:${this.#options.profile ?? this.runtime.profile}:${channel}:${ts}`;
   }
 
-  #newUserMessage(event: SlackMessage): boolean {
-    if (event.type !== "message" && event.type !== "app_mention") return false;
+  /** Adds a row to the platform log under this bot's profile. */
+  #log(event: Omit<PlatformEvent, "profile" | "platform">): Promise<void> {
+    return this.runtime.platformLog.record({ profile: this.#options.profile ?? this.runtime.profile, platform: "slack", ...event });
+  }
+
+  /** Logs what was decided about an incoming message. */
+  #decided(event: SlackMessage, detail: string, reason?: string | null): Promise<void> {
+    return this.#log({ kind: "decision", channel: event.channel, threadId: event.thread_ts, targetId: event.ts, userId: event.user ?? event.bot_id, detail, reason });
+  }
+
+  /** Why a message is no new message from someone else with access; null when it is one. */
+  #notNewUserMessage(event: SlackMessage): string | null {
+    if (event.type !== "message" && event.type !== "app_mention") return "not a message";
     const sender = event.user ?? event.bot_id;
-    if (!sender || sender === this.#botUserId || (event.bot_id && event.bot_id === this.#botId)) return false;
-    if (event.bot_id && !(this.#options.allowBots ?? true)) return false;
-    if (event.subtype && event.subtype !== "file_share" && event.subtype !== "thread_broadcast" && event.subtype !== "bot_message") return false;
-    if (!this.#firstTime(`${event.channel}:${event.ts}`)) return false;
+    if (!sender || sender === this.#botUserId || (event.bot_id && event.bot_id === this.#botId)) return "own message";
+    if (event.bot_id && !(this.#options.allowBots ?? true)) return "bots not allowed";
+    if (event.subtype && event.subtype !== "file_share" && event.subtype !== "thread_broadcast" && event.subtype !== "bot_message") return `subtype ${event.subtype}`;
+    if (!this.#firstTime(`${event.channel}:${event.ts}`)) return DUPLICATE;
     const allowed = this.#options.allowedUsers ?? [];
     if (!event.bot_id && allowed.length > 0 && !allowed.includes(sender)) {
       void this.#tellNoAccess(event, sender).catch((error: unknown) => console.error("slack: sending the no-access note failed", error));
-      return false;
+      return "no access";
     }
-    return true;
+    return null;
   }
 
   /**
@@ -551,22 +608,23 @@ export class SlackTransport {
     return event.channel_type === "im" || !this.#freeResponse(event) || event.text.includes(`<@${this.#botUserId}>`);
   }
 
-  /** Accept only addressed conversations, and continue the original chat under a bot reply. */
-  async #chatFor(event: SlackMessage): Promise<string | null> {
-    if (!this.#newUserMessage(event)) return null;
+  /** Accept only addressed conversations, and continue the original chat under a bot reply; otherwise why not. */
+  async #chatFor(event: SlackMessage): Promise<{ chatId: string } | { skip: string }> {
+    const skip = this.#notNewUserMessage(event);
+    if (skip) return { skip };
     const chat = slackChatId(event);
-    if (event.channel_type === "im") return chat;
-    if (this.#freeResponse(event) && !event.thread_ts) return event.channel;
+    if (event.channel_type === "im") return { chatId: chat };
+    if (this.#freeResponse(event) && !event.thread_ts) return { chatId: event.channel };
     if (event.thread_ts) {
       const original = await this.runtime.store.getKv(this.#replyKey(event.channel, event.thread_ts));
-      if (original) return original;
+      if (original) return { chatId: original };
       // Slack identifies the parent author even for replies posted before this mapping existed.
-      if (this.#botUserId && event.parent_user_id === this.#botUserId) return chat;
+      if (this.#botUserId && event.parent_user_id === this.#botUserId) return { chatId: chat };
     }
-    if (!(this.#options.requireMention ?? true) || this.#freeResponse(event) || (this.#botUserId && event.text.includes(`<@${this.#botUserId}>`))) return chat;
-    if (!event.thread_ts) return null;
+    if (!(this.#options.requireMention ?? true) || this.#freeResponse(event) || (this.#botUserId && event.text.includes(`<@${this.#botUserId}>`))) return { chatId: chat };
+    if (!event.thread_ts) return { skip: "not addressed" };
     const profile = this.#options.profile ?? this.runtime.profile;
-    return await this.runtime.findChat("slack", chat, profile) || await this.#postedIn(event) ? chat : null;
+    return await this.runtime.findChat("slack", chat, profile) || await this.#postedIn(event) ? { chatId: chat } : { skip: "not addressed" };
   }
 
   /** Whether the bot has a message in this thread, however it got there (a turn, a cron script, a send). */
@@ -609,6 +667,23 @@ export class SlackTransport {
     }
   }
 
+  /** A channel's recent top-level messages, or one thread's, straight from Slack, newest first. */
+  async history(channel: string, threadTs?: string | null, limit = 50): Promise<Array<{ ts: string; user: string | null; text: string; thread_ts: string | null }>> {
+    // conversations.replies and conversations.history reject a JSON body.
+    const [method, params] = threadTs ? ["conversations.replies", { channel, ts: threadTs }] : ["conversations.history", { channel }];
+    const res = await this.#fetch(`${this.#api}/${method}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${this.#options.botToken}` },
+      body: new URLSearchParams({ ...params, limit: String(limit) }),
+    });
+    const json = z.looseObject({ ok: z.boolean(), error: z.string().optional(), messages: z.array(z.looseObject({
+      ts: z.string(), user: z.string().optional(), bot_id: z.string().optional(), text: z.string().default(""), thread_ts: z.string().optional(),
+    })).default([]) }).parse(await res.json());
+    if (!json.ok) throw new Error(`Slack ${method} failed: ${json.error ?? res.status}`);
+    return json.messages.map((m) => ({ ts: m.ts, user: m.user ?? m.bot_id ?? null, text: m.text, thread_ts: m.thread_ts ?? null }))
+      .toSorted((x, y) => Number(y.ts) - Number(x.ts)).slice(0, limit);
+  }
+
   /** The messages before this one in its thread, or in its channel when it's top-level, oldest first, one line each. */
   async #earlier(event: SlackMessage, limit: number): Promise<string[]> {
     // conversations.replies and conversations.history reject a JSON body.
@@ -648,9 +723,11 @@ export class SlackTransport {
       });
       const verdict = await judge.call(this.runtime.facade, profile, { sessionId: session.id, channel: event.channel, recent: recent.join("\n"), message: message.text });
       console.log(`slack judge: ${verdict ? (verdict.respond ? "respond" : "skip") : "undecided, passing through"} ${event.channel}/${event.ts}${verdict?.reason ? `: ${verdict.reason}` : ""}`);
+      await this.#decided(event, verdict ? (verdict.respond ? "judge respond" : "judge skip") : "judge undecided", verdict?.reason);
       return verdict?.respond ?? true;
     } catch (error) {
       console.error("slack judge: failed, passing the message through", error);
+      await this.#decided(event, "judge failed", String(error));
       return true;
     }
   }
@@ -685,18 +762,36 @@ export class SlackTransport {
     return `[Slack: from ${sender}${name ? ` (${name})` : ""}${event.bot_id ? ", a bot" : ""}; ${where}; you are <@${this.#botUserId ?? "unknown"}>]\n`;
   }
 
+  /** Logs a message from someone else, then the chat it continues; null, with the reason logged, when it gets none. */
+  async #logged(event: SlackMessage): Promise<string | null> {
+    // A mention also arrives as `app_mention`; the `message` copy is the one logged.
+    const own = event.user === this.#botUserId || (!!event.bot_id && event.bot_id === this.#botId);
+    if (event.type === "message" && !own) {
+      await this.#log({ kind: "message", channel: event.channel, messageId: event.ts, threadId: event.thread_ts, userId: event.user ?? event.bot_id,
+        userName: event.user ? await this.#displayName(event) : event.username, text: event.text, raw: event });
+    }
+    const route = await this.#chatFor(event);
+    if ("chatId" in route) return route.chatId;
+    if (!own && route.skip !== DUPLICATE) await this.#decided(event, "ignored", route.skip);
+    return null;
+  }
+
   async #onMessage(event: SlackMessage): Promise<void> {
-    const chatId = await this.#chatFor(event);
+    const chatId = await this.#logged(event);
     if (!chatId) return;
     const said = unalias((this.#botUserId ? event.text.replaceAll(`<@${this.#botUserId}>`, "") : event.text).trim());
     const files = await this.#download(event.files);
-    if (!said && files.length === 0) return;
+    if (!said && files.length === 0) {
+      await this.#decided(event, "ignored", "empty");
+      return;
+    }
     const opening = event.thread_ts && !(await this.runtime.findChat("slack", chatId, this.#options.profile ?? this.runtime.profile));
     const displayName = await this.#displayName(event);
     const command = SLACK_COMMANDS.has(said.split(/\s+/)[0]!);
     if (command && !(event.user && !event.bot_id && (this.#options.adminUsers ?? []).includes(event.user))) {
       await this.post(event.channel, "only the owner can run commands here.", event.thread_ts ?? null)
         .catch((error: unknown) => console.error("slack: sending failed", error));
+      await this.#decided(event, "ignored", "command from someone other than the owner");
       return;
     }
     // Commands go through bare so the command handler sees them; everything else names its sender.
@@ -717,7 +812,7 @@ export class SlackTransport {
           replyThread: threadTs,
           chatType: isDm ? "dm" : chatId === event.channel ? "channel" : "thread",
         },
-        this.#sink(event.channel, threadTs, chatId, this.#addressed(event)),
+        this.#sink(event.channel, threadTs, chatId, this.#addressed(event), event.ts),
         command,
       );
     } catch (error) {
@@ -740,6 +835,7 @@ export class SlackTransport {
     const clearSeen = this.#markSeen(event);
     try {
       const { accepted, done } = await this.runtime.acceptInbound(message, sink);
+      await this.#decided(event, accepted.delivery === "started" ? "turn" : accepted.delivery === "queued" ? "joined turn" : "stopped turn");
       if (accepted.delivery === "queued") await this.#turns.get(message.chatId)?.catch(() => undefined);
       if (accepted.delivery !== "started") return;
       this.#turns.set(message.chatId, done);
@@ -764,12 +860,18 @@ export class SlackTransport {
    * its error where it was asked: the home channel gets the error, and the asker a short note when
    * the message was for the bot.
    */
-  #sink(channel: string, threadTs: string | null, chatId: string, addressed = true): TurnSink {
+  #sink(channel: string, threadTs: string | null, chatId: string, addressed = true, sourceTs: string | null = null): TurnSink {
+    const decided = (detail: string, reason: string | null, sessionId: string) =>
+      this.#log({ kind: "decision", channel, threadId: threadTs, targetId: sourceTs, sessionId, detail, reason });
     return {
       finished: async (session, result) => {
-        if (!result.text || result.text.trim() === SLACK_NO_REPLY) return;
+        if (!result.text || result.text.trim() === SLACK_NO_REPLY) {
+          await decided("no reply", null, session.id);
+          return;
+        }
         try {
           if (result.outcome === "failure") {
+            await decided("turn failed", result.text, session.id);
             const home = this.#options.homeChannel;
             if (home && home !== channel) await this.post(home, `a turn in ${chatId} failed: ${result.text}`, this.#options.homeThread ?? null);
             if (home === channel) await this.post(channel, result.text, threadTs);
@@ -777,6 +879,7 @@ export class SlackTransport {
             return;
           }
           const ids = await this.post(channel, result.text, threadTs);
+          for (const id of ids) await this.#log({ kind: "decision", channel, messageId: id, threadId: threadTs, targetId: sourceTs, sessionId: session.id, detail: "replied" });
           await this.runtime.votes.rememberSent("slack", channel, ids, session.id);
           if (!threadTs) {
             for (const id of ids) await this.runtime.store.setKv(this.#replyKey(channel, id), chatId);

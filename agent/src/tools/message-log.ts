@@ -11,7 +11,7 @@ const KINDS = ["message", "edited", "deleted", "decision", "sent", "reaction_add
 function readable(row: LogRow): Record<string, unknown> {
   const { profile: _profile, ...rest } = row;
   const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(rest)) if (value !== null) out[key] = key === "text" ? headTail(String(value), 4000).text : value;
+  for (const [key, value] of Object.entries(rest)) if (value !== null && value !== false) out[key] = key === "text" ? headTail(String(value), 4000).text : value;
   return out;
 }
 
@@ -26,6 +26,7 @@ export function createMessageLogTools(store: SessionStore, slack?: () => SlackAc
         "every message it posted (replies, cron, send_message), edits, deletes, and every reaction. Use this instead of fetching Slack history. " +
         "Filter by platform, channel, thread (a thread's ts), user, kinds, text (substring), since/until (unix seconds); newest first, page back with before=<last id>. " +
         "Pass message_id with platform and channel to get one message with its edits, decisions, replies and reactions. " +
+        "Rows marked backfilled were rebuilt from Slack history: their time is the message's own and their reactions are as they stood then, with no removals. " +
         "When the log has nothing for a Slack channel or thread (history from before logging started), it reads Slack instead and says so with source: \"slack\".",
       parameters: z.object({
         platform: z.enum(["slack", "discord"]).optional(),

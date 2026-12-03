@@ -91,6 +91,14 @@ const PROVIDER_META: Record<
     signupUrl: "https://openrouter.ai/keys",
     command: "",
   },
+  fireworks: {
+    description: "Fireworks Nexus Auto",
+    kind: "key",
+    envVar: "FIREWORKS_API_KEY",
+    envVars: ["FIREWORKS_API_KEY"],
+    signupUrl: "https://nexus.fireworks.ai/settings/api-keys",
+    command: "",
+  },
   gemini: {
     description: "Google Gemini API",
     kind: "key",

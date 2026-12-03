@@ -5,7 +5,7 @@ import { AnthropicClient, type CredentialSource } from "./anthropic.ts";
 import type { AuthLoader, Credential } from "./auth.ts";
 import { AntigravityClient, GeminiClient, listAgyModels } from "./gemini.ts";
 import { type FetchLike, isRetryableProviderError } from "./http.ts";
-import { OPENROUTER_BASE_URL, OpenAIChatClient, OpenAIResponsesClient } from "./openai.ts";
+import { FIREWORKS_BASE_URL, OPENROUTER_BASE_URL, OpenAIChatClient, OpenAIResponsesClient } from "./openai.ts";
 import type { CompletionRequest, ProviderClient, StreamEvent } from "./types.ts";
 
 export type ModelInfo = { id: string; name: string; contextWindow: number };
@@ -16,6 +16,8 @@ export type ProviderDescriptor = {
   aliases: string[];
   models: ModelInfo[];
 };
+
+export const DEFAULT_CONTEXT_WINDOW = 200_000;
 
 const m = (id: string, name: string, contextWindow: number): ModelInfo => ({ id, name, contextWindow });
 
@@ -50,6 +52,7 @@ export const PROVIDERS: ProviderDescriptor[] = [
   { id: "openai-codex", label: "ChatGPT (Codex)", aliases: ["codex"], models: CODEX_MODELS },
   { id: "openai", label: "OpenAI API", aliases: [], models: CODEX_MODELS },
   { id: "openrouter", label: "OpenRouter", aliases: [], models: [] },
+  { id: "fireworks", label: "Fireworks Nexus", aliases: ["nexus", "fireworks-nexus"], models: [m("auto", "Nexus Auto", DEFAULT_CONTEXT_WINDOW)] },
   {
     id: "gemini",
     label: "Gemini API",
@@ -58,8 +61,6 @@ export const PROVIDERS: ProviderDescriptor[] = [
   },
   { id: "antigravity", label: "Antigravity (agy)", aliases: ["antigravity-oauth", "google-antigravity", "agy-oauth"], models: [] },
 ];
-
-export const DEFAULT_CONTEXT_WINDOW = 200_000;
 
 export function canonicalProviderId(id: string): string {
   const lower = id.trim().toLowerCase();
@@ -187,6 +188,8 @@ export class ProviderRegistry {
           credentials: this.#credentials(id),
           headers: { "HTTP-Referer": "https://portal.nakode.moe", "X-Title": "Nako" },
         });
+      case "fireworks":
+        return new OpenAIChatClient({ id, ...shared, baseUrl: baseUrl ?? FIREWORKS_BASE_URL, credentials: this.#credentials(id) });
       case "gemini":
         return new GeminiClient({ id, ...shared, credentials: this.#credentials(id) });
       case "antigravity":

@@ -68,7 +68,7 @@ test("a backfill keeps chats the bot posted in from a day before its first post,
   // The live log already caught Sam's thread reply as it happened.
   await log.record({ profile: "default", platform: "slack", kind: "message", channel: "C1", messageId: ts(T + 30), threadId: ts(T), userId: "USAM", text: "and staging?" });
   const api = fakeSlack();
-  const run = () => backfillSlack({ store, profile: "default", botToken: "t", api });
+  const run = () => backfillSlack({ store, profile: "default", botToken: "t", api, pace: 0 });
 
   expect(await run()).toEqual({ conversations: 2, threads: 2, messages: 4, sent: 2, reactions: 2, skipped: 1 });
 
@@ -100,7 +100,7 @@ test("a dry run counts what it would add and writes nothing", async () => {
   const database = await openDatabase(":memory:");
   cleanups.push(() => database.close());
   const store = new SessionStore(database);
-  const counts = await backfillSlack({ store, profile: "default", botToken: "t", api: fakeSlack(), dryRun: true });
+  const counts = await backfillSlack({ store, profile: "default", botToken: "t", api: fakeSlack(), dryRun: true, pace: 0 });
   expect(counts).toEqual({ conversations: 2, threads: 2, messages: 5, sent: 2, reactions: 2, skipped: 0 });
   expect(await store.db.selectFrom("platform_events").select("id").execute()).toHaveLength(0);
 });

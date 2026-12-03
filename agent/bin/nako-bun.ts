@@ -262,6 +262,17 @@ function runRouter(rest: string[]) {
   startRouter(root, resolve(portalDir ?? join(root, "nako-portal")), Number(port ?? 8650), import.meta.path, rest);
 }
 
+// The 0.3.12 updater launches the selected release with its existing `serve`
+// argv, not the newly installed unit's argv. Keep `serve` compatible on rollback.
+function startService(argv: string[]) {
+  const managed = process.platform === "linux" && process.env.NOTIFY_SOCKET && process.env.INVOCATION_ID;
+  if (managed && !process.env.NAKO_ROUTER_URL && !argv.includes("--no-portal")) {
+    const dir = serveOptions(argv)["portal-dir"] ?? join(getRootHome(), "nako-portal");
+    if (existsSync(join(dir, "local-url")) && existsSync(join(dir, "local-token"))) return runRouter(argv);
+  }
+  return serve(argv);
+}
+
 async function serve(argv: string[]) {
   const values = serveOptions(argv);
   const root = getRootHome();
@@ -906,7 +917,7 @@ export async function main(argv: string[]): Promise<number | null> {
           console.log(await handoffCommand(getRootHome(), resolve(import.meta.dir, ".."), true));
           return 0;
         }
-        await serve(rest);
+        await startService(rest);
         return null;
       case "handoff":
         console.log(await handoffCommand(getRootHome(), resolve(import.meta.dir, ".."), true));

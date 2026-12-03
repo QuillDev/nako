@@ -295,3 +295,94 @@ test("the portal keeps streaming and accepting messages through failed and succe
   expect(portal.connections).toBe(1);
   expect((await hub.open(stream)).messages).toEqual(messages);
 }, 30_000);
+
+// The sandbox mounts an unmodified v0.3.12 checkout at /legacy; no download or host unit.
+test.skipIf(!process.env.NAKO_LEGACY_FIXTURE)("the 0.3.12 updater starts the router, rolls back a refusal and preserves a running chat", async () => {
+  const fixture = process.env.NAKO_LEGACY_FIXTURE!;
+  const { root, home, portal, release, newest } = setup(() => new TestHub());
+  const data = join(root, ".local/share/nako"), bin = join(root, "bin");
+  mkdirSync(data, { recursive: true }); mkdirSync(bin);
+  symlinkSync(join(root, "releases"), join(data, "releases"));
+  const old = release("0.3.12");
+  cpSync(join(fixture, "agent"), old, { recursive: true });
+  cpSync(join(fixture, "scripts"), join(old, "../scripts"), { recursive: true });
+  symlinkSync(join(old, ".."), join(data, "current"));
+  mkdirSync(join(root, ".nako")); symlinkSync(join(root, "portal"), join(root, ".nako/nako-portal"));
+  writeFileSync(join(root, "portal/server.json"), "{}");
+  const executable = (name: string, code: string) => writeFileSync(join(bin, name), "#!/bin/bash\nset -eu\n" + code, { mode: 0o700 });
+  executable("uv", "exit 1"); // Preflight dependency of the old installer only.
+  executable("curl", '[[ ${@: -2:1} = -o ]] && printf "version=%s\\n" "$(cat "$HOME/offer")" > "${@: -1}"');
+  // Run the real systemd-notify utility. A private receiver acknowledges its
+  // barrier; this tests the wire message, not systemd's cgroup admission policy.
+  const socket = join(root, "notify.sock");
+  const receiver = Bun.spawn(["python3", "-c", `
+import array, os, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+s.bind(sys.argv[1])
+while True:
+    msg, ancillary, _, _ = s.recvmsg(4096, 256)
+    if msg.startswith(b'MAINPID='):
+        with open(sys.argv[2], 'wb') as f: f.write(msg)
+    for level, kind, raw in ancillary:
+        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+            fds = array.array('i'); fds.frombytes(raw)
+            for fd in fds: os.close(fd)
+`, socket, join(root, "mainpid")], { stdout:"ignore", stderr:"inherit" });
+  cleanups.push(() => { receiver.kill(); });
+  await until(() => existsSync(socket));
+  executable("systemd-notify", '[[ ! -e "$HOME/refuse-mainpid" ]] || exit 1; exec /usr/bin/systemd-notify "$@"');
+  executable("systemctl", `case "$2" in
+    restart) [[ "$3" = nako-bun.service ]]; exec env NAKO_GATEWAY_LAUNCHER=1 bun "$HOME/.local/share/nako/current/agent/bin/nako-bun.ts" serve;;
+    show-environment|daemon-reload|enable|try-restart) exit 0;; *) exit 1;; esac`);
+  const env = { PATH: bin + ":" + process.env.PATH, HOME: root, NAKO_BUN_HOME: home, NOTIFY_SOCKET: socket, INVOCATION_ID: "fixture" };
+  const reserve = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const port = String(reserve.port); await reserve.stop(true);
+  const first = Bun.spawn([process.execPath, join(old, "bin/nako-bun.ts"), "serve", "--portal-dir", join(root, "portal"), "--port", port, "--no-mcp"], {env, stdout: "ignore", stderr: "inherit"});
+  cleanups.push(() => { first.kill(); });
+  await until(() => portal.link.builds.get("bun")?.version === "0.3.12");
+  const session = String(await portal.link.call("new_thread", "survivor"));
+  await portal.hub.send(session, "gate migration"); await until(() => existsSync(join(root, "migration.started")));
+  const offer = (version: string) => {
+    const agent = release(version);
+    cpSync(resolvePath(import.meta.dir, "../../scripts"), join(agent, "../scripts"), {recursive:true});
+    mkdirSync(join(agent, "../portal"), {recursive:true});
+    writeFileSync(join(root, "offer"), version);
+    return agent;
+  };
+  const update = () => Bun.spawn(["bash", join(data, "current/scripts/install.sh")], { env, stdout:"ignore", stderr:"inherit" }).exited;
+  const bad = offer("broken");
+  const path = join(bad, "src/gateway/router.ts");
+  await Bun.write(path, (await Bun.file(path).text()).replace('await slot.peer.call("restart_work");', 'throw new Error("candidate readiness refused");'));
+  expect(await update()).not.toBe(0);
+  expect(readFileSync(join(data, "current/VERSION"), "utf8").trim()).toBe("0.3.12");
+  expect(newest()).toBe(first.pid);
+  offer("refused"); writeFileSync(join(root, "refuse-mainpid"), "");
+  expect(await update()).not.toBe(0);
+  rmSync(join(root, "refuse-mainpid"));
+  expect(newest()).toBe(first.pid);
+  expect(readFileSync(join(data, "current/VERSION"), "utf8").trim()).toBe("0.3.12");
+  await until(async () => { try { return (await portal.hub.open(session)).running; } catch { return false; } });
+  offer("routed"); expect(await update()).toBe(0);
+  const main = readFileSync(join(root, "mainpid"), "utf8").trim();
+  expect(main).not.toBe(`MAINPID=${newest()}`);
+  const router = Number(main.split("=")[1]); expect(alive(router)).toBe(true);
+  cleanups.push(() => { if (alive(router)) process.kill(router, "SIGTERM"); });
+  expect(await portal.hub.send(session, "steer-kept")).toMatchObject({status:"queued"});
+  writeFileSync(join(root, "migration.release"), "");
+  await until(() => !portal.hub.running.has(session));
+  expect(JSON.stringify((await portal.hub.open(session)).messages)).toContain(`migration-done-on-${first.pid}`);
+  const connections = portal.connections, previous = newest();
+  offer("next"); expect(await update()).toBe(0);
+  expect(newest()).not.toBe(previous); expect(alive(router)).toBe(true);
+  expect(portal.connections).toBe(connections); expect(portal.link.builds.get("bun")?.version).toBe("next");
+  expect((await fetch(`http://127.0.0.1:${port}/api/health`)).status).toBe(200);
+  // On a subsequent service boot the unchanged `serve` entry starts a new
+  // router. There is no previous agent and no inherited handover socket.
+  const lastWorker = newest(); process.kill(router, "SIGTERM");
+  await until(() => !alive(lastWorker) && !alive(router));
+  const reboot = Bun.spawn([process.execPath, join(data, "current/agent/bin/nako-bun.ts"), "serve", "--portal-dir", join(root, "portal"), "--port", port, "--no-mcp"], { env, stdout:"ignore", stderr:"inherit" });
+  cleanups.push(async () => { reboot.kill(); await reboot.exited; });
+  await until(() => existsSync(join(home, "gateway-control.json")) && portal.link.builds.get("bun")?.version === "next");
+  expect(newest()).not.toBe(reboot.pid);
+  expect(JSON.stringify((await portal.hub.open(session)).messages)).toContain(`migration-done-on-${first.pid}`);
+}, 30_000);

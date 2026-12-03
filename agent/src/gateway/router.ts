@@ -1,13 +1,13 @@
 /** Stable Portal and HTTP ingress for a chain of rolling releases. Workers keep a private
  * Portal peer until they finish. No Portal request is replayed onto another worker. */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { BACKEND_ASYNC, BACKEND_SYNC, BunWebSocket, HUB_CALLS, portalTarget } from "../transports/portal-link.ts";
 import { LinkConnectionError, Peer } from "../transports/portal-peer.ts";
 import { readBuildInfo } from "../build-info.ts";
-import { lockSupervisor } from "./control.ts";
+import { callEndpoint, lockSupervisor, readEndpoint } from "./control.ts";
 
 type Worker = { peer: Peer; api: URL | null };
 
@@ -19,6 +19,9 @@ export function startRouter(root: string, portalDir: string, listenPort: number,
   const admissions = new Set<Promise<unknown>>();
   let upstream: Peer | null = null;
   let state = readBuildInfo();
+  let adopting = Boolean(process.env.NAKO_HANDOVER_FROM);
+  let stopping = false;
+  const connected = Promise.withResolvers<void>();
   const resume = () => { candidate = null; gate?.resolve(); gate = null; };
   const requireHub = () => {
     if (!upstream) throw new LinkConnectionError("Portal isn't connected");
@@ -44,7 +47,8 @@ export function startRouter(root: string, portalDir: string, listenPort: number,
     ws.addEventListener("open", () => {
       upstream = new Peer(frame => ws.send(frame), Object.fromEntries([...BACKEND_SYNC, ...BACKEND_ASYNC]
         .map(name => [name, (...args: unknown[]) => backend(name, args)])));
-      if (serving) void upstream.call("release_queued", state).catch(() => {});
+      connected.resolve();
+      if (serving && !adopting) void upstream.call("release_queued", state).catch(() => {});
     });
     ws.addEventListener("message", event => upstream?.receive(String(event.data)));
     ws.addEventListener("close", () => { upstream?.close(); upstream = null; setTimeout(dial, 1000); });
@@ -71,10 +75,24 @@ export function startRouter(root: string, portalDir: string, listenPort: number,
             slot.api = api; candidate = slot; gate = Promise.withResolvers<void>();
             await Promise.allSettled(admissions);
           },
-          router_commit: (build: typeof state) => {
+          router_commit: async (build: typeof state) => {
             if (candidate !== slot || !slot.api) throw new Error("No prepared candidate");
-            serving = slot; state = build; resume();
-            void upstream?.call("release_queued", state).catch(() => {});
+            if (adopting) {
+              // The old process has now given up the public port. Until this point
+              // it kept its own Portal link, even if the private candidate failed.
+              listen();
+              serving = slot; state = build;
+              dial();
+              await Promise.race([connected.promise.then(() => requireHub().call("release_queued", build)),
+                Bun.sleep(10_000).then(() => { throw new Error("Portal didn't acknowledge the first router"); })]);
+              const notify = spawnSync("systemd-notify", [`MAINPID=${process.pid}`], { encoding: "utf8", timeout: 5000 });
+              if (notify.status !== 0) throw new Error(`Couldn't register router: ${notify.stderr}`);
+              adopting = false;
+            } else {
+              serving = slot; state = build;
+              void upstream?.call("release_queued", state).catch(() => {});
+            }
+            resume();
           },
         }) };
         ws.data.slot = slot;
@@ -84,19 +102,42 @@ export function startRouter(root: string, portalDir: string, listenPort: number,
         const slot = ws.data.slot;
         slot?.peer.close();
         if (slot === candidate) resume();
-        if (slot === serving) serving = null;
+        if (slot === serving) {
+          serving = null;
+          // Let the manager clean the service group, rather than leave a proxy
+          // answering 503 forever after its active process disappears.
+          if (!adopting && !stopping) process.exit(1);
+        }
       },
     } });
-  const api = Bun.serve({ hostname: "127.0.0.1", port: listenPort, fetch(req) {
-    if (!serving?.api) return new Response("No release is ready", { status: 503 });
-    const to = new URL(serving.api); const path = new URL(req.url);
-    to.pathname = path.pathname; to.search = path.search;
-    return fetch(new Request(to, req), { redirect: "manual" });
-  } });
-  dial();
+  function listen() {
+    const api = Bun.serve({ hostname: "127.0.0.1", port: listenPort, fetch(req) {
+      if (!serving?.api) return new Response("No release is ready", { status: 503 });
+      const to = new URL(serving.api); const path = new URL(req.url);
+      to.pathname = path.pathname; to.search = path.search;
+      return fetch(new Request(to, req), { redirect: "manual" });
+    } });
+    console.log(`router: ${api.url.origin}`);
+  }
+  if (!adopting) { listen(); dial(); }
   const env: NodeJS.ProcessEnv = { ...process.env, NAKO_ROUTER_URL: workers.url.origin, NAKO_ROUTER_KEY: token };
   delete env.NOTIFY_SOCKET; delete env.INVOCATION_ID;
   const worker = spawn(process.execPath, [entry, "serve", ...argv], { env, stdio: "inherit" });
-  worker.on("exit", code => { if (!serving && !candidate) { unlock(); process.exit(code ?? 1); } });
-  console.log(`router: ${api.url.origin}`);
+  worker.on("error", error => { console.error("router: couldn't launch the agent", error); process.exit(1); });
+  worker.on("exit", code => { if (!stopping && (adopting || (!serving && !candidate))) { unlock(); process.exit(code ?? 1); } });
+  async function shutdown() {
+    stopping = true;
+    if (!serving) { worker.kill(); process.exit(0); }
+    const endpoint = readEndpoint(root);
+    await callEndpoint(endpoint, "stop");
+    // Keep ingress and the unit's main PID alive until the worker has closed
+    // storage, not merely until it disconnects its Portal socket.
+    const pid = Number(/gateway-(\d+)\.sock$/.exec(endpoint.socket ?? "")?.[1]);
+    if (pid > 0) for (;;) {
+      try { process.kill(pid, 0); } catch { break; }
+      await Bun.sleep(100);
+    }
+    process.exit(0);
+  }
+  process.once("SIGTERM", () => void shutdown().catch(error => { console.error(error); process.exit(1); }));
 }

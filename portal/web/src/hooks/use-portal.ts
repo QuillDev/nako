@@ -9,7 +9,6 @@ import { id as makeId } from "@/lib/id"
 import { reloadMcp } from "@/lib/mcp"
 import { reloadProviders } from "@/lib/providers"
 import { reloadVoice } from "@/lib/voice"
-import { reloadPrs } from "@/lib/prs"
 import { reloadSecrets } from "@/lib/secrets"
 import { clearMiniThreads } from "@/lib/mini-thread"
 import { cachedLive, caughtUp, isCurrentRequest, type OutboxItem, pruneOutbox, reconcileSession, removeQueued, upsertQueued } from "@/lib/portal-state"
@@ -263,7 +262,6 @@ export function usePortal() {
           void reloadMcp()
           return
         case "prs.changed":
-          void reloadPrs()
           return
         case "profile.changed":
           // Another profile's chats: the open one isn't among them any more.

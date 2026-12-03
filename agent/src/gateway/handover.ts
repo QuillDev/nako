@@ -30,6 +30,8 @@ export type HandoverOptions = {
   runtime: NakoRuntime;
   endpoint: () => Endpoint;
   publish: () => void;
+  prepare?: () => Promise<void>;
+  commit?: () => Promise<void>;
   /** Takes the lock, the API port, the cron clock, Slack, Discord and the Portal link. */
   takeIngress: (discord: DiscordSession | null) => Promise<void>;
   /**
@@ -103,8 +105,10 @@ export class Handover {
   async begin(): Promise<void> {
     const from = process.env.NAKO_HANDOVER_FROM;
     delete process.env.NAKO_HANDOVER_FROM;
+    await this.#options.prepare?.();
     if (!from) {
       await this.#options.takeIngress(null);
+      await this.#options.commit?.();
       this.#options.publish();
       return;
     }
@@ -118,6 +122,7 @@ export class Handover {
       const told = spawnSync("systemd-notify", [`MAINPID=${process.pid}`], { encoding: "utf8" });
       if (told.status !== 0) throw new Error(`systemd refused the new main process: ${told.stderr.trim()}`);
     }
+    await this.#options.commit?.();
     await callEndpoint(previous, "ready", this.state());
     this.#options.changed(this.state());
   }

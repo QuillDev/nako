@@ -19,6 +19,7 @@ import {
   validateProfileName,
 } from "../src/config/index.ts";
 import { callEndpoint, type Endpoint, handoffCommand, lockSupervisor, serveControl } from "../src/gateway/control.ts";
+import { startRouter } from "../src/gateway/router.ts";
 import { type GatewayState, Handover } from "../src/gateway/handover.ts";
 import { type CronJob as SchedulerCronJob, CronScheduler, type Deliverer } from "../src/cron/scheduler.ts";
 import { openDatabase } from "../src/db/database.ts";
@@ -196,7 +197,7 @@ function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
   const { values, env, profile, profileHome, portalDir, deliverers } = options;
   let portal: PortalLink | null = null;
   if (!values["no-portal"]) {
-    const link = new PortalLink(runtime, { portalDir, gatewayState: options.gatewayState, handoff: options.handoff });
+    const link = new PortalLink(runtime, { portalDir, localUrl: env.NAKO_ROUTER_URL, token: env.NAKO_ROUTER_KEY, gatewayState: options.gatewayState, handoff: options.handoff });
     if (link.target()) {
       portal = link;
       deliverers.portal = async (to, text) => {
@@ -238,7 +239,7 @@ function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
   return { portal, discord, slack };
 }
 
-async function serve(argv: string[]): Promise<void> {
+function serveOptions(argv: string[]) {
   const { values } = parseArgs({
     args: argv,
     options: {
@@ -252,11 +253,34 @@ async function serve(argv: string[]): Promise<void> {
       "portal-dir": { type: "string" },
     },
   });
+  return values;
+}
+
+function runRouter(rest: string[]) {
+  const { port, "portal-dir": portalDir } = serveOptions(rest);
+  const root = getRootHome();
+  startRouter(root, resolve(portalDir ?? join(root, "nako-portal")), Number(port ?? 8650), import.meta.path, rest);
+}
+
+// The 0.3.12 updater launches the selected release with its existing `serve`
+// argv, not the newly installed unit's argv. Keep `serve` compatible on rollback.
+function startService(argv: string[]) {
+  const managed = process.platform === "linux" && process.env.NOTIFY_SOCKET && process.env.INVOCATION_ID;
+  if (managed && !process.env.NAKO_ROUTER_URL && !argv.includes("--no-portal")) {
+    const dir = serveOptions(argv)["portal-dir"] ?? join(getRootHome(), "nako-portal");
+    if (existsSync(join(dir, "local-url")) && existsSync(join(dir, "local-token"))) return runRouter(argv);
+  }
+  return serve(argv);
+}
+
+async function serve(argv: string[]) {
+  const values = serveOptions(argv);
   const root = getRootHome();
   const profile = validateProfileName(values.profile ?? "default");
   const port = z.coerce.number().int().min(0).max(65535).parse(values.port ?? "8650");
   ensureProfileDirs(getProfileHome(profile, root));
   const portalDir = values["portal-dir"] ? resolve(values["portal-dir"]) : join(root, "nako-portal");
+  const routed = Boolean(process.env.NAKO_ROUTER_URL);
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(databaseTarget(root)), profile });
   const profileHome = runtime.profileHome(profile);
   const env: Record<string, string | undefined> = { ...loadProfileEnv(profileHome), ...process.env };
@@ -323,8 +347,7 @@ async function serve(argv: string[]): Promise<void> {
   let dialed = false;
   const takeIngress = async (session: DiscordSession | null) => {
     unlock = lockSupervisor(root);
-    apiApp.listen({ hostname: "127.0.0.1", port });
-    listening = true;
+    if (!routed) listen(port);
     console.log(`api: http://127.0.0.1:${apiApp.server?.port}/api (token in ${join(root, "api-token")})`);
     for (const scheduler of schedulers.values()) scheduler.start();
     if (schedulers.size) {
@@ -339,7 +362,7 @@ async function serve(argv: string[]): Promise<void> {
       discord.resume(session);
       console.log(session ? "discord: resuming the session" : "discord: connecting");
     }
-    if (portal) {
+    if (portal && !routed) {
       if (dialed) portal.relayTo(null);
       else portal.start();
       dialed = true;
@@ -348,11 +371,10 @@ async function serve(argv: string[]): Promise<void> {
   };
   const dropIngress = async (relay: NonNullable<PortalLink["relay"]>) => {
     for (const scheduler of schedulers.values()) scheduler.stop();
-    if (listening) await apiApp.stop();
-    listening = false;
+    if (listening && !routed) { await apiApp.stop(); listening = false; }
     slack?.stop();
     const session = discord?.suspend() ?? null;
-    portal?.relayTo(relay);
+    if (!routed) portal?.relayTo(relay);
     unlock?.();
     unlock = null;
     console.log("handover: the new release took over; finishing the turns still running here");
@@ -362,6 +384,14 @@ async function serve(argv: string[]): Promise<void> {
   let shutdown: (code: number) => Promise<void>;
   const handover = new Handover({
     root, directory, build, runtime, takeIngress, dropIngress,
+    prepare: routed ? async () => {
+      if (!portal) throw new Error("Router requires Portal");
+      listen(0);
+      portal.start();
+      await portal.waitConnected();
+      await portal.call("router_prepare", apiApp.server?.port);
+    } : undefined,
+    commit: routed ? async () => { await portal?.call("router_commit", handover.state()); } : undefined,
     endpoint: () => control.endpoint,
     publish: () => control.publish(),
     cronRunning: () => [...schedulers.values()].flatMap((s) => s.running()),
@@ -384,6 +414,11 @@ async function serve(argv: string[]): Promise<void> {
       cronJobs: () => [...schedulers.values()].reduce((sum, s) => sum + s.listJobs().length, 0),
     },
   });
+
+  function listen(apiPort: number) {
+    apiApp.listen({ hostname: "127.0.0.1", port: apiPort });
+    listening = true;
+  }
 
   const control = await serveControl(root, (dir) => handover.handoff(dir), {
     // Portal calls an older Nako still received; this one answers them.
@@ -874,12 +909,15 @@ export async function main(argv: string[]): Promise<number | null> {
       case "help":
         console.log(HELP);
         return 0;
+      case "router":
+        runRouter(rest);
+        return null;
       case "serve":
         if (process.env.NAKO_GATEWAY_LAUNCHER === "1") {
           console.log(await handoffCommand(getRootHome(), resolve(import.meta.dir, ".."), true));
           return 0;
         }
-        await serve(rest);
+        await startService(rest);
         return null;
       case "handoff":
         console.log(await handoffCommand(getRootHome(), resolve(import.meta.dir, ".."), true));

@@ -28,6 +28,9 @@ For a headless sandbox, set `NAKO_BUN_HOME` to a fresh private directory and run
 
 For user systemd deployments, install the units in [scripts/systemd](../scripts/systemd/) under `~/.config/systemd/user/` and point `~/.local/share/nako/current` at the release to run. Both units can read site-specific environment settings from `~/.config/nako/gateway.env`. Put custom ingress flags, including the Portal directory and API port, on `nako-bun-supervisor.service`. After changing `current`, `systemctl --user restart nako-bun.service` hands over to it; the agent unit stays up. Stopping `nako-bun-supervisor.service` stops every process of the chain the normal way: running turns pause after their tool calls and continue on the next start.
 
+On Linux with a configured Portal, the first update from 0.3.12 uses the old launcher's `serve` entry to bring up the router. The first worker checks its private API and link before takeover. The router binds the released port, connects to Portal, and waits for Portal to acknowledge the release before it registers as the service's main process. The old agent finishes its active turns. Later updates replace workers, not the router. A cold start runs the router from the selected release. Headless and non-systemd starts retain their existing entry points.
+
+
 The first update from a release that still runs gateway workers restarts the agent once, since that release can't hand over in place. Its running turns pause and continue after the restart. Later updates hand over in place. The Portal server has its own service lifecycle.
 
 ## Migration boundaries

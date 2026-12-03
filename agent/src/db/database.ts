@@ -303,7 +303,8 @@ const SQLITE_SCHEMA_STATEMENTS = [
     reason TEXT,
     target_id TEXT,
     session_id TEXT,
-    raw TEXT
+    raw TEXT,
+    backfilled INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE INDEX IF NOT EXISTS idx_platform_events_at ON platform_events(at)`,
   `CREATE INDEX IF NOT EXISTS idx_platform_events_message ON platform_events(platform, channel, message_id)`,
@@ -464,7 +465,8 @@ const POSTGRES_SCHEMA_STATEMENTS = [
     reason TEXT,
     target_id TEXT,
     session_id TEXT,
-    raw TEXT
+    raw TEXT,
+    backfilled INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE INDEX IF NOT EXISTS idx_platform_events_at ON platform_events(at)`,
   `CREATE INDEX IF NOT EXISTS idx_platform_events_message ON platform_events(platform, channel, message_id)`,
@@ -485,6 +487,7 @@ const SQLITE_MIGRATIONS: Array<{ table: string; column: string; ddl: string }> =
   { table: "messages", column: "sender_type", ddl: "ALTER TABLE messages ADD COLUMN sender_type TEXT" },
   { table: "messages", column: "sender_id", ddl: "ALTER TABLE messages ADD COLUMN sender_id TEXT" },
   { table: "turn_traces", column: "started_by", ddl: "ALTER TABLE turn_traces ADD COLUMN started_by TEXT" },
+  { table: "platform_events", column: "backfilled", ddl: "ALTER TABLE platform_events ADD COLUMN backfilled INTEGER NOT NULL DEFAULT 0" },
 ];
 
 const POSTGRES_MIGRATIONS = [
@@ -498,6 +501,7 @@ const POSTGRES_MIGRATIONS = [
   "ALTER TABLE messages ADD COLUMN IF NOT EXISTS sender_type TEXT",
   "ALTER TABLE messages ADD COLUMN IF NOT EXISTS sender_id TEXT",
   "ALTER TABLE turn_traces ADD COLUMN IF NOT EXISTS started_by TEXT",
+  "ALTER TABLE platform_events ADD COLUMN IF NOT EXISTS backfilled INTEGER NOT NULL DEFAULT 0",
 ];
 
 function sqliteDatabase(target: string, readonly: boolean) {

@@ -20,10 +20,12 @@ async function world() {
   const [tool] = createMessageLogTools(store, () => slack);
   const ctx = { sessionId: "s", profileName: "default", profileHome: "/tmp", cwd: "/tmp" };
   const read = (args: Record<string, unknown>) => tool!.execute(tool!.parameters.parse(args), ctx) as Promise<Record<string, unknown>>;
-  return { log: new PlatformLog(store), read };
+  return { log: Object.assign(new PlatformLog(store), { store }), read };
 }
 
 const base = { profile: "default", platform: "slack", channel: "C1" };
+const row = { profile: "default", platform: "slack", channel: "C1", thread_id: null, user_id: null, user_name: null, detail: null, reason: null,
+  target_id: null, session_id: null, raw: null };
 
 test("the log answers queries by channel, thread, kind and text, and one message comes back with everything about it", async () => {
   const { log, read } = await world();
@@ -49,6 +51,11 @@ test("the log answers queries by channel, thread, kind and text, and one message
   expect((reply.rows as Array<{ kind: string; detail?: string }>).map((r) => [r.kind, r.detail])).toEqual([
     ["sent", undefined], ["decision", "replied"], ["reaction_added", "turtle"],
   ]);
+
+  // A backfilled row logged later but sent earlier sorts by when it was sent.
+  await log.store.db.insertInto("platform_events").values({ ...row, at: 1, kind: "message", message_id: "0.5", text: "from before logging", backfilled: 1 }).execute();
+  const oldest = await read({ platform: "slack", channel: "C1", kinds: ["message"] });
+  expect((oldest.rows as Array<{ message_id: string; backfilled?: boolean }>).at(-1)).toMatchObject({ message_id: "0.5", backfilled: true });
 
   // Newest first, paged back from the last row's id.
   const first = await read({ limit: 2 });

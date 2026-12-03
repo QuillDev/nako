@@ -32,6 +32,7 @@ import { SkillsStore } from "../src/skills/store.ts";
 import { DiscordTransport, discordOwners, type DiscordSession } from "../src/transports/discord.ts";
 import { type BackendMethod, type HubCall, PortalLink } from "../src/transports/portal-link.ts";
 import { SlackTransport } from "../src/transports/slack.ts";
+import { backfillSlack } from "../src/backfill/slack.ts";
 import { SecretsVault } from "../src/vault/vault.ts";
 
 const HELP = `nako-bun: the Nako Bun runtime
@@ -50,6 +51,7 @@ const HELP = `nako-bun: the Nako Bun runtime
   secret list | set <name> [--note <text>] | get <name> | remove <name> | run <name> -- <command...>   [--profile <name>]
   slack post <channel>[:<thread_ts>] [--file <path>]... [--blocks <json file>] [--no-previews] < message   post markdown through the Slack connector; prints the ts
   slack edit <channel> <ts> [--blocks <json file>] < message | delete <channel> <ts> | download <file id or url> [--dir <dir>]   [--profile <name>]
+  slack backfill [--channel <id>]... [--dry-run] [--profile <name>]   rebuild the gateway log from Slack history for chats the bot posted in; safe to rerun
   profile list | create <name>
   status
   auth
@@ -695,17 +697,30 @@ async function pipedText(): Promise<string> {
   return (process.stdin.isTTY ? "" : await new Response(Bun.stdin.stream()).text()).replace(/\r?\n$/, "");
 }
 
+/** Rebuilds the gateway log from Slack history; progress goes to stderr, the totals to stdout. */
+async function slackBackfill(runtime: NakoRuntime, botToken: string, values: { profile?: string; channel?: string[]; "dry-run"?: boolean }): Promise<void> {
+  const dryRun = values["dry-run"] ?? false;
+  const counts = await backfillSlack({ store: runtime.store, profile: values.profile ?? "default", botToken, channels: values.channel, dryRun,
+    progress: (line) => console.error(line) });
+  console.log(JSON.stringify({ ok: true, dry_run: dryRun, ...counts }));
+}
+
 /** Posts, edits, deletes or downloads in Slack through the same connector the gateway uses, for scripts. */
 async function slackCommand(argv: string[]): Promise<void> {
   const [sub, ...rest] = argv;
   const { values, positionals } = parseArgs({
     args: rest,
     allowPositionals: true,
-    options: { profile: { type: "string" }, file: { type: "string", multiple: true }, blocks: { type: "string" }, dir: { type: "string" }, "no-previews": { type: "boolean" } },
+    options: { profile: { type: "string" }, file: { type: "string", multiple: true }, blocks: { type: "string" }, dir: { type: "string" }, "no-previews": { type: "boolean" },
+      channel: { type: "string", multiple: true }, "dry-run": { type: "boolean" } },
   });
   const home = getProfileHome(validateProfileName(values.profile ?? "default"), getRootHome());
   const env: Record<string, string | undefined> = { ...loadProfileEnv(home), ...process.env };
   if (!env.SLACK_BOT_TOKEN) fail("SLACK_BOT_TOKEN isn't set for this profile");
+  if (sub === "backfill") {
+    await withRuntime(values.profile, (runtime) => slackBackfill(runtime, env.SLACK_BOT_TOKEN!, values));
+    return;
+  }
   const blocks = values.blocks ? z.array(z.record(z.string(), z.unknown())).parse(JSON.parse(readFileSync(values.blocks, "utf8"))) : undefined;
   await withRuntime(values.profile, async (runtime) => {
     const slack = new SlackTransport(runtime, { botToken: env.SLACK_BOT_TOKEN!, appToken: env.SLACK_APP_TOKEN ?? "", homeChannel: env.SLACK_HOME_CHANNEL ?? null });

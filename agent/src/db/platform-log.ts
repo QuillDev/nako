@@ -56,7 +56,7 @@ export class PlatformLog {
     }
   }
 
-  /** Rows matching every filter given, newest first; `before` pages back from a row id. */
+  /** Rows matching every filter given, newest first by when they happened; `before` pages back from a row id. */
   async query(profile: string, filters: LogFilters = {}): Promise<LogRow[]> {
     let q = this.#store.db.selectFrom("platform_events").selectAll().where("profile", "=", profile);
     if (filters.platform) q = q.where("platform", "=", filters.platform);
@@ -67,8 +67,12 @@ export class PlatformLog {
     if (filters.text) q = q.where(sql<boolean>`lower(text) like ${`%${filters.text.toLowerCase()}%`}`);
     if (filters.since !== undefined) q = q.where("at", ">=", filters.since);
     if (filters.until !== undefined) q = q.where("at", "<", filters.until);
-    if (filters.before !== undefined) q = q.where("id", "<", filters.before);
-    const rows = await q.orderBy("id", "desc").limit(filters.limit ?? 50).execute();
+    if (filters.before !== undefined) {
+      // Backfilled rows arrive after newer live ones, so paging follows time, with the id breaking ties.
+      const mark = await this.#store.db.selectFrom("platform_events").select(["at", "id"]).where("id", "=", filters.before).executeTakeFirst();
+      if (mark) q = q.where((eb) => eb.or([eb("at", "<", mark.at), eb.and([eb("at", "=", mark.at), eb("id", "<", mark.id)])]));
+    }
+    const rows = await q.orderBy("at", "desc").orderBy("id", "desc").limit(filters.limit ?? 50).execute();
     return rows.map(logRow);
   }
 
@@ -77,17 +81,17 @@ export class PlatformLog {
     const rows = await this.#store.db.selectFrom("platform_events").selectAll()
       .where("profile", "=", profile).where("platform", "=", platform).where("channel", "=", channel)
       .where((eb) => eb.or([eb("message_id", "=", messageId), eb("target_id", "=", messageId)]))
-      .orderBy("id", "asc").limit(500).execute();
+      .orderBy("at", "asc").orderBy("id", "asc").limit(500).execute();
     return rows.map(logRow);
   }
 }
 
 /** A stored row without its raw event, with numbers as numbers whichever database it came from. */
-function logRow(row: Omit<Database["platform_events"], "id"> & { id: unknown }): LogRow {
+function logRow(row: Omit<Database["platform_events"], "id" | "backfilled"> & { id: unknown; backfilled: unknown }): LogRow {
   return {
     id: Number(row.id), at: Number(row.at), profile: row.profile, platform: row.platform, kind: row.kind, channel: row.channel,
     message_id: row.message_id, thread_id: row.thread_id, user_id: row.user_id, user_name: row.user_name, text: row.text,
-    detail: row.detail, reason: row.reason, target_id: row.target_id, session_id: row.session_id,
+    detail: row.detail, reason: row.reason, target_id: row.target_id, session_id: row.session_id, backfilled: Number(row.backfilled) === 1,
   };
 }
 
@@ -99,5 +103,5 @@ export type LogFilters = {
 export type LogRow = {
   id: number; at: number; profile: string; platform: string; kind: string; channel: string; message_id: string | null;
   thread_id: string | null; user_id: string | null; user_name: string | null; text: string | null; detail: string | null;
-  reason: string | null; target_id: string | null; session_id: string | null;
+  reason: string | null; target_id: string | null; session_id: string | null; backfilled: boolean;
 };

@@ -155,5 +155,7 @@ export interface Database {
     id: Generated<number>; at: number; profile: string; platform: string; kind: string; channel: string;
     message_id: string | null; thread_id: string | null; user_id: string | null; user_name: string | null; text: string | null;
     detail: string | null; reason: string | null; target_id: string | null; session_id: string | null; raw: string | null;
+    /** 1 when the row was rebuilt from platform history rather than logged as it happened. */
+    backfilled: Generated<number>;
   };
 }

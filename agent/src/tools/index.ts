@@ -10,6 +10,7 @@ import { CodeWorkerPool, createExecuteCodeTools } from "./execute_code.ts";
 import { createFileTools } from "./files.ts";
 import { createGroupTools, type PortalApiCall } from "./groups.ts";
 import { createImageGenTools } from "./image_gen.ts";
+import { createMessageLogTools } from "./message-log.ts";
 import { createMcpSignInTools, type McpSignInHost } from "./mcp-signin.ts";
 import { createMessagingTools, type SendMessageFn, type SlackActions } from "./messaging.ts";
 import { type RegisteredTool, ToolRegistry } from "./registry.ts";
@@ -30,6 +31,7 @@ const DEFERRED = new Set([
   "cronjob_manage",
   "image_generate",
   "session_search",
+  "message_log",
   "process_manage",
   "todo_list",
   "send_message",
@@ -73,7 +75,7 @@ export type BuiltinTools = {
 function optionalTools(deps: BuiltinToolDeps): RegisteredTool[] {
   const out: RegisteredTool[] = [];
   if (deps.skills) out.push(...createSkillTools(deps.skills));
-  if (deps.sessions) out.push(...createSessionTools(deps.sessions));
+  if (deps.sessions) out.push(...createSessionTools(deps.sessions), ...createMessageLogTools(deps.sessions, deps.slackActions));
   if (deps.vault) out.push(...createSecretTools({ vault: deps.vault, onSecretRequest: deps.onSecretRequest }));
   if (deps.onSendMessage) out.push(...createMessagingTools(deps.onSendMessage, deps.slackActions));
   if (deps.mcpSignIn) out.push(...createMcpSignInTools(deps.mcpSignIn));

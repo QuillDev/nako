@@ -5,6 +5,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { z } from "zod";
+import type { PlatformEvent } from "../db/platform-log.ts";
 import { voteOf } from "../db/votes.ts";
 import type { NakoRuntime, TurnSink } from "../runtime.ts";
 
@@ -80,6 +81,15 @@ const MessageCreateSchema = z.looseObject({
   mentions: z.array(z.looseObject({ id: z.string() })).default([]),
   attachments: z.array(z.looseObject({ url: z.string(), filename: z.string(), content_type: z.string().optional() })).default([]),
 });
+
+const MessageUpdateSchema = z.looseObject({
+  id: z.string(),
+  channel_id: z.string(),
+  content: z.string().optional(),
+  author: z.looseObject({ id: z.string(), username: z.string().optional() }).optional(),
+});
+
+const MessageDeleteSchema = z.looseObject({ id: z.string(), channel_id: z.string() });
 
 const ReactionSchema = z.looseObject({
   user_id: z.string(),
@@ -213,15 +223,18 @@ export class DiscordTransport {
         const sent = z.object({ id: z.string() }).parse(await this.#rest("POST", `/channels/${channelId}/messages`, body));
         ids.push(sent.id);
       }
+      await this.#log({ kind: "sent", channel: channelId, messageId: ids.at(-1), userId: this.#botId, text: attach.length ? [chunk, ...attach.map((m) => `MEDIA:${m}`)].join("\n") : chunk });
     }
     if (chunks.length === 0 && media.length > 0) {
       ids.push(await this.#uploadFiles(channelId, "", media, replyTo));
+      await this.#log({ kind: "sent", channel: channelId, messageId: ids.at(-1), userId: this.#botId, text: media.map((m) => `MEDIA:${m}`).join("\n") });
     }
     return ids;
   }
 
   async edit(channelId: string, messageId: string, text: string): Promise<void> {
     await this.#rest("PATCH", `/channels/${channelId}/messages/${messageId}`, { content: text.slice(0, DISCORD_LIMIT) });
+    await this.#log({ kind: "edited", channel: channelId, messageId, userId: this.#botId, text: text.slice(0, DISCORD_LIMIT) });
   }
 
   /** Delivers text (cron, notifications) to a channel, or the home channel. */
@@ -340,9 +353,17 @@ export class DiscordTransport {
       const message = MessageCreateSchema.safeParse(data);
       if (message.success) void this.#onMessage(message.data);
     }
+    if (type === "MESSAGE_UPDATE" || type === "MESSAGE_DELETE") void this.#onChange(type, data);
     if (type === "MESSAGE_REACTION_ADD" || type === "MESSAGE_REACTION_REMOVE") {
       const reaction = ReactionSchema.safeParse(data);
-      if (reaction.success) void this.#onReaction(type === "MESSAGE_REACTION_ADD", reaction.data).catch((error: unknown) => console.error("discord: saving a vote failed", error));
+      if (reaction.success) {
+        const r = reaction.data;
+        if (r.user_id !== this.#botId) {
+          void this.#log({ kind: type === "MESSAGE_REACTION_ADD" ? "reaction_added" : "reaction_removed", channel: r.channel_id, targetId: r.message_id,
+            userId: r.user_id, userName: r.member?.user?.username ?? null, detail: r.emoji.name ?? null, raw: r });
+        }
+        void this.#onReaction(type === "MESSAGE_REACTION_ADD", r).catch((error: unknown) => console.error("discord: saving a vote failed", error));
+      }
     }
   }
 
@@ -368,13 +389,40 @@ export class DiscordTransport {
       profile: this.#options.profile ?? this.runtime.profile, vote, text: sent });
   }
 
+  /** Logs someone's edit or delete; the bot's own edits were logged when it made them. */
+  async #onChange(type: "MESSAGE_UPDATE" | "MESSAGE_DELETE", data: unknown): Promise<void> {
+    if (type === "MESSAGE_DELETE") {
+      const deleted = MessageDeleteSchema.safeParse(data);
+      if (deleted.success) await this.#log({ kind: "deleted", channel: deleted.data.channel_id, messageId: deleted.data.id, raw: deleted.data });
+      return;
+    }
+    // An update with no content is only an embed loading.
+    const update = MessageUpdateSchema.safeParse(data);
+    if (!update.success || update.data.content === undefined || update.data.author?.id === this.#botId) return;
+    const u = update.data;
+    await this.#log({ kind: "edited", channel: u.channel_id, messageId: u.id, userId: u.author?.id, userName: u.author?.username ?? null, text: u.content, raw: u });
+  }
+
+  /** Adds a row to the platform log under this bot's profile. */
+  #log(event: Omit<PlatformEvent, "profile" | "platform">): Promise<void> {
+    return this.runtime.platformLog.record({ profile: this.#options.profile ?? this.runtime.profile, platform: "discord", ...event });
+  }
+
+  /** Logs what was decided about an incoming message. */
+  #decided(message: z.infer<typeof MessageCreateSchema>, detail: string, reason?: string | null): Promise<void> {
+    return this.#log({ kind: "decision", channel: message.channel_id, targetId: message.id, userId: message.author.id, detail, reason });
+  }
+
   async #onMessage(message: z.infer<typeof MessageCreateSchema>): Promise<void> {
-    if (message.author.bot || message.author.id === this.#botId) return;
+    if (message.author.id === this.#botId) return;
+    await this.#log({ kind: "message", channel: message.channel_id, messageId: message.id, userId: message.author.id,
+      userName: message.author.username ?? null, text: message.content, raw: message });
+    if (message.author.bot) return void await this.#decided(message, "ignored", "from a bot");
     const allowed = this.#options.allowedUsers ?? [];
-    if (allowed.length > 0 && !allowed.includes(message.author.id)) return;
+    if (allowed.length > 0 && !allowed.includes(message.author.id)) return void await this.#decided(message, "ignored", "no access");
     const inGuild = !!message.guild_id;
     const mentioned = message.mentions.some((m) => m.id === this.#botId);
-    if (inGuild && (this.#options.requireMention ?? true) && !mentioned) return;
+    if (inGuild && (this.#options.requireMention ?? true) && !mentioned) return void await this.#decided(message, "ignored", "not addressed");
     const text = message.content.replaceAll(`<@${this.#botId}>`, "").replaceAll(`<@!${this.#botId}>`, "").trim();
     const files = await Promise.all(
       message.attachments.map(async (a) => ({
@@ -383,7 +431,8 @@ export class DiscordTransport {
         data: new Uint8Array(await (await this.#fetch(a.url)).arrayBuffer()),
       })),
     );
-    if (!text && files.length === 0) return;
+    if (!text && files.length === 0) return void await this.#decided(message, "ignored", "empty");
+    await this.#decided(message, "turn");
     const guest = discordGuest(message.author.id, this.#options.ownerUsers ?? []);
     try {
       await this.runtime.handleInbound(
@@ -398,7 +447,7 @@ export class DiscordTransport {
           displayName: message.author.username ?? null,
           chatType: inGuild ? "channel" : "dm",
         },
-        this.#sink(message.channel_id, message.id, !guest, !inGuild),
+        this.#sink(message.channel_id, message.id, !guest, !inGuild, message.id),
       );
     } catch (error) {
       console.error("discord: handling a message failed", error);
@@ -424,7 +473,7 @@ export class DiscordTransport {
    * reply never uploads local files. In a server, a failed turn's error goes to the home channel and
    * the asker gets a short note instead.
    */
-  #sink(channelId: string, replyTo?: string, uploads = true, direct = true): TurnSink {
+  #sink(channelId: string, replyTo?: string, uploads = true, direct = true, sourceId: string | null = null): TurnSink {
     let messageId: string | null = null;
     let lastEdit = 0;
     let pending: Promise<unknown> = Promise.resolve();
@@ -446,6 +495,9 @@ export class DiscordTransport {
       finished: (session, result) =>
         void queue(async () => {
           if (!result.text) return;
+          if (result.outcome === "failure") {
+            await this.#log({ kind: "decision", channel: channelId, targetId: sourceId, sessionId: session.id, detail: "turn failed", reason: result.text });
+          }
           if (result.outcome === "failure" && !direct) {
             const home = this.#options.homeChannel;
             if (home && home !== channelId) await this.send(home, `a turn in ${channelId} failed: ${result.text}`);
@@ -467,6 +519,7 @@ export class DiscordTransport {
             }
             if (media.length > 0) ids.push(await this.#uploadFiles(channelId, "", media));
           }
+          for (const id of ids) await this.#log({ kind: "decision", channel: channelId, messageId: id, targetId: sourceId, sessionId: session.id, detail: "replied" });
           await this.runtime.votes.rememberSent("discord", channelId, ids, session.id);
         }),
     };

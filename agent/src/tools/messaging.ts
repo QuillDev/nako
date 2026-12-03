@@ -18,6 +18,7 @@ export type SlackActions = {
   update(channel: string, ts: string, text: string, blocks?: Array<Record<string, unknown>>): Promise<void>;
   remove(channel: string, ts: string): Promise<void>;
   downloadFile(file: string, dir: string): Promise<string>;
+  history(channel: string, threadTs?: string | null, limit?: number): Promise<Array<{ ts: string; user: string | null; text: string; thread_ts: string | null }>>;
 };
 
 const Blocks = z.array(z.record(z.string(), z.unknown())).optional()

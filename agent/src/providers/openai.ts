@@ -9,6 +9,7 @@ import type { ChatMessage, CompletionRequest, ContentPart, ProviderClient, Strea
 
 export const OPENAI_BASE_URL = "https://api.openai.com/v1";
 export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+export const FIREWORKS_BASE_URL = "https://api.fireworks.ai/inference/v1";
 export const CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex";
 
 export type OpenAIClientOptions = {

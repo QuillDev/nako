@@ -38,7 +38,7 @@ export function loadMiniThread(sessionId: string): Promise<void> {
   if (running) return running
   const task = (async () => {
     try {
-      const opened = await api<OpenSession>(sessionPath(sessionId))
+      const opened = await api<OpenSession>(sessionPath(sessionId, "?paging=row"))
       cache.set(sessionId, {
         messages: opened.messages ?? [],
         running: Boolean(opened.running),

@@ -191,6 +191,7 @@ const SQLITE_SCHEMA_STATEMENTS = [
     observed INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)`,
+  `CREATE INDEX IF NOT EXISTS idx_messages_session_time ON messages(session_id, timestamp)`,
   `CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(content, content='messages', content_rowid='id')`,
   `CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
     INSERT INTO messages_fts(rowid, content) VALUES (new.id, COALESCE(new.content, ''));
@@ -341,6 +342,7 @@ const POSTGRES_SCHEMA_STATEMENTS = [
     observed INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)`,
+  `CREATE INDEX IF NOT EXISTS idx_messages_session_time ON messages(session_id, timestamp)`,
   `CREATE INDEX IF NOT EXISTS idx_messages_fts ON messages USING GIN (to_tsvector('english', COALESCE(content, '')))`,
   `CREATE TABLE IF NOT EXISTS session_model_usage (
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,

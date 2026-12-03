@@ -262,7 +262,7 @@ function ReadOnlyChat({ portal, source, find }: { portal: Portal; source: string
       <Conversation className="min-h-0 flex-1" initial="instant" key={`${c.session}:${loading}`}>
         <ConversationContent className="mx-auto w-full max-w-3xl gap-6" scrollClassName="overflow-y-auto">
           {loading && <TurnSkeletons count={3} />}
-          {!loading && <OlderTurns loadOlder={portal.loadOlder} start={c.start} />}
+          {!loading && <OlderTurns loadOlder={portal.loadOlder} start={c.cursor ?? c.start} />}
           {!loading && <KeepBottom dock={0} />}
           {!loading && <Transcript live={null} messages={c.messages} notes={NO_NOTES} quiet={false} running={false} session={c.session} />}
           {portal.error && <p className="text-destructive text-sm">{portal.error}</p>}
@@ -314,7 +314,13 @@ function PortalChat({ portal, find }: { portal: Portal; find?: ReactNode }) {
   )
   const session = c?.session
   const start = c?.start ?? 0
-  const notes = useMemo(() => portal.notes.filter(n => n.session === session && n.at >= start).map(n => ({ ...n, at: n.at - start })), [portal.notes, session, start])
+  const notes = useMemo(() => portal.notes.flatMap(n => {
+    if (n.session !== session) return []
+    if (n.afterRow === undefined) return n.at >= start ? [{ ...n, at: n.at - start }] : []
+    if (!n.afterRow) return c?.cursor ? [] : [n]
+    const i = c?.messages.findIndex(m => m.role !== "tool" && m.row_id === n.afterRow) ?? -1
+    return i < 0 ? [] : [{ ...n, at: i + 1 + n.at }]
+  }), [portal.notes, session, start, c])
   const sessionOutbox = useMemo(() => (session ? portal.outbox.filter(item => item.session === session) : []), [portal.outbox, session])
   const shownMessages = useMemo(() => (c ? mergeHistoryWithSent(c.messages, sessionOutbox) : []), [c, sessionOutbox])
   const pending = useMemo(() => pendingMessages(c?.queued, sessionOutbox), [c?.queued, sessionOutbox])
@@ -365,7 +371,7 @@ function PortalChat({ portal, find }: { portal: Portal; find?: ReactNode }) {
         {/* Scrollable from the first layout (StickToBottom only sets overflow later), so OlderTurns can pin the bottom before paint. */}
         <ConversationContent className="mx-auto w-full max-w-3xl gap-6" scrollClassName="overflow-y-auto">
           {loading && <TurnSkeletons count={3} />}
-          {!loading && <OlderTurns loadOlder={portal.loadOlder} start={c.start} />}
+          {!loading && <OlderTurns loadOlder={portal.loadOlder} start={c.cursor ?? c.start} />}
           {!loading && <KeepBottom dock={dock} />}
           {!loading && <Transcript
               live={portal.live}

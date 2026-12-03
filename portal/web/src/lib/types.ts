@@ -42,7 +42,7 @@ export type Command = { name: string; description: string; skill: boolean }
 
 // What a command printed, shown in the chat where it ran. Only this browser keeps it, like Desktop.
 // `at` is the transcript index it follows.
-export type CommandNote = { session: string; at: number; text: string; key: string }
+export type CommandNote = { session: string; afterRow?: number; at: number; text: string; key: string }
 
 // A background process a chat's turn started (terminal background=true), from Hermes's process registry.
 export type BackgroundProcess = {
@@ -108,6 +108,7 @@ export type OpenSession = {
   messages: HistoryMessage[]
   // Where messages[0] sits in the whole transcript; above 0, older pages are left to load.
   start: number
+  cursor?: number
   running: boolean
   status?: Status | null
   requests: PortalRequest[]

@@ -10,7 +10,7 @@ import { ClaudeCliClient } from "../src/providers/claude-cli.ts";
 import { AuthLoader } from "../src/providers/auth.ts";
 import { PromptByteLimitError } from "../src/providers/http.ts";
 import { AntigravityClient } from "../src/providers/gemini.ts";
-import { OpenAIChatClient } from "../src/providers/openai.ts";
+import { OpenAIChatClient, OpenAIResponsesClient } from "../src/providers/openai.ts";
 import { ProviderRegistry } from "../src/providers/registry.ts";
 import type { ChatMessage, StreamEvent, ToolSchemaSpec } from "../src/providers/types.ts";
 
@@ -446,6 +446,39 @@ describe("OpenAI-protocol streaming", () => {
     expect(saved.providers["openai-codex"].tokens).toEqual({ access_token: newToken, refresh_token: "rt-2" });
     expect(saved.providers["openai-codex"].auth_mode).toBe("chatgpt");
     expect(saved.credential_pool["openai-codex"][0]).toMatchObject({ access_token: newToken, refresh_token: "rt-2" });
+  });
+  test("sends an image tool result to the model on both OpenAI wire protocols", async () => {
+    const image = { type: "image" as const, mimeType: "image/png", base64: "aW1hZ2U=" };
+    const history: ChatMessage[] = [
+      { role: "user", content: "what color?" },
+      { role: "assistant", content: "", toolCalls: [{ id: "call_1", name: "vision_analyze", arguments: {} }] },
+      { role: "tool", toolCallId: "call_1", toolName: "vision_analyze", content: [{ type: "text", text: "source: red.png" }, image] },
+    ];
+    const credentials = { get: () => Promise.resolve({ kind: "api-key" as const, apiKey: "k", source: "t" }) };
+
+    const chat = mockServer(() => streamResponse(sse([{ data: { choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] } }])));
+    const chatClient = new OpenAIChatClient({ id: "fireworks", baseUrl: chat.url, credentials });
+    await collect(chatClient.stream({ model: "auto", messages: history }));
+    expect(JSON.parse(chat.requests[0]!.body).messages[2]).toEqual({
+      role: "tool",
+      tool_call_id: "call_1",
+      content: [
+        { type: "text", text: "source: red.png" },
+        { type: "image_url", image_url: { url: `data:image/png;base64,${image.base64}` } },
+      ],
+    });
+
+    const api = mockServer(() => streamResponse(sse([{ event: "response.completed", data: { type: "response.completed", response: { status: "completed", output: [] } } }])));
+    const responsesClient = new OpenAIResponsesClient({ baseUrl: api.url, credentials });
+    await collect(responsesClient.stream({ model: "gpt-6-luna", messages: history }));
+    expect(JSON.parse(api.requests[0]!.body).input[2]).toEqual({
+      type: "function_call_output",
+      call_id: "call_1",
+      output: [
+        { type: "input_text", text: "source: red.png" },
+        { type: "input_image", image_url: `data:image/png;base64,${image.base64}` },
+      ],
+    });
   });
 });
 

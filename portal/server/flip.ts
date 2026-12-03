@@ -7,6 +7,12 @@
  * front-main.ts turns this on only when its route table marks the loopback `/gateway` native
  * (`parity/flip.ts` writes such a table), so the default table changes nothing.
  */
+import { loadProfileConfig } from "../../agent/src/config/index.ts";
+import { isPostgresUrl, readOnlyDatabase, type AppDatabase } from "../../agent/src/db/database.ts";
+import { SessionStore } from "../../agent/src/db/sessions.ts";
+import { readThreadPage, readThreadStatus } from "../../agent/src/transports/thread-page.ts";
+import type { SessionRow } from "../../agent/src/db/schemas.ts";
+import { LinkConnectionError } from "../../agent/src/transports/portal-peer.ts";
 import type { Server } from "bun";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -43,8 +49,9 @@ export type FlipOptions = {
 };
 
 /** Python's `Portal.gateway_changed` and `_reset_backend_readers`. */
-function gatewayChanged(hub: Hub, store: Store, inspector: GroupInspector, prs: PRService | null, ops: MachineOps) {
+function gatewayChanged(hub: Hub, store: Store, inspector: GroupInspector, prs: PRService | null, ops: MachineOps, shown: ShownFiles) {
   return async (connected: boolean) => {
+    shown.clear();
     inspector.reset();
     prs?.invalidateHome();
     // The machine panel rereads the agent's version when one dials in (`ops.gateway_changed`).
@@ -93,8 +100,29 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
   link.serve(hub);
   const activeHome = () => link.activeHome ?? home;
   const offline = new Offline(activeHome);
+  // The Bun gateway stores its profiles together in state.db. Use the same projection
+  // with a read-only connection, and keep the offline reader's portal-only restriction.
+  async function offlineRead(session: string, read: (db: SessionStore, row: SessionRow) => Promise<unknown>) {
+    let db: AppDatabase | undefined;
+    try {
+      const root = activeHome();
+      const path = loadProfileConfig(root).database?.url ?? join(root, "state.db");
+      if (isPostgresUrl(path)) throw new LinkConnectionError("Offline paging requires a local SQLite store");
+      db = readOnlyDatabase(path);
+      const sessions = new SessionStore(db);
+      const row = await sessions.getSession(session);
+      if (!row || row.source !== "portal" || (row.profile_name ?? "default") !== store.meta("profile", "default")) return null;
+      return await read(sessions, row);
+    } catch (error) {
+      if (error instanceof LinkConnectionError) throw error;
+      throw new LinkConnectionError("Paged offline history is unavailable for this store");
+    } finally {
+      await db?.close();
+    }
+  }
   link.offline = {
-    thread: (session) => offline.thread(session),
+    thread_page: (session, before, since) => offlineRead(String(session), (db, row) => readThreadPage(db, row, before === null ? null : Number(before), since === null ? null : Number(since))),
+    thread_status: (session, last, tools) => offlineRead(String(session), (db, row) => readThreadStatus(db, row, Number(last), Number(tools))),
     chat_of: (session) => offline.chatOf(session),
     title_of: (session) => offline.titleOf(session),
     search_sessions: (text) => offline.searchSessions(text),
@@ -125,7 +153,7 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
   const panel = restartPanel(store, api, ops);
   // The restart watchdog runs for the server's life (Python's cleanup_ctx).
   panel.lifecycle();
-  link.onChange = gatewayChanged(hub, store, inspector, prs, ops);
+  link.onChange = gatewayChanged(hub, store, inspector, prs, ops, shown);
 
   /** The calls the pass-through routes make, now over the link instead of the tap. */
   const agent = {

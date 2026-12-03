@@ -156,7 +156,6 @@ function ThreadListRow({
       <button
         className="flex min-w-0 flex-1 cursor-pointer items-start gap-2.5 text-left"
         onClick={() => onOpenMini(thread)}
-        onPointerEnter={() => prefetch(thread.id)}
         type="button"
       >
         <span

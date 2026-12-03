@@ -6,13 +6,14 @@
  * the hub what happens in portal threads. Frames are JSON: a call is `{id, call, args}`, its
  * answer `{id, result}` or `{id, error, type}` where `type` is "value", "connection" or "other".
  */
-import { storedToolCalls } from "../db/tool-calls.ts";
+import { lastThreadReply, projectThread, readThreadPage, readThreadStatus } from "./thread-page.ts";
+export { projectThread } from "./thread-page.ts";
 import { randomUUID } from "node:crypto";
 import { readBuildInfo } from "../build-info.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
-import type { MessageRow, SessionRow } from "../db/schemas.ts";
+import type { SessionRow } from "../db/schemas.ts";
 import type { MessageSender } from "../db/sessions.ts";
 import type { GatewayState } from "../gateway/handover.ts";
 import type { InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
@@ -24,14 +25,12 @@ export { CALL_TIMEOUT_MS, LinkConnectionError, Peer, ValueError } from "./portal
 export const HOME_CHANNEL = "inbox";
 export const NEW_THREAD = "new";
 export const CHANNELS: Record<string, string> = { inbox: "Notifications" };
-const RESULT_CHARS = 2000;
-const CONTEXT_CHARS = 80;
 
 /** Turns sent per page of timings. */
 const TIMINGS_PAGE = 50;
 
 export const BACKEND_SYNC = [
-  "agent_errors", "turn_timings", "turn_timeline", "search_sessions", "sessions", "archived_sessions", "thread", "thread_page", "chat_of", "title_of",
+  "agent_errors", "turn_timings", "turn_timeline", "search_sessions", "sessions", "archived_sessions", "thread", "thread_page", "thread_status", "last_reply", "chat_of", "title_of",
   "session_of", "set_title", "set_archived", "is_archived", "set_pinned", "set_yolo", "commands", "processes",
   "process_log", "sign_off", "sign_off_models", "sign_off_model", "set_sign_off_model", "profiles", "use_profile",
   "models", "model", "usage", "use_reset", "secrets", "secret", "set_secret", "remove_secret", "providers",
@@ -100,138 +99,6 @@ export function portalTarget(portalDir: string, home: string, booted: { version:
   url.searchParams.set("hermes_version", options.version ?? booted.version);
   url.searchParams.set("hermes_build", options.build ?? booted.build);
   return { url: url.toString(), token };
-}
-
-function toolContext(args: Record<string, unknown>): string {
-  for (const key of ["command", "path", "url", "query", "pattern", "name", "code"]) {
-    const value = args[key];
-    if (typeof value === "string" && value.trim()) return value.trim().split("\n")[0]!.slice(0, CONTEXT_CHARS);
-  }
-  const first = Object.values(args).find((v): v is string => typeof v === "string" && v.trim() !== "");
-  return (first ?? "").trim().split("\n")[0]!.slice(0, CONTEXT_CHARS);
-}
-
-type CallInfo = { name: string | null; args: Record<string, unknown> };
-
-function collectCalls(toolCalls: string, calls: Map<string, CallInfo>): void {
-  for (const call of storedToolCalls(toolCalls)) {
-    calls.set(call.id, { name: call.name || null, args: call.arguments });
-  }
-}
-
-function toolMessage(row: MessageRow, call: CallInfo | undefined, results: boolean): Record<string, unknown> {
-  const args = call?.args ?? {};
-  return {
-    role: "tool",
-    name: call?.name ?? row.tool_name ?? "tool",
-    context: toolContext(args),
-    timestamp: row.timestamp,
-    ...(row.tool_call_id ? { tool_call_id: row.tool_call_id } : {}),
-    ...(results ? { result: (row.content ?? "").slice(0, RESULT_CHARS) } : {}),
-  };
-}
-
-/** A transcript in the portal's display shape: prompts, replies, and tool calls with results.
- * `calls`: the tool calls made before these rows. `results`: keep the start of each tool's result. */
-export function projectThread(rows: readonly MessageRow[], calls = new Map<string, CallInfo>(), results = true): Record<string, unknown>[] {
-  const messages: Record<string, unknown>[] = [];
-  for (const row of rows) {
-    if (row.role === "assistant" && row.tool_calls) collectCalls(row.tool_calls, calls);
-    let message: Record<string, unknown> | null = null;
-    if (row.role === "tool") {
-      message = toolMessage(row, row.tool_call_id ? calls.get(row.tool_call_id) : undefined, results);
-    } else if ((row.role === "user" || row.role === "assistant") && row.content?.trim()) {
-      message = {
-        role: row.role,
-        text: row.content,
-        row_id: row.id,
-        timestamp: row.timestamp,
-        ...(row.display_kind ? { display_kind: row.display_kind } : {}),
-        ...(row.role === "user" && row.sender_type ? { origin: { type: row.sender_type, id: row.sender_id ?? null } } : {}),
-        ...(row.reasoning ? { reasoning: row.reasoning } : {}),
-      };
-    }
-    if (message) {
-      if (!results) message.storedId = row.id;
-      messages.push(message);
-    }
-  }
-  return messages;
-}
-
-/** The calls made before `rows` that their tool results answer, found by reading back through the
- * chat's earlier tool-calling replies. */
-async function earlierCalls(store: NakoRuntime["store"], sessionId: string, rows: readonly MessageRow[]): Promise<Map<string, CallInfo>> {
-  const made = new Set<string>(), wanted = new Set<string>();
-  for (const row of rows) {
-    if (row.role === "tool" && row.tool_call_id && !made.has(row.tool_call_id)) wanted.add(row.tool_call_id);
-    if (row.role === "assistant" && row.tool_calls) for (const call of storedToolCalls(row.tool_calls)) made.add(call.id);
-  }
-  const calls = new Map<string, CallInfo>();
-  const batch = 200;
-  for (let before: number | undefined = rows.at(0)?.id; wanted.size && before !== undefined;) {
-    const found = await store.getToolCallRows(sessionId, before, batch);
-    for (const row of found) {
-      // Newest first, and within a row its last call by an id, as collectCalls keeps it.
-      for (const call of storedToolCalls(row.tool_calls).toReversed()) {
-        if (wanted.delete(call.id)) calls.set(call.id, { name: call.name || null, args: call.arguments });
-      }
-    }
-    before = found.length === batch ? found.at(-1)!.id : undefined;
-  }
-  return calls;
-}
-
-async function followingRows(store: NakoRuntime["store"], sessionId: string, boundary: number | null, refresh: boolean) {
-  const rows: MessageRow[] = [];
-  if (boundary !== null) {
-    let next = boundary;
-    for (;;) {
-      const batch = await store.getMessageWindow(sessionId, { before: null, after: next, limit: refresh ? 512 : 32 });
-      rows.push(...batch.rows);
-      if (!batch.more || (!refresh && batch.rows.some(r => r.role === "user" && r.content?.trim()))) break;
-      next = batch.rows.at(-1)!.id + 1;
-    }
-  }
-  return rows;
-}
-
-/** Read until the page has a preceding ordinary prompt. That prompt resets quiet replies, posts
- * and restatement matching, so no earlier row can change the page. For older pages the next
- * prompt also settles turn endings to the right, even when the cursor names a now-hidden row. */
-async function readThreadPage(store: NakoRuntime["store"], session: SessionRow, before: number | null, since: number | null) {
-  const { RESTATED, asNotification, forApp, fromThread, isShown, openedMessages, page: transcriptPage, withoutSteerOrigin } = await import("../../../portal/server/transcript/transcript.ts");
-  const boundary = since ?? before;
-  let rows = await followingRows(store, session.id, boundary, since !== null);
-  let end = boundary, limit = 128;
-  for (;;) {
-    const batch = await store.getMessageWindow(session.id, { before: end, after: null, limit });
-    rows = batch.rows.concat(rows);
-    const projected = projectThread(rows, new Map(), false);
-    const shown = openedMessages(projected, { posts: session.source === "portal" && session.chat_id === HOME_CHANNEL }) as Record<string, unknown>[];
-    const eligible = shown.filter(m => since !== null ? Number(m.storedId) >= since : before === null || Number(m.storedId) < before);
-    const [from, selected] = since !== null ? [0, eligible] : transcriptPage(eligible);
-    const first = selected[0] as Record<string, unknown> | undefined;
-    const firstId = first ? Number(first.storedId) : boundary;
-    const reset = firstId !== null && projected.some(m => {
-      if (Number(m.storedId) >= firstId || m.role !== "user" || !isShown(m)) return false;
-      const user = asNotification(fromThread(withoutSteerOrigin(m))) as Record<string, unknown>;
-      return user.role === "user" && !RESTATED.test(String(user.text));
-    });
-    if (!batch.more || (reset && (since !== null || from > 0))) {
-      const older = firstId !== null && shown.some(m => Number(m.storedId) < firstId);
-      // Resolve calls outside the retained window only when a tool on the page needs one.
-      const calls = selected.some(m => (m as Record<string, unknown>).role === "tool") ? await earlierCalls(store, session.id, rows) : new Map<string, CallInfo>();
-      if (calls.size) {
-        const tools = projectThread(rows, calls, false);
-        const byId = new Map(projected.map((m, i) => [m.storedId, tools[i]!]));
-        for (const m of selected as Record<string, unknown>[]) if (m.role === "tool") Object.assign(m, byId.get(m.storedId));
-      }
-      return { cursor: older ? firstId : 0, messages: selected.map(forApp) };
-    }
-    end = rows[0]!.id;
-    limit = Math.min(limit * 2, 2048);
-  }
 }
 
 /** Turns a link error into a refusal the portal shows as-is. */
@@ -613,8 +480,15 @@ export class PortalLink {
       thread_page: async (session: string, before: number | null, since: number | null) => {
         const row = await this.#portalSession(String(session));
         if (!row || row.source === "tool") return null;
-        const paged = await readThreadPage(store, row, before, since);
-        return { title: row.title ?? "", source: row.source, ...paged, last_active: await store.lastShownTimestamp(row.id) };
+        return readThreadPage(store, row, before, since);
+      },
+      thread_status: async (session: string, last: number, tools: number) => {
+        const row = await this.#portalSession(session);
+        return row && row.source !== "tool" ? readThreadStatus(store, row, Math.min(50, Math.max(1, last)), Math.min(50, Math.max(0, tools))) : null;
+      },
+      last_reply: async (session: string) => {
+        const row = await this.#portalSession(session);
+        return row && row.source !== "tool" ? lastThreadReply(store, row.id) : "";
       },
       chat_of: async (session: string) => {
         const row = await this.#portalSession(String(session));

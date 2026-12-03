@@ -1,9 +1,4 @@
-/** Exact parity with server.py's chat routes: every scenario in sessions_cases.ts runs through the real
- * Python portal (sessions_driver.py) and through routes/sessions.ts over hub/hub.ts, with the same
- * scripted backend; answers, backend calls and stored read marks must be the same text.
- * Needs the portal's Python (`bash scripts/setup.sh`); NAKO_PARITY_PYTHON picks another one.
- * From portal/server: PARITY_RECORD=1 bun test routes/parity/sessions.test.ts
- * PARITY_NO_PYTHON=1 uses the recorded answers without starting Python. */
+/** The original list, read marks, errors and chat state, with row-id windows in place of Python offsets. */
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,6 +9,7 @@ import { pyJson, pyParse } from "../../store/python.ts";
 import { Store } from "../../store/store.ts";
 import { ShownFiles, sessionsRoutes } from "../sessions.ts";
 import { scenarios, type Scenario } from "./sessions_cases.ts";
+import { forApp, openedMessages, page } from "../../transcript/transcript.ts";
 import { recorded } from "./recorded.ts";
 
 const ORIGIN = "https://portal.example.test";
@@ -23,11 +19,20 @@ function backend(world: Scenario["world"], calls: unknown[]) {
   const answers: Record<string, (...args: unknown[]) => unknown> = {
     sessions: () => copy(world?.sessions ?? []) ?? [],
     archived_sessions: () => copy(world?.archived_sessions ?? []) ?? [],
-    thread: (session) => copy(world?.threads?.[session as string]),
+    thread_page: (session, before, since) => {
+      const thread = world?.threads?.[String(session)];
+      if (!thread) return null;
+      const raw = thread.messages as Record<string, unknown>[];
+      const shown = openedMessages(raw, { posts: world?.chats?.[String(session)] === "inbox" }) as Record<string, unknown>[];
+      const eligible = shown.filter((m, i) => since ? Number(m.row_id ?? i + 1) >= Number(since) : before === null || Number(m.row_id ?? i + 1) < Number(before));
+      const [start, rows] = since ? [0, eligible] : page(eligible);
+      return copy({ title: thread.title, source: thread.source, cursor: start ? Number(eligible[start]!.row_id) : since && shown.some(m => Number(m.row_id) < Number(since)) ? Number(eligible[0]?.row_id ?? since) : 0,
+        messages: rows.map(forApp), last_active: raw.length ? Math.max(...raw.flatMap(m => typeof m.timestamp === "number" ? [m.timestamp] : [])) : null });
+    },
     chat_of: (session) => world?.chats?.[session as string] ?? null,
   };
   return async (method: string, ...args: unknown[]) => {
-    calls.push(method === "thread" ? [method, args[0]] : [method, ...args]);
+    calls.push([method, ...args]);
     return answers[method]!(...args);
   };
 }
@@ -67,18 +72,60 @@ async function runScenario(scenario: Scenario, root: string) {
   return pyJson({ answers, calls, seen });
 }
 
-test("the chat routes answer as server.py's do in every scenario", async () => {
+test("chat list parity and row-paged opens against the recorded projected rows", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-sessions-parity-"));
   try {
     const expected = recorded<string>("sessions");
     expect(expected.length).toBe(scenarios.length);
-    const differ = [];
+    // Python's since=0 fixture contains the entire projected long chat. Use its
+    // recorded rows as an independent oracle for row-id windows.
+    const referenceAnswers = expected.map(line => JSON.parse(line));
+    const transcriptCase = scenarios.findIndex(s => s.requests.some(r => r.path.includes("since=0")));
+    const fullRead = scenarios[transcriptCase]!.requests.findIndex(r => r.path.includes("since=0"));
+    const full = JSON.parse(referenceAnswers[transcriptCase].answers[fullRead][2]).messages as Record<string, unknown>[];
     for (const [i, scenario] of scenarios.entries()) {
-      const actual = await runScenario(scenario, root);
-      if (actual !== expected[i]) differ.push({ scenario: scenario.name, python: expected[i], bun: actual });
+      const actual = JSON.parse(await runScenario(scenario, root));
+      const reference = referenceAnswers[i];
+      expect(actual.seen).toEqual(reference.seen);
+      let inboxes = scenario.hub?.inboxes ?? null;
+      const calls: unknown[][] = [];
+      for (const [j, step] of scenario.requests.entries()) {
+        const url = new URL(step.path, ORIGIN);
+        const [status, type, body] = actual.answers[j];
+        const [oldStatus, oldType, oldBody] = reference.answers[j];
+        expect([status, type]).toEqual([oldStatus, oldType]);
+        if (url.pathname === "/api/sessions") {
+          if (status === 200) {
+            calls.push([url.searchParams.has("archived") && url.searchParams.get("archived") === "only" ? "archived_sessions" : "sessions"]);
+            if (calls.at(-1)![0] === "sessions") inboxes = (scenario.world?.sessions ?? []).filter(s => s.chat_id === "inbox").map(s => String(s.id));
+          }
+          expect(body).toBe(oldBody);
+          continue;
+        }
+        const id = url.pathname.split("/").at(-1)!;
+        if (status !== 200) {
+          if (JSON.parse(body).error === "No such chat") calls.push(["thread_page", id, null, null]);
+          expect(body).toBe(oldBody);
+          continue;
+        }
+        const position = (key: string) => {
+          const value = url.searchParams.get(key);
+          return value === null ? null : Math.min(Number.MAX_SAFE_INTEGER, Number(value.replace("٣", "3")));
+        };
+        const before = url.searchParams.has("since") ? null : position("before"), since = position("since") || null;
+        calls.push(["thread_page", id, before, since]);
+        if (scenario.hub?.connected !== false && (!inboxes || inboxes.includes(id))) {
+          calls.push(["sessions"]);
+          inboxes = (scenario.world?.sessions ?? []).filter(s => s.chat_id === "inbox").map(s => String(s.id));
+        }
+        const old = JSON.parse(oldBody), fresh = JSON.parse(body);
+        const rows = id.endsWith("_aaaaaa") ? full : old.messages;
+        const eligible = rows.filter((r: Record<string, unknown>, k: number) => since ? Number(r.row_id ?? k+1) >= since : before === null || Number(r.row_id ?? k+1) < before);
+        const [start, messages] = since ? [0, eligible] : page(eligible);
+        expect(fresh).toEqual({ ...old, start: 0, cursor: start ? eligible[start].row_id : since && rows.some((m: Record<string, unknown>) => Number(m.row_id) < since) ? (eligible[0]?.row_id ?? since) : 0, messages });
+      }
+      expect(actual.calls).toEqual(calls);
     }
-    console.log(`sessions parity: ${scenarios.length} scenarios, ${scenarios.reduce((n, s) => n + s.requests.length, 0)} requests, ${scenarios.length - differ.length} equal`);
-    expect(differ).toEqual([]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

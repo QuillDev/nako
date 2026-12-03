@@ -127,6 +127,7 @@ function setup<P extends FakePortal | TestHub>(makePortal: () => P, routed = fal
     const agent = join(root, "releases", version, "agent");
     mkdirSync(agent, { recursive: true });
     for (const dir of ["src", "bin"]) cpSync(join(source, dir), join(agent, dir), { recursive: true });
+    symlinkSync(resolvePath(source, "../portal"), join(agent, "..", "portal"), "dir");
     cpSync(join(source, "package.json"), join(agent, "package.json"));
     symlinkSync(join(source, "node_modules"), join(agent, "node_modules"), "dir");
     writeFileSync(join(root, "releases", version, "VERSION"), version);
@@ -255,7 +256,7 @@ test("the portal keeps streaming and accepting messages through failed and succe
   await Bun.write(path, (await Bun.file(path).text()).replace('await this.#options.takeIngress(taken.discord);', 'throw new Error("bad release");'));
   expect((await handoff(broken)).code).toBe(1);
   expect(newest()).toBe(owner);
-  expect((await hub.open(session)).running).toBe(true);
+  expect((await hub.openPage(session)).running).toBe(true);
   for (const version of ["2.0", "3.0"]) {
     let finished = false;
     const isFinished = () => finished;
@@ -264,7 +265,7 @@ test("the portal keeps streaming and accepting messages through failed and succe
       const response = await fetch(status, { headers });
       expect(response.status).toBe(200);
       expect((await response.json()).transports.portal).toBe(true);
-      expect((await hub.open(session)).running).toBe(true);
+      expect((await hub.openPage(session)).running).toBe(true);
       await Bun.sleep(5);
     } while (!isFinished());
     expect((await promotion).code).toBe(0);
@@ -277,11 +278,11 @@ test("the portal keeps streaming and accepting messages through failed and succe
   expect(existsSync(join(root, "abort.release"))).toBe(false);
   const fresh = String(await link.call("new_thread", "new"));
   await hub.send(fresh, "hello");
-  await until(async () => JSON.stringify((await hub.open(fresh)).messages).includes(`quick-done-on-${newest()}`));
+  await until(async () => JSON.stringify((await hub.openPage(fresh)).messages).includes(`quick-done-on-${newest()}`));
   writeFileSync(join(root, "stream.release"), "");
   writeFileSync(join(root, "long.release"), "");
   await until(() => !hub.running.has(session) && !hub.running.has(stream));
-  const messages = (await hub.open(stream)).messages as Array<{ role: string; text: string }>;
+  const messages = (await hub.openPage(stream)).messages as Array<{ role: string; text: string }>;
   expect(messages.filter(m => m.role === "assistant").map(m => m.text)).toEqual(["before and after"]);
   const final = frames.findLast(f => f.type === "gateway.message")?.payload?.text;
   expect(final).toContain(`long-done-on-${owner}`);
@@ -293,7 +294,7 @@ test("the portal keeps streaming and accepting messages through failed and succe
   await link.call("gateway_handoff");
   expect(newest()).not.toBe(last);
   expect(portal.connections).toBe(1);
-  expect((await hub.open(stream)).messages).toEqual(messages);
+  expect((await hub.openPage(stream)).messages).toEqual(messages);
 }, 30_000);
 
 // The sandbox mounts an unmodified v0.3.12 checkout at /legacy; no download or host unit.
@@ -361,7 +362,7 @@ while True:
   rmSync(join(root, "refuse-mainpid"));
   expect(newest()).toBe(first.pid);
   expect(readFileSync(join(data, "current/VERSION"), "utf8").trim()).toBe("0.3.12");
-  await until(async () => { try { return (await portal.hub.open(session)).running; } catch { return false; } });
+  await until(async () => { try { return (await portal.hub.openPage(session)).running; } catch { return false; } });
   offer("routed"); expect(await update()).toBe(0);
   const main = readFileSync(join(root, "mainpid"), "utf8").trim();
   expect(main).not.toBe(`MAINPID=${newest()}`);
@@ -370,7 +371,7 @@ while True:
   expect(await portal.hub.send(session, "steer-kept")).toMatchObject({status:"queued"});
   writeFileSync(join(root, "migration.release"), "");
   await until(() => !portal.hub.running.has(session));
-  expect(JSON.stringify((await portal.hub.open(session)).messages)).toContain(`migration-done-on-${first.pid}`);
+  expect(JSON.stringify((await portal.hub.openPage(session)).messages)).toContain(`migration-done-on-${first.pid}`);
   const connections = portal.connections, previous = newest();
   offer("next"); expect(await update()).toBe(0);
   expect(newest()).not.toBe(previous); expect(alive(router)).toBe(true);
@@ -384,5 +385,5 @@ while True:
   cleanups.push(async () => { reboot.kill(); await reboot.exited; });
   await until(() => existsSync(join(home, "gateway-control.json")) && portal.link.builds.get("bun")?.version === "next");
   expect(newest()).not.toBe(reboot.pid);
-  expect(JSON.stringify((await portal.hub.open(session)).messages)).toContain(`migration-done-on-${first.pid}`);
+  expect(JSON.stringify((await portal.hub.openPage(session)).messages)).toContain(`migration-done-on-${first.pid}`);
 }, 30_000);

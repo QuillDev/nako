@@ -78,6 +78,8 @@ const list = (messages: unknown) => {
   return messages;
 };
 
+export const isSilenceMarker = (text: unknown) => SILENCE_MARKERS.has(pySplit(pyUpper(textOr(text))).join(" "));
+
 /** _without_quiet_replies: drop a bare silence marker Nako gave to her own notice. */
 export function withoutQuietReplies(messages: unknown) {
   const out: unknown[] = [];
@@ -85,7 +87,7 @@ export function withoutQuietReplies(messages: unknown) {
   for (const message of list(messages)) {
     const r = role(message);
     if (r === "user") ownNotice = !inSet(get(message, "display_kind"), PUBLISHED_KINDS);
-    else if (r === "assistant" && ownNotice && SILENCE_MARKERS.has(pySplit(pyUpper(textOr(get(message, "text")))).join(" "))) continue;
+    else if (r === "assistant" && ownNotice && isSilenceMarker(get(message, "text"))) continue;
     out.push(message);
   }
   return out;
@@ -178,10 +180,9 @@ export function markTurnEnds(messages: unknown) {
 }
 
 /** _mark_posts: in a chat posts land in, Nako's messages that no prompt asked for are posts. */
-export function markPosts(messages: unknown) {
+export function markPosts(messages: unknown, inTurn = false) {
   const rows = list(messages);
   const out: unknown[] = [];
-  let inTurn = false;
   rows.forEach((original, i) => {
     let message = original;
     const r = role(message);

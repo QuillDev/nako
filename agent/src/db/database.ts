@@ -64,7 +64,13 @@ class BunSqliteDriver implements Driver {
   #lock: Promise<void> = Promise.resolve();
   #releaseLock: (() => void) | null = null;
 
-  constructor(path: string) {
+  constructor(path: string, readonly = false) {
+    if (readonly) {
+      this.#db = new BunSqlite(path, { readonly: true });
+      this.#db.run("PRAGMA busy_timeout = 5000");
+      this.#connection = new BunSqliteConnection(this.#db);
+      return;
+    }
     if (path !== ":memory:") {
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     }
@@ -454,6 +460,22 @@ const POSTGRES_MIGRATIONS = [
   "ALTER TABLE turn_traces ADD COLUMN IF NOT EXISTS started_by TEXT",
 ];
 
+function sqliteDatabase(target: string, readonly: boolean) {
+  return new Kysely<Database>({
+    dialect: {
+      createAdapter: () => new SqliteAdapter(),
+      createDriver: () => new BunSqliteDriver(target, readonly),
+      createIntrospector: (instance) => new SqliteIntrospector(instance),
+      createQueryCompiler: () => new SqliteQueryCompiler(),
+    },
+  });
+}
+
+export function readOnlyDatabase(path: string): AppDatabase {
+  const db = sqliteDatabase(path, true);
+  return { kind: "sqlite", db, close: () => db.destroy() };
+}
+
 export async function openDatabase(target: string): Promise<AppDatabase> {
   if (isPostgresUrl(target)) {
     const pool = new Pool({ connectionString: target });
@@ -476,14 +498,7 @@ export async function openDatabase(target: string): Promise<AppDatabase> {
     };
   }
 
-  const db = new Kysely<Database>({
-    dialect: {
-      createAdapter: () => new SqliteAdapter(),
-      createDriver: () => new BunSqliteDriver(target),
-      createIntrospector: (instance) => new SqliteIntrospector(instance),
-      createQueryCompiler: () => new SqliteQueryCompiler(),
-    },
-  });
+  const db = sqliteDatabase(target, false);
   for (const stmt of SQLITE_SCHEMA_STATEMENTS) {
     await sql.raw(stmt).execute(db);
   }

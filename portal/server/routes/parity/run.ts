@@ -110,8 +110,8 @@ class FakeHub {
     return { session };
   }
 
-  async open(session: string, results = false) {
-    this.log.push(["open", session, results]);
+  async threadStatus(session: string, last: number, tools: number) {
+    this.log.push(["threadStatus", session, last, tools]);
     const opened = this.state.opened?.[session];
     if (opened === undefined) throw new PyValueError("No such chat");
     return clone(opened);

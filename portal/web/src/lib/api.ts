@@ -1,3 +1,6 @@
+import { refreshRow } from "./portal-state"
+import type { OpenSession } from "./types"
+
 export class ApiError extends Error {
   constructor(
     message: string,
@@ -50,12 +53,28 @@ export async function api<T = unknown>(path: string, { method = "GET", body, for
 
 export const sessionPath = (session: string, rest = "") => `/api/sessions/${encodeURIComponent(session)}${rest}`
 
-export function fileUrl(session: string, path: string) {
-  return `/api/file?session=${encodeURIComponent(session)}&path=${encodeURIComponent(path)}`
+// A refresh includes the last saved row so the server can revise its turn ending.
+export async function readSessionPage(session: string, since?: number) {
+  const fetchPage = (from?: number) => api<OpenSession>(sessionPath(session, "?paging=row" + (from ? `&since=${from}` : "")))
+  let page = await fetchPage(since)
+  const messages = [...page.messages]
+  let from = since ?? 0
+  while (page.next && page.next > from) {
+    from = page.next
+    // Each continuation comes from the preceding page.
+    // oxlint-disable-next-line no-await-in-loop
+    page = await fetchPage(from)
+    messages.push(...page.messages)
+  }
+  return { ...page, messages, refreshFrom: page.refreshFrom ?? refreshRow(messages) ?? since }
+}
+
+export function fileUrl(session: string, path: string, row?: number) {
+  return `/api/file?session=${encodeURIComponent(session)}&path=${encodeURIComponent(path)}${row ? `&row=${row}` : ""}`
 }
 
 /** The same file, sent to be saved under its own name rather than shown in place. */
-export const downloadUrl = (session: string, path: string) => `${fileUrl(session, path)}&download=1`
+export const downloadUrl = (session: string, path: string, row?: number) => `${fileUrl(session, path, row)}&download=1`
 
 export function b64url(buffer: ArrayBuffer) {
   return btoa(String.fromCharCode(...new Uint8Array(buffer))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")

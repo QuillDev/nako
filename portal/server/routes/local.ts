@@ -85,10 +85,10 @@ function sessionRoutes({ store, hub, groups }: LocalDeps): Record<string, Handle
      * few messages (?last=, default 4) and with ?tools=N the last N tool calls among them. */
     "GET /sessions/{session}": async (request, params) => {
       const session = sessionParam(params);
-      const opened = (await hub.open(session, true)) as unknown as Record<string, unknown>;
       const query = new URL(request.url).searchParams;
       const last = bounded(query.get("last"), 4, 1, 50);
       const tools = bounded(query.get("tools"), 0, 0, 50);
+      const opened = await hub.threadStatus(session, last, tools);
       const rows = or(opened.messages, []) as Record<string, unknown>[];
       const said = rows.flatMap((m, i) => ((m.role === "user" || m.role === "assistant") && spoken(m) ? [i] : []));
       const window = said.slice(-last);

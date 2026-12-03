@@ -350,7 +350,7 @@ class Scan {
 
 export type Thread = Record<string, unknown>;
 type Home = unknown | (() => unknown);
-export type InspectOptions = { hub_status?: unknown; request_sessions?: unknown[] | null; thread_meta?: unknown };
+export type InspectOptions = { statusOnly?: boolean; hub_status?: unknown; request_sessions?: unknown[] | null; thread_meta?: unknown };
 
 /** GroupInspector: reads live group thread status, summaries and artifacts strictly read-only. */
 export class GroupInspector {
@@ -421,7 +421,7 @@ export class GroupInspector {
   }
 
   /** inspect_chats: every portal session whose chat is in `chats`, by session id. */
-  inspectChats(chats: unknown[], { hub_status = null, request_sessions = null, thread_meta = null }: InspectOptions = {}): Map<unknown, Thread> {
+  inspectChats(chats: unknown[], { hub_status = null, request_sessions = null, thread_meta = null, statusOnly = false }: InspectOptions = {}): Map<unknown, Thread> {
     const set = new PyMap<true>();
     for (const chat of chats) set.set(chat, true);
     const requests = new Set((truthy(request_sessions) ? request_sessions! : []).map(hkey));
@@ -434,13 +434,13 @@ export class GroupInspector {
     }
     const db = connectRo(statePath);
     try {
-      return this.inspect(db, set.keys(), now, truthy(hub_status) ? hub_status : new Map(), requests, truthy(thread_meta) ? thread_meta : new Map());
+      return this.inspect(db, set.keys(), now, truthy(hub_status) ? hub_status : new Map(), requests, truthy(thread_meta) ? thread_meta : new Map(), statusOnly);
     } finally {
       db.close();
     }
   }
 
-  private inspect(db: Database, chats: unknown[], now: number, hubStatus: unknown, requests: Set<string>, threadMeta: unknown) {
+  private inspect(db: Database, chats: unknown[], now: number, hubStatus: unknown, requests: Set<string>, threadMeta: unknown, statusOnly: boolean) {
     const sessions = rows(db, "SELECT id, chat_id, title, archived, auto_archived, pinned, message_count, " +
       "COALESCE(last_activity_at, started_at), last_activity_description, started_at, git_branch, cwd " +
       `FROM sessions WHERE chat_id IN (${chats.map(() => "?").join(",")}) AND source = 'portal' ` +
@@ -461,7 +461,7 @@ export class GroupInspector {
     const out = new Map<unknown, Thread>();
     for (const [sid, chatId, title, archivedRaw, autoArchived, pinnedRaw, count, active, activityDesc, started, gitBranch, cwd] of sessions) {
       const archived = truthy(archivedRaw) || truthy(autoArchived);
-      const scan = this.scanMessages(db, sid);
+      const scan = statusOnly ? null : this.scanMessages(db, sid);
       const tail = rows(db, `SELECT role, substr(content, 1, ${TAIL_CHARS}), tool_calls, tool_call_id, timestamp FROM messages ` +
         `WHERE session_id = ? AND active = 1 AND COALESCE(observed, 0) = 0 ORDER BY id DESC LIMIT ${TAIL_ROWS}`, [sid]) as Tail[];
       const statusSet = admissions.get(sid) ?? new Set();
@@ -475,6 +475,10 @@ export class GroupInspector {
         last_role: lastRole, last_at: lastAt, last_text: lastText, open_tool: openTool, hub_status: dictGet(hubStatus, sid),
         has_request: requests.has(hkey(sid)), explicit_state: explicitState,
       });
+      if (!scan) {
+        out.set(sid, { status });
+        continue;
+      }
       const summary = truthy(dget(meta, "summary")) ? dget(meta, "summary") : cleanSnippet(lastAssistant);
       const activity = busy || status === STATUS_WORKING ? pyStrip(text(activityDesc)) : "";
       const prs = stableSort([...scan.prs.values()], (p) => -num(p.at), (a, b) => a - b).slice(0, SHOWN_PRS).map((p) => ({ key: p.key, url: p.url }));

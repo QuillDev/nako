@@ -22,7 +22,7 @@ export type AgentCall = (method: BackendMethod, ...args: unknown[]) => Promise<u
 export type BackendMethod =
   // BACKEND_SYNC
   | "agent_errors" | "turn_timings" | "turn_timeline" | "search_sessions" | "sessions" | "archived_sessions"
-  | "thread_page" | "thread" | "chat_of" | "title_of" | "session_of" | "set_title" | "set_archived" | "is_archived" | "set_pinned"
+  | "thread_page" | "thread_status" | "last_reply" | "chat_of" | "title_of" | "session_of" | "set_title" | "set_archived" | "is_archived" | "set_pinned"
   | "set_yolo" | "commands" | "processes" | "process_log" | "sign_off" | "sign_off_models" | "sign_off_model"
   | "set_sign_off_model" | "profiles" | "use_profile" | "models" | "model" | "usage" | "use_reset" | "secrets"
   | "secret" | "set_secret" | "remove_secret" | "providers" | "set_provider_key" | "remove_provider_key"
@@ -115,7 +115,7 @@ export type SessionRow = {
   finished: boolean;
 };
 
-/** `open()`: a chat's transcript and where it stands. `live` only while a turn runs with progress. */
+/** A chat's transcript window and where it stands. `live` only while a turn runs with progress. */
 export type Opened = {
   session: string;
   source: Json;
@@ -189,7 +189,8 @@ export interface Hub {
   searchSessions(query: string): Promise<unknown>;
   sessions(): Promise<SessionRow[]>;
   archived(): Promise<{ id: string; title: Json; started_at: Json }[]>;
-  open(session: string, results?: boolean, cache?: boolean): Promise<Opened>;
+  threadStatus(session: string, last: number, tools: number): Promise<Opened>;
+  openPage(session: string, before: number | null, since: number | null): Promise<Opened & { start: number; cursor: number; next?: number }>;
   create(text: unknown, files?: Upload[], title?: string | null, cwd?: string | null, yolo?: boolean, archived?: boolean, sender?: unknown, model?: unknown): Promise<{ session: string } & JsonObject>;
   adopt(session: string): Promise<{ session: unknown }>;
   send(session: string, text: unknown, files?: Upload[], sender?: unknown, clientId?: string | null): Promise<Sent>;

@@ -6,7 +6,7 @@
  */
 import { PyValueError } from "../pyjson.ts";
 import { PyFloat, pyEq, pyJson, pyStr, pyTruthy } from "../store/python.ts";
-import { FROM_THREAD_PREVIEW, SESSION_ID, fromThreadLine, openedMessages, preview, processLabel, progressView, requestView, splitSignOff, withoutQuietReplies } from "../transcript/transcript.ts";
+import { FROM_THREAD_PREVIEW, SESSION_ID, fromThreadLine, preview, processLabel, progressView, requestView, splitSignOff } from "../transcript/transcript.ts";
 import { PyCrash, get, isMapping, item, mustStr, pyLen, pyStrip, truthy } from "../transcript/py.ts";
 import { pyFloatOf } from "../voice/voice.ts";
 import type { AgentCall, Alert, ChatStatus, Frame, HubClient, HubRequest, Json, LiveMessage, LiveTool, McpWrite, QueuedMessage, StatusFrame, StickerFrame, Upload } from "./api.ts";
@@ -33,8 +33,6 @@ function plain(value: unknown): unknown {
   return value;
 }
 
-/** `isinstance(value, (int, float))`, where a bool is an int too. */
-const isNumber = (value: unknown) => typeof value === "number" || typeof value === "boolean" || typeof value === "bigint" || value instanceof PyFloat;
 const numeric = (value: unknown) => (value instanceof PyFloat ? value.value : Number(value));
 /** `x or fallback` */
 const or = (value: unknown, fallback: unknown) => (truthy(value) ? value : fallback);
@@ -330,31 +328,20 @@ export class Hub {
     }));
   }
 
-  /**
-   * A chat's transcript and where it stands. `results`: keep the start of each tool call's result
-   * on its row. `cache=false` leaves the interactive transcript cache undisturbed.
-   */
-  async open(session: string, results = false, cache = true) {
-    const thread = plain(cache ? await this.backend("thread", session) : await this.backend("thread", session, false));
-    if (thread === null || thread === undefined) throw new PyValueError("No such chat");
-    const title = or(get(thread, "title"), "");
-    const messages = item(thread, "messages");
-    if (!Array.isArray(messages)) throw new PyCrash("messages must be a list");
-    let lastActive: unknown = null;
-    for (const m of messages) {
-      const stamp = get(m, "timestamp");
-      if (isNumber(stamp) && (lastActive === null || numeric(stamp) > numeric(lastActive))) lastActive = stamp;
-    }
-    const posts = this.inboxes !== null ? this.inboxes.has(session) : inChannels(await this.backend("chat_of", session));
-    const shown = openedMessages(messages, { posts, results });
-    return this.openedState(session, title, get(thread, "source"), shown, lastActive);
-  }
-
-  async openPage(session: string, before: number | null, since: number | null) {
+  async openPage(session: string, before: number | null = null, since: number | null = null) {
     const thread = plain(await this.backend("thread_page", session, before, since));
     if (!thread) throw new PyValueError("No such chat");
     const opened = await this.openedState(session, or(get(thread, "title"), ""), get(thread, "source"), item(thread, "messages") as unknown[], get(thread, "last_active"));
-    return { ...opened, start: 0, cursor: Number(item(thread, "cursor")) };
+    const next = get(thread, "next");
+    const refreshFrom = get(thread, "refreshFrom");
+    return { ...opened, start: 0, cursor: Number(item(thread, "cursor")),
+      ...(next ? { next: Number(next) } : {}), ...(refreshFrom ? { refreshFrom: Number(refreshFrom) } : {}) };
+  }
+
+  async threadStatus(session: string, last: number, tools: number) {
+    const thread = plain(await this.backend("thread_status", session, last, tools));
+    if (!thread) throw new PyValueError("No such chat");
+    return this.openedState(session, get(thread, "title"), get(thread, "source"), item(thread, "messages") as unknown[], get(thread, "last_active"));
   }
 
   private async openedState(session: string, title: unknown, source: unknown, shown: unknown[], lastActive: unknown) {
@@ -669,9 +656,13 @@ export class Hub {
 
   /** The turn's reply as saved, not as last streamed: the final send can land after the turn ends. */
   async lastReply(session: string) {
-    const thread = or(plain(await this.backend("thread", session)), {});
-    const last = withoutQuietReplies(or(get(thread, "messages"), [])).slice(-1);
-    return last.length && get(last[0], "role") === "assistant" ? or(get(last[0], "text"), "") : "";
+    try {
+      return await this.backend("last_reply", session);
+    } catch (error) {
+      // A gateway without the lookup can still sign off using the final streamed text.
+      if (error instanceof PyValueError && error.message === "no such call: last_reply") return "";
+      throw error;
+    }
   }
 
   /** A tool call starting ("running") or ending ("done"/"failed") in a running turn, for the live view. */

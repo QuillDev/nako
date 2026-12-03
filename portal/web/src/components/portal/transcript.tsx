@@ -27,7 +27,7 @@ const LINK_SAFETY = { enabled: false }
 type Step = { key: string; name: string; context: string; state: "done" | "running" | "failed"; summary?: string }
 
 type Block =
-  | { kind: "user"; key: string; text: string; at?: number; images?: string[]; steered?: boolean }
+  | { kind: "user"; key: string; rowId?: number; text: string; at?: number; images?: string[]; steered?: boolean }
   | { kind: "assistant"; key: string; text: string; at?: number; reasoning?: string; label?: string; sender?: Sender; steered?: boolean; rowId?: number }
   | { kind: "day"; key: string; at: number }
   | { kind: "tools"; key: string; steps: Step[] }
@@ -94,7 +94,7 @@ function blocks(messages: HistoryMessage[], notes: Note[] = [], quiet = false): 
     }
     if (m.role === "user" && m.origin?.type === "cron" && !m.sender) out.push({ kind: "assistant", key, text: m.text, at, label: m.origin.id || "cron" })
     else if (m.role === "user" && m.sender) out.push({ kind: "assistant", key, text: m.text, at, sender: m.sender, steered: m.steered })
-    else out.push(m.role === "user" ? { kind: "user", key, text: m.text, at, images: m.images, steered: m.steered } : { kind: "assistant", key, text: m.text, at, reasoning: quiet ? undefined : m.reasoning, label: m.label, rowId: typeof m.row_id === "number" ? m.row_id : undefined })
+    else out.push(m.role === "user" ? { kind: "user", key, rowId: typeof m.row_id === "number" ? m.row_id : undefined, text: m.text, at, images: m.images, steered: m.steered } : { kind: "assistant", key, text: m.text, at, reasoning: quiet ? undefined : m.reasoning, label: m.label, rowId: typeof m.row_id === "number" ? m.row_id : undefined })
   })
   notesAt(messages.length)
   flush()
@@ -268,7 +268,7 @@ function Files({ urls }: { urls: Item[] }) {
 
 const named = (path: string) => path.split(/[\\/]/).pop() || path
 
-const sessionFile = (session: string, path: string): Item => ({ url: fileUrl(session, path), name: named(path), path, download: downloadUrl(session, path) })
+const sessionFile = (session: string, path: string, row?: number): Item => ({ url: fileUrl(session, path, row), name: named(path), path, download: downloadUrl(session, path, row) })
 
 // The time under a message; hovering (or tapping, on a phone) shows the day too, beside it so
 // it covers no text. Shares the single TooltipProvider mounted by Transcript.
@@ -365,6 +365,7 @@ function UserStamp({ at, steered, delivery, onRetry }: { at?: number; steered?: 
 
 const User = memo(function User({
   session,
+  rowId,
   text,
   at,
   images,
@@ -379,10 +380,11 @@ const User = memo(function User({
   steered?: boolean
   delivery?: MessageDelivery
   onRetry?: () => void
+  rowId?: number
 }) {
   const compact = useContext(Compact)
   const turn = splitUserTurn(text)
-  const shown = [...(images || []).map(url => ({ url, name: "image", path: "image.png" })), ...turn.images.map(path => sessionFile(session, path))]
+  const shown = [...(images || []).map(url => ({ url, name: "image", path: "image.png" })), ...turn.images.map(path => sessionFile(session, path, rowId))]
   const dimmed = delivery === "sending" || delivery === "queued"
   const failed = delivery === "failed"
   const contentClass = [
@@ -659,7 +661,7 @@ const Assistant = memo(function Assistant({
   // A shared secret's card sits where its SECRET: line was, between the text around it.
   const parts = useMemo(() => splitSecrets(raw, streaming).map((p): ReplyPart => (p.text === undefined ? p : { text: linkSessionRefs(p.text) })), [raw, streaming])
   const body = parts.length === 1 ? (parts[0].text ?? "") : raw
-  const fileItems = useMemo(() => files.map(path => sessionFile(session, path)), [session, files])
+  const fileItems = useMemo(() => files.map(path => sessionFile(session, path, rowId)), [session, files, rowId])
   const copyable = useMemo(() => (streaming ? "" : copyReplyText(text)), [streaming, text])
   const voice = useVoice()
   const canRead = voiceReady(voice)
@@ -720,7 +722,7 @@ const HistoryBlocks = memo(function HistoryBlocks({
     <>
       {shown.map(b =>
         b.kind === "user" ? (
-          <User at={b.at} images={b.images} key={b.key} session={session} steered={b.steered} text={b.text} />
+          <User rowId={b.rowId} at={b.at} images={b.images} key={b.key} session={session} steered={b.steered} text={b.text} />
         ) : b.kind === "day" ? (
           <Day at={b.at} key={b.key} />
         ) : b.kind === "assistant" ? (

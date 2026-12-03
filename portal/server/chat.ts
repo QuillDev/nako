@@ -86,17 +86,17 @@ export function startChat(db: Database, origin: URL, localToken: string, port: n
     const existing = sid ? await call("chat_of", sid) : null;
     if (sid && typeof existing !== "string") return reply({ error: "No such portal chat" }, 404);
     if (req.method === "GET" && sid && !match?.[2]) {
-      const t = await call("thread", sid) as { title: string; source: string; messages: Frame[] } | null;
+      const position = (key: string) => {
+        const value = url.searchParams.get(key);
+        if (value === null) return null;
+        if (!/^\d+$/.test(value)) throw new Error("bad transcript position");
+        return Math.min(Number.MAX_SAFE_INTEGER, Number(value));
+      };
+      const since = position("since");
+      const t = await call("thread_page", sid, since === null ? position("before") : null, since || null) as Frame | null;
       if (!t || t.source !== "portal") return reply({ error: "No such portal chat" }, 404);
-      const messages = t.messages.map(({ result: _result, ...row }) => row.role === "assistant" ? { ...row, text: clean(String(row.text ?? "")) } : row);
-      const count = messages.length;
-      const index = (key: string, fallback: number) => Math.min(count, Math.max(0, Number(url.searchParams.get(key) ?? fallback) || 0));
-      const end = url.searchParams.has("since") ? count : index("before", count);
-      let start = end;
-      if (url.searchParams.has("since")) start = index("since", 0);
-      else for (let spoken = 0; start && spoken < 30;) if (messages[--start]?.role !== "tool") spoken++;
       const progress = live.get(sid);
-      return reply({ session: sid, source: "portal", title: t.title, start, messages: messages.slice(start, end), running: !!progress, status: progress ? "working" : null, requests: [], gateway: true,
+      return reply({ session: sid, source: "portal", title: t.title, start: 0, cursor: t.cursor, next: t.next, refreshFrom: t.refreshFrom, messages: t.messages, running: !!progress, status: progress ? "working" : null, requests: [], gateway: true,
         ...(progress ? { live: { messages: [...progress.values()], tools: [] } } : {}) });
     }
     if (req.method !== "POST" || (sid && !match?.[2])) return reply({ error: "method not allowed" }, 405);

@@ -1,9 +1,5 @@
-/** Exact parity with server.py's /api/file, sign-out and passkey removal: every case in files_cases.ts
- * runs through the real handlers (files_driver.py) and through routes/sessions.ts and routes/ws.ts
- * over the same fixture files, scripted hub and fake sockets; answers (headers, body hash), hub and
- * socket calls, and the logins left must be the same text. Needs the portal's Python (`bash scripts/setup.sh`).
- * From portal/server: PARITY_RECORD=1 bun test routes/parity/files.test.ts
- * PARITY_NO_PYTHON=1 uses the recorded answers without starting Python. */
+/** Compare HTTP answers, login state and socket calls with the Python fixtures.
+ * A miss now reads a page, as asserted below. */
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -34,8 +30,8 @@ async function runCase(c: FilesCase, root: string, index: number) {
   let transcripts = c.transcripts ?? {};
   const hub = {
     connected: c.connected ?? true,
-    open: async (session: string) => {
-      log.push(["open", session]);
+    openPage: async (session: string, before: number | null, since: number | null) => {
+      log.push(["openPage", session, before, since]);
       const thread = transcripts[session];
       if (thread === undefined) throw new (await import("../../pyjson.ts")).PyValueError("No such chat");
       return { messages: structuredClone(thread) };
@@ -91,7 +87,12 @@ test("/api/file, signing out and removing a passkey answer as server.py's do in 
     const differ = [];
     for (const [i, c] of cases.entries()) {
       const actual = (await runCase(c, root, i)).replaceAll(root, ".");
-      if (actual !== expected[i]) {
+      // The fixture fits one page. HTTP answers are unchanged, authorization now reads that page.
+      const reference = JSON.parse(expected[i]!);
+      for (const answer of reference.answers) if (Array.isArray(answer)) {
+        answer[4] = answer[4].map((call: string[]) => call[0] === "open" ? ["openPage", call[1], null, null] : call);
+      }
+      if (actual !== pyJson(reference)) {
         if (process.env.PARITY_DIFF) writeFileSync(`${process.env.PARITY_DIFF}-${i}.json`, JSON.stringify({ python: JSON.parse(expected[i]!), bun: JSON.parse(actual) }));
         differ.push({ case: c.name, python: expected[i]!.slice(0, 3000), bun: actual.slice(0, 3000) });
       }
@@ -104,3 +105,25 @@ test("/api/file, signing out and removing a passkey answer as server.py's do in 
     rmSync(root, { recursive: true, force: true });
   }
 }, 300_000);
+
+test("file grants follow the returned rows, their original expiry and the active source", async () => {
+  let now = 0;
+  const shown = new ShownFiles(() => now);
+  const read = (before: number | null, since: number | null, row: number, text: string, cursor = 0) =>
+    shown.page({ connected: true, openPage: async () => ({ cursor, messages: [{ role: "assistant", row_id: row, text }] }) }, "chat", before, since);
+  await read(null, null, 10, "MEDIA:/latest.png", 10);
+  await read(10, null, 2, "MEDIA:/old.png");
+  now = 25;
+  await read(null, 10, 10, "MEDIA:/edited.png");
+  expect(shown.has("chat", "/latest.png")).toBe(false);
+  expect(shown.has("chat", "/old.png")).toBe(true);
+  now = 31;
+  expect(shown.has("chat", "/old.png")).toBe(false);
+  expect(shown.has("chat", "/edited.png")).toBe(true);
+  const pending = Promise.withResolvers<Record<string, unknown>>();
+  const late = shown.page({ connected: true, openPage: () => pending.promise }, "chat", null, null);
+  shown.clear();
+  pending.resolve({ messages: [{ role: "assistant", row_id: 30, text: "MEDIA:/other-profile.png" }] });
+  await expect(late).rejects.toThrow("Chat source changed");
+  expect(shown.has("chat", "/other-profile.png")).toBe(false);
+});

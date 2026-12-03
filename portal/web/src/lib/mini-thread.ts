@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react"
 import type { Note } from "@/components/portal/transcript"
 import type { Attachment } from "@/hooks/use-portal"
-import { api, dataUrlToFile, sessionPath } from "@/lib/api"
-import type { HistoryMessage, Live, OpenSession } from "@/lib/types"
+import { api, dataUrlToFile, readSessionPage, sessionPath } from "@/lib/api"
+import { mergePage, refreshRow } from "@/lib/portal-state"
+import type { HistoryMessage, Live } from "@/lib/types"
 
 type CacheEntry = {
   messages: HistoryMessage[]
@@ -21,7 +22,7 @@ const EMPTY: CacheEntry = { messages: [], running: false, live: null, loaded: fa
 const EMPTY_PREVIEW: PreviewTurn[] = []
 const cache = new Map<string, CacheEntry>()
 const previewTurns = new Map<string, PreviewTurn[]>()
-const inflight = new Map<string, Promise<void>>()
+let inflight = new Map<string, Promise<void>>()
 const listeners = new Set<() => void>()
 
 function emit() {
@@ -33,14 +34,34 @@ function subscribe(listener: () => void) {
   return () => listeners.delete(listener)
 }
 
+// The compact view shows the latest page even after repeated polls.
+function latestMessages(messages: HistoryMessage[]) {
+  let start = messages.length, spoken = 0
+  while (start > 0 && spoken < 30 && messages.length - start < 96) {
+    if (messages[--start].role !== "tool") spoken++
+  }
+  return start ? messages.slice(start) : messages
+}
+
+export function clearMiniThreads() {
+  cache.clear()
+  previewTurns.clear()
+  inflight = new Map()
+  emit()
+}
+
 export function loadMiniThread(sessionId: string): Promise<void> {
+  const requests = inflight
   const running = inflight.get(sessionId)
   if (running) return running
   const task = (async () => {
     try {
-      const opened = await api<OpenSession>(sessionPath(sessionId, "?paging=row"))
+      const messages = cache.get(sessionId)?.messages ?? []
+      const since = refreshRow(messages)
+      const opened = await readSessionPage(sessionId, since)
+      if (requests !== inflight) return
       cache.set(sessionId, {
-        messages: opened.messages ?? [],
+        messages: latestMessages(mergePage(messages, opened.messages, since)),
         running: Boolean(opened.running),
         live: opened.live ?? null,
         loaded: true,
@@ -48,6 +69,7 @@ export function loadMiniThread(sessionId: string): Promise<void> {
       })
     } catch (err) {
       const prev = cache.get(sessionId)
+      if (requests !== inflight) return
       cache.set(sessionId, {
         messages: prev?.messages ?? [],
         running: prev?.running ?? false,
@@ -56,7 +78,7 @@ export function loadMiniThread(sessionId: string): Promise<void> {
         error: (err as Error).message,
       })
     } finally {
-      inflight.delete(sessionId)
+      requests.delete(sessionId)
       emit()
     }
   })()
@@ -135,7 +157,6 @@ export function useMiniThread(
     return () => {
       clearInterval(timer)
       document.removeEventListener("visibilitychange", onVisible)
-      void loadMiniThread(sessionId)
     }
   }, [sessionId, polling])
 

@@ -3,6 +3,7 @@ import { pyJson } from "../../store/python.ts";
 import { PyValueError } from "../../pyjson.ts";
 import { PyFloat } from "../../store/python.ts";
 import type { ChatStatus, Frame, HubClient, HubRequest, LiveMessage, LiveTool, QueuedMessage, Upload } from "../api.ts";
+import { forApp, openedMessages } from "../../transcript/transcript.ts";
 import { Hub } from "../hub.ts";
 
 export type Step =
@@ -77,12 +78,27 @@ export async function runScenario(scenario: Scenario) {
   const archived = new Map(Object.entries(scenario.archived ?? {}));
   const world: World = structuredClone(scenario.world ?? {});
   const copy = (value: unknown) => (value === undefined ? null : structuredClone(value));
+  // These scripted chats fit on a page. Return the projection from the gateway side.
+  function transcript(session: string, results: boolean) {
+    const thread = world.threads?.[session];
+    if (!thread) return null;
+    const raw = thread.messages as Record<string, unknown>[];
+    const stamps = raw.flatMap(m => typeof m.timestamp === "number" ? [m.timestamp] : []);
+    const listed = (world.sessions as Record<string, unknown>[] | undefined)?.find(row => row.id === session);
+    const shown = openedMessages(raw, { posts: (listed?.chat_id ?? world.chats?.[session]) === "inbox", results });
+    return { ...thread, messages: results ? shown : shown.map(forApp), cursor: 0, last_active: stamps.length ? Math.max(...stamps) : null };
+  }
   const backend: Record<string, (...args: any[]) => unknown> = {
     is_archived: (session: string) => archived.get(session) ?? false,
     sessions: () => copy(world.sessions ?? []),
     archived_sessions: () => copy(world.archived_sessions ?? []),
     search_sessions: (query: unknown) => [{ id: "found", query }],
-    thread: (session: string) => copy(world.threads?.[session]),
+    thread_page: (session: string) => transcript(session, false),
+    thread_status: (session: string) => transcript(session, true),
+    last_reply: (session: string) => {
+      const last = (world.threads?.[session]?.messages as Record<string, unknown>[] | undefined)?.at(-1);
+      return last?.role === "assistant" ? last.text : "";
+    },
     chat_of: (session: string) => world.chats?.[session] ?? null,
     set_archived: () => null,
     set_title: (session: string, title: unknown) => {
@@ -155,6 +171,11 @@ export async function runScenario(scenario: Scenario) {
         case "notify": hub.notify(step.session, step.title, step.text); break;
         case "archive": archived.set(step.session, step.archived); break;
         case "call": {
+          if (step.method === "open") {
+            const [session, withTools] = step.args ?? [];
+            results.push(withTools ? await hub.threadStatus(String(session), 50, 50) : await hub.openPage(String(session), null, null));
+            break;
+          }
           let args = step.args ?? [];
           if (step.files) args = [args[0], args[1], step.files.map(([filename, size]) => ({ filename, data: new Uint8Array(size).fill(120) })), ...args.slice(2)];
           results.push(await (hub as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>)[step.method]!(...args));

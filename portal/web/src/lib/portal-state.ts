@@ -56,18 +56,25 @@ export function caughtUp(live: Live | null, seen: Live | undefined, started: Liv
   return seen || messages.length || tools.length ? { messages, tools } : null
 }
 
-export function reconcileSession<T extends OpenSession & { loading: boolean; loadingOlder: boolean }>(current: T, opened: OpenSession, requestedCursor?: number): T {
-  const prepend = requestedCursor !== undefined && current.cursor !== undefined && current.cursor < requestedCursor
-    ? current.messages.findIndex(m => m.role !== "tool" && m.row_id === requestedCursor) : 0
-  const kept = opened.cursor !== undefined ? current.messages.slice(0, Math.max(0, prepend)) : !current.loading && current.start < opened.start ? current.messages.slice(0, opened.start - current.start) : []
-  const start = opened.cursor !== undefined ? 0 : opened.start - kept.length
-  const messages = current.loading ? opened.messages : current.start === start ? reuse(current.messages, [...kept, ...opened.messages]) : [...kept, ...opened.messages]
+export function refreshRow(messages: HistoryMessage[]) {
+  const id = messages.findLast(m => typeof m.row_id === "number")?.row_id
+  return typeof id === "number" ? id : undefined
+}
+
+export function mergePage(messages: HistoryMessage[], page: HistoryMessage[], since?: number) {
+  if (!since) return reuse(messages, page)
+  const at = messages.findIndex(m => typeof m.row_id === "number" && m.row_id >= since)
+  return reuse(messages, [...(at < 0 ? messages : messages.slice(0, at)), ...page])
+}
+
+export function reconcileSession<T extends OpenSession & { loading: boolean; loadingOlder: boolean }>(current: T, opened: OpenSession, since?: number): T {
+  const messages = mergePage(current.messages, opened.messages, since)
   const previews = new Map((current.queued ?? []).filter(q => q.images?.length).map(q => [q.id, q.images]))
   const queued = (opened.queued ?? []).map(q => {
     const images = previews.get(q.id)
     return !q.images?.length && images ? { id: q.id, text: q.text, timestamp: q.timestamp, images } : q
   })
-  return { ...current, ...opened, cursor: prepend > 0 ? current.cursor : opened.cursor, start, messages, queued, loading: false, loadingOlder: current.loadingOlder }
+  return { ...current, ...opened, cursor: since ? current.cursor : opened.cursor, messages, queued, loading: false, loadingOlder: current.loadingOlder }
 }
 
 export function upsertQueued(queued: QueuedMessage[] | undefined, item: QueuedMessage): QueuedMessage[] {

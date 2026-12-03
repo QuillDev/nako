@@ -82,7 +82,7 @@ export type HistoryMessage =
   // post: a message no prompt asked for, in a chat posts land in (a review's status)
   // ended: the reply that ended its turn, counting turns the app never sees start
   | { role: "assistant"; text: string; timestamp?: number; reasoning?: string; label?: string; post?: boolean; ended?: boolean; row_id?: string | number }
-  | { role: "tool"; name: string; context?: string; tool_call_id?: string }
+  | { role: "tool"; row_id?: number; name: string; context?: string; tool_call_id?: string }
 
 export type PortalRequest = {
   id: string
@@ -109,6 +109,9 @@ export type OpenSession = {
   // Where messages[0] sits in the whole transcript; above 0, older pages are left to load.
   start: number
   cursor?: number
+  next?: number
+  // The last HTTP-confirmed row, before any socket-only additions.
+  refreshFrom?: number
   running: boolean
   status?: Status | null
   requests: PortalRequest[]

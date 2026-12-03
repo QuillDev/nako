@@ -1,16 +1,11 @@
-/** Exact parity with server.py's group handlers and local_api.py: every case in cases.ts runs through
- * the real Python handlers (driver.py) and through routes/groups.ts and routes/local.ts (run.ts),
- * with the same scripted hub; each step's status, headers, body and hub calls must be the same text,
- * and so must the stored rows afterwards. Needs the portal's Python (`bash scripts/setup.sh`); set
- * NAKO_PARITY_PYTHON to use another one.
- * From portal/server: PARITY_RECORD=1 bun test routes/parity/parity.test.ts
- * PARITY_NO_PYTHON=1 uses the recorded answers without starting Python. */
+/** Recorded group and loopback HTTP behavior. Local status now requests a bounded transcript window. */
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cases } from "./cases.ts";
 import { dumpCase, runCase, setupCase } from "./run.ts";
+import { pyJson } from "../../store/python.ts";
 import { recorded } from "./recorded.ts";
 
 
@@ -23,7 +18,18 @@ test("the group and loopback routes answer as server.py and local_api.py do", as
     const relative = (line: string, work: string) => line.replaceAll(work, ".");
     const answers = recorded<{ steps: string[]; rows: string }>("parity");
     expect(answers.length).toBe(all.length);
-    const expected = answers.flatMap((answer) => answer.steps);
+    const expected = answers.flatMap((answer, i) => answer.steps.map((line, j) => {
+      const entry = JSON.parse(line);
+      const step = all[i]!.steps[j];
+      if (!step || !("path" in step) || !entry.calls.some((c: unknown[]) => c[0] === "open")) return line;
+      const q = new URL(step.path, "http://fixture").searchParams;
+      const bound = (name: string, fallback: number, min: number) => Math.max(min, Math.min(50, Number(q.get(name) ?? fallback)));
+      const last = bound("last", 4, 1), tools = bound("tools", 0, 0);
+      // The local response is unchanged. Invalid bounds now fail before reading the chat.
+      entry.calls = entry.calls.flatMap((c: unknown[]) => c[0] !== "open" ? [c] :
+        Number.isFinite(last + tools) ? [["threadStatus", c[1], last, tools]] : []);
+      return pyJson(entry);
+    }));
     const expectedRows = answers.map((answer) => answer.rows);
     const actual: string[] = [], actualRows: string[] = [];
     for (const [i, c] of all.entries()) {

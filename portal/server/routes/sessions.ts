@@ -15,15 +15,14 @@ import type { Store } from "../store/store.ts";
 import { shownFiles } from "../transcript/media.ts";
 import { PyLibraryValueError, WORD_CLASS, pyIntText, pySplit } from "../transcript/py.ts";
 import { DIGITS } from "../transcript/unicode-tables.ts";
-import { SESSION_ID, forApp, page } from "../transcript/transcript.ts";
+import { SESSION_ID } from "../transcript/transcript.ts";
 import type { Hub } from "../hub/api.ts";
 
 /** The hub as these routes use it. */
 export type SessionsHub = Pick<Hub, "connected" | "inboxes" | "requests" | "status" | "running"> & {
   sessions(): Promise<Record<string, unknown>[]>;
   archived(): Promise<unknown>;
-  open(session: string): Promise<unknown>;
-  openPage?(session: string, before: number | null, since: number | null): Promise<Record<string, unknown>>;
+  openPage(session: string, before: number | null, since: number | null): Promise<Record<string, unknown>>;
 };
 /** `group_overview.GroupInspector`, or null where server.py has none. */
 export type Inspector = { readonly available: boolean; inspectChats(chats: unknown[], options: InspectOptions): Map<unknown, Thread> };
@@ -62,28 +61,46 @@ const numeric = (value: unknown) => (value instanceof PyFloat ? value.value : Nu
  * chat refreshes its entry; an entry lives SHOWN_FILES_TTL seconds.
  */
 export class ShownFiles {
-  readonly #shown = new Map<string, [number, Set<string>]>();
+  #shown = new Map<string, Map<number, { files: Set<string>; until: number }>>();
   constructor(private readonly clock: () => number) {}
 
-  /** `_remember_shown` */
-  remember(session: string, messages: unknown) {
+  /** Refresh grants for precisely the returned window. Other loaded pages keep their
+   * original expiry. A profile switch invalidates a read still on its way back. */
+  async page(hub: FileHub, session: string, before: number | null, since: number | null) {
+    const cache = this.#shown;
+    const page = await hub.openPage(session, before, since);
+    if (cache !== this.#shown) throw new LinkConnectionError("Chat source changed");
     const now = this.clock();
-    const files = shownFiles(messages);
-    for (const [key, [until]] of [...this.#shown]) if (until < now) this.#shown.delete(key);
-    this.#shown.set(session, [now + SHOWN_FILES_TTL, files]);
-    return files;
+    const from = since ?? Number(page.cursor ?? 0), to = before ?? Number(page.next ?? Infinity);
+    for (const [chat, grants] of cache) {
+      for (const [row, grant] of grants) {
+        if (grant.until < now || (chat === session && (row === 0 || (row >= from && row < to)))) grants.delete(row);
+      }
+      if (!grants.size) cache.delete(chat);
+    }
+    const grants = cache.get(session) ?? new Map();
+    for (const message of page.messages as Record<string, unknown>[]) {
+      const files = shownFiles([message]);
+      if (!files.size) continue;
+      const row = Number(message.row_id ?? 0);
+      const grant = grants.get(row) ?? { files: new Set<string>(), until: now + SHOWN_FILES_TTL };
+      for (const path of files) grant.files.add(path);
+      grants.set(row, grant);
+    }
+    if (grants.size) cache.set(session, grants);
+    return page;
   }
 
-  /** `_shown_files`: the remembered files while they last and hold `wanted`; else the transcript read again. */
-  async files(session: string, wanted: string, read: () => Promise<unknown>) {
-    const [expires, files] = this.#shown.get(session) ?? [0, new Set<string>()];
-    if (expires >= this.clock() && files.has(wanted)) return files;
-    return this.remember(session, await read());
+  has(session: string, path: string) {
+    const now = this.clock();
+    for (const grant of this.#shown.get(session)?.values() ?? []) {
+      if (grant.until >= now && grant.files.has(path)) return true;
+    }
+    return false;
   }
 
-  /** `shown.clear()`: a profile or backend switch forgets every chat's files. */
   clear() {
-    this.#shown.clear();
+    this.#shown = new Map();
   }
 }
 
@@ -111,7 +128,7 @@ export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, s
   function inspect(chats: Set<unknown>) {
     if (!chats.size || inspector === null || !inspector.available) return new Map<unknown, Thread>();
     try {
-      return inspector.inspectChats([...chats], { hub_status: new Map(hub.status), request_sessions: [...requestSessions()], thread_meta: store.threadMetaMap() });
+      return inspector.inspectChats([...chats], { statusOnly: true, hub_status: new Map(hub.status), request_sessions: [...requestSessions()], thread_meta: store.threadMetaMap() });
     } catch (error) {
       if (error instanceof SqliteError) return new Map<unknown, Thread>();
       throw error;
@@ -146,43 +163,14 @@ export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, s
       const session = params.session!;
       if (!SESSION_ID.test(session)) throw new PyValueError("bad session id");
       const query = new URL(request.url).searchParams;
-      const byRow = query.get("paging") === "row";
       const position = (key: string) => query.has(key) ? Math.min(Number.MAX_SAFE_INTEGER, index(query.get(key)!)) : null;
-      const before = byRow ? position("before") : null, since = byRow ? position("since") : null;
-      let paged: Record<string, unknown> | undefined;
-      if (byRow && hub.connected && hub.openPage) {
-        try { paged = await hub.openPage(session, before, since); }
-        catch (error) {
-          if (!(error instanceof PyValueError && error.message === "no such call: thread_page")) throw error;
-        }
-      }
-      const opened = paged ?? (await hub.open(session)) as Record<string, unknown>;
-      shown.remember(session, opened.messages);
+      const before = position("before"), since = position("since");
+      const opened = await shown.page(hub, session, since === null ? before : null, since || null);
       // Only the Notifications chat keeps a read mark, so other chats skip relisting every chat.
       if (hub.connected && (hub.inboxes === null || hub.inboxes.has(session))) {
         const listed = (await hub.sessions()).find((row) => row.id === session);
         if (listed && listed.notifications) store.setMeta(`seen:${session}`, listed.message_count);
       }
-      if (paged) return json(paged);
-      const window: { before?: number; since?: number } = {};
-      for (const key of ["before", "since"] as const) {
-        const raw = query.get(key);
-        if (raw !== null) window[key] = index(raw);
-      }
-      const messages = opened.messages as Record<string, unknown>[];
-      if (byRow) {
-        const at = (id: number) => {
-          if (!id) return 0;
-          const i = messages.findIndex(m => m.role !== "tool" && Number(m.row_id) >= id);
-          return i === -1 ? messages.length : i;
-        };
-        if (before !== null) window.before = at(before);
-        if (since !== null) window.since = at(since);
-      }
-      const [start, rows] = page(messages, window);
-      if (byRow) opened.cursor = start ? Number(messages[start]?.row_id ?? since ?? 0) : 0;
-      opened.messages = rows.map(forApp);
-      opened.start = start;
       return json(opened);
     },
   };
@@ -445,7 +433,7 @@ function readable(path: string) {
   }
 }
 
-export type FileHub = Pick<Hub, "connected"> & { open(session: string): Promise<unknown> };
+export type FileHub = Pick<SessionsHub, "connected" | "openPage">;
 
 /** GET /api/file: a file the chat's transcript shows (a reply's MEDIA: tag or an image the user attached), and nothing else. */
 export function fileRoutes(store: Store, origin: Origin, hub: FileHub, shown: ShownFiles): Record<string, Handler> {
@@ -459,8 +447,12 @@ export function fileRoutes(store: Store, origin: Origin, hub: FileHub, shown: Sh
       if (!hub.connected) throw new LinkConnectionError("offline");
       if (!raw.startsWith("/") && !raw.startsWith("~/")) throw httpError(404);
       const path = expandedPath(raw);
-      const files = await shown.files(session, raw, async () => ((await hub.open(session)) as Record<string, unknown>).messages);
-      if (!files.has(raw)) throw httpError(404);
+      const row = query.get("row");
+      const before = row === null ? null : Math.min(Number.MAX_SAFE_INTEGER, index(row) + 1);
+      if (!shown.has(session, raw)) {
+        await shown.page(hub, session, before, null);
+        if (!shown.has(session, raw)) throw httpError(404);
+      }
       if (!readable(path)) throw httpError(404);
       return shownFileResponse(request, path, raw, query.get("download") === "1");
     },

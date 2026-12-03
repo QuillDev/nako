@@ -53,7 +53,7 @@ export type HubCall = (typeof HUB_CALLS)[number];
 type Method = (...args: never[]) => unknown;
 
 /** Bun's client takes headers; the DOM lib's constructor type doesn't know that. */
-const BunWebSocket = WebSocket as unknown as new (url: string, options: Bun.WebSocketOptions) => WebSocket;
+export const BunWebSocket = WebSocket as unknown as new (url: string, options: Bun.WebSocketOptions) => WebSocket;
 
 export type PortalLinkOptions = {
   /** The portal server's data dir: holds `local-url`, `local-token` and `server.json`. */
@@ -87,6 +87,19 @@ function readServerCode(portalDir: string): string | null {
   } catch {
     return null;
   }
+}
+
+export function portalTarget(portalDir: string, home: string, booted: { version: string; build: string }, options: PortalLinkOptions = {}) {
+  const base = options.localUrl ?? readTrimmed(join(portalDir, "local-url"));
+  const token = options.token ?? readTrimmed(join(portalDir, "local-token"));
+  if (!base || !token) return null;
+  const url = new URL("/gateway", base.replace(/^http/, "ws"));
+  url.searchParams.set("code", options.code ?? readServerCode(portalDir) ?? "auto");
+  url.searchParams.set("backend", "bun");
+  url.searchParams.set("home", home);
+  url.searchParams.set("hermes_version", options.version ?? booted.version);
+  url.searchParams.set("hermes_build", options.build ?? booted.build);
+  return { url: url.toString(), token };
 }
 
 function toolContext(args: Record<string, unknown>): string {
@@ -285,17 +298,7 @@ export class PortalLink {
 
   /** Where this link dials, with the token it sends, or null while the portal isn't set up. */
   target(): { url: string; token: string } | null {
-    const base = this.#options.localUrl ?? readTrimmed(join(this.#portalDir, "local-url"));
-    const token = this.#options.token ?? readTrimmed(join(this.#portalDir, "local-token"));
-    if (!base || !token) return null;
-    const url = new URL("/gateway", base.replace(/^http/, "ws"));
-    url.searchParams.set("code", this.#options.code ?? readServerCode(this.#portalDir) ?? "auto");
-    url.searchParams.set("backend", "bun");
-    url.searchParams.set("home", this.runtime.profileHome("default"));
-    const booted = this.#options.gatewayState?.() ?? this.#booted;
-    url.searchParams.set("hermes_version", this.#options.version ?? booted.version);
-    url.searchParams.set("hermes_build", this.#options.build ?? booted.build);
-    return { url: url.toString(), token };
+    return portalTarget(this.#portalDir, this.runtime.profileHome("default"), this.#options.gatewayState?.() ?? this.#booted, this.#options);
   }
 
   start(): void {
@@ -415,7 +418,7 @@ export class PortalLink {
     }
   }
 
-  call(method: HubCall, ...args: unknown[]): Promise<unknown> {
+  call(method: HubCall | "router_prepare" | "router_commit", ...args: unknown[]): Promise<unknown> {
     if (this.#relay && !this.#peer) return this.#relay.hub(method, args);
     const peer = this.#peer;
     if (!peer) return Promise.reject(new LinkConnectionError("the portal server isn't connected"));

@@ -59,11 +59,21 @@ function chatContent(content: string | ContentPart[]): string | Json[] {
   );
 }
 
+/** Responses takes text, image or file parts in a function output; text-only results stay a plain string. */
+function responsesOutput(content: string | ContentPart[]): string | Json[] {
+  if (typeof content === "string" || !content.some((part) => part.type === "image")) return messageText(content);
+  return content.map((part) =>
+    part.type === "text"
+      ? { type: "input_text", text: part.text }
+      : { type: "input_image", image_url: `data:${part.mimeType};base64,${part.base64}` },
+  );
+}
+
 export function toChatMessages(systemPrompt: string | undefined, messages: ChatMessage[]): Json[] {
   const out: Json[] = systemPrompt ? [{ role: "system", content: systemPrompt }] : [];
   for (const msg of messages) {
     if (msg.role === "tool") {
-      out.push({ role: "tool", tool_call_id: msg.toolCallId ?? "", content: messageText(msg.content) });
+      out.push({ role: "tool", tool_call_id: msg.toolCallId ?? "", content: chatContent(msg.content) });
     } else if (msg.role === "assistant") {
       const entry: Json = { role: "assistant", content: messageText(msg.content) || null };
       if (msg.toolCalls?.length) {
@@ -215,7 +225,7 @@ export function toResponsesInput(messages: ChatMessage[]): { instructions: strin
         input.push({ type: "function_call", call_id: call.id, name: call.name, arguments: JSON.stringify(call.arguments) });
       }
     } else {
-      input.push({ type: "function_call_output", call_id: msg.toolCallId ?? "", output: messageText(msg.content) });
+      input.push({ type: "function_call_output", call_id: msg.toolCallId ?? "", output: responsesOutput(msg.content) });
     }
   }
   return { instructions, input };

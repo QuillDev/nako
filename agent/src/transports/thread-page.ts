@@ -37,6 +37,10 @@ function toolMessage(row: TranscriptRow, call: CallInfo | undefined, results: bo
   };
 }
 
+function isFinishedReply(row: TranscriptRow) {
+  return row.role === "assistant" && !row.tool_calls && (row.finish_reason === "stop" || row.finish_reason === "end_turn");
+}
+
 /** A transcript in the portal's display shape: prompts, replies, and tool calls with results.
  * `calls`: the tool calls made before these rows. `results`: keep the start of each tool's result. */
 export function projectThread(rows: readonly TranscriptRow[], calls = new Map<string, CallInfo>(), results = true): Record<string, unknown>[] {
@@ -50,6 +54,7 @@ export function projectThread(rows: readonly TranscriptRow[], calls = new Map<st
       message = {
         role: row.role,
         text: row.content,
+        ...(isFinishedReply(row) ? { ended: true } : {}),
         row_id: row.id,
         timestamp: row.timestamp,
         ...(row.display_kind ? { display_kind: row.display_kind } : {}),

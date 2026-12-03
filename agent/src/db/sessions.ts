@@ -422,6 +422,44 @@ export class SessionStore {
     return rows.map((r) => MessageRowSchema.parse(r));
   }
 
+  /** Up to `limit` of a chat's rows by id: the last ones before `before` (the newest with none), or
+   * the first ones from `after` on; oldest first. `more`: rows past the window remain that way. */
+  async getMessageWindow(sessionId: string, window: { before: number | null; after: number | null; limit: number }): Promise<{ rows: MessageRow[]; more: boolean }> {
+    let q = this.#appDb.db.selectFrom("messages").selectAll().where("session_id", "=", sessionId);
+    if (window.after !== null) q = q.where("id", ">=", window.after).orderBy("id", "asc");
+    else {
+      if (window.before !== null) q = q.where("id", "<", window.before);
+      q = q.orderBy("id", "desc");
+    }
+    const rows = (await q.limit(window.limit + 1).execute()).map((r) => MessageRowSchema.parse(r));
+    const more = rows.length > window.limit;
+    if (more) rows.pop();
+    if (window.after === null) rows.reverse();
+    return { rows, more };
+  }
+
+  /** Assistant rows that called tools, newest first, before row `before`. */
+  async getToolCallRows(sessionId: string, before: number, limit: number): Promise<Array<{ id: number; tool_calls: string }>> {
+    const rows = await this.#appDb.db.selectFrom("messages").select(["id", "tool_calls"])
+      .where("session_id", "=", sessionId).where("role", "=", "assistant").where("tool_calls", "is not", null)
+      .where("id", "<", before).orderBy("id", "desc").limit(limit).execute();
+    return rows.map((r) => ({ id: Number(r.id), tool_calls: r.tool_calls ?? "" }));
+  }
+
+  /** The newest time among the rows a transcript shows: tool rows, and prompts or replies with text. */
+  async lastShownTimestamp(sessionId: string): Promise<number | null> {
+    const batch = 64;
+    for (let offset = 0; ; offset += batch) {
+      const rows = await this.#appDb.db.selectFrom("messages")
+        .select(["role", "timestamp", sql<string | null>`case when role = 'tool' then null else content end`.as("content")])
+        .where("session_id", "=", sessionId).where("role", "in", ["user", "assistant", "tool"])
+        .orderBy("timestamp", "desc").limit(batch).offset(offset).execute();
+      const shown = rows.find((r) => r.role === "tool" || r.content?.trim());
+      if (shown) return Number(shown.timestamp);
+      if (rows.length < batch) return null;
+    }
+  }
+
   async markMessagesCompacted(sessionId: string, upToMessageId: number, summaryContent: string, preserveUser?: number, foldedSummaries: number[] = []): Promise<void> {
     const ts = Date.now() / 1000;
     await this.#appDb.db.transaction().execute(async (trx) => {

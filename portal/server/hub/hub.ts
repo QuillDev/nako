@@ -347,6 +347,17 @@ export class Hub {
     }
     const posts = this.inboxes !== null ? this.inboxes.has(session) : inChannels(await this.backend("chat_of", session));
     const shown = openedMessages(messages, { posts, results });
+    return this.openedState(session, title, get(thread, "source"), shown, lastActive);
+  }
+
+  async openPage(session: string, before: number | null, since: number | null) {
+    const thread = plain(await this.backend("thread_page", session, before, since));
+    if (!thread) throw new PyValueError("No such chat");
+    const opened = await this.openedState(session, or(get(thread, "title"), ""), get(thread, "source"), item(thread, "messages") as unknown[], get(thread, "last_active"));
+    return { ...opened, start: 0, cursor: Number(item(thread, "cursor")) };
+  }
+
+  private async openedState(session: string, title: unknown, source: unknown, shown: unknown[], lastActive: unknown) {
     // Hermes names a chat after its first exchange; a list fetched before that still says untitled.
     const renamed = this.titles.has(session) && !pyEq(this.titles.get(session), title);
     this.titles.set(session, title);
@@ -355,7 +366,7 @@ export class Hub {
     return {
       session,
       // Where it came in; anything but the portal opens read-only.
-      source: or(get(thread, "source"), "portal"),
+      source: or(source, "portal"),
       title: this.titles.get(session),
       messages: shown,
       queued: [...(this.queued.get(session) ?? [])],

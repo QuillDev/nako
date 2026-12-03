@@ -22,7 +22,7 @@ export type AgentCall = (method: BackendMethod, ...args: unknown[]) => Promise<u
 export type BackendMethod =
   // BACKEND_SYNC
   | "agent_errors" | "turn_timings" | "turn_timeline" | "search_sessions" | "sessions" | "archived_sessions"
-  | "thread" | "chat_of" | "title_of" | "session_of" | "set_title" | "set_archived" | "is_archived" | "set_pinned"
+  | "thread_page" | "thread" | "chat_of" | "title_of" | "session_of" | "set_title" | "set_archived" | "is_archived" | "set_pinned"
   | "set_yolo" | "commands" | "processes" | "process_log" | "sign_off" | "sign_off_models" | "sign_off_model"
   | "set_sign_off_model" | "profiles" | "use_profile" | "models" | "model" | "usage" | "use_reset" | "secrets"
   | "secret" | "set_secret" | "remove_secret" | "providers" | "set_provider_key" | "remove_provider_key"

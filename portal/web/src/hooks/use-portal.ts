@@ -140,7 +140,7 @@ export function usePortal() {
   const read = useCallback((session: string) => {
     const pending = inflightRef.current.get(session)
     if (pending) return pending
-    const reading = api<OpenSession>(sessionPath(session)).finally(() => inflightRef.current.delete(session))
+    const reading = api<OpenSession>(sessionPath(session, "?paging=row")).finally(() => inflightRef.current.delete(session))
     inflightRef.current.set(session, reading)
     reading.then(opened => remember(cacheRef.current, opened, Date.now()), () => {})
     return reading
@@ -177,11 +177,11 @@ export function usePortal() {
     const startedLive = liveRef.current
     const valid = () => isCurrentRequest(ticket, generation.current) && currentRef.current?.session === session
     const open = currentRef.current
-    const since = open?.session === session && !open.loading ? `?since=${open.start}` : ""
+    const since = open?.session === session && !open.loading ? open.cursor !== undefined ? `?paging=row&since=${open.cursor}` : `?since=${open.start}` : ""
     try {
       const opened = await (since ? api<OpenSession>(sessionPath(session) + since) : read(session))
       if (!valid()) return
-      setCurrent(c => c?.session === session && valid() ? { ...reconcileSession(c, opened), loadError: undefined } : c)
+      setCurrent(c => c?.session === session && valid() ? { ...reconcileSession(c, opened, open?.cursor), loadError: undefined } : c)
       updateOutbox(items => {
         const own = items.filter(i => i.session === session)
         if (!own.length) return items
@@ -201,12 +201,12 @@ export function usePortal() {
 
   const loadOlder = useCallback(async () => {
     const open = currentRef.current
-    if (!open || open.loading || open.loadingOlder || open.start === 0) return
-    const { session, start } = open
+    if (!open || open.loading || open.loadingOlder || (open.cursor ?? open.start) === 0) return
+    const { session, start, cursor } = open
     setCurrent(c => (c?.session === session ? { ...c, loadingOlder: true } : c))
     try {
-      const older = await api<OpenSession>(sessionPath(session, `?before=${start}`))
-      setCurrent(c => (c?.session === session && c.start === start ? { ...c, start: older.start, messages: [...older.messages, ...c.messages], loadingOlder: false } : c))
+      const older = await api<OpenSession>(sessionPath(session, cursor !== undefined ? `?paging=row&before=${cursor}` : `?before=${start}`))
+      setCurrent(c => (c?.session === session && c.start === start && c.cursor === cursor ? { ...c, cursor: older.cursor, start: older.start, messages: [...older.messages, ...c.messages], loadingOlder: false } : c))
     } catch (e) {
       setCurrent(c => (c?.session === session ? { ...c, loadingOlder: false } : c))
       setError((e as Error).message)
@@ -697,8 +697,13 @@ export function usePortal() {
         return
       }
       setError("")
-      const note = (body: string) =>
-        setNotes(n => [...n, { session: open.session, at: open.start + open.messages.length, text: body, key: `note-${Date.now()}-${n.length}` }])
+      const note = (body: string) => {
+        const anchor = open.messages.findLastIndex(m => m.role !== "tool" && typeof m.row_id === "number")
+        const row = open.messages[anchor]
+        const afterRow = open.cursor === undefined ? undefined : row && row.role !== "tool" ? Number(row.row_id) : 0
+        const at = afterRow === undefined ? open.start + open.messages.length : open.messages.length - anchor - 1
+        setNotes(n => [...n, { session: open.session, afterRow, at, text: body, key: `note-${Date.now()}-${n.length}` }])
+      }
       try {
         const done = await api<{ output?: string | null; prefill?: string; sent?: boolean }>(sessionPath(open.session, "/command"), { method: "POST", body: { text } })
         note(done.output ? `${text.trim()}\n${done.output}` : text.trim())

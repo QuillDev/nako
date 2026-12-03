@@ -23,6 +23,7 @@ export type SessionsHub = Pick<Hub, "connected" | "inboxes" | "requests" | "stat
   sessions(): Promise<Record<string, unknown>[]>;
   archived(): Promise<unknown>;
   open(session: string): Promise<unknown>;
+  openPage?(session: string, before: number | null, since: number | null): Promise<Record<string, unknown>>;
 };
 /** `group_overview.GroupInspector`, or null where server.py has none. */
 export type Inspector = { readonly available: boolean; inspectChats(chats: unknown[], options: InspectOptions): Map<unknown, Thread> };
@@ -144,20 +145,42 @@ export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, s
       signedIn(request);
       const session = params.session!;
       if (!SESSION_ID.test(session)) throw new PyValueError("bad session id");
-      const opened = (await hub.open(session)) as Record<string, unknown>;
+      const query = new URL(request.url).searchParams;
+      const byRow = query.get("paging") === "row";
+      const position = (key: string) => query.has(key) ? Math.min(Number.MAX_SAFE_INTEGER, index(query.get(key)!)) : null;
+      const before = byRow ? position("before") : null, since = byRow ? position("since") : null;
+      let paged: Record<string, unknown> | undefined;
+      if (byRow && hub.connected && hub.openPage) {
+        try { paged = await hub.openPage(session, before, since); }
+        catch (error) {
+          if (!(error instanceof PyValueError && error.message === "no such call: thread_page")) throw error;
+        }
+      }
+      const opened = paged ?? (await hub.open(session)) as Record<string, unknown>;
       shown.remember(session, opened.messages);
       // Only the Notifications chat keeps a read mark, so other chats skip relisting every chat.
       if (hub.connected && (hub.inboxes === null || hub.inboxes.has(session))) {
         const listed = (await hub.sessions()).find((row) => row.id === session);
         if (listed && listed.notifications) store.setMeta(`seen:${session}`, listed.message_count);
       }
-      const query = new URL(request.url).searchParams;
+      if (paged) return json(paged);
       const window: { before?: number; since?: number } = {};
       for (const key of ["before", "since"] as const) {
         const raw = query.get(key);
         if (raw !== null) window[key] = index(raw);
       }
-      const [start, rows] = page(opened.messages, window);
+      const messages = opened.messages as Record<string, unknown>[];
+      if (byRow) {
+        const at = (id: number) => {
+          if (!id) return 0;
+          const i = messages.findIndex(m => m.role !== "tool" && Number(m.row_id) >= id);
+          return i === -1 ? messages.length : i;
+        };
+        if (before !== null) window.before = at(before);
+        if (since !== null) window.since = at(since);
+      }
+      const [start, rows] = page(messages, window);
+      if (byRow) opened.cursor = start ? Number(messages[start]?.row_id ?? since ?? 0) : 0;
       opened.messages = rows.map(forApp);
       opened.start = start;
       return json(opened);

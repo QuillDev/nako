@@ -2,10 +2,12 @@
  * OpenAI-protocol streaming clients: Chat Completions (OpenAI, OpenRouter, any compatible base URL)
  * and the Responses API (OpenAI, and the ChatGPT-subscription Codex backend).
  */
+import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
+import { APICallError, InvalidResponseDataError, type LanguageModelV4Prompt, type LanguageModelV4StreamPart } from "@ai-sdk/provider";
 import type { CredentialSource } from "./anthropic.ts";
 import type { Credential } from "./auth.ts";
 import { type FetchLike, ProviderHttpError, messageText, parseJsonObject, postJson, readSse } from "./http.ts";
-import type { ChatMessage, CompletionRequest, ContentPart, ProviderClient, StreamEvent, ToolCall, UsageStats } from "./types.ts";
+import type { ChatMessage, CompletionRequest, ProviderClient, StreamEvent, ToolCall, UsageStats } from "./types.ts";
 
 export const OPENAI_BASE_URL = "https://api.openai.com/v1";
 export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
@@ -51,148 +53,145 @@ async function openWithRefresh(
   }
 }
 
-function chatContent(content: string | ContentPart[]): string | Json[] {
-  if (typeof content === "string") return content;
-  return content.map((part) =>
-    part.type === "text"
-      ? { type: "text", text: part.text }
-      : { type: "image_url", image_url: { url: `data:${part.mimeType};base64,${part.base64}` } },
-  );
-}
-
-export function toChatMessages(systemPrompt: string | undefined, messages: ChatMessage[]): Json[] {
-  const out: Json[] = systemPrompt ? [{ role: "system", content: systemPrompt }] : [];
+/** Our history as the AI SDK prompt; reasoning is not replayed, as before. */
+function toPrompt(systemPrompt: string | undefined, messages: ChatMessage[]): LanguageModelV4Prompt {
+  const out: LanguageModelV4Prompt = systemPrompt ? [{ role: "system", content: systemPrompt }] : [];
   for (const msg of messages) {
-    if (msg.role === "tool") {
-      out.push({ role: "tool", tool_call_id: msg.toolCallId ?? "", content: messageText(msg.content) });
+    if (msg.role === "system") {
+      out.push({ role: "system", content: messageText(msg.content) });
+    } else if (msg.role === "tool") {
+      const output = { type: "text" as const, value: messageText(msg.content) };
+      out.push({ role: "tool", content: [{ type: "tool-result", toolCallId: msg.toolCallId ?? "", toolName: msg.toolName ?? "", output }] });
     } else if (msg.role === "assistant") {
-      const entry: Json = { role: "assistant", content: messageText(msg.content) || null };
-      if (msg.toolCalls?.length) {
-        entry.tool_calls = msg.toolCalls.map((c) => ({
-          id: c.id,
-          type: "function",
-          function: { name: c.name, arguments: JSON.stringify(c.arguments) },
-        }));
-      }
-      out.push(entry);
+      const text = messageText(msg.content);
+      out.push({
+        role: "assistant",
+        content: [
+          ...(text ? [{ type: "text" as const, text }] : []),
+          ...(msg.toolCalls ?? []).map((c) => ({ type: "tool-call" as const, toolCallId: c.id, toolName: c.name, input: c.arguments })),
+        ],
+      });
     } else {
-      out.push({ role: msg.role, content: chatContent(msg.content) });
+      const parts = typeof msg.content === "string" ? [{ type: "text" as const, text: msg.content }] : msg.content;
+      out.push({
+        role: "user",
+        content: parts.map((part) =>
+          part.type === "text" ? part : { type: "file" as const, mediaType: part.mimeType, data: { type: "data" as const, data: part.base64 } },
+        ),
+      });
     }
   }
   return out;
 }
 
+/** AI SDK errors as ours, so fallback, retry and context-overflow checks keep working. */
+function providerError(provider: string, error: unknown): unknown {
+  if (APICallError.isInstance(error)) {
+    if (error.statusCode === undefined) return new TypeError(error.message);
+    const retry = Number(error.responseHeaders?.["retry-after"]);
+    return new ProviderHttpError(provider, error.statusCode, error.responseBody ?? error.message, Number.isFinite(retry) ? retry : null);
+  }
+  if (error && typeof error === "object" && !(error instanceof Error) && "message" in error) {
+    const err = error as Json;
+    return new ProviderHttpError(provider, Number(err.code) || 500, String(err.message));
+  }
+  return error;
+}
+
+/** One AI SDK stream part as our stream events. */
+function streamEvents(part: LanguageModelV4StreamPart): StreamEvent[] {
+  switch (part.type) {
+    case "text-delta":
+      return part.delta ? [{ type: "text-delta", text: part.delta }] : [];
+    case "reasoning-delta":
+      return part.delta ? [{ type: "reasoning-delta", text: part.delta }] : [];
+    case "tool-call":
+      return [{ type: "tool-call", call: { id: part.toolCallId, name: part.toolName, arguments: parseJsonObject(part.input) } }];
+    case "error":
+      // A stream that just stops without a finish reason still finished, as it always has here.
+      if (InvalidResponseDataError.isInstance(part.error)) return [];
+      throw part.error;
+    case "finish": {
+      const raw = part.usage.raw as Json | undefined;
+      const done: StreamEvent = { type: "done", finishReason: part.finishReason.raw ?? "stop" };
+      if (!raw) return [done];
+      const cached = (raw.prompt_tokens_details as Json | undefined)?.cached_tokens !== undefined;
+      const usage: UsageStats = {
+        inputTokens: part.usage.inputTokens.total ?? 0,
+        outputTokens: part.usage.outputTokens.total ?? 0,
+        cacheReadTokens: cached ? part.usage.inputTokens.cacheRead : undefined,
+        reasoningTokens: part.usage.outputTokens.reasoning ?? 0,
+      };
+      return [{ type: "usage", usage }, done];
+    }
+    default:
+      return [];
+  }
+}
+
+/** Any OpenAI-compatible Chat Completions endpoint (OpenRouter, Fireworks, custom base URLs), via the AI SDK. */
 export class OpenAIChatClient implements ProviderClient {
   readonly id: string;
   readonly #baseUrl: string;
   readonly #credentials: CredentialSource;
-  readonly #fetch: FetchLike;
+  readonly #fetch: FetchLike | undefined;
   readonly #headers: Record<string, string>;
 
   constructor(options: OpenAIClientOptions) {
     this.id = options.id ?? "openai";
-    this.#baseUrl = (options.baseUrl ?? OPENAI_BASE_URL).replace(/\/+$/, "");
+    this.#baseUrl = options.baseUrl ?? OPENAI_BASE_URL;
     this.#credentials = options.credentials;
-    this.#fetch = options.fetch ?? fetch;
+    this.#fetch = options.fetch;
     this.#headers = options.headers ?? {};
   }
 
+  async #open(cred: Credential, req: CompletionRequest) {
+    const model = createOpenAICompatible({
+      name: this.id,
+      baseURL: this.#baseUrl,
+      apiKey: bearer(cred),
+      headers: this.#headers,
+      fetch: this.#fetch as typeof fetch | undefined,
+      includeUsage: true,
+    }).chatModel(req.model);
+    return model.doStream({
+      prompt: toPrompt(req.systemPrompt, req.messages),
+      tools: req.tools?.map((t) => ({ type: "function" as const, name: t.name, description: t.description, inputSchema: t.inputSchema })),
+      maxOutputTokens: req.maxTokens,
+      temperature: req.temperature,
+      providerOptions: req.reasoningEffort ? { openaiCompatible: { reasoningEffort: req.reasoningEffort } } : undefined,
+      abortSignal: req.signal,
+    });
+  }
+
+  async #connect(req: CompletionRequest) {
+    let cred = await this.#credentials.get();
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.#open(cred, req);
+      } catch (error) {
+        const mapped = providerError(this.id, error);
+        if (attempt === 0 && mapped instanceof ProviderHttpError && mapped.status === 401 && this.#credentials.refresh) {
+          cred = await this.#credentials.refresh();
+          continue;
+        }
+        throw mapped;
+      }
+    }
+  }
+
   async *stream(req: CompletionRequest): AsyncIterable<StreamEvent> {
-    const body: Json = {
-      model: req.model,
-      stream: true,
-      stream_options: { include_usage: true },
-      messages: toChatMessages(req.systemPrompt, req.messages),
-    };
-    if (req.tools?.length) {
-      body.tools = req.tools.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.inputSchema } }));
+    const opened = await this.#connect(req);
+    try {
+      for await (const part of opened.stream as unknown as AsyncIterable<LanguageModelV4StreamPart>) yield* streamEvents(part);
+    } catch (error) {
+      throw providerError(this.id, error);
     }
-    if (req.maxTokens !== undefined) body.max_tokens = req.maxTokens;
-    if (req.temperature !== undefined) body.temperature = req.temperature;
-    if (req.reasoningEffort) body.reasoning_effort = req.reasoningEffort;
-
-    const res = await openWithRefresh(
-      this.#fetch,
-      this.id,
-      `${this.#baseUrl}/chat/completions`,
-      this.#credentials,
-      (cred) => ({ authorization: `Bearer ${bearer(cred)}`, accept: "text/event-stream", ...this.#headers }),
-      body,
-      req.signal,
-    );
-
-    const decoder = new ChatStreamDecoder(this.id);
-    for await (const sse of readSse(res.body)) {
-      if (sse.data === "[DONE]") break;
-      yield* decoder.handle(sse.data);
-    }
-    yield* decoder.finish();
   }
 }
 
 function num(value: unknown): number {
   return Number(value ?? 0) || 0;
-}
-
-/** Chat Completions chunks → stream events; tool-call fragments are joined by index. */
-class ChatStreamDecoder {
-  readonly #provider: string;
-  readonly #calls = new Map<number, { id: string; name: string; args: string }>();
-  #usage: UsageStats | null = null;
-  #finishReason = "stop";
-
-  constructor(provider: string) {
-    this.#provider = provider;
-  }
-
-  handle(raw: string): StreamEvent[] {
-    const chunk = parseJsonObject(raw);
-    if (chunk.error) {
-      const err = chunk.error as Json;
-      throw new ProviderHttpError(this.#provider, Number(err.code) || 500, String(err.message ?? raw));
-    }
-    if (chunk.usage && typeof chunk.usage === "object") this.#usage = chatUsage(chunk.usage as Json);
-    const choice = ((chunk.choices as Json[] | undefined) ?? [])[0];
-    if (!choice) return [];
-    if (typeof choice.finish_reason === "string") this.#finishReason = choice.finish_reason;
-    const delta = (choice.delta ?? {}) as Json;
-    for (const tc of (delta.tool_calls as Json[] | undefined) ?? []) this.#toolFragment(tc);
-    const out: StreamEvent[] = [];
-    const reasoning = delta.reasoning_content ?? delta.reasoning;
-    if (typeof reasoning === "string" && reasoning) out.push({ type: "reasoning-delta", text: reasoning });
-    if (typeof delta.content === "string" && delta.content) out.push({ type: "text-delta", text: delta.content });
-    return out;
-  }
-
-  #toolFragment(tc: Json): void {
-    const index = num(tc.index);
-    const fn = (tc.function ?? {}) as Json;
-    const entry = this.#calls.get(index) ?? { id: "", name: "", args: "" };
-    if (typeof tc.id === "string" && tc.id) entry.id = tc.id;
-    if (typeof fn.name === "string") entry.name += fn.name;
-    if (typeof fn.arguments === "string") entry.args += fn.arguments;
-    this.#calls.set(index, entry);
-  }
-
-  finish(): StreamEvent[] {
-    const out: StreamEvent[] = [...this.#calls.entries()]
-      .toSorted((x, y) => x[0] - y[0])
-      .map(([index, c]) => ({ type: "tool-call", call: { id: c.id || `call_${index}`, name: c.name, arguments: parseJsonObject(c.args) } }));
-    if (this.#usage) out.push({ type: "usage", usage: this.#usage });
-    out.push({ type: "done", finishReason: this.#finishReason });
-    return out;
-  }
-}
-
-function chatUsage(u: Json): UsageStats {
-  const promptDetails = (u.prompt_tokens_details ?? {}) as Json;
-  const completionDetails = (u.completion_tokens_details ?? {}) as Json;
-  return {
-    inputTokens: num(u.prompt_tokens),
-    outputTokens: num(u.completion_tokens),
-    cacheReadTokens: typeof promptDetails.cached_tokens === "number" ? promptDetails.cached_tokens : undefined,
-    reasoningTokens: num(completionDetails.reasoning_tokens),
-  };
 }
 
 export function toResponsesInput(messages: ChatMessage[]): { instructions: string[]; input: Json[] } {

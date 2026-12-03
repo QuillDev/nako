@@ -16,6 +16,9 @@
     "check": "bun run typecheck && bun run lint && bun run test"
   },
   "dependencies": {
+    "@ai-sdk/openai-compatible": "3.0.98",
+    "@ai-sdk/provider": "4.0.40",
+    "@ai-sdk/provider-utils": "5.0.87",
     "@elysiajs/eden": "^1.4.9",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "elysia": "^1.4.32",

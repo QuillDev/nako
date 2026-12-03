@@ -124,13 +124,10 @@ export function LoadWarning({ me, go }: { me: Me | null; go: (hash: string) => v
   const Icon = first?.icon ?? MemoryStickIcon
   return (
     <Popover.Root onOpenChange={setOpen} open={open}>
-      <Popover.Trigger
-        aria-label={pills.map(pill => pill.text).join(", ") || "Warnings"}
-        className="inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-input px-2.5 font-medium text-xs tabular-nums shadow-xs hover:bg-accent"
-      >
-        <Icon className={cn("size-3.5", first?.critical ? "text-destructive" : "text-amber-600 dark:text-amber-400")} />
-        {first?.text}
-        {pills.length > 1 && <span className="text-muted-foreground">+{pills.length - 1}</span>}
+      <Popover.Trigger asChild>
+        <Button aria-label={pills.map(pill => pill.text).join(", ") || "Warnings"} size="icon" variant="ghost">
+          <Icon className={first?.critical ? "text-destructive" : "text-amber-600 dark:text-amber-400"} />
+        </Button>
       </Popover.Trigger>
       <Popover.Portal>
         <Popover.Content

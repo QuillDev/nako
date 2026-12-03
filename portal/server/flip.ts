@@ -33,7 +33,6 @@ import { miscRoutes } from "./routes/misc.ts";
 import { MachineLoad } from "./machine/machine_load.ts";
 import { MachineOps } from "./machine/machine_ops.ts";
 import { ownerRoutes, restartPanel } from "./routes/owner.ts";
-import { PRService } from "./prs/io.ts";
 import { Voice } from "./voice/voice.ts";
 import type { Store } from "./store/store.ts";
 
@@ -49,11 +48,10 @@ export type FlipOptions = {
 };
 
 /** Python's `Portal.gateway_changed` and `_reset_backend_readers`. */
-function gatewayChanged(hub: Hub, store: Store, inspector: GroupInspector, prs: PRService | null, ops: MachineOps, shown: ShownFiles) {
+function gatewayChanged(hub: Hub, store: Store, inspector: GroupInspector, ops: MachineOps, shown: ShownFiles) {
   return async (connected: boolean) => {
     shown.clear();
     inspector.reset();
-    prs?.invalidateHome();
     // The machine panel rereads the agent's version when one dials in (`ops.gateway_changed`).
     void ops.gatewayChanged(connected)?.catch((error) => console.warn("portal: reading the agent version failed:", error));
     if (connected) {
@@ -128,16 +126,6 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
     search_sessions: (text) => offline.searchSessions(text),
   };
   const inspector = new GroupInspector(activeHome, { previewHosts: previewHostsFor(config.origin), ownHosts: [origin.hostname], clock: options.clock });
-  // serve.py tracks PRs only when `gh` is on PATH, and keeps the snapshot fresh while it runs.
-  // The parity harness gives the front its own tools on top of Python's PATH; `gh` is looked up on Python's.
-  const prs = Bun.which("gh", { PATH: process.env.PORTAL_PARITY_PATH ?? process.env.PATH ?? "" })
-    ? new PRService({ session_prs: () => store.sessionPrs(), set_session_pr_state: (repo, number, state) => store.setSessionPrState(repo as string, Number(number), state as string), chat_groups: () => store.chatGroups() }, activeHome, {
-      viewer: config.githubUser || null,
-      cachePath: join(config.data, "prs-cache.json.gz"),
-      onUpdate: () => hub.broadcast({ kind: "prs.changed" }),
-    })
-    : null;
-  if (prs) void prs.run(() => hub.clients.size > 0).catch((error) => console.warn("portal: PR sync stopped:", error));
   const load = new MachineLoad();
   const clock = options.clock ?? (() => Date.now() / 1000);
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
@@ -153,7 +141,7 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
   const panel = restartPanel(store, api, ops);
   // The restart watchdog runs for the server's life (Python's cleanup_ctx).
   panel.lifecycle();
-  link.onChange = gatewayChanged(hub, store, inspector, prs, ops, shown);
+  link.onChange = gatewayChanged(hub, store, inspector, ops, shown);
 
   /** The calls the pass-through routes make, now over the link instead of the tap. */
   const agent = {
@@ -170,11 +158,11 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
     ...changesRoutes(store, origin, api),
     // Signing out and removing a passkey close the sockets of the logins they end; /ws fills the list.
     ...loginRoutes(store, origin, sockets),
-    ...ownerRoutes(store, origin, { hub: api, backends: link, panel, shown, inspector, prs, environments: options.environments ?? null, machineLoad: load.available ? load : null }),
+    ...ownerRoutes(store, origin, { hub: api, backends: link, panel, shown, inspector, environments: options.environments ?? null, machineLoad: load.available ? load : null }),
     ...socketRoutes(store, origin, api, sockets),
-    ...sessionWriteRoutes(store, origin, api, { prs }),
+    ...sessionWriteRoutes(store, origin, api),
     ...messageRoutes(store, origin, api),
-    ...miscRoutes(store, origin, api, { prs, machineLoad: load.available ? load : null, voice: new Voice(store, join(config.data, "voice")), setThreadMeta: groups.setThreadMeta }),
+    ...miscRoutes(store, origin, api, { prs: null, machineLoad: load.available ? load : null, voice: new Voice(store, join(config.data, "voice")), setThreadMeta: groups.setThreadMeta }),
     ...groupRoutes(groups, (request) => requireLogin(store, request, cookie)),
   };
 

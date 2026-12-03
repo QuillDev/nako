@@ -177,6 +177,22 @@ describe("PortalLink", () => {
     expect(thread.messages[1]!.text).toBe("echo: hi there (1 file)");
   });
 
+  test("posts status updates to the addressed thread without opening another one", async () => {
+    const { portal, link } = await setup();
+    const session = await portal.result("new_thread", "parent-chat", "Parent") as string;
+    expect(await link.post(session, "worker update")).toBe("parent-chat");
+    expect(await link.post("parent-chat", "scheduled update")).toBe("parent-chat");
+    const thread = await portal.result("thread", session) as { messages: { text: string }[] };
+    expect(thread.messages.map((m) => m.text)).toEqual(["worker update", "scheduled update"]);
+    expect(await portal.result("session_of", session)).toBeNull();
+  });
+
+  test("rejects nonexistent threads instead of creating a chat at that address", async () => {
+    const { portal, link } = await setup();
+    await expect(link.post("missing-thread", "update")).rejects.toThrow();
+    expect(await portal.result("session_of", "missing-thread")).toBeNull();
+  });
+
   test("stops a running turn when the portal sends /stop", async () => {
     const { portal } = await setup({
       ...createStubFacade(),

@@ -299,7 +299,8 @@ async function serve(argv: string[]) {
       deliverers,
       loadSkill: (name) => skills.view(name)?.content ?? null,
       onAttachToSession: async (target, text) => {
-        if (!target.chatId) return;
+        // Portal already saved the message when it delivered it.
+        if (!target.chatId || target.platform === "portal") return;
         const chat = await runtime.findChat(target.platform, target.chatId, prof);
         if (chat) await runtime.store.appendMessage({ sessionId: chat.id, role: "assistant", content: text });
       },

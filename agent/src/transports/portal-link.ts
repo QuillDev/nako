@@ -472,17 +472,26 @@ export class PortalLink {
 
   /** Posts a message into a portal thread outside a turn (cron, another platform); returns the chat. */
   async post(chat: string, text: string): Promise<string> {
-    let target = chat || HOME_CHANNEL;
-    let title: string | undefined = CHANNELS[target];
+    const target = chat || HOME_CHANNEL;
+    let session: SessionRow | null;
     if (target === NEW_THREAD) {
-      target = randomUUID().replaceAll("-", "").slice(0, 16);
-      title = (text.trim().split("\n")[0] || "new thread").slice(0, 80);
+      const chatId = randomUUID().replaceAll("-", "").slice(0, 16);
+      const title = (text.trim().split("\n")[0] || "new thread").slice(0, 80);
+      session = await this.runtime.ensureChat("portal", chatId, { title });
+    } else if (target === HOME_CHANNEL) {
+      session = await this.runtime.ensureChat("portal", target, { title: CHANNELS[target] });
+    } else {
+      const row = await this.runtime.store.getSession(target);
+      if (row && (row.source !== "portal" || (row.profile_name ?? "default") !== this.runtime.profile || row.ended_at !== null)) {
+        throw new ValueError(`Portal thread not found: ${target}`);
+      }
+      session = row ?? await this.runtime.findChat("portal", target);
     }
-    const session = await this.runtime.ensureChat("portal", target, { title });
+    if (!session?.chat_id) throw new ValueError(`Portal thread not found: ${target}`);
     await this.runtime.store.appendMessage({ sessionId: session.id, role: "assistant", content: text });
-    this.tell("outgoing", target, randomUUID().replaceAll("-", ""), text);
+    this.tell("outgoing", session.chat_id, randomUUID().replaceAll("-", ""), text);
     this.tell("sessions_changed");
-    return target;
+    return session.chat_id;
   }
 
   async #portalSession(id: string): Promise<SessionRow | null> {

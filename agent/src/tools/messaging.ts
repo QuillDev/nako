@@ -41,7 +41,7 @@ export function createMessagingTools(send: SendMessageFn, slack?: () => SlackAct
     defineTool({
       name: "send_message",
       description:
-        "Send a message to a connected platform or chat target: 'portal:new' (posts into a new portal chat but starts no agent turn; for a working thread use spawn_thread), 'portal:inbox', 'portal:<chat_id>', 'discord', 'discord:<channel_id>', 'slack', 'slack:<channel_id>', 'slack:<channel_id>:<thread_ts>', or 'origin'. Write markdown; the connector converts it (Slack tables become table blocks). Optional media_files attaches local image/file paths. Slack returns the posted message ts values for slack_message edits. For Slack, if no message is warranted, skip the call or pass only NO_REPLY without attachments.",
+        "Send a message to a connected platform or chat target: 'portal:new' (posts into a new portal chat but starts no agent turn; for a working thread use spawn_thread), 'portal:inbox', 'portal:<chat_id>' or 'portal:<session_id>' for an existing portal thread, 'discord', 'discord:<channel_id>', 'slack', 'slack:<channel_id>', 'slack:<channel_id>:<thread_ts>', or 'origin'. Write markdown; the connector converts it (Slack tables become table blocks). Optional media_files attaches local image/file paths. Slack returns the posted message ts values for slack_message edits. For Slack, if no message is warranted, skip the call or pass only NO_REPLY without attachments.",
       parameters: z.object({
         target: z.string().min(1),
         message: z.string(),

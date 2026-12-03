@@ -51,7 +51,7 @@ const HELP = `nako-bun: the Nako Bun runtime
   secret list | set <name> [--note <text>] | get <name> | remove <name> | run <name> -- <command...>   [--profile <name>]
   slack post <channel>[:<thread_ts>] [--file <path>]... [--blocks <json file>] [--no-previews] < message   post markdown through the Slack connector; prints the ts
   slack edit <channel> <ts> [--blocks <json file>] < message | delete <channel> <ts> | download <file id or url> [--dir <dir>]   [--profile <name>]
-  slack backfill [--channel <id>]... [--dry-run] [--profile <name>]   rebuild the gateway log from Slack history for chats the bot posted in; safe to rerun
+  slack backfill [--channel <id>]... [--dry-run] [--pace <seconds>] [--profile <name>]   rebuild the gateway log from Slack history for chats the bot posted in; safe to rerun; one call every 3s unless --pace says otherwise
   profile list | create <name>
   status
   auth
@@ -698,9 +698,11 @@ async function pipedText(): Promise<string> {
 }
 
 /** Rebuilds the gateway log from Slack history; progress goes to stderr, the totals to stdout. */
-async function slackBackfill(runtime: NakoRuntime, botToken: string, values: { profile?: string; channel?: string[]; "dry-run"?: boolean }): Promise<void> {
+async function slackBackfill(runtime: NakoRuntime, botToken: string, values: { profile?: string; channel?: string[]; "dry-run"?: boolean; pace?: string }): Promise<void> {
   const dryRun = values["dry-run"] ?? false;
-  const counts = await backfillSlack({ store: runtime.store, profile: values.profile ?? "default", botToken, channels: values.channel, dryRun,
+  const pace = values.pace === undefined ? undefined : Number(values.pace);
+  if (pace !== undefined && !(pace >= 0)) fail("--pace takes seconds between calls, like 3");
+  const counts = await backfillSlack({ store: runtime.store, profile: values.profile ?? "default", botToken, channels: values.channel, dryRun, pace,
     progress: (line) => console.error(line) });
   console.log(JSON.stringify({ ok: true, dry_run: dryRun, ...counts }));
 }
@@ -712,7 +714,7 @@ async function slackCommand(argv: string[]): Promise<void> {
     args: rest,
     allowPositionals: true,
     options: { profile: { type: "string" }, file: { type: "string", multiple: true }, blocks: { type: "string" }, dir: { type: "string" }, "no-previews": { type: "boolean" },
-      channel: { type: "string", multiple: true }, "dry-run": { type: "boolean" } },
+      channel: { type: "string", multiple: true }, "dry-run": { type: "boolean" }, pace: { type: "string" } },
   });
   const home = getProfileHome(validateProfileName(values.profile ?? "default"), getRootHome());
   const env: Record<string, string | undefined> = { ...loadProfileEnv(home), ...process.env };

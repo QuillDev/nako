@@ -34,6 +34,9 @@ const PageSchema = z.looseObject({
 });
 
 /** Messages Slack keeps for housekeeping (joins, topic changes), not anything anyone said. */
+/** Seconds between Slack calls unless told otherwise: about 20 a minute, well under the history limit. */
+const DEFAULT_PACE = 3;
+
 const HOUSEKEEPING = new Set(["channel_join", "channel_leave", "group_join", "group_leave", "channel_topic", "channel_purpose", "channel_name", "bot_add", "bot_remove"]);
 
 export type BackfillOptions = {
@@ -46,6 +49,11 @@ export type BackfillOptions = {
   dryRun?: boolean;
   /** Only these conversations; every one the bot is in when unset. */
   channels?: string[];
+  /**
+   * Seconds between Slack calls. The live gateway reads history on the same token and limits, so
+   * the backfill goes slowly by default to leave it the room.
+   */
+  pace?: number;
   progress?: (line: string) => void;
 };
 
@@ -57,18 +65,25 @@ class SlackReader {
   readonly #fetch: typeof fetch;
   readonly #token: string;
   readonly #names = new Map<string, string | null>();
+  readonly #gapMs: number;
+  #last = 0;
 
   constructor(options: BackfillOptions) {
     this.#api = options.api ?? "https://slack.com/api";
     this.#fetch = options.fetch ?? fetch;
     this.#token = options.botToken;
+    this.#gapMs = (options.pace ?? DEFAULT_PACE) * 1000;
   }
 
   async call(method: string, params: Record<string, string>): Promise<unknown> {
     for (let attempt = 0; attempt < 20; attempt += 1) {
+      const wait = this.#last + this.#gapMs - Date.now();
+      if (wait > 0) await Bun.sleep(wait);
+      this.#last = Date.now();
       const res = await this.#fetch(`${this.#api}/${method}`, { method: "POST", headers: { Authorization: `Bearer ${this.#token}` }, body: new URLSearchParams(params) });
       if (res.status === 429) {
-        await Bun.sleep(Number(res.headers.get("retry-after") ?? "1") * 1000);
+        // Twice what Slack asks, so the live gateway gets the room back first.
+        await Bun.sleep(Number(res.headers.get("retry-after") ?? "1") * 2000);
         continue;
       }
       return res.json();

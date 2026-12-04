@@ -117,6 +117,8 @@ export class Hub {
   readonly turnSessions = new Map<string, [string, number]>();
   /** Chats whose next turn started from a /command and may rotate their session mid-turn. */
   readonly commandTurns = new Set<string>();
+  /** The thread each chat's running turn started in, commands included, so a handoff mid-turn is seen. */
+  readonly startedIn = new Map<string, string>();
   /** The last sticker frame sent, so one goes out only when what she shows changes. */
   shownSticker: StickerFrame | null = null;
   /** Fire-and-forget work in flight (Python's `_tasks`). */
@@ -334,8 +336,10 @@ export class Hub {
     const opened = await this.openedState(session, or(get(thread, "title"), ""), get(thread, "source"), item(thread, "messages") as unknown[], get(thread, "last_active"));
     const next = get(thread, "next");
     const refreshFrom = get(thread, "refreshFrom");
+    const movedTo = get(thread, "moved_to");
     return { ...opened, start: 0, cursor: Number(item(thread, "cursor")),
-      ...(next ? { next: Number(next) } : {}), ...(refreshFrom ? { refreshFrom: Number(refreshFrom) } : {}) };
+      ...(next ? { next: Number(next) } : {}), ...(refreshFrom ? { refreshFrom: Number(refreshFrom) } : {}),
+      ...(movedTo ? { moved_to: String(movedTo) } : {}) };
   }
 
   async threadStatus(session: string, last: number, tools: number) {
@@ -595,6 +599,15 @@ export class Hub {
   async turnStarted(chat: string) {
     const session = await this.sessionOf(chat);
     if (session === null) return;
+    // A handoff continues the same turn in a new thread: the chat on screen follows it.
+    const prev = this.startedIn.get(chat);
+    this.startedIn.set(chat, session);
+    if (prev !== undefined && prev !== session && this.running.has(prev)) {
+      this.running.delete(prev);
+      this.progress.delete(prev);
+      this.status.delete(prev);
+      await this.broadcast({ kind: "session.moved", from: prev, to: session });
+    }
     if (this.commandTurns.has(chat)) {
       this.commandTurns.delete(chat);
       this.turnSessions.delete(chat);
@@ -608,6 +621,7 @@ export class Hub {
   }
 
   async turnFinished(chat: string, outcome: unknown) {
+    this.startedIn.delete(chat);
     const started = this.turnSessions.get(chat);
     this.turnSessions.delete(chat);
     // Always resolve fresh: context compaction or /new can rotate chat -> child session mid-turn.

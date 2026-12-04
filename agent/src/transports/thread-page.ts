@@ -1,7 +1,8 @@
 import type { SessionStore, TranscriptRow } from "../db/sessions.ts";
 import type { SessionRow } from "../db/schemas.ts";
 import { storedToolCalls } from "../db/tool-calls.ts";
-import { PUBLISHED_KINDS, RESTATED, asNotification, forApp, fromThread, isSilenceMarker, markPosts, openedMessages, page, withoutSteerOrigin } from "../../../portal/server/transcript/transcript.ts";
+import { HANDOFF_KIND } from "../agent/loop.ts";
+import { PAGE_MESSAGES, PUBLISHED_KINDS, RESTATED, asNotification, forApp, fromThread, isSilenceMarker, markPosts, openedMessages, page, withoutSteerOrigin } from "../../../portal/server/transcript/transcript.ts";
 
 const RESULT_CHARS = 2000;
 const CONTEXT_CHARS = 80;
@@ -41,27 +42,36 @@ function isFinishedReply(row: TranscriptRow) {
   return row.role === "assistant" && !row.tool_calls && (row.finish_reason === "stop" || row.finish_reason === "end_turn");
 }
 
+/** Where a handed-off thread starts: drawn as a divider with Nako's note, not as a message. */
+function handoffMessage(row: TranscriptRow): Record<string, unknown> {
+  const note = (row.content ?? "").replace(/^\[[^\n]*\]\n+/, "");
+  return { role: "user", text: note, row_id: row.id, timestamp: row.timestamp, origin: { type: "handoff", id: row.sender_id ?? null } };
+}
+
+/** One stored row as the portal draws it, or null when it isn't drawn. */
+function rowMessage(row: TranscriptRow, calls: Map<string, CallInfo>, results: boolean): Record<string, unknown> | null {
+  if (row.role === "tool") return toolMessage(row, row.tool_call_id ? calls.get(row.tool_call_id) : undefined, results);
+  if (row.display_kind === HANDOFF_KIND) return handoffMessage(row);
+  if ((row.role !== "user" && row.role !== "assistant") || !row.content?.trim()) return null;
+  return {
+    role: row.role,
+    text: row.content,
+    ...(isFinishedReply(row) ? { ended: true } : {}),
+    row_id: row.id,
+    timestamp: row.timestamp,
+    ...(row.display_kind ? { display_kind: row.display_kind } : {}),
+    ...(row.role === "user" && row.sender_type ? { origin: { type: row.sender_type, id: row.sender_id ?? null } } : {}),
+    ...(row.reasoning ? { reasoning: row.reasoning } : {}),
+  };
+}
+
 /** A transcript in the portal's display shape: prompts, replies, and tool calls with results.
  * `calls`: the tool calls made before these rows. `results`: keep the start of each tool's result. */
 export function projectThread(rows: readonly TranscriptRow[], calls = new Map<string, CallInfo>(), results = true): Record<string, unknown>[] {
   const messages: Record<string, unknown>[] = [];
   for (const row of rows) {
     if (row.role === "assistant" && row.tool_calls) collectCalls(row.tool_calls, calls);
-    let message: Record<string, unknown> | null = null;
-    if (row.role === "tool") {
-      message = toolMessage(row, row.tool_call_id ? calls.get(row.tool_call_id) : undefined, results);
-    } else if ((row.role === "user" || row.role === "assistant") && row.content?.trim()) {
-      message = {
-        role: row.role,
-        text: row.content,
-        ...(isFinishedReply(row) ? { ended: true } : {}),
-        row_id: row.id,
-        timestamp: row.timestamp,
-        ...(row.display_kind ? { display_kind: row.display_kind } : {}),
-        ...(row.role === "user" && row.sender_type ? { origin: { type: row.sender_type, id: row.sender_id ?? null } } : {}),
-        ...(row.reasoning ? { reasoning: row.reasoning } : {}),
-      };
-    }
+    const message = rowMessage(row, calls, results);
     if (message) messages.push(message);
   }
   return messages;
@@ -147,11 +157,36 @@ async function visibleWindow(store: SessionStore, session: SessionRow, window: T
   return shown.filter(m => Number(m.row_id) >= first! && Number(m.row_id) <= last!);
 }
 
+/** The thread this one was handed off from, whose rows read as the same chat above it. */
+async function handedFrom(store: SessionStore, session: SessionRow): Promise<SessionRow | null> {
+  if (!session.parent_session_id) return null;
+  const parent = await store.getSession(session.parent_session_id);
+  return parent?.end_reason === "handoff" ? parent : null;
+}
+
 /** The storage window bounds tool-only and hidden history too. An empty display page can
  * still carry a cursor. since is inclusive so the previous last reply can lose its ended flag. */
-export async function readThreadPage(store: SessionStore, session: SessionRow, before: number | null, since: number | null) {
+/**
+ * A page of a chat. Paging up past a handed-off thread's first row continues in the thread it came
+ * from; row ids grow across sessions, so the same cursor reads on in the older one.
+ */
+export async function readThreadPage(store: SessionStore, session: SessionRow, before: number | null, since: number | null): Promise<ThreadPage> {
   const forward = since !== null && since > 0;
+  const parent = forward ? null : await handedFrom(store, session);
   const batch = await store.getMessageWindow(session.id, { before, after: since || null, limit: RAW_PAGE });
+  if (parent && before !== null && batch.rows.length === 0) return readThreadPage(store, parent, before, null);
+  const own = await ownPage(store, session, batch, before, since, parent !== null);
+  // A thread that just started shows the end of the one before it too, so it opens as one chat.
+  if (!parent || before !== null || forward || own.messages.length >= PAGE_MESSAGES || own.cursor !== (batch.rows[0]?.id ?? 0)) return own;
+  const older = await readThreadPage(store, parent, own.cursor || null, null);
+  return { ...own, cursor: older.cursor, messages: [...older.messages, ...own.messages] };
+}
+
+type ThreadPage = { title: string; source: string; cursor: number; next: number | undefined; refreshFrom: unknown; messages: Record<string, unknown>[]; last_active: number | null };
+
+async function ownPage(store: SessionStore, session: SessionRow, batch: { rows: TranscriptRow[]; more: boolean }, before: number | null,
+  since: number | null, continues: boolean): Promise<ThreadPage> {
+  const forward = since !== null && since > 0;
   const eligible = await visibleWindow(store, session, batch.rows, forward || batch.more, forward ? batch.more : before !== null);
   const first = batch.rows[0]?.id ?? since ?? 0, last = batch.rows.at(-1)?.id;
   const moreBefore = forward ? await store.hasRowsBefore(session.id, first) : batch.more;
@@ -160,7 +195,7 @@ export async function readThreadPage(store: SessionStore, session: SessionRow, b
   await fillTools(store, session.id, messages);
   return {
     title: session.title ?? "", source: session.source,
-    cursor: from ? Number(messages[0]!.row_id) : moreBefore ? first : 0,
+    cursor: from ? Number(messages[0]!.row_id) : moreBefore || continues ? first : 0,
     next: forward && batch.more ? last! + 1 : undefined,
     refreshFrom: messages.at(-1)?.row_id ?? last,
     messages: messages.map(forApp), last_active: await store.lastShownTimestamp(session.id),

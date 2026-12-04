@@ -30,6 +30,27 @@ export function estimateTokens(messages: ChatMessage[], systemPrompt = ""): numb
   return Math.ceil(chars / 4);
 }
 
+/** Chars per token for the handoff check: low on purpose, so code, JSON and non-English text don't run past it. */
+const SAFE_CHARS_PER_TOKEN = 3;
+/** What one image may cost; most providers charge well under this. */
+const SAFE_IMAGE_TOKENS = 2_000;
+
+/**
+ * A count of what a request will cost that errs high: the system prompt, every message with its
+ * images, tool calls and reasoning, and the tool definitions sent with it.
+ */
+export function generousTokens(messages: ChatMessage[], systemPrompt = "", tools: unknown[] = []): number {
+  let chars = systemPrompt.length + (tools.length ? JSON.stringify(tools).length : 0);
+  let images = 0;
+  for (const msg of messages) {
+    chars += messageText(msg.content).length + 32;
+    if (Array.isArray(msg.content)) images += msg.content.filter((part) => part.type === "image").length;
+    for (const call of msg.toolCalls ?? []) chars += call.name.length + JSON.stringify(call.arguments).length;
+    if (msg.reasoning) chars += msg.reasoning.length;
+  }
+  return Math.ceil(chars / SAFE_CHARS_PER_TOKEN) + images * SAFE_IMAGE_TOKENS;
+}
+
 export function isSummaryRow(row: MessageRow): boolean {
   return row.role === "system" && row.finish_reason === COMPACTION_FINISH_REASON;
 }

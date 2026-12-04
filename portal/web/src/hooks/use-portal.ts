@@ -185,6 +185,11 @@ export function usePortal() {
     try {
       const opened = await (opening || open?.loading ? read(session, since) : readSessionPage(session, since))
       if (!valid()) return
+      // An old link to a thread that was handed off: open the chat where it continues.
+      if (opened.moved_to) {
+        location.replace(`#/c/${opened.moved_to}`)
+        return
+      }
       const base = currentRef.current!
       const merged = reconcileSession(base, opened, since)
       remember(cacheRef.current, merged, Date.now())
@@ -275,6 +280,22 @@ export function usePortal() {
         case "backend.changed":
           applyBackend({ active: frame.active, backends: frame.backends })
           return
+        case "session.moved": {
+          // Same chat, new thread: keep what's on screen, listen to the new thread, and swap the address quietly.
+          const open = currentRef.current
+          if (open?.session !== frame.from) return
+          // Messages sent in the old thread still belong to this chat; reread it whole, since its saved
+          // rows now sit in the thread before (the new thread's first page includes them).
+          const moved = { ...open, session: frame.to, refreshFrom: undefined }
+          currentRef.current = moved
+          setCurrent(moved)
+          updateOutbox(items => items.map(i => (i.session === frame.from ? { ...i, session: frame.to } : i)))
+          if (socketRef.current?.readyState === WebSocket.OPEN) socketRef.current.send(JSON.stringify({ watch: frame.to }))
+          location.replace(`#/c/${frame.to}`)
+          loadSessions()
+          void refresh(frame.to)
+          return
+        }
       }
       const open = currentRef.current
       if (!open || frame.session !== open.session) return

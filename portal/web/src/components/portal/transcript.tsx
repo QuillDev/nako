@@ -1,4 +1,4 @@
-import { AlertCircleIcon, CheckIcon, ClockIcon, CopyIcon, CornerDownLeftIcon, FileIcon, ForwardIcon, ImageOffIcon, LoaderCircleIcon, LoaderIcon, PauseIcon, ThumbsDownIcon, ThumbsUpIcon, Volume2Icon, XIcon } from "lucide-react"
+import { AlertCircleIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, ClockIcon, CopyIcon, CornerDownLeftIcon, FileIcon, ForwardIcon, ImageOffIcon, LoaderCircleIcon, LoaderIcon, PauseIcon, ThumbsDownIcon, ThumbsUpIcon, Volume2Icon, XIcon } from "lucide-react"
 import { createContext, memo, type MouseEvent, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react"
 import { useStickToBottomContext } from "use-stick-to-bottom"
 import { ChainOfThought, ChainOfThoughtContent, ChainOfThoughtHeader, ChainOfThoughtStep } from "@/components/ai-elements/chain-of-thought"
@@ -34,6 +34,7 @@ type Block =
   | { kind: "tools"; key: string; steps: Step[] }
   | { kind: "note"; key: string; text: string }
   | { kind: "system"; key: string; text: string; at?: number }
+  | { kind: "handoff"; key: string; note: string }
 
 // A command's output, placed after the message it followed (`at` counts from messages[0]).
 export type Note = { at: number; text: string; key: string }
@@ -69,6 +70,11 @@ function blocks(messages: HistoryMessage[], notes: Note[] = []): Block[] {
     }
     // Another thread's message is Nako's own words, so it reads as hers, under that thread's name.
     // A background job's notice or Nako's own nudge isn't the person talking: a quiet line, not their bubble.
+    // Where a handed-off thread starts: a divider back to the thread before it, with Nako's note folded.
+    if (m.role === "user" && m.origin?.type === "handoff") {
+      out.push({ kind: "handoff", key, note: m.text })
+      return
+    }
     if (m.role === "user" && (m.origin?.type === "process" || m.origin?.type === "agent")) {
       out.push({ kind: "system", key, text: m.text, at })
       return
@@ -110,6 +116,21 @@ const SystemNote = memo(function SystemNote({ text, at }: { text: string; at?: n
         {at !== undefined && <span className="shrink-0">· {timeOf(at)}</span>}
       </button>
       {open && rest.length > 0 && <pre className="whitespace-pre-wrap break-words font-sans">{rest.join("\n")}</pre>}
+    </div>
+  )
+})
+
+// The earlier thread sits right above in the same scroll, so the line is a marker, not a link.
+const HandoffDivider = memo(function HandoffDivider({ note }: { note: string }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <div className="flex flex-col gap-2 text-muted-foreground text-xs" data-handoff>
+      <p className="flex items-center gap-3 before:h-px before:flex-1 before:bg-border after:h-px after:flex-1 after:bg-border">new thread</p>
+      <button className="flex items-center gap-1.5 self-start" onClick={() => setOpen(o => !o)} type="button">
+        {open ? <ChevronDownIcon className="size-3.5" /> : <ChevronRightIcon className="size-3.5" />}
+        handoff note
+      </button>
+      {open && <div className="border-border border-l-2 pl-3 text-sm"><MessageResponse>{note}</MessageResponse></div>}
     </div>
   )
 })
@@ -723,6 +744,8 @@ const HistoryBlocks = memo(function HistoryBlocks({
           <CommandNote key={b.key} text={b.text} />
         ) : b.kind === "system" ? (
           <SystemNote at={b.at} key={b.key} text={b.text} />
+        ) : b.kind === "handoff" ? (
+          <HandoffDivider key={b.key} note={b.note} />
         ) : (
           <Steps key={b.key} steps={b.steps} />
         ),
@@ -749,7 +772,9 @@ const LiveTail = memo(function LiveTail({
       {pending.map((m, i) => (
         <Assistant key={m.id} session={session} streaming={running && i === pending.length - 1} text={m.text} />
       ))}
-      {running && !pending.length && <Shimmer className="self-start text-sm">working…</Shimmer>}
+      {running && !pending.length && (
+        <Shimmer className="self-start text-sm">{live?.tools.some(t => t.id === "handoff" && t.state === "running") ? "starting a new thread…" : "working…"}</Shimmer>
+      )}
     </>
   )
 })

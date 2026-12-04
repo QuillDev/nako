@@ -65,7 +65,7 @@ export type Sender = { session: string; title: string }
 
 // Who sent a user-role row, as the agent saved it: the person, another thread, a cron job, a
 // background process, or Nako herself. Rows saved before this existed have none.
-export type Origin = { type: "user" | "thread" | "cron" | "process" | "agent"; id: string | null }
+export type Origin = { type: "user" | "thread" | "cron" | "process" | "agent" | "handoff"; id: string | null }
 
 export type MessageDelivery = "sending" | "queued" | "failed"
 
@@ -122,6 +122,8 @@ export type OpenSession = {
   live?: Live
   // User messages accepted while the turn runs and waiting in the steering queue.
   queued?: QueuedMessage[]
+  // This thread was handed off; the chat continues in this one.
+  moved_to?: string
 }
 
 // What the gateway has sent in a chat and not saved yet: a reply streaming in (each edit
@@ -159,3 +161,5 @@ export type Frame =
   | { kind: "mcp.changed" }
   | { kind: "prs.changed" }
   | { kind: "event"; session: string; type: string; payload: Record<string, unknown> }
+  // The open chat was handed off and continues in a new thread.
+  | { kind: "session.moved"; from: string; to: string }

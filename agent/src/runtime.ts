@@ -8,6 +8,7 @@ import type { AppDatabase } from "./db/database.ts";
 import type { MessageRow, SessionRow } from "./db/schemas.ts";
 import { fitImageForModelSync, sniffImageType } from "./tools/vision.ts";
 import { type MessageSender, SessionStore } from "./db/sessions.ts";
+import { GatewayView } from "./db/gateway-view.ts";
 import { PlatformLog } from "./db/platform-log.ts";
 import { VoteStore } from "./db/votes.ts";
 import { readBuildInfo } from "./build-info.ts";
@@ -271,6 +272,7 @@ export class NakoRuntime {
   readonly store: SessionStore;
   readonly votes: VoteStore;
   readonly platformLog: PlatformLog;
+  readonly gatewayView: GatewayView;
   facade: AgentRuntimeFacade;
   #profile: string;
   readonly #vaults = new Map<string, SecretsVault>();
@@ -287,6 +289,7 @@ export class NakoRuntime {
     this.store = new SessionStore(options.database);
     this.votes = new VoteStore(this.store);
     this.platformLog = new PlatformLog(this.store);
+    this.gatewayView = new GatewayView(this.store);
     this.facade = options.facade ?? createStubFacade();
     this.#profile = validateProfileName(options.profile ?? "default");
   }

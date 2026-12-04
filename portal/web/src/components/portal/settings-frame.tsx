@@ -1,5 +1,5 @@
 import type { ReactNode } from "react"
-import { CircleAlertIcon, BellIcon, GaugeIcon, BoxesIcon, ChartLineIcon, ChevronRightIcon, KeyRoundIcon, type LucideIcon, BlocksIcon, NetworkIcon, PlugIcon, SlidersHorizontalIcon, SparklesIcon, ThumbsUpIcon, UserIcon } from "lucide-react"
+import { CircleAlertIcon, BellIcon, GaugeIcon, BoxesIcon, ChartLineIcon, ChevronRightIcon, KeyRoundIcon, type LucideIcon, BlocksIcon, NetworkIcon, PlugIcon, ScrollTextIcon, SlidersHorizontalIcon, SparklesIcon, ThumbsUpIcon, UserIcon } from "lucide-react"
 import { navigate } from "@/hooks/use-portal"
 import { cn } from "@/lib/utils"
 import { PageHeader } from "./header"
@@ -58,6 +58,7 @@ export function SettingsFrame({ page, hasEnvironments, environmentsTitle, unavai
         { id: "performance", label: "Performance", icon: GaugeIcon },
         { id: "usage", label: "Usage", icon: ChartLineIcon, unavailable: unavailable.usage },
         { id: "votes", label: "Votes", icon: ThumbsUpIcon },
+        { id: "gateway-log", label: "Gateway log", icon: ScrollTextIcon },
         { id: "providers", label: "Providers", icon: PlugIcon, unavailable: unavailable.providers },
         { id: "secrets", label: "Secrets", icon: KeyRoundIcon, unavailable: unavailable.secrets },
         { id: "mcp", label: "MCP servers", icon: BlocksIcon, unavailable: unavailable.mcp },

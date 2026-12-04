@@ -131,6 +131,54 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
       }
       return json(await call("votes", platform, vote, float(before)));
     },
+    "GET /api/reactions": async (request) => {
+      signedIn(request);
+      const params = query(request);
+      const platform = params.get("platform") || null;
+      const emoji = params.get("emoji") || null;
+      const before = cursor(params.get("before"));
+      if ((platform && !/^[a-z]{1,20}$/.test(platform)) || (emoji && emoji.length > 100) || (before !== null && !(before > 0 && before < MAX_SAFE))) {
+        throw rawJsonError(400, '{"error":"Invalid reactions request"}');
+      }
+      return json(await call("reactions", platform, emoji, float(before)));
+    },
+    "GET /api/reactions/emojis": async (request) => {
+      signedIn(request);
+      return json(await call("reaction_emojis"));
+    },
+    "GET /api/gateway/log": async (request) => {
+      signedIn(request);
+      const params = query(request);
+      const filters: Record<string, unknown> = {};
+      for (const name of ["platform", "channel", "user", "kind", "text"]) {
+        const value = params.get(name);
+        if (!value) continue;
+        if (value.length > 200) throw rawJsonError(400, '{"error":"Invalid gateway log request"}');
+        filters[name] = value;
+      }
+      const before = cursor(params.get("before"));
+      if (before !== null && !(before > 0 && before < MAX_SAFE)) throw rawJsonError(400, '{"error":"Invalid gateway log request"}');
+      if (before !== null) filters.before = before;
+      return json(await call("gateway_log", filters));
+    },
+    "GET /api/gateway/filters": async (request) => {
+      signedIn(request);
+      return json(await call("gateway_filters"));
+    },
+    "GET /api/gateway/message": async (request) => {
+      signedIn(request);
+      const params = query(request);
+      const platform = params.get("platform") || "", channel = params.get("channel") || "", message = params.get("message") || "";
+      if (!/^[a-z]{1,20}$/.test(platform) || !channel || channel.length > 200 || !message || message.length > 200) {
+        throw rawJsonError(400, '{"error":"Invalid message request"}');
+      }
+      try {
+        return json(await call("gateway_message", platform, channel, message));
+      } catch (error) {
+        if (error instanceof PyValueError) throw rawJsonError(404, '{"error":"No message with that id"}');
+        throw error;
+      }
+    },
     "GET /api/commands": async (request) => {
       signedIn(request);
       return json(await call("commands"));

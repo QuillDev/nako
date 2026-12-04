@@ -26,6 +26,9 @@ export const HOME_CHANNEL = "inbox";
 export const NEW_THREAD = "new";
 export const CHANNELS: Record<string, string> = { inbox: "Notifications" };
 
+/** A filter value from the portal: a non-empty string, else none. */
+const str = (v: unknown) => (typeof v === "string" && v ? v : null);
+
 /** Turns sent per page of timings. */
 const TIMINGS_PAGE = 50;
 
@@ -39,7 +42,7 @@ export const BACKEND_SYNC = [
   "mcp_install", "mcp_add", "mcp_set_enabled", "mcp_remove", "mcp_test", "mcp_set_tools", "mcp_start_signin",
   "mcp_signin", "mcp_cancel_signin", "mcp_oauth_callback", "model_options", "set_model_options", "session_model",
   "slack_judge", "set_slack_judge",
-  "votes", "chat_votes", "set_vote",
+  "votes", "chat_votes", "set_vote", "reactions", "reaction_emojis", "gateway_log", "gateway_filters", "gateway_message",
 ] as const;
 export const BACKEND_ASYNC = ["restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "resolve", "set_session_model"] as const;
 export const HUB_CALLS = [
@@ -584,6 +587,20 @@ export class PortalLink {
     const rt = this.runtime;
     const db = rt.store.db;
     return {
+      reactions: (platform?: string | null, emoji?: string | null, before?: number | null) =>
+        rt.gatewayView.reactions(rt.profile, { platform: platform ? String(platform) : null, emoji: emoji ? String(emoji) : null, before: before ?? null }),
+      reaction_emojis: () => rt.gatewayView.emojis(rt.profile),
+      gateway_log: (filters?: Record<string, unknown> | null) => {
+        const f = filters ?? {};
+        return rt.gatewayView.stream(rt.profile, { platform: str(f.platform), channel: str(f.channel), user: str(f.user), kind: str(f.kind),
+          text: str(f.text), before: typeof f.before === "number" ? f.before : null });
+      },
+      gateway_filters: () => rt.gatewayView.filters(rt.profile),
+      gateway_message: async (platform: string, channel: string, messageId: string) => {
+        const found = await rt.gatewayView.message(rt.profile, String(platform), String(channel), String(messageId));
+        if (!found) throw new ValueError("No message with that id");
+        return found;
+      },
       votes: (platform?: string | null, vote?: number | null, before?: number | null) =>
         rt.votes.list(rt.profile, { platform: platform ? String(platform) : null, vote: vote === 1 || vote === -1 ? vote : null, before: before ?? null }),
       chat_votes: async (session: string) => {

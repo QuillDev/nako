@@ -221,6 +221,7 @@ function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
     });
     discord = transport;
     deliverers.discord = (to, text) => transport.deliver(to.chatId, text);
+    runtime.gatewayView.nameChannels("discord", (channel) => transport.channelName(channel));
   }
 
   let slack: SlackTransport | null = null;
@@ -236,6 +237,7 @@ function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
     });
     slack = transport;
     deliverers.slack = (to, text) => transport.deliver(to.chatId, text, to.threadId);
+    runtime.gatewayView.nameChannels("slack", (channel) => transport.channelName(channel));
   }
 
   return { portal, discord, slack };

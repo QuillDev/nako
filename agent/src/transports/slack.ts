@@ -558,6 +558,19 @@ export class SlackTransport {
     return this.runtime.platformLog.record({ profile: this.#options.profile ?? this.runtime.profile, platform: "slack", ...event });
   }
 
+  /** A channel's display name (#name, or the person's name for a DM), for the portal's Gateway log. */
+  async channelName(channel: string): Promise<string | null> {
+    // conversations.info, like other read methods, takes a form body.
+    const res = await this.#fetch(`${this.#api}/conversations.info`, {
+      method: "POST", headers: { Authorization: `Bearer ${this.#options.botToken}` }, body: new URLSearchParams({ channel }),
+    });
+    const info = z.looseObject({ ok: z.boolean(), channel: z.looseObject({ name: z.string().optional(), is_im: z.boolean().optional(),
+      user: z.string().optional() }).optional() }).parse(await res.json());
+    const c = info.channel;
+    if (c?.is_im) return c.user ? this.#displayName({ user: c.user }) : null;
+    return c?.name ? `#${c.name}` : null;
+  }
+
   /** Logs what was decided about an incoming message. */
   #decided(event: SlackMessage, detail: string, reason?: string | null): Promise<void> {
     return this.#log({ kind: "decision", channel: event.channel, threadId: event.thread_ts, targetId: event.ts, userId: event.user ?? event.bot_id, detail, reason });

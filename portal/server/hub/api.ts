@@ -30,7 +30,8 @@ export type BackendMethod =
   | "account_signin" | "cancel_account_signin" | "remove_account" | "mcp_servers" | "mcp_catalog" | "mcp_install"
   | "mcp_add" | "mcp_set_enabled" | "mcp_remove" | "mcp_test" | "mcp_set_tools" | "mcp_start_signin" | "mcp_signin"
   | "mcp_cancel_signin" | "mcp_oauth_callback" | "model_options" | "set_model_options" | "session_model" | "votes"
-  | "chat_votes" | "set_vote" | "slack_judge" | "set_slack_judge"
+  | "chat_votes" | "set_vote" | "slack_judge" | "set_slack_judge" | "reactions" | "reaction_emojis" | "gateway_log" | "gateway_filters"
+  | "gateway_message"
   // BACKEND_ASYNC
   | "restart_work" | "restart_thread" | "gateway_handoff" | "new_thread" | "adopt" | "inbound" | "resolve" | "set_session_model";
 

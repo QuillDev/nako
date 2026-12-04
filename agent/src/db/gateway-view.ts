@@ -1,9 +1,4 @@
-/**
- * What the portal's Gateway log and Votes pages read: one stream of everything said to and by Nako
- * on Slack, Discord and in portal chats, one message with all that happened to it, and every
- * reaction on Nako's own posts. Slack and Discord come from the gateway log; portal chats from
- * their saved transcripts.
- */
+/** The portal gateway log reads platform events and saved portal transcripts. */
 import { sql } from "kysely";
 import type { SessionStore } from "./sessions.ts";
 
@@ -15,13 +10,6 @@ export const NAKO = "nako";
 export type StreamFilters = {
   platform?: string | null; channel?: string | null; user?: string | null; kind?: string | null; text?: string | null;
   before?: number | null; limit?: number;
-};
-
-export type ReactionFilters = { platform?: string | null; emoji?: string | null; before?: number | null; limit?: number };
-
-type ReactionRow = {
-  emoji: string; platform: string; channel: string; message_id: string; user: string | null; user_name: string | null;
-  at: number; text: string; session: string | null; title: string | null; portal: boolean;
 };
 
 export type StreamRow = {
@@ -263,66 +251,5 @@ export class GatewayView {
       text: row.content ?? "", at: Number(row.timestamp), backfilled: false, session, in_reply_to: null, events: [],
       reactions: vote ? [{ emoji: Number(vote.vote) > 0 ? "+1" : "-1", user: "You", removed: false }] : [],
     };
-  }
-
-  /** Reactions standing on Nako's posts, newest first, any emoji; portal thumbs count as +1 and -1. */
-  async reactions(profile: string, f: ReactionFilters = {}) {
-    const limit = f.limit ?? PAGE;
-    const rows = [
-      ...(f.platform === "portal" ? [] : await this.#gatewayReactions(profile, f, limit)),
-      ...(f.platform && f.platform !== "portal" ? [] : await this.#portalThumbs(profile, f, limit)),
-    ].toSorted((a, b) => b.at - a.at);
-    const page = rows.slice(0, limit);
-    return { rows: page, before: page.length === limit ? page.at(-1)!.at : null };
-  }
-
-  async #gatewayReactions(profile: string, f: ReactionFilters, limit: number): Promise<ReactionRow[]> {
-    let q = this.#db.selectFrom("platform_events as r")
-      .innerJoin("platform_events as s", (j) => j.onRef("s.platform", "=", "r.platform").onRef("s.channel", "=", "r.channel")
-        .onRef("s.message_id", "=", "r.target_id").onRef("s.profile", "=", "r.profile"))
-      .leftJoin("sessions as c", "c.id", "s.session_id")
-      .select(["r.id", "r.at", "r.platform", "r.channel", "r.target_id", "r.user_id", "r.user_name", "r.detail", "s.text", "s.session_id", "c.title"])
-      .where("r.profile", "=", profile).where("r.kind", "=", "reaction_added").where("s.kind", "=", "sent")
-      // Only reactions still on: no later removal of the same emoji by the same person.
-      .where(({ not, exists, selectFrom }) => not(exists(selectFrom("platform_events as x").select("x.id")
-        .whereRef("x.platform", "=", "r.platform").whereRef("x.channel", "=", "r.channel").whereRef("x.target_id", "=", "r.target_id")
-        .whereRef("x.user_id", "=", "r.user_id").whereRef("x.detail", "=", "r.detail").whereRef("x.id", ">", "r.id").where("x.kind", "=", "reaction_removed"))));
-    if (f.platform) q = q.where("r.platform", "=", f.platform);
-    if (f.emoji) q = q.where("r.detail", "=", f.emoji);
-    if (f.before) q = q.where("r.at", "<", f.before);
-    const found = await q.orderBy("r.at", "desc").orderBy("r.id", "desc").limit(limit).execute();
-    const names = await this.#userNames(profile, found.map((r) => r.user_id ?? "").filter(Boolean));
-    return found.map((r) => ({
-      emoji: r.detail ?? "", platform: r.platform, channel: r.channel, message_id: r.target_id ?? "", user: r.user_id,
-      user_name: r.user_name ?? (r.user_id ? names.get(r.user_id) ?? null : null), at: Number(r.at), text: r.text ?? "",
-      session: r.session_id, title: r.title ?? null, portal: false,
-    }));
-  }
-
-  async #portalThumbs(profile: string, f: ReactionFilters, limit: number): Promise<ReactionRow[]> {
-    const vote = f.emoji === "+1" ? 1 : f.emoji === "-1" ? -1 : null;
-    if (f.emoji && vote === null) return [];
-    let q = this.#db.selectFrom("reply_votes as v").leftJoin("messages as m", (j) => j.on(sql<boolean>`m.id = CAST(v.message_id AS INTEGER)`))
-      .leftJoin("sessions as c", "c.id", "v.channel")
-      .select(["v.vote", "v.voted_at", "v.channel", "v.message_id", "v.text", "m.content", "c.title"])
-      .where("v.platform", "=", "portal").where("v.profile", "=", profile);
-    if (vote !== null) q = q.where("v.vote", "=", vote);
-    if (f.before) q = q.where("v.voted_at", "<", f.before);
-    return (await q.orderBy("v.voted_at", "desc").limit(limit).execute()).map((v) => ({
-      emoji: Number(v.vote) > 0 ? "+1" : "-1", platform: "portal", channel: v.channel, message_id: v.message_id, user: YOU,
-      user_name: "You", at: Number(v.voted_at), text: v.content ?? v.text ?? "", session: v.channel, title: v.title ?? null, portal: true,
-    }));
-  }
-
-  /** Every emoji left on Nako's posts, most used first, for the Votes filter. */
-  async emojis(profile: string): Promise<string[]> {
-    const used = await this.#db.selectFrom("platform_events as r")
-      .innerJoin("platform_events as s", (j) => j.onRef("s.platform", "=", "r.platform").onRef("s.channel", "=", "r.channel")
-        .onRef("s.message_id", "=", "r.target_id").onRef("s.profile", "=", "r.profile"))
-      .select(["r.detail", sql<number>`count(*)`.as("n")]).where("r.profile", "=", profile).where("r.kind", "=", "reaction_added")
-      .where("s.kind", "=", "sent").where("r.detail", "is not", null).groupBy("r.detail").orderBy("n", "desc").execute();
-    const list = used.map((u) => u.detail!);
-    for (const thumb of ["+1", "-1"]) if (!list.includes(thumb)) list.push(thumb);
-    return list;
   }
 }

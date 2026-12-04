@@ -22,7 +22,6 @@ import { useUsage } from "@/lib/usage"
 import { type ModelChoice, modelChoice, ModelPicker } from "./model-picker"
 
 const PerformanceSettings = lazy(() => import("./performance").then(m => ({ default: m.PerformanceSettings })))
-const VotesSettings = lazy(() => import("./votes").then(m => ({ default: m.VotesSettings })))
 const GatewayLog = lazy(() => import("./gateway-log").then(m => ({ default: m.GatewayLog })))
 const AgentErrors = lazy(() => import("./agent-errors").then(m => ({ default: m.AgentErrors })))
 const McpSettings = lazy(() => import("./mcp").then(m => ({ default: m.McpSettings })))
@@ -247,7 +246,6 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
       </>
     ),
     errors: <AgentErrors />,
-    votes: <VotesSettings />,
     "gateway-log": <GatewayLog />,
     performance: <PerformanceSettings session={portal.route.view === "settings" ? portal.route.fromChat : undefined} />,
     usage: usage !== "unsupported" && usage !== "failed" && <UsageSettings state={usage} providers={providers || null} session={portal.route.view === "settings" ? portal.route.fromChat : undefined} onUpdate={setUsage} onError={setError} />,

@@ -28,6 +28,8 @@ export const CHANNELS: Record<string, string> = { inbox: "Notifications" };
 
 /** A filter value from the portal: a non-empty string, else none. */
 const str = (v: unknown) => (typeof v === "string" && v ? v : null);
+/** A filter that takes one value or several: the non-empty strings given. */
+const strs = (v: unknown) => (Array.isArray(v) ? v : [v]).map(str).filter((x): x is string => x !== null);
 
 /** Turns sent per page of timings. */
 const TIMINGS_PAGE = 50;
@@ -605,8 +607,8 @@ export class PortalLink {
     return {
       gateway_log: (filters?: Record<string, unknown> | null) => {
         const f = filters ?? {};
-        return rt.gatewayView.stream(rt.profile, { platform: str(f.platform), channel: str(f.channel), user: str(f.user), kind: str(f.kind),
-          text: str(f.text), before: typeof f.before === "number" ? f.before : null });
+        return rt.gatewayView.stream(rt.profile, { platform: strs(f.platform), channel: str(f.channel), user: strs(f.user), kind: str(f.kind),
+          text: str(f.text), to: f.to === true, before: typeof f.before === "number" ? f.before : null });
       },
       gateway_filters: () => rt.gatewayView.filters(rt.profile),
       gateway_message: async (platform: string, channel: string, messageId: string) => {

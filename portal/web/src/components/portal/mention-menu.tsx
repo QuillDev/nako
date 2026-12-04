@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type SyntheticEvent } from "react"
+import { useEffect, useRef, useState, type KeyboardEvent } from "react"
 import { usePromptInputController } from "@/components/ai-elements/prompt-input"
 import { api } from "@/lib/api"
 import { rememberGroups } from "@/lib/session-refs"
 import { ChatGroup, type SessionRow } from "@/lib/types"
 import { cn } from "@/lib/utils"
 import { GroupSwatch } from "./groups"
+import { placeCaret } from "./mention-input"
 
 // A chat or a group the `@` menu can point at. Picking one writes the reference Nako reads:
 // `@session:<id>` (the form chat links already use) or `@group:<id>`.
@@ -61,7 +62,6 @@ export function useMentionMenu(enabled: boolean, session?: string) {
     return () => { live = false }
   }, [open, session])
 
-  const track = (e: SyntheticEvent<HTMLTextAreaElement>) => setCaret(e.currentTarget.selectionStart)
 
   // Swaps the typed `@word` for the reference and returns where the caret goes after it.
   const pick = (m: Mention) => {
@@ -74,7 +74,7 @@ export function useMentionMenu(enabled: boolean, session?: string) {
     return after
   }
 
-  const onKeyDownCapture = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+  const onKeyDownCapture = (e: KeyboardEvent<HTMLElement>) => {
     if (!options.length || e.nativeEvent.isComposing) return
     const handled = (run: () => void) => {
       e.preventDefault()
@@ -84,21 +84,14 @@ export function useMentionMenu(enabled: boolean, session?: string) {
     if (e.key === "ArrowDown") handled(() => setActive(i => (i + 1) % options.length))
     else if (e.key === "ArrowUp") handled(() => setActive(i => (i - 1 + options.length) % options.length))
     else if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
-      const textarea = e.currentTarget
-      handled(() => placeCaret(textarea, pick(options[Math.min(active, options.length - 1)])))
+      const input = e.currentTarget
+      handled(() => placeCaret(input, pick(options[Math.min(active, options.length - 1)])))
     } else if (e.key === "Escape") handled(() => setDismissed(typed))
   }
 
-  return { options, active, pick, track, onKeyDownCapture }
+  return { options, active, pick, track: setCaret, onKeyDownCapture }
 }
 
-// Puts the caret after the inserted reference once React has written the new text.
-export function placeCaret(textarea: HTMLTextAreaElement | null | undefined, at: number) {
-  requestAnimationFrame(() => {
-    textarea?.focus()
-    textarea?.setSelectionRange(at, at)
-  })
-}
 
 export function MentionMenu({ options, active, pick, onPicked }: { options: Mention[]; active: number; pick: (m: Mention) => number; onPicked: (caret: number) => void }) {
   const list = useRef<HTMLDivElement>(null)

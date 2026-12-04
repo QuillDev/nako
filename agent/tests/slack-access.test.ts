@@ -31,8 +31,10 @@ test("someone without access hears once who can let them in; the owner hears who
       return Response.json({ ok: true, ts: `${posts.length}.5` });
     }, websocket: { open(ws) { sockets = [...sockets, ws]; ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
   });
-  const options = { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}`, allowedUsers: ["UOWNER"],
-    adminUsers: ["UOWNER"], homeChannel: "CHOME", freeResponseChannels: ["CFREE"] };
+  const options = { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}`, 
+    homeChannel: "CHOME", freeResponseChannels: ["CFREE"] };
+  await runtime.access.add("default", "slack-users", ["UOWNER"]);
+  await runtime.access.add("default", "slack-admins", ["UOWNER"]);
   let slack = new SlackTransport(runtime, options);
   let n = 0;
   const send = (event: Record<string, unknown>) =>
@@ -49,8 +51,8 @@ test("someone without access hears once who can let them in; the owner hears who
     await settle(5);
     expect(posts.toSorted((a, b) => a.channel.localeCompare(b.channel) || a.text.localeCompare(b.text))).toEqual([
       { channel: "C1", text: "hi, you don't have access to me yet. ask <@UOWNER> to add you.", thread_ts: "40.0" },
-      { channel: "CHOME", text: "<@UGUEST> (Ramez) messaged me without access. add them to SLACK_ALLOWED_USERS to let them in." },
-      { channel: "CHOME", text: "<@UOTHER> (Ramez) messaged me without access. add them to SLACK_ALLOWED_USERS to let them in." },
+      { channel: "CHOME", text: "<@UGUEST> (Ramez) messaged me without access. tell nako to add them to let them in." },
+      { channel: "CHOME", text: "<@UOTHER> (Ramez) messaged me without access. tell nako to add them to let them in." },
       { channel: "DGUEST", text: "hi, you don't have access to me yet. ask <@UOWNER> to add you." },
       { channel: "DOWNER", text: "chat reply" },
     ]);

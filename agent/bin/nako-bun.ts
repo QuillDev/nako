@@ -29,7 +29,8 @@ import { type AgentRuntimeFacade, NakoRuntime } from "../src/runtime.ts";
 import { buildTraceReport, callGroups, type CallRow, callRows, type TraceReport } from "../src/trace-report.ts";
 import { createApi } from "../src/server/api.ts";
 import { SkillsStore } from "../src/skills/store.ts";
-import { DiscordTransport, discordOwners, type DiscordSession } from "../src/transports/discord.ts";
+import { DiscordTransport, type DiscordSession } from "../src/transports/discord.ts";
+import { ACCESS_LISTS, type AccessList } from "../src/db/access.ts";
 import { type BackendMethod, type HubCall, PortalLink } from "../src/transports/portal-link.ts";
 import { SlackTransport } from "../src/transports/slack.ts";
 import { backfillSlack } from "../src/backfill/slack.ts";
@@ -51,6 +52,7 @@ const HELP = `nako-bun: the Nako Bun runtime
   secret list | set <name> [--note <text>] | get <name> | remove <name> | run <name> -- <command...>   [--profile <name>]
   slack post <channel>[:<thread_ts>] [--file <path>]... [--blocks <json file>] [--no-previews] < message   post markdown through the Slack connector; prints the ts
   slack edit <channel> <ts> [--blocks <json file>] < message | delete <channel> <ts> | download <file id or url> [--dir <dir>]   [--profile <name>]
+  access [list] | add <list> <id>... | remove <list> <id>...   [--profile <name>]   who may talk to Nako: ${Object.keys(ACCESS_LISTS).join(", ")}
   slack backfill [--channel <id>]... [--dry-run] [--pace <seconds>] [--profile <name>]   rebuild the gateway log from Slack history for chats the bot posted in; safe to rerun; one call every 3s unless --pace says otherwise
   profile list | create <name>
   status
@@ -214,8 +216,6 @@ function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
   if (!values["no-discord"] && env.DISCORD_BOT_TOKEN) {
     const transport = new DiscordTransport(runtime, {
       token: env.DISCORD_BOT_TOKEN,
-      allowedUsers: envList(env.DISCORD_ALLOWED_USERS),
-      ownerUsers: discordOwners(env),
       homeChannel: env.DISCORD_HOME_CHANNEL ?? null,
       profile,
     });
@@ -229,7 +229,6 @@ function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
     const transport = new SlackTransport(runtime, {
       botToken: env.SLACK_BOT_TOKEN,
       appToken: env.SLACK_APP_TOKEN,
-      allowedUsers: envList(env.SLACK_ALLOWED_USERS),
       homeChannel: env.SLACK_HOME_CHANNEL ?? null,
       homeThread: env.SLACK_HOME_CHANNEL_THREAD_ID ?? null,
       profile,
@@ -289,6 +288,7 @@ async function serve(argv: string[]) {
   const profileHome = runtime.profileHome(profile);
   const env: Record<string, string | undefined> = { ...loadProfileEnv(profileHome), ...process.env };
   const deliverers: Record<string, Deliverer> = {};
+  await seedAccess(runtime, profile, env);
   const schedulers = new Map<string, CronScheduler>();
   const directory = resolve(import.meta.dir, "..");
   const build = readBuildInfo();
@@ -709,6 +709,33 @@ async function slackBackfill(runtime: NakoRuntime, botToken: string, values: { p
   console.log(JSON.stringify({ ok: true, dry_run: dryRun, ...counts }));
 }
 
+/** The first start after access moved into the database copies the old .env and config.yaml lists in. */
+function seedAccess(runtime: NakoRuntime, profile: string, env: Record<string, string | undefined>): Promise<void> {
+  return runtime.access.seed(profile, {
+    "slack-users": envList(env.SLACK_ALLOWED_USERS),
+    "slack-admins": slackSettings(loadProfileConfig(runtime.profileHome(profile))).adminUsers,
+    "discord-users": envList(env.DISCORD_ALLOWED_USERS),
+    "discord-owners": envList(env.DISCORD_OWNER_USERS),
+  });
+}
+
+/** Shows or changes who may talk to Nako; the running gateway sees it on the next message. */
+async function accessCommand(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: { profile: { type: "string" } } });
+  const [sub = "list", list, ...ids] = positionals;
+  const profile = validateProfileName(values.profile ?? "default");
+  await withRuntime(profile, async (runtime) => {
+    if (sub === "list") {
+      printTable([["list", "ids"], ...await Promise.all((Object.keys(ACCESS_LISTS) as AccessList[]).map(async (l) => [l, (await runtime.access.get(profile, l)).join(",") || "-"]))]);
+      return;
+    }
+    if (sub !== "add" && sub !== "remove") fail(`Unknown access command "${sub}"`);
+    if (!list || !(list in ACCESS_LISTS) || ids.length === 0) fail(`access ${sub} <${Object.keys(ACCESS_LISTS).join("|")}> <id>...`);
+    const next = await runtime.access[sub](profile, list as AccessList, ids);
+    console.log(JSON.stringify({ ok: true, list, ids: next }));
+  });
+}
+
 /** Posts, edits, deletes or downloads in Slack through the same connector the gateway uses, for scripts. */
 async function slackCommand(argv: string[]): Promise<void> {
   const [sub, ...rest] = argv;
@@ -919,10 +946,16 @@ async function cronCommand(argv: string[]): Promise<void> {
   fail(`Unknown cron command "${sub}"`);
 }
 
+const SUBCOMMANDS = { migrate: migrateCommand, cron: cronCommand, sessions: sessionsCommand, secret: secretCommand, slack: slackCommand, access: accessCommand };
+
 /** Runs a command; `serve` keeps running and returns null. */
 export async function main(argv: string[]): Promise<number | null> {
   const [cmd = "--help", ...rest] = argv;
   try {
+    if (Object.hasOwn(SUBCOMMANDS, cmd)) {
+      await SUBCOMMANDS[cmd as keyof typeof SUBCOMMANDS](rest);
+      return 0;
+    }
     switch (cmd) {
       case "--help":
       case "-h":
@@ -941,21 +974,6 @@ export async function main(argv: string[]): Promise<number | null> {
         return null;
       case "handoff":
         console.log(await handoffCommand(getRootHome(), resolve(import.meta.dir, ".."), true));
-        return 0;
-      case "migrate":
-        await migrateCommand(rest);
-        return 0;
-      case "cron":
-        await cronCommand(rest);
-        return 0;
-      case "sessions":
-        await sessionsCommand(rest);
-        return 0;
-      case "secret":
-        await secretCommand(rest);
-        return 0;
-      case "slack":
-        await slackCommand(rest);
         return 0;
       case "profile":
         profileCommand(rest);

@@ -24,7 +24,7 @@ import { COMPACTION_THRESHOLD, compactIfNeeded, estimateTokens, rowToMessage, sp
 import { MACHINE_SOURCES } from "../providers/claude-cache-warmer.ts";
 import { runAgentTurn } from "./loop.ts";
 import { slackSenderHint, slackSilenceHint } from "../transports/slack-silence.ts";
-import { discordGuest, discordGuestHint, discordOwners, discordSenderHint } from "../transports/discord.ts";
+import { discordGuest, discordGuestHint, discordSenderHint } from "../transports/discord.ts";
 import { buildSystemPrompt } from "./prompt.ts";
 import { span } from "../trace.ts";
 
@@ -205,6 +205,7 @@ const TOOLSET_BY_TOOL: Record<string, string> = {
   secret_list: "secrets",
   secret_request: "secrets",
   secret_share: "secrets",
+  access_manage: "access",
   send_message: "messaging",
   slack_message: "messaging",
   slack_file_download: "messaging",
@@ -425,6 +426,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       env,
       skills,
       sessions: this.#runtime.store,
+      access: this.#runtime.access,
       vault,
       portalDir: this.#options.portalDir,
       portalApiCall: this.#options.portalApiCall,
@@ -575,7 +577,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     }
 
     if (cmd === "/model") {
-      if (this.#guest(request, ctx)) return { text: "preset selection is owner-only.", outcome: "failure" };
+      if (await this.#guest(request)) return { text: "preset selection is owner-only.", outcome: "failure" };
       if (arg.toLowerCase() === "reset") {
         await this.setSessionModel(request.profile, request.session.id, { reset: true });
         return { text: "reset this chat to the profile default.", outcome: "success" };
@@ -597,7 +599,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
 
   /** Each `/skill:<name>` in the message loads that skill into the turn, kept out of the chat's view. */
   async #loadNamedSkills(request: TurnRequest, ctx: ProfileContext): Promise<void> {
-    if (this.#guest(request, ctx)) return;
+    if (await this.#guest(request)) return;
     const names = new Set([...request.text.matchAll(SKILL_REF)].map(m => m[1]!));
     for (const name of names) {
       if (!ctx.skills.find(name)) continue;
@@ -612,25 +614,25 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   /** A Discord chat a guest opened; it gets no tools, skills or owner-only instructions. */
-  #guest(request: TurnRequest, ctx: ProfileContext): boolean {
-    return request.session.source === "discord" && discordGuest(request.session.user_id, discordOwners(ctx.env));
+  async #guest(request: TurnRequest): Promise<boolean> {
+    return request.session.source === "discord" && discordGuest(request.session.user_id, await this.#runtime.access.get(request.profile, "discord-owners"));
   }
 
   /** The turn as it runs: a guest's turn has every toolset removed. */
-  #scoped(turn: TurnRequest, ctx: ProfileContext): TurnRequest {
-    return this.#guest(turn, ctx) ? { ...turn, enabledToolsets: [] } : turn;
+  #scoped(turn: TurnRequest, guest: boolean): TurnRequest {
+    return guest ? { ...turn, enabledToolsets: [] } : turn;
   }
 
   /** The tools a turn may see and call: a guest gets only GUEST_TOOLS, by name. */
-  #toolSpecs(request: TurnRequest, ctx: ProfileContext, specs: ToolSchemaSpec[]): ToolSchemaSpec[] {
-    if (!this.#guest(request, ctx)) return filterToolsForToolsets(specs, request.enabledToolsets, Object.keys(ctx.config.mcp_servers ?? {}));
+  #toolSpecs(request: TurnRequest, ctx: ProfileContext, specs: ToolSchemaSpec[], guest: boolean): ToolSchemaSpec[] {
+    if (!guest) return filterToolsForToolsets(specs, request.enabledToolsets, Object.keys(ctx.config.mcp_servers ?? {}));
     return specs.filter(spec => GUEST_TOOLS.has(spec.name));
   }
 
-  #sessionPrompt(request: TurnRequest, ctx: ProfileContext): Promise<string> {
+  async #sessionPrompt(request: TurnRequest, ctx: ProfileContext): Promise<string> {
     const slack = slackSettings(ctx.config);
     const channel = (request.session.chat_id ?? "").split(":")[0]!;
-    const guest = this.#guest(request, ctx);
+    const guest = await this.#guest(request);
     const extra =
       request.session.source === "portal"
         ? "You are chatting in the user's private Nako Portal app. End every reply with <signoff>...</signoff> on its own line: a 3-9 word lowercase aside about the specific thing you just did. The user tags chats as @session:<id> (read it with session_search session_id) and chat groups as @group:<id> (read it with group_overview)."
@@ -690,13 +692,13 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     return typeof configured === "string" && configured ? configured : undefined;
   }
 
-  #agyHost(request: TurnRequest, ctx: ProfileContext, cwd: string, callbacks: TurnCallbacks): AgentToolHost {
+  #agyHost(request: TurnRequest, ctx: ProfileContext, cwd: string, callbacks: TurnCallbacks, guest: boolean): AgentToolHost {
     // A restricted turn runs its selected tools through MCP. The ordinary coding turn
     // gives the provider its workspace and only publishes Nako capabilities over MCP.
     const nativeTools = request.enabledToolsets == null;
     const providerTools = new ToolRegistry();
     const all = ctx.tools.registry.list();
-    const enabled = this.#toolSpecs(request, ctx, all.map(t => ctx.tools.registry.spec(t)));
+    const enabled = this.#toolSpecs(request, ctx, all.map(t => ctx.tools.registry.spec(t)), guest);
     const names = new Set(enabled.map(t => t.name));
     const native = new Set(["file", "terminal", "web", "vision", "code_execution", "todo"]);
     providerTools.registerAll(all.filter(t => names.has(t.name) && !(nativeTools && native.has(TOOLSET_BY_TOOL[t.name] ?? ""))));
@@ -722,7 +724,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
 
   async #turnPreset(request: TurnRequest, ctx: ProfileContext) {
     const pick = this.#turnModel(request, ctx);
-    if (this.#guest(request, ctx)) return { pick };
+    if (await this.#guest(request)) return { pick };
     if (request.preset) {
       const presets = await this.#presets(request.profile);
       const matches = presets.filter(p => p.id === request.preset || p.name.toLowerCase() === request.preset!.toLowerCase());
@@ -736,7 +738,8 @@ class WiredAgentFacade implements AgentRuntimeFacade {
 
   async runTurn(turn: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
     const ctx = this.#getContext(turn.profile);
-    const request = this.#scoped(turn, ctx);
+    const guest = await this.#guest(turn);
+    const request = this.#scoped(turn, guest);
     const slash = await this.#handleSlashCommand(request, ctx);
     if (slash) return slash;
     await this.#loadNamedSkills(request, ctx);
@@ -754,7 +757,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const systemPrompt = await span("build prompt", () => this.#sessionPrompt(request, ctx));
     const reasoningEffort = await span("read chat settings", () => this.#resolveEffort(request, ctx, pick.effort));
     const serviceTier = await span("read chat settings", () => this.#sessionTier(ctx, request.session.id, routes[0]!, pick.speed));
-    const specs = this.#toolSpecs(request, ctx, ctx.tools.registry.specs());
+    const specs = this.#toolSpecs(request, ctx, ctx.tools.registry.specs(), guest);
     const callable = new Set(specs.map(spec => spec.name));
 
     let roundText = "";
@@ -767,10 +770,10 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         systemPrompt,
         presetInstructions: this.#instructionsFor(preset, routes[0]!),
         tools: specs,
-        agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, cwd, callbacks) : undefined,
+        agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, cwd, callbacks, guest) : undefined,
         executor: {
           // A call to a tool the turn wasn't given never runs (tool_call reaches the rest through itself).
-          execute: (call: ToolCall, toolCtx) => callable.has(call.name) || !this.#guest(request, ctx)
+          execute: (call: ToolCall, toolCtx) => callable.has(call.name) || !guest
             ? ctx.tools.registry.call(call.name, call.arguments, toolCtx)
             : Promise.resolve({ error: `"${call.name}" isn't available here` }),
         },

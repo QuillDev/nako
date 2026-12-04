@@ -2,6 +2,7 @@ import { SearchIcon, XIcon } from "lucide-react"
 import { useEffect, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
+import { MultiSelect } from "@/components/ui/multi-select"
 import { SearchableDropdown } from "@/components/ui/searchable-dropdown"
 import { Skeleton } from "@/components/ui/skeleton"
 import { api } from "@/lib/api"
@@ -26,11 +27,13 @@ type Detail = {
   events: Event[]; reactions: Array<{ emoji: string; user: string | null; removed: boolean }>
 }
 
-const PLATFORMS = [{ value: "", label: "All platforms" }, { value: "slack", label: "Slack" }, { value: "discord", label: "Discord" }, { value: "portal", label: "Portal" }]
+const PLATFORMS = [{ value: "slack", label: "Slack" }, { value: "discord", label: "Discord" }, { value: "portal", label: "Portal" }]
 const KINDS = [
   { value: "", label: "Everything" }, { value: "people", label: "People's messages" }, { value: "nako", label: "Nako's posts" },
   { value: "replied", label: "Replied to" }, { value: "ignored", label: "Ignored" },
 ]
+/** The shared multiselect drawn as one row of pills, the height of the dropdowns beside it. */
+const PILL = "[&_[data-slot=multi-select-trigger]]:min-h-8 [&_[data-slot=multi-select-trigger]]:flex-nowrap [&_[data-slot=multi-select-trigger]]:rounded-full [&_[data-slot=multi-select-trigger]]:py-0.5 [&_[data-slot=multi-select-trigger]>div]:flex-nowrap"
 const DECISIONS: Record<string, string> = {
   ignored: "Ignored", "judge respond": "Judge: respond", "judge skip": "Judge: skip", "judge undecided": "Judge: undecided",
   "judge failed": "Judge failed", turn: "Started a turn", "joined turn": "Joined a running turn", "stopped turn": "Stopped",
@@ -41,24 +44,27 @@ const oneLine = (text: string) => text.replace(/<signoff>[^<]*<\/signoff>/gi, ""
 const where = (row: { platform: string; channel: string; channel_name: string | null }) =>
   row.channel_name ?? (row.platform === "portal" ? "Portal chat" : row.channel)
 
-/** The channel picker's choices: every channel the log has seen, on the picked platform. */
-function channelChoices(filters: Filters | null, platform: string) {
+/** Whether a platform is among the picked ones; none picked means all. */
+const onPicked = (platforms: string[], platform: string) => platforms.length === 0 || platforms.includes(platform)
+
+/** The channel picker's choices: every channel the log has seen, on the picked platforms. */
+function channelChoices(filters: Filters | null, platforms: string[]) {
   return [
     { value: "", label: "All channels" },
-    ...(filters?.channels ?? []).filter(c => !platform || c.platform === platform)
+    ...(filters?.channels ?? []).filter(c => onPicked(platforms, c.platform))
       .map(c => ({ value: `${c.platform}\u0000${c.channel}`, label: c.name ?? c.channel }))
       .toSorted((a, b) => a.label.localeCompare(b.label)),
   ]
 }
 
-/** The person picker's choices: Nako, you in portal chats, and everyone the log has seen on the picked platform. */
-function peopleChoices(filters: Filters | null, platform: string) {
+/** The person picker's choices: Nako, you in portal chats, and everyone the log has seen on the picked platforms. */
+function peopleChoices(filters: Filters | null, platforms: string[]) {
+  const many = platforms.length !== 1
   return [
-    { value: "", label: "Anyone" },
-    { value: "\u0000nako", label: "Nako" },
-    ...(!platform || platform === "portal" ? [{ value: "\u0000you", label: "You (portal)" }] : []),
-    ...(filters?.people ?? []).filter(p => !platform || p.platform === platform)
-      .map(p => ({ value: `${p.platform}\u0000${p.user}`, label: p.name ?? p.user }))
+    { value: "nako", label: "Nako" },
+    ...(onPicked(platforms, "portal") ? [{ value: "you", label: "You (portal)" }] : []),
+    ...(filters?.people ?? []).filter(p => onPicked(platforms, p.platform))
+      .map(p => ({ value: `${p.platform}:${p.user}`, label: p.name ?? p.user, description: many ? PLATFORMS.find(x => x.value === p.platform)?.label : undefined }))
       .toSorted((a, b) => a.label.localeCompare(b.label)),
   ]
 }
@@ -68,10 +74,11 @@ export function GatewayLog() {
   const emojiOf = useEmojiNames()
   const [text, setText] = useState("")
   const [search, setSearch] = useState("")
-  const [platform, setPlatform] = useState("")
+  const [platforms, setPlatforms] = useState<string[]>([])
   const [channel, setChannel] = useState("")
-  const [user, setUser] = useState("")
+  const [users, setUsers] = useState<string[]>([])
   const [kind, setKind] = useState("")
+  const [toNako, setToNako] = useState(false)
   const [pageRequest, setPageRequest] = useState<{ before: number } | null>(null)
   const before = pageRequest?.before ?? null
   const [data, setData] = useState<(Page & { cursor: number | null }) | null>(null)
@@ -99,10 +106,11 @@ export function GatewayLog() {
     const controller = new AbortController()
     const cursor = pageRequest?.before
     const params = new URLSearchParams()
-    if (platform) params.set("platform", platform)
+    for (const p of platforms) params.append("platform", p)
     if (channel) params.set("channel", channel.split("\u0000")[1]!)
-    if (user) params.set("user", user.split("\u0000")[1]!)
+    for (const u of users) params.append("user", u)
     if (kind) params.set("kind", kind)
+    if (toNako) params.set("to", "nako")
     if (search) params.set("text", search)
     if (cursor) params.set("before", String(cursor))
     api<Page>(`/api/gateway/log?${params}`, { signal: controller.signal })
@@ -112,7 +120,7 @@ export function GatewayLog() {
       })
       .catch(e => { if (!controller.signal.aborted) setError(e.message) })
     return () => controller.abort()
-  }, [platform, channel, user, kind, search, pageRequest])
+  }, [platforms, channel, users, kind, toNako, search, pageRequest])
   useEffect(() => {
     if (!open) return
     const controller = new AbortController()
@@ -123,10 +131,18 @@ export function GatewayLog() {
     return () => controller.abort()
   }, [open])
 
-  const pick = (current: string, set: (v: string) => void) => (value: string) => { if (value === current) return; setError(""); setData(null); setPageRequest(null); set(value) }
-  const onPlatform = (value: string) => { if (value === platform) return; setChannel(""); setUser(""); pick(platform, setPlatform)(value) }
-  const channelOptions = channelChoices(filters, platform)
-  const peopleOptions = peopleChoices(filters, platform)
+  const restart = () => { setError(""); setData(null); setPageRequest(null) }
+  const pick = (current: string, set: (v: string) => void) => (value: string) => { if (value === current) return; restart(); set(value) }
+  // Narrowing the platforms drops the channel and people no longer on them.
+  const onPlatforms = (next: string[]) => {
+    restart()
+    setPlatforms(next)
+    if (channel && !onPicked(next, channel.split("\u0000")[0]!)) setChannel("")
+    setUsers(old => old.filter(u => peopleChoices(filters, next).some(o => o.value === u)))
+  }
+  const onUsers = (next: string[]) => { restart(); setUsers(next) }
+  const channelOptions = channelChoices(filters, platforms)
+  const peopleOptions = peopleChoices(filters, platforms)
   const glyph = (name: string) => emojiOf(name).glyph ?? `:${name.replace(/::skin-tone-\d$/, "")}:`
 
   return (
@@ -138,10 +154,11 @@ export function GatewayLog() {
         {text && <button aria-label="Clear search" className="rounded-full p-0.5 hover:text-foreground" onClick={() => setText("")} type="button"><XIcon className="size-3.5" /></button>}
       </label>
       <div className="flex flex-wrap gap-2">
-        <SearchableDropdown label="Platform" value={platform} options={PLATFORMS} onPick={onPlatform} />
+        <MultiSelect className={`w-56 ${PILL}`} label="Platforms" placeholder="All platforms" value={platforms} options={PLATFORMS} onValueChange={onPlatforms} maxVisibleTags={2} />
         <SearchableDropdown label="Channel" value={channel} options={channelOptions} onPick={pick(channel, setChannel)} />
-        <SearchableDropdown label="Person" value={user} options={peopleOptions} onPick={pick(user, setUser)} />
+        <MultiSelect className={`w-52 ${PILL}`} label="People" placeholder="Anyone" value={users} options={peopleOptions} onValueChange={onUsers} maxVisibleTags={1} />
         <SearchableDropdown label="Kind" value={kind} options={KINDS} onPick={pick(kind, setKind)} />
+        <Button aria-pressed={toNako} className="font-normal aria-pressed:bg-accent" onClick={() => { restart(); setToNako(on => !on) }} size="sm" variant="outline">To Nako</Button>
       </div>
       {error && <p role="alert">{error}</p>}
       {data && data.rows.length === 0 && <p className="px-2 py-1 text-muted-foreground">Nothing matches.</p>}

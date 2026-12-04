@@ -35,7 +35,7 @@ async function seeded() {
   const reply = await store.appendMessage({ sessionId: chat.id, role: "assistant", content: "accruals match", timestamp: 122 });
   await store.db.insertInto("reply_votes").values({ platform: "portal", channel: chat.id, message_id: String(reply.id), voter: "owner", voter_name: "You",
     profile: "default", vote: -1, text: "accruals match", session_id: chat.id, row_id: reply.id, voted_at: 130 }).execute();
-  return { view: new GatewayView(store), chat: chat.id, reply: reply.id };
+  return { view: new GatewayView(store), store, chat: chat.id, reply: reply.id };
 }
 
 test("the stream holds every message said on Slack, Discord and in portal chats, newest first, with what came of each", async () => {
@@ -69,6 +69,29 @@ test("the stream narrows by platform, channel, person, kind and text, and pages 
   const slackFirst = await view.stream("default", { platform: "slack", limit: 1 });
   expect(slackFirst.rows.map((r) => r.text)).toEqual(["yes, all green"]);
   expect((await view.stream("default", { platform: "slack", limit: 1, before: slackFirst.before })).rows.map((r) => r.text)).toEqual(["is the deploy green? (nvm)"]);
+});
+
+test("platforms and people take several values, and the to-Nako filter keeps mentions, the word Nako and direct messages", async () => {
+  const { view, store } = await seeded();
+  const log = new PlatformLog(store);
+  const slack = { profile: "default", platform: "slack" } as const;
+  await log.record({ ...slack, kind: "sent", channel: "C1", messageId: "3.0", userId: "UBOT", text: "posted" });
+  await log.record({ ...slack, kind: "message", channel: "C1", messageId: "4.0", userId: "USAM", userName: "Sam", text: "<@UBOT> can you check" });
+  await log.record({ ...slack, kind: "message", channel: "C1", messageId: "5.0", userId: "USAM", userName: "Sam", text: "thanks, NAKO!" });
+  await log.record({ ...slack, kind: "message", channel: "C1", messageId: "6.0", userId: "USAM", userName: "Sam", text: "nakoda is a band" });
+  await log.record({ ...slack, kind: "message", channel: "DSAM", messageId: "7.0", userId: "USAM", userName: "Sam", text: "quick one" });
+  const discord = { profile: "default", platform: "discord", kind: "message", userId: "URILEY", userName: "Riley" } as const;
+  await log.record({ ...discord, channel: "G1", messageId: "10", text: "hey <@DBOT>", raw: { guild_id: "S1", mentions: [{ id: "DBOT" }] } });
+  await log.record({ ...discord, channel: "G1", messageId: "11", text: "lunch?", raw: { guild_id: "S1", mentions: [] } });
+  await log.record({ ...discord, channel: "DM1", messageId: "12", text: "hi there", raw: { mentions: [] } });
+  view.knowBot("discord", "DBOT");
+  const texts = async (f: Parameters<GatewayView["stream"]>[1]) => (await view.stream("default", f)).rows.map((r) => r.text).toSorted();
+  expect(await texts({ to: true })).toEqual(["<@UBOT> can you check", "hey <@DBOT>", "hi there", "quick one", "rerun the accrual check", "thanks, NAKO!"].toSorted());
+  expect(await texts({ to: true, platform: ["slack", "discord"], user: ["discord:URILEY"] })).toEqual(["hey <@DBOT>", "hi there"]);
+  expect(await texts({ platform: ["slack", "discord"], user: ["slack:USAM", "nako"], text: "o" }))
+    .toEqual(["<@UBOT> can you check", "is the deploy green? (nvm)", "nakoda is a band", "posted", "quick one", "thanks, NAKO!"]);
+  expect(await texts({ platform: "portal", user: ["you"] })).toEqual(["rerun the accrual check"]);
+  expect(await texts({ user: ["discord:USAM"] })).toEqual([]);
 });
 
 test("one message comes back with the judge's call, Nako's reply, edits and reactions, removed ones marked", async () => {

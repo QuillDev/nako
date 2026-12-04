@@ -125,11 +125,13 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
       const params = query(request);
       const filters: Record<string, unknown> = {};
       for (const name of ["platform", "channel", "user", "kind", "text"]) {
-        const value = params.get(name);
-        if (!value) continue;
-        if (value.length > 200) throw rawJsonError(400, '{"error":"Invalid gateway log request"}');
-        filters[name] = value;
+        const values = params.getAll(name).filter(Boolean);
+        if (values.length === 0) continue;
+        if (values.some((value) => value.length > 200) || values.length > 100) throw rawJsonError(400, '{"error":"Invalid gateway log request"}');
+        // Platforms and people take several values, any of which may match; the rest take one.
+        filters[name] = name === "platform" || name === "user" ? values : values[0];
       }
+      if (params.get("to") === "nako") filters.to = true;
       const before = cursor(params.get("before"));
       if (before !== null && !(before > 0 && before < MAX_SAFE)) throw rawJsonError(400, '{"error":"Invalid gateway log request"}');
       if (before !== null) filters.before = before;

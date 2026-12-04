@@ -333,6 +333,7 @@ export class DiscordTransport {
       this.#sessionId = ready.session_id;
       this.#resumeUrl = ready.resume_gateway_url;
       this.#botId = ready.user.id;
+      this.runtime.gatewayView.knowBot("discord", ready.user.id);
       this.#attempt = 0;
       return;
     }

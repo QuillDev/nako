@@ -7,10 +7,23 @@ const PAGE = 50;
 export const YOU = "you";
 export const NAKO = "nako";
 
+/**
+ * `platform` and `user` take one value or several, any of which may match. A user is `platform:id`,
+ * a bare id on any platform, or YOU / NAKO. `to` keeps only messages addressed to Nako: an @mention
+ * of the bot, the word Nako, or a direct message (every portal chat is one).
+ */
 export type StreamFilters = {
-  platform?: string | null; channel?: string | null; user?: string | null; kind?: string | null; text?: string | null;
-  before?: number | null; limit?: number;
+  platform?: string | string[] | null; channel?: string | null; user?: string | string[] | null; kind?: string | null; text?: string | null;
+  to?: boolean; before?: number | null; limit?: number;
 };
+
+const many = (v: string | string[] | null | undefined) => (v == null ? [] : Array.isArray(v) ? v : [v]);
+
+/** A person filter value as the platform it is on (null for any) and the id. */
+function personOf(value: string): { platform: string | null; user: string } {
+  const at = value.indexOf(":");
+  return at < 0 ? { platform: null, user: value } : { platform: value.slice(0, at), user: value.slice(at + 1) };
+}
 
 export type StreamRow = {
   key: string; platform: string; channel: string; channel_name: string | null; message_id: string; user_id: string | null;
@@ -58,6 +71,12 @@ const NAMES_PER_READ = 25;
 export class GatewayView {
   readonly #store: SessionStore;
   readonly #namers = new Map<string, ChannelNamer>();
+  readonly #bots = new Map<string, string>();
+
+  /** The bot's own user id on a platform, as the running connection learns it, for the "to Nako" filter. */
+  knowBot(platform: string, user: string): void {
+    this.#bots.set(platform, user);
+  }
 
   /** Lets the Gateway log name a platform's channels; the running Slack and Discord connections register here. */
   nameChannels(platform: string, namer: ChannelNamer): void {
@@ -106,19 +125,54 @@ export class GatewayView {
     return out;
   }
 
+  /** The bot's own user ids on each platform: the running connections', and any its logged posts carry. */
+  async #botIds(profile: string): Promise<Array<{ platform: string; user: string }>> {
+    const rows = await this.#db.selectFrom("platform_events").select(["platform", "user_id"]).distinct().where("profile", "=", profile)
+      .where("kind", "=", "sent").where("user_id", "is not", null).execute();
+    const ids = new Set([...rows.map((r) => `${r.platform}\u0000${r.user_id}`), ...[...this.#bots].map(([p, u]) => `${p}\u0000${u}`)]);
+    return [...ids].map((k) => ({ platform: k.split("\u0000")[0]!, user: k.split("\u0000")[1]! }));
+  }
+
+  /** Lowercased text holding Nako as a word of its own, not inside a longer one. */
+  #namesNako() {
+    if (this.#store.kind === "postgres") return sql<boolean>`lower(text) ~ '(^|[^a-z0-9_])nako([^a-z0-9_]|$)'`;
+    return sql<boolean>`(lower(text) = 'nako' or lower(text) glob 'nako[^a-z0-9_]*' or lower(text) glob '*[^a-z0-9_]nako'
+      or lower(text) glob '*[^a-z0-9_]nako[^a-z0-9_]*')`;
+  }
+
   async #logRows(profile: string, f: StreamFilters, limit: number): Promise<EventRow[]> {
     let q = this.#db.selectFrom("platform_events").selectAll().where("profile", "=", profile);
-    if (f.platform) q = q.where("platform", "=", f.platform);
+    const platforms = many(f.platform);
+    if (platforms.length) q = q.where("platform", "in", platforms);
     if (f.channel) q = q.where("channel", "=", f.channel);
-    if (f.user === NAKO) q = q.where("kind", "=", "sent");
-    else if (f.user) q = q.where("user_id", "=", f.user).where("kind", "=", "message");
-    else if (f.kind === "people") q = q.where("kind", "=", "message");
+    if (f.kind === "people") q = q.where("kind", "=", "message");
     else if (f.kind === "nako") q = q.where("kind", "=", "sent");
     else q = q.where("kind", "in", ["message", "sent"]);
+    const users = many(f.user).filter((u) => u !== YOU);
+    if (many(f.user).length) {
+      if (!users.length) return [];
+      q = q.where((eb) => eb.or(users.map((value) => {
+        if (value === NAKO) return eb("kind", "=", "sent");
+        const { platform, user } = personOf(value);
+        const sameUser = eb.and([eb("user_id", "=", user), eb("kind", "=", "message")]);
+        return platform ? eb.and([eb("platform", "=", platform), sameUser]) : sameUser;
+      })));
+    }
     if (f.kind === "replied" || f.kind === "ignored") {
       const detail = f.kind === "replied" ? "replied" : "ignored";
       q = q.where("kind", "=", "message").where("message_id", "in", (eb) => eb.selectFrom("platform_events as d").select("d.target_id")
         .where("d.profile", "=", profile).where("d.kind", "=", "decision").where("d.detail", "=", detail));
+    }
+    if (f.to) {
+      const bots = await this.#botIds(profile);
+      q = q.where("kind", "=", "message").where((eb) => eb.or([
+        // Slack DM channel ids start with D; a Discord message from outside a server carries no guild.
+        eb.and([eb("platform", "=", "slack"), eb("channel", "like", "D%")]),
+        eb.and([eb("platform", "=", "discord"), eb("raw", "not like", '%"guild_id":"%')]),
+        this.#namesNako(),
+        ...bots.map((b) => eb.and([eb("platform", "=", b.platform),
+          eb.or([`%<@${b.user}>%`, `%<@${b.user}|%`, `%<@!${b.user}>%`].map((p) => eb("text", "like", p)))])),
+      ]));
     }
     if (f.text) q = q.where(sql<boolean>`lower(text) like ${`%${f.text.toLowerCase()}%`}`);
     if (f.before) q = q.where("at", "<", f.before);
@@ -126,16 +180,14 @@ export class GatewayView {
   }
 
   async #portalRows(profile: string, f: StreamFilters, limit: number) {
-    const wantPortal = (!f.platform || f.platform === "portal") && !f.kind?.match(/^(replied|ignored)$/) && (!f.user || f.user === YOU || f.user === NAKO);
-    if (!wantPortal) return [];
+    const platforms = many(f.platform), users = many(f.user);
+    const you = !users.length || users.includes(YOU), nako = !f.to && (!users.length || users.includes(NAKO));
+    const roles = [...(you && f.kind !== "nako" ? ["user"] : []), ...(nako && f.kind !== "people" ? ["assistant"] : [])];
+    if ((platforms.length && !platforms.includes("portal")) || f.kind?.match(/^(replied|ignored)$/) || !roles.length) return [];
     let q = this.#db.selectFrom("messages as m").innerJoin("sessions as s", "s.id", "m.session_id")
       .select(["m.id", "m.session_id", "m.role", "m.content", "m.timestamp", "s.title"])
       .where("s.source", "=", "portal").where("s.profile_name", "=", profile).where("m.display_kind", "is", null);
-    const people = f.user === YOU || f.kind === "people";
-    const nako = f.user === NAKO || f.kind === "nako";
-    if (people) q = q.where("m.role", "=", "user");
-    else if (nako) q = q.where("m.role", "=", "assistant");
-    else q = q.where("m.role", "in", ["user", "assistant"]);
+    q = q.where("m.role", "in", roles);
     // A person's own words, and Nako's finished replies, not the tool rounds in between.
     q = q.where((eb) => eb.or([
       eb.and([eb("m.role", "=", "user"), eb.or([eb("m.sender_type", "is", null), eb("m.sender_type", "=", "user")])]),
@@ -150,7 +202,8 @@ export class GatewayView {
   /** Everything said, newest first: people's messages and Nako's posts, each with what came of it. */
   async stream(profile: string, f: StreamFilters = {}): Promise<{ rows: StreamRow[]; before: number | null }> {
     const limit = f.limit ?? PAGE;
-    const logRows = f.platform === "portal" ? [] : await this.#logRows(profile, f, limit);
+    const onlyPortal = many(f.platform).length > 0 && many(f.platform).every((p) => p === "portal");
+    const logRows = onlyPortal ? [] : await this.#logRows(profile, f, limit);
     const portal = await this.#portalRows(profile, f, limit);
     const ids = logRows.map((r) => r.message_id!).filter(Boolean);
     const related = ids.length === 0 ? [] : (await this.#db.selectFrom("platform_events").selectAll().where("profile", "=", profile)

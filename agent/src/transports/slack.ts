@@ -291,6 +291,7 @@ export class SlackTransport {
     const auth = await this.#call("auth.test", {});
     this.#botUserId = typeof auth.user_id === "string" ? auth.user_id : null;
     this.#botId = typeof auth.bot_id === "string" ? auth.bot_id : null;
+    if (this.#botUserId) this.runtime.gatewayView.knowBot("slack", this.#botUserId);
     await this.#connect();
   }
 

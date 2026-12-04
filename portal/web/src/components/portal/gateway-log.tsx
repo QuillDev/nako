@@ -1,0 +1,248 @@
+import { SearchIcon, XIcon } from "lucide-react"
+import { useEffect, useState } from "react"
+import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
+import { SearchableDropdown } from "@/components/ui/searchable-dropdown"
+import { Skeleton } from "@/components/ui/skeleton"
+import { api } from "@/lib/api"
+import { useEmojiNames } from "@/lib/emoji-names"
+import { fullTime, timeOf } from "@/lib/times"
+import { useDrawer } from "./drawer"
+import { PANEL, SHEET } from "./panel"
+import { SourceMark } from "./source-mark"
+
+type Row = {
+  key: string; platform: string; channel: string; channel_name: string | null; message_id: string; user_id: string | null
+  user_name: string | null; nako: boolean; text: string; at: number; outcome: string | null; reactions: string[]
+  edited: boolean; deleted: boolean; session: string | null; backfilled: boolean
+}
+type Page = { rows: Row[]; before: number | null }
+type Filters = { channels: Array<{ platform: string; channel: string; name: string | null }>; people: Array<{ platform: string; user: string; name: string | null }> }
+type Event = { kind: string; at: number; detail?: string | null; reason?: string | null; text?: string | null }
+type Detail = {
+  platform: string; channel: string; channel_name: string | null; message_id: string; user_name: string | null; nako: boolean; text: string
+  at: number; backfilled: boolean; session: string | null; in_reply_to: { user_name: string | null; text: string | null } | null
+  events: Event[]; reactions: Array<{ emoji: string; user: string | null; removed: boolean }>
+}
+
+const PLATFORMS = [{ value: "", label: "All platforms" }, { value: "slack", label: "Slack" }, { value: "discord", label: "Discord" }, { value: "portal", label: "Portal" }]
+const KINDS = [
+  { value: "", label: "Everything" }, { value: "people", label: "People's messages" }, { value: "nako", label: "Nako's posts" },
+  { value: "replied", label: "Replied to" }, { value: "ignored", label: "Ignored" },
+]
+const DECISIONS: Record<string, string> = {
+  ignored: "Ignored", "judge respond": "Judge: respond", "judge skip": "Judge: skip", "judge undecided": "Judge: undecided",
+  "judge failed": "Judge failed", turn: "Started a turn", "joined turn": "Joined a running turn", "stopped turn": "Stopped",
+  "no reply": "Chose not to reply", "turn failed": "Turn failed",
+}
+
+const oneLine = (text: string) => text.replace(/<signoff>[^<]*<\/signoff>/gi, "").replace(/[*_`#>]+/g, "").replace(/\s+/g, " ").trim()
+const where = (row: { platform: string; channel: string; channel_name: string | null }) =>
+  row.channel_name ?? (row.platform === "portal" ? "Portal chat" : row.channel)
+
+/** The channel picker's choices: every channel the log has seen, on the picked platform. */
+function channelChoices(filters: Filters | null, platform: string) {
+  return [
+    { value: "", label: "All channels" },
+    ...(filters?.channels ?? []).filter(c => !platform || c.platform === platform)
+      .map(c => ({ value: `${c.platform}\u0000${c.channel}`, label: c.name ?? c.channel }))
+      .toSorted((a, b) => a.label.localeCompare(b.label)),
+  ]
+}
+
+/** The person picker's choices: Nako, you in portal chats, and everyone the log has seen on the picked platform. */
+function peopleChoices(filters: Filters | null, platform: string) {
+  return [
+    { value: "", label: "Anyone" },
+    { value: "\u0000nako", label: "Nako" },
+    ...(!platform || platform === "portal" ? [{ value: "\u0000you", label: "You (portal)" }] : []),
+    ...(filters?.people ?? []).filter(p => !platform || p.platform === platform)
+      .map(p => ({ value: `${p.platform}\u0000${p.user}`, label: p.name ?? p.user }))
+      .toSorted((a, b) => a.label.localeCompare(b.label)),
+  ]
+}
+
+export function GatewayLog() {
+  const { go, phone } = useDrawer()
+  const emojiOf = useEmojiNames()
+  const [text, setText] = useState("")
+  const [search, setSearch] = useState("")
+  const [platform, setPlatform] = useState("")
+  const [channel, setChannel] = useState("")
+  const [user, setUser] = useState("")
+  const [kind, setKind] = useState("")
+  const [before, setBefore] = useState<number | null>(null)
+  const [data, setData] = useState<Page | null>(null)
+  const [filters, setFilters] = useState<Filters | null>(null)
+  const [error, setError] = useState("")
+  const [open, setOpen] = useState<Row | null>(null)
+  const [loaded, setLoaded] = useState<{ key: string; detail: Detail } | null>(null)
+  const detail = open && loaded?.key === open.key ? loaded.detail : null
+
+  // Search once typing pauses, not on every key.
+  useEffect(() => {
+    const next = text.trim()
+    if (next === search) return
+    const timer = setTimeout(() => { setData(null); setBefore(null); setSearch(next) }, 300)
+    return () => clearTimeout(timer)
+  }, [text, search])
+  useEffect(() => {
+    const controller = new AbortController()
+    api<Filters>("/api/gateway/filters", { signal: controller.signal }).then(setFilters).catch(() => {})
+    return () => controller.abort()
+  }, [])
+  useEffect(() => {
+    const controller = new AbortController()
+    const params = new URLSearchParams()
+    if (platform) params.set("platform", platform)
+    if (channel) params.set("channel", channel.split("\u0000")[1]!)
+    if (user) params.set("user", user.split("\u0000")[1]!)
+    if (kind) params.set("kind", kind)
+    if (search) params.set("text", search)
+    if (before) params.set("before", String(before))
+    api<Page>(`/api/gateway/log?${params}`, { signal: controller.signal })
+      .then(page => {
+        setError("")
+        return setData(old => (before && old ? { ...page, rows: [...old.rows, ...page.rows] } : page))
+      })
+      .catch(e => { if (!controller.signal.aborted) setError(e.message) })
+    return () => controller.abort()
+  }, [platform, channel, user, kind, search, before])
+  useEffect(() => {
+    if (!open) return
+    const controller = new AbortController()
+    const params = new URLSearchParams({ platform: open.platform, channel: open.channel, message: open.message_id })
+    api<Detail>(`/api/gateway/message?${params}`, { signal: controller.signal })
+      .then(found => setLoaded({ key: open.key, detail: found }))
+      .catch(e => { if (!controller.signal.aborted) setError(e.message) })
+    return () => controller.abort()
+  }, [open])
+
+  const pick = (set: (v: string) => void) => (value: string) => { setData(null); setBefore(null); set(value) }
+  const onPlatform = (value: string) => { setChannel(""); setUser(""); pick(setPlatform)(value) }
+  const channelOptions = channelChoices(filters, platform)
+  const peopleOptions = peopleChoices(filters, platform)
+  const glyph = (name: string) => emojiOf(name).glyph ?? `:${name.replace(/::skin-tone-\d$/, "")}:`
+
+  return (
+    <section aria-label="Gateway log" className="flex flex-col gap-3 text-sm">
+      <label className="flex h-9 items-center gap-2 rounded-[10px] border border-input px-3 text-muted-foreground">
+        <SearchIcon className="size-4 shrink-0" />
+        <input aria-label="Search messages" className="min-w-0 flex-1 bg-transparent text-foreground outline-none placeholder:text-muted-foreground"
+          onChange={e => setText(e.target.value)} placeholder="Search messages" value={text} />
+        {text && <button aria-label="Clear search" className="rounded-full p-0.5 hover:text-foreground" onClick={() => setText("")} type="button"><XIcon className="size-3.5" /></button>}
+      </label>
+      <div className="flex flex-wrap gap-2">
+        <SearchableDropdown label="Platform" value={platform} options={PLATFORMS} onPick={onPlatform} />
+        <SearchableDropdown label="Channel" value={channel} options={channelOptions} onPick={pick(setChannel)} />
+        <SearchableDropdown label="Person" value={user} options={peopleOptions} onPick={pick(setUser)} />
+        <SearchableDropdown label="Kind" value={kind} options={KINDS} onPick={pick(setKind)} />
+      </div>
+      {error && <p role="alert">{error}</p>}
+      {data && data.rows.length === 0 && <p className="px-2 py-1 text-muted-foreground">Nothing matches.</p>}
+      <ul className="divide-y">
+        {data?.rows.map(row => (
+          <li key={row.key}>
+            <button className="flex w-full gap-3 rounded-md px-2 py-2.5 text-left hover:bg-accent" onClick={() => setOpen(row)} type="button">
+              <SourceMark className="mt-[3px]" platform={row.platform} />
+              <span className="flex min-w-0 flex-1 flex-col">
+                <span className={row.deleted ? "truncate text-muted-foreground line-through" : "truncate"}>{oneLine(row.text) || "(no text)"}</span>
+                <span className="truncate text-muted-foreground text-xs">
+                  {[row.user_name ?? row.user_id, where(row) === row.user_name ? null : where(row), row.outcome, row.edited ? "Edited" : null, fullTime(row.at)].filter(Boolean).join(" · ")}
+                  {row.reactions.length > 0 && <> · {row.reactions.map(glyph).join(" ")}</>}
+                </span>
+              </span>
+            </button>
+          </li>
+        ))}
+      </ul>
+      {data?.before && <Button className="self-start" onClick={() => setBefore(data.before)} size="sm" variant="outline">Older</Button>}
+
+      <MessageDialog detail={detail} glyph={glyph} onClose={() => setOpen(null)} onOpenChat={session => { setOpen(null); go(`#/c/${session}`) }} phone={phone} row={open} />
+    </section>
+  )
+}
+
+function MessageDialog({ row, detail, phone, glyph, onClose, onOpenChat }: {
+  row: Row | null; detail: Detail | null; phone: boolean; glyph: (name: string) => string; onClose: () => void; onOpenChat: (session: string) => void
+}) {
+  return (
+    <Dialog open={row !== null} onOpenChange={next => { if (!next) onClose() }}>
+      <DialogContent className={`${phone ? SHEET : PANEL} max-h-[85vh] overflow-y-auto sm:max-w-[460px]`} showCloseButton={false}>
+        {row && (
+          <>
+            <div className="flex items-start gap-2.5">
+              <SourceMark className="mt-1" platform={row.platform} />
+              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <DialogTitle className="font-semibold text-sm">{row.user_name ?? row.user_id ?? "Unknown"}</DialogTitle>
+                <DialogDescription className="truncate text-muted-foreground text-xs">{[where(row), fullTime(row.at)].join(" · ")}</DialogDescription>
+              </div>
+              <Button aria-label="Close" onClick={onClose} size="icon" variant="ghost"><XIcon /></Button>
+            </div>
+            <MessageBody detail={detail} glyph={glyph} />
+            {detail?.session && <Button className="self-start" onClick={() => onOpenChat(detail.session!)} size="sm" variant="outline">Open chat</Button>}
+          </>
+        )}
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function MessageBody({ detail, glyph }: { detail: Detail | null; glyph: (name: string) => string }) {
+  if (!detail) return <div className="flex flex-col gap-2"><Skeleton className="h-4 w-4/5" /><Skeleton className="h-4 w-2/5" /></div>
+  return (
+    <>
+      {detail.in_reply_to && (
+        <div className="flex flex-col gap-0.5 text-xs">
+          <span className="text-muted-foreground">In reply to {detail.in_reply_to.user_name ?? "someone"}</span>
+          <span className="line-clamp-2 text-muted-foreground">{oneLine(detail.in_reply_to.text ?? "")}</span>
+        </div>
+      )}
+      <p className="whitespace-pre-wrap break-words">{detail.text}</p>
+      {detail.events.length > 0 && (
+        <div className="flex flex-col gap-2">
+          {detail.events.map(e => (
+            <div className="flex gap-2.5" key={`${e.kind}:${e.at}:${e.text ?? e.detail ?? ""}`}>
+              <span className="w-16 shrink-0 pt-px text-muted-foreground text-xs">{timeOf(e.at)}</span>
+              <span className="flex min-w-0 flex-1 flex-col gap-1">
+                {e.kind === "decision" && (
+                  <>
+                    <span>{DECISIONS[e.detail ?? ""] ?? e.detail}</span>
+                    {e.reason && <span className="text-muted-foreground text-xs">{e.reason}</span>}
+                  </>
+                )}
+                {e.kind === "replied" && (
+                  <>
+                    <span className="text-muted-foreground text-xs">Nako replied</span>
+                    <span className="whitespace-pre-wrap break-words rounded-xl bg-muted px-3 py-2">{e.text}</span>
+                  </>
+                )}
+                {e.kind === "edited" && (
+                  <>
+                    <span className="text-muted-foreground text-xs">Edited</span>
+                    <span className="whitespace-pre-wrap break-words">{e.text}</span>
+                  </>
+                )}
+                {e.kind === "deleted" && <span className="text-muted-foreground">Deleted</span>}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+      {detail.reactions.length > 0 && (
+        <div className="flex flex-col gap-1.5">
+          <span className="text-muted-foreground text-xs">Reactions</span>
+          <div className="flex flex-wrap gap-1.5">
+            {detail.reactions.map(r => (
+              <span className="inline-flex h-7 items-center gap-1.5 rounded-full border border-input px-2.5 text-xs" key={`${r.emoji}:${r.user}`}>
+                <span className="text-sm leading-none">{glyph(r.emoji)}</span>
+                <span className={r.removed ? "text-muted-foreground line-through" : ""}>{r.user ?? "Someone"}</span>
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+      {detail.backfilled && <p className="text-muted-foreground text-xs">From Slack history. Reactions are as they stood then.</p>}
+    </>
+  )
+}

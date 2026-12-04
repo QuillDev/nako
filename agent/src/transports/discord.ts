@@ -408,6 +408,13 @@ export class DiscordTransport {
     return this.runtime.platformLog.record({ profile: this.#options.profile ?? this.runtime.profile, platform: "discord", ...event });
   }
 
+  /** A channel's display name (#name, or the person's name for a DM), for the portal's Gateway log. */
+  async channelName(channel: string): Promise<string | null> {
+    const info = z.looseObject({ name: z.string().nullish(), recipients: z.array(z.looseObject({ username: z.string().optional() })).optional() })
+      .parse(await this.#rest("GET", `/channels/${channel}`));
+    return info.name ? `#${info.name}` : info.recipients?.[0]?.username ?? null;
+  }
+
   /** Logs what was decided about an incoming message. */
   #decided(message: z.infer<typeof MessageCreateSchema>, detail: string, reason?: string | null): Promise<void> {
     return this.#log({ kind: "decision", channel: message.channel_id, targetId: message.id, userId: message.author.id, detail, reason });

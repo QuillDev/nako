@@ -48,6 +48,8 @@ export type PeerOptions = {
   timedOut?: (method: string) => Error;
   /** The reader choked on a frame: the link is over, and the owner drops the socket. */
   onBroken?: () => void;
+  /** Answers a call this end has no method for, instead of refusing it. */
+  forward?: (call: string, args: unknown[]) => unknown;
 };
 
 function readJson(text: string): ReadFrame | null {
@@ -141,8 +143,9 @@ export class Peer {
     let reply: Record<string, unknown>;
     try {
       const method = Object.hasOwn(this.#methods, call) ? this.#methods[call] : undefined;
-      if (!method) throw new ValueError(`no such call: ${call}`);
-      const result = await (this.#options.invoke ?? invoke)(method, call, args);
+      const forward = this.#options.forward;
+      if (!method && !forward) throw new ValueError(`no such call: ${call}`);
+      const result = method ? await (this.#options.invoke ?? invoke)(method, call, args) : await forward?.(call, args as unknown[]);
       reply = { id, result: result === undefined ? null : result };
     } catch (error) {
       const kind = (this.#options.errorKind ?? errorKind)(error);

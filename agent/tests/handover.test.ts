@@ -260,7 +260,13 @@ test("the portal keeps streaming and accepting messages through failed and succe
   for (const version of ["2.0", "3.0"]) {
     let finished = false;
     const isFinished = () => finished;
-    const promotion = handoff(release(version)).finally(() => { finished = true; });
+    const agent = release(version);
+    // A call added after the router started still reaches the release serving it.
+    const portalLink = join(agent, "src", "transports", "portal-link.ts");
+    await Bun.write(portalLink, (await Bun.file(portalLink).text())
+      .replace('"gateway_message",\n] as const;', '"gateway_message", "added_later",\n] as const;')
+      .replace("      gateway_filters: ", `      added_later: () => "answered by ${version}",\n      gateway_filters: `));
+    const promotion = handoff(agent).finally(() => { finished = true; });
     do {
       const response = await fetch(status, { headers });
       expect(response.status).toBe(200);
@@ -270,6 +276,7 @@ test("the portal keeps streaming and accepting messages through failed and succe
     } while (!isFinished());
     expect((await promotion).code).toBe(0);
     expect(link.builds.get("bun")?.version).toBe(version);
+    expect(await link.call("added_later")).toBe(`answered by ${version}`);
     expect(portal.connections).toBe(1);
   }
   expect(await hub.send(session, "steer-kept")).toMatchObject({ status: "queued" });

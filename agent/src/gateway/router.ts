@@ -4,7 +4,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
-import { BACKEND_ASYNC, BACKEND_SYNC, BunWebSocket, HUB_CALLS, portalTarget } from "../transports/portal-link.ts";
+import { BunWebSocket, portalTarget } from "../transports/portal-link.ts";
 import { LinkConnectionError, Peer } from "../transports/portal-peer.ts";
 import { readBuildInfo } from "../build-info.ts";
 import { callEndpoint, lockSupervisor, readEndpoint } from "./control.ts";
@@ -45,8 +45,8 @@ export function startRouter(root: string, portalDir: string, listenPort: number,
     if (!target) throw new Error("Router needs a configured Portal");
     const ws = new BunWebSocket(target.url, { headers: { Authorization: `Bearer ${target.token}` } });
     ws.addEventListener("open", () => {
-      upstream = new Peer(frame => ws.send(frame), Object.fromEntries([...BACKEND_SYNC, ...BACKEND_ASYNC]
-        .map(name => [name, (...args: unknown[]) => backend(name, args)])));
+      // Every call goes to the serving release, so one that is newer than this router still answers.
+      upstream = new Peer(frame => ws.send(frame), {}, undefined, { forward: backend });
       connected.resolve();
       if (serving && !adopting) void upstream.call("release_queued", state).catch(() => {});
     });
@@ -61,10 +61,7 @@ export function startRouter(root: string, portalDir: string, listenPort: number,
       maxPayloadLength: 80 * 1024 * 1024, idleTimeout: 0,
       open(ws: ServerWebSocket<{ slot?: Worker }>) {
         const slot: Worker = { api: null, peer: new Peer(frame => ws.send(frame), {
-          ...Object.fromEntries(HUB_CALLS.map(method => [method, (...args: unknown[]) => {
-            if (method === "release_queued" && serving !== slot) return null;
-            return requireHub().call(method, ...args);
-          }])),
+          release_queued: (build: unknown) => (serving === slot ? requireHub().call("release_queued", build) : null),
           router_prepare: async (port: number) => {
             if (!Number.isInteger(port) || port <= 0 || port > 65535 || candidate) throw new Error("Invalid candidate");
             const api = new URL(`http://127.0.0.1:${port}`);
@@ -94,7 +91,7 @@ export function startRouter(root: string, portalDir: string, listenPort: number,
             }
             resume();
           },
-        }) };
+        }, undefined, { forward: (call, args) => requireHub().call(call, ...args) }) };
         ws.data.slot = slot;
       },
       message(ws, data) { ws.data.slot?.peer.receive(String(data)); },

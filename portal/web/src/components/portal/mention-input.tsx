@@ -3,6 +3,7 @@
 // group's or chat's name. A chip is one piece: the caret steps over it and Backspace removes it whole.
 import { type ClipboardEvent, type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { usePromptInputAttachments, usePromptInputController } from "@/components/ai-elements/prompt-input"
+import { placeAt } from "@/lib/composer-caret"
 import { api } from "@/lib/api"
 import { chatTitleOf, groupRefOf, MENTION, rememberGroups, shortId, subscribeGroups, subscribeTitles } from "@/lib/session-refs"
 import { ChatGroup, type GroupColor } from "@/lib/types"
@@ -42,7 +43,11 @@ function render(el: HTMLElement, value: string) {
   }
   if (at < value.length) nodes.push(document.createTextNode(value.slice(at)))
   // A last empty line only takes up room with something on it.
-  if (value.endsWith("\n")) nodes.push(Object.assign(document.createElement("br"), { dataset: { end: "" } }))
+  if (value.endsWith("\n")) {
+    const br = document.createElement("br")
+    br.dataset.end = ""
+    nodes.push(br)
+  }
   el.replaceChildren(...nodes)
 }
 
@@ -80,47 +85,6 @@ function offsets(el: HTMLElement) {
     return serialize(r.cloneContents()).length
   }
   return { start: upTo(range.startContainer, range.startOffset), end: upTo(range.endContainer, range.endOffset) }
-}
-
-/** Puts the caret at a place in the plain text; a place inside a chip goes after it. */
-function placeAt(el: HTMLElement, at: number) {
-  const range = document.createRange()
-  let left = at
-  let placed = false
-  for (const node of el.childNodes) {
-    const html = node instanceof HTMLElement ? node : null
-    if (html && "end" in html.dataset) break
-    const size = node.nodeType === Node.TEXT_NODE ? (node as Text).length : html?.dataset.ref ? html.dataset.ref.length : 1
-    if (left <= size || (html && left < size)) {
-      if (node.nodeType === Node.TEXT_NODE) range.setStart(node, left)
-      else if (left === 0) range.setStartBefore(node)
-      else range.setStartAfter(node)
-      placed = true
-      break
-    }
-    left -= size
-  }
-  if (!placed) {
-    const end = el.querySelector("br[data-end]")
-    if (end) range.setStartBefore(end)
-    else {
-      range.selectNodeContents(el)
-      range.collapse(false)
-    }
-  }
-  range.collapse(true)
-  const sel = getSelection()
-  sel?.removeAllRanges()
-  sel?.addRange(range)
-}
-
-/** Focuses the composer box and puts the caret at a place in its text, once React has drawn it. */
-export function placeCaret(el: HTMLElement | null | undefined, at: number) {
-  requestAnimationFrame(() => {
-    if (!el) return
-    el.focus()
-    placeAt(el, at)
-  })
 }
 
 type MentionInputProps = {

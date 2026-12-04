@@ -5,7 +5,7 @@ import { rememberGroups } from "@/lib/session-refs"
 import { ChatGroup, type SessionRow } from "@/lib/types"
 import { cn } from "@/lib/utils"
 import { GroupSwatch } from "./groups"
-import { placeCaret } from "./mention-input"
+import { placeCaret } from "@/lib/composer-caret"
 
 // A chat or a group the `@` menu can point at. Picking one writes the reference Nako reads:
 // `@session:<id>` (the form chat links already use) or `@group:<id>`.

@@ -749,7 +749,7 @@ const LiveTail = memo(function LiveTail({
       {pending.map((m, i) => (
         <Assistant key={m.id} session={session} streaming={running && i === pending.length - 1} text={m.text} />
       ))}
-      {running && !pending.length && <Shimmer className="text-sm">working…</Shimmer>}
+      {running && !pending.length && <Shimmer className="self-start text-sm">working…</Shimmer>}
     </>
   )
 })

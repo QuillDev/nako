@@ -88,6 +88,7 @@ export type ChangedFrame =
   | { kind: "mcp.changed" }
   | { kind: "prs.changed" }
   | { kind: "model.changed"; session: string }
+  | { kind: "session.moved"; from: string; to: string }
   | { kind: "profile.changed"; profile: Json }
   | { kind: "hub.connected"; hermes: Json }
   | { kind: "hub.disconnected" }

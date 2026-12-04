@@ -65,6 +65,7 @@ export type CreateSessionInput = {
   cwd?: string | null;
   profileName?: string;
   archived?: boolean;
+  parentSessionId?: string | null;
 };
 
 /** Who sent a user-role message: the person, another thread, a cron job, a background process, or Nako herself. */
@@ -161,7 +162,7 @@ export class SessionStore {
       model: input.model ?? null,
       provider: input.provider ?? null,
       system_prompt: null,
-      parent_session_id: null,
+      parent_session_id: input.parentSessionId ?? null,
       started_at: now,
       ended_at: null,
       end_reason: null,
@@ -185,6 +186,31 @@ export class SessionStore {
     };
     await this.#appDb.db.insertInto("sessions").values(row).execute();
     return row;
+  }
+
+  /**
+   * Ends a chat's session and opens the one that continues it on the same chat: the same title,
+   * model and settings, linked back through parent_session_id. Returns the new session.
+   */
+  async handOff(fromId: string): Promise<SessionRow> {
+    const from = await this.getSession(fromId);
+    if (!from) throw new Error(`No session ${fromId}`);
+    const next = await this.#appDb.db.transaction().execute(async (trx) => {
+      await trx.updateTable("sessions").set({ ended_at: Date.now() / 1000, end_reason: "handoff" }).where("id", "=", fromId).execute();
+      const store = new SessionStore({ ...this.#appDb, db: trx });
+      const created = await store.createSession({
+        source: from.source, chatId: from.chat_id, chatType: from.chat_type, userId: from.user_id, displayName: from.display_name,
+        title: from.title, model: from.model, provider: from.provider, cwd: from.cwd, profileName: from.profile_name ?? "default",
+        parentSessionId: fromId,
+      });
+      await trx.updateTable("sessions").set({ pinned: from.pinned }).where("id", "=", created.id).execute();
+      for (const key of ["session_effort", "session_speed", "session_preset"]) {
+        const row = await trx.selectFrom("kv").select("value").where("key", "=", `${key}:${fromId}`).executeTakeFirst();
+        if (row) await trx.insertInto("kv").values({ key: `${key}:${created.id}`, value: row.value }).onConflict((oc) => oc.column("key").doNothing()).execute();
+      }
+      return created;
+    });
+    return (await this.getSession(next.id))!;
   }
 
   async getSession(id: string): Promise<SessionRow | null> {

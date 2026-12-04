@@ -11,6 +11,7 @@ import { type CronJob, createCronTools } from "./cron.ts";
 import { CodeWorkerPool, createExecuteCodeTools } from "./execute_code.ts";
 import { createFileTools } from "./files.ts";
 import { createGroupTools, type PortalApiCall } from "./groups.ts";
+import { createHistoryTools } from "./history.ts";
 import { createImageGenTools } from "./image_gen.ts";
 import { createMessageLogTools } from "./message-log.ts";
 import { createMcpSignInTools, type McpSignInHost } from "./mcp-signin.ts";
@@ -58,6 +59,8 @@ export type BuiltinToolDeps = {
   skills?: SkillsStore;
   sessions?: SessionStore;
   access?: AccessStore;
+  /** The SQLite file chats are kept in; history_query is offered only when set. */
+  historyPath?: string;
   vault?: SecretsVault;
   portalDir?: string;
   portalApiCall?: PortalApiCall;
@@ -81,6 +84,7 @@ function optionalTools(deps: BuiltinToolDeps): RegisteredTool[] {
   if (deps.skills) out.push(...createSkillTools(deps.skills));
   if (deps.sessions) out.push(...createSessionTools(deps.sessions), ...createMessageLogTools(deps.sessions, deps.slackActions));
   if (deps.access && deps.sessions) out.push(...createAccessTools({ access: deps.access, sessions: deps.sessions }));
+  if (deps.historyPath && deps.access && deps.sessions) out.push(...createHistoryTools({ path: deps.historyPath, sessions: deps.sessions, access: deps.access }));
   if (deps.vault) out.push(...createSecretTools({ vault: deps.vault, onSecretRequest: deps.onSecretRequest }));
   if (deps.onSendMessage) out.push(...createMessagingTools(deps.onSendMessage, deps.slackActions));
   if (deps.mcpSignIn) out.push(...createMcpSignInTools(deps.mcpSignIn));

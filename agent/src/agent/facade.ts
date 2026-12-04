@@ -16,6 +16,7 @@ import { canonicalProviderId, contextWindowFor, type ModelRoute, PROVIDERS, Prov
 import type { AgentToolHost, ToolCall, ToolContext, ToolSchemaSpec } from "../providers/types.ts";
 import type { AgentRuntimeFacade, CommandInfo, NakoRuntime, SlackJudgeInput, SlackVerdict, TurnCallbacks, TurnOutput, TurnRequest } from "../runtime.ts";
 import { SkillsStore } from "../skills/store.ts";
+import { isPostgresUrl } from "../db/database.ts";
 import type { CronJob } from "../tools/cron.ts";
 import { makePortalCaller, type PortalApiCall } from "../tools/groups.ts";
 import { type BuiltinToolDeps, type BuiltinTools, createBuiltinTools, ToolRegistry } from "../tools/index.ts";
@@ -43,6 +44,7 @@ const SLACK_JUDGE_PROMPT = [
 const BUILTIN_COMMANDS: CommandInfo[] = [
   { name: "stop", description: "Stop the running turn", skill: false },
   { name: "compact", description: "Summarize older turns to free context space", skill: false },
+  { name: "handoff", description: "Continue in a fresh thread from a note Nako writes; add a goal or leave it to her", skill: false },
   { name: "status", description: "Show profile, active model, and connected MCP servers", skill: false },
   { name: "model", description: "Switch this chat to a named preset (/model preset name or /model reset)", skill: false },
 ];
@@ -146,6 +148,9 @@ const ModelBodySchema = z.looseObject({
   reset: z.boolean().optional(),
 });
 
+/** The model a chat left on a switch, kept until its next turn hands off. */
+const SwitchSchema = z.object({ provider: z.string(), model: z.string() });
+
 const SecretResolveSchema = z.looseObject({
   value: z.string().optional(),
   cancelled: z.boolean().optional(),
@@ -178,6 +183,12 @@ export type AgentFacadeOptions = {
   onProcessExit?: BuiltinToolDeps["onProcessExit"];
 };
 
+/** The live tool id a turn sends while it writes a handoff note. */
+const HANDOFF_LIVE_ID = "handoff";
+
+/** How to find earlier context; history_query's own description holds the tables. */
+const LOOKUP_HINT = "Past context: before answering about earlier work, a person, a decision, or anything Slack or Discord said, look it up with history_query (read-only SQL over every chat, tool call and Slack/Discord message) instead of guessing. Search wide first (FTS or LIKE), then read the matching thread.";
+
 /** What a Discord guest may use: searching the web, and nothing that reads this machine or the network behind it. */
 const GUEST_TOOLS = new Set(["web_search"]);
 
@@ -201,6 +212,7 @@ const TOOLSET_BY_TOOL: Record<string, string> = {
   skill_view: "skills",
   skill_manage: "skills",
   session_search: "session_search",
+  history_query: "session_search",
   todo_list: "todo",
   secret_list: "secrets",
   secret_request: "secrets",
@@ -427,6 +439,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       skills,
       sessions: this.#runtime.store,
       access: this.#runtime.access,
+      historyPath: this.#historyPath(),
       vault,
       portalDir: this.#options.portalDir,
       portalApiCall: this.#options.portalApiCall,
@@ -576,6 +589,10 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       return { text: summary.compacted ? "compacted older turns into a summary." : "nothing needed compaction.", outcome: "success" };
     }
 
+    if (cmd === "/handoff" && !this.#handoffSettings(ctx, request.session.source, await this.#guest(request))) {
+      return { text: "handoff is off for this chat.", outcome: "failure" };
+    }
+
     if (cmd === "/model") {
       if (await this.#guest(request)) return { text: "preset selection is owner-only.", outcome: "failure" };
       if (arg.toLowerCase() === "reset") {
@@ -613,6 +630,44 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     }
   }
 
+  /** Whether a chat hands off to a fresh thread when full; off for scheduled work and guests, or with compression.handoff: false. */
+  #handoffSettings(ctx: ProfileContext, source: string, guest: boolean): boolean {
+    return !guest && !MACHINE_SOURCES.has(source) && ctx.config.compression?.handoff !== false;
+  }
+
+  /**
+   * This turn's handoff settings. A `/handoff [goal]` message hands off right away, and so does the
+   * first turn after a model switch, with the note written by the model the chat is leaving.
+   */
+  async #handoffFor(request: TurnRequest, ctx: ProfileContext, guest: boolean) {
+    if (!this.#handoffSettings(ctx, request.session.source, guest)) return false;
+    const text = request.text.trim();
+    if (/^\/handoff(?:\s|$)/.test(text)) {
+      const goal = text.slice("/handoff".length).trim();
+      return { now: goal ? `the user asked to continue in a fresh thread; next: ${goal}` : "the user asked to continue in a fresh thread; carry on with the latest task" };
+    }
+    const left = SwitchSchema.safeParse(JSON.parse(await this.#runtime.store.getKv(`handoff_from:${request.session.id}`) || "null"));
+    if (!left.success) return {};
+    const now = this.#turnModel(request, ctx);
+    const noteRoutes = this.#resolveRoutes(ctx, left.data.provider, left.data.model);
+    return {
+      now: `the user switched this chat from ${left.data.model} to ${now.model ?? "another model"}, and the next thread runs on that model`,
+      ...(noteRoutes.length > 0 ? { noteRoutes } : {}),
+    };
+  }
+
+  /** The model a chat runs on now, for spotting a switch. */
+  #chatModel(ctx: ProfileContext, session: { provider: string | null; model: string | null }) {
+    const def = this.#defaultModelOf(ctx);
+    return { provider: session.provider ?? def.provider, model: session.model ?? def.model };
+  }
+
+  /** The SQLite file this Nako keeps chats in; none on Postgres or in memory. */
+  #historyPath(): string | undefined {
+    const target = loadProfileConfig(this.#runtime.rootHome).database?.url ?? join(this.#runtime.rootHome, "state.db");
+    return isPostgresUrl(target) || !existsSync(target) ? undefined : target;
+  }
+
   /** A Discord chat a guest opened; it gets no tools, skills or owner-only instructions. */
   async #guest(request: TurnRequest): Promise<boolean> {
     return request.session.source === "discord" && discordGuest(request.session.user_id, await this.#runtime.access.get(request.profile, "discord-owners"));
@@ -645,7 +700,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       profileHome: request.profileHome,
       soul: guest ? request.systemPrompt.split(OWNER_ONLY_MARK)[0]!.trimEnd() : request.systemPrompt,
       skills: guest ? undefined : ctx.skills,
-      extra,
+      extra: guest ? extra : [extra, LOOKUP_HINT].filter(Boolean).join("\n\n"),
     }));
   }
 
@@ -657,7 +712,8 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   async #compactAtCacheEdge(profile: string, sessionId: string): Promise<void> {
     const ctx = this.#getContext(profile);
     const session = await this.#runtime.store.getSession(sessionId);
-    if (!session || MACHINE_SOURCES.has(session.source)) return;
+    // A chat that hands off keeps its full history until then.
+    if (!session || MACHINE_SOURCES.has(session.source) || this.#handoffSettings(ctx, session.source, false)) return;
     const routes = this.#resolveRoutes(ctx, session.provider, session.model);
     if (routes.length === 0) return;
     const contextWindow = Math.min(...routes.map(route => contextWindowFor(route.model)));
@@ -760,6 +816,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const specs = this.#toolSpecs(request, ctx, ctx.tools.registry.specs(), guest);
     const callable = new Set(specs.map(spec => spec.name));
 
+    const handoff = await this.#handoffFor(request, ctx, guest);
     let roundText = "";
     this.#activeAsks.set(request.session.id, callbacks.ask);
     try {
@@ -790,6 +847,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         serviceTier,
         signal: request.signal,
         maxTurns: ctx.config.agent?.max_turns ?? 60,
+        handoff,
         callbacks: {
           onTextDelta: (delta) => {
             roundText += delta;
@@ -810,9 +868,14 @@ class WiredAgentFacade implements AgentRuntimeFacade {
           onSteer: (text, id, rowId) => {
             callbacks.steer?.({ id, text, rowId });
           },
+          // Sent as a live tool so every surface that follows tools hears it; the portal shows it as a label.
+          onHandoffStart: () => {
+            callbacks.tool({ callId: HANDOFF_LIVE_ID, name: HANDOFF_LIVE_ID, context: "", state: "running" });
+          },
         },
       });
 
+      if (result.status === "handoff") return { text: "", outcome: "success", persisted: true, handoff: result.handoff };
       if (result.status === "paused") return { text: "", outcome: "cancelled", persisted: true, paused: true };
       const outcome = result.status === "completed" ? "success" : result.status === "interrupted" ? "cancelled" : "failure";
       if (outcome === "failure") {
@@ -1040,6 +1103,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     if (!session || (session.profile_name ?? "default") !== profile) throw new Error("No chat with that id");
     const ctx = this.#getContext(profile);
     const def = this.#defaultModelOf(ctx);
+    const before = this.#chatModel(ctx, session);
     if (parsed.reset) {
       await this.#runtime.store.setSessionModel(sessionId, null, null);
       await this.#runtime.store.setKv(`session_effort:${sessionId}`, "");
@@ -1056,7 +1120,23 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       }
     }
     await this.#runtime.store.setKv(`session_preset:${sessionId}`, parsed.presetId ?? "");
+    await this.#noteSwitch(ctx, sessionId, before);
     return this.sessionModel(profile, sessionId);
+  }
+
+  /**
+   * A chat with history that moves to another model hands off on its next turn, so the new model starts
+   * from a note instead of a transcript it may not fit or read the same way. Switching back undoes it.
+   */
+  async #noteSwitch(ctx: ProfileContext, sessionId: string, before: { provider: string; model: string }): Promise<void> {
+    const session = await this.#runtime.store.getSession(sessionId);
+    if (!session || session.message_count === 0) return;
+    const key = `handoff_from:${sessionId}`;
+    const left = SwitchSchema.safeParse(JSON.parse(await this.#runtime.store.getKv(key) || "null"));
+    const from = left.success ? left.data : before;
+    const after = this.#chatModel(ctx, session);
+    if (canonicalProviderId(after.provider) === canonicalProviderId(from.provider) && after.model === from.model) await this.#runtime.store.deleteKv(key);
+    else await this.#runtime.store.setKv(key, JSON.stringify(from));
   }
 
   mcpServers(profile: string): Promise<unknown> {

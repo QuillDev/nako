@@ -2,7 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
 import type { ProviderSignIns } from "./providers/signin.ts";
-import { RestartInterrupt, SteeringQueue } from "./agent/loop.ts";
+import { HANDOFF_HIDDEN, HANDOFF_KIND, type Handoff, type QueuedSteer, RestartInterrupt, SteeringQueue } from "./agent/loop.ts";
 import { getProfileHome, listProfiles, loadSoulPrompt, validateProfileName } from "./config/index.ts";
 import type { AppDatabase } from "./db/database.ts";
 import type { MessageRow, SessionRow } from "./db/schemas.ts";
@@ -100,6 +100,8 @@ export type TurnOutput = {
   persisted?: boolean;
   /** True when the turn stopped for a restart with its transcript ready to continue. */
   paused?: boolean;
+  /** Set when the chat moved to a fresh thread; the runtime opens it and carries on there. */
+  handoff?: Handoff;
   usage?: {
     model: string;
     provider: string;
@@ -619,6 +621,7 @@ export class NakoRuntime {
     } finally {
       if (this.#turns.get(sessionId) === entry) this.#turns.delete(sessionId);
     }
+    if (output.handoff && !controller.signal.aborted) return this.#continueHandoff(session, profile, settings, sink, output.handoff, steering.drain());
     if (controller.signal.reason instanceof RestartInterrupt) output = { text: "", outcome: "cancelled", persisted: true, paused: true };
     else if (controller.signal.aborted) output = { ...output, outcome: "cancelled" };
     if (output.paused && settings.platform !== "cron") await this.#savePaused(sessionId, profile, settings);
@@ -637,6 +640,29 @@ export class NakoRuntime {
     }
     await span("tell turn finished", async () => sink.finished?.(session, output));
     return output;
+  }
+
+  /**
+   * Ends the thread and opens its successor on the same chat, seeded with Nako's note and the
+   * messages she hadn't answered, then runs the next turn there with the same sink.
+   */
+  async #continueHandoff(from: SessionRow, profile: string, settings: TurnSettings, sink: TurnSink, handoff: Handoff,
+    queued: QueuedSteer[]): Promise<TurnOutput> {
+    const next = await span("hand off thread", () => this.store.handOff(from.id));
+    const name = (from.title ?? "").replace(/\s+/g, " ").replaceAll('"', "'").slice(0, 80) || "untitled";
+    await this.store.appendMessage({
+      sessionId: next.id, role: "user", sender: { type: "agent", id: from.id }, displayKind: HANDOFF_KIND,
+      content: `[Handed off from the previous thread "${name}" (session ${from.id}). Your note is below. For anything it leaves out, query the old thread with history_query, e.g. SELECT role, content FROM messages WHERE session_id = '${from.id}' ORDER BY id DESC LIMIT 20, or search it by adding AND content LIKE '%word%'.]\n\n${handoff.note}`,
+    });
+    // Unanswered messages already show above the divider; queued ones were never saved, so they show here.
+    for (const message of handoff.pending) {
+      await this.store.appendMessage({ sessionId: next.id, role: "user", content: message.content, promptImages: message.promptImages, sender: message.sender, displayKind: HANDOFF_HIDDEN });
+    }
+    for (const message of queued) {
+      await this.store.appendMessage({ sessionId: next.id, role: "user", content: message.content, promptImages: message.promptImages, sender: message.sender });
+    }
+    this.emit("sessions_changed");
+    return this.#enqueue(next.id, () => this.#runTurn(next.id, profile, settings, sink, { text: "", attachments: [] }));
   }
 
   /**

@@ -388,8 +388,21 @@ export class PortalLink {
     return new Map(rows.map((r) => [r.session_id, (r.content ?? "").replace(/\s+/g, " ").trim().slice(0, 120)]));
   }
 
+  /** The thread a chat started in: a handed-off thread previews as the chat's first message, not its note. */
+  async #firstThread(row: SessionRow): Promise<string> {
+    let current = row;
+    for (let hops = 0; current.parent_session_id && hops < 100; hops++) {
+      const parent = await this.runtime.store.getSession(current.parent_session_id);
+      if (parent?.end_reason !== "handoff") break;
+      current = parent;
+    }
+    return current.id;
+  }
+
   async #listRows(rows: readonly SessionRow[]): Promise<Record<string, unknown>[]> {
-    const previews = await this.#previews(rows.map((r) => r.id));
+    const firsts = new Map(await Promise.all(rows.map(async (r) => [r.id, await this.#firstThread(r)] as const)));
+    const byFirst = await this.#previews([...new Set(firsts.values())]);
+    const previews = new Map(rows.map((r) => [r.id, byFirst.get(firsts.get(r.id)!) ?? ""]));
     return rows.map((r) => ({
       id: r.id,
       chat_id: r.chat_id,
@@ -483,6 +496,9 @@ export class PortalLink {
       thread_page: async (session: string, before: number | null, since: number | null) => {
         const row = await this.#portalSession(String(session));
         if (!row || row.source === "tool") return null;
+        // A link to a thread that was handed off opens the chat where it continues.
+        const live = row.end_reason === "handoff" && row.chat_id ? await rt.findChat("portal", row.chat_id, rt.profile) : null;
+        if (live && live.id !== row.id) return { ...(await readThreadPage(store, live, before, since)), moved_to: live.id };
         return readThreadPage(store, row, before, since);
       },
       thread_status: async (session: string, last: number, tools: number) => {

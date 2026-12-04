@@ -4,8 +4,8 @@ import type { Command } from "@/lib/types"
 import { cn } from "@/lib/utils"
 
 // `/` at the start, then a bare name and whitespace or the end: what Hermes treats as a command.
-// `/usr/local` (a second slash) is prose.
-export const isCommand = (text: string) => /^\/[^\s/]*(?:\s|$)/.test(text.trim())
+// `/usr/local` (a second slash) is prose, and `/skill:<name>` is a message that loads a skill.
+export const isCommand = (text: string) => /^\/(?!skill:)[^\s/]*(?:\s|$)/.test(text.trim())
 
 // Commands whose name starts with what was typed come first, then ones that contain it.
 function matching(commands: Command[], typed: string) {

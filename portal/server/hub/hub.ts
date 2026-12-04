@@ -442,7 +442,7 @@ export class Hub {
     if (!text && !files.length) throw new PyValueError("Nothing to send");
     for (const upload of files) if (upload.data.length > MAX_FILE) throw new PyValueError("Files must be under 25 MiB");
     const chat = await this.chatOf(session);
-    const command = (text as string).startsWith("/");
+    const command = (text as string).startsWith("/") && !(text as string).startsWith("/skill:");
     // A `/command` stays a command: the gateway only runs one that starts the message.
     if (command) {
       this.commandTurns.add(chat as string);

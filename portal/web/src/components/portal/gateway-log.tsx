@@ -8,6 +8,7 @@ import { api } from "@/lib/api"
 import { useEmojiNames } from "@/lib/emoji-names"
 import { fullTime, timeOf } from "@/lib/times"
 import { useDrawer } from "./drawer"
+import { GatewayRowSkeletons } from "./gateway-log-loading"
 import { PANEL, SHEET } from "./panel"
 import { SourceMark } from "./source-mark"
 
@@ -71,10 +72,13 @@ export function GatewayLog() {
   const [channel, setChannel] = useState("")
   const [user, setUser] = useState("")
   const [kind, setKind] = useState("")
-  const [before, setBefore] = useState<number | null>(null)
-  const [data, setData] = useState<Page | null>(null)
+  const [pageRequest, setPageRequest] = useState<{ before: number } | null>(null)
+  const before = pageRequest?.before ?? null
+  const [data, setData] = useState<(Page & { cursor: number | null }) | null>(null)
   const [filters, setFilters] = useState<Filters | null>(null)
   const [error, setError] = useState("")
+  const loading = !error && (!data || before !== data.cursor)
+  const [detailError, setDetailError] = useState("")
   const [open, setOpen] = useState<Row | null>(null)
   const [loaded, setLoaded] = useState<{ key: string; detail: Detail } | null>(null)
   const detail = open && loaded?.key === open.key ? loaded.detail : null
@@ -83,7 +87,7 @@ export function GatewayLog() {
   useEffect(() => {
     const next = text.trim()
     if (next === search) return
-    const timer = setTimeout(() => { setData(null); setBefore(null); setSearch(next) }, 300)
+    const timer = setTimeout(() => { setError(""); setData(null); setPageRequest(null); setSearch(next) }, 300)
     return () => clearTimeout(timer)
   }, [text, search])
   useEffect(() => {
@@ -93,33 +97,34 @@ export function GatewayLog() {
   }, [])
   useEffect(() => {
     const controller = new AbortController()
+    const cursor = pageRequest?.before
     const params = new URLSearchParams()
     if (platform) params.set("platform", platform)
     if (channel) params.set("channel", channel.split("\u0000")[1]!)
     if (user) params.set("user", user.split("\u0000")[1]!)
     if (kind) params.set("kind", kind)
     if (search) params.set("text", search)
-    if (before) params.set("before", String(before))
+    if (cursor) params.set("before", String(cursor))
     api<Page>(`/api/gateway/log?${params}`, { signal: controller.signal })
       .then(page => {
         setError("")
-        return setData(old => (before && old ? { ...page, rows: [...old.rows, ...page.rows] } : page))
+        return setData(old => ({ ...page, cursor: cursor ?? null, rows: cursor && old ? [...old.rows, ...page.rows] : page.rows }))
       })
       .catch(e => { if (!controller.signal.aborted) setError(e.message) })
     return () => controller.abort()
-  }, [platform, channel, user, kind, search, before])
+  }, [platform, channel, user, kind, search, pageRequest])
   useEffect(() => {
     if (!open) return
     const controller = new AbortController()
     const params = new URLSearchParams({ platform: open.platform, channel: open.channel, message: open.message_id })
     api<Detail>(`/api/gateway/message?${params}`, { signal: controller.signal })
       .then(found => setLoaded({ key: open.key, detail: found }))
-      .catch(e => { if (!controller.signal.aborted) setError(e.message) })
+      .catch(e => { if (!controller.signal.aborted) setDetailError(e.message) })
     return () => controller.abort()
   }, [open])
 
-  const pick = (set: (v: string) => void) => (value: string) => { setData(null); setBefore(null); set(value) }
-  const onPlatform = (value: string) => { setChannel(""); setUser(""); pick(setPlatform)(value) }
+  const pick = (current: string, set: (v: string) => void) => (value: string) => { if (value === current) return; setError(""); setData(null); setPageRequest(null); set(value) }
+  const onPlatform = (value: string) => { if (value === platform) return; setChannel(""); setUser(""); pick(platform, setPlatform)(value) }
   const channelOptions = channelChoices(filters, platform)
   const peopleOptions = peopleChoices(filters, platform)
   const glyph = (name: string) => emojiOf(name).glyph ?? `:${name.replace(/::skin-tone-\d$/, "")}:`
@@ -134,16 +139,16 @@ export function GatewayLog() {
       </label>
       <div className="flex flex-wrap gap-2">
         <SearchableDropdown label="Platform" value={platform} options={PLATFORMS} onPick={onPlatform} />
-        <SearchableDropdown label="Channel" value={channel} options={channelOptions} onPick={pick(setChannel)} />
-        <SearchableDropdown label="Person" value={user} options={peopleOptions} onPick={pick(setUser)} />
-        <SearchableDropdown label="Kind" value={kind} options={KINDS} onPick={pick(setKind)} />
+        <SearchableDropdown label="Channel" value={channel} options={channelOptions} onPick={pick(channel, setChannel)} />
+        <SearchableDropdown label="Person" value={user} options={peopleOptions} onPick={pick(user, setUser)} />
+        <SearchableDropdown label="Kind" value={kind} options={KINDS} onPick={pick(kind, setKind)} />
       </div>
       {error && <p role="alert">{error}</p>}
       {data && data.rows.length === 0 && <p className="px-2 py-1 text-muted-foreground">Nothing matches.</p>}
-      <ul className="divide-y">
+      <ul aria-busy={loading} aria-label="Messages" className="divide-y">
         {data?.rows.map(row => (
           <li key={row.key}>
-            <button className="flex w-full gap-3 rounded-md px-2 py-2.5 text-left hover:bg-accent" onClick={() => setOpen(row)} type="button">
+            <button className="flex w-full gap-3 rounded-md px-2 py-2.5 text-left hover:bg-accent" onClick={() => { setDetailError(""); setOpen(row) }} type="button">
               <SourceMark className="mt-[3px]" platform={row.platform} />
               <span className="flex min-w-0 flex-1 flex-col">
                 <span className={row.deleted ? "truncate text-muted-foreground line-through" : "truncate"}>{oneLine(row.text) || "(no text)"}</span>
@@ -155,16 +160,17 @@ export function GatewayLog() {
             </button>
           </li>
         ))}
+        {loading && <GatewayRowSkeletons count={data ? 2 : 6} />}
       </ul>
-      {data?.before && <Button className="self-start" onClick={() => setBefore(data.before)} size="sm" variant="outline">Older</Button>}
+      {data?.before && <Button className="self-start" disabled={loading} onClick={() => { setError(""); setPageRequest({ before: data.before! }) }} size="sm" variant="outline">Older</Button>}
 
-      <MessageDialog detail={detail} glyph={glyph} onClose={() => setOpen(null)} onOpenChat={session => { setOpen(null); go(`#/c/${session}`) }} phone={phone} row={open} />
+      <MessageDialog detail={detail} error={detailError} glyph={glyph} onClose={() => setOpen(null)} onOpenChat={session => { setOpen(null); go(`#/c/${session}`) }} phone={phone} row={open} />
     </section>
   )
 }
 
-function MessageDialog({ row, detail, phone, glyph, onClose, onOpenChat }: {
-  row: Row | null; detail: Detail | null; phone: boolean; glyph: (name: string) => string; onClose: () => void; onOpenChat: (session: string) => void
+function MessageDialog({ row, detail, error, phone, glyph, onClose, onOpenChat }: {
+  row: Row | null; detail: Detail | null; error: string; phone: boolean; glyph: (name: string) => string; onClose: () => void; onOpenChat: (session: string) => void
 }) {
   return (
     <Dialog open={row !== null} onOpenChange={next => { if (!next) onClose() }}>
@@ -179,7 +185,7 @@ function MessageDialog({ row, detail, phone, glyph, onClose, onOpenChat }: {
               </div>
               <Button aria-label="Close" onClick={onClose} size="icon" variant="ghost"><XIcon /></Button>
             </div>
-            <MessageBody detail={detail} glyph={glyph} />
+            {error ? <p role="alert">{error}</p> : <MessageBody detail={detail} glyph={glyph} />}
             {detail?.session && <Button className="self-start" onClick={() => onOpenChat(detail.session!)} size="sm" variant="outline">Open chat</Button>}
           </>
         )}

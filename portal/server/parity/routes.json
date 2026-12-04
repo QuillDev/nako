@@ -261,20 +261,6 @@
  {
   "listener": "public",
   "method": "HEAD",
-  "path": "/api/votes",
-  "pattern": "/api/votes",
-  "mode": "native"
- },
- {
-  "listener": "public",
-  "method": "GET",
-  "path": "/api/votes",
-  "pattern": "/api/votes",
-  "mode": "native"
- },
- {
-  "listener": "public",
-  "method": "HEAD",
   "path": "/api/usage",
   "pattern": "/api/usage",
   "mode": "native"

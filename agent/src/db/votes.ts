@@ -2,8 +2,6 @@
  * Thumbs up and down on Nako's replies, from any platform. Each sent Slack or Discord message is
  * remembered with the reply it carried, so a reaction on it links back to the saved transcript row.
  */
-import { sql } from "kysely";
-import { ReplyVoteRowSchema, type ReplyVoteRow } from "./schemas.ts";
 import type { SessionStore } from "./sessions.ts";
 
 export type Vote = 1 | -1;
@@ -76,34 +74,6 @@ export class VoteStore {
       .where("platform", "=", platform).where("channel", "=", channel).where("message_id", "=", messageId).where("voter", "=", voter);
     if (vote !== undefined) q = q.where("vote", "=", vote);
     await q.execute();
-  }
-
-  /** Votes newest first, each with the reply it was on, plus karma (good minus bad) across every vote. */
-  async list(profile: string, options: { platform?: string | null; vote?: Vote | null; before?: number | null; limit?: number } = {}) {
-    const db = this.#store.db;
-    const limit = options.limit ?? 50;
-    let q = db.selectFrom("reply_votes").selectAll().where("profile", "=", profile);
-    if (options.platform) q = q.where("platform", "=", options.platform);
-    if (options.vote) q = q.where("vote", "=", options.vote);
-    if (options.before) q = q.where("voted_at", "<", options.before);
-    const rows: ReplyVoteRow[] = (await q.orderBy("voted_at", "desc").limit(limit).execute()).map((r) => ReplyVoteRowSchema.parse(r));
-    const rowIds = rows.flatMap((r) => (r.row_id === null ? [] : [r.row_id]));
-    const replies = new Map((rowIds.length ? await db.selectFrom("messages").select(["id", "content"]).where("id", "in", rowIds).execute() : [])
-      .map((m) => [Number(m.id), m.content ?? ""]));
-    const sessionIds = [...new Set(rows.flatMap((r) => (r.session_id ? [r.session_id] : [])))];
-    const sessions = new Map((sessionIds.length ? await db.selectFrom("sessions").select(["id", "title", "source"]).where("id", "in", sessionIds).execute() : [])
-      .map((s) => [s.id, s]));
-    const total = await db.selectFrom("reply_votes").select(sql<number>`COALESCE(SUM(vote), 0)`.as("karma")).where("profile", "=", profile).executeTakeFirst();
-    return {
-      karma: Number(total?.karma ?? 0),
-      votes: rows.map((r) => ({
-        platform: r.platform, vote: r.vote, voter: r.voter, voter_name: r.voter_name, at: r.voted_at,
-        session: r.session_id, row_id: r.row_id, title: r.session_id ? sessions.get(r.session_id)?.title ?? null : null,
-        portal: r.session_id ? sessions.get(r.session_id)?.source === "portal" : false,
-        text: (r.row_id !== null ? replies.get(r.row_id) : undefined) ?? r.text ?? "",
-      })),
-      before: rows.length === limit ? rows.at(-1)!.voted_at : null,
-    };
   }
 
   /** The owner's own votes in one portal chat, by transcript row. */

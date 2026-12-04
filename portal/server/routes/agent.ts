@@ -1,6 +1,6 @@
 /**
  * The agent-backed reads and settings that keep no hub state, answering as server.py does: the
- * profile list, model options, usage and its resets, turn timings, votes, agent errors and the
+ * profile list, model options, usage and its resets, turn timings, gateway log, agent errors and the
  * slash commands. Each is the sign-in check, the request's own checks, then one or two agent calls.
  */
 import type { AgentCall } from "../agent-link.ts";
@@ -119,32 +119,6 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
       const turn = await timings("turn_timeline", int(raw));
       if (turn === null || turn === undefined) throw rawJsonError(404, '{"error":"No timing saved for that turn"}');
       return json(turn);
-    },
-    "GET /api/votes": async (request) => {
-      signedIn(request);
-      const params = query(request);
-      const platform = params.get("platform") || null;
-      const vote = ({ up: 1, down: -1 } as Record<string, number>)[params.get("vote") || ""] ?? null;
-      const before = cursor(params.get("before"));
-      if ((platform && !/^[a-z]{1,20}$/.test(platform)) || (before !== null && !(before > 0 && before < MAX_SAFE))) {
-        throw rawJsonError(400, '{"error":"Invalid votes request"}');
-      }
-      return json(await call("votes", platform, vote, float(before)));
-    },
-    "GET /api/reactions": async (request) => {
-      signedIn(request);
-      const params = query(request);
-      const platform = params.get("platform") || null;
-      const emoji = params.get("emoji") || null;
-      const before = cursor(params.get("before"));
-      if ((platform && !/^[a-z]{1,20}$/.test(platform)) || (emoji && emoji.length > 100) || (before !== null && !(before > 0 && before < MAX_SAFE))) {
-        throw rawJsonError(400, '{"error":"Invalid reactions request"}');
-      }
-      return json(await call("reactions", platform, emoji, float(before)));
-    },
-    "GET /api/reactions/emojis": async (request) => {
-      signedIn(request);
-      return json(await call("reaction_emojis"));
     },
     "GET /api/gateway/log": async (request) => {
       signedIn(request);

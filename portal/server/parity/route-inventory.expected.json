@@ -36,8 +36,6 @@
 {"listener":"public","method":"GET","path":"/api/timings","pattern":"/api/timings"},
 {"listener":"public","method":"HEAD","path":"/api/timings/{turn}","pattern":"/api/timings/(?<turn>[^{}/]+)"},
 {"listener":"public","method":"GET","path":"/api/timings/{turn}","pattern":"/api/timings/(?<turn>[^{}/]+)"},
-{"listener":"public","method":"HEAD","path":"/api/votes","pattern":"/api/votes"},
-{"listener":"public","method":"GET","path":"/api/votes","pattern":"/api/votes"},
 {"listener":"public","method":"HEAD","path":"/api/usage","pattern":"/api/usage"},
 {"listener":"public","method":"GET","path":"/api/usage","pattern":"/api/usage"},
 {"listener":"public","method":"POST","path":"/api/usage/reset","pattern":"/api/usage/reset"},

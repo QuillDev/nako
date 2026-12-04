@@ -1,12 +1,14 @@
 import type { ReactNode } from "react"
-import { CircleAlertIcon, BellIcon, GaugeIcon, BoxesIcon, ChartLineIcon, ChevronRightIcon, KeyRoundIcon, type LucideIcon, BlocksIcon, NetworkIcon, PlugIcon, ScrollTextIcon, SlidersHorizontalIcon, SparklesIcon, ThumbsUpIcon, UserIcon } from "lucide-react"
+import { CircleAlertIcon, BellIcon, GaugeIcon, BoxesIcon, ChartLineIcon, ChevronRightIcon, KeyRoundIcon, type LucideIcon, BlocksIcon, NetworkIcon, PlugIcon, ScrollTextIcon, SlidersHorizontalIcon, SparklesIcon, UserIcon } from "lucide-react"
 import { navigate } from "@/hooks/use-portal"
 import { cn } from "@/lib/utils"
 import { PageHeader } from "./header"
 import { SettingsLoading } from "./settings-loading"
+import { GatewayLogLoading } from "./gateway-log-loading"
 import { UsageSkeleton } from "./usage-skeleton"
 
 export function SettingsPlaceholder({ page }: { page: string | null }) {
+  if (page === "gateway-log") return <GatewayLogLoading />
   return page === "usage" ? <UsageSkeleton /> : <SettingsLoading page={page ?? "general"} />
 }
 
@@ -57,7 +59,6 @@ export function SettingsFrame({ page, hasEnvironments, environmentsTitle, unavai
         { id: "errors", label: "Errors", icon: CircleAlertIcon },
         { id: "performance", label: "Performance", icon: GaugeIcon },
         { id: "usage", label: "Usage", icon: ChartLineIcon, unavailable: unavailable.usage },
-        { id: "votes", label: "Votes", icon: ThumbsUpIcon },
         { id: "gateway-log", label: "Gateway log", icon: ScrollTextIcon },
         { id: "providers", label: "Providers", icon: PlugIcon, unavailable: unavailable.providers },
         { id: "secrets", label: "Secrets", icon: KeyRoundIcon, unavailable: unavailable.secrets },

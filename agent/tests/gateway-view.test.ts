@@ -84,18 +84,6 @@ test("one message comes back with the judge's call, Nako's reply, edits and reac
   expect(await view.message("default", "slack", "C1", "404.0")).toBeNull();
 });
 
-test("the votes list shows reactions still standing on Nako's posts, any emoji, with portal thumbs", async () => {
-  const { view, chat } = await seeded();
-  const { rows } = await view.reactions("default");
-  expect(rows.map((r) => [r.platform, r.emoji, r.user_name, r.text])).toEqual([
-    ["portal", "-1", "You", "accruals match"], ["slack", "turtle", "Sam", "yes, all green"],
-  ]);
-  expect(rows[0]).toMatchObject({ session: chat, portal: true });
-  expect((await view.reactions("default", { emoji: "turtle" })).rows.map((r) => r.platform)).toEqual(["slack"]);
-  expect((await view.reactions("default", { platform: "slack" })).rows.map((r) => r.emoji)).toEqual(["turtle"]);
-  expect(await view.emojis("default")).toEqual(["turtle", "+1", "-1"]);
-});
-
 test("the pickers list channels and people, naming channels the log has no name for through the platform", async () => {
   const { view } = await seeded();
   const asked: string[] = [];

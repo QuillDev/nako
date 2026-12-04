@@ -31,10 +31,8 @@ const logged = async (runtime: NakoRuntime) =>
   (await runtime.store.db.selectFrom("platform_events").select(["kind", "detail", "message_id", "target_id", "user_id"]).orderBy("id").execute())
     .map((r) => [r.kind, r.detail, r.message_id ?? r.target_id, r.user_id]);
 
-const summary = async (runtime: NakoRuntime) => {
-  const { karma, votes } = await runtime.votes.list("default");
-  return { karma, votes: votes.map((v) => ({ platform: v.platform, vote: v.vote, voter: v.voter, text: v.text, linked: v.session !== null })) };
-};
+const savedVotes = (runtime: NakoRuntime) => runtime.store.db.selectFrom("reply_votes as v")
+  .leftJoin("messages as m", "m.id", "v.row_id").select(["v.vote", "v.voter", "m.content as text"]).orderBy("v.voter").execute();
 
 test("thumbs on the bot's Slack replies count as votes, old replies included, and taking one off takes it back", async () => {
   const runtime = await runtimeAnswering("**14 refunds** went out last week");
@@ -82,15 +80,15 @@ test("thumbs on the bot's Slack replies count as votes, old replies included, an
   react("reaction_added", "USAM", "-1", "50.0");
   react("reaction_added", "USAM", "+1", "60.0", "UHUMAN");
   react("reaction_added", "URILEY", "tada", "101.0");
-  await until(async () => (await runtime.votes.list("default")).votes.length === 2);
-  expect(await summary(runtime)).toEqual({ karma: 0, votes: [
-    { platform: "slack", vote: -1, voter: "USAM", text: "The replay finished with **0** mismatches", linked: true },
-    { platform: "slack", vote: 1, voter: "UALEX", text: "**14 refunds** went out last week", linked: true },
-  ] });
+  await until(async () => (await savedVotes(runtime)).length === 2);
+  expect(await savedVotes(runtime)).toEqual([
+    { vote: 1, voter: "UALEX", text: "**14 refunds** went out last week" },
+    { vote: -1, voter: "USAM", text: "The replay finished with **0** mismatches" },
+  ]);
 
   react("reaction_removed", "USAM", "-1", "50.0");
-  await until(async () => (await runtime.votes.list("default")).votes.length === 1);
-  expect((await summary(runtime)).karma).toBe(1);
+  await until(async () => (await savedVotes(runtime)).length === 1);
+  expect((await savedVotes(runtime))[0]?.vote).toBe(1);
 
   // Untagged chatter in a channel gets no turn but still lands in the log, with why; so do later edits and deletes.
   event({ type: "message", user: "UHUMAN", channel: "C1", channel_type: "channel", text: "lunch anyone", ts: "2.0" });
@@ -166,15 +164,15 @@ test("thumbs on the bot's Discord replies count as votes, and taking one off tak
   dispatch("MESSAGE_REACTION_ADD", reaction("SAM", "👍", "BOT"));
   dispatch("MESSAGE_REACTION_ADD", reaction("RILEY", "👎🏽", "BOT"));
   dispatch("MESSAGE_REACTION_ADD", reaction("BOT", "👍", "BOT"));
-  await until(async () => (await runtime.votes.list("default")).votes.length === 2);
-  expect((await summary(runtime)).votes.map((v) => [v.voter, v.vote, v.text, v.linked]).toSorted()).toEqual([
-    ["RILEY", -1, "done, the cron runs at 6 AM", true],
-    ["SAM", 1, "done, the cron runs at 6 AM", true],
+  await until(async () => (await savedVotes(runtime)).length === 2);
+  expect((await savedVotes(runtime)).map((v) => [v.voter, v.vote, v.text])).toEqual([
+    ["RILEY", -1, "done, the cron runs at 6 AM"],
+    ["SAM", 1, "done, the cron runs at 6 AM"],
   ]);
 
   dispatch("MESSAGE_REACTION_REMOVE", reaction("RILEY", "👎🏽"));
-  await until(async () => (await runtime.votes.list("default")).votes.length === 1);
-  expect((await summary(runtime)).karma).toBe(1);
+  await until(async () => (await savedVotes(runtime)).length === 1);
+  expect((await savedVotes(runtime))[0]?.vote).toBe(1);
 
   dispatch("MESSAGE_REACTION_ADD", reaction("SAM", "🐢", "BOT"));
   dispatch("MESSAGE_CREATE", { id: "u2", channel_id: "G1", guild_id: "S1", content: "lunch anyone", author: { id: "SAM", username: "sam" } });

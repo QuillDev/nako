@@ -131,6 +131,7 @@
         "src/components/portal/screen-loading.tsx",
         "src/components/portal/secrets.tsx",
         "src/components/portal/sidebar-footer.tsx",
+        "src/components/portal/skill-menu.tsx",
         "src/components/portal/slash-menu.tsx",
         "src/components/portal/transcript.tsx",
         "src/components/portal/updating.tsx",
@@ -216,6 +217,7 @@
         "src/components/portal/process-log.tsx",
         "src/components/portal/processes.tsx",
         "src/components/portal/providers.tsx",
+        "src/components/portal/skill-menu.tsx",
         "src/components/portal/slash-menu.tsx"
       ],
       "rules": {
@@ -293,6 +295,7 @@
         "src/components/portal/process-log.tsx",
         "src/components/portal/secrets.tsx",
         "src/components/portal/settings.tsx",
+        "src/components/portal/skill-menu.tsx",
         "src/components/portal/slash-menu.tsx"
       ],
       "rules": {

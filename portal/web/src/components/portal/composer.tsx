@@ -20,6 +20,7 @@ import type { GroupColor } from "@/lib/types"
 import { Chip } from "@/components/ui/chip"
 import { GROUP_HEX } from "./groups"
 import { MentionMenu, placeCaret, useMentionMenu } from "./mention-menu"
+import { SkillMenu, useSkillMenu } from "./skill-menu"
 import { isCommand, SlashMenu, useSlashMenu } from "./slash-menu"
 import { type ModelSelection, useComposerModel } from "./model-picker"
 
@@ -190,7 +191,8 @@ function ComposerBody({ session, placeholder, running, inChat, attached, attache
   const targeted = Boolean(attachedTarget)
   const { textInput } = usePromptInputController()
   const slash = useSlashMenu(inChat && !targeted ? commands : NO_COMMANDS)
-  const mention = useMentionMenu(!slash.options.length, session)
+  const skill = useSkillMenu(commands)
+  const mention = useMentionMenu(!slash.options.length && !skill.options.length, session)
   useTuneFit(box)
   useEffect(() => {
     if (!session) return
@@ -208,6 +210,7 @@ function ComposerBody({ session, placeholder, running, inChat, attached, attache
   const slashMenu = (
     <>
       <SlashMenu active={slash.active} onPicked={() => box.current?.querySelector("textarea")?.focus()} options={slash.options} pick={slash.pick} />
+      <SkillMenu active={skill.active} onPicked={at => placeCaret(box.current?.querySelector("textarea"), at)} options={skill.options} pick={skill.pick} />
       <MentionMenu active={mention.active} onPicked={at => placeCaret(box.current?.querySelector("textarea"), at)} options={mention.options} pick={mention.pick} />
     </>
   )
@@ -253,10 +256,17 @@ function ComposerBody({ session, placeholder, running, inChat, attached, attache
           enterKeyHint="send"
           onKeyDownCapture={e => {
             slash.onKeyDownCapture(e)
+            if (!e.isPropagationStopped()) skill.onKeyDownCapture(e, placeCaret)
             if (!e.isPropagationStopped()) mention.onKeyDownCapture(e)
           }}
-          onChange={mention.track}
-          onSelect={mention.track}
+          onChange={e => {
+            skill.track(e)
+            mention.track(e)
+          }}
+          onSelect={e => {
+            skill.track(e)
+            mention.track(e)
+          }}
           placeholder={composerPlaceholder(attachedTarget, running, placeholder)}
           rows={1}
         />

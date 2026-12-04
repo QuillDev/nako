@@ -234,6 +234,41 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
   });
 });
 
+describe("Skills named in a message", () => {
+  test("a /skill:<name> anywhere in a message hands that skill to the model", async () => {
+    const root = makeTempDir("nako-skill-ref-");
+    ensureProfileDirs(root);
+    writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
+    writeFileSync(join(root, "config.yaml"), "model:\n  provider: anthropic\n  default: claude-sonnet-5-5\n", "utf8");
+    mkdirSync(join(root, "skills", "tea-brewing"), { recursive: true });
+    writeFileSync(join(root, "skills", "tea-brewing", "SKILL.md"), "---\nname: tea-brewing\ndescription: Brew tea.\n---\n\nSteep oolong at 90C.\n", "utf8");
+
+    let wire = "";
+    const mockFetch = async (_url: unknown, options?: { body?: string }) => {
+      wire = options?.body ?? "";
+      return sse([
+        { event: "message_start", data: { type: "message_start", message: { usage: { input_tokens: 10 } } } },
+        { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } },
+        { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } } },
+        { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+        { event: "message_delta", data: { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } } },
+        { event: "message_stop", data: { type: "message_stop" } },
+      ]);
+    };
+    const db = await openDatabase(":memory:");
+    const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
+    runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: null });
+    cleanups.push(() => runtime.close());
+
+    const out = await runtime.handleInbound({ platform: "portal", chatId: "chat-skill", text: "make me a cup, see /skill:tea-brewing and /skill:nope" }, {});
+    expect(out.outcome).toBe("success");
+    expect(wire).toContain("Steep oolong at 90C.");
+
+    await runtime.handleInbound({ platform: "portal", chatId: "chat-plain", text: "make me a cup of tea" }, {});
+    expect(wire).not.toContain("Steep oolong at 90C.");
+  });
+});
+
 const jwt = (claims: object) => `x.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.y`;
 
 describe("Plan usage over the Portal link", () => {

@@ -47,6 +47,9 @@ const BUILTIN_COMMANDS: CommandInfo[] = [
   { name: "model", description: "Switch this chat to a named preset (/model preset name or /model reset)", skill: false },
 ];
 
+/** `/skill:<name>` at the start of the text or after whitespace. */
+const SKILL_REF = /(?:^|\s)\/skill:([a-z0-9][a-z0-9_-]*)/g;
+
 const PROVIDER_META: Record<
   string,
   { description: string; kind: "key" | "signin" | "cli"; envVar: string; envVars: string[]; signupUrl: string; command: string }
@@ -592,6 +595,22 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     return null;
   }
 
+  /** Each `/skill:<name>` in the message loads that skill into the turn, kept out of the chat's view. */
+  async #loadNamedSkills(request: TurnRequest, ctx: ProfileContext): Promise<void> {
+    if (this.#guest(request, ctx)) return;
+    const names = new Set([...request.text.matchAll(SKILL_REF)].map(m => m[1]!));
+    for (const name of names) {
+      if (!ctx.skills.find(name)) continue;
+      const skill = ctx.skills.view(name);
+      await this.#runtime.store.appendMessage({
+        sessionId: request.session.id,
+        role: "user",
+        content: `[The user loaded the "${name}" skill with /skill:${name}. Follow it. Its folder is ${skill.dir}.]\n\n${skill.content}`,
+        displayKind: "skill",
+      });
+    }
+  }
+
   /** A Discord chat a guest opened; it gets no tools, skills or owner-only instructions. */
   #guest(request: TurnRequest, ctx: ProfileContext): boolean {
     return request.session.source === "discord" && discordGuest(request.session.user_id, discordOwners(ctx.env));
@@ -720,6 +739,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const request = this.#scoped(turn, ctx);
     const slash = await this.#handleSlashCommand(request, ctx);
     if (slash) return slash;
+    await this.#loadNamedSkills(request, ctx);
 
     const { pick, preset } = await this.#turnPreset(request, ctx);
     const routes = this.#resolveRoutes(ctx, pick.provider, pick.model);

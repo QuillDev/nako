@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type SyntheticEvent } from "react"
+import { useEffect, useRef, useState, type KeyboardEvent } from "react"
 import { usePromptInputController } from "@/components/ai-elements/prompt-input"
 import type { Command } from "@/lib/types"
 import { cn } from "@/lib/utils"
@@ -34,8 +34,6 @@ export function useSkillMenu(commands: Command[]) {
 
   useEffect(() => setActive(0), [typed])
 
-  const track = (e: SyntheticEvent<HTMLTextAreaElement>) => setCaret(e.currentTarget.selectionStart)
-
   // Swaps the typed `/skill:part` for the full name and returns where the caret goes after it.
   const pick = (skill: Command) => {
     if (!at) return caret
@@ -48,7 +46,7 @@ export function useSkillMenu(commands: Command[]) {
     return after
   }
 
-  const onKeyDownCapture = (e: KeyboardEvent<HTMLTextAreaElement>, place: (textarea: HTMLTextAreaElement, at: number) => void) => {
+  const onKeyDownCapture = (e: KeyboardEvent<HTMLElement>, place: (input: HTMLElement, at: number) => void) => {
     if (!options.length || e.nativeEvent.isComposing) return
     const handled = (run: () => void) => {
       e.preventDefault()
@@ -58,12 +56,12 @@ export function useSkillMenu(commands: Command[]) {
     if (e.key === "ArrowDown") handled(() => setActive(i => (i + 1) % options.length))
     else if (e.key === "ArrowUp") handled(() => setActive(i => (i - 1 + options.length) % options.length))
     else if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
-      const textarea = e.currentTarget
-      handled(() => place(textarea, pick(options[Math.min(active, options.length - 1)])))
+      const input = e.currentTarget
+      handled(() => place(input, pick(options[Math.min(active, options.length - 1)])))
     } else if (e.key === "Escape") handled(() => setDismissed(typed))
   }
 
-  return { options, active, pick, track, onKeyDownCapture }
+  return { options, active, pick, track: setCaret, onKeyDownCapture }
 }
 
 export function SkillMenu({ options, active, pick, onPicked }: { options: Command[]; active: number; pick: (c: Command) => number; onPicked: (caret: number) => void }) {

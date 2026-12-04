@@ -1,8 +1,10 @@
 import type { AppConfig } from "../config/index.ts";
+import type { AccessStore } from "../db/access.ts";
 import type { SessionStore } from "../db/sessions.ts";
 import type { ToolContext } from "../providers/types.ts";
 import type { SkillsStore } from "../skills/store.ts";
 import type { SecretsVault } from "../vault/vault.ts";
+import { createAccessTools } from "./access.ts";
 import { BrowserSessions, createBrowserTools } from "./browser.ts";
 import { createComputerUseTools } from "./computer_use.ts";
 import { type CronJob, createCronTools } from "./cron.ts";
@@ -26,6 +28,7 @@ export { ToolRegistry, defineTool, isContentResult, type ContentResult, type Reg
 
 /** Tools that load on demand through tool_search instead of being sent with every request. */
 const DEFERRED = new Set([
+  "access_manage",
   "browser_vault",
   "computer_use",
   "cronjob_manage",
@@ -54,6 +57,7 @@ export type BuiltinToolDeps = {
   env?: Record<string, string | undefined>;
   skills?: SkillsStore;
   sessions?: SessionStore;
+  access?: AccessStore;
   vault?: SecretsVault;
   portalDir?: string;
   portalApiCall?: PortalApiCall;
@@ -76,6 +80,7 @@ function optionalTools(deps: BuiltinToolDeps): RegisteredTool[] {
   const out: RegisteredTool[] = [];
   if (deps.skills) out.push(...createSkillTools(deps.skills));
   if (deps.sessions) out.push(...createSessionTools(deps.sessions), ...createMessageLogTools(deps.sessions, deps.slackActions));
+  if (deps.access && deps.sessions) out.push(...createAccessTools({ access: deps.access, sessions: deps.sessions }));
   if (deps.vault) out.push(...createSecretTools({ vault: deps.vault, onSecretRequest: deps.onSecretRequest }));
   if (deps.onSendMessage) out.push(...createMessagingTools(deps.onSendMessage, deps.slackActions));
   if (deps.mcpSignIn) out.push(...createMcpSignInTools(deps.mcpSignIn));

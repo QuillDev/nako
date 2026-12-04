@@ -32,7 +32,7 @@ test("a Discord guest gets their own chat with only web search, no owner-only in
   const root = mkdtempSync(join(tmpdir(), "nako-discord-guest-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   ensureProfileDirs(root);
-  writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\nDISCORD_OWNER_USERS=OWNER\n");
+  writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
   writeFileSync(join(root, "config.yaml"), "model:\n  provider: anthropic\n  default: claude-sonnet-5-5\n");
   writeFileSync(join(root, "SOUL.md"), "You are Nako.\n\n<!-- owner only below -->\n\nowner lives at 12 secret lane");
   const secretFile = join(root, "private.txt");
@@ -50,6 +50,7 @@ test("a Discord guest gets their own chat with only web search, no owner-only in
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), profile: "default" });
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: modelFetch, agyCommand: null });
   cleanups.push(() => runtime.close());
+  await runtime.access.add("default", "discord-owners", ["OWNER"]);
 
   const posts: Array<{ channel: string; upload: boolean }> = [];
   const { promise: connected, resolve: onOpen } = Promise.withResolvers<ServerWebSocket<undefined>>();
@@ -69,7 +70,7 @@ test("a Discord guest gets their own chat with only web search, no owner-only in
     },
   });
   cleanups.push(() => void server.stop(true));
-  const discord = new DiscordTransport(runtime, { token: "t", ownerUsers: ["OWNER"], gatewayUrl: `ws://127.0.0.1:${server.port}/gateway`, apiUrl: `http://127.0.0.1:${server.port}` });
+  const discord = new DiscordTransport(runtime, { token: "t", gatewayUrl: `ws://127.0.0.1:${server.port}/gateway`, apiUrl: `http://127.0.0.1:${server.port}` });
   discord.start();
   cleanups.push(() => discord.stop());
   const say = async (author: string, content: string, id: string) => {

@@ -87,9 +87,10 @@ async function slackWorld(extra: string, slackExtra = "") {
     }, websocket: { open(ws) { sockets = [...sockets, ws]; ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
   });
   const slack = new SlackTransport(runtime, {
-    botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}`, allowedUsers: ["UQUILL"],
+    botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}`,
     ...slackSettings(loadProfileConfig(root)),
   });
+  await runtime.access.seed("default", { "slack-users": ["UQUILL"], "slack-admins": slackSettings(loadProfileConfig(root)).adminUsers, "discord-users": [], "discord-owners": [] });
   await slack.start(); await until(() => sockets.length === 1);
   let n = 0;
   return {

@@ -80,18 +80,15 @@ const ReactionEventSchema = z.looseObject({
 export type SlackOptions = {
   botToken: string;
   appToken: string;
-  allowedUsers?: string[];
   /** In channels, answer only when mentioned or inside a thread the bot is already in. */
   requireMention?: boolean;
   homeChannel?: string | null;
   homeThread?: string | null;
   /** Channels where every message reaches the agent and top-level chatter shares one chat per channel. */
   freeResponseChannels?: string[];
-  /** Slack user ids allowed to run slash commands; nobody else can. */
-  adminUsers?: string[];
   /** Accept messages from other bots; the bot's own messages are always dropped. */
   allowBots?: boolean;
-  /** What someone not in `allowedUsers` hears when they DM or tag the bot; `{owner}` becomes the first admin's tag. */
+  /** What someone without access hears when they DM or tag the bot; `{owner}` becomes the first admin's tag. */
   noAccessNote?: string;
   /** Also tell the home channel who asked without access. */
   notifyAccessRequests?: boolean;
@@ -577,14 +574,14 @@ export class SlackTransport {
   }
 
   /** Why a message is no new message from someone else with access; null when it is one. */
-  #notNewUserMessage(event: SlackMessage): string | null {
+  async #notNewUserMessage(event: SlackMessage): Promise<string | null> {
     if (event.type !== "message" && event.type !== "app_mention") return "not a message";
     const sender = event.user ?? event.bot_id;
     if (!sender || sender === this.#botUserId || (event.bot_id && event.bot_id === this.#botId)) return "own message";
     if (event.bot_id && !(this.#options.allowBots ?? true)) return "bots not allowed";
     if (event.subtype && event.subtype !== "file_share" && event.subtype !== "thread_broadcast" && event.subtype !== "bot_message") return `subtype ${event.subtype}`;
     if (!this.#firstTime(`${event.channel}:${event.ts}`)) return DUPLICATE;
-    const allowed = this.#options.allowedUsers ?? [];
+    const allowed = await this.runtime.access.get(this.#options.profile ?? this.runtime.profile, "slack-users");
     if (!event.bot_id && allowed.length > 0 && !allowed.includes(sender)) {
       void this.#tellNoAccess(event, sender).catch((error: unknown) => console.error("slack: sending the no-access note failed", error));
       return "no access";
@@ -602,13 +599,13 @@ export class SlackTransport {
     const told = Number(await this.runtime.store.getKv(key));
     if (told && Date.now() - told < NO_ACCESS_COOLDOWN_MS) return;
     await this.runtime.store.setKv(key, String(Date.now()));
-    const owner = this.#options.adminUsers?.[0];
+    const owner = (await this.runtime.access.get(this.#options.profile ?? this.runtime.profile, "slack-admins"))[0];
     const note = (this.#options.noAccessNote ?? NO_ACCESS_NOTE).replaceAll("{owner}", owner ? `<@${owner}>` : "the bot's owner");
     await this.post(event.channel, note, event.channel_type === "im" ? null : event.thread_ts ?? event.ts);
     const home = this.#options.homeChannel;
     if ((this.#options.notifyAccessRequests ?? true) && home) {
       const name = await this.#displayName(event);
-      await this.post(home, `<@${sender}>${name ? ` (${name})` : ""} messaged me without access. add them to SLACK_ALLOWED_USERS to let them in.`, this.#options.homeThread ?? null);
+      await this.post(home, `<@${sender}>${name ? ` (${name})` : ""} messaged me without access. tell nako to add them to let them in.`, this.#options.homeThread ?? null);
     }
   }
 
@@ -623,7 +620,7 @@ export class SlackTransport {
 
   /** Accept only addressed conversations, and continue the original chat under a bot reply; otherwise why not. */
   async #chatFor(event: SlackMessage): Promise<{ chatId: string } | { skip: string }> {
-    const skip = this.#notNewUserMessage(event);
+    const skip = await this.#notNewUserMessage(event);
     if (skip) return { skip };
     const chat = slackChatId(event);
     if (event.channel_type === "im") return { chatId: chat };
@@ -801,7 +798,7 @@ export class SlackTransport {
     const opening = event.thread_ts && !(await this.runtime.findChat("slack", chatId, this.#options.profile ?? this.runtime.profile));
     const displayName = await this.#displayName(event);
     const command = SLACK_COMMANDS.has(said.split(/\s+/)[0]!);
-    if (command && !(event.user && !event.bot_id && (this.#options.adminUsers ?? []).includes(event.user))) {
+    if (command && !(event.user && !event.bot_id && (await this.runtime.access.get(this.#options.profile ?? this.runtime.profile, "slack-admins")).includes(event.user))) {
       await this.post(event.channel, "only the owner can run commands here.", event.thread_ts ?? null)
         .catch((error: unknown) => console.error("slack: sending failed", error));
       await this.#decided(event, "ignored", "command from someone other than the owner");

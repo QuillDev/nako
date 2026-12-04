@@ -1,13 +1,14 @@
 // Links in replies. A link to another chat (an `@session:` reference, or a pasted address of a chat
 // on this portal) opens it here in the app: a plain same-page link with no new window, so the web app, the desktop shell and the
 // Android shell all just switch chats. Every other link renders as Streamdown draws it.
-import type { ComponentProps } from "react"
+import { createContext, useContext, type ComponentProps } from "react"
 import { loadedMarkdown } from "@/lib/markdown"
 import { Chip } from "@/components/ui/chip"
 import { CHAT_HREF, GROUP_HREF, shortId, useChatTitle, useGroupRef } from "@/lib/session-refs"
 import type { GroupColor } from "@/lib/types"
 import { GROUP_HEX } from "./groups"
-import { PrChip, prOf } from "./pr-chip"
+import { PrChip } from "./pr-chip"
+import { prOf, validPr, type PrRepos } from "@/lib/pr-refs"
 
 type LinkProps = ComponentProps<"a"> & { node?: unknown }
 
@@ -52,5 +53,16 @@ export function MarkdownLink(props: LinkProps) {
   return <Default {...props} />
 }
 
+export const ReplyPrs = createContext<PrRepos | null>(null)
+
+function MarkdownPrRef({ node: _node, "data-pr-ref": ref, ...props }: ComponentProps<"span"> & { node?: unknown; "data-pr-ref"?: string }) {
+  const repos = useContext(ReplyPrs)
+  if (!ref) return <span {...props} />
+  const [qualified, digits] = ref.split("#")
+  const number = Number(digits)
+  const repo = qualified || repos?.get(number)
+  return repo && validPr(repo, number) ? <PrChip repo={repo} number={number} /> : props.children
+}
+
 /** Streamdown's `components`, one object so memoized messages keep their props. */
-export const markdownComponents = { a: MarkdownLink }
+export const markdownComponents = { a: MarkdownLink, span: MarkdownPrRef }

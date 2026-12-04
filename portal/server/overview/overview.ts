@@ -420,6 +420,20 @@ export class GroupInspector {
     return truthy(gitBranch) ? gitBranch : scan.branches.length ? scan.branches.at(-1)! : null;
   }
 
+  /** All known PRs for a session already authorized by the transcript route, not the dock's top four. */
+  sessionPullLinks(session: string) {
+    const statePath = this.state;
+    if (!isFile(statePath)) return [];
+    if (this.lastState !== statePath) this.reset();
+    this.lastState = statePath;
+    const db = connectRo(statePath);
+    try {
+      return [...this.scanMessages(db, session).prs.values()].map(({ key, url }) => ({ key, url }));
+    } finally {
+      db.close();
+    }
+  }
+
   /** inspect_chats: every portal session whose chat is in `chats`, by session id. */
   inspectChats(chats: unknown[], { hub_status = null, request_sessions = null, thread_meta = null, statusOnly = false }: InspectOptions = {}): Map<unknown, Thread> {
     const set = new PyMap<true>();

@@ -1,16 +1,6 @@
 import { GitPullRequestIcon } from "lucide-react"
 import { Chip } from "@/components/ui/chip"
 
-// `https://github.com/<owner>/<repo>/pull/<n>`, with an optional trailing path, query or anchor.
-export const PR_URL = /https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)(?:[/?#][^\s)\]]*)?/g
-
-/** The PR a link points at, or null when it isn't a GitHub pull request. */
-export function prOf(href: string | undefined) {
-  if (!href) return null
-  const match = new RegExp(PR_URL.source).exec(href)
-  return match && match.index === 0 ? { repo: match[1], number: Number(match[2]) } : null
-}
-
 export function PrChip({ repo, number }: { repo: string; number: number }) {
   return (
     <a

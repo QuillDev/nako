@@ -5,7 +5,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { LinkConnectionError } from "../../../agent/src/transports/portal-peer.ts";
 import { SqliteError } from "../overview/db.ts";
-import { STATUS_IDLE, STATUS_NEEDS_YOU, STATUS_WORKING, type InspectOptions, type Thread } from "../overview/overview.ts";
+import { STATUS_IDLE, STATUS_NEEDS_YOU, STATUS_WORKING, type GroupInspector, type Thread } from "../overview/overview.ts";
 import { PyValueError } from "../pyjson.ts";
 import { httpError, json, readJson, requireLogin, urlsplit, type Handler, type Origin } from "../reply.ts";
 import { fileResponse, splitext } from "./static.ts";
@@ -25,7 +25,7 @@ export type SessionsHub = Pick<Hub, "connected" | "inboxes" | "requests" | "stat
   openPage(session: string, before: number | null, since: number | null): Promise<Record<string, unknown>>;
 };
 /** `group_overview.GroupInspector`, or null where server.py has none. */
-export type Inspector = { readonly available: boolean; inspectChats(chats: unknown[], options: InspectOptions): Map<unknown, Thread> };
+export type Inspector = Pick<GroupInspector, "available" | "inspectChats" | "sessionPullLinks">;
 export type SessionsOptions = { inspector?: Inspector | null; clock?: () => number };
 
 /** How long the files a transcript shows are remembered before it's read again (SHOWN_FILES_TTL). */
@@ -171,7 +171,13 @@ export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, s
         const listed = (await hub.sessions()).find((row) => row.id === session);
         if (listed && listed.notifications) store.setMeta(`seen:${session}`, listed.message_count);
       }
-      return json(opened);
+      const prs = store.sessionPrs(session).map(({ repo, number, url }) => ({ key: `${repo}#${number}`, url }));
+      try {
+        if (inspector) prs.push(...inspector.sessionPullLinks(session));
+      } catch (error) {
+        if (!(error instanceof SqliteError)) throw error;
+      }
+      return json(prs.length ? { ...opened, prs: [...new Map(prs.map(pr => [pr.key, pr])).values()] } : opened);
     },
   };
 }

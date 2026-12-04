@@ -232,7 +232,7 @@ function ReadOnlyChat({ portal, source, find }: { portal: Portal; source: string
           {loading && <TurnSkeletons count={3} />}
           {!loading && <OlderTurns loadOlder={portal.loadOlder} start={c.cursor ?? c.start} />}
           {!loading && <KeepBottom />}
-          {!loading && <Transcript live={null} messages={c.messages} notes={NO_NOTES} running={false} session={c.session} />}
+          {!loading && <Transcript live={null} messages={c.messages} notes={NO_NOTES} prs={c.prs} running={false} session={c.session} />}
           {portal.error && <p className="text-destructive text-sm">{portal.error}</p>}
         </ConversationContent>
         <ConversationScrollButton />
@@ -344,6 +344,7 @@ function PortalChat({ portal, find }: { portal: Portal; find?: ReactNode }) {
               notes={notes}
               onRetry={retryMessage}
               pending={pending}
+              prs={c.prs}
               running={c.running}
               session={c.session}
             />}

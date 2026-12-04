@@ -3,10 +3,11 @@ import type { Note } from "@/components/portal/transcript"
 import type { Attachment } from "@/hooks/use-portal"
 import { api, dataUrlToFile, readSessionPage, sessionPath } from "@/lib/api"
 import { mergePage, refreshRow } from "@/lib/portal-state"
-import type { HistoryMessage, Live } from "@/lib/types"
+import type { HistoryMessage, Live, PullLink } from "@/lib/types"
 
 type CacheEntry = {
   messages: HistoryMessage[]
+  prs?: PullLink[]
   running: boolean
   live: Live | null
   loaded: boolean
@@ -62,6 +63,7 @@ export function loadMiniThread(sessionId: string): Promise<void> {
       if (requests !== inflight) return
       cache.set(sessionId, {
         messages: latestMessages(mergePage(messages, opened.messages, since)),
+        prs: opened.prs,
         running: Boolean(opened.running),
         live: opened.live ?? null,
         loaded: true,
@@ -72,6 +74,7 @@ export function loadMiniThread(sessionId: string): Promise<void> {
       if (requests !== inflight) return
       cache.set(sessionId, {
         messages: prev?.messages ?? [],
+        prs: prev?.prs,
         running: prev?.running ?? false,
         live: prev?.live ?? null,
         loaded: true,
@@ -176,6 +179,7 @@ export function useMiniThread(
 
   return {
     messages,
+    prs: entry.prs,
     notes,
     running: entry.running,
     live: entry.live,

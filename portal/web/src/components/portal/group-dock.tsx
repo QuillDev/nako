@@ -547,7 +547,6 @@ function StageThreeFusedChat({
                   live={live}
                   messages={messages}
                   notes={notes}
-                  quiet
                   running={running}
                   session={thread.id}
                 />

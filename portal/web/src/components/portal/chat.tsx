@@ -1,4 +1,4 @@
-import { memo, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { memo, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef } from "react"
 import { useStickToBottomContext } from "use-stick-to-bottom"
 import { Conversation, ConversationContent, ConversationScrollButton } from "@/components/ai-elements/conversation"
 import { Message, MessageContent } from "@/components/ai-elements/message"
@@ -9,12 +9,10 @@ import { sourceName } from "@/lib/outside"
 import { inBubble } from "@/lib/bubble"
 import { useGroupOverview } from "@/lib/group-overview"
 import { mergeHistoryWithSent, pendingMessages } from "@/lib/portal-state"
-import { usePresence } from "@/lib/presence"
 import type { ChatGroup } from "@/lib/types"
 import { Composer } from "./composer"
 import { ComposerPlaceholder } from "./screen-loading"
 import { PageHeader } from "./header"
-import { Presence } from "./presence"
 import { ChatEnvironments } from "./chat-environments"
 import { GroupBackChip, GroupComposerDock } from "./group-dock"
 import { Processes } from "./processes"
@@ -56,26 +54,6 @@ const ChatHeader = memo(function ChatHeader({
     </PageHeader>
   )
 })
-
-// Nako floats over the chat's bottom edge, so the transcript scrolls on behind her once you scroll
-// up. Only her bubble takes pointer events; the rest lets scrolls and selection through.
-function Dock({ children, onHeight }: { children: ReactNode; onHeight: (height: number) => void }) {
-  const box = useRef<HTMLDivElement>(null)
-  useLayoutEffect(() => {
-    const el = box.current
-    if (!el) return
-    const measure = () => onHeight(el.offsetHeight)
-    measure()
-    const observer = new ResizeObserver(measure)
-    observer.observe(el)
-    return () => observer.disconnect()
-  }, [onHeight])
-  return (
-    <div className="pointer-events-none absolute inset-x-0 bottom-0 flex flex-col [&_[data-bubble]]:pointer-events-auto" data-dock ref={box}>
-      {children}
-    </div>
-  )
-}
 
 const SAMPLE_TURNS = [
   {
@@ -174,17 +152,11 @@ const OlderTurns = memo(function OlderTurns({ start, loadOlder }: { start: numbe
 // text rewrapping to a new width (the sidebar opening or closing). StickToBottom only follows content
 // growth, smoothly, so the first left the last lines hidden under the bubble and the second scrolled
 // the chat up and back down.
-const KeepBottom = memo(function KeepBottom({ dock }: { dock: number }) {
+const KeepBottom = memo(function KeepBottom() {
   const { scrollRef, contentRef, isAtBottom } = useStickToBottomContext()
   // StickToBottom's own view of it, which stays true while it eases toward new content.
   const following = useRef(isAtBottom)
   following.current = isAtBottom
-  // The dock over the chat grew or shrank (her bubble wrapping, the process list opening): its
-  // spacer moved the bottom, so stay on it in the same frame instead of easing there.
-  useLayoutEffect(() => {
-    const root = scrollRef.current
-    if (root && following.current) root.scrollTop = root.scrollHeight
-  }, [dock, scrollRef])
   useEffect(() => {
     const root = scrollRef.current
     const content = contentRef.current
@@ -259,8 +231,8 @@ function ReadOnlyChat({ portal, source, find }: { portal: Portal; source: string
         <ConversationContent className="mx-auto w-full max-w-3xl gap-6" scrollClassName="overflow-y-auto">
           {loading && <TurnSkeletons count={3} />}
           {!loading && <OlderTurns loadOlder={portal.loadOlder} start={c.cursor ?? c.start} />}
-          {!loading && <KeepBottom dock={0} />}
-          {!loading && <Transcript live={null} messages={c.messages} notes={NO_NOTES} quiet={false} running={false} session={c.session} />}
+          {!loading && <KeepBottom />}
+          {!loading && <Transcript live={null} messages={c.messages} notes={NO_NOTES} running={false} session={c.session} />}
           {portal.error && <p className="text-destructive text-sm">{portal.error}</p>}
         </ConversationContent>
         <ConversationScrollButton />
@@ -293,7 +265,6 @@ export function Chat({ portal }: { portal: Portal }) {
 
 function PortalChat({ portal, find }: { portal: Portal; find?: ReactNode }) {
   const c = portal.current
-  const presence = usePresence()
   // Held on the skeleton until the renderer is in too, so the chat mounts once, at its bottom.
   const renderer = useMarkdown()
   const markdownError = useMarkdownError()
@@ -322,7 +293,6 @@ function PortalChat({ portal, find }: { portal: Portal; find?: ReactNode }) {
   const pending = useMemo(() => pendingMessages(c?.queued, sessionOutbox), [c?.queued, sessionOutbox])
   const { resend } = portal
   const retryMessage = useMemo(() => (session ? (clientId: string) => resend(session, clientId) : undefined), [resend, session])
-  const [dock, setDock] = useState(0)
   // Nako waits on a secret until it's answered, so the composer becomes its field until then.
   const secret = c?.requests.find(r => r.method === "secret")
   const offline = !portal.connected && <p className="border-b bg-muted px-4 py-2 text-muted-foreground text-xs">nako is offline. messages will work again once it reconnects.</p>
@@ -367,7 +337,7 @@ function PortalChat({ portal, find }: { portal: Portal; find?: ReactNode }) {
         <ConversationContent className="mx-auto w-full max-w-3xl gap-6" scrollClassName="overflow-y-auto">
           {loading && <TurnSkeletons count={3} />}
           {!loading && <OlderTurns loadOlder={portal.loadOlder} start={c.cursor ?? c.start} />}
-          {!loading && <KeepBottom dock={dock} />}
+          {!loading && <KeepBottom />}
           {!loading && <Transcript
               live={portal.live}
               messages={shownMessages}
@@ -376,28 +346,11 @@ function PortalChat({ portal, find }: { portal: Portal; find?: ReactNode }) {
               pending={pending}
               running={c.running}
               session={c.session}
-              quiet={presence}
             />}
           <Requests answer={portal.answer} requests={c.requests} />
           {portal.error && <p className="text-destructive text-sm">{portal.error}</p>}
-          {/* Room under the last message for the dock, so it can scroll clear of Nako. */}
-          <div aria-hidden className="-mt-6 shrink-0" style={{ height: dock }} />
         </ConversationContent>
-        <ConversationScrollButton style={{ bottom: dock + 16 }} />
-        {!loading && (
-          <Dock onHeight={setDock}>
-            {presence && !c.requests.length && (
-              <Presence
-                bare={inBubble}
-                key={c.session}
-                live={portal.live}
-                outcome={row?.status}
-                running={c.running}
-                signOff={portal.signOff?.session === c.session ? portal.signOff.text : ""}
-              />
-            )}
-          </Dock>
-        )}
+        <ConversationScrollButton />
       </Conversation>
       {c.loading && !row ? (
         <ComposerPlaceholder />

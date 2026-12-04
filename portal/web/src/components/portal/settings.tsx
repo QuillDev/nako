@@ -10,7 +10,6 @@ import { type Portal } from "@/hooks/use-portal"
 import { api, ApiError } from "@/lib/api"
 import { cancelled, register } from "@/lib/passkeys"
 import { appAlerts, appBubble, enablePush, openAppNotificationSettings, pushState, setAppBubble } from "@/lib/push"
-import { setPresence, usePresence } from "@/lib/presence"
 import { setTheme, type Theme, useTheme } from "@/lib/theme"
 import { useEnvironments } from "@/lib/environments"
 import { useMcp } from "@/lib/mcp"
@@ -160,7 +159,6 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
   }, [])
   const [error, setError] = useState("")
   const theme = useTheme()
-  const presence = usePresence()
   const load = useCallback(() => api<Passkey[]>("/api/passkeys").then(setPasskeys, e => { setPasskeys(previous => previous ?? []); setError(e instanceof Error ? e.message : String(e)) }), [])
   useEffect(() => void load(), [load])
 
@@ -244,9 +242,6 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
     ),
     nako: (
       <>
-        <Row label="Sticker while she works">
-          <Switch checked={presence} label="Sticker while she works" onCheckedChange={setPresence} />
-        </Row>
         <div className="flex min-h-20 flex-col gap-2"><Suspense fallback={<SettingsLoading page="signoff" rows={2} />}><SignOffSettings onError={setError} /></Suspense></div>
         <ProfileRows onError={setError} />
       </>

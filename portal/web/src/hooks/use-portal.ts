@@ -110,7 +110,6 @@ export function usePortal() {
   }, [])
   const pendingFilesRef = useRef(new Map<string, Attachment[]>())
   // Nako's line about the open chat's last finished turn.
-  const [signOff, setSignOff] = useState<{ session: string; text: string } | null>(null)
   // Sessions from other ways in (Slack, cron...): which ways there are and which run now.
 
   const currentRef = useRef(current)
@@ -291,7 +290,6 @@ export function usePortal() {
       switch (frame.type) {
         case "message.start":
           generation.current.turn += 1
-          setSignOff(null)
           setLive(emptyLive())
           setCurrent(c => c && { ...c, running: true })
           break
@@ -360,9 +358,6 @@ export function usePortal() {
           generation.current.turn += 1
           setCurrent(c => c && { ...c, running: false, queued: [] })
           refresh(open.session)
-          break
-        case "signoff":
-          setSignOff({ session: open.session, text: String(p.text || "") })
           break
         case "session.title":
           if (p.title) setCurrent(c => c && { ...c, title: String(p.title) })
@@ -744,7 +739,7 @@ export function usePortal() {
     }
   }, [current, live])
 
-  return { me, setName, boot, refresh, sessions, sessionsState, route, current, live, outbox, connected, agent, backend, linked, error, setError, send, resend, stop, answer, rename, pin, archive, unarchive, archiveGroup, setGroup, createGroup, updateGroup, deleteGroup, loadOlder, prefetch, commands, command, notes, signOff }
+  return { me, setName, boot, refresh, sessions, sessionsState, route, current, live, outbox, connected, agent, backend, linked, error, setError, send, resend, stop, answer, rename, pin, archive, unarchive, archiveGroup, setGroup, createGroup, updateGroup, deleteGroup, loadOlder, prefetch, commands, command, notes }
 }
 
 export type Portal = ReturnType<typeof usePortal>

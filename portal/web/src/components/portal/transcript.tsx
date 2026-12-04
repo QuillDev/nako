@@ -37,26 +37,8 @@ type Block =
 // A command's output, placed after the message it followed (`at` counts from messages[0]).
 export type Note = { at: number; text: string; key: string }
 
-// For each row, whether it ended its turn: nothing she did follows it before the next prompt.
-// Rows a tool call or another message came after were her working along the way. The hub marks
-// `ended` too, from rows the app never gets (a background job's notice also starts a turn).
-function turnEnds(messages: HistoryMessage[]) {
-  const ends: boolean[] = new Array(messages.length)
-  let clear = true
-  for (let i = messages.length - 1; i >= 0; i--) {
-    ends[i] = clear
-    const m = messages[i]
-    if (m.role === "user") clear = true
-    else if (m.role === "tool" || m.text.trim()) clear = false
-  }
-  return ends
-}
-
-// quiet: Nako's presence shows the work as it happens, so the chat keeps only prompts and the
-// replies that ended each turn (and posts), not tool calls, thoughts or messages along the way.
-function blocks(messages: HistoryMessage[], notes: Note[] = [], quiet = false): Block[] {
+function blocks(messages: HistoryMessage[], notes: Note[] = []): Block[] {
   const out: Block[] = []
-  const ends = quiet ? turnEnds(messages) : []
   let steps: Step[] = []
   let day: number | undefined
   const flush = () => {
@@ -72,12 +54,10 @@ function blocks(messages: HistoryMessage[], notes: Note[] = [], quiet = false): 
   messages.forEach((m, i) => {
     notesAt(i)
     if (m.role === "tool") {
-      if (quiet) return
       steps.push({ key: m.tool_call_id || String(i), name: m.name || "tool", context: oneLine(m.context), state: "done" })
       return
     }
     if (m.role === "assistant" && !m.text.trim() && !m.reasoning) return
-    if (quiet && m.role === "assistant" && (!m.text.trim() || (!m.label && !m.post && !m.ended && !ends[i]))) return
     flush()
     const key = String(m.row_id ?? i)
     const at = m.timestamp
@@ -89,12 +69,12 @@ function blocks(messages: HistoryMessage[], notes: Note[] = [], quiet = false): 
     // Another thread's message is Nako's own words, so it reads as hers, under that thread's name.
     // A background job's notice or Nako's own nudge isn't the person talking: a quiet line, not their bubble.
     if (m.role === "user" && (m.origin?.type === "process" || m.origin?.type === "agent")) {
-      if (!quiet) out.push({ kind: "system", key, text: m.text, at })
+      out.push({ kind: "system", key, text: m.text, at })
       return
     }
     if (m.role === "user" && m.origin?.type === "cron" && !m.sender) out.push({ kind: "assistant", key, text: m.text, at, label: m.origin.id || "cron" })
     else if (m.role === "user" && m.sender) out.push({ kind: "assistant", key, text: m.text, at, sender: m.sender, steered: m.steered })
-    else out.push(m.role === "user" ? { kind: "user", key, rowId: typeof m.row_id === "number" ? m.row_id : undefined, text: m.text, at, images: m.images, steered: m.steered } : { kind: "assistant", key, text: m.text, at, reasoning: quiet ? undefined : m.reasoning, label: m.label, rowId: typeof m.row_id === "number" ? m.row_id : undefined })
+    else out.push(m.role === "user" ? { kind: "user", key, rowId: typeof m.row_id === "number" ? m.row_id : undefined, text: m.text, at, images: m.images, steered: m.steered } : { kind: "assistant", key, text: m.text, at, reasoning: m.reasoning, label: m.label, rowId: typeof m.row_id === "number" ? m.row_id : undefined })
   })
   notesAt(messages.length)
   flush()
@@ -715,9 +695,8 @@ const HistoryBlocks = memo(function HistoryBlocks({
   session,
   messages,
   notes,
-  quiet,
-}: { session: string; messages: HistoryMessage[]; notes?: Note[]; quiet: boolean }) {
-  const shown = useMemo(() => blocks(messages, notes, quiet), [messages, notes, quiet])
+}: { session: string; messages: HistoryMessage[]; notes?: Note[] }) {
+  const shown = useMemo(() => blocks(messages, notes), [messages, notes])
   return (
     <>
       {shown.map(b =>
@@ -744,22 +723,20 @@ const LiveTail = memo(function LiveTail({
   messages,
   live,
   running,
-  quiet,
-}: { session: string; messages: HistoryMessage[]; live: Live | null; running: boolean; quiet: boolean }) {
+}: { session: string; messages: HistoryMessage[]; live: Live | null; running: boolean }) {
   // A message the turn already saved is in the transcript; a chat reread mid-turn has both.
   const saved = useMemo(() => {
     const turn = messages.slice(messages.findLastIndex(m => m.role === "user") + 1)
     return new Set(turn.filter(m => m.role === "assistant").map(m => m.text.trim()))
   }, [messages])
   const written = live?.messages.filter(m => m.text.trim() && !saved.has(m.text.trim())) ?? []
-  // Quiet: only text she's written since her last tool call, which may be the reply.
-  const pending = quiet ? written.filter(m => (m.after ?? 0) >= (live?.tools.length ?? 0)).slice(-1) : written
+  const pending = written
   return (
     <>
       {pending.map((m, i) => (
         <Assistant key={m.id} session={session} streaming={running && i === pending.length - 1} text={m.text} />
       ))}
-      {!quiet && running && !pending.length && <Shimmer className="text-sm">working…</Shimmer>}
+      {running && !pending.length && <Shimmer className="text-sm">working…</Shimmer>}
     </>
   )
 })
@@ -803,7 +780,6 @@ export const Transcript = memo(function Transcript({
   live,
   running,
   notes,
-  quiet = false,
   compact = false,
   onRetry,
 }: {
@@ -813,7 +789,6 @@ export const Transcript = memo(function Transcript({
   live: Live | null
   running: boolean
   notes?: Note[]
-  quiet?: boolean
   compact?: boolean
   onRetry?: (clientId: string) => void
 }) {
@@ -823,8 +798,8 @@ export const Transcript = memo(function Transcript({
       <VotesContext.Provider value={votes}>
         <TooltipProvider delayDuration={300}>
           <StopScrollProvider>
-            <HistoryBlocks messages={messages} notes={notes} quiet={quiet} session={session} />
-            <LiveTail live={live} messages={messages} quiet={quiet} running={running} session={session} />
+            <HistoryBlocks messages={messages} notes={notes} session={session} />
+            <LiveTail live={live} messages={messages} running={running} session={session} />
             <PendingTail onRetry={onRetry} pending={pending} session={session} />
           </StopScrollProvider>
         </TooltipProvider>

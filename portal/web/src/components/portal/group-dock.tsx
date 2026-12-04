@@ -456,7 +456,7 @@ function StageThreeFusedChat({
   onCollapse: () => void
   prefetch: (session: string) => void
 }) {
-  const { messages, notes, running, live, loading, error } = useMiniThread(thread.id, {
+  const { messages, notes, prs, running, live, loading, error } = useMiniThread(thread.id, {
     active: thread.status === "working",
     syncKey: `${thread.message_count}:${thread.last_active}:${thread.status}`,
   })
@@ -547,6 +547,7 @@ function StageThreeFusedChat({
                   live={live}
                   messages={messages}
                   notes={notes}
+                  prs={prs ?? thread.prs}
                   running={running}
                   session={thread.id}
                 />

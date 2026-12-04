@@ -74,7 +74,7 @@ export function reconcileSession<T extends OpenSession & { loading: boolean; loa
     const images = previews.get(q.id)
     return !q.images?.length && images ? { id: q.id, text: q.text, timestamp: q.timestamp, images } : q
   })
-  return { ...current, ...opened, cursor: since ? current.cursor : opened.cursor, messages, queued, loading: false, loadingOlder: current.loadingOlder }
+  return { ...current, ...opened, prs: opened.prs, cursor: since ? current.cursor : opened.cursor, messages, queued, loading: false, loadingOlder: current.loadingOlder }
 }
 
 export function upsertQueued(queued: QueuedMessage[] | undefined, item: QueuedMessage): QueuedMessage[] {

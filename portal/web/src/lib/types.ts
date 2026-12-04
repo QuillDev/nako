@@ -100,7 +100,10 @@ export type PortalRequest = {
   }
 }
 
+export type PullLink = { key: string; url: string }
+
 export type OpenSession = {
+  prs?: PullLink[]
   session: string
   // Where it came in: "portal", or another way in (slack, cron...), which opens read-only.
   source?: string

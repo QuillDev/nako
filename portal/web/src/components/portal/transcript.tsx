@@ -10,14 +10,15 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { api, downloadUrl, fileUrl } from "@/lib/api"
 import { SharedSecret } from "./secrets"
-import { GroupMention, markdownComponents } from "./markdown-link"
+import { GroupMention, markdownComponents, ReplyPrs } from "./markdown-link"
 import { copyReplyText, isHtml, isImage, splitReply, splitUserTurn } from "@/lib/media"
 import { type ReplyPart, splitSecrets } from "@/lib/secrets"
 import { speak, type SpokenWord, useVoice, voiceReady, wordRanges } from "@/lib/voice"
 import { CHAT_HREF, linkSessionRefs, MENTION, shortId, useChatTitle } from "@/lib/session-refs"
-import { PR_URL, PrChip } from "./pr-chip"
+import { PrChip } from "./pr-chip"
+import { collectPrs, PR_URL, prOf, rememberPr, type PrRepos } from "@/lib/pr-refs"
 import { dayLabel, dayOf, fullTime, timeOf } from "@/lib/times"
-import type { HistoryMessage, Live, MessageDelivery, Sender } from "@/lib/types"
+import type { HistoryMessage, Live, MessageDelivery, PullLink, Sender } from "@/lib/types"
 
 import { HtmlThumb, HtmlViewer } from "./html-viewer"
 import { ImageViewer } from "./image-viewer"
@@ -87,6 +88,7 @@ function blocks(messages: HistoryMessage[], notes: Note[] = []): Block[] {
 const StopScroll = createContext<() => void>(() => {})
 // Compact: tighter typography and thumbnail sizing when Transcript is embedded in a mini chat.
 const Compact = createContext(false)
+const SessionPrs = createContext<PrRepos | null>(null)
 
 function StopScrollProvider({ children }: { children: ReactNode }) {
   const { stopScroll } = useStickToBottomContext()
@@ -641,6 +643,14 @@ const Assistant = memo(function Assistant({
   // A shared secret's card sits where its SECRET: line was, between the text around it.
   const parts = useMemo(() => splitSecrets(raw, streaming).map((p): ReplyPart => (p.text === undefined ? p : { text: linkSessionRefs(p.text) })), [raw, streaming])
   const body = parts.length === 1 ? (parts[0].text ?? "") : raw
+  const sessionPrs = useContext(SessionPrs)
+  const localPrs = useMemo(() => {
+    const known: PrRepos = new Map()
+    for (const part of parts) if (part.text) collectPrs(known, part.text)
+    return known
+  }, [parts])
+  // If the reply names the repo, prefer it to context elsewhere in the session.
+  const replyPrs = useMemo(() => localPrs.size ? new Map([...(sessionPrs ?? []), ...localPrs]) : sessionPrs, [localPrs, sessionPrs])
   const fileItems = useMemo(() => files.map(path => sessionFile(session, path, rowId)), [session, files, rowId])
   const copyable = useMemo(() => (streaming ? "" : copyReplyText(text)), [streaming, text])
   const voice = useVoice()
@@ -661,22 +671,25 @@ const Assistant = memo(function Assistant({
               <ReasoningContent>{reasoning}</ReasoningContent>
             </Reasoning>
           )}
-          {body &&
-            parts.map((part, i) =>
-              part.secret !== undefined ? (
-                <div data-find-ignore key={`${i}:${part.secret}`}><SharedSecret name={part.secret} /></div>
-              ) : (
-                <MessageResponse
-                  components={markdownComponents}
-                  isAnimating={streaming && i === parts.length - 1}
-                  key={i}
-                  linkSafety={LINK_SAFETY}
-                  mode={streaming ? "streaming" : "static"}
-                >
-                  {part.text}
-                </MessageResponse>
-              ),
-            )}
+          <ReplyPrs.Provider value={replyPrs}>
+            {body &&
+              parts.map((part, i) =>
+                part.secret !== undefined ? (
+                  <div data-find-ignore key={`${i}:${part.secret}`}><SharedSecret name={part.secret} /></div>
+                ) : (
+                  <MessageResponse
+                    components={markdownComponents}
+                    inlinePrs
+                    isAnimating={streaming && i === parts.length - 1}
+                    key={i}
+                    linkSafety={LINK_SAFETY}
+                    mode={streaming ? "streaming" : "static"}
+                  >
+                    {part.text}
+                  </MessageResponse>
+                ),
+              )}
+          </ReplyPrs.Provider>
           <Files urls={fileItems} />
         </div>
       </MessageContent>
@@ -777,6 +790,7 @@ export const Transcript = memo(function Transcript({
   session,
   messages,
   pending,
+  prs,
   live,
   running,
   notes,
@@ -786,6 +800,7 @@ export const Transcript = memo(function Transcript({
   session: string
   messages: HistoryMessage[]
   pending?: HistoryMessage[]
+  prs?: PullLink[]
   live: Live | null
   running: boolean
   notes?: Note[]
@@ -793,13 +808,24 @@ export const Transcript = memo(function Transcript({
   onRetry?: (clientId: string) => void
 }) {
   const votes = useChatVotes(session, !compact)
+  const sessionPrs = useMemo(() => {
+    const known: PrRepos = new Map()
+    for (const link of prs ?? []) {
+      const pr = prOf(link.url)
+      if (pr) rememberPr(known, pr.repo, pr.number)
+    }
+    for (const message of messages) if (message.role !== "tool") collectPrs(known, message.text)
+    return known
+  }, [messages, prs])
   return (
     <Compact.Provider value={compact}>
       <VotesContext.Provider value={votes}>
         <TooltipProvider delayDuration={300}>
           <StopScrollProvider>
-            <HistoryBlocks messages={messages} notes={notes} session={session} />
-            <LiveTail live={live} messages={messages} running={running} session={session} />
+            <SessionPrs.Provider value={sessionPrs}>
+              <HistoryBlocks messages={messages} notes={notes} session={session} />
+              <LiveTail live={live} messages={messages} running={running} session={session} />
+            </SessionPrs.Provider>
             <PendingTail onRetry={onRetry} pending={pending} session={session} />
           </StopScrollProvider>
         </TooltipProvider>

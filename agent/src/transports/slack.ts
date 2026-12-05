@@ -95,6 +95,8 @@ export type SlackOptions = {
   profile?: string;
   fetch?: typeof fetch;
   apiUrl?: string;
+  /** Settings read again on every message, so config edits apply without a restart; they win over the ones above. */
+  live?: () => Partial<SlackOptions>;
 };
 
 /**
@@ -264,6 +266,10 @@ export class SlackTransport {
     this.#options = options;
     this.#fetch = options.fetch ?? fetch;
     this.#api = options.apiUrl ?? API;
+  }
+
+  #settings(): SlackOptions {
+    return { ...this.#options, ...this.#options.live?.() };
   }
 
   async #call(method: string, body: Record<string, unknown>, token = this.#options.botToken): Promise<Record<string, unknown>> {
@@ -579,7 +585,7 @@ export class SlackTransport {
     if (event.type !== "message" && event.type !== "app_mention") return "not a message";
     const sender = event.user ?? event.bot_id;
     if (!sender || sender === this.#botUserId || (event.bot_id && event.bot_id === this.#botId)) return "own message";
-    if (event.bot_id && !(this.#options.allowBots ?? true)) return "bots not allowed";
+    if (event.bot_id && !(this.#settings().allowBots ?? true)) return "bots not allowed";
     if (event.subtype && event.subtype !== "file_share" && event.subtype !== "thread_broadcast" && event.subtype !== "bot_message") return `subtype ${event.subtype}`;
     if (!this.#firstTime(`${event.channel}:${event.ts}`)) return DUPLICATE;
     const allowed = await this.runtime.access.get(this.#options.profile ?? this.runtime.profile, "slack-users");
@@ -601,17 +607,17 @@ export class SlackTransport {
     if (told && Date.now() - told < NO_ACCESS_COOLDOWN_MS) return;
     await this.runtime.store.setKv(key, String(Date.now()));
     const owner = (await this.runtime.access.get(this.#options.profile ?? this.runtime.profile, "slack-admins"))[0];
-    const note = (this.#options.noAccessNote ?? NO_ACCESS_NOTE).replaceAll("{owner}", owner ? `<@${owner}>` : "the bot's owner");
+    const note = (this.#settings().noAccessNote ?? NO_ACCESS_NOTE).replaceAll("{owner}", owner ? `<@${owner}>` : "the bot's owner");
     await this.post(event.channel, note, event.channel_type === "im" ? null : event.thread_ts ?? event.ts);
     const home = this.#options.homeChannel;
-    if ((this.#options.notifyAccessRequests ?? true) && home) {
+    if ((this.#settings().notifyAccessRequests ?? true) && home) {
       const name = await this.#displayName(event);
       await this.post(home, `<@${sender}>${name ? ` (${name})` : ""} messaged me without access. tell nako to add them to let them in.`, this.#options.homeThread ?? null);
     }
   }
 
   #freeResponse(event: SlackMessage): boolean {
-    return (this.#options.freeResponseChannels ?? []).includes(event.channel);
+    return (this.#settings().freeResponseChannels ?? []).includes(event.channel);
   }
 
   /** Whether the message was for the bot, rather than chatter it overheard in a free-response channel. */
@@ -632,7 +638,7 @@ export class SlackTransport {
       // Slack identifies the parent author even for replies posted before this mapping existed.
       if (this.#botUserId && event.parent_user_id === this.#botUserId) return { chatId: chat };
     }
-    if (!(this.#options.requireMention ?? true) || this.#freeResponse(event) || (this.#botUserId && event.text.includes(`<@${this.#botUserId}>`))) return { chatId: chat };
+    if (!(this.#settings().requireMention ?? true) || this.#freeResponse(event) || (this.#botUserId && event.text.includes(`<@${this.#botUserId}>`))) return { chatId: chat };
     if (!event.thread_ts) return { skip: "not addressed" };
     const profile = this.#options.profile ?? this.runtime.profile;
     return await this.runtime.findChat("slack", chat, profile) || await this.#postedIn(event) ? { chatId: chat } : { skip: "not addressed" };

@@ -107,7 +107,7 @@ export class ProviderRegistry {
   readonly #auth: AuthLoader;
   readonly claude: ClaudeCliClient;
   #agy: { command: string; client: AntigravityClient } | undefined;
-  readonly #config: AppConfig;
+  #config: AppConfig;
   readonly #fetch: FetchLike | undefined;
   readonly #baseUrls: Partial<Record<string, string>>;
 
@@ -117,6 +117,11 @@ export class ProviderRegistry {
     this.#config = options.config ?? {};
     this.#fetch = options.fetch;
     this.#baseUrls = options.baseUrls ?? {};
+  }
+
+  /** Routes built after this follow the new `model:` and `fallback_model:`. */
+  useConfig(config: AppConfig): void {
+    this.#config = config;
   }
 
   status(): ProviderStatus[] {

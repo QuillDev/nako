@@ -223,9 +223,12 @@ class TestHub {
     this.hub.connected = up;
     if (up) this.connections++;
   } }).serve(this.hub);
-  readonly server = Bun.serve<GatewaySocket>({ hostname: "127.0.0.1", port: 0,
-    fetch: (req, server) => localTokenOk(req, "token") ? this.link.handle(req, server) : new Response(null, { status: 403 }),
-    websocket: this.link.websocket });
+  readonly server: ReturnType<typeof Bun.serve<GatewaySocket>>;
+  constructor(port = 0) {
+    this.server = Bun.serve<GatewaySocket>({ hostname: "127.0.0.1", port,
+      fetch: (req, server) => localTokenOk(req, "token") ? this.link.handle(req, server) : new Response(null, { status: 403 }),
+      websocket: this.link.websocket });
+  }
 }
 
 test("the portal keeps streaming and accepting messages through failed and successive cutovers", async () => {
@@ -302,6 +305,59 @@ test("the portal keeps streaming and accepting messages through failed and succe
   expect(newest()).not.toBe(last);
   expect(portal.connections).toBe(1);
   expect((await hub.openPage(stream)).messages).toEqual(messages);
+}, 30_000);
+
+test("retiring and serving turns both stay working after the portal restarts", async () => {
+  const { root, portal, serve, release, handoff } = setup(() => new TestHub(), true);
+  portal.hub.signOffOn = false;
+  serve(release("1.0"));
+  await until(() => portal.link.builds.get("bun")?.version === "1.0" && existsSync(join(root, "home", "gateway-control.json")));
+
+  const retiringSession = String(await portal.link.call("new_thread", "retiring"));
+  await portal.hub.send(retiringSession, "gate retiring");
+  await until(() => existsSync(join(root, "retiring.started")));
+
+  expect((await handoff(release("2.0"))).code).toBe(0);
+  const servingSession = String(await portal.link.call("new_thread", "serving"));
+  await portal.hub.send(servingSession, "gate serving");
+  await until(() => existsSync(join(root, "serving.started")));
+
+  // Restart Portal on the same loopback port with an empty Hub, like nako-portal.service restarting.
+  const port = portal.server.port!;
+  await portal.server.stop(true);
+  const restarted = new TestHub(port);
+  restarted.hub.signOffOn = false;
+  cleanups.push(() => restarted.server.stop(true));
+
+  await until(() => restarted.link.connected);
+  await until(() => restarted.hub.running.has(retiringSession) && restarted.hub.running.has(servingSession), 5_000);
+
+  const retiringPage = await restarted.hub.openPage(retiringSession);
+  expect(retiringPage.running).toBe(true);
+  expect(retiringPage.status).toBe("working");
+  expect((retiringPage.live as { tools: Array<{ name: string; state: string }> }).tools).toEqual([
+    expect.objectContaining({ name: "terminal", state: "running" }),
+  ]);
+
+  const servingPage = await restarted.hub.openPage(servingSession);
+  expect(servingPage.running).toBe(true);
+  expect(servingPage.status).toBe("working");
+  expect((servingPage.live as { tools: Array<{ name: string; state: string }> }).tools).toEqual([
+    expect.objectContaining({ name: "terminal", state: "running" }),
+  ]);
+
+  const frames: Array<{ type?: string; payload?: Record<string, unknown> }> = [];
+  const client = { sendText: async (text: string) => { frames.push(JSON.parse(text)); } };
+  restarted.hub.join(client);
+  restarted.hub.watch(client, retiringSession);
+
+  writeFileSync(join(root, "retiring.release"), "");
+  writeFileSync(join(root, "serving.release"), "");
+  await until(() => !restarted.hub.running.has(retiringSession) && !restarted.hub.running.has(servingSession));
+
+  expect(restarted.hub.status.get(retiringSession)).toBe("done");
+  expect(restarted.hub.status.get(servingSession)).toBe("done");
+  expect(frames.some(f => f.type === "tool" && f.payload?.state === "done")).toBe(true);
 }, 30_000);
 
 // The sandbox mounts an unmodified v0.3.12 checkout at /legacy; no download or host unit.

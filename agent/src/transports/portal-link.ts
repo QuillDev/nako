@@ -16,7 +16,7 @@ import { z } from "zod";
 import type { SessionRow } from "../db/schemas.ts";
 import type { MessageSender } from "../db/sessions.ts";
 import type { GatewayState } from "../gateway/handover.ts";
-import type { InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
+import type { ActiveTurnSnapshot, InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
 import { startTally } from "../trace.ts";
 import { groupBy, phasesOf, timedTurns, turnSteps } from "../trace-report.ts";
 
@@ -44,7 +44,7 @@ export const BACKEND_SYNC = [
   "mcp_install", "mcp_add", "mcp_set_enabled", "mcp_remove", "mcp_test", "mcp_set_tools", "mcp_start_signin",
   "mcp_signin", "mcp_cancel_signin", "mcp_oauth_callback", "model_options", "set_model_options", "session_model",
   "slack_judge", "set_slack_judge",
-  "chat_votes", "set_vote", "gateway_log", "gateway_filters", "gateway_message",
+  "chat_votes", "set_vote", "gateway_log", "gateway_filters", "gateway_message", "active_turns",
 ] as const;
 export const BACKEND_ASYNC = ["restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "resolve", "set_session_model"] as const;
 export const HUB_CALLS = [
@@ -70,6 +70,7 @@ export type PortalLinkOptions = {
   version?: string;
   build?: string;
   gatewayState?: () => GatewayState;
+  activeTurns?: () => ActiveTurnSnapshot[] | Promise<ActiveTurnSnapshot[]>;
   handoff?: () => Promise<GatewayState>;
   retryMs?: number;
   maxRetryMs?: number;
@@ -245,8 +246,7 @@ export class PortalLink {
       );
       if (this.#options.gatewayState) this.gatewayChanged(this.#options.gatewayState());
       if (this.#queued) this.tell("release_queued", this.#queued);
-      const active = this.runtime.activePortalTurns();
-      if (active.length) this.tell("sync_turns", active);
+      void this.#syncActiveTurns();
       for (const waiter of this.#connectedWaiters.splice(0)) waiter();
       void this.#openHomeChannels();
     });
@@ -278,6 +278,19 @@ export class PortalLink {
       this.#retryTimer = null;
       this.#dial();
     }, delay);
+  }
+
+  async #activeTurns(): Promise<ActiveTurnSnapshot[]> {
+    return this.#options.activeTurns ? await this.#options.activeTurns() : this.runtime.activePortalTurns();
+  }
+
+  async #syncActiveTurns(): Promise<void> {
+    try {
+      const active = await this.#activeTurns();
+      if (active.length) this.tell("sync_turns", active);
+    } catch (error) {
+      console.warn("portal: syncing active turns failed:", error);
+    }
   }
 
   async #openHomeChannels(): Promise<void> {
@@ -616,6 +629,7 @@ export class PortalLink {
       },
       set_session_model: (session: string, body: unknown) =>
         refusing(() => rt.facade.setSessionModel(rt.profile, String(session), body)),
+      active_turns: () => this.#activeTurns(),
       ...this.#voteMethods(),
     };
     return methods;

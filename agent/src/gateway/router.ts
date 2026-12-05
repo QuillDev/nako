@@ -48,7 +48,13 @@ export function startRouter(root: string, portalDir: string, listenPort: number,
       // Every call goes to the serving release, so one that is newer than this router still answers.
       upstream = new Peer(frame => ws.send(frame), {}, undefined, { forward: backend });
       connected.resolve();
-      if (serving && !adopting) void upstream.call("release_queued", state).catch(() => {});
+      if (serving && !adopting) {
+        const peer = upstream;
+        void peer.call("release_queued", state).catch(() => {});
+        void serving.peer.call("active_turns").then((turns) =>
+          Array.isArray(turns) && turns.length && upstream === peer ? peer.call("sync_turns", turns) : null,
+        ).catch(() => {});
+      }
     });
     ws.addEventListener("message", event => upstream?.receive(String(event.data)));
     ws.addEventListener("close", () => { upstream?.close(); upstream = null; setTimeout(dial, 1000); });

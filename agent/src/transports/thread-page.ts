@@ -172,7 +172,14 @@ async function handedFrom(store: SessionStore, session: SessionRow): Promise<Ses
  */
 export async function readThreadPage(store: SessionStore, session: SessionRow, before: number | null, since: number | null): Promise<ThreadPage> {
   const forward = since !== null && since > 0;
-  const parent = forward ? null : await handedFrom(store, session);
+  const parent = await handedFrom(store, session);
+  if (forward && parent) {
+    const first = (await store.getMessageWindow(session.id, { before: null, after: 1, limit: 1 })).rows[0]?.id;
+    if (first !== undefined && since! < first) {
+      const older = await readThreadPage(store, parent, null, since);
+      return { ...older, next: older.next ?? first };
+    }
+  }
   const batch = await store.getMessageWindow(session.id, { before, after: since || null, limit: RAW_PAGE });
   if (parent && before !== null && batch.rows.length === 0) return readThreadPage(store, parent, before, null);
   const own = await ownPage(store, session, batch, before, since, parent !== null);

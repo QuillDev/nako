@@ -428,6 +428,7 @@ export class PortalLink {
     void done.catch((error: unknown) => console.error(`portal: the turn in ${chat} failed`, error));
     return {
       delivery: accepted.delivery,
+      ...(accepted.sessionId ? { session: accepted.sessionId } : {}),
       id: accepted.id,
       timestamp: accepted.timestamp,
       ...(accepted.rowId !== undefined ? { row_id: accepted.rowId } : {}),

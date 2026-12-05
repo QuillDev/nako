@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 import type { ServerWebSocket } from "bun";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAgentFacade } from "../src/agent/facade.ts";
-import { loadProfileConfig, slackSettings } from "../src/config/index.ts";
+import { liveProfileConfig, loadProfileConfig, slackSettings } from "../src/config/index.ts";
 import { openDatabase } from "../src/db/database.ts";
 import type { FetchLike } from "../src/providers/http.ts";
 import { NakoRuntime } from "../src/runtime.ts";
@@ -88,13 +88,13 @@ async function slackWorld(extra: string, slackExtra = "") {
   });
   const slack = new SlackTransport(runtime, {
     botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}`,
-    ...slackSettings(loadProfileConfig(root)),
+    live: () => slackSettings(liveProfileConfig(root)),
   });
   await runtime.access.seed("default", { "slack-users": ["UQUILL"], "slack-admins": slackSettings(loadProfileConfig(root)).adminUsers, "discord-users": [], "discord-owners": [] });
   await slack.start(); await until(() => sockets.length === 1);
   let n = 0;
   return {
-    calls, posts, judged, eyes, judgePrompts, judgeModels, runtime,
+    calls, posts, judged, eyes, judgePrompts, judgeModels, runtime, root,
     send(event: SlackEvent) {
       n += 1;
       sockets.at(-1)!.send(JSON.stringify({ type: "events_api", envelope_id: `e${n}`, payload: { event: {
@@ -219,4 +219,29 @@ test("the judge runs on the chat's own model unless a judge preset is picked", a
     expect(set.judgeModels).toEqual(["gpt-5.4-mini"]);
     expect(set.calls[0]!.model).toBe("gpt-6.2-astra");
   } finally { await set.stop(); }
+});
+
+test("a config edit reaches the running gateway: a newly free-response channel answers untagged, with its new rules", async () => {
+  const world = await slackWorld("");
+  try {
+    world.send({ user: "UQUILL", channel: "CWORK", text: "<@UBOT> is the deploy green?" });
+    world.send({ user: "UQUILL", channel: "CNEW", text: "is the deploy green?" });
+    await until(() => world.posts.length === 1);
+    await Bun.sleep(150);
+    expect(world.posts).toEqual([{ channel: "CWORK", text: "heard 1" }]);
+
+    const path = join(world.root, "config.yaml");
+    writeFileSync(path, readFileSync(path, "utf8")
+      .replace("free_response_channels: CFREE", "free_response_channels: CFREE,CNEW")
+      .replace("CWORK: WORK-CHANNEL-RULES", "CWORK: WORK-CHANNEL-RULES, CNEW: NEW-CHANNEL-RULES"));
+    world.send({ user: "UQUILL", channel: "CNEW", text: "is staging green?" });
+    await until(() => world.posts.length === 2);
+    expect(world.posts[1]).toEqual({ channel: "CNEW", text: "heard 2" });
+    expect(world.calls[1]!.instructions).toContain("NEW-CHANNEL-RULES");
+
+    // A broken edit keeps the last good settings.
+    writeFileSync(path, "slack: [unclosed");
+    world.send({ user: "UQUILL", channel: "CNEW", text: "and prod?" });
+    await until(() => world.posts.length === 3);
+  } finally { await world.stop(); }
 });

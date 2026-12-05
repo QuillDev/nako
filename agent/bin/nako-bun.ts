@@ -13,6 +13,7 @@ import {
   getProfileHome,
   getRootHome,
   listProfiles,
+  liveProfileConfig,
   loadProfileConfig,
   loadProfileEnv,
   slackSettings,
@@ -232,7 +233,7 @@ function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
       homeChannel: env.SLACK_HOME_CHANNEL ?? null,
       homeThread: env.SLACK_HOME_CHANNEL_THREAD_ID ?? null,
       profile,
-      ...slackSettings(loadProfileConfig(profileHome)),
+      live: () => slackSettings(liveProfileConfig(profileHome)),
     });
     slack = transport;
     deliverers.slack = (to, text) => transport.deliver(to.chatId, text, to.threadId);

@@ -2,7 +2,7 @@ import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "
 import { basename, dirname, join } from "node:path";
 import YAML from "yaml";
 import { z } from "zod";
-import { type AppConfig, type McpServerConfig, foldMemoryIntoSoul, loadProfileConfig, loadProfileEnv, OWNER_ONLY_MARK, slackSettings } from "../config/index.ts";
+import { type AppConfig, type McpServerConfig, foldMemoryIntoSoul, liveProfileConfig, loadProfileConfig, loadProfileEnv, OWNER_ONLY_MARK, slackSettings } from "../config/index.ts";
 import { McpManager, type McpServerStatus } from "../mcp/manager.ts";
 import { McpTokenStore } from "../mcp/oauth.ts";
 import { type McpSignInSnapshot, McpSignIns } from "../mcp/signin.ts";
@@ -409,10 +409,18 @@ class WiredAgentFacade implements AgentRuntimeFacade {
 
   #getContext(profile: string): ProfileContext {
     let ctx = this.#contexts.get(profile);
-    if (ctx) return ctx;
+    if (ctx) {
+      // Edits to config.yaml reach the next turn without a restart.
+      const config = liveProfileConfig(ctx.profileHome);
+      if (config !== ctx.config) {
+        ctx.config = config;
+        ctx.registry.useConfig(config);
+      }
+      return ctx;
+    }
 
     const profileHome = this.#runtime.profileHome(profile);
-    const config = loadProfileConfig(profileHome);
+    const config = liveProfileConfig(profileHome);
     const env: Record<string, string | undefined> = { ...process.env, ...loadProfileEnv(profileHome) };
     const auth = new AuthLoader({
       config, profileHome,

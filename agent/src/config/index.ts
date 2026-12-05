@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import YAML from "yaml";
@@ -233,6 +233,26 @@ export function loadProfileConfig(profileHome: string): AppConfig {
   const parsed = YAML.parse(readFileSync(cfgPath, "utf8")) as unknown;
   if (!parsed || typeof parsed !== "object") return {};
   return AppConfigSchema.parse(parsed);
+}
+
+const liveConfigs = new Map<string, { stamp: string; config: AppConfig }>();
+
+/** The profile's config.yaml as it is now, read again only when the file changed; a broken edit keeps the last good copy. */
+export function liveProfileConfig(profileHome: string): AppConfig {
+  const stat = statSync(join(profileHome, "config.yaml"), { throwIfNoEntry: false });
+  const stamp = stat ? `${stat.mtimeMs}:${stat.size}` : "missing";
+  const cached = liveConfigs.get(profileHome);
+  if (cached?.stamp === stamp) return cached.config;
+  let config: AppConfig;
+  try {
+    config = loadProfileConfig(profileHome);
+  } catch (error) {
+    if (!cached) throw error;
+    console.error(`config: ${profileHome}/config.yaml doesn't parse, keeping the last good copy`, error);
+    config = cached.config;
+  }
+  liveConfigs.set(profileHome, { stamp, config });
+  return config;
 }
 
 export function loadSoulPrompt(profileHome: string): string {

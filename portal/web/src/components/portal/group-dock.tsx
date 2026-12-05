@@ -156,7 +156,6 @@ function ThreadListRow({
       <button
         className="flex min-w-0 flex-1 cursor-pointer items-start gap-2.5 text-left"
         onClick={() => onOpenMini(thread)}
-        onPointerEnter={() => prefetch(thread.id)}
         type="button"
       >
         <span
@@ -457,7 +456,7 @@ function StageThreeFusedChat({
   onCollapse: () => void
   prefetch: (session: string) => void
 }) {
-  const { messages, notes, running, live, loading, error } = useMiniThread(thread.id, {
+  const { messages, notes, prs, running, live, loading, error } = useMiniThread(thread.id, {
     active: thread.status === "working",
     syncKey: `${thread.message_count}:${thread.last_active}:${thread.status}`,
   })
@@ -548,7 +547,7 @@ function StageThreeFusedChat({
                   live={live}
                   messages={messages}
                   notes={notes}
-                  quiet
+                  prs={prs ?? thread.prs}
                   running={running}
                   session={thread.id}
                 />

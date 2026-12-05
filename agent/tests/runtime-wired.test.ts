@@ -45,7 +45,9 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
 
     const targetFile = join(workdir, "hello.txt");
     let callNum = 0;
-    const mockFetch = async () => {
+    let wire = "";
+    const mockFetch = async (_url: unknown, options?: { body?: string }) => {
+      wire = options?.body ?? "";
       callNum += 1;
       if (callNum === 1) {
         return sse([
@@ -82,7 +84,8 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
 
     const db = await openDatabase(":memory:");
     const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
-    runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: null });
+    const preset = { id: "coding", name: "Daily coding", instructions: "Run the copper check.", pick: { provider: "anthropic", model: "claude-sonnet-5-5", effort: "high", speed: "" } };
+    runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: null, portalApiCall: async () => [preset] });
     cleanups.push(() => runtime.close());
 
     const link = new PortalLink(runtime);
@@ -150,6 +153,18 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
 
     const statusOut = await runtime.handleInbound({ platform: "portal", chatId: "chat-wired", text: "/status" });
     expect(statusOut.text).toContain("claude-opus-5-5");
+    const say = (text: string) => runtime.handleInbound({ platform: "portal", chatId: "chat-wired", text });
+    expect((await say("!model daily coding")).text).toContain("Daily coding");
+    expect((await say("!model anthropic/claude-sonnet-5-5")).outcome).toBe("failure");
+    await say("Check the work");
+    expect(wire).toContain("Run the copper check.");
+    preset.instructions = "Run the silver check.";
+    await say("Check again");
+    expect(wire).toContain("Run the silver check.");
+    expect(wire).not.toContain("Run the copper check.");
+    await say("!model reset");
+    await say("Check without a preset");
+    expect(wire).not.toContain("Run the silver check.");
   });
 
   test("routes secret_request tool through Portal ask/resolve and saves into vault", async () => {
@@ -216,6 +231,41 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
     expect(out.outcome).toBe("success");
     expect(runtime.vault().get("DEMO_API_KEY")).toBe("super-secret-value-999");
     expect(events).toContain("secrets_changed");
+  });
+});
+
+describe("Skills named in a message", () => {
+  test("a /skill:<name> anywhere in a message hands that skill to the model", async () => {
+    const root = makeTempDir("nako-skill-ref-");
+    ensureProfileDirs(root);
+    writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
+    writeFileSync(join(root, "config.yaml"), "model:\n  provider: anthropic\n  default: claude-sonnet-5-5\n", "utf8");
+    mkdirSync(join(root, "skills", "tea-brewing"), { recursive: true });
+    writeFileSync(join(root, "skills", "tea-brewing", "SKILL.md"), "---\nname: tea-brewing\ndescription: Brew tea.\n---\n\nSteep oolong at 90C.\n", "utf8");
+
+    let wire = "";
+    const mockFetch = async (_url: unknown, options?: { body?: string }) => {
+      wire = options?.body ?? "";
+      return sse([
+        { event: "message_start", data: { type: "message_start", message: { usage: { input_tokens: 10 } } } },
+        { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } },
+        { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } } },
+        { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+        { event: "message_delta", data: { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } } },
+        { event: "message_stop", data: { type: "message_stop" } },
+      ]);
+    };
+    const db = await openDatabase(":memory:");
+    const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
+    runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: null });
+    cleanups.push(() => runtime.close());
+
+    const out = await runtime.handleInbound({ platform: "portal", chatId: "chat-skill", text: "make me a cup, see /skill:tea-brewing and /skill:nope" }, {});
+    expect(out.outcome).toBe("success");
+    expect(wire).toContain("Steep oolong at 90C.");
+
+    await runtime.handleInbound({ platform: "portal", chatId: "chat-plain", text: "make me a cup of tea" }, {});
+    expect(wire).not.toContain("Steep oolong at 90C.");
   });
 });
 

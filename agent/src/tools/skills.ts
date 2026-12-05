@@ -78,11 +78,11 @@ export function createSkillTools(store: SkillsStore): RegisteredTool[] {
 
   const view = defineTool({
     name: "skill_view",
-    description: "Load a skill's SKILL.md (plus its linked files list), or one linked file with file_path.",
+    description: "Load a skill's SKILL.md (plus its linked files list), or one linked file with file_path. `dir` is the skill's folder on disk: run its scripts and read its files from there, never search for them.",
     parameters: z.object({ name: z.string().min(1), file_path: z.string().optional() }),
     execute: async ({ name, file_path }) => {
       const v = store.view(name, file_path);
-      return { name: v.name, description: v.description, category: v.category, path: file_path ?? "SKILL.md", content: v.content, linked_files: v.linkedFiles };
+      return { name: v.name, description: v.description, category: v.category, path: file_path ?? "SKILL.md", dir: v.dir, content: v.content, linked_files: v.linkedFiles };
     },
   });
 

@@ -13,12 +13,14 @@ import {
   getProfileHome,
   getRootHome,
   listProfiles,
+  liveProfileConfig,
   loadProfileConfig,
   loadProfileEnv,
   slackSettings,
   validateProfileName,
 } from "../src/config/index.ts";
 import { callEndpoint, type Endpoint, handoffCommand, lockSupervisor, serveControl } from "../src/gateway/control.ts";
+import { startRouter } from "../src/gateway/router.ts";
 import { type GatewayState, Handover } from "../src/gateway/handover.ts";
 import { type CronJob as SchedulerCronJob, CronScheduler, type Deliverer } from "../src/cron/scheduler.ts";
 import { openDatabase } from "../src/db/database.ts";
@@ -28,9 +30,11 @@ import { type AgentRuntimeFacade, NakoRuntime } from "../src/runtime.ts";
 import { buildTraceReport, callGroups, type CallRow, callRows, type TraceReport } from "../src/trace-report.ts";
 import { createApi } from "../src/server/api.ts";
 import { SkillsStore } from "../src/skills/store.ts";
-import { DiscordTransport, discordOwners, type DiscordSession } from "../src/transports/discord.ts";
+import { DiscordTransport, type DiscordSession } from "../src/transports/discord.ts";
+import { ACCESS_LISTS, type AccessList } from "../src/db/access.ts";
 import { type BackendMethod, type HubCall, PortalLink } from "../src/transports/portal-link.ts";
 import { SlackTransport } from "../src/transports/slack.ts";
+import { backfillSlack } from "../src/backfill/slack.ts";
 import { SecretsVault } from "../src/vault/vault.ts";
 
 const HELP = `nako-bun: the Nako Bun runtime
@@ -47,6 +51,10 @@ const HELP = `nako-bun: the Nako Bun runtime
   trace report [--days <n>] [--source <s>] [--session <id>]   where turn time goes, why tools fail, time per task
   trace calls [--days <n>] [--tool <name>] [--min-ms <n>] [--failed] [--waiting] [--group] [--json] [--limit <n>]   tool calls with what they ran
   secret list | set <name> [--note <text>] | get <name> | remove <name> | run <name> -- <command...>   [--profile <name>]
+  slack post <channel>[:<thread_ts>] [--file <path>]... [--blocks <json file>] [--no-previews] < message   post markdown through the Slack connector; prints the ts
+  slack edit <channel> <ts> [--blocks <json file>] < message | delete <channel> <ts> | download <file id or url> [--dir <dir>]   [--profile <name>]
+  access [list] | add <list> <id>... | remove <list> <id>...   [--profile <name>]   who may talk to Nako: ${Object.keys(ACCESS_LISTS).join(", ")}
+  slack backfill [--channel <id>]... [--dry-run] [--pace <seconds>] [--profile <name>]   rebuild the gateway log from Slack history for chats the bot posted in; safe to rerun; one call every 3s unless --pace says otherwise
   profile list | create <name>
   status
   auth
@@ -131,8 +139,8 @@ function forceStop(runtime: NakoRuntime): void {
 }
 
 /** Sends a message to a platform's chat, as the send_message tool asks. */
-function messageSender(deliverers: Record<string, Deliverer>, portalLink: () => PortalLink | null) {
-  return async (args: { target: string; message: string; platform?: string; chatId?: string }) => {
+function messageSender(deliverers: Record<string, Deliverer>, portalLink: () => PortalLink | null, slackLink: () => SlackTransport | null) {
+  return async (args: { target: string; message: string; blocks?: Array<Record<string, unknown>>; platform?: string; chatId?: string }) => {
     const raw = args.target.trim();
     const resolved = raw === "origin" && args.platform ? `${args.platform}${args.chatId ? `:${args.chatId}` : ""}` : raw;
     const colon = resolved.indexOf(":");
@@ -149,6 +157,12 @@ function messageSender(deliverers: Record<string, Deliverer>, portalLink: () => 
     const threadColon = platform === "slack" && rest ? rest.indexOf(":") : -1;
     const chatId = threadColon > 0 && rest ? rest.slice(0, threadColon) : rest;
     const threadId = threadColon > 0 && rest ? rest.slice(threadColon + 1) : null;
+    const slack = platform === "slack" ? slackLink() : null;
+    if (slack) {
+      // Straight to the connector, so the caller gets the ts values it needs to edit the message later.
+      const ts = await slack.send(chatId, args.message, threadId, args.blocks);
+      return { ok: true, platform, chat_id: chatId, ts };
+    }
     await deliver({ platform, chatId, threadId }, args.message, {
       id: "send_message",
       schedule: { kind: "once", run_at: new Date().toISOString() },
@@ -188,7 +202,7 @@ function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
   const { values, env, profile, profileHome, portalDir, deliverers } = options;
   let portal: PortalLink | null = null;
   if (!values["no-portal"]) {
-    const link = new PortalLink(runtime, { portalDir, gatewayState: options.gatewayState, handoff: options.handoff });
+    const link = new PortalLink(runtime, { portalDir, localUrl: env.NAKO_ROUTER_URL, token: env.NAKO_ROUTER_KEY, gatewayState: options.gatewayState, handoff: options.handoff });
     if (link.target()) {
       portal = link;
       deliverers.portal = async (to, text) => {
@@ -203,13 +217,12 @@ function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
   if (!values["no-discord"] && env.DISCORD_BOT_TOKEN) {
     const transport = new DiscordTransport(runtime, {
       token: env.DISCORD_BOT_TOKEN,
-      allowedUsers: envList(env.DISCORD_ALLOWED_USERS),
-      ownerUsers: discordOwners(env),
       homeChannel: env.DISCORD_HOME_CHANNEL ?? null,
       profile,
     });
     discord = transport;
     deliverers.discord = (to, text) => transport.deliver(to.chatId, text);
+    runtime.gatewayView.nameChannels("discord", (channel) => transport.channelName(channel));
   }
 
   let slack: SlackTransport | null = null;
@@ -217,20 +230,20 @@ function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
     const transport = new SlackTransport(runtime, {
       botToken: env.SLACK_BOT_TOKEN,
       appToken: env.SLACK_APP_TOKEN,
-      allowedUsers: envList(env.SLACK_ALLOWED_USERS),
       homeChannel: env.SLACK_HOME_CHANNEL ?? null,
       homeThread: env.SLACK_HOME_CHANNEL_THREAD_ID ?? null,
       profile,
-      ...slackSettings(loadProfileConfig(profileHome)),
+      live: () => slackSettings(liveProfileConfig(profileHome)),
     });
     slack = transport;
     deliverers.slack = (to, text) => transport.deliver(to.chatId, text, to.threadId);
+    runtime.gatewayView.nameChannels("slack", (channel) => transport.channelName(channel));
   }
 
   return { portal, discord, slack };
 }
 
-async function serve(argv: string[]): Promise<void> {
+function serveOptions(argv: string[]) {
   const { values } = parseArgs({
     args: argv,
     options: {
@@ -244,20 +257,44 @@ async function serve(argv: string[]): Promise<void> {
       "portal-dir": { type: "string" },
     },
   });
+  return values;
+}
+
+function runRouter(rest: string[]) {
+  const { port, "portal-dir": portalDir } = serveOptions(rest);
+  const root = getRootHome();
+  startRouter(root, resolve(portalDir ?? join(root, "nako-portal")), Number(port ?? 8650), import.meta.path, rest);
+}
+
+// The 0.3.12 updater launches the selected release with its existing `serve`
+// argv, not the newly installed unit's argv. Keep `serve` compatible on rollback.
+function startService(argv: string[]) {
+  const managed = process.platform === "linux" && process.env.NOTIFY_SOCKET && process.env.INVOCATION_ID;
+  if (managed && !process.env.NAKO_ROUTER_URL && !argv.includes("--no-portal")) {
+    const dir = serveOptions(argv)["portal-dir"] ?? join(getRootHome(), "nako-portal");
+    if (existsSync(join(dir, "local-url")) && existsSync(join(dir, "local-token"))) return runRouter(argv);
+  }
+  return serve(argv);
+}
+
+async function serve(argv: string[]) {
+  const values = serveOptions(argv);
   const root = getRootHome();
   const profile = validateProfileName(values.profile ?? "default");
   const port = z.coerce.number().int().min(0).max(65535).parse(values.port ?? "8650");
   ensureProfileDirs(getProfileHome(profile, root));
   const portalDir = values["portal-dir"] ? resolve(values["portal-dir"]) : join(root, "nako-portal");
+  const routed = Boolean(process.env.NAKO_ROUTER_URL);
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(databaseTarget(root)), profile });
   const profileHome = runtime.profileHome(profile);
   const env: Record<string, string | undefined> = { ...loadProfileEnv(profileHome), ...process.env };
   const deliverers: Record<string, Deliverer> = {};
+  await seedAccess(runtime, profile, env);
   const schedulers = new Map<string, CronScheduler>();
   const directory = resolve(import.meta.dir, "..");
   const build = readBuildInfo();
 
-  const sendMessage = messageSender(deliverers, () => portal);
+  const sendMessage = messageSender(deliverers, () => portal, () => slack);
 
   const makeScheduler = (prof: string): CronScheduler => {
     const home = runtime.profileHome(prof);
@@ -267,7 +304,8 @@ async function serve(argv: string[]): Promise<void> {
       deliverers,
       loadSkill: (name) => skills.view(name)?.content ?? null,
       onAttachToSession: async (target, text) => {
-        if (!target.chatId) return;
+        // Portal already saved the message when it delivered it.
+        if (!target.chatId || target.platform === "portal") return;
         const chat = await runtime.findChat(target.platform, target.chatId, prof);
         if (chat) await runtime.store.appendMessage({ sessionId: chat.id, role: "assistant", content: text });
       },
@@ -275,10 +313,12 @@ async function serve(argv: string[]): Promise<void> {
         const out = await runtime.handleInbound({
           platform: "cron",
           chatId: `${job.id}:${Date.now()}`,
+          sender: { type: "cron", id: job.id },
           title: job.name ?? job.id,
           text: prompt,
           profile: prof,
           workdir: job.workdir ?? undefined,
+          preset: job.preset ?? undefined,
           model: job.model ?? undefined,
           provider: job.provider ?? undefined,
           enabledToolsets: job.enabled_toolsets ?? undefined,
@@ -294,13 +334,14 @@ async function serve(argv: string[]): Promise<void> {
     connectMcp: !values["no-mcp"],
     portalDir,
     onSendMessage: sendMessage,
+    slackActions: () => slack,
     runCronJob: (job, ctx) => (schedulers.get(ctx.profileName) ?? makeScheduler(ctx.profileName)).runJob(job as unknown as SchedulerCronJob),
     // The chat hears about it as a message: it joins a running turn, or starts one. A chat with nowhere to reply (a cron run) is skipped.
     onProcessExit: (exit) => {
       const { platform, chatId, text } = exit;
       const sink = platform && chatId ? resumeSink(platform, chatId) : undefined;
       if (!platform || !chatId || !sink) return;
-      runtime.handleInbound({ platform, chatId, profile: exit.profile, text, trigger: "process" }, sink)
+      runtime.handleInbound({ platform, chatId, profile: exit.profile, text, trigger: "process", sender: { type: "process", id: exit.processId } }, sink)
         .catch((error: unknown) => console.error(`terminal: couldn't tell ${chatId} its process ended`, error));
     },
   });
@@ -312,8 +353,7 @@ async function serve(argv: string[]): Promise<void> {
   let dialed = false;
   const takeIngress = async (session: DiscordSession | null) => {
     unlock = lockSupervisor(root);
-    apiApp.listen({ hostname: "127.0.0.1", port });
-    listening = true;
+    if (!routed) listen(port);
     console.log(`api: http://127.0.0.1:${apiApp.server?.port}/api (token in ${join(root, "api-token")})`);
     for (const scheduler of schedulers.values()) scheduler.start();
     if (schedulers.size) {
@@ -328,7 +368,7 @@ async function serve(argv: string[]): Promise<void> {
       discord.resume(session);
       console.log(session ? "discord: resuming the session" : "discord: connecting");
     }
-    if (portal) {
+    if (portal && !routed) {
       if (dialed) portal.relayTo(null);
       else portal.start();
       dialed = true;
@@ -337,11 +377,10 @@ async function serve(argv: string[]): Promise<void> {
   };
   const dropIngress = async (relay: NonNullable<PortalLink["relay"]>) => {
     for (const scheduler of schedulers.values()) scheduler.stop();
-    if (listening) await apiApp.stop();
-    listening = false;
+    if (listening && !routed) { await apiApp.stop(); listening = false; }
     slack?.stop();
     const session = discord?.suspend() ?? null;
-    portal?.relayTo(relay);
+    if (!routed) portal?.relayTo(relay);
     unlock?.();
     unlock = null;
     console.log("handover: the new release took over; finishing the turns still running here");
@@ -351,6 +390,14 @@ async function serve(argv: string[]): Promise<void> {
   let shutdown: (code: number) => Promise<void>;
   const handover = new Handover({
     root, directory, build, runtime, takeIngress, dropIngress,
+    prepare: routed ? async () => {
+      if (!portal) throw new Error("Router requires Portal");
+      listen(0);
+      portal.start();
+      await portal.waitConnected();
+      await portal.call("router_prepare", apiApp.server?.port);
+    } : undefined,
+    commit: routed ? async () => { await portal?.call("router_commit", handover.state()); } : undefined,
     endpoint: () => control.endpoint,
     publish: () => control.publish(),
     cronRunning: () => [...schedulers.values()].flatMap((s) => s.running()),
@@ -373,6 +420,11 @@ async function serve(argv: string[]): Promise<void> {
       cronJobs: () => [...schedulers.values()].reduce((sum, s) => sum + s.listJobs().length, 0),
     },
   });
+
+  function listen(apiPort: number) {
+    apiApp.listen({ hostname: "127.0.0.1", port: apiPort });
+    listening = true;
+  }
 
   const control = await serveControl(root, (dir) => handover.handoff(dir), {
     // Portal calls an older Nako still received; this one answers them.
@@ -566,6 +618,8 @@ function printTraceReport(report: TraceReport, days: number): void {
       ...report.waits.map((w) => [w.on, String(w.calls), `${(w.time.total / 60_000).toFixed(1)}m`, ms(w.time.p50), ms(w.time.p90)]),
     ]);
   }
+  const scans = report.skillSearchTimeouts;
+  console.log(`\nDisk-wide skill searches that timed out (identifiable commands): ${scans.count}, ${(scans.total / 60_000).toFixed(1)}m`);
   console.log("\nTOOL CALLS THAT FAILED (arguments = a badly formed call, exit = a command or script failed, upstream = an outside service, tool = the tool reported an error)");
   for (const t of report.tools.filter((tool) => tool.failed > 0)) {
     const kinds = Object.entries(t.kinds).toSorted((a, b) => b[1] - a[1]).map(([kind, n]) => `${kind} ${n}`).join(", ");
@@ -638,6 +692,90 @@ async function traceCommand(argv: string[]): Promise<void> {
           return [name, `${((st.total / turnTime) * 100).toFixed(1)}%`, String(st.count), ms(percentile(sorted, 0.5)), ms(percentile(sorted, 0.9)), ms(sorted.at(-1) ?? 0)];
         }),
     ]);
+  });
+}
+
+/** What a script piped in, minus its last newline; nothing at a terminal. */
+async function pipedText(): Promise<string> {
+  return (process.stdin.isTTY ? "" : await new Response(Bun.stdin.stream()).text()).replace(/\r?\n$/, "");
+}
+
+/** Rebuilds the gateway log from Slack history; progress goes to stderr, the totals to stdout. */
+async function slackBackfill(runtime: NakoRuntime, botToken: string, values: { profile?: string; channel?: string[]; "dry-run"?: boolean; pace?: string }): Promise<void> {
+  const dryRun = values["dry-run"] ?? false;
+  const pace = values.pace === undefined ? undefined : Number(values.pace);
+  if (pace !== undefined && !(pace >= 0)) fail("--pace takes seconds between calls, like 3");
+  const counts = await backfillSlack({ store: runtime.store, profile: values.profile ?? "default", botToken, channels: values.channel, dryRun, pace,
+    progress: (line) => console.error(line) });
+  console.log(JSON.stringify({ ok: true, dry_run: dryRun, ...counts }));
+}
+
+/** The first start after access moved into the database copies the old .env and config.yaml lists in. */
+function seedAccess(runtime: NakoRuntime, profile: string, env: Record<string, string | undefined>): Promise<void> {
+  return runtime.access.seed(profile, {
+    "slack-users": envList(env.SLACK_ALLOWED_USERS),
+    "slack-admins": slackSettings(loadProfileConfig(runtime.profileHome(profile))).adminUsers,
+    "discord-users": envList(env.DISCORD_ALLOWED_USERS),
+    "discord-owners": envList(env.DISCORD_OWNER_USERS),
+  });
+}
+
+/** Shows or changes who may talk to Nako; the running gateway sees it on the next message. */
+async function accessCommand(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: { profile: { type: "string" } } });
+  const [sub = "list", list, ...ids] = positionals;
+  const profile = validateProfileName(values.profile ?? "default");
+  await withRuntime(profile, async (runtime) => {
+    if (sub === "list") {
+      printTable([["list", "ids"], ...await Promise.all((Object.keys(ACCESS_LISTS) as AccessList[]).map(async (l) => [l, (await runtime.access.get(profile, l)).join(",") || "-"]))]);
+      return;
+    }
+    if (sub !== "add" && sub !== "remove") fail(`Unknown access command "${sub}"`);
+    if (!list || !(list in ACCESS_LISTS) || ids.length === 0) fail(`access ${sub} <${Object.keys(ACCESS_LISTS).join("|")}> <id>...`);
+    const next = await runtime.access[sub](profile, list as AccessList, ids);
+    console.log(JSON.stringify({ ok: true, list, ids: next }));
+  });
+}
+
+/** Posts, edits, deletes or downloads in Slack through the same connector the gateway uses, for scripts. */
+async function slackCommand(argv: string[]): Promise<void> {
+  const [sub, ...rest] = argv;
+  const { values, positionals } = parseArgs({
+    args: rest,
+    allowPositionals: true,
+    options: { profile: { type: "string" }, file: { type: "string", multiple: true }, blocks: { type: "string" }, dir: { type: "string" }, "no-previews": { type: "boolean" },
+      channel: { type: "string", multiple: true }, "dry-run": { type: "boolean" }, pace: { type: "string" } },
+  });
+  const home = getProfileHome(validateProfileName(values.profile ?? "default"), getRootHome());
+  const env: Record<string, string | undefined> = { ...loadProfileEnv(home), ...process.env };
+  if (!env.SLACK_BOT_TOKEN) fail("SLACK_BOT_TOKEN isn't set for this profile");
+  if (sub === "backfill") {
+    await withRuntime(values.profile, (runtime) => slackBackfill(runtime, env.SLACK_BOT_TOKEN!, values));
+    return;
+  }
+  const blocks = values.blocks ? z.array(z.record(z.string(), z.unknown())).parse(JSON.parse(readFileSync(values.blocks, "utf8"))) : undefined;
+  await withRuntime(values.profile, async (runtime) => {
+    const slack = new SlackTransport(runtime, { botToken: env.SLACK_BOT_TOKEN!, appToken: env.SLACK_APP_TOKEN ?? "", homeChannel: env.SLACK_HOME_CHANNEL ?? null });
+    const [target, ts] = positionals;
+    if (sub === "post") {
+      if (!target) fail("slack post <channel>[:<thread_ts>] [--file <path>]... [--blocks <json>] [--no-previews] < message");
+      const message = [await pipedText(), ...(values.file ?? []).map((p) => `MEDIA:${resolve(p)}`)].filter(Boolean).join("\n");
+      if (!message.trim() && !blocks?.length) fail("Nothing to post: pipe the message on stdin");
+      console.log(JSON.stringify({ ok: true, ts: await slack.send(target, message, null, blocks, values["no-previews"] ?? false) }));
+    } else if (sub === "edit") {
+      if (!target || !ts) fail("slack edit <channel> <ts> [--blocks <json>] < message");
+      await slack.update(target, ts, await pipedText(), blocks);
+      console.log(JSON.stringify({ ok: true, ts }));
+    } else if (sub === "delete") {
+      if (!target || !ts) fail("slack delete <channel> <ts>");
+      await slack.remove(target, ts);
+      console.log(JSON.stringify({ ok: true, ts }));
+    } else if (sub === "download") {
+      if (!target) fail("slack download <file id or url> [--dir <dir>]");
+      console.log(JSON.stringify({ ok: true, path: await slack.downloadFile(target, resolve(values.dir ?? ".")) }));
+    } else {
+      fail(`Unknown slack command "${sub ?? ""}"`);
+    }
   });
 }
 
@@ -785,10 +923,12 @@ async function cronCommand(argv: string[]): Promise<void> {
           const out = await runtime.handleInbound({
             platform: "cron",
             chatId: `${job.id}:${Date.now()}`,
+            sender: { type: "cron", id: job.id },
             title: job.name ?? job.id,
             text: prompt,
             profile,
             workdir: job.workdir ?? undefined,
+            preset: job.preset ?? undefined,
             model: job.model ?? undefined,
             provider: job.provider ?? undefined,
             enabledToolsets: job.enabled_toolsets ?? undefined,
@@ -807,37 +947,34 @@ async function cronCommand(argv: string[]): Promise<void> {
   fail(`Unknown cron command "${sub}"`);
 }
 
+const SUBCOMMANDS = { migrate: migrateCommand, cron: cronCommand, sessions: sessionsCommand, secret: secretCommand, slack: slackCommand, access: accessCommand };
+
 /** Runs a command; `serve` keeps running and returns null. */
 export async function main(argv: string[]): Promise<number | null> {
   const [cmd = "--help", ...rest] = argv;
   try {
+    if (Object.hasOwn(SUBCOMMANDS, cmd)) {
+      await SUBCOMMANDS[cmd as keyof typeof SUBCOMMANDS](rest);
+      return 0;
+    }
     switch (cmd) {
       case "--help":
       case "-h":
       case "help":
         console.log(HELP);
         return 0;
+      case "router":
+        runRouter(rest);
+        return null;
       case "serve":
         if (process.env.NAKO_GATEWAY_LAUNCHER === "1") {
           console.log(await handoffCommand(getRootHome(), resolve(import.meta.dir, ".."), true));
           return 0;
         }
-        await serve(rest);
+        await startService(rest);
         return null;
       case "handoff":
         console.log(await handoffCommand(getRootHome(), resolve(import.meta.dir, ".."), true));
-        return 0;
-      case "migrate":
-        await migrateCommand(rest);
-        return 0;
-      case "cron":
-        await cronCommand(rest);
-        return 0;
-      case "sessions":
-        await sessionsCommand(rest);
-        return 0;
-      case "secret":
-        await secretCommand(rest);
         return 0;
       case "profile":
         profileCommand(rest);

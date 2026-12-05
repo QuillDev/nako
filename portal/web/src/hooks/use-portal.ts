@@ -3,21 +3,22 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import type { ModelSelection } from "@/components/portal/model-picker"
 import { d } from "@/lib/decode"
-import { api, dataUrlToFile, sessionPath, whenOriginMoved, whenSignedOut } from "@/lib/api"
+import { api, dataUrlToFile, readSessionPage, sessionPath, whenOriginMoved, whenSignedOut } from "@/lib/api"
 import { desktopApp } from "@/lib/desktop-window"
 import { id as makeId } from "@/lib/id"
 import { reloadMcp } from "@/lib/mcp"
 import { reloadProviders } from "@/lib/providers"
-import { reloadPrs } from "@/lib/prs"
+import { reloadVoice } from "@/lib/voice"
 import { reloadSecrets } from "@/lib/secrets"
+import { clearMiniThreads } from "@/lib/mini-thread"
 import { cachedLive, caughtUp, isCurrentRequest, type OutboxItem, pruneOutbox, reconcileSession, removeQueued, upsertQueued } from "@/lib/portal-state"
-import { rememberTitles } from "@/lib/session-refs"
-import { type Backends, ChatGroup, type Command, type CommandNote, type Frame, type GroupColor, type Live, type Me, type OpenSession, type Outside, type SessionRow } from "@/lib/types"
+import { rememberGroups, rememberTitles } from "@/lib/session-refs"
+import { type Backends, ChatGroup, type Command, type CommandNote, type Frame, type GroupColor, type Live, type Me, type OpenSession, type SessionRow } from "@/lib/types"
 
 /** Whether this page is on screen and focused, i.e. you'd see a reply land without an alert. */
 const looking = () => document.visibilityState === "visible" && document.hasFocus()
 
-export type Route = { view: "list" } | { view: "new" } | { view: "settings"; page: string | null; fromChat?: string } | { view: "chat"; session: string } | { view: "outside" } | { view: "reviews" } | { view: "desktop"; query: string }
+export type Route = { view: "list" } | { view: "new" } | { view: "settings"; page: string | null; fromChat?: string } | { view: "chat"; session: string } | { view: "desktop"; query: string }
 
 export type Attachment = { url: string; filename?: string; mediaType: string }
 
@@ -25,12 +26,9 @@ function parseRoute(hash: string): Route {
   const chat = hash.match(/^#\/c\/([\w.-]+)/)
   if (chat) return { view: "chat", session: chat[1] }
   if (hash === "#/new") return { view: "new" }
-  if (hash === "#/elsewhere") return { view: "outside" }
-  if (hash === "#/reviews") return { view: "reviews" }
   const settings = hash.match(/^#\/settings(?:\/([\w-]+))?$/)
   if (settings) return { view: "settings", page: settings[1] ?? null }
-  // Mesh and environments had their own pages before they moved into Settings.
-  if (hash === "#/mesh") return { view: "settings", page: "mesh" }
+  // Environments had its own page before it moved into Settings.
   if (hash === "#/environments") return { view: "settings", page: "environments" }
   if (hash.startsWith("#/desktop?")) return { view: "desktop", query: hash.slice("#/desktop?".length) }
   return { view: "list" }
@@ -65,10 +63,6 @@ function followMovedOrigin(moved: string) {
 
 const emptyLive = (): Live => ({ messages: [], tools: [] })
 
-// How often a session from elsewhere that's running a turn is reread while it's open: those turns
-// stream nothing to the portal, so their saved rows are all there is to show.
-const OUTSIDE_POLL_MS = 4000
-
 // Chats opened or hovered lately, kept so going back to one shows it at once while it rereads.
 const CACHED_CHATS = 24
 // A prefetch this fresh opens the chat without reading it again.
@@ -76,7 +70,7 @@ const FRESH_MS = 3000
 
 type Cached = { opened: OpenSession; at: number }
 
-// at: when it was last read whole; a read that recent opens the chat without reading it again.
+// at: when it last caught up; a read that recent opens the chat without reading it again.
 function remember(cache: Map<string, Cached>, opened: OpenSession, at: number) {
   cache.delete(opened.session)
   cache.set(opened.session, { opened, at })
@@ -102,8 +96,6 @@ export function usePortal() {
   const [backend, setBackend] = useState<Backends | null>(null)
   const backendRef = useRef(backend)
   backendRef.current = backend
-  // Bumped when a machine in the mesh joins, leaves or starts work; Settings rereads the list.
-  const [machinesSeen, setMachinesSeen] = useState(0)
   // Whether this page's socket to the portal is up; while it's down nothing live arrives.
   const [linked, setLinked] = useState(true)
   const [error, setError] = useState("")
@@ -118,9 +110,7 @@ export function usePortal() {
   }, [])
   const pendingFilesRef = useRef(new Map<string, Attachment[]>())
   // Nako's line about the open chat's last finished turn.
-  const [signOff, setSignOff] = useState<{ session: string; text: string } | null>(null)
   // Sessions from other ways in (Slack, cron...): which ways there are and which run now.
-  const [outside, setOutside] = useState<Outside>({ sources: [], running: [] })
 
   const currentRef = useRef(current)
   currentRef.current = current
@@ -138,32 +128,37 @@ export function usePortal() {
     if (!moved) return
     // Another agent's chats, models and tools: the server follows with sessions.changed.
     if (currentRef.current) navigate("#/")
-    cacheRef.current.clear()
+    cacheRef.current = new Map()
+    inflightRef.current = new Map()
+    clearMiniThreads()
     void reloadMcp()
     void reloadProviders()
     void reloadSecrets()
     api<Command[]>("/api/commands").then(setCommands, () => {})
   }, [])
 
-  // One read of a chat's latest page at a time; a hover and the click after it share it.
-  const read = useCallback((session: string) => {
-    const pending = inflightRef.current.get(session)
+  // Hover, focus and click share the same request for a particular saved tail.
+  const read = useCallback((session: string, since?: number) => {
+    const key = `${session}/${since ?? ""}`
+    const pending = inflightRef.current.get(key)
     if (pending) return pending
-    const reading = api<OpenSession>(sessionPath(session)).finally(() => inflightRef.current.delete(session))
-    inflightRef.current.set(session, reading)
-    reading.then(opened => remember(cacheRef.current, opened, Date.now()), () => {})
+    const inflight = inflightRef.current
+    const reading = readSessionPage(session, since).finally(() => inflight.delete(key))
+    inflightRef.current.set(key, reading)
     return reading
   }, [])
 
-  // Reads a chat the pointer is on, so opening it is instant.
-  const prefetch = useCallback(
-    (session: string) => {
-      const cached = cacheRef.current.get(session)
-      if (currentRef.current?.session === session || (cached && Date.now() - cached.at < FRESH_MS)) return
-      read(session).catch(() => {})
-    },
-    [read],
-  )
+  const prefetch = useCallback((session: string) => {
+    const cache = cacheRef.current
+    const cached = cache.get(session)
+    if (currentRef.current?.session === session || (cached && Date.now() - cached.at < FRESH_MS)) return
+    const since = cached?.opened.refreshFrom
+    read(session, since).then(page => {
+      if (cache !== cacheRef.current || currentRef.current?.session === session || cache.get(session) !== cached) return undefined
+      const opened = cached ? reconcileSession({ ...cached.opened, loading: false, loadingOlder: false }, page, since) : page
+      return remember(cache, opened, Date.now())
+    }, () => {})
+  }, [read])
 
   const loadSessions = useCallback(async () => {
     try {
@@ -172,6 +167,7 @@ export function usePortal() {
       setSessions(shown => (JSON.stringify(shown) === JSON.stringify(rows) ? shown : rows))
       setSessionsState("ready")
       rememberTitles(rows)
+      rememberGroups(rows.flatMap(r => (r.group ? [r.group] : [])))
       setConnected(true)
     } catch (e) {
       setSessionsState(state => state === "ready" ? state : "failed")
@@ -179,21 +175,29 @@ export function usePortal() {
     }
   }, [])
 
-  // Rereads the open chat from where its loaded pages start, so older pages already on screen stay.
-  const refresh = useCallback(async (session: string) => {
+  // Rereads the open chat from its last saved row, so older pages already on screen stay.
+  const refresh = useCallback(async (session: string, opening = false) => {
     const ticket = { ...generation.current, request: ++generation.current.request }
     const startedLive = liveRef.current
     const valid = () => isCurrentRequest(ticket, generation.current) && currentRef.current?.session === session
     const open = currentRef.current
-    const since = open?.session === session && !open.loading ? `?since=${open.start}` : ""
+    const since = open?.session === session ? open.refreshFrom : undefined
     try {
-      const opened = await (since ? api<OpenSession>(sessionPath(session) + since) : read(session))
+      const opened = await (opening || open?.loading ? read(session, since) : readSessionPage(session, since))
       if (!valid()) return
-      setCurrent(c => c?.session === session && valid() ? { ...reconcileSession(c, opened), loadError: undefined } : c)
+      // An old link to a thread that was handed off: open the chat where it continues.
+      if (opened.moved_to) {
+        location.replace(`#/c/${opened.moved_to}`)
+        return
+      }
+      const base = currentRef.current!
+      const merged = reconcileSession(base, opened, since)
+      remember(cacheRef.current, merged, Date.now())
+      setCurrent(c => c?.session === session && valid() ? { ...(c === base ? merged : reconcileSession(c, opened, since)), loadError: undefined } : c)
       updateOutbox(items => {
         const own = items.filter(i => i.session === session)
         if (!own.length) return items
-        const kept = new Set(pruneOutbox(own, opened.messages, opened.queued).map(i => i.id))
+        const kept = new Set(pruneOutbox(own, merged.messages, merged.queued).map(i => i.id))
         return items.filter(i => i.session !== session || kept.has(i.id))
       })
       setLive(l => opened.running ? caughtUp(l, opened.live, startedLive) : null)
@@ -209,12 +213,12 @@ export function usePortal() {
 
   const loadOlder = useCallback(async () => {
     const open = currentRef.current
-    if (!open || open.loading || open.loadingOlder || open.start === 0) return
-    const { session, start } = open
+    if (!open || open.loading || open.loadingOlder || (open.cursor ?? open.start) === 0) return
+    const { session, start, cursor } = open
     setCurrent(c => (c?.session === session ? { ...c, loadingOlder: true } : c))
     try {
-      const older = await api<OpenSession>(sessionPath(session, `?before=${start}`))
-      setCurrent(c => (c?.session === session && c.start === start ? { ...c, start: older.start, messages: [...older.messages, ...c.messages], loadingOlder: false } : c))
+      const older = await api<OpenSession>(sessionPath(session, `?paging=row&before=${cursor ?? start}`))
+      setCurrent(c => (c?.session === session && c.start === start && c.cursor === cursor ? { ...c, cursor: older.cursor, start: older.start, messages: [...older.messages, ...c.messages], loadingOlder: false } : c))
     } catch (e) {
       setCurrent(c => (c?.session === session ? { ...c, loadingOlder: false } : c))
       setError((e as Error).message)
@@ -246,40 +250,52 @@ export function usePortal() {
           // A grouped chat's group status comes from its transcript, so the server has to recompute it.
           if (sessionsRef.current.some(r => r.id === frame.session && r.group)) loadSessions()
           return
-        case "outside": {
-          const next = { sources: frame.sources, running: frame.running }
-          setOutside(shown => (JSON.stringify(shown) === JSON.stringify(next) ? shown : next))
-          return
-        }
         case "alert":
         case "status.synced":
         case "sticker":
           return
-        case "machines.changed":
-          setMachinesSeen(n => n + 1)
-          return
         case "secrets.changed":
           void reloadSecrets()
+          void reloadVoice()
           return
         case "providers.changed":
           void reloadProviders()
+          void reloadVoice()
           return
         case "mcp.changed":
           void reloadMcp()
           return
         case "prs.changed":
-          void reloadPrs()
           return
         case "profile.changed":
           // Another profile's chats: the open one isn't among them any more.
           if (currentRef.current) navigate("#/")
-          cacheRef.current.clear()
+          cacheRef.current = new Map()
+          inflightRef.current = new Map()
+          clearMiniThreads()
           loadSessions()
           void reloadMcp()
+          void reloadVoice()
           return
         case "backend.changed":
           applyBackend({ active: frame.active, backends: frame.backends })
           return
+        case "session.moved": {
+          // Same chat, new thread: keep what's on screen, listen to the new thread, and swap the address quietly.
+          const open = currentRef.current
+          if (open?.session !== frame.from) return
+          // Messages sent in the old thread still belong to this chat; reread it whole, since its saved
+          // rows now sit in the thread before (the new thread's first page includes them).
+          const moved = { ...open, session: frame.to, refreshFrom: undefined }
+          currentRef.current = moved
+          setCurrent(moved)
+          updateOutbox(items => items.map(i => (i.session === frame.from ? { ...i, session: frame.to } : i)))
+          if (socketRef.current?.readyState === WebSocket.OPEN) socketRef.current.send(JSON.stringify({ watch: frame.to }))
+          location.replace(`#/c/${frame.to}`)
+          loadSessions()
+          void refresh(frame.to)
+          return
+        }
       }
       const open = currentRef.current
       if (!open || frame.session !== open.session) return
@@ -295,7 +311,6 @@ export function usePortal() {
       switch (frame.type) {
         case "message.start":
           generation.current.turn += 1
-          setSignOff(null)
           setLive(emptyLive())
           setCurrent(c => c && { ...c, running: true })
           break
@@ -365,9 +380,6 @@ export function usePortal() {
           setCurrent(c => c && { ...c, running: false, queued: [] })
           refresh(open.session)
           break
-        case "signoff":
-          setSignOff({ session: open.session, text: String(p.text || "") })
-          break
         case "session.title":
           if (p.title) setCurrent(c => c && { ...c, title: String(p.title) })
           break
@@ -431,7 +443,12 @@ export function usePortal() {
   }, [connect, loadSessions])
 
   useEffect(() => {
-    whenSignedOut(() => setMe(m => ({ ...(m || { has_passkeys: true, connected: true }), signed_in: false })))
+    whenSignedOut(() => {
+      cacheRef.current = new Map()
+      inflightRef.current = new Map()
+      clearMiniThreads()
+      setMe(m => ({ ...(m || { has_passkeys: true, connected: true }), signed_in: false }))
+    })
     whenOriginMoved(origin => {
       const moved = movedOrigin(origin)
       if (!moved) return
@@ -488,8 +505,7 @@ export function usePortal() {
     if (currentRef.current?.session === routedSession) return
     const title = sessions.find(s => s.id === routedSession)?.title || ""
     const cached = cacheRef.current.get(routedSession)
-    const reading = inflightRef.current.has(routedSession)
-    // Seen lately: show it as it was straight away, then catch up from where its pages start.
+    // Seen lately: show it as it was straight away, then catch up from its last saved row.
     generation.current.turn += 1
     const opened = cached
       ? { ...cached.opened, title: cached.opened.title || title, loading: false, loadingOlder: false }
@@ -499,22 +515,10 @@ export function usePortal() {
     setLive(cached ? cachedLive(cached.opened) : null)
     if (socketRef.current?.readyState === WebSocket.OPEN) socketRef.current.send(JSON.stringify({ watch: routedSession }))
     // A read already on its way (the pointer was on the row) or just finished is the latest page.
-    if (!(cached && !reading && Date.now() - cached.at < FRESH_MS)) refresh(routedSession)
+    if (!(cached && Date.now() - cached.at < FRESH_MS)) refresh(routedSession, true)
     // sessions is only read for a placeholder title
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [routedSession, me?.signed_in, refresh])
-
-  // An open session from elsewhere has no live view: reread it while it runs, and once more when it stops.
-  const watchedSession = current && current.source && current.source !== "portal" ? current.session : null
-  const watchedRunning = Boolean(watchedSession && outside.running.includes(watchedSession))
-  useEffect(() => {
-    if (!watchedSession || !watchedRunning) return
-    const timer = setInterval(() => refresh(watchedSession), OUTSIDE_POLL_MS)
-    return () => {
-      clearInterval(timer)
-      if (currentRef.current?.session === watchedSession) refresh(watchedSession)
-    }
-  }, [watchedSession, watchedRunning, refresh])
 
   const deliver = useCallback(
     async (session: string, clientId: string, text: string, attachments: Attachment[], images: string[]) => {
@@ -722,8 +726,13 @@ export function usePortal() {
         return
       }
       setError("")
-      const note = (body: string) =>
-        setNotes(n => [...n, { session: open.session, at: open.start + open.messages.length, text: body, key: `note-${Date.now()}-${n.length}` }])
+      const note = (body: string) => {
+        const anchor = open.messages.findLastIndex(m => m.role !== "tool" && typeof m.row_id === "number")
+        const row = open.messages[anchor]
+        const afterRow = open.cursor === undefined ? undefined : row && row.role !== "tool" ? Number(row.row_id) : 0
+        const at = afterRow === undefined ? open.start + open.messages.length : open.messages.length - anchor - 1
+        setNotes(n => [...n, { session: open.session, afterRow, at, text: body, key: `note-${Date.now()}-${n.length}` }])
+      }
       try {
         const done = await api<{ output?: string | null; prefill?: string; sent?: boolean }>(sessionPath(open.session, "/command"), { method: "POST", body: { text } })
         note(done.output ? `${text.trim()}\n${done.output}` : text.trim())
@@ -751,7 +760,7 @@ export function usePortal() {
     }
   }, [current, live])
 
-  return { me, setName, boot, refresh, sessions, sessionsState, outside, route, current, live, outbox, connected, agent, backend, linked, error, setError, send, resend, stop, answer, rename, pin, archive, unarchive, archiveGroup, setGroup, createGroup, updateGroup, deleteGroup, loadOlder, prefetch, commands, command, notes, signOff, machinesSeen }
+  return { me, setName, boot, refresh, sessions, sessionsState, route, current, live, outbox, connected, agent, backend, linked, error, setError, send, resend, stop, answer, rename, pin, archive, unarchive, archiveGroup, setGroup, createGroup, updateGroup, deleteGroup, loadOlder, prefetch, commands, command, notes }
 }
 
 export type Portal = ReturnType<typeof usePortal>

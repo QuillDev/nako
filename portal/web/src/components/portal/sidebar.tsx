@@ -1,10 +1,9 @@
-import { BellIcon, ChevronLeftIcon, GitPullRequestIcon, PinIcon, PlusIcon, RadioTowerIcon, SearchIcon, SettingsIcon } from "lucide-react";
+import { BellIcon, ChevronLeftIcon, PinIcon, PlusIcon, SearchIcon, SettingsIcon } from "lucide-react";
 import { type DragEvent, memo, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { openChatSearch, SEARCH_KEYS } from "@/components/portal/chat-search";
 import type { Portal } from "@/hooks/use-portal";
 import { inBubble } from "@/lib/bubble";
-import { attentionCount, usePrs } from "@/lib/prs";
 import type { GroupColor, SessionRow } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useDrawer } from "./drawer";
@@ -13,18 +12,17 @@ import { LoadWarning } from "./load-warning";
 import { useGroupPicker, useGroupRename } from "./groups";
 import { useRenameDialog } from "./session-actions";
 import { CHAT_DRAG, canDrag, type ChatDrag, sections, useFolded } from "./sidebar-utils";
-import { ChannelRow, ChatRow, DOT, GroupBlock } from "./sidebar-rows";
+import { ChannelRow, ChatRow, GroupBlock } from "./sidebar-rows";
 import { AgentVersion, ConnectionDot } from "./sidebar-footer";
 
-type SidebarProps = Pick<Portal, "sessions" | "sessionsState" | "pin" | "archive" | "prefetch" | "setGroup" | "createGroup" | "updateGroup" | "deleteGroup" | "archiveGroup" | "setError" | "rename" | "route" | "outside" | "connected" | "linked" | "agent" | "me"> & {
+type SidebarProps = Pick<Portal, "sessions" | "sessionsState" | "pin" | "archive" | "prefetch" | "setGroup" | "createGroup" | "updateGroup" | "deleteGroup" | "archiveGroup" | "setError" | "rename" | "route" | "connected" | "linked" | "agent" | "me"> & {
   currentSession?: string;
   currentTitle?: string;
-  currentSource?: string;
   className?: string;
 };
 
 // Streaming text never enters these props; only sidebar-visible state can redraw the list.
-export const Sidebar = memo(function Sidebar({ className, currentSession, currentTitle, currentSource, ...portal }: SidebarProps) {
+export const Sidebar = memo(function Sidebar({ className, currentSession, currentTitle, ...portal }: SidebarProps) {
   const { go, phone, toggle } = useDrawer();
   const rename = useRenameDialog({ ...portal, current: currentSession ? { session: currentSession, title: currentTitle ?? "" } : null });
   const picker = useGroupPicker(portal);
@@ -33,7 +31,7 @@ export const Sidebar = memo(function Sidebar({ className, currentSession, curren
   const { sessions, pin, archive, prefetch, setGroup, updateGroup, deleteGroup, archiveGroup } = portal;
   const listed = useMemo(
     () =>
-      sections(sessions.filter((s) => !s.notifications && !s.reviews)),
+      sections(sessions.filter((s) => !s.notifications)),
     [sessions],
   );
   const setLead = useMemo(
@@ -96,11 +94,7 @@ export const Sidebar = memo(function Sidebar({ className, currentSession, curren
     };
   }, [setGroup]);
   const inbox = sessions.find((s) => s.notifications);
-  const reviews = sessions.find((s) => s.reviews);
   const open = portal.route.view === "chat" ? portal.route.session : null;
-  const prsEnabled = Boolean(portal.me?.prs);
-  const { data: prsData } = usePrs(prsEnabled);
-  const prNeeds = attentionCount(prsData);
 
   return (
     <aside
@@ -158,7 +152,7 @@ export const Sidebar = memo(function Sidebar({ className, currentSession, curren
         onDragOver={drag && ((e) => drag.over(e, null))}
         onDrop={drag && ((e) => drag.drop(e, null))}
       >
-        {/* Always first, Reviews under it once something has posted there. */}
+        {/* Always first. */}
         <ChannelRow
           fallback="Notifications"
           go={go}
@@ -166,51 +160,6 @@ export const Sidebar = memo(function Sidebar({ className, currentSession, curren
           open={open}
           row={inbox}
         />
-        {prsEnabled ? (
-          <button
-            className={cn(
-              "flex w-full select-none items-center gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-accent",
-              (portal.route.view === "reviews" || (reviews && open === reviews.id)) && "bg-accent",
-            )}
-            onClick={() => go("#/reviews")}
-            type="button"
-          >
-            <GitPullRequestIcon className="size-4 shrink-0 text-muted-foreground" />
-            <span className="min-w-0 flex-1 truncate">Reviews</span>
-            {reviews?.unread && open !== reviews.id ? (
-              <span className="size-2 shrink-0 rounded-full bg-emerald-500" title="new post" />
-            ) : prNeeds > 0 ? (
-              <span className="shrink-0 text-muted-foreground text-xs tabular-nums" title={`${prNeeds} PRs need attention`}>
-                {prNeeds}
-              </span>
-            ) : null}
-          </button>
-        ) : (reviews || portal.sessionsState === "loading") ? (
-          <ChannelRow
-            fallback="Reviews"
-            go={go}
-            icon={GitPullRequestIcon}
-            open={open}
-            row={reviews}
-          />
-        ) : <div aria-hidden="true" className="h-9" />}
-        {/* Sessions from Slack, cron and other ways in; only when there are some. */}
-        {portal.outside.sources.length > 0 ? (
-          <button
-            className={cn(
-              "flex w-full select-none items-center gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-accent",
-              (portal.route.view === "outside" || (currentSource && currentSource !== "portal")) && "bg-accent",
-            )}
-            onClick={() => go("#/elsewhere")}
-            type="button"
-          >
-            <RadioTowerIcon className="size-4 shrink-0 text-muted-foreground" />
-            <span className="min-w-0 flex-1 truncate">Elsewhere</span>
-            {portal.outside.running.length > 0 && (
-              <span className={cn("size-2 shrink-0 rounded-full", DOT.working)} title="working" />
-            )}
-          </button>
-        ) : <div aria-hidden="true" className="h-9" />}
         {portal.sessionsState === "loading" && <LoadingRows label="Loading chats…" />}
         {portal.sessionsState === "failed" && <p role="alert" className="px-2 py-1 text-muted-foreground text-xs">Could not load chats.</p>}
         {portal.sessionsState === "ready" && listed.length === 0 && (

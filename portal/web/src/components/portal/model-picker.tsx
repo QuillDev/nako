@@ -11,14 +11,14 @@ import { modelProviderKey, presetDetails, presetMatches, refreshModelPicks, togg
 import { favoriteId, type ModelFavorite } from "@/lib/model-favorites"
 
 export const modelChoice = d.object({
-  provider: d.string(), model: d.string(),
+  provider: d.string(), model: d.string(), presetId: d.string().optional(),
   cacheRates6h: d.array(d.object({ provider: d.string(), rate: d.number() })).optional(),
-  providers: d.array(d.object({ provider: d.string(), label: d.string(), models: d.array(d.string()) })),
+  providers: d.array(d.object({ provider: d.string(), label: d.string(), models: d.array(d.string()) })).optional(),
   effort: d.string().optional(), speed: d.string().optional(),
   efforts: d.array(d.string()).optional(), speeds: d.array(d.string()).optional(), overridden: d.boolean().optional(),
 })
 export type ModelChoice = Infer<typeof modelChoice>
-export type ModelSelection = { provider?: string; model?: string; effort?: string; speed?: string; reset?: true }
+export type ModelSelection = { presetId?: string; provider?: string; model?: string; effort?: string; speed?: string; reset?: true }
 type Pick = ModelSelection
 
 function ModelPlaceholder() {
@@ -53,8 +53,10 @@ export function PresetIcon({ icon }: { icon?: string }) {
   return icon ? <span aria-hidden="true" className="grid size-5 shrink-0 place-items-center overflow-hidden text-sm leading-none">{icon}</span> : null
 }
 
-export function ModelPicker({ value, onPick, label = "Model", disabled = false, session = false, canSavePreset = true, chips = false, named = session }: {
+export function ModelPicker({ value, onPick, label = "Model", disabled = false, session = false, canSavePreset = true, chips = false, named = session, resettable = session, unset = "automatic" }: {
   value: ModelChoice; onPick: (pick: Pick) => Promise<unknown>; label?: string; disabled?: boolean; session?: boolean; canSavePreset?: boolean; named?: boolean;
+  // Offers "use default", which sends `{ reset: true }`; `unset` names what is used with nothing picked.
+  resettable?: boolean; unset?: string;
   // Effort and speed as their own buttons beside the model; the composer hides the ones that don't fit.
   chips?: boolean;
 }) {
@@ -64,9 +66,9 @@ export function ModelPicker({ value, onPick, label = "Model", disabled = false, 
   const [error, setError] = useState("")
   const favorites = useModelFavorites()
   const search = useRef<HTMLInputElement>(null)
-  const catalog = new Map(value.providers.map(provider => [modelProviderKey(provider.provider), provider]))
+  const catalog = new Map((value.providers ?? []).map(provider => [modelProviderKey(provider.provider), provider]))
   const presets = useModelPresets()
-  const presetsOnly = named && presets.length > 0
+  const presetsOnly = named && (presets.length > 0 || !value.providers)
   const activePreset = presetsOnly ? presets.find(item => presetMatches(item, value)) : undefined
   const supportsTuning = value.efforts !== undefined || value.speeds !== undefined
   const preset = {
@@ -133,21 +135,21 @@ export function ModelPicker({ value, onPick, label = "Model", disabled = false, 
   return <><Popover.Root open={open} onOpenChange={show}>
     <Popover.Trigger asChild><Button aria-label={label} disabled={disabled} className="max-w-48 justify-between gap-2 font-normal" size="sm" variant={session ? "ghost" : "outline"}>
       {presetsOnly && <PresetIcon icon={activePreset?.icon} />}
-      <span className="truncate">{activePreset?.name || value.model || "automatic"}</span><ChevronDownIcon className="size-3 shrink-0 text-muted-foreground" />
+      <span className="truncate">{activePreset?.name || value.model || unset}</span><ChevronDownIcon className="size-3 shrink-0 text-muted-foreground" />
     </Button></Popover.Trigger>
     <DropdownContent align={session ? "start" : "end"} side={session ? "top" : "bottom"} className="w-80" aria-label={label}>
       <div className="flex items-center justify-between px-3 pt-3 text-xs text-muted-foreground"><span>{label}</span>
-        {session && <button disabled={saving || !value.overridden} className="disabled:opacity-40 hover:text-foreground" onClick={() => void save({ reset: true })}>use default</button>}
+        {resettable && <button disabled={saving || !value.overridden} className="disabled:opacity-40 hover:text-foreground" onClick={() => void save({ reset: true })}>use default</button>}
       </div>
       {presetsOnly ? <>
         <Command label="Model presets" loop>
           <CommandInput aria-label="Search presets" placeholder="Search presets…" />
           <DropdownList className="p-1">
-            <CommandEmpty>No preset matches.</CommandEmpty>
+            <CommandEmpty>{presets.length ? "No preset matches." : "No presets yet."}</CommandEmpty>
             {presets.map(item => {
-              const available = catalog.get(modelProviderKey(item.pick.provider))?.models.includes(item.pick.model)
+              const available = !value.providers || catalog.get(modelProviderKey(item.pick.provider))?.models.includes(item.pick.model)
               return <CommandItem key={item.id} value={`${item.name} ${item.id}`} keywords={[presetDetails(item)]}
-                disabled={saving || !available} className="min-h-11" onSelect={() => void save(item.pick)}>
+                disabled={saving || !available} className="min-h-11" onSelect={() => void save({ ...item.pick, presetId: item.id })}>
                 <PresetIcon icon={item.icon} />
                 <span className="min-w-0 flex-1"><span className="block truncate">{item.name}</span>
                   <span className="block truncate text-xs text-muted-foreground">{available ? presetDetails(item) : "Model unavailable"}</span></span>
@@ -165,7 +167,7 @@ export function ModelPicker({ value, onPick, label = "Model", disabled = false, 
           {shownFavorites.length > 0 && <CommandGroup heading="Favorites" className="mb-1 border-b pb-2">
             {shownFavorites.map(pick => renderRow(pick, [catalog.get(modelProviderKey(pick.provider))?.label, details(pick)].filter(Boolean).join(" · ")))}
           </CommandGroup>}
-          {value.providers.map(p => {
+          {(value.providers ?? []).map(p => {
             const shown = p.models.map(model => ({ provider: p.provider, model }))
               .filter(pick => !starred.has(favoriteId(pick)) && matches(pick.model, p.label))
             return shown.length ? <CommandGroup heading={p.label} key={p.provider}>{shown.map(pick => renderRow(pick))}</CommandGroup> : null
@@ -213,11 +215,11 @@ export function useComposerModel(session: string | undefined, running: boolean, 
     return () => { controller.abort(); clearInterval(timer); document.removeEventListener("visibilitychange", refresh) }
   }, [path, session, running])
 
-  const value = loaded && !session ? { ...loaded, ...selection, overridden: Object.keys(selection).length > 0 } : loaded
+  const value = loaded && !session ? { ...loaded, ...selection, presetId: Object.keys(selection).length ? selection.presetId : loaded.presetId, overridden: Object.keys(selection).length > 0 } : loaded
   const otherRoute = loaded && !session && selection.model !== undefined && (selection.model !== loaded.model || selection.provider !== loaded.provider)
   async function pick(body: ModelSelection) {
     if (!session) {
-      setSelection(body.reset ? {} : body.model !== undefined ? body : { ...selection, ...body })
+      setSelection(body.reset ? {} : body.model !== undefined ? body : { ...selection, ...body, presetId: undefined })
       return
     }
     let raw = await api<unknown>(path, { method: "POST", body })
@@ -231,17 +233,4 @@ export function useComposerModel(session: string | undefined, running: boolean, 
   }
   const picker = value ? <ModelPicker label="this chat" session chips disabled={running} canSavePreset={!otherRoute} value={value} onPick={pick} /> : value === null ? <ModelPlaceholder /> : null
   return { picker, value }
-}
-
-const formatRate = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 })
-
-export function ComposerCacheRate({ value }: { value: ModelChoice }) {
-  const provider = value.providers.find(item => item.provider === value.provider)?.label || value.provider
-  const sample = value.cacheRates6h?.find(item => item.provider === value.provider)
-  const detail = sample ? "Share of reported input tokens served from cache" :
-    value.cacheRates6h ? "No measured input tokens" : "Cache measurements unavailable"
-  return <div className="px-3 pt-1 text-right text-[11px] leading-4 text-muted-foreground tabular-nums"
-    title={`${detail} for ${provider} across this profile’s Portal chats in the past six hours.`}>
-    {provider} cache · 6h <span className="font-medium">{sample ? formatRate.format(sample.rate) : "—"}</span>
-  </div>
 }

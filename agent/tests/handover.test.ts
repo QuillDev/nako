@@ -3,6 +3,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
+import { Hub } from "../../portal/server/hub/hub.ts";
+import { GatewayLink, type GatewaySocket, localTokenOk } from "../../portal/server/hub/link.ts";
 import type { ServerWebSocket } from "bun";
 import { Database } from "bun:sqlite";
 
@@ -24,6 +26,8 @@ const sse = (events: unknown[]) => new Response(events.map((d) => `event: ${(d a
 const usage = { type: "message_start", message: { usage: { input_tokens: 10 } } };
 const end = (reason: string) => [{ type: "message_delta", delta: { stop_reason: reason }, usage: { output_tokens: 5 } }, { type: "message_stop" }];
 
+const delta = (text: string) => ({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
+
 type Block = { type: string; text?: string; content?: unknown };
 
 /** A fake Anthropic API: "gate X" runs a command that waits for X.release; once it has the result, it answers with it and every steer it saw. */
@@ -32,6 +36,16 @@ function fakeModel(root: string) {
   return Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     const body = await request.json() as { messages: { content: string | Block[] }[] };
     const blocks = body.messages.flatMap((m) => (typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content));
+    if (blocks.some(b => b.text?.includes("stream-fixture"))) {
+
+      return new Response(new ReadableStream({ async start(controller) {
+        controller.enqueue(await sse([usage, { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }, delta("before")]).text());
+        writeFileSync(join(root, "stream.started"), "");
+        await until(() => existsSync(join(root, "stream.release")));
+        controller.enqueue(await sse([delta(" and after"), { type: "content_block_stop", index: 0 }, ...end("end_turn")]).text());
+        controller.close();
+      } }), { headers: { "content-type": "text/event-stream" } });
+    }
     const steers = blocks.filter((b) => b.type === "text" && b.text?.includes("steer-")).map((b) => /steer-\w+/.exec(b.text!)![0]);
     const result = blocks.findLast((b) => b.type === "tool_result");
     if (result) {
@@ -94,7 +108,7 @@ function alive(pid: number): boolean {
   catch { return false; }
 }
 
-function setup() {
+function setup<P extends FakePortal | TestHub>(makePortal: () => P, routed = false) {
   const root = mkdtempSync(join(tmpdir(), "nako-handover-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const home = join(root, "home");
@@ -102,7 +116,7 @@ function setup() {
   mkdirSync(home);
   mkdirSync(portalDir);
   const model = fakeModel(root);
-  const portal = new FakePortal();
+  const portal = makePortal();
   cleanups.push(() => { model.stop(true); portal.server.stop(true); });
   writeFileSync(join(home, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
   writeFileSync(join(home, "config.yaml"), `model:\n  provider: anthropic\n  default: claude-sonnet-5-5\n  base_url: ${model.url.origin}\n`);
@@ -113,18 +127,22 @@ function setup() {
     const agent = join(root, "releases", version, "agent");
     mkdirSync(agent, { recursive: true });
     for (const dir of ["src", "bin"]) cpSync(join(source, dir), join(agent, dir), { recursive: true });
+    symlinkSync(resolvePath(source, "../portal"), join(agent, "..", "portal"), "dir");
     cpSync(join(source, "package.json"), join(agent, "package.json"));
     symlinkSync(join(source, "node_modules"), join(agent, "node_modules"), "dir");
     writeFileSync(join(root, "releases", version, "VERSION"), version);
     return agent;
   };
   // Outside a service manager, so a handover runs in place the way it does under the systemd unit.
-  const env: Record<string, string | undefined> = { ...process.env, NAKO_BUN_HOME: home, NAKO_DRAIN_TIMEOUT_S: "30" };
-  delete env.INVOCATION_ID;
-  delete env.NOTIFY_SOCKET;
+  const env: Record<string, string | undefined> = { HOME: root, PATH: process.env.PATH, NAKO_BUN_HOME: home, NAKO_DRAIN_TIMEOUT_S: "30" };
+  const listener = Promise.withResolvers<string>();
   const serve = (agent: string): ChildProcess => {
-    const child = spawn(process.execPath, [join(agent, "bin", "nako-bun.ts"), "serve", "--port", "0", "--portal-dir", portalDir, "--no-mcp"],
-      { env, stdio: "ignore" });
+    const child = spawn(process.execPath, [join(agent, "bin", "nako-bun.ts"), routed ? "router" : "serve", "--port", "0", "--portal-dir", portalDir, "--no-mcp"],
+      { env, stdio: routed ? ["ignore", "pipe", "ignore"] : "ignore" });
+    if (routed) child.stdout?.on("data", (data: Buffer) => {
+      const origin = /router: (http:\/\/127\.0\.0\.1:\d+)/.exec(data.toString())?.[1];
+      if (origin) listener.resolve(origin);
+    });
     cleanups.push(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
     return child;
   };
@@ -137,11 +155,17 @@ function setup() {
   });
   // The process launchers find: the one serving now.
   const newest = () => Number(/gateway-(\d+)\.sock/.exec(readFileSync(join(home, "gateway-control.json"), "utf8"))?.[1]);
-  return { root, home, portal, release, serve, handoff, newest };
+  // A handover starts the release that takes over itself, so the test has no child handle to kill.
+  cleanups.push(() => {
+    if (!existsSync(join(home, "gateway-control.json"))) return;
+    const pid = newest();
+    if (alive(pid)) process.kill(pid, "SIGKILL");
+  });
+  return { root, home, portal, release, serve, handoff, newest, listener: listener.promise };
 }
 
 test("a handover keeps a running turn on the old release, relays its steering there, and new chats run on the new one", async () => {
-  const { root, home, portal, release, serve, handoff, newest } = setup();
+  const { root, home, portal, release, serve, handoff, newest } = setup(() => new FakePortal());
   const first = serve(release("1.0"));
   await until(() => portal.hub.some((c) => c.call === "release_queued"));
   await portal.call("inbound", "chat-long", "gate long", [], "m1");
@@ -175,7 +199,7 @@ test("a handover keeps a running turn on the old release, relays its steering th
 }, 60_000);
 
 test("a release that fails after taking over gives ingress back to the one still serving", async () => {
-  const { portal, release, serve, handoff, newest } = setup();
+  const { portal, release, serve, handoff, newest } = setup(() => new FakePortal());
   const first = serve(release("1.0"));
   await until(() => portal.hub.some((c) => c.call === "release_queued"));
   const broken = release("bad");
@@ -191,3 +215,182 @@ test("a release that fails after taking over gives ingress back to the one still
   await until(() => portal.replies("chat-after").length > 0);
   expect(portal.replies("chat-after")[0]).toContain(`quick-done-on-${first.pid}`);
 }, 60_000);
+
+class TestHub {
+  readonly hub = new Hub(async () => null);
+  connections = 0;
+  readonly link = new GatewayLink(null, { onChange: up => {
+    this.hub.connected = up;
+    if (up) this.connections++;
+  } }).serve(this.hub);
+  readonly server = Bun.serve<GatewaySocket>({ hostname: "127.0.0.1", port: 0,
+    fetch: (req, server) => localTokenOk(req, "token") ? this.link.handle(req, server) : new Response(null, { status: 403 }),
+    websocket: this.link.websocket });
+}
+
+test("the portal keeps streaming and accepting messages through failed and successive cutovers", async () => {
+  const { root, portal, serve, release, handoff, newest, listener } = setup(() => new TestHub(), true);
+  const { hub, link } = portal;
+  hub.signOffOn = false;
+  serve(release("1.0"));
+  await until(() => link.builds.get("bun")?.version === "1.0" && existsSync(join(root, "home", "gateway-control.json")));
+  const origin = await listener;
+  const status = new URL("/api/status", origin);
+  expect((await fetch(status)).status).toBe(401);
+  const headers = { Authorization: "Bearer " + readFileSync(join(root, "home", "api-token"), "utf8").trim() };
+  const owner = newest();
+  const session = String(await link.call("new_thread", "long"));
+  const frames: Array<{ type?: string; payload?: { text?: string; id?: string } }> = [];
+  const client = { sendText: async (text: string) => { frames.push(JSON.parse(text)); } };
+  hub.join(client); hub.watch(client, session);
+  await hub.send(session, "gate long");
+  await until(() => existsSync(join(root, "long.started")));
+  const stream = String(await link.call("new_thread", "stream"));
+  await hub.send(stream, "stream-fixture");
+  await until(() => existsSync(join(root, "stream.started")));
+  const stop = String(await link.call("new_thread", "stop"));
+  await hub.send(stop, "gate abort");
+  await until(() => existsSync(join(root, "abort.started")));
+  const broken = release("bad");
+  const path = join(broken, "src", "gateway", "handover.ts");
+  await Bun.write(path, (await Bun.file(path).text()).replace('await this.#options.takeIngress(taken.discord);', 'throw new Error("bad release");'));
+  expect((await handoff(broken)).code).toBe(1);
+  expect(newest()).toBe(owner);
+  expect((await hub.openPage(session)).running).toBe(true);
+  for (const version of ["2.0", "3.0"]) {
+    let finished = false;
+    const isFinished = () => finished;
+    const agent = release(version);
+    // A call added after the router started still reaches the release serving it.
+    const portalLink = join(agent, "src", "transports", "portal-link.ts");
+    await Bun.write(portalLink, (await Bun.file(portalLink).text())
+      .replace('"gateway_message",\n] as const;', '"gateway_message", "added_later",\n] as const;')
+      .replace("      gateway_filters: ", `      added_later: () => "answered by ${version}",\n      gateway_filters: `));
+    const promotion = handoff(agent).finally(() => { finished = true; });
+    do {
+      const response = await fetch(status, { headers });
+      expect(response.status).toBe(200);
+      expect((await response.json()).transports.portal).toBe(true);
+      expect((await hub.openPage(session)).running).toBe(true);
+      await Bun.sleep(5);
+    } while (!isFinished());
+    expect((await promotion).code).toBe(0);
+    expect(link.builds.get("bun")?.version).toBe(version);
+    expect(await link.call("added_later")).toBe(`answered by ${version}`);
+    expect(portal.connections).toBe(1);
+  }
+  expect(await hub.send(session, "steer-kept")).toMatchObject({ status: "queued" });
+  await hub.send(stop, "/stop");
+  await until(() => !hub.running.has(stop));
+  expect(existsSync(join(root, "abort.release"))).toBe(false);
+  const fresh = String(await link.call("new_thread", "new"));
+  await hub.send(fresh, "hello");
+  await until(async () => JSON.stringify((await hub.openPage(fresh)).messages).includes(`quick-done-on-${newest()}`));
+  writeFileSync(join(root, "stream.release"), "");
+  writeFileSync(join(root, "long.release"), "");
+  await until(() => !hub.running.has(session) && !hub.running.has(stream));
+  const messages = (await hub.openPage(stream)).messages as Array<{ role: string; text: string }>;
+  expect(messages.filter(m => m.role === "assistant").map(m => m.text)).toEqual(["before and after"]);
+  const final = frames.findLast(f => f.type === "gateway.message")?.payload?.text;
+  expect(final).toContain(`long-done-on-${owner}`);
+  expect(final).toContain("steer-kept");
+  expect(frames.filter(f => f.type === "message.complete")).toHaveLength(1);
+  await until(() => !alive(owner));
+  const last = newest();
+  // The update button's RPC must also get its answer on the original connection.
+  await link.call("gateway_handoff");
+  expect(newest()).not.toBe(last);
+  expect(portal.connections).toBe(1);
+  expect((await hub.openPage(stream)).messages).toEqual(messages);
+}, 30_000);
+
+// The sandbox mounts an unmodified v0.3.12 checkout at /legacy; no download or host unit.
+test.skipIf(!process.env.NAKO_LEGACY_FIXTURE)("the 0.3.12 updater starts the router, rolls back a refusal and preserves a running chat", async () => {
+  const fixture = process.env.NAKO_LEGACY_FIXTURE!;
+  const { root, home, portal, release, newest } = setup(() => new TestHub());
+  const data = join(root, ".local/share/nako"), bin = join(root, "bin");
+  mkdirSync(data, { recursive: true }); mkdirSync(bin);
+  symlinkSync(join(root, "releases"), join(data, "releases"));
+  const old = release("0.3.12");
+  cpSync(join(fixture, "agent"), old, { recursive: true });
+  cpSync(join(fixture, "scripts"), join(old, "../scripts"), { recursive: true });
+  symlinkSync(join(old, ".."), join(data, "current"));
+  mkdirSync(join(root, ".nako")); symlinkSync(join(root, "portal"), join(root, ".nako/nako-portal"));
+  writeFileSync(join(root, "portal/server.json"), "{}");
+  const executable = (name: string, code: string) => writeFileSync(join(bin, name), "#!/bin/bash\nset -eu\n" + code, { mode: 0o700 });
+  executable("uv", "exit 1"); // Preflight dependency of the old installer only.
+  executable("curl", '[[ ${@: -2:1} = -o ]] && printf "version=%s\\n" "$(cat "$HOME/offer")" > "${@: -1}"');
+  // Run the real systemd-notify utility. A private receiver acknowledges its
+  // barrier; this tests the wire message, not systemd's cgroup admission policy.
+  const socket = join(root, "notify.sock");
+  const receiver = Bun.spawn(["python3", "-c", `
+import array, os, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+s.bind(sys.argv[1])
+while True:
+    msg, ancillary, _, _ = s.recvmsg(4096, 256)
+    if msg.startswith(b'MAINPID='):
+        with open(sys.argv[2], 'wb') as f: f.write(msg)
+    for level, kind, raw in ancillary:
+        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+            fds = array.array('i'); fds.frombytes(raw)
+            for fd in fds: os.close(fd)
+`, socket, join(root, "mainpid")], { stdout:"ignore", stderr:"inherit" });
+  cleanups.push(() => { receiver.kill(); });
+  await until(() => existsSync(socket));
+  executable("systemd-notify", '[[ ! -e "$HOME/refuse-mainpid" ]] || exit 1; exec /usr/bin/systemd-notify "$@"');
+  executable("systemctl", `case "$2" in
+    restart) [[ "$3" = nako-bun.service ]]; exec env NAKO_GATEWAY_LAUNCHER=1 bun "$HOME/.local/share/nako/current/agent/bin/nako-bun.ts" serve;;
+    show-environment|daemon-reload|enable|try-restart) exit 0;; *) exit 1;; esac`);
+  const env = { PATH: bin + ":" + process.env.PATH, HOME: root, NAKO_BUN_HOME: home, NOTIFY_SOCKET: socket, INVOCATION_ID: "fixture" };
+  const reserve = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const port = String(reserve.port); await reserve.stop(true);
+  const first = Bun.spawn([process.execPath, join(old, "bin/nako-bun.ts"), "serve", "--portal-dir", join(root, "portal"), "--port", port, "--no-mcp"], {env, stdout: "ignore", stderr: "inherit"});
+  cleanups.push(() => { first.kill(); });
+  await until(() => portal.link.builds.get("bun")?.version === "0.3.12");
+  const session = String(await portal.link.call("new_thread", "survivor"));
+  await portal.hub.send(session, "gate migration"); await until(() => existsSync(join(root, "migration.started")));
+  const offer = (version: string) => {
+    const agent = release(version);
+    cpSync(resolvePath(import.meta.dir, "../../scripts"), join(agent, "../scripts"), {recursive:true});
+    mkdirSync(join(agent, "../portal"), {recursive:true});
+    writeFileSync(join(root, "offer"), version);
+    return agent;
+  };
+  const update = () => Bun.spawn(["bash", join(data, "current/scripts/install.sh")], { env, stdout:"ignore", stderr:"inherit" }).exited;
+  const bad = offer("broken");
+  const path = join(bad, "src/gateway/router.ts");
+  await Bun.write(path, (await Bun.file(path).text()).replace('await slot.peer.call("restart_work");', 'throw new Error("candidate readiness refused");'));
+  expect(await update()).not.toBe(0);
+  expect(readFileSync(join(data, "current/VERSION"), "utf8").trim()).toBe("0.3.12");
+  expect(newest()).toBe(first.pid);
+  offer("refused"); writeFileSync(join(root, "refuse-mainpid"), "");
+  expect(await update()).not.toBe(0);
+  rmSync(join(root, "refuse-mainpid"));
+  expect(newest()).toBe(first.pid);
+  expect(readFileSync(join(data, "current/VERSION"), "utf8").trim()).toBe("0.3.12");
+  await until(async () => { try { return (await portal.hub.openPage(session)).running; } catch { return false; } });
+  offer("routed"); expect(await update()).toBe(0);
+  const main = readFileSync(join(root, "mainpid"), "utf8").trim();
+  expect(main).not.toBe(`MAINPID=${newest()}`);
+  const router = Number(main.split("=")[1]); expect(alive(router)).toBe(true);
+  cleanups.push(() => { if (alive(router)) process.kill(router, "SIGTERM"); });
+  expect(await portal.hub.send(session, "steer-kept")).toMatchObject({status:"queued"});
+  writeFileSync(join(root, "migration.release"), "");
+  await until(() => !portal.hub.running.has(session));
+  expect(JSON.stringify((await portal.hub.openPage(session)).messages)).toContain(`migration-done-on-${first.pid}`);
+  const connections = portal.connections, previous = newest();
+  offer("next"); expect(await update()).toBe(0);
+  expect(newest()).not.toBe(previous); expect(alive(router)).toBe(true);
+  expect(portal.connections).toBe(connections); expect(portal.link.builds.get("bun")?.version).toBe("next");
+  expect((await fetch(`http://127.0.0.1:${port}/api/health`)).status).toBe(200);
+  // On a subsequent service boot the unchanged `serve` entry starts a new
+  // router. There is no previous agent and no inherited handover socket.
+  const lastWorker = newest(); process.kill(router, "SIGTERM");
+  await until(() => !alive(lastWorker) && !alive(router));
+  const reboot = Bun.spawn([process.execPath, join(data, "current/agent/bin/nako-bun.ts"), "serve", "--portal-dir", join(root, "portal"), "--port", port, "--no-mcp"], { env, stdout:"ignore", stderr:"inherit" });
+  cleanups.push(async () => { reboot.kill(); await reboot.exited; });
+  await until(() => existsSync(join(home, "gateway-control.json")) && portal.link.builds.get("bun")?.version === "next");
+  expect(newest()).not.toBe(reboot.pid);
+  expect(JSON.stringify((await portal.hub.openPage(session)).messages)).toContain(`migration-done-on-${first.pid}`);
+}, 30_000);

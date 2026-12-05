@@ -12,7 +12,7 @@ const clean = (text: string) => text.replace(/\s*<signoff>[^<]*<\/signoff>\s*/gi
 
 export function startChat(db: Database, origin: URL, localToken: string, port: number, privatePort: number, androidCert?: string) {
   if (!localToken.trim()) throw new Error("Missing gateway token");
-  const login = loginApp(db, origin, androidCert);
+  const login = loginApp(db, origin.origin, androidCert);
   const turns = new Map<string, string>();
   const valid = db.query<{ ok: number }, [string, number]>("SELECT 1 AS ok FROM logins l JOIN credentials c ON c.id=l.credential_id WHERE token_hash=? AND expires_at>=?");
   const authorized = (digest: string) => !!valid.get(digest, Date.now() / 1000);
@@ -80,23 +80,23 @@ export function startChat(db: Database, origin: URL, localToken: string, port: n
     if (path !== "/api/sessions" && !match) return reply({ error: "not found" }, 404);
     if (req.method === "GET" && path === "/api/sessions") {
       const rows = await call("sessions") as Frame[];
-      return reply(rows.map(r => ({ ...r, chat: r.chat_id, title: r.title || r.preview || "untitled", status: live.has(String(r.id)) ? "working" : null, finished: false, notifications: r.chat_id === "inbox", reviews: r.chat_id === "reviews" })));
+      return reply(rows.map(r => ({ ...r, chat: r.chat_id, title: r.title || r.preview || "untitled", status: live.has(String(r.id)) ? "working" : null, finished: false, notifications: r.chat_id === "inbox" })));
     }
     const sid = match?.[1];
     const existing = sid ? await call("chat_of", sid) : null;
     if (sid && typeof existing !== "string") return reply({ error: "No such portal chat" }, 404);
     if (req.method === "GET" && sid && !match?.[2]) {
-      const t = await call("thread", sid) as { title: string; source: string; messages: Frame[] } | null;
+      const position = (key: string) => {
+        const value = url.searchParams.get(key);
+        if (value === null) return null;
+        if (!/^\d+$/.test(value)) throw new Error("bad transcript position");
+        return Math.min(Number.MAX_SAFE_INTEGER, Number(value));
+      };
+      const since = position("since");
+      const t = await call("thread_page", sid, since === null ? position("before") : null, since || null) as Frame | null;
       if (!t || t.source !== "portal") return reply({ error: "No such portal chat" }, 404);
-      const messages = t.messages.map(({ result: _result, ...row }) => row.role === "assistant" ? { ...row, text: clean(String(row.text ?? "")) } : row);
-      const count = messages.length;
-      const index = (key: string, fallback: number) => Math.min(count, Math.max(0, Number(url.searchParams.get(key) ?? fallback) || 0));
-      const end = url.searchParams.has("since") ? count : index("before", count);
-      let start = end;
-      if (url.searchParams.has("since")) start = index("since", 0);
-      else for (let spoken = 0; start && spoken < 30;) if (messages[--start]?.role !== "tool") spoken++;
       const progress = live.get(sid);
-      return reply({ session: sid, source: "portal", title: t.title, start, messages: messages.slice(start, end), running: !!progress, status: progress ? "working" : null, requests: [], gateway: true,
+      return reply({ session: sid, source: "portal", title: t.title, start: 0, cursor: t.cursor, next: t.next, refreshFrom: t.refreshFrom, messages: t.messages, running: !!progress, status: progress ? "working" : null, requests: [], gateway: true,
         ...(progress ? { live: { messages: [...progress.values()], tools: [] } } : {}) });
     }
     if (req.method !== "POST" || (sid && !match?.[2])) return reply({ error: "method not allowed" }, 405);
@@ -112,7 +112,7 @@ export function startChat(db: Database, origin: URL, localToken: string, port: n
   const site = Bun.serve<Viewer>({ hostname: "127.0.0.1", port, maxRequestBodySize: 1024 * 1024,
     async fetch(req, server) {
       const url = new URL(req.url);
-      if (url.pathname === "/api/login/options" || url.pathname === "/api/login/finish") return login.fetch(req);
+      if (url.pathname === "/api/login/options" || url.pathname === "/api/login/finish") return login(req);
       if ((req.method !== "GET" || url.pathname === "/ws") && req.headers.get("Origin") !== origin.origin) return reply({ error: "bad origin" }, 403);
       const token = req.headers.get("Cookie")?.split(/;\s*/).find(c => c.startsWith(`${cookie}=`))?.slice(cookie.length + 1);
       const digest = createHash("sha256").update(token ?? "").digest("hex");

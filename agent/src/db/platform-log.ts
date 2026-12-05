@@ -1,0 +1,107 @@
+/**
+ * Everything Nako sees and does on Slack and Discord, kept for later analysis: each incoming message
+ * and later edit or delete, what Nako decided about it and why, every message Nako posted, edited or
+ * deleted, and every reaction added or taken off. Rows are only ever added, so the log keeps the
+ * order things happened in.
+ */
+import { sql } from "kysely";
+import type { Database } from "./schemas.ts";
+import type { SessionStore } from "./sessions.ts";
+
+/**
+ * `message`, `edited` and `deleted` are other people's messages; `sent`, `edited` and `deleted` with
+ * the bot as the user are its own, whatever posted them (a reply, cron, send_message, a note).
+ */
+export type PlatformEventKind = "message" | "edited" | "deleted" | "decision" | "sent" | "reaction_added" | "reaction_removed";
+
+export type PlatformEvent = {
+  profile: string;
+  platform: string;
+  kind: PlatformEventKind;
+  channel: string;
+  /** The platform's id for the message this row is about: the incoming message, or the one Nako sent. */
+  messageId?: string | null;
+  threadId?: string | null;
+  userId?: string | null;
+  userName?: string | null;
+  text?: string | null;
+  /** A decision's outcome, or a reaction's emoji. */
+  detail?: string | null;
+  reason?: string | null;
+  /** The message a decision or reaction is about, or that a reply answered. */
+  targetId?: string | null;
+  sessionId?: string | null;
+  raw?: unknown;
+};
+
+export class PlatformLog {
+  readonly #store: SessionStore;
+
+  constructor(store: SessionStore) {
+    this.#store = store;
+  }
+
+  /** Adds one row; a failed write is logged and never fails the message it describes. */
+  async record(event: PlatformEvent): Promise<void> {
+    try {
+      await this.#store.db.insertInto("platform_events").values({
+        at: Date.now() / 1000, profile: event.profile, platform: event.platform, kind: event.kind, channel: event.channel,
+        message_id: event.messageId ?? null, thread_id: event.threadId ?? null, user_id: event.userId ?? null,
+        user_name: event.userName ?? null, text: event.text ?? null, detail: event.detail ?? null, reason: event.reason ?? null,
+        target_id: event.targetId ?? null, session_id: event.sessionId ?? null,
+        raw: event.raw === undefined ? null : JSON.stringify(event.raw),
+      }).execute();
+    } catch (error) {
+      console.error(`${event.platform}: saving a ${event.kind} to the platform log failed`, error);
+    }
+  }
+
+  /** Rows matching every filter given, newest first by when they happened; `before` pages back from a row id. */
+  async query(profile: string, filters: LogFilters = {}): Promise<LogRow[]> {
+    let q = this.#store.db.selectFrom("platform_events").selectAll().where("profile", "=", profile);
+    if (filters.platform) q = q.where("platform", "=", filters.platform);
+    if (filters.channel) q = q.where("channel", "=", filters.channel);
+    if (filters.thread) q = q.where((eb) => eb.or([eb("thread_id", "=", filters.thread!), eb("message_id", "=", filters.thread!)]));
+    if (filters.user) q = q.where("user_id", "=", filters.user);
+    if (filters.kinds?.length) q = q.where("kind", "in", filters.kinds);
+    if (filters.text) q = q.where(sql<boolean>`lower(text) like ${`%${filters.text.toLowerCase()}%`}`);
+    if (filters.since !== undefined) q = q.where("at", ">=", filters.since);
+    if (filters.until !== undefined) q = q.where("at", "<", filters.until);
+    if (filters.before !== undefined) {
+      // Backfilled rows arrive after newer live ones, so paging follows time, with the id breaking ties.
+      const mark = await this.#store.db.selectFrom("platform_events").select(["at", "id"]).where("id", "=", filters.before).executeTakeFirst();
+      if (mark) q = q.where((eb) => eb.or([eb("at", "<", mark.at), eb.and([eb("at", "=", mark.at), eb("id", "<", mark.id)])]));
+    }
+    const rows = await q.orderBy("at", "desc").orderBy("id", "desc").limit(filters.limit ?? 50).execute();
+    return rows.map(logRow);
+  }
+
+  /** One message with everything about it: the message, its edits and deletes, decisions, replies and reactions, oldest first. */
+  async message(profile: string, platform: string, channel: string, messageId: string): Promise<LogRow[]> {
+    const rows = await this.#store.db.selectFrom("platform_events").selectAll()
+      .where("profile", "=", profile).where("platform", "=", platform).where("channel", "=", channel)
+      .where((eb) => eb.or([eb("message_id", "=", messageId), eb("target_id", "=", messageId)]))
+      .orderBy("at", "asc").orderBy("id", "asc").limit(500).execute();
+    return rows.map(logRow);
+  }
+}
+
+/** A stored row without its raw event, with numbers as numbers whichever database it came from. */
+function logRow(row: Omit<Database["platform_events"], "id" | "backfilled"> & { id: unknown; backfilled: unknown }): LogRow {
+  return {
+    id: Number(row.id), at: Number(row.at), profile: row.profile, platform: row.platform, kind: row.kind, channel: row.channel,
+    message_id: row.message_id, thread_id: row.thread_id, user_id: row.user_id, user_name: row.user_name, text: row.text,
+    detail: row.detail, reason: row.reason, target_id: row.target_id, session_id: row.session_id, backfilled: Number(row.backfilled) === 1,
+  };
+}
+
+export type LogFilters = {
+  platform?: string; channel?: string; thread?: string; user?: string; kinds?: PlatformEventKind[]; text?: string;
+  since?: number; until?: number; before?: number; limit?: number;
+};
+
+export type LogRow = {
+  id: number; at: number; profile: string; platform: string; kind: string; channel: string; message_id: string | null;
+  thread_id: string | null; user_id: string | null; user_name: string | null; text: string | null; detail: string | null;
+  reason: string | null; target_id: string | null; session_id: string | null; backfilled: boolean;
+};

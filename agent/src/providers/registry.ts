@@ -5,7 +5,7 @@ import { AnthropicClient, type CredentialSource } from "./anthropic.ts";
 import type { AuthLoader, Credential } from "./auth.ts";
 import { AntigravityClient, GeminiClient, listAgyModels } from "./gemini.ts";
 import { type FetchLike, isRetryableProviderError } from "./http.ts";
-import { OPENROUTER_BASE_URL, OpenAIChatClient, OpenAIResponsesClient } from "./openai.ts";
+import { FIREWORKS_BASE_URL, OPENROUTER_BASE_URL, OpenAIChatClient, OpenAIResponsesClient } from "./openai.ts";
 import type { CompletionRequest, ProviderClient, StreamEvent } from "./types.ts";
 
 export type ModelInfo = { id: string; name: string; contextWindow: number };
@@ -16,6 +16,8 @@ export type ProviderDescriptor = {
   aliases: string[];
   models: ModelInfo[];
 };
+
+export const DEFAULT_CONTEXT_WINDOW = 200_000;
 
 const m = (id: string, name: string, contextWindow: number): ModelInfo => ({ id, name, contextWindow });
 
@@ -50,6 +52,7 @@ export const PROVIDERS: ProviderDescriptor[] = [
   { id: "openai-codex", label: "ChatGPT (Codex)", aliases: ["codex"], models: CODEX_MODELS },
   { id: "openai", label: "OpenAI API", aliases: [], models: CODEX_MODELS },
   { id: "openrouter", label: "OpenRouter", aliases: [], models: [] },
+  { id: "fireworks", label: "Fireworks Nexus", aliases: ["nexus", "fireworks-nexus"], models: [m("auto", "Nexus Auto", DEFAULT_CONTEXT_WINDOW)] },
   {
     id: "gemini",
     label: "Gemini API",
@@ -58,8 +61,6 @@ export const PROVIDERS: ProviderDescriptor[] = [
   },
   { id: "antigravity", label: "Antigravity (agy)", aliases: ["antigravity-oauth", "google-antigravity", "agy-oauth"], models: [] },
 ];
-
-export const DEFAULT_CONTEXT_WINDOW = 200_000;
 
 export function canonicalProviderId(id: string): string {
   const lower = id.trim().toLowerCase();
@@ -106,7 +107,7 @@ export class ProviderRegistry {
   readonly #auth: AuthLoader;
   readonly claude: ClaudeCliClient;
   #agy: { command: string; client: AntigravityClient } | undefined;
-  readonly #config: AppConfig;
+  #config: AppConfig;
   readonly #fetch: FetchLike | undefined;
   readonly #baseUrls: Partial<Record<string, string>>;
 
@@ -116,6 +117,11 @@ export class ProviderRegistry {
     this.#config = options.config ?? {};
     this.#fetch = options.fetch;
     this.#baseUrls = options.baseUrls ?? {};
+  }
+
+  /** Routes built after this follow the new `model:` and `fallback_model:`. */
+  useConfig(config: AppConfig): void {
+    this.#config = config;
   }
 
   status(): ProviderStatus[] {
@@ -187,6 +193,8 @@ export class ProviderRegistry {
           credentials: this.#credentials(id),
           headers: { "HTTP-Referer": "https://portal.nakode.moe", "X-Title": "Nako" },
         });
+      case "fireworks":
+        return new OpenAIChatClient({ id, ...shared, baseUrl: baseUrl ?? FIREWORKS_BASE_URL, credentials: this.#credentials(id) });
       case "gemini":
         return new GeminiClient({ id, ...shared, credentials: this.#credentials(id) });
       case "antigravity":
@@ -238,30 +246,43 @@ export class ProviderRegistry {
 
 export type RoutedEvent = { route: ModelRoute; event: StreamEvent };
 
+/** Waits before each retry of a route whose connection failed. */
+const CONNECTION_RETRY_MS = [1_000, 3_000];
+
 /**
- * Streams from the first route that answers. A retryable failure (429, 5xx, network) before any
- * event arrives moves to the next route; once output has started, errors propagate.
+ * Streams from the first route that answers. A connection failure before any event arrives is
+ * retried on the same route a few times; it and any other retryable failure (429, 5xx) then move
+ * to the next route. Once output has started, errors propagate.
  */
 export async function* streamWithFallback(
   routes: ModelRoute[],
   req: Omit<CompletionRequest, "model">,
   onFallback?: (from: ModelRoute, error: unknown) => void | Promise<void>,
+  presetInstructions?: string,
 ): AsyncGenerator<RoutedEvent> {
   if (routes.length === 0) throw new Error("No model routes configured");
   let lastError: unknown;
   for (const [i, route] of routes.entries()) {
-    let started = false;
-    try {
-      for await (const event of route.client.stream({ ...req, model: route.model })) {
-        started = true;
-        yield { route, event };
+    for (let attempt = 0; ; attempt++) {
+      let started = false;
+      try {
+        for await (const event of route.client.stream({ ...req, model: route.model, ...(i === 0 && presetInstructions ? { systemPrompt: [req.systemPrompt, presetInstructions].filter(Boolean).join("\n\n") } : {}) })) {
+          started = true;
+          yield { route, event };
+        }
+        return;
+      } catch (error) {
+        lastError = error;
+        if (started || req.signal?.aborted || !isRetryableProviderError(error)) throw error;
+        // A dropped connection usually clears in a moment, so the same route gets another try first.
+        if (error instanceof TypeError && attempt < CONNECTION_RETRY_MS.length) {
+          await Bun.sleep(CONNECTION_RETRY_MS[attempt]!);
+          continue;
+        }
+        if (i === routes.length - 1) throw error;
+        await onFallback?.(route, error);
+        break;
       }
-      return;
-    } catch (error) {
-      lastError = error;
-      const isLast = i === routes.length - 1;
-      if (started || isLast || req.signal?.aborted || !isRetryableProviderError(error)) throw error;
-      await onFallback?.(route, error);
     }
   }
   throw lastError;

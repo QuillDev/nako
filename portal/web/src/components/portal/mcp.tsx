@@ -1,4 +1,4 @@
-import { CheckIcon, ChevronRightIcon, ExternalLinkIcon, EyeIcon, EyeOffIcon, PlusIcon, SearchIcon, XIcon } from "lucide-react"
+import { ArrowLeftIcon, ArrowUpIcon, CheckIcon, ChevronRightIcon, ExternalLinkIcon, EyeIcon, EyeOffIcon, PlusIcon, SearchIcon, XIcon } from "lucide-react"
 import { useCallback, useEffect, useState } from "react"
 import { LoadingRows } from "./screen-loading"
 import { Skullet } from "@/components/ui/skeleton"
@@ -8,6 +8,7 @@ import { Switch } from "@/components/ui/switch"
 import {
   addMcp,
   cancelMcpSignIn,
+  finishMcpSignIn,
   installMcp,
   mcpCatalog,
   type McpCatalogEntry,
@@ -84,16 +85,28 @@ function Checkbox({ on }: { on: boolean }) {
   )
 }
 
-/** A browser sign-in: open the server's page, then wait here until it says yes. */
-function SignIn({ server, onDone, onError }: { server: McpServer; onDone: () => void; onError: (m: string) => void }) {
-  const [flow, setFlow] = useState<{ id: string; url: string } | null>(null)
+/** A browser sign-in: open the server's page, then wait until it says yes (or take the link pasted back). */
+function useSignIn(server: McpServer, onDone: () => void, onError: (m: string) => void) {
+  const [flow, setFlow] = useState<{ id: string; url: string; paste: boolean } | null>(null)
   const [busy, setBusy] = useState(false)
+  const [link, setLink] = useState("")
   const start = async () => {
     setBusy(true)
     try {
       const started = await startMcpSignIn(server.name)
       if (!started.authorization_url) throw new Error(started.error || "The server didn't give a sign-in page")
-      setFlow({ id: started.flow_id, url: started.authorization_url })
+      setLink("")
+      setFlow({ id: started.flow_id, url: started.authorization_url, paste: Boolean(started.paste) })
+    } catch (e) {
+      onError((e as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  const finish = async () => {
+    setBusy(true)
+    try {
+      await finishMcpSignIn(server.name, link)
     } catch (e) {
       onError((e as Error).message)
     } finally {
@@ -122,19 +135,54 @@ function SignIn({ server, onDone, onError }: { server: McpServer; onDone: () => 
     return () => window.clearInterval(timer)
   }, [flow, onDone, onError])
   useEffect(() => () => void (flow && cancelMcpSignIn(flow.id).catch(() => {})), [flow])
-  if (!flow)
-    return (
-      <Button disabled={busy} onClick={start} size="sm" variant="ghost">
-        {server.signed_in ? "Sign in again" : "Sign in"}
-      </Button>
-    )
+  const cancel = () => setFlow(null)
+  return { flow, busy, link, setLink, start, finish, cancel }
+}
+
+/** The sign-in step: its own screen over the server panel, back to the server when it's done or cancelled. */
+function SignInScreen({ server, signIn }: { server: McpServer; signIn: ReturnType<typeof useSignIn> }) {
+  const { flow, busy, link, setLink, finish, cancel } = signIn
+  if (!flow) return null
   return (
-    <Button asChild className="rounded-full" size="sm">
-      <a href={flow.url} rel="noreferrer" target="_blank">
-        Open sign-in page
-        <ExternalLinkIcon />
-      </a>
-    </Button>
+    <>
+      <DialogHeader className="flex-row items-center gap-2 text-left">
+        <Button aria-label="Back" className="rounded-full text-muted-foreground" onClick={cancel} size="icon-sm" variant="ghost">
+          <ArrowLeftIcon />
+        </Button>
+        <DialogTitle className="min-w-0 flex-1 truncate font-medium text-sm leading-8">
+          Sign in to <span className="font-mono">{server.name}</span>
+        </DialogTitle>
+        <CloseButton />
+      </DialogHeader>
+      <DialogDescription className="px-1 text-foreground">
+        {flow.paste ? "Sign in on its page, then paste the address the page ends on." : "Sign in on its page. This finishes by itself."}
+      </DialogDescription>
+      <Button asChild className="rounded-full" size="sm">
+        <a href={flow.url} rel="noreferrer" target="_blank">
+          Open sign-in page
+          <ExternalLinkIcon />
+        </a>
+      </Button>
+      {flow.paste ? (
+        <form
+          className="flex items-center gap-1 rounded-[22px] border border-primary/35 bg-background py-1.5 pr-1.5 pl-4 has-[input:focus-visible]:border-primary/60"
+          onSubmit={e => {
+            e.preventDefault()
+            if (link.trim() && !busy) void finish()
+          }}
+        >
+          <input aria-label="Sign-in link" autoCapitalize="off" autoComplete="off" className="h-9 min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground" onChange={e => setLink(e.target.value)} placeholder="Paste the link" spellCheck={false} value={link} />
+          <Button aria-label="Finish sign-in" className="rounded-full" disabled={!link.trim() || busy} size="icon-sm" type="submit">
+            <ArrowUpIcon />
+          </Button>
+        </form>
+      ) : (
+        <p className="flex items-center gap-2 px-1 text-muted-foreground text-xs">
+          <span className="size-2 rounded-full bg-primary/70" />
+          Waiting for you to sign in
+        </p>
+      )}
+    </>
   )
 }
 
@@ -185,6 +233,10 @@ function ServerPanel({ server, onClose, onError }: { server: McpServer; onClose:
     void reloadMcp()
     void run()
   }, [run])
+  const signIn = useSignIn(server, signedIn, onError)
+  const oauth = own && server.auth === "oauth"
+  const needsSignIn = oauth && (!server.signed_in || (test !== null && !test.ok))
+  if (signIn.flow) return <SignInScreen server={server} signIn={signIn} />
   return (
     <>
       <DialogHeader className="flex-row items-center gap-2 text-left">
@@ -194,13 +246,10 @@ function ServerPanel({ server, onClose, onError }: { server: McpServer; onClose:
         )}
         <CloseButton />
       </DialogHeader>
-      {(server.url || server.command) && (
-        <div className="truncate rounded-[22px] border bg-background px-4 py-2.5 font-mono text-muted-foreground text-xs" title={runs(server)}>
-          {runs(server)}
-        </div>
-      )}
       {server.plugin && <DialogDescription className="px-1">From the {server.plugin} plugin, so it's changed there.</DialogDescription>}
-      {server.installing ? (
+      {needsSignIn ? (
+        <p className="px-1 text-muted-foreground text-xs">Not signed in</p>
+      ) : server.installing ? (
         <p className="px-1 text-muted-foreground text-sm">Installing…</p>
       ) : !server.url && !server.command ? (
         <p className="px-1 text-destructive text-sm">{server.error || "The install failed"}</p>
@@ -215,7 +264,7 @@ function ServerPanel({ server, onClose, onError }: { server: McpServer; onClose:
         <p className="px-1 text-destructive text-xs">{test.error}</p>
       ) : null}
       {server.codex && <p className="px-1 text-muted-foreground text-xs">{server.codex}</p>}
-      {!server.installing && (server.url || server.command) && (
+      {!server.installing && !needsSignIn && (server.url || server.command) && (
         <div className="-mx-4 h-[min(12rem,34dvh)] overflow-y-auto px-4">
           <p className="px-1 pb-1 text-muted-foreground text-xs">Tools</p>
           {!test ? <LoadingRows label="Loading tools…" detail count={3} /> : test.ok && test.tools.length === 0 ? <p className="px-1 text-muted-foreground text-xs">No tools reported.</p> : test.tools.map(t => (
@@ -244,8 +293,12 @@ function ServerPanel({ server, onClose, onError }: { server: McpServer; onClose:
           </Button>
         )}
         <span className="flex-1" />
-        {own && server.auth === "oauth" && <SignIn key={server.name} onDone={signedIn} onError={onError} server={server} />}
-        {(server.url || server.command) && !server.installing && (
+        {oauth && (
+          <Button className="rounded-full" disabled={signIn.busy} onClick={() => void signIn.start()} size="sm" variant={needsSignIn ? "default" : "ghost"}>
+            {needsSignIn ? "Sign in" : "Sign in again"}
+          </Button>
+        )}
+        {(server.url || server.command) && !server.installing && !needsSignIn && (
           <Button className="rounded-full" disabled={checking} onClick={() => void run()} size="sm" variant="outline">
             Test
           </Button>

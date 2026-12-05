@@ -52,6 +52,9 @@ export const MessageRowSchema = z.object({
   reasoning_signature: z.string().nullable().optional(),
   prompt_images: z.string().nullable().optional(),
   display_kind: z.string().nullable().optional(),
+  /** Who sent a user-role row: user, thread, cron, process or agent; `sender_id` names which one. */
+  sender_type: z.string().nullable().optional(),
+  sender_id: z.string().nullable().optional(),
   compacted: z.coerce.number(),
   active: z.coerce.number(),
   observed: z.coerce.number().default(0),
@@ -122,6 +125,22 @@ export const TurnSpanRowSchema = z.object({
 
 export type TurnSpanRow = z.infer<typeof TurnSpanRowSchema>;
 
+export const ReplyVoteRowSchema = z.object({
+  platform: z.string(),
+  channel: z.string(),
+  message_id: z.string(),
+  voter: z.string(),
+  voter_name: z.string().nullable(),
+  profile: z.string(),
+  vote: z.coerce.number(),
+  session_id: z.string().nullable(),
+  row_id: z.coerce.number().nullable(),
+  text: z.string().nullable(),
+  voted_at: z.coerce.number(),
+});
+
+export type ReplyVoteRow = z.infer<typeof ReplyVoteRowSchema>;
+
 export interface Database {
   sessions: SessionRow;
   messages: Omit<MessageRow, "id"> & { id: Generated<number> };
@@ -130,4 +149,13 @@ export interface Database {
   kv: KvRow;
   turn_traces: Omit<TurnTraceRow, "id"> & { id: Generated<number> };
   turn_spans: TurnSpanRow;
+  reply_messages: { platform: string; channel: string; message_id: string; session_id: string; row_id: number | null };
+  reply_votes: ReplyVoteRow;
+  platform_events: {
+    id: Generated<number>; at: number; profile: string; platform: string; kind: string; channel: string;
+    message_id: string | null; thread_id: string | null; user_id: string | null; user_name: string | null; text: string | null;
+    detail: string | null; reason: string | null; target_id: string | null; session_id: string | null; raw: string | null;
+    /** 1 when the row was rebuilt from platform history rather than logged as it happened. */
+    backfilled: Generated<number>;
+  };
 }

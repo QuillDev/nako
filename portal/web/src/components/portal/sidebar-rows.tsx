@@ -79,8 +79,7 @@ export const ChatRow = memo(function ChatRow({
             hover.current = setTimeout(() => prefetch(row.id), HOVER_MS);
           }}
           onPointerLeave={() => clearTimeout(hover.current)}
-          // Another machine's chats can't be grouped.
-          draggable={Boolean(drag && !row.machine)}
+          draggable={Boolean(drag)}
           onDragStart={(e) => {
             if (!drag) return;
             e.dataTransfer.setData(CHAT_DRAG, row.id);
@@ -95,14 +94,11 @@ export const ChatRow = memo(function ChatRow({
           type="button"
         >
           <span className="min-w-0 flex-1 truncate">{row.title}</span>
-          {row.machine && (
-            <span className="max-w-[40%] shrink-0 truncate text-xs text-muted-foreground">{row.machine}</span>
-          )}
           <StatusDot row={row} selected={selected} />
         </button>
       </ContextMenuTrigger>
       <ContextMenuContent>
-        {sessionActions(actions, row.id, Boolean(row.pinned), !row.machine, row.group).map((a) => (
+        {sessionActions(actions, row.id, Boolean(row.pinned), row.group).map((a) => (
           <ContextMenuItem key={a.label} onSelect={a.run}>
             <a.icon className="size-4 text-muted-foreground" />
             {a.label}

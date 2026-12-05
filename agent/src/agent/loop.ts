@@ -4,32 +4,37 @@ import { isContextOverflow, PromptByteLimitError } from "../providers/http.ts";
 import { type Failure, failureOf, failureOfText } from "../tools/failure.ts";
 import { callDetail, exitCodeOf } from "../tools/call-detail.ts";
 import { waitingOn } from "../tools/waiting.ts";
-import type { SessionStore } from "../db/sessions.ts";
+import { isContentResult } from "../tools/registry.ts";
+import { headTail } from "../tools/shared.ts";
+import type { MessageSender, SessionStore } from "../db/sessions.ts";
+import type { MessageRow } from "../db/schemas.ts";
+import { z } from "zod";
 import { contextWindowFor, type ModelRoute, streamWithFallback } from "../providers/registry.ts";
 import type { AgentToolHost, ChatMessage, StreamEvent, ToolCall, ToolContext, ToolSchemaSpec, UsageStats } from "../providers/types.ts";
-import { compactIfNeeded, hydrateUserImages, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
+import { COMPACTION_THRESHOLD, COMPACTION_TOKEN_CAP, compactIfNeeded, generousTokens, hydrateUserImages, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
 import { annotate, endedSpan, setRound, span, startSpan } from "../trace.ts";
+import { deliveryCheck, postedTo, readTaskOrigin } from "./task-origin.ts";
 
 export interface ToolExecutor {
   execute(call: ToolCall, ctx: ToolContext): Promise<unknown>;
 }
 
-export type QueuedSteer = { id?: string; content: string; promptImages: string | null; timestamp: number };
+export type QueuedSteer = { id?: string; content: string; promptImages: string | null; timestamp: number; sender?: MessageSender };
 
 /** User messages typed while a turn runs; drained between tool rounds. */
 export class SteeringQueue {
   #items: QueuedSteer[] = [];
-  #receiver?: (text: string, promptImages: string | null, id?: string, timestamp?: number) => void;
+  #receiver?: (text: string, promptImages: string | null, id?: string, timestamp?: number, sender?: MessageSender) => void;
 
-  forward(receiver: (text: string, promptImages: string | null, id?: string, timestamp?: number) => void): void {
+  forward(receiver: (text: string, promptImages: string | null, id?: string, timestamp?: number, sender?: MessageSender) => void): void {
     this.#receiver = receiver;
-    for (const item of this.drain()) receiver(item.content, item.promptImages, item.id, item.timestamp);
+    for (const item of this.drain()) receiver(item.content, item.promptImages, item.id, item.timestamp, item.sender);
   }
 
-  push(text: string, promptImages: string | null = null, id?: string, timestamp = Date.now() / 1000): void {
+  push(text: string, promptImages: string | null = null, id?: string, timestamp = Date.now() / 1000, sender?: MessageSender): void {
     if (!text.trim()) return;
-    if (this.#receiver) this.#receiver(text, promptImages, id, timestamp);
-    else this.#items.push({ id, content: text, promptImages, timestamp });
+    if (this.#receiver) this.#receiver(text, promptImages, id, timestamp, sender);
+    else this.#items.push({ id, content: text, promptImages, timestamp, sender });
   }
 
   drain(): QueuedSteer[] {
@@ -45,7 +50,46 @@ export class SteeringQueue {
 
 export type ToolOutcome = { content: string; isError: boolean; durationMs: number; failure?: Failure; exitCode?: number };
 
-export type TurnStatus = "completed" | "interrupted" | "paused" | "max-turns" | "repeated-errors" | "error";
+export type TurnStatus = "completed" | "interrupted" | "paused" | "max-turns" | "repeated-errors" | "error" | "handoff";
+
+/** The tool Nako calls to hand off on her own, e.g. when the work turns to a new task. */
+export const HANDOFF_TOOL = "thread_handoff";
+/** The first row of a handed-off thread: Nako's note, drawn where the two threads meet. */
+export const HANDOFF_KIND = "handoff";
+const MeasuredSchema = z.object({ tokens: z.number(), through: z.number() });
+
+/** Room kept for the model's reply on top of the prompt when deciding whether a chat is full. */
+const REPLY_RESERVE = 16_000;
+/** Past this share of the window, the handoff note is written with long tool results cut, so it still fits. */
+const NOTE_TRIM_RATIO = 0.9;
+/** The prompt size the provider last reported for a chat, and the last row that request held. */
+const MEASURED_KEY = (sessionId: string) => `context_measured:${sessionId}`;
+
+/** Handoff rows the chat doesn't draw: the note request, and copies of messages already shown above. */
+export const HANDOFF_HIDDEN = "handoff_hidden";
+/** The end-of-turn question to a thread that owes its requester a message; private like other notices. */
+export const DELIVERY_CHECK_KIND = "delivery_check";
+
+function parseResult(content: string): unknown {
+  try {
+    return JSON.parse(content);
+  } catch {
+    return null;
+  }
+}
+
+/** What the next thread starts from: Nako's note, then the user's messages she hadn't answered yet. */
+export type Handoff = { note: string; pending: { content: string; promptImages: string | null; sender: MessageSender }[] };
+
+const HANDOFF_COMMAND = /^\/handoff(?:\s|$)/;
+
+const HANDOFF_PROMPT = (reason: string) => `[This thread is being handed off to a fresh one: ${reason}. Don't call any tools. Write the handoff note the next thread will start from, as plain text addressed to yourself:
+- the task in progress right now and what the user wants from it
+- what is done, what is left, and the very next step
+- decisions, constraints and preferences the user stated in this thread
+- exact paths, branches, PRs, ids, commands and numbers you'll need
+- anything you promised the user
+Keep it dense; leave out anything you can look up again. The new thread can read this one in full with history_query, so name what to look up rather than pasting long output. The user's messages since your last reply are copied after your note and answered in the next thread: don't answer or repeat them here. Write only the note: no greeting, no sign-off.]`;
 
 /** The abort reason when Nako is restarting, so a stopped tool says why. */
 export class RestartInterrupt extends Error {
@@ -62,6 +106,7 @@ export type TurnResult = {
   usage: UsageStats;
   route?: { provider: string; model: string };
   error?: string;
+  handoff?: Handoff;
 };
 
 export type TurnCallbacks = {
@@ -72,6 +117,8 @@ export type TurnCallbacks = {
   onSteer?: (text: string, id?: string, rowId?: number) => void;
   onFallback?: (from: ModelRoute, error: unknown) => void;
   onCompaction?: (summary: string) => void;
+  /** The handoff note started: the chat shows that a new thread is on its way. */
+  onHandoffStart?: () => void;
   onTurnComplete?: (result: TurnResult) => void;
 };
 
@@ -80,6 +127,7 @@ export type RunTurnOptions = {
   sessionId: string;
   routes: ModelRoute[];
   systemPrompt: string;
+  presetInstructions?: string;
   /** Appended to the session before the first round; omit to continue from stored history. */
   userMessage?: string;
   tools?: ToolSchemaSpec[];
@@ -98,6 +146,13 @@ export type RunTurnOptions = {
   reasoningEffort?: string;
   serviceTier?: string;
   compaction?: false | { contextWindow?: number; thresholdRatio?: number; keepRatio?: number };
+  /**
+   * Hand off to a new thread at the compaction line instead of compacting. \`now\` hands off on the
+   * first round for that reason; \`noteRoutes\` writes the note on another model (the one a switch left).
+   */
+  handoff?: false | { now?: string; noteRoutes?: ModelRoute[] };
+  /** Before ending, check the turn told the request's chat what it owes (see task-origin.ts). */
+  checkDelivery?: boolean;
   callbacks?: TurnCallbacks;
 };
 
@@ -105,14 +160,30 @@ function isAbort(error: unknown, signal?: AbortSignal): boolean {
   return Boolean(signal?.aborted) || (error instanceof DOMException && error.name === "AbortError");
 }
 
+/** Text results past this size are cut to head and tail before they are saved and replayed every turn. */
+const MAX_TOOL_RESULT_CHARS = 100_000;
+
+/** Image data nested anywhere but a top-level content result would be replayed as text. */
+function withoutImageData(key: string, value: unknown): unknown {
+  return key === "base64" && typeof value === "string" && value.length > 1_000 ? "[image data omitted]" : value;
+}
+
+export function capToolResult(text: string): string {
+  return headTail(text, MAX_TOOL_RESULT_CHARS).text;
+}
+
 function stringifyResult(value: unknown): string {
-  if (typeof value === "string") return value;
   if (value === undefined) return "";
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
+  if (isContentResult(value)) {
+    return JSON.stringify({ content: value.content.map((p) => (p.type === "text" ? { ...p, text: capToolResult(p.text) } : p)) });
   }
+  let text: string;
+  try {
+    text = typeof value === "string" ? value : JSON.stringify(value, withoutImageData);
+  } catch {
+    text = String(value);
+  }
+  return capToolResult(text);
 }
 
 function messageChars(m: ChatMessage): number {
@@ -219,11 +290,27 @@ class TurnRunner {
   /** The round being streamed, kept so an abort can persist what arrived. */
   #partial: RoundOutput | null = null;
   #providerRanTool = false;
+  /** Prompt size the model reported for the last round, when that round was a single model call. */
+  #measuredTokens = 0;
+  /** The last stored row the request being streamed holds. */
+  #sentThrough = 0;
   readonly #toolPreambles = new Map<string, string>();
+  /** Why a handoff was asked for (by /handoff, a model switch or the handoff tool). */
+  #handoffReason: string | undefined;
+  #handoffTried = false;
+  /** True while the handoff note is written; it isn't streamed to the chat as a reply. */
+  #writingNote = false;
+  #handoff: Handoff | undefined;
+  /** Targets this turn posted to without an error. */
+  readonly #posted: Array<{ name: string; args: unknown; result: unknown }> = [];
+  #deliveryChecked = false;
+  /** The reply the turn gave before the delivery check; the check's own exchange stays private. */
+  #replyBeforeCheck: string | undefined;
 
   constructor(opts: RunTurnOptions) {
     this.#opts = opts;
     this.#callbacks = opts.callbacks ?? {};
+    if (opts.handoff) this.#handoffReason = opts.handoff.now;
   }
 
   async run(): Promise<TurnResult> {
@@ -242,13 +329,8 @@ class TurnRunner {
   /** One provider call plus its tools. Returns a final status, or null to keep going. */
   async #round(): Promise<TurnStatus | null> {
     const signal = this.#opts.signal;
-    if (this.#opts.shouldPause?.()) {
-      await this.#injectSteering();
-      return "paused";
-    }
-    if (signal?.aborted) return "interrupted";
-    await this.#compact();
-    if (signal?.aborted) return "interrupted";
+    const before = await this.#beforeRound();
+    if (before) return before;
     this.#rounds++;
     let output: RoundOutput;
     try {
@@ -273,13 +355,104 @@ class TurnRunner {
 
     if (output.calls.length === 0) {
       if (signal?.aborted) return "interrupted";
-      return (await this.#injectSteering()) ? null : "completed";
+      if (await this.#injectSteering()) return null;
+      return (await this.#checkDelivery()) ? null : "completed";
     }
     const outcomes = await this.#runTools(output.calls);
     if (signal?.aborted) return "interrupted";
+    this.#noteHandoffAsk(output.calls, outcomes);
     if (this.#repeatedErrors(output.calls, outcomes)) return "repeated-errors";
     await this.#injectSteering();
     return null;
+  }
+
+  /** Pause, stop, hand off or compact before the next provider call; null to go ahead. */
+  async #beforeRound(): Promise<TurnStatus | null> {
+    const signal = this.#opts.signal;
+    if (this.#opts.shouldPause?.()) {
+      await this.#injectSteering();
+      return "paused";
+    }
+    if (signal?.aborted) return "interrupted";
+    if (await this.#handOffIfNeeded()) return "handoff";
+    if (signal?.aborted) return "interrupted";
+    await this.#compact();
+    return signal?.aborted ? "interrupted" : null;
+  }
+
+  /** Nako called the handoff tool: the next round writes the note instead of answering. */
+  #noteHandoffAsk(calls: ToolCall[], outcomes: ToolOutcome[]): void {
+    const asked = calls.findIndex((c, i) => c.name === HANDOFF_TOOL && !outcomes[i]!.isError);
+    if (asked < 0 || !this.#opts.handoff) return;
+    const goal = String(calls[asked]!.arguments.goal ?? "").trim();
+    this.#handoffReason = `you chose to move the work to a fresh thread${goal ? `; next: ${goal}` : ""}`;
+  }
+
+  /**
+   * Past the handoff line (or when asked), Nako writes a note for a fresh thread while this one still
+   * has room. False when it isn't time or the note failed; compaction then stays the fallback.
+   */
+  async #handOffIfNeeded(): Promise<boolean> {
+    const { handoff, routes, store, sessionId } = this.#opts;
+    if (!handoff || !routes[0] || this.#handoffTried) return false;
+    const rows = await store.getMessages(sessionId, { activeOnly: true });
+    const { conversation } = splitHistory(rows);
+    let reason = this.#handoffReason;
+    const compaction = this.#opts.compaction || {};
+    const modelWindow = compaction.contextWindow ?? Math.min(...routes.map(route => contextWindowFor(route.model)));
+    const tokens = await this.#nextRequestTokens(rows);
+    if (reason === undefined) {
+      // The same line compaction uses. Handing off a chat that is one huge message frees nothing.
+      const line = Math.min(modelWindow * (compaction.thresholdRatio ?? COMPACTION_THRESHOLD), COMPACTION_TOKEN_CAP);
+      annotate({ handoffEstimate: tokens, handoffLine: Math.round(line) });
+      if (conversation.length < 4 || tokens <= line) return false;
+      reason = "its context is getting full";
+    }
+    this.#handoffTried = true;
+    const lastReply = conversation.findLastIndex(row => row.role === "assistant");
+    const pending = conversation.slice(lastReply + 1)
+      .filter(row => row.role === "user" && row.content?.trim() && !HANDOFF_COMMAND.test(row.content.trim()));
+    const instruction = HANDOFF_PROMPT(reason);
+    let output: RoundOutput;
+    this.#writingNote = true;
+    this.#callbacks.onHandoffStart?.();
+    try {
+      // A chat already near its limit writes the note from a copy with long tool results cut, so the note itself fits.
+      const trim = tokens > modelWindow * NOTE_TRIM_RATIO;
+      output = await span("write handoff note", () => this.#stream([{ role: "user", content: instruction }], handoff.noteRoutes, trim));
+    } catch {
+      return false;
+    } finally {
+      this.#writingNote = false;
+    }
+    // Portal replies end with a sign-off line; a note isn't a reply.
+    const note = output.text.replace(/<signoff>[\s\S]*?<\/signoff>/g, "").trim();
+    if (!note) return false;
+    // Kept for the record but not drawn: the next thread shows the note where the two meet.
+    await store.appendMessage({ sessionId, role: "user", content: instruction, sender: { type: "agent", id: null }, displayKind: HANDOFF_HIDDEN });
+    await store.appendMessage({ sessionId, role: "assistant", content: note, finishReason: "handoff", displayKind: HANDOFF_HIDDEN });
+    this.#lastText = note;
+    this.#handoff = {
+      note,
+      pending: pending.map(row => ({ content: row.content!, promptImages: row.prompt_images ?? null, sender: { type: (row.sender_type ?? "user") as MessageSender["type"], id: row.sender_id ?? null } })),
+    };
+    return true;
+  }
+
+  /**
+   * What the next request will cost, erring high: the larger of a generous count of everything it
+   * sends and the size the provider last reported for this chat plus a generous count of what was
+   * added since. Both include room for the reply.
+   */
+  async #nextRequestTokens(rows: MessageRow[]): Promise<number> {
+    const { summaries, conversation } = splitHistory(rows);
+    const all = [...summaryMessages(summaries), ...conversation.map(rowToMessage)];
+    const counted = generousTokens(all, this.#opts.systemPrompt, this.#opts.tools ?? []);
+    const saved = MeasuredSchema.safeParse(JSON.parse(await this.#opts.store.getKv(MEASURED_KEY(this.#opts.sessionId)) || "null"));
+    const since = saved.success ? generousTokens(conversation.filter(row => row.id > saved.data.through).map(rowToMessage)) : 0;
+    const measured = saved.success ? saved.data.tokens + since : 0;
+    const reply = Math.min(this.#opts.maxTokens ?? REPLY_RESERVE, 64_000);
+    return Math.max(counted, measured, this.#measuredTokens) + reply;
   }
 
   /** True only when history was reduced. Never retry the same rejected request unchanged. */
@@ -296,12 +469,15 @@ class TurnRunner {
         systemPrompt: this.#opts.systemPrompt,
         contextWindow: byteLimit === undefined ? modelWindow : Math.min(modelWindow, Math.floor(byteLimit / 4)),
         force,
+        measuredTokens: this.#measuredTokens,
         thresholdRatio: settings.thresholdRatio,
         // On a byte-limit rejection, keep the latest user input intact and summarize prior work.
         keepRatio: byteLimit === undefined ? settings.keepRatio : 0,
         signal: this.#opts.signal,
       }));
       if (result.compacted) {
+        this.#measuredTokens = 0;
+        await this.#opts.store.deleteKv(MEASURED_KEY(this.#opts.sessionId));
         endedSpan("compacted", 0, { tokensBefore: result.tokensBefore, forced: force });
         this.#callbacks.onCompaction?.(result.summary ?? "");
       }
@@ -312,9 +488,13 @@ class TurnRunner {
     }
   }
 
-  async #history(): Promise<{ system: string; messages: ChatMessage[] }> {
+  async #history(trim = false): Promise<{ system: string; messages: ChatMessage[] }> {
     const rows = await this.#opts.store.getMessages(this.#opts.sessionId, { activeOnly: true });
     const { summaries, conversation } = splitHistory(rows);
+    this.#sentThrough = rows.at(-1)?.id ?? 0;
+    if (trim) {
+      for (const row of conversation) if (row.role === "tool" && row.content) row.content = headTail(row.content, 4_000).text;
+    }
     // A pre-upgrade pending upload has only its saved path. Snapshot it once when first sent.
     const latest = conversation.findLast(row => row.role === "user");
     if (latest && latest.prompt_images == null && latest.content?.includes("[Image attached at:")) {
@@ -336,16 +516,14 @@ class TurnRunner {
     }
   }
 
-  async #stream(): Promise<RoundOutput> {
-    const { system, messages } = await span("load history", () => this.#history());
-    const out: RoundOutput = { text: "", reasoning: "", signature: "", finishReason: "stop", calls: [] };
-    this.#partial = out;
-    this.#providerRanTool = false;
-    const request = {
+  /** The next provider request: stored history, plus any messages this round adds without saving. */
+  async #request(extra: ChatMessage[], trim = false) {
+    const { system, messages } = await span("load history", () => this.#history(trim));
+    return {
       sessionId: this.#opts.sessionId,
       source: this.#opts.toolContext.platform,
       systemPrompt: system,
-      messages,
+      messages: [...messages, ...extra],
       tools: this.#opts.tools,
       agentHost: this.#opts.agentHost,
       maxTokens: this.#opts.maxTokens,
@@ -353,6 +531,14 @@ class TurnRunner {
       serviceTier: this.#opts.serviceTier,
       signal: this.#opts.signal,
     };
+  }
+
+  async #stream(extra: ChatMessage[] = [], routes = this.#opts.routes, trim = false): Promise<RoundOutput> {
+    const request = await this.#request(extra, trim);
+    const { messages, systemPrompt: system } = request;
+    const out: RoundOutput = { text: "", reasoning: "", signature: "", finishReason: "stop", calls: [] };
+    this.#partial = out;
+    this.#providerRanTool = false;
     const onFallback = async (route: ModelRoute, error: unknown) => {
       await this.#opts.store.appendMessage({
         sessionId: this.#opts.sessionId, role: "system", active: false, finishReason: "provider_fallback",
@@ -368,7 +554,7 @@ class TurnRunner {
     const usageBefore = { ...this.#usage };
     let error = "";
     try {
-      for await (const { route, event } of streamWithFallback(this.#opts.routes, request, onFallback)) {
+      for await (const { route, event } of streamWithFallback(routes, request, onFallback, this.#opts.presetInstructions)) {
         this.#lastRoute = route;
         if (parts.saw(event)) continue;
         if (event.type === "text-delta" || event.type === "reasoning-delta" || event.type === "tool-call" || event.type === "provider-tool-start") firstToken();
@@ -380,30 +566,40 @@ class TurnRunner {
     } finally {
       firstToken();
       parts.end();
-      const route = this.#lastRoute;
-      round({
-        ...(route ? { provider: route.provider, model: route.model } : {}),
-        inputTokens: this.#usage.inputTokens - usageBefore.inputTokens,
-        outputTokens: this.#usage.outputTokens - usageBefore.outputTokens,
-        cacheReadTokens: (this.#usage.cacheReadTokens ?? 0) - (usageBefore.cacheReadTokens ?? 0),
-        cacheWriteTokens: (this.#usage.cacheWriteTokens ?? 0) - (usageBefore.cacheWriteTokens ?? 0),
-        textChars: out.text.length, reasoningChars: out.reasoning.length, calls: out.calls.length, finishReason: out.finishReason,
-        ...(error ? { error } : {}),
-      });
+      round(this.#roundAttrs(usageBefore, out, error));
     }
     if (!out.calls.length && !out.text.trim()) throw new Error("The model returned no answer or tool call");
     return out;
+  }
+
+  /** What a trace keeps about one model round. */
+  #roundAttrs(usageBefore: UsageStats, out: RoundOutput, error: string) {
+    const route = this.#lastRoute;
+    return {
+      ...(route ? { provider: route.provider, model: route.model } : {}),
+      inputTokens: this.#usage.inputTokens - usageBefore.inputTokens,
+      outputTokens: this.#usage.outputTokens - usageBefore.outputTokens,
+      cacheReadTokens: (this.#usage.cacheReadTokens ?? 0) - (usageBefore.cacheReadTokens ?? 0),
+      cacheWriteTokens: (this.#usage.cacheWriteTokens ?? 0) - (usageBefore.cacheWriteTokens ?? 0),
+      textChars: out.text.length, reasoningChars: out.reasoning.length, calls: out.calls.length, finishReason: out.finishReason,
+      ...(error ? { error } : {}),
+    };
+  }
+
+  /** Streams text to the chat, except while the handoff note is written. */
+  #shown(callback: ((text: string) => void) | undefined, text: string): void {
+    if (!this.#writingNote) callback?.(text);
   }
 
   async #onEvent(route: ModelRoute, event: Exclude<StreamEvent, TimingEvent>, out: RoundOutput): Promise<void> {
     switch (event.type) {
       case "text-delta":
         out.text += event.text;
-        this.#callbacks.onTextDelta?.(event.text);
+        this.#shown(this.#callbacks.onTextDelta, event.text);
         break;
       case "reasoning-delta":
         out.reasoning += event.text;
-        this.#callbacks.onReasoningDelta?.(event.text);
+        this.#shown(this.#callbacks.onReasoningDelta, event.text);
         break;
       case "reasoning-signature":
         out.signature = event.signature;
@@ -423,7 +619,7 @@ class TurnRunner {
         const { sessionId, store } = this.#opts;
         await store.appendMessage({ sessionId, role: "assistant", content: this.#toolPreambles.get(event.call.id) ?? "", toolCalls: JSON.stringify([event.call]), finishReason: "tool_calls" });
         await store.appendMessage({ sessionId, role: "tool", toolCallId: event.call.id, toolName: event.call.name,
-          content: event.content, finishReason: event.isError ? "tool_error" : null });
+          content: capToolResult(event.content), finishReason: event.isError ? "tool_error" : null });
         this.#toolPreambles.delete(event.call.id);
         this.#callbacks.onToolEnd?.(event.call, event);
         if (!this.#toolPreambles.size && this.#opts.shouldPause?.()) throw new ProviderTurnPaused();
@@ -432,6 +628,12 @@ class TurnRunner {
       }
       case "usage":
         addUsage(this.#usage, event.usage);
+        // A provider that ran its own tools reports several calls added together, which says nothing about one prompt.
+        this.#measuredTokens = this.#providerRanTool ? 0 : event.usage.inputTokens;
+        // Kept per chat, so the next turn's first check starts from what the provider counted.
+        if (this.#measuredTokens > 0 && !this.#writingNote) {
+          await this.#opts.store.setKv(MEASURED_KEY(this.#opts.sessionId), JSON.stringify({ tokens: this.#measuredTokens, through: this.#sentThrough }));
+        }
         await this.#opts.store.recordUsage({ sessionId: this.#opts.sessionId, model: route.model, provider: route.provider, ...event.usage });
         break;
       default:
@@ -469,6 +671,7 @@ class TurnRunner {
         const outcome = await runTool(this.#opts.executor, call, ctx, this.#opts.signal);
         end({ resultChars: outcome.content.length, isError: outcome.isError, ...(outcome.exitCode === undefined ? {} : { exitCode: outcome.exitCode }), ...failureAttrs(outcome.failure) });
         this.#callbacks.onToolEnd?.(call, outcome);
+        if (!outcome.isError) this.#posted.push({ name: call.name, args: call.arguments, result: parseResult(outcome.content) });
         return outcome;
       }),
     );
@@ -503,6 +706,20 @@ class TurnRunner {
     return true;
   }
 
+  /**
+   * A thread working for a request elsewhere (a Slack thread) that ends a turn without posting there
+   * is asked once, in a row the Portal doesn't draw, whether the requester is owed a message now.
+   */
+  async #checkDelivery(): Promise<boolean> {
+    if (!this.#opts.checkDelivery || this.#deliveryChecked || this.#writingNote) return false;
+    const origin = await readTaskOrigin(this.#opts.store, this.#opts.sessionId);
+    if (!origin || this.#posted.some(p => postedTo(p.name, p.args, p.result, origin.replyTo))) return false;
+    this.#deliveryChecked = true;
+    this.#replyBeforeCheck = this.#lastText;
+    await this.#opts.store.appendMessage({ sessionId: this.#opts.sessionId, role: "user", content: deliveryCheck(origin), sender: { type: "agent", id: null }, displayKind: DELIVERY_CHECK_KIND });
+    return true;
+  }
+
   async #injectSteering(): Promise<boolean> {
     const queued = this.#opts.steering?.drain() ?? [];
     for (const message of queued) {
@@ -513,6 +730,7 @@ class TurnRunner {
         promptImages: message.promptImages,
         timestamp: message.timestamp,
         displayKind: "steer",
+        sender: message.sender,
       });
       this.#callbacks.onSteer?.(message.content, message.id, row.id);
     }
@@ -520,7 +738,7 @@ class TurnRunner {
   }
 
   #finish(status: TurnStatus): TurnResult {
-    const result: TurnResult = { status, text: this.#lastText, rounds: this.#rounds, usage: this.#usage };
+    const result: TurnResult = { status, text: this.#replyBeforeCheck ?? this.#lastText, rounds: this.#rounds, usage: this.#usage };
     annotate({
       status, rounds: this.#rounds, inputTokens: this.#usage.inputTokens, outputTokens: this.#usage.outputTokens,
       cacheReadTokens: this.#usage.cacheReadTokens ?? 0, cacheWriteTokens: this.#usage.cacheWriteTokens ?? 0,
@@ -528,6 +746,7 @@ class TurnRunner {
     });
     if (this.#lastRoute) result.route = { provider: this.#lastRoute.provider, model: this.#lastRoute.model };
     if (this.#error) result.error = this.#error;
+    if (status === "handoff") result.handoff = this.#handoff;
     this.#callbacks.onTurnComplete?.(result);
     return result;
   }

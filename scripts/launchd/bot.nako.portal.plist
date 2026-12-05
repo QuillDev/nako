@@ -7,7 +7,7 @@
   <array>
     <string>/bin/bash</string>
     <string>-c</string>
-    <string>exec "$HOME/.local/share/nako/current/portal/.venv/bin/python" "$HOME/.local/share/nako/current/portal/dashboard/serve.py" "$HOME/.nako/nako-portal/server.json"</string>
+    <string>exec /bin/bash "$HOME/.local/share/nako/current/scripts/portal.sh" "$HOME/.nako/nako-portal/server.json"</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>

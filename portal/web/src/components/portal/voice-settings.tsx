@@ -1,25 +1,16 @@
-import { PlusIcon, Trash2Icon } from "lucide-react"
+import { AudioLinesIcon, GaugeIcon } from "lucide-react"
 import { useEffect, useState } from "react"
-import { Button } from "@/components/ui/button"
-import { Skullet } from "@/components/ui/skeleton"
 import { SearchableDropdown } from "@/components/ui/searchable-dropdown"
 import { Switch } from "@/components/ui/switch"
-import { putVoiceProvider, removeVoiceProvider, setActiveVoice, setVoiceSpeed, useVoice, type VoiceOption, voiceOptions, type VoiceProvider, type VoiceSettings } from "@/lib/voice"
+import { putVoiceProvider, setActiveVoice, setVoiceSpeed, useVoice, type VoiceOption, voiceOptions, type VoiceProvider } from "@/lib/voice"
 import { Row } from "./settings"
-
-const SAMPLE: VoiceSettings = {
-  active: "sample",
-  providers: [{ id: "sample", kind: "elevenlabs", secret: "ELEVENLABS_API_KEY", model: "eleven_v3_conversational", voice: "voice", voice_name: "Voice", has_key: true }],
-  kinds: [{ kind: "elevenlabs", label: "ElevenLabs", secret: "ELEVENLABS_API_KEY", model: "eleven_v3_conversational" }],
-  speed: 1,
-}
 
 const SPEEDS = ["1", "1.25", "1.5", "2", "2.5", "3"].map(value => ({ value, label: `${value}×` }))
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
-// One provider: on or off, then its model and voice, read from the provider with the stored key.
-function ProviderRows({ provider, label, active, onError }: { provider: VoiceProvider; label: string; active: boolean; onError: (m: string) => void }) {
+// The voice model, with its voice and speed beside it the way effort and speed sit beside a chat model.
+function VoiceModel({ provider, speed, onError }: { provider: VoiceProvider; speed: number; onError: (m: string) => void }) {
   const [options, setOptions] = useState<{ models: VoiceOption[]; voices: VoiceOption[] } | null>(null)
   useEffect(() => {
     if (!provider.has_key) return
@@ -38,65 +29,41 @@ function ProviderRows({ provider, label, active, onError }: { provider: VoicePro
   const voices = options?.voices ?? (provider.voice ? [{ value: provider.voice, label: provider.voice_name || provider.voice }] : [])
   const models = options?.models ?? [{ value: provider.model, label: provider.model }]
   return (
-    <div className="flex flex-col gap-2 border-t pt-2 first:border-t-0 first:pt-0">
-      <Row label={label}>
-        <div className="flex items-center gap-1">
-          <Switch checked={active} label={`Read aloud with ${label}`} onCheckedChange={on => run(() => setActiveVoice(on ? provider.id : null))} />
-          <Button aria-label={`Remove ${label}`} className="rounded-full text-muted-foreground" size="icon-sm" variant="ghost"
-            onClick={() => run(() => removeVoiceProvider(provider.id))}>
-            <Trash2Icon />
-          </Button>
-        </div>
-      </Row>
-      {provider.has_key === false ? (
-        <Row label="API key"><span className="text-muted-foreground text-xs">Add {provider.secret} in Secrets</span></Row>
-      ) : (
-        <>
-          <Row label="Voice">
-            <SearchableDropdown className="h-9 w-48" label="Voice" options={voices} placeholder="Choose a voice" value={provider.voice}
-              onPick={voice => run(() => putVoiceProvider({ id: provider.id, kind: provider.kind, voice, voice_name: voices.find(v => v.value === voice)?.label ?? voice }))} />
-          </Row>
-          <Row label="Model">
-            <SearchableDropdown className="h-9 w-48" label="Model" options={models} value={provider.model}
-              onPick={model => run(() => putVoiceProvider({ id: provider.id, kind: provider.kind, model }))} />
-          </Row>
-        </>
-      )}
+    <div className="flex min-w-0 flex-wrap items-center justify-end gap-1">
+      <SearchableDropdown className="h-8 max-w-40 text-xs" label="Voice model" options={models} value={provider.model}
+        onPick={model => run(() => putVoiceProvider({ id: provider.id, kind: provider.kind, model }))} />
+      <SearchableDropdown compact className="max-w-36 gap-1.5 px-2 text-xs text-muted-foreground" label="Voice" options={voices} placeholder="Choose a voice" value={provider.voice}
+        icon={<AudioLinesIcon className="size-3.5 shrink-0" />}
+        onPick={voice => run(() => putVoiceProvider({ id: provider.id, kind: provider.kind, voice, voice_name: voices.find(v => v.value === voice)?.label ?? voice }))} />
+      <SearchableDropdown compact className="gap-1.5 px-2 text-xs text-muted-foreground" label="Speed" options={SPEEDS} value={String(speed)}
+        icon={<GaugeIcon className="size-3.5 shrink-0" />}
+        onPick={next => run(() => setVoiceSpeed(Number(next)))} />
     </div>
   )
 }
 
-// The voices replies can be read in. One provider reads at a time; the reply button shows only then.
-export function VoiceSettings({ onError }: { onError: (message: string) => void }) {
+// Reading replies aloud for the profile shown: on or off, then the voice model and its settings.
+export function VoiceRows({ onError }: { onError: (message: string) => void }) {
   const state = useVoice()
-  if (state === false) return null
+  if (!state) return null
+  const kind = state.kinds[0]
+  if (!kind) return null
+  const provider = state.providers.find(p => p.kind === kind.kind)
+  const ready = Boolean(provider?.has_key ?? kind.has_key)
+  const on = Boolean(provider && state.active === provider.id)
+  const toggle = (next: boolean) => void (async () => {
+    if (!next) return setActiveVoice(null)
+    if (!provider) return putVoiceProvider({ kind: kind.kind })
+    return setActiveVoice(provider.id)
+  })().catch(e => onError(message(e)))
   return (
-    <Skullet data={state} id="settings-voice" label="Loading voice settings…" sample={SAMPLE}>
-      {data => {
-        const unused = data.kinds.filter(k => !data.providers.some(p => p.kind === k.kind))
-        return (
-          <div className="flex flex-col gap-3">
-            {data.providers.map(p => (
-              <ProviderRows active={data.active === p.id} key={p.id} label={data.kinds.find(k => k.kind === p.kind)?.label ?? p.kind} onError={onError} provider={p} />
-            ))}
-            {data.providers.length > 0 && (
-              <Row label="Speed">
-                <SearchableDropdown className="h-9 w-48" label="Speed" options={SPEEDS} value={String(data.speed)}
-                  onPick={speed => void setVoiceSpeed(Number(speed)).catch(e => onError(message(e)))} />
-              </Row>
-            )}
-            {unused.length > 0 && (
-              <div className="flex flex-wrap gap-2">
-                {unused.map(k => (
-                  <Button key={k.kind} onClick={() => void putVoiceProvider({ kind: k.kind }).catch(e => onError(message(e)))} size="sm" variant="outline">
-                    <PlusIcon />Add {k.label}
-                  </Button>
-                ))}
-              </div>
-            )}
-          </div>
-        )
-      }}
-    </Skullet>
+    <>
+      <Row label="Read replies aloud">
+        {ready
+          ? <Switch checked={on} label="Read replies aloud" onCheckedChange={toggle} />
+          : <a className="text-muted-foreground text-xs underline underline-offset-3" href="#/settings/providers">Add {kind.label} in Providers</a>}
+      </Row>
+      {ready && on && provider && <Row label="Voice model"><VoiceModel onError={onError} provider={provider} speed={state.speed} /></Row>}
+    </>
   )
 }

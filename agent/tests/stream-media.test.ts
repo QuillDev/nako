@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { openDatabase } from "../src/db/database.ts";
 import type { SessionRow } from "../src/db/schemas.ts";
 import { NakoRuntime } from "../src/runtime.ts";
@@ -38,8 +38,10 @@ describe("a finished chat reply with a MEDIA line", () => {
         const u = String(url);
         if (u.includes("upload-target")) return new Response("ok");
         const method = u.split("/").pop()!;
-        const body = typeof init?.body === "string" ? (JSON.parse(init.body) as { text?: string }) : {};
-        calls.push({ method, ...(body.text !== undefined ? { text: body.text } : {}) });
+        if (method === "files.info") return Response.json({ ok: true, file: { shares: { public: { C1: [{ ts: "2.2" }] } } } });
+        const body = typeof init?.body === "string" ? (JSON.parse(init.body) as { text?: string; initial_comment?: string }) : {};
+        const text = body.text ?? body.initial_comment;
+        calls.push({ method, ...(text !== undefined ? { text } : {}) });
         if (method === "files.getUploadURLExternal") {
           return Response.json({ ok: true, upload_url: "https://files.slack.test/upload-target", file_id: "F1" });
         }
@@ -53,10 +55,52 @@ describe("a finished chat reply with a MEDIA line", () => {
       await sink.finished?.({} as SessionRow, { text: `here it is\nMEDIA:${img}`, outcome: "success" });
       await settle();
       expect(calls).toEqual([
-        { method: "chat.postMessage", text: "here it is" },
         { method: "files.getUploadURLExternal" },
-        { method: "files.completeUploadExternal" },
+        { method: "files.completeUploadExternal", text: "here it is" },
       ]);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("Slack posts text and several files as one message", async () => {
+    const { img, runtime } = await setup();
+    try {
+      // A fake Slack that keeps what each channel shows: one entry per message, with its text and files.
+      const shown: Array<{ text: string; files: string[] }> = [];
+      const pending = new Map<string, string>();
+      const slack = new SlackTransport(runtime, {
+        botToken: "xoxb",
+        appToken: "xapp",
+        fetch: (async (url: string | URL | Request, init?: RequestInit) => {
+          const u = String(url);
+          if (u.includes("upload-target")) return new Response("ok", { status: 200 });
+          const method = u.split("/").pop()!;
+          if (method === "files.getUploadURLExternal") {
+            // Like Slack, read only form fields here: a JSON body is missing filename and length.
+            if (!(init?.body instanceof URLSearchParams)) return new Response(JSON.stringify({ ok: false, error: "invalid_arguments" }), { status: 200 });
+            const id = `F${pending.size + 1}`;
+            pending.set(id, init.body.get("filename")!);
+            return new Response(JSON.stringify({ ok: true, upload_url: `https://files.slack.test/upload-target/${id}`, file_id: id }), { status: 200 });
+          }
+          if (method === "files.info") return new Response(JSON.stringify({ ok: true, file: { shares: { public: { C1: [{ ts: "2.2" }] } } } }), { status: 200 });
+          const body = JSON.parse(String(init?.body)) as { text?: string; initial_comment?: string; files?: Array<{ id: string }> };
+          if (method === "chat.postMessage") shown.push({ text: body.text ?? "", files: [] });
+          if (method === "files.completeUploadExternal") shown.push({ text: body.initial_comment ?? "", files: body.files!.map((f) => pending.get(f.id)!) });
+          return new Response(JSON.stringify({ ok: true, ts: "1.1" }), { status: 200 });
+        }) as unknown as typeof fetch,
+      });
+      const second = join(dirname(img), "table.png");
+      writeFileSync(second, PNG_1X1);
+      expect(await slack.post("C1", `report\nMEDIA:${img}\nMEDIA:${second}`)).toEqual(["2.2"]);
+      expect(shown).toEqual([{ text: "report", files: ["shot.png", "table.png"] }]);
+
+      // Text too long for one message posts first, then the files together in one more.
+      shown.length = 0;
+      const long = "word ".repeat(1000).trim();
+      await slack.post("C1", `${long}\nMEDIA:${img}\nMEDIA:${second}`);
+      expect(shown.at(-1)).toEqual({ text: "", files: ["shot.png", "table.png"] });
+      expect(shown.slice(0, -1).map((m) => m.text).join(" ").replace(/\s+/g, " ")).toBe(long);
     } finally {
       await runtime.close();
     }

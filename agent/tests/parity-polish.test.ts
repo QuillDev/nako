@@ -13,12 +13,10 @@ import { createCronTools } from "../src/tools/cron.ts";
 import { createExecuteCodeTools } from "../src/tools/execute_code.ts";
 import { createGroupTools } from "../src/tools/groups.ts";
 import { createMessagingTools } from "../src/tools/messaging.ts";
-import { createPrTools } from "../src/tools/prs.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 import { createTerminalTools, TerminalManager } from "../src/tools/terminal.ts";
 import { DiscordTransport, extractMediaLines } from "../src/transports/discord.ts";
 import { PortalLink } from "../src/transports/portal-link.ts";
-import { SlackTransport } from "../src/transports/slack.ts";
 
 const tempDirs: string[] = [];
 function makeTempDir(prefix: string): string {
@@ -54,6 +52,7 @@ describe("cron parity", () => {
       {
         action: "create",
         name: "ping-origin",
+        preset: "Daily coding",
         prompt: "say hi",
         schedule: "every 10m",
         deliver: "origin",
@@ -255,6 +254,34 @@ describe("messaging, groups, media uploads, effort, MCP config, migrator", () =>
     ]);
   });
 
+  test("spawn_thread starts a working portal thread and follows up on one", async () => {
+    const reqs: Array<{ method: string; path: string; body: unknown }> = [];
+    const tools = createGroupTools({
+      portalDir: "/unused",
+      call: async (method, path, body) => {
+        reqs.push({ method, path, body });
+        return path === "/sessions" ? { session: "sess-new" } : { ok: true };
+      },
+    });
+    const spawn = tools.find((t) => t.name === "spawn_thread")!;
+    const ctx = { sessionId: "sess-lead", profileName: "default", profileHome: "/tmp", cwd: "/tmp", platform: "portal" };
+    expect(await spawn.execute({ brief: "fix the bug end to end", preset: "Coding", title: "bug" }, ctx)).toEqual({ session_id: "sess-new" });
+    expect(await spawn.execute({ brief: "also check ci", to: "sess-new" }, ctx)).toEqual({ session_id: "sess-new" });
+    await spawn.execute({ brief: "look at this", preset: "Coding", title: "review api#1" }, ctx);
+    await spawn.execute({ brief: "look at this", preset: "Coding" }, { ...ctx, platform: "slack" });
+    expect(reqs).toEqual([
+      { method: "POST", path: "/sessions", body: { text: "fix the bug end to end", preset: "Coding", profile: "default", title: "bug", cwd: undefined, yolo: true, archived: false, from: "sess-lead" } },
+      { method: "POST", path: "/sessions/sess-new/messages", body: { text: "also check ci", from: "sess-lead" } },
+      { method: "POST", path: "/sessions", body: { text: "look at this", preset: "Coding", profile: "default", title: "review api#1", cwd: undefined, yolo: true, archived: true, from: "sess-lead" } },
+      { method: "POST", path: "/sessions", body: { text: "look at this", preset: "Coding", profile: "default", title: undefined, cwd: undefined, yolo: true, archived: true, from: "sess-lead" } },
+    ]);
+
+    const registry = new ToolRegistry();
+    for (const t of tools) registry.register(t);
+    const found = (await registry.call("tool_search", { queries: ["spin up thread"] }, ctx)) as { results: Array<{ tools: Array<{ name: string }> }> };
+    expect(found.results[0]!.tools[0]!.name).toBe("spawn_thread");
+  });
+
   test("Discord and Slack extract MEDIA:/path and upload files", async () => {
     const dir = makeTempDir("media-upload-");
     const imgPath = join(dir, "chart.png");
@@ -277,26 +304,6 @@ describe("messaging, groups, media uploads, effort, MCP config, migrator", () =>
       await discord.send("ch1", `check\nMEDIA:${imgPath}`);
       expect(discordReqs).toEqual([{ url: "https://discord.com/api/v10/channels/ch1/messages", isForm: true }]);
 
-      const slackMethods: string[] = [];
-      const slack = new SlackTransport(runtime, {
-        botToken: "xoxb",
-        appToken: "xapp",
-        fetch: (async (url: string | URL | Request) => {
-          const u = String(url);
-          if (u.includes("upload-target")) {
-            slackMethods.push("upload-put");
-            return new Response("ok", { status: 200 });
-          }
-          const method = u.split("/").pop()!;
-          slackMethods.push(method);
-          if (method === "files.getUploadURLExternal") {
-            return new Response(JSON.stringify({ ok: true, upload_url: "https://files.slack.test/upload-target", file_id: "F1" }), { status: 200 });
-          }
-          return new Response(JSON.stringify({ ok: true, ts: "1.1" }), { status: 200 });
-        }) as unknown as typeof fetch,
-      });
-      await slack.post("C1", `report\nMEDIA:${imgPath}`);
-      expect(slackMethods).toEqual(["chat.postMessage", "files.getUploadURLExternal", "upload-put", "files.completeUploadExternal"]);
     } finally {
       await runtime.close();
     }
@@ -388,27 +395,8 @@ describe("messaging, groups, media uploads, effort, MCP config, migrator", () =>
   });
 });
 
-describe("portal PR tools and schema parity", () => {
-  test("PR tools hit Portal loopback API, PortalLink sends home param, and SQLite schema satisfies Portal group_overview/prs queries", async () => {
-    const reqs: Array<{ method: string; path: string; body: unknown }> = [];
-    const prTools = createPrTools({
-      portalDir: "/unused",
-      call: async (method, path, body) => {
-        reqs.push({ method, path, body });
-        return { ok: true };
-      },
-    });
-    const byName = new Map(prTools.map((t) => [t.name, t]));
-    const ctx = { sessionId: "sess-pr", profileName: "default", profileHome: "/tmp", cwd: "/tmp" };
-    await byName.get("pr_attach")!.execute({ pr: "QuillDev/nako-bun#5", title: "parity" }, ctx);
-    await byName.get("pr_list")!.execute({}, ctx);
-    await byName.get("pr_detach")!.execute({ pr: "https://github.com/QuillDev/nako-bun/pull/5" }, ctx);
-    expect(reqs).toEqual([
-      { method: "POST", path: "/sessions/sess-pr/prs", body: { pr: "QuillDev/nako-bun#5", title: "parity" } },
-      { method: "GET", path: "/sessions/sess-pr/prs", body: undefined },
-      { method: "DELETE", path: "/sessions/sess-pr/prs/QuillDev/nako-bun/5", body: undefined },
-    ]);
-
+describe("portal schema parity", () => {
+  test("PortalLink sends home param, and SQLite schema satisfies Portal group_overview/prs queries", async () => {
     const dir = makeTempDir("portal-schema-");
     const dbPath = join(dir, "state.db");
     const db = await openDatabase(dbPath);

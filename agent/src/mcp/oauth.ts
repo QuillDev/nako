@@ -85,6 +85,11 @@ export class McpTokenStore {
     return readJson<AuthorizationServerMetadata>(this.metaPath);
   }
 
+  saveMetadata(metadata: AuthorizationServerMetadata): void {
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    writeJson(this.metaPath, metadata);
+  }
+
   hasTokens(): boolean {
     return this.tokens()?.access_token !== undefined;
   }

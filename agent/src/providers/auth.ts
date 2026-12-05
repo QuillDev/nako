@@ -168,6 +168,8 @@ export class AuthLoader {
         return this.#peekCodex();
       case "openrouter":
         return this.#envKey(["OPENROUTER_API_KEY"]);
+      case "fireworks":
+        return this.#envKey(["FIREWORKS_API_KEY"]);
       case "gemini":
         return this.#envKey(["GEMINI_API_KEY", "GOOGLE_API_KEY"]);
       case "antigravity": {

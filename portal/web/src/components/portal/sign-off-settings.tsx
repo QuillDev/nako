@@ -37,7 +37,7 @@ export function SignOffSettings({ onError }: { onError: (message: string) => voi
           <Row label="Sign-off line">
             <Switch checked={data.on} label="Sign-off line" onCheckedChange={on => void save({ on }).catch(e => onError(e instanceof Error ? e.message : String(e)))} />
           </Row>
-          {data.on && data.providers.length > 0 && (
+          {data.on && (data.providers?.length ?? 0) > 0 && (
             <Row label="Sign-off model">
               <div className="flex min-w-0 justify-end"><ModelPicker label="Sign-off model" onPick={body => save(body)} value={data} /></div>
             </Row>

@@ -1,5 +1,5 @@
-import { AlertCircleIcon, CheckIcon, ClockIcon, CopyIcon, CornerDownLeftIcon, FileIcon, ForwardIcon, ImageOffIcon, LoaderCircleIcon, LoaderIcon, PauseIcon, Volume2Icon, XIcon } from "lucide-react"
-import { createContext, memo, type MouseEvent, type ReactNode, useContext, useEffect, useMemo, useRef, useState } from "react"
+import { AlertCircleIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, ClockIcon, CopyIcon, CornerDownLeftIcon, FileIcon, ForwardIcon, ImageOffIcon, LoaderCircleIcon, LoaderIcon, PauseIcon, ThumbsDownIcon, ThumbsUpIcon, Volume2Icon, XIcon } from "lucide-react"
+import { createContext, memo, type MouseEvent, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react"
 import { useStickToBottomContext } from "use-stick-to-bottom"
 import { ChainOfThought, ChainOfThoughtContent, ChainOfThoughtHeader, ChainOfThoughtStep } from "@/components/ai-elements/chain-of-thought"
 import { Message, MessageContent, MessageResponse } from "@/components/ai-elements/message"
@@ -8,15 +8,17 @@ import { Shimmer } from "@/components/ai-elements/shimmer"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
-import { downloadUrl, fileUrl } from "@/lib/api"
+import { api, downloadUrl, fileUrl } from "@/lib/api"
 import { SharedSecret } from "./secrets"
-import { markdownComponents } from "./markdown-link"
+import { GroupMention, markdownComponents, ReplyPrs } from "./markdown-link"
 import { copyReplyText, isHtml, isImage, splitReply, splitUserTurn } from "@/lib/media"
 import { type ReplyPart, splitSecrets } from "@/lib/secrets"
 import { speak, type SpokenWord, useVoice, voiceReady, wordRanges } from "@/lib/voice"
-import { CHAT_HREF, linkSessionRefs, useChatTitle } from "@/lib/session-refs"
+import { CHAT_HREF, linkSessionRefs, MENTION, shortId, useChatTitle } from "@/lib/session-refs"
+import { PrChip } from "./pr-chip"
+import { collectPrs, PR_URL, prOf, rememberPr, type PrRepos } from "@/lib/pr-refs"
 import { dayLabel, dayOf, fullTime, timeOf } from "@/lib/times"
-import type { HistoryMessage, Live, MessageDelivery, Sender } from "@/lib/types"
+import type { HistoryMessage, Live, MessageDelivery, PullLink, Sender } from "@/lib/types"
 
 import { HtmlThumb, HtmlViewer } from "./html-viewer"
 import { ImageViewer } from "./image-viewer"
@@ -26,35 +28,19 @@ const LINK_SAFETY = { enabled: false }
 type Step = { key: string; name: string; context: string; state: "done" | "running" | "failed"; summary?: string }
 
 type Block =
-  | { kind: "user"; key: string; text: string; at?: number; images?: string[]; steered?: boolean }
-  | { kind: "assistant"; key: string; text: string; at?: number; reasoning?: string; label?: string; sender?: Sender; steered?: boolean }
+  | { kind: "user"; key: string; rowId?: number; text: string; at?: number; images?: string[]; steered?: boolean }
+  | { kind: "assistant"; key: string; text: string; at?: number; reasoning?: string; label?: string; sender?: Sender; steered?: boolean; rowId?: number }
   | { kind: "day"; key: string; at: number }
   | { kind: "tools"; key: string; steps: Step[] }
   | { kind: "note"; key: string; text: string }
+  | { kind: "system"; key: string; text: string; at?: number }
+  | { kind: "handoff"; key: string; note: string }
 
 // A command's output, placed after the message it followed (`at` counts from messages[0]).
 export type Note = { at: number; text: string; key: string }
 
-// For each row, whether it ended its turn: nothing she did follows it before the next prompt.
-// Rows a tool call or another message came after were her working along the way. The hub marks
-// `ended` too, from rows the app never gets (a background job's notice also starts a turn).
-function turnEnds(messages: HistoryMessage[]) {
-  const ends: boolean[] = new Array(messages.length)
-  let clear = true
-  for (let i = messages.length - 1; i >= 0; i--) {
-    ends[i] = clear
-    const m = messages[i]
-    if (m.role === "user") clear = true
-    else if (m.role === "tool" || m.text.trim()) clear = false
-  }
-  return ends
-}
-
-// quiet: Nako's presence shows the work as it happens, so the chat keeps only prompts and the
-// replies that ended each turn (and posts), not tool calls, thoughts or messages along the way.
-function blocks(messages: HistoryMessage[], notes: Note[] = [], quiet = false): Block[] {
+function blocks(messages: HistoryMessage[], notes: Note[] = []): Block[] {
   const out: Block[] = []
-  const ends = quiet ? turnEnds(messages) : []
   let steps: Step[] = []
   let day: number | undefined
   const flush = () => {
@@ -70,12 +56,10 @@ function blocks(messages: HistoryMessage[], notes: Note[] = [], quiet = false): 
   messages.forEach((m, i) => {
     notesAt(i)
     if (m.role === "tool") {
-      if (quiet) return
       steps.push({ key: m.tool_call_id || String(i), name: m.name || "tool", context: oneLine(m.context), state: "done" })
       return
     }
     if (m.role === "assistant" && !m.text.trim() && !m.reasoning) return
-    if (quiet && m.role === "assistant" && (!m.text.trim() || (!m.label && !m.post && !m.ended && !ends[i]))) return
     flush()
     const key = String(m.row_id ?? i)
     const at = m.timestamp
@@ -85,8 +69,19 @@ function blocks(messages: HistoryMessage[], notes: Note[] = [], quiet = false): 
       out.push({ kind: "day", key: `day-${key}`, at })
     }
     // Another thread's message is Nako's own words, so it reads as hers, under that thread's name.
-    if (m.role === "user" && m.sender) out.push({ kind: "assistant", key, text: m.text, at, sender: m.sender, steered: m.steered })
-    else out.push(m.role === "user" ? { kind: "user", key, text: m.text, at, images: m.images, steered: m.steered } : { kind: "assistant", key, text: m.text, at, reasoning: quiet ? undefined : m.reasoning, label: m.label })
+    // A background job's notice or Nako's own nudge isn't the person talking: a quiet line, not their bubble.
+    // Where a handed-off thread starts: a divider back to the thread before it, with Nako's note folded.
+    if (m.role === "user" && m.origin?.type === "handoff") {
+      out.push({ kind: "handoff", key, note: m.text })
+      return
+    }
+    if (m.role === "user" && (m.origin?.type === "process" || m.origin?.type === "agent")) {
+      out.push({ kind: "system", key, text: m.text, at })
+      return
+    }
+    if (m.role === "user" && m.origin?.type === "cron" && !m.sender) out.push({ kind: "assistant", key, text: m.text, at, label: m.origin.id || "cron" })
+    else if (m.role === "user" && m.sender) out.push({ kind: "assistant", key, text: m.text, at, sender: m.sender, steered: m.steered })
+    else out.push(m.role === "user" ? { kind: "user", key, rowId: typeof m.row_id === "number" ? m.row_id : undefined, text: m.text, at, images: m.images, steered: m.steered } : { kind: "assistant", key, text: m.text, at, reasoning: m.reasoning, label: m.label, rowId: typeof m.row_id === "number" ? m.row_id : undefined })
   })
   notesAt(messages.length)
   flush()
@@ -99,6 +94,7 @@ function blocks(messages: HistoryMessage[], notes: Note[] = [], quiet = false): 
 const StopScroll = createContext<() => void>(() => {})
 // Compact: tighter typography and thumbnail sizing when Transcript is embedded in a mini chat.
 const Compact = createContext(false)
+const SessionPrs = createContext<PrRepos | null>(null)
 
 function StopScrollProvider({ children }: { children: ReactNode }) {
   const { stopScroll } = useStickToBottomContext()
@@ -109,6 +105,36 @@ function StopScrollProvider({ children }: { children: ReactNode }) {
 }
 
 // Shown in the chat like Desktop's command lines: the invocation, then what it printed.
+// A message the agent fed itself (a job finished, a restart): its first line, the rest on click.
+const SystemNote = memo(function SystemNote({ text, at }: { text: string; at?: number }) {
+  const [open, setOpen] = useState(false)
+  const [first, ...rest] = text.replace(/^\[|\]$/g, "").split("\n")
+  return (
+    <div className="flex flex-col gap-1 text-muted-foreground text-xs">
+      <button className="flex min-w-0 items-center gap-1.5 text-left" onClick={() => setOpen(o => !o)} type="button">
+        <span className="min-w-0 truncate">{first}</span>
+        {at !== undefined && <span className="shrink-0">· {timeOf(at)}</span>}
+      </button>
+      {open && rest.length > 0 && <pre className="whitespace-pre-wrap break-words font-sans">{rest.join("\n")}</pre>}
+    </div>
+  )
+})
+
+// The earlier thread sits right above in the same scroll, so the line is a marker, not a link.
+const HandoffDivider = memo(function HandoffDivider({ note }: { note: string }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <div className="flex flex-col gap-2 text-muted-foreground text-xs" data-handoff>
+      <p className="flex items-center gap-3 before:h-px before:flex-1 before:bg-border after:h-px after:flex-1 after:bg-border">new thread</p>
+      <button className="flex items-center gap-1.5 self-start" onClick={() => setOpen(o => !o)} type="button">
+        {open ? <ChevronDownIcon className="size-3.5" /> : <ChevronRightIcon className="size-3.5" />}
+        handoff note
+      </button>
+      {open && <div className="border-border border-l-2 pl-3 text-sm"><MessageResponse>{note}</MessageResponse></div>}
+    </div>
+  )
+})
+
 const CommandNote = memo(function CommandNote({ text }: { text: string }) {
   const [invocation, ...output] = text.split("\n")
   return (
@@ -245,7 +271,7 @@ function Files({ urls }: { urls: Item[] }) {
 
 const named = (path: string) => path.split(/[\\/]/).pop() || path
 
-const sessionFile = (session: string, path: string): Item => ({ url: fileUrl(session, path), name: named(path), path, download: downloadUrl(session, path) })
+const sessionFile = (session: string, path: string, row?: number): Item => ({ url: fileUrl(session, path, row), name: named(path), path, download: downloadUrl(session, path, row) })
 
 // The time under a message; hovering (or tapping, on a phone) shows the day too, beside it so
 // it covers no text. Shares the single TooltipProvider mounted by Transcript.
@@ -342,6 +368,7 @@ function UserStamp({ at, steered, delivery, onRetry }: { at?: number; steered?: 
 
 const User = memo(function User({
   session,
+  rowId,
   text,
   at,
   images,
@@ -356,10 +383,11 @@ const User = memo(function User({
   steered?: boolean
   delivery?: MessageDelivery
   onRetry?: () => void
+  rowId?: number
 }) {
   const compact = useContext(Compact)
   const turn = splitUserTurn(text)
-  const shown = [...(images || []).map(url => ({ url, name: "image", path: "image.png" })), ...turn.images.map(path => sessionFile(session, path))]
+  const shown = [...(images || []).map(url => ({ url, name: "image", path: "image.png" })), ...turn.images.map(path => sessionFile(session, path, rowId))]
   const dimmed = delivery === "sending" || delivery === "queued"
   const failed = delivery === "failed"
   const contentClass = [
@@ -375,12 +403,39 @@ const User = memo(function User({
     <Message className={compact ? "gap-1" : undefined} from="user">
       <MessageContent className={contentClass} data-find-text onClick={retryOnBubble}>
         <Files urls={shown} />
-        {turn.body}
+        <Mentions text={turn.body} />
       </MessageContent>
       <UserStamp at={at} delivery={delivery} onRetry={onRetry} steered={steered} />
     </Message>
   )
 })
+
+// What you typed, with each `@` tag drawn as the chat or group it points at and each PR address as its chip.
+function Mentions({ text }: { text: string }) {
+  const parts: ReactNode[] = []
+  let last = 0
+  const found = [...text.matchAll(MENTION), ...text.matchAll(PR_URL)].toSorted((a, b) => a.index - b.index)
+  for (const m of found) {
+    if (m.index < last) continue
+    parts.push(text.slice(last, m.index))
+    if (m[0].startsWith("@")) parts.push(m[1] === "group" ? <GroupMention id={m[2]} key={m.index} /> : <ChatMention key={m.index} session={m[2]} />)
+    else parts.push(<PrChip key={m.index} number={Number(m[2])} repo={m[1]} />)
+    last = m.index + m[0].length
+  }
+  if (!parts.length) return text
+  parts.push(text.slice(last))
+  // One span, so the bubble's column layout keeps the tags inline with the words around them.
+  return <span>{parts}</span>
+}
+
+function ChatMention({ session }: { session: string }) {
+  const title = useChatTitle(session)
+  return (
+    <a className="font-medium text-primary underline decoration-primary/45 underline-offset-2" data-chat-link={session} href={`${CHAT_HREF}${session}`}>
+      {title || shortId(session)}
+    </a>
+  )
+}
 
 // Which thread a message came from, as a break in the chat that links to it; the chat list's
 // title once it has one. The message under it carries a pink rule down its side.
@@ -420,7 +475,53 @@ function CopyReply({ text }: { text: string }) {
   </>
 }
 
-// Read a reply aloud in the voice from Settings > Voice. The first click makes the clip on the
+// Your thumbs in this chat by reply row, and how to change one. Null where votes aren't kept
+// (a mini chat, or a Nako from before votes).
+type Votes = { mine: Record<string, number>; set: (row: number, vote: number) => void }
+const VotesContext = createContext<Votes | null>(null)
+
+function useChatVotes(session: string, on: boolean): Votes | null {
+  // Kept with the chat it was read for, so another chat never shows this one's thumbs.
+  const [state, setState] = useState<{ session: string; mine: Record<string, number> } | null>(null)
+  useEffect(() => {
+    if (!on) return
+    const controller = new AbortController()
+    api<Record<string, number>>(`/api/sessions/${session}/votes`, { signal: controller.signal }).then(mine => setState({ session, mine }), () => {})
+    return () => controller.abort()
+  }, [session, on])
+  // The vote shown before a click, so a failed save puts it back.
+  const shown = useRef(state)
+  useEffect(() => { shown.current = state }, [state])
+  const set = useCallback((row: number, vote: number) => {
+    const current = shown.current
+    const before = current?.session === session ? current.mine[row] ?? 0 : 0
+    const change = (value: number) => setState(old => (old?.session === session ? { session, mine: { ...old.mine, [row]: value } } : old))
+    change(vote)
+    api(`/api/sessions/${session}/votes`, { method: "POST", body: { row_id: row, vote } }).catch(() => change(before))
+  }, [session])
+  const mine = on && state?.session === session ? state.mine : null
+  return useMemo(() => (mine ? { mine, set } : null), [mine, set])
+}
+
+function VoteButtons({ row }: { row: number }) {
+  const votes = useContext(VotesContext)
+  if (!votes) return null
+  const mine = votes.mine[row] ?? 0
+  const button = (vote: 1 | -1, label: string, Icon: typeof ThumbsUpIcon) => (
+    <button
+      type="button"
+      aria-label={label}
+      aria-pressed={mine === vote}
+      className="copy-reply rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground aria-pressed:bg-accent aria-pressed:text-foreground aria-pressed:opacity-100 focus-visible:opacity-100 focus-visible:outline focus-visible:outline-ring"
+      onClick={() => votes.set(row, mine === vote ? 0 : vote)}
+    >
+      <Icon className="size-3.5" />
+    </button>
+  )
+  return <>{button(1, "Good reply", ThumbsUpIcon)}{button(-1, "Bad reply", ThumbsDownIcon)}</>
+}
+
+// Read a reply aloud in the profile's voice (Settings > Model & profile). The first click makes the clip on the
 // server (kept there, so later plays cost nothing); after that the button plays and pauses it.
 // Clear the reading marks: on unmount, and when a clip finishes.
 function clearReadAloud() {
@@ -442,7 +543,13 @@ function ReadAloud({ text, speed }: { text: string; speed: number }) {
     shown.current = ""
     clearReadAloud()
   }
-  useEffect(() => () => { audio.current?.pause(); if (spoken.current) clearReadAloud() }, [])
+  // Ends the player's listeners and frame loop on unmount.
+  const mounted = useRef<AbortController | null>(null)
+  useEffect(() => {
+    const life = new AbortController()
+    mounted.current = life
+    return () => { life.abort(); audio.current?.pause(); if (spoken.current) clearReadAloud() }
+  }, [])
   // A speed changed in Settings applies to a clip that's already playing too.
   useEffect(() => { if (audio.current) audio.current.playbackRate = speed }, [speed])
   // While she reads: the word being said is lit, and everything after it is greyed out, so the
@@ -487,6 +594,8 @@ function ReadAloud({ text, speed }: { text: string; speed: number }) {
     try {
       const made = await speak(text)
       await unlocked
+      const signal = mounted.current?.signal
+      if (!signal || signal.aborted) return
       const reply = button.current?.closest(".is-assistant")?.querySelector("[data-find-text]")
       spoken.current = reply ? { words: made.words, ranges: wordRanges(reply, made.words), root: reply } : null
       player.pause()
@@ -494,13 +603,13 @@ function ReadAloud({ text, speed }: { text: string; speed: number }) {
       player.playbackRate = speed
       // timeupdate fires a few times a second; a frame loop keeps the lit word on the beat.
       let frame = 0
-      const follow = () => { light(player.currentTime); frame = requestAnimationFrame(follow) }
-      player.addEventListener("play", () => { setState("playing"); cancelAnimationFrame(frame); follow() })
-      player.addEventListener("pause", () => { setState("paused"); cancelAnimationFrame(frame); light(player.currentTime) })
-      player.addEventListener("ended", () => { setState("paused"); clear() })
-      player.addEventListener("seeked", () => { if (player.paused && player.currentTime < player.duration) light(player.currentTime) })
-      player.addEventListener("timeupdate", () => setAt(player.currentTime))
-      player.addEventListener("loadedmetadata", () => setLength(player.duration))
+      const follow = () => { if (signal.aborted) return; light(player.currentTime); frame = requestAnimationFrame(follow) }
+      player.addEventListener("play", () => { setState("playing"); cancelAnimationFrame(frame); follow() }, { signal })
+      player.addEventListener("pause", () => { setState("paused"); cancelAnimationFrame(frame); light(player.currentTime) }, { signal })
+      player.addEventListener("ended", () => { setState("paused"); clear() }, { signal })
+      player.addEventListener("seeked", () => { if (player.paused && player.currentTime < player.duration) light(player.currentTime) }, { signal })
+      player.addEventListener("timeupdate", () => setAt(player.currentTime), { signal })
+      player.addEventListener("loadedmetadata", () => setLength(player.duration), { signal })
       audio.current = player
       await player.play()
     } catch (e) {
@@ -549,12 +658,21 @@ const Assistant = memo(function Assistant({
   sender,
   steered,
   streaming,
-}: { session: string; text: string; at?: number; reasoning?: string; label?: string; sender?: Sender; steered?: boolean; streaming?: boolean }) {
+  rowId,
+}: { session: string; text: string; at?: number; reasoning?: string; label?: string; sender?: Sender; steered?: boolean; streaming?: boolean; rowId?: number }) {
   const { body: raw, files } = useMemo(() => splitReply(text), [text])
   // A shared secret's card sits where its SECRET: line was, between the text around it.
   const parts = useMemo(() => splitSecrets(raw, streaming).map((p): ReplyPart => (p.text === undefined ? p : { text: linkSessionRefs(p.text) })), [raw, streaming])
   const body = parts.length === 1 ? (parts[0].text ?? "") : raw
-  const fileItems = useMemo(() => files.map(path => sessionFile(session, path)), [session, files])
+  const sessionPrs = useContext(SessionPrs)
+  const localPrs = useMemo(() => {
+    const known: PrRepos = new Map()
+    for (const part of parts) if (part.text) collectPrs(known, part.text)
+    return known
+  }, [parts])
+  // If the reply names the repo, prefer it to context elsewhere in the session.
+  const replyPrs = useMemo(() => localPrs.size ? new Map([...(sessionPrs ?? []), ...localPrs]) : sessionPrs, [localPrs, sessionPrs])
+  const fileItems = useMemo(() => files.map(path => sessionFile(session, path, rowId)), [session, files, rowId])
   const copyable = useMemo(() => (streaming ? "" : copyReplyText(text)), [streaming, text])
   const voice = useVoice()
   const canRead = voiceReady(voice)
@@ -574,22 +692,25 @@ const Assistant = memo(function Assistant({
               <ReasoningContent>{reasoning}</ReasoningContent>
             </Reasoning>
           )}
-          {body &&
-            parts.map((part, i) =>
-              part.secret !== undefined ? (
-                <div data-find-ignore key={`${i}:${part.secret}`}><SharedSecret name={part.secret} /></div>
-              ) : (
-                <MessageResponse
-                  components={markdownComponents}
-                  isAnimating={streaming && i === parts.length - 1}
-                  key={i}
-                  linkSafety={LINK_SAFETY}
-                  mode={streaming ? "streaming" : "static"}
-                >
-                  {part.text}
-                </MessageResponse>
-              ),
-            )}
+          <ReplyPrs.Provider value={replyPrs}>
+            {body &&
+              parts.map((part, i) =>
+                part.secret !== undefined ? (
+                  <div data-find-ignore key={`${i}:${part.secret}`}><SharedSecret name={part.secret} /></div>
+                ) : (
+                  <MessageResponse
+                    components={markdownComponents}
+                    inlinePrs
+                    isAnimating={streaming && i === parts.length - 1}
+                    key={i}
+                    linkSafety={LINK_SAFETY}
+                    mode={streaming ? "streaming" : "static"}
+                  >
+                    {part.text}
+                  </MessageResponse>
+                ),
+              )}
+          </ReplyPrs.Provider>
           <Files urls={fileItems} />
         </div>
       </MessageContent>
@@ -597,6 +718,7 @@ const Assistant = memo(function Assistant({
         {at !== undefined && <Stamp at={at} />}
         {!streaming && copyable && <CopyReply text={copyable} />}
         {!streaming && copyable && canRead && <ReadAloud speed={readSpeed} text={copyable} />}
+        {!streaming && rowId !== undefined && <VoteButtons row={rowId} />}
       </div>}
     </Message>
   )
@@ -607,20 +729,23 @@ const HistoryBlocks = memo(function HistoryBlocks({
   session,
   messages,
   notes,
-  quiet,
-}: { session: string; messages: HistoryMessage[]; notes?: Note[]; quiet: boolean }) {
-  const shown = useMemo(() => blocks(messages, notes, quiet), [messages, notes, quiet])
+}: { session: string; messages: HistoryMessage[]; notes?: Note[] }) {
+  const shown = useMemo(() => blocks(messages, notes), [messages, notes])
   return (
     <>
       {shown.map(b =>
         b.kind === "user" ? (
-          <User at={b.at} images={b.images} key={b.key} session={session} steered={b.steered} text={b.text} />
+          <User rowId={b.rowId} at={b.at} images={b.images} key={b.key} session={session} steered={b.steered} text={b.text} />
         ) : b.kind === "day" ? (
           <Day at={b.at} key={b.key} />
         ) : b.kind === "assistant" ? (
-          <Assistant at={b.at} key={b.key} label={b.label} reasoning={b.reasoning} sender={b.sender} session={session} steered={b.steered} text={b.text} />
+          <Assistant at={b.at} key={b.key} label={b.label} reasoning={b.reasoning} rowId={b.rowId} sender={b.sender} session={session} steered={b.steered} text={b.text} />
         ) : b.kind === "note" ? (
           <CommandNote key={b.key} text={b.text} />
+        ) : b.kind === "system" ? (
+          <SystemNote at={b.at} key={b.key} text={b.text} />
+        ) : b.kind === "handoff" ? (
+          <HandoffDivider key={b.key} note={b.note} />
         ) : (
           <Steps key={b.key} steps={b.steps} />
         ),
@@ -634,22 +759,22 @@ const LiveTail = memo(function LiveTail({
   messages,
   live,
   running,
-  quiet,
-}: { session: string; messages: HistoryMessage[]; live: Live | null; running: boolean; quiet: boolean }) {
+}: { session: string; messages: HistoryMessage[]; live: Live | null; running: boolean }) {
   // A message the turn already saved is in the transcript; a chat reread mid-turn has both.
   const saved = useMemo(() => {
     const turn = messages.slice(messages.findLastIndex(m => m.role === "user") + 1)
     return new Set(turn.filter(m => m.role === "assistant").map(m => m.text.trim()))
   }, [messages])
   const written = live?.messages.filter(m => m.text.trim() && !saved.has(m.text.trim())) ?? []
-  // Quiet: only text she's written since her last tool call, which may be the reply.
-  const pending = quiet ? written.filter(m => (m.after ?? 0) >= (live?.tools.length ?? 0)).slice(-1) : written
+  const pending = written
   return (
     <>
       {pending.map((m, i) => (
         <Assistant key={m.id} session={session} streaming={running && i === pending.length - 1} text={m.text} />
       ))}
-      {!quiet && running && !pending.length && <Shimmer className="text-sm">working…</Shimmer>}
+      {running && !pending.length && (
+        <Shimmer className="self-start text-sm">{live?.tools.some(t => t.id === "handoff" && t.state === "running") ? "starting a new thread…" : "working…"}</Shimmer>
+      )}
     </>
   )
 })
@@ -690,32 +815,46 @@ export const Transcript = memo(function Transcript({
   session,
   messages,
   pending,
+  prs,
   live,
   running,
   notes,
-  quiet = false,
   compact = false,
   onRetry,
 }: {
   session: string
   messages: HistoryMessage[]
   pending?: HistoryMessage[]
+  prs?: PullLink[]
   live: Live | null
   running: boolean
   notes?: Note[]
-  quiet?: boolean
   compact?: boolean
   onRetry?: (clientId: string) => void
 }) {
+  const votes = useChatVotes(session, !compact)
+  const sessionPrs = useMemo(() => {
+    const known: PrRepos = new Map()
+    for (const link of prs ?? []) {
+      const pr = prOf(link.url)
+      if (pr) rememberPr(known, pr.repo, pr.number)
+    }
+    for (const message of messages) if (message.role !== "tool") collectPrs(known, message.text)
+    return known
+  }, [messages, prs])
   return (
     <Compact.Provider value={compact}>
-      <TooltipProvider delayDuration={300}>
-        <StopScrollProvider>
-          <HistoryBlocks messages={messages} notes={notes} quiet={quiet} session={session} />
-          <LiveTail live={live} messages={messages} quiet={quiet} running={running} session={session} />
-          <PendingTail onRetry={onRetry} pending={pending} session={session} />
-        </StopScrollProvider>
-      </TooltipProvider>
+      <VotesContext.Provider value={votes}>
+        <TooltipProvider delayDuration={300}>
+          <StopScrollProvider>
+            <SessionPrs.Provider value={sessionPrs}>
+              <HistoryBlocks messages={messages} notes={notes} session={session} />
+              <LiveTail live={live} messages={messages} running={running} session={session} />
+            </SessionPrs.Provider>
+            <PendingTail onRetry={onRetry} pending={pending} session={session} />
+          </StopScrollProvider>
+        </TooltipProvider>
+      </VotesContext.Provider>
     </Compact.Provider>
   )
 })

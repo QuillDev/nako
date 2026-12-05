@@ -1,0 +1,163 @@
+/**
+ * The agent-backed reads and settings that keep no hub state, answering as server.py does: the
+ * profile list, model options, usage and its resets, turn timings, gateway log, agent errors and the
+ * slash commands. Each is the sign-in check, the request's own checks, then one or two agent calls.
+ */
+import type { AgentCall } from "../agent-link.ts";
+import { PyValueError } from "../pyjson.ts";
+import { HttpError, httpError, json, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { isDict, PyFloat, pyGet, pyLen, pyStr, pyStrip, pyTruthy } from "../store/python.ts";
+import type { Store } from "../store/store.ts";
+import { pyFloatOf } from "../voice/voice.ts";
+
+const MAX_SAFE = 2 ** 53;
+const ASCII_DECIMAL = /^[0-9]+$/;
+/** `web.HTTPxxx(text=raw, content_type="application/json")`, the body written by hand. */
+const rawJsonError = (status: number, body: string) => new HttpError(new Response(body, { status, headers: { "Content-Type": "application/json; charset=utf-8" } }));
+
+/** `float(raw) if raw else None`, with -1 where float() refuses, as the handlers read a cursor. */
+function cursor(raw: string | null) {
+  if (!raw) return null;
+  try {
+    return pyFloatOf(raw);
+  } catch (error) {
+    if (error instanceof PyValueError) return -1;
+    throw error;
+  }
+}
+
+/** A Python float as it goes over the link: 5.0 stays a float. */
+const float = (value: number | null) => (value !== null && Number.isInteger(value) ? new PyFloat(value) : value);
+
+/** `int(raw)` of an ASCII decimal: past 2**53 it stays exact. */
+const int = (raw: string) => {
+  const value = BigInt(raw);
+  return value > BigInt(Number.MAX_SAFE_INTEGER) ? value : Number(value);
+};
+
+const timingsGone = () => rawJsonError(404, '{"error":"This Nako records no turn timing"}');
+
+export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Record<string, Handler> {
+  const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
+  const signedIn = (request: Request) => requireLogin(store, request, cookie);
+  const query = (request: Request) => new URL(request.url).searchParams;
+
+  /** `_timings`: a ValueError from the agent (a Nako that records no timing) is a 404. */
+  async function timings(method: string, ...args: unknown[]) {
+    try {
+      return await call(method, ...args);
+    } catch (error) {
+      if (error instanceof PyValueError) throw timingsGone();
+      throw error;
+    }
+  }
+
+  return {
+    "GET /api/profile": async (request) => {
+      signedIn(request);
+      return json(await call("profiles"));
+    },
+    "GET /api/model/options": async (request) => {
+      signedIn(request);
+      const params = query(request);
+      const provider = params.get("provider") ?? "", model = params.get("model") ?? "";
+      if (!provider || !model) throw new HttpError(new Response("Pick a provider and model", { status: 400, headers: { "Content-Type": "text/plain; charset=utf-8" } }));
+      return json(await call("model_options", provider, model));
+    },
+    "GET /api/usage": async (request) => {
+      signedIn(request);
+      const providers = await call("usage");
+      if (providers === null || providers === undefined) throw httpError(404, "model-controls is not enabled");
+      return json({ providers });
+    },
+    "POST /api/usage/reset": async (request) => {
+      signedIn(request);
+      const body = await readJson(request);
+      const provider = isDict(body) ? pyGet(body, "provider") : null;
+      if (!isDict(body) || typeof provider !== "string" || !pyStrip(provider)) throw httpError(400, "Pick a provider");
+      const given = pyGet(body, "account");
+      const account = typeof given === "string" ? given : "";
+      const force = pyGet(body, "force", false);
+      if (typeof force !== "boolean") throw httpError(400, "Reset confirmation must be true or false");
+      const picked = pyGet(body, "grant");
+      const grant = typeof picked === "string" ? picked : "";
+      const args = grant ? [pyStrip(provider), account, force, grant] : [pyStrip(provider), account, force];
+      const result = await call("use_reset", ...args);
+      if (result === null || result === undefined) throw httpError(404, "usage resets are not supported");
+      // result.get(...) on anything but a dict is an AttributeError: a 500.
+      if (!isDict(result)) throw new TypeError("use_reset answered something other than a dict");
+      const message = pyGet(result, "message");
+      if (!pyTruthy(pyGet(result, "redeemed"))) throw httpError(400, pyStr(pyTruthy(message) ? message : "Could not redeem reset"));
+      const providers = await call("usage");
+      return json({ message: pyStr(pyTruthy(message) ? message : ""), providers: pyTruthy(providers) ? providers : [] });
+    },
+    "GET /api/errors": async (request) => {
+      signedIn(request);
+      const params = query(request);
+      const raw = params.get("before");
+      if (raw !== null && (!ASCII_DECIMAL.test(raw) || raw.length > 16 || !(BigInt(raw) > 0n && BigInt(raw) < 2n ** 53n))) {
+        throw rawJsonError(400, '{"error":"Invalid error cursor"}');
+      }
+      const before = raw ? Number(raw) : null;
+      const shell = params.get("shell") !== "0";
+      return json(await (shell ? call("agent_errors", before) : call("agent_errors", before, false)));
+    },
+    "GET /api/timings": async (request) => {
+      signedIn(request);
+      const params = query(request);
+      const session = params.get("session") || null;
+      const before = cursor(params.get("before"));
+      if ((session && pyLen(session) > 200) || (before !== null && !(before > 0 && before < MAX_SAFE))) {
+        throw rawJsonError(400, '{"error":"Invalid timings request"}');
+      }
+      return json(await timings("turn_timings", session, float(before)));
+    },
+    "GET /api/timings/{turn}": async (request, params) => {
+      signedIn(request);
+      const raw = params.turn!;
+      if (!ASCII_DECIMAL.test(raw) || raw.length > 16) throw rawJsonError(400, '{"error":"Invalid turn"}');
+      const turn = await timings("turn_timeline", int(raw));
+      if (turn === null || turn === undefined) throw rawJsonError(404, '{"error":"No timing saved for that turn"}');
+      return json(turn);
+    },
+    "GET /api/gateway/log": async (request) => {
+      signedIn(request);
+      const params = query(request);
+      const filters: Record<string, unknown> = {};
+      for (const name of ["platform", "channel", "user", "kind", "text"]) {
+        const values = params.getAll(name).filter(Boolean);
+        if (values.length === 0) continue;
+        if (values.some((value) => value.length > 200) || values.length > 100) throw rawJsonError(400, '{"error":"Invalid gateway log request"}');
+        // Platforms and people take several values, any of which may match; the rest take one.
+        filters[name] = name === "platform" || name === "user" ? values : values[0];
+      }
+      if (params.get("to") === "nako") filters.to = true;
+      const before = cursor(params.get("before"));
+      if (before !== null && !(before > 0 && before < MAX_SAFE)) throw rawJsonError(400, '{"error":"Invalid gateway log request"}');
+      if (before !== null) filters.before = before;
+      return json(await call("gateway_log", filters));
+    },
+    "GET /api/gateway/filters": async (request) => {
+      signedIn(request);
+      return json(await call("gateway_filters"));
+    },
+    "GET /api/gateway/message": async (request) => {
+      signedIn(request);
+      const params = query(request);
+      const platform = params.get("platform") || "", channel = params.get("channel") || "", message = params.get("message") || "";
+      if (!/^[a-z]{1,20}$/.test(platform) || !channel || channel.length > 200 || !message || message.length > 200) {
+        throw rawJsonError(400, '{"error":"Invalid message request"}');
+      }
+      try {
+        return json(await call("gateway_message", platform, channel, message));
+      } catch (error) {
+        if (error instanceof PyValueError) throw rawJsonError(404, '{"error":"No message with that id"}');
+        throw error;
+      }
+    },
+    "GET /api/commands": async (request) => {
+      signedIn(request);
+      return json(await call("commands"));
+    },
+  };
+}

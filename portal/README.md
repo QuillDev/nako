@@ -1,11 +1,11 @@
 # Nako Portal
 
-A private, passkey-protected portal for Hermes. Create and continue portal-native chats, inspect external sessions in read-only mode, and manage the gateway from the web, desktop or Android app.
+A private, passkey-protected portal for Nako. Create and continue portal-native chats, inspect external sessions in read-only mode, and manage the gateway from the web, desktop or Android app.
 
 ## Architecture
 
-- `plugin.yaml` and `__init__.py` register the Hermes plugin and its portal messaging platform. The gateway adapter connects to a separate local portal server.
-- `dashboard/portal/` contains the Python HTTP/WebSocket server, authentication, storage and gateway link. `web/` contains the React/TypeScript UI; its production build is served from `dashboard/web/`.
+- `server/serve.ts` starts the standalone portal server on Bun (systemd/launchd run it from the installed release through `scripts/portal.sh`). It holds the HTTP/WebSocket routes, authentication, storage and the gateway link the Bun agent in `../agent` dials on loopback.
+- `web/` contains the React/TypeScript UI; its production build is served from `web-dist/`.
 - `desktop/` is an Electron shell with browser sign-in, notifications, a floating companion and signed updates. Linux AppImage and Windows builds update from the portal; the macOS app updates through Homebrew.
 - `android/` is a Kotlin WebView shell with a direct alert socket, an optional bubble and APK updates.
 
@@ -13,7 +13,7 @@ The shells load the portal's web app from the configured server. UI deployments 
 
 ## Local development
 
-Install this checkout as the `nako-portal` plugin in your Hermes environment. Configure `plugins.entries.nako-portal.settings.origin` with the portal's externally reachable HTTPS origin, then restart the Hermes gateway. Set up a passkey in the portal before signing in from another device. The gateway starts the portal server; the native apps connect to its origin, not to a bundled development server.
+Run `scripts/setup.sh` from the repo root, then see `docs/development.md` for running the portal server and the Bun agent together. Set up a passkey in the portal before signing in from another device. The native apps connect to the server's origin, not to a bundled development server.
 
 For desktop development, use a current Node.js/npm supported by the dependencies:
 
@@ -33,7 +33,7 @@ The debug APK is under `android/app/build/outputs/apk/debug/`. Enter the same po
 
 ## Tests
 
-The desktop and Android shells have no tests. Check release-script syntax with `bash -n release.sh desktop/release.sh android/release.sh`. Native window, notification, WebView and installer behavior should also be exercised on the target OS/device before release.
+`bun run check` in `server/` typechecks the server and runs its tests, which compare it with recorded answers from the old Python server. The desktop and Android shells have no tests. Check release-script syntax with `bash -n release.sh desktop/release.sh android/release.sh`. Native window, notification, WebView and installer behavior should also be exercised on the target OS/device before release.
 
 ## Releases
 

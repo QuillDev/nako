@@ -9,5 +9,5 @@ const config = z.object({ data: z.string(), origin: z.url(), android_cert_sha256
 const port = z.coerce.number().int().min(0).max(65535).parse(portArg);
 const db = new Database(join(config.data, "portal.db"), { readwrite: true, create: false });
 db.run("PRAGMA busy_timeout=5000");
-const app = loginApp(db, new URL(config.origin), config.android_cert_sha256 ?? undefined).listen({ hostname: "127.0.0.1", port, maxRequestBodySize: 64 * 1024 });
-console.log(`http://127.0.0.1:${app.server!.port}`);
+const app = Bun.serve({ hostname: "127.0.0.1", port, maxRequestBodySize: 64 * 1024, fetch: loginApp(db, config.origin, config.android_cert_sha256 ?? undefined) });
+console.log(`http://127.0.0.1:${app.port}`);

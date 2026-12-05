@@ -2,40 +2,56 @@ import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "
 import { basename, dirname, join } from "node:path";
 import YAML from "yaml";
 import { z } from "zod";
-import { type AppConfig, type McpServerConfig, loadProfileConfig, loadProfileEnv, slackSettings } from "../config/index.ts";
+import { type AppConfig, type McpServerConfig, foldMemoryIntoSoul, liveProfileConfig, loadProfileConfig, loadProfileEnv, OWNER_ONLY_MARK, slackSettings } from "../config/index.ts";
 import { McpManager, type McpServerStatus } from "../mcp/manager.ts";
-import { MemoryStore } from "../memory/store.ts";
+import { McpTokenStore } from "../mcp/oauth.ts";
+import { type McpSignInSnapshot, McpSignIns } from "../mcp/signin.ts";
 import { accountSettings, claudeInfo } from "../providers/accounts.ts";
 import { ProviderSignIns } from "../providers/signin.ts";
 import { ClaudeResets, claudeResetLogin } from "../providers/claude-resets.ts";
-import { agyUsage, codexResetAccount, codexUsage, openRouterUsage, redeemCodexReset } from "../providers/usage.ts";
+import { agyUsage, codexResetAccount, codexUsage, elevenLabsUsage, openRouterUsage, redeemCodexReset } from "../providers/usage.ts";
 import { AuthLoader } from "../providers/auth.ts";
 import type { FetchLike } from "../providers/http.ts";
-import { canonicalProviderId, contextWindowFor, type ModelRoute, PROVIDERS, ProviderRegistry } from "../providers/registry.ts";
+import { canonicalProviderId, contextWindowFor, type ModelRoute, PROVIDERS, ProviderRegistry, streamWithFallback } from "../providers/registry.ts";
 import type { AgentToolHost, ToolCall, ToolContext, ToolSchemaSpec } from "../providers/types.ts";
-import type { AgentRuntimeFacade, CommandInfo, NakoRuntime, TurnCallbacks, TurnOutput, TurnRequest } from "../runtime.ts";
+import type { AgentRuntimeFacade, CommandInfo, NakoRuntime, SlackJudgeInput, SlackVerdict, TurnCallbacks, TurnOutput, TurnRequest } from "../runtime.ts";
 import { SkillsStore } from "../skills/store.ts";
+import { isPostgresUrl } from "../db/database.ts";
 import type { CronJob } from "../tools/cron.ts";
-import type { PortalApiCall } from "../tools/groups.ts";
+import { makePortalCaller, type PortalApiCall } from "../tools/groups.ts";
 import { type BuiltinToolDeps, type BuiltinTools, createBuiltinTools, ToolRegistry } from "../tools/index.ts";
-import type { SendMessageFn } from "../tools/messaging.ts";
+import type { SendMessageFn, SlackActions } from "../tools/messaging.ts";
 import { COMPACTION_THRESHOLD, compactIfNeeded, estimateTokens, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
 import { MACHINE_SOURCES } from "../providers/claude-cache-warmer.ts";
 import { runAgentTurn } from "./loop.ts";
+import { describeTaskOrigin, readTaskOrigin } from "./task-origin.ts";
 import { slackSenderHint, slackSilenceHint } from "../transports/slack-silence.ts";
-import { discordGuest, discordGuestHint, discordOwners, discordSenderHint } from "../transports/discord.ts";
+import { discordGuest, discordGuestHint, discordSenderHint } from "../transports/discord.ts";
 import { buildSystemPrompt } from "./prompt.ts";
 import { span } from "../trace.ts";
 
 /** A chat compacts at its cache edge once its context is at least this share of the compaction threshold. */
 const CACHE_EDGE_CONTEXT_SHARE = 0.5;
 
+const SLACK_JUDGE_TIMEOUT_MS = 20_000;
+const SLACK_JUDGE_PROMPT = [
+  "You are the judge who decides whether Nako, an AI assistant in a Slack workspace, should respond to or take action on a message.",
+  "The message didn't tag Nako; it reached Nako because it was posted in a channel Nako watches or in a thread Nako is part of.",
+  "You see the instructions Nako follows in this channel, the recent messages, and the new message. Answer RESPOND when the message asks Nako something, follows up on Nako's work or reply, needs an action Nako owns, or the channel instructions say Nako should speak up. Answer SKIP for acknowledgments, people talking to each other, and anything Nako would only echo.",
+  "When unsure, answer RESPOND: Nako can still stay silent after reading it.",
+  "Reply with RESPOND or SKIP alone on the first line, then one short line giving the reason.",
+].join("\n");
+
 const BUILTIN_COMMANDS: CommandInfo[] = [
   { name: "stop", description: "Stop the running turn", skill: false },
   { name: "compact", description: "Summarize older turns to free context space", skill: false },
+  { name: "handoff", description: "Continue in a fresh thread from a note Nako writes; add a goal or leave it to her", skill: false },
   { name: "status", description: "Show profile, active model, and connected MCP servers", skill: false },
-  { name: "model", description: "Switch this chat's model (/model provider/model or /model reset)", skill: false },
+  { name: "model", description: "Switch this chat to a named preset (/model preset name or /model reset)", skill: false },
 ];
+
+/** `/skill:<name>` at the start of the text or after whitespace. */
+const SKILL_REF = /(?:^|\s)\/skill:([a-z0-9][a-z0-9_-]*)/g;
 
 const PROVIDER_META: Record<
   string,
@@ -81,6 +97,14 @@ const PROVIDER_META: Record<
     signupUrl: "https://openrouter.ai/keys",
     command: "",
   },
+  fireworks: {
+    description: "Fireworks Nexus Auto",
+    kind: "key",
+    envVar: "FIREWORKS_API_KEY",
+    envVars: ["FIREWORKS_API_KEY"],
+    signupUrl: "https://nexus.fireworks.ai/settings/api-keys",
+    command: "",
+  },
   gemini: {
     description: "Google Gemini API",
     kind: "key",
@@ -99,16 +123,34 @@ const PROVIDER_META: Record<
   },
 };
 
+/** ElevenLabs reads replies aloud; its key lives in the profile's vault, where the portal's voice reads it. */
+const ELEVENLABS = {
+  slug: "elevenlabs",
+  label: "ElevenLabs",
+  description: "ElevenLabs text to speech, for reading replies aloud",
+  kind: "key" as const,
+  command: "",
+  env_var: "ELEVENLABS_API_KEY",
+  env_vars: ["ELEVENLABS_API_KEY"],
+  signup_url: "https://elevenlabs.io/app/settings/api-keys",
+};
+
 const EFFORT_PROVIDERS = new Set(["anthropic", "claude-subscription", "openai", "openai-codex"]);
 const MODELS_TTL_MS = 60_000;
 
+const PresetsSchema = z.array(z.object({ id: z.string(), name: z.string(), instructions: z.string().optional(), pick: z.object({ provider: z.string(), model: z.string(), effort: z.string(), speed: z.string() }) }));
+
 const ModelBodySchema = z.looseObject({
+  presetId: z.string().optional(),
   provider: z.string().optional(),
   model: z.string().optional(),
   effort: z.string().optional(),
   speed: z.enum(["", "normal", "fast", "ultrafast"]).optional(),
   reset: z.boolean().optional(),
 });
+
+/** The model a chat left on a switch, kept until its next turn hands off. */
+const SwitchSchema = z.object({ provider: z.string(), model: z.string() });
 
 const SecretResolveSchema = z.looseObject({
   value: z.string().optional(),
@@ -123,7 +165,6 @@ type ProfileContext = {
   auth: AuthLoader;
   registry: ProviderRegistry;
   claudeResets: ClaudeResets;
-  memory: MemoryStore;
   skills: SkillsStore;
   tools: BuiltinTools;
   mcp: McpManager;
@@ -138,9 +179,16 @@ export type AgentFacadeOptions = {
   portalDir?: string;
   portalApiCall?: PortalApiCall;
   onSendMessage?: SendMessageFn;
+  slackActions?: () => SlackActions | null;
   runCronJob?: (job: CronJob, ctx: ToolContext) => Promise<unknown>;
   onProcessExit?: BuiltinToolDeps["onProcessExit"];
 };
+
+/** The live tool id a turn sends while it writes a handoff note. */
+const HANDOFF_LIVE_ID = "handoff";
+
+/** How to find earlier context; history_query's own description holds the tables. */
+const LOOKUP_HINT = "Past context: before answering about earlier work, a person, a decision, or anything Slack or Discord said, look it up with history_query (read-only SQL over every chat, tool call and Slack/Discord message) instead of guessing. Search wide first (FTS or LIKE), then read the matching thread.";
 
 /** What a Discord guest may use: searching the web, and nothing that reads this machine or the network behind it. */
 const GUEST_TOOLS = new Set(["web_search"]);
@@ -161,16 +209,22 @@ const TOOLSET_BY_TOOL: Record<string, string> = {
   execute_code: "code_execution",
   image_generate: "image_gen",
   cronjob_manage: "cronjob",
-  memory: "memory",
   skills_list: "skills",
   skill_view: "skills",
   skill_manage: "skills",
   session_search: "session_search",
+  history_query: "session_search",
   todo_list: "todo",
   secret_list: "secrets",
   secret_request: "secrets",
   secret_share: "secrets",
+  access_manage: "access",
   send_message: "messaging",
+  slack_message: "messaging",
+  slack_file_download: "messaging",
+  mcp_signin: "connections",
+  preset_manage: "presets",
+  spawn_thread: "groups",
   group_list: "groups",
   group_overview: "groups",
   group_create: "groups",
@@ -179,9 +233,6 @@ const TOOLSET_BY_TOOL: Record<string, string> = {
   group_delete: "groups",
   group_add: "groups",
   group_remove: "groups",
-  pr_attach: "prs",
-  pr_detach: "prs",
-  pr_list: "prs",
 };
 
 const McpAddBodySchema = z.looseObject({
@@ -345,6 +396,12 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     this.#runtime.emit("providers_changed");
   });
   readonly #activeAsks = new Map<string, TurnCallbacks["ask"]>();
+  #mcpSignIns: McpSignIns | null = null;
+
+  get #signInsMcp(): McpSignIns {
+    this.#mcpSignIns ??= new McpSignIns(this.#options.fetch);
+    return this.#mcpSignIns;
+  }
 
   constructor(runtime: NakoRuntime, options: AgentFacadeOptions = {}) {
     this.#runtime = runtime;
@@ -353,10 +410,18 @@ class WiredAgentFacade implements AgentRuntimeFacade {
 
   #getContext(profile: string): ProfileContext {
     let ctx = this.#contexts.get(profile);
-    if (ctx) return ctx;
+    if (ctx) {
+      // Edits to config.yaml reach the next turn without a restart.
+      const config = liveProfileConfig(ctx.profileHome);
+      if (config !== ctx.config) {
+        ctx.config = config;
+        ctx.registry.useConfig(config);
+      }
+      return ctx;
+    }
 
     const profileHome = this.#runtime.profileHome(profile);
-    const config = loadProfileConfig(profileHome);
+    const config = liveProfileConfig(profileHome);
     const env: Record<string, string | undefined> = { ...process.env, ...loadProfileEnv(profileHome) };
     const auth = new AuthLoader({
       config, profileHome,
@@ -372,7 +437,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       baseUrls: this.#options.baseUrls,
     });
     registry.claude.warmer.onEdge = (sessionId) => void this.#runtime.whenIdle(sessionId, () => this.#compactAtCacheEdge(profile, sessionId));
-    const memory = new MemoryStore(profileHome, config.memory?.user_char_limit);
+    foldMemoryIntoSoul(profileHome);
     const skills = new SkillsStore(profileHome);
     const vault = this.#runtime.vault(profile);
 
@@ -380,13 +445,20 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       profileHome,
       config,
       env,
-      memory,
       skills,
       sessions: this.#runtime.store,
+      access: this.#runtime.access,
+      historyPath: this.#historyPath(),
       vault,
       portalDir: this.#options.portalDir,
       portalApiCall: this.#options.portalApiCall,
       onSendMessage: this.#options.onSendMessage,
+      slackActions: this.#options.slackActions,
+      mcpSignIn: {
+        // A pasted link finishes the sign-in, so a loopback address works for any server.
+        start: (p, server) => this.mcpStartSignin(p, server, "http://127.0.0.1:8765/mcp/oauth/callback") as Promise<McpSignInSnapshot>,
+        finish: (server, code, state, error, iss) => this.mcpOauthCallback(server, code, state, error, iss),
+      },
       runCronJob: this.#options.runCronJob,
       onProcessExit: this.#options.onProcessExit,
       onSecretRequest: async (req) => {
@@ -415,7 +487,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       fetch: this.#options.fetch,
     });
 
-    ctx = { profile, profileHome, config, env, auth, registry, claudeResets: new ClaudeResets(this.#options.fetch ?? fetch), memory, skills, tools, mcp, modelsCache: null };
+    ctx = { profile, profileHome, config, env, auth, registry, claudeResets: new ClaudeResets(this.#options.fetch ?? fetch), skills, tools, mcp, modelsCache: null };
     this.#contexts.set(profile, ctx);
 
     if ((this.#options.connectMcp ?? true) && Object.keys(config.mcp_servers ?? {}).length > 0) {
@@ -469,8 +541,25 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     return { provider, model: ctx.config.model?.default || "" };
   }
 
+  async #presets(profile: string) {
+    const call = this.#options.portalApiCall ?? makePortalCaller(this.#options.portalDir ?? join(this.#runtime.profileHome("default"), "nako-portal"));
+    return PresetsSchema.parse(await call("GET", `/profiles/${encodeURIComponent(profile)}/presets`));
+  }
+
+  async #presetSelection(profile: string, body: unknown) {
+    const parsed = ModelBodySchema.parse(body ?? {});
+    if (!parsed.presetId) return parsed;
+    const preset = (await this.#presets(profile)).find(p => p.id === parsed.presetId);
+    if (!preset) throw new Error("No preset with that ID");
+    return ModelBodySchema.parse({ ...preset.pick, presetId: preset.id });
+  }
+
+  async #presetId(profile: string, sessionId: string, overridden: boolean) {
+    return await this.#runtime.store.getKv(`session_preset:${sessionId}`) || (!overridden && await this.#runtime.store.getKv(`profile_preset:${profile}`)) || undefined;
+  }
+
   async #handleSlashCommand(request: TurnRequest, ctx: ProfileContext): Promise<TurnOutput | null> {
-    const trimmed = request.text.trim();
+    const trimmed = request.text.trim().replace(/^!model(?=\s|$)/, "/model");
     if (!trimmed.startsWith("/")) return null;
     const [cmd, ...rest] = trimmed.split(/\s+/);
     const arg = rest.join(" ").trim();
@@ -509,48 +598,108 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       return { text: summary.compacted ? "compacted older turns into a summary." : "nothing needed compaction.", outcome: "success" };
     }
 
+    if (cmd === "/handoff" && !this.#handoffSettings(ctx, request.session.source, await this.#guest(request))) {
+      return { text: "handoff is off for this chat.", outcome: "failure" };
+    }
+
     if (cmd === "/model") {
+      if (await this.#guest(request)) return { text: "preset selection is owner-only.", outcome: "failure" };
+      if (arg.toLowerCase() === "reset") {
+        await this.setSessionModel(request.profile, request.session.id, { reset: true });
+        return { text: "reset this chat to the profile default.", outcome: "success" };
+      }
+      const presets = await this.#presets(request.profile);
       if (!arg) {
-        const cur = this.#resolveRoutes(ctx, request.session.provider, request.session.model)[0];
-        return { text: cur ? `current model: ${cur.provider}/${cur.model}` : "no model configured.", outcome: "success" };
+        const id = await this.#presetId(request.profile, request.session.id, Boolean(request.session.model || request.session.provider));
+        return { text: `current preset: ${presets.find(p => p.id === id)?.name ?? "none"}. available presets: ${presets.map(p => p.name).join(", ") || "none"}.`, outcome: "success" };
       }
-      if (arg === "reset") {
-        await this.#runtime.store.setSessionModel(request.session.id, null, null);
-        return { text: "reset this chat to the profile default model.", outcome: "success" };
-      }
-      const slash = arg.indexOf("/");
-      const provider = slash > 0 ? canonicalProviderId(arg.slice(0, slash)) : (this.#resolveRoutes(ctx)[0]?.provider ?? null);
-      const model = slash > 0 ? arg.slice(slash + 1) : arg;
-      await this.#runtime.store.setSessionModel(request.session.id, model, provider);
-      return { text: `switched this chat to ${provider ? `${provider}/` : ""}${model}.`, outcome: "success" };
+      const matches = presets.filter(p => p.name.toLowerCase() === arg.toLowerCase());
+      if (matches.length !== 1) return { text: `unknown or ambiguous preset: ${arg}. use !model to list presets.`, outcome: "failure" };
+      const preset = matches[0]!;
+      await this.setSessionModel(request.profile, request.session.id, { presetId: preset.id });
+      return { text: `switched this chat to ${preset.name}.`, outcome: "success" };
     }
 
     return null;
   }
 
-  /** A Discord chat a guest opened; it gets no tools, memory or skills. */
-  #guest(request: TurnRequest, ctx: ProfileContext): boolean {
-    return request.session.source === "discord" && discordGuest(request.session.user_id, discordOwners(ctx.env));
+  /** Each `/skill:<name>` in the message loads that skill into the turn, kept out of the chat's view. */
+  async #loadNamedSkills(request: TurnRequest, ctx: ProfileContext): Promise<void> {
+    if (await this.#guest(request)) return;
+    const names = new Set([...request.text.matchAll(SKILL_REF)].map(m => m[1]!));
+    for (const name of names) {
+      if (!ctx.skills.find(name)) continue;
+      const skill = ctx.skills.view(name);
+      await this.#runtime.store.appendMessage({
+        sessionId: request.session.id,
+        role: "user",
+        content: `[The user loaded the "${name}" skill with /skill:${name}. Follow it. Its folder is ${skill.dir}.]\n\n${skill.content}`,
+        displayKind: "skill",
+      });
+    }
+  }
+
+  /** Whether a chat hands off to a fresh thread when full; off for scheduled work and guests, or with compression.handoff: false. */
+  #handoffSettings(ctx: ProfileContext, source: string, guest: boolean): boolean {
+    return !guest && !MACHINE_SOURCES.has(source) && ctx.config.compression?.handoff !== false;
+  }
+
+  /**
+   * This turn's handoff settings. A `/handoff [goal]` message hands off right away, and so does the
+   * first turn after a model switch, with the note written by the model the chat is leaving.
+   */
+  async #handoffFor(request: TurnRequest, ctx: ProfileContext, guest: boolean) {
+    if (!this.#handoffSettings(ctx, request.session.source, guest)) return false;
+    const text = request.text.trim();
+    if (/^\/handoff(?:\s|$)/.test(text)) {
+      const goal = text.slice("/handoff".length).trim();
+      return { now: goal ? `the user asked to continue in a fresh thread; next: ${goal}` : "the user asked to continue in a fresh thread; carry on with the latest task" };
+    }
+    const left = SwitchSchema.safeParse(JSON.parse(await this.#runtime.store.getKv(`handoff_from:${request.session.id}`) || "null"));
+    if (!left.success) return {};
+    const now = this.#turnModel(request, ctx);
+    const noteRoutes = this.#resolveRoutes(ctx, left.data.provider, left.data.model);
+    return {
+      now: `the user switched this chat from ${left.data.model} to ${now.model ?? "another model"}, and the next thread runs on that model`,
+      ...(noteRoutes.length > 0 ? { noteRoutes } : {}),
+    };
+  }
+
+  /** The model a chat runs on now, for spotting a switch. */
+  #chatModel(ctx: ProfileContext, session: { provider: string | null; model: string | null }) {
+    const def = this.#defaultModelOf(ctx);
+    return { provider: session.provider ?? def.provider, model: session.model ?? def.model };
+  }
+
+  /** The SQLite file this Nako keeps chats in; none on Postgres or in memory. */
+  #historyPath(): string | undefined {
+    const target = loadProfileConfig(this.#runtime.rootHome).database?.url ?? join(this.#runtime.rootHome, "state.db");
+    return isPostgresUrl(target) || !existsSync(target) ? undefined : target;
+  }
+
+  /** A Discord chat a guest opened; it gets no tools, skills or owner-only instructions. */
+  async #guest(request: TurnRequest): Promise<boolean> {
+    return request.session.source === "discord" && discordGuest(request.session.user_id, await this.#runtime.access.get(request.profile, "discord-owners"));
   }
 
   /** The turn as it runs: a guest's turn has every toolset removed. */
-  #scoped(turn: TurnRequest, ctx: ProfileContext): TurnRequest {
-    return this.#guest(turn, ctx) ? { ...turn, enabledToolsets: [] } : turn;
+  #scoped(turn: TurnRequest, guest: boolean): TurnRequest {
+    return guest ? { ...turn, enabledToolsets: [] } : turn;
   }
 
   /** The tools a turn may see and call: a guest gets only GUEST_TOOLS, by name. */
-  #toolSpecs(request: TurnRequest, ctx: ProfileContext, specs: ToolSchemaSpec[]): ToolSchemaSpec[] {
-    if (!this.#guest(request, ctx)) return filterToolsForToolsets(specs, request.enabledToolsets, Object.keys(ctx.config.mcp_servers ?? {}));
+  #toolSpecs(request: TurnRequest, ctx: ProfileContext, specs: ToolSchemaSpec[], guest: boolean): ToolSchemaSpec[] {
+    if (!guest) return filterToolsForToolsets(specs, request.enabledToolsets, Object.keys(ctx.config.mcp_servers ?? {}));
     return specs.filter(spec => GUEST_TOOLS.has(spec.name));
   }
 
-  #sessionPrompt(request: TurnRequest, ctx: ProfileContext): Promise<string> {
+  async #sessionPrompt(request: TurnRequest, ctx: ProfileContext): Promise<string> {
     const slack = slackSettings(ctx.config);
     const channel = (request.session.chat_id ?? "").split(":")[0]!;
-    const guest = this.#guest(request, ctx);
+    const guest = await this.#guest(request);
     const extra =
       request.session.source === "portal"
-        ? "You are chatting in the user's private Nako Portal app. End every reply with <signoff>...</signoff> on its own line: a 3-9 word lowercase aside about the specific thing you just did."
+        ? "You are chatting in the user's private Nako Portal app. End every reply with <signoff>...</signoff> on its own line: a 3-9 word lowercase aside about the specific thing you just did. The user tags chats as @session:<id> (read it with session_search session_id) and chat groups as @group:<id> (read it with group_overview)."
         : request.session.source === "slack"
           ? [slackSilenceHint, slackSenderHint, slack.append, slack.channelPrompts[channel]].filter(Boolean).join("\n\n")
           : request.session.source === "discord"
@@ -558,11 +707,9 @@ class WiredAgentFacade implements AgentRuntimeFacade {
             : undefined;
     return this.#runtime.store.sessionPrompt(request.session.id, request.profile, () => buildSystemPrompt({
       profileHome: request.profileHome,
-      soul: request.systemPrompt,
-      memory: guest ? undefined : ctx.memory,
+      soul: guest ? request.systemPrompt.split(OWNER_ONLY_MARK)[0]!.trimEnd() : request.systemPrompt,
       skills: guest ? undefined : ctx.skills,
-      userProfileEnabled: ctx.config.memory?.user_profile_enabled,
-      extra,
+      extra: guest ? extra : [extra, LOOKUP_HINT].filter(Boolean).join("\n\n"),
     }));
   }
 
@@ -574,7 +721,8 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   async #compactAtCacheEdge(profile: string, sessionId: string): Promise<void> {
     const ctx = this.#getContext(profile);
     const session = await this.#runtime.store.getSession(sessionId);
-    if (!session || MACHINE_SOURCES.has(session.source)) return;
+    // A chat that hands off keeps its full history until then.
+    if (!session || MACHINE_SOURCES.has(session.source) || this.#handoffSettings(ctx, session.source, false)) return;
     const routes = this.#resolveRoutes(ctx, session.provider, session.model);
     if (routes.length === 0) return;
     const contextWindow = Math.min(...routes.map(route => contextWindowFor(route.model)));
@@ -586,21 +734,36 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       .catch(() => undefined);
   }
 
-  async #resolveEffort(request: TurnRequest, ctx: ProfileContext): Promise<string | undefined> {
+  /** The turn's model: the request's, else the chat's, else the one `slack.channel_models` pins for its channel. */
+  #turnModel(request: Pick<TurnRequest, "session" | "provider" | "model">, ctx: ProfileContext) {
+    const { session } = request;
+    const pinned = session.source === "slack" && !session.model && !session.provider
+      ? slackSettings(ctx.config).channelModels[(session.chat_id ?? "").split(":")[0]!]
+      : undefined;
+    return {
+      provider: request.provider ?? session.provider ?? pinned?.provider,
+      model: request.model ?? session.model ?? pinned?.model,
+      effort: pinned?.effort,
+      speed: pinned?.speed,
+    };
+  }
+
+  async #resolveEffort(request: Pick<TurnRequest, "session" | "reasoningEffort">, ctx: ProfileContext, channelEffort?: string): Promise<string | undefined> {
     if (request.reasoningEffort) return request.reasoningEffort;
     const saved = await this.#runtime.store.getKv(`session_effort:${request.session.id}`);
     if (saved) return saved;
+    if (channelEffort) return channelEffort;
     const configured = ctx.config.model?.reasoning_effort;
     return typeof configured === "string" && configured ? configured : undefined;
   }
 
-  #agyHost(request: TurnRequest, ctx: ProfileContext, cwd: string, callbacks: TurnCallbacks): AgentToolHost {
+  #agyHost(request: TurnRequest, ctx: ProfileContext, cwd: string, callbacks: TurnCallbacks, guest: boolean): AgentToolHost {
     // A restricted turn runs its selected tools through MCP. The ordinary coding turn
     // gives the provider its workspace and only publishes Nako capabilities over MCP.
     const nativeTools = request.enabledToolsets == null;
     const providerTools = new ToolRegistry();
     const all = ctx.tools.registry.list();
-    const enabled = this.#toolSpecs(request, ctx, all.map(t => ctx.tools.registry.spec(t)));
+    const enabled = this.#toolSpecs(request, ctx, all.map(t => ctx.tools.registry.spec(t)), guest);
     const names = new Set(enabled.map(t => t.name));
     const native = new Set(["file", "terminal", "web", "vision", "code_execution", "todo"]);
     providerTools.registerAll(all.filter(t => names.has(t.name) && !(nativeTools && native.has(TOOLSET_BY_TOOL[t.name] ?? ""))));
@@ -620,17 +783,34 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     };
   }
 
+  #instructionsFor(preset: z.infer<typeof PresetsSchema>[number] | undefined, route: ModelRoute) {
+    return preset && canonicalProviderId(preset.pick.provider) === route.provider && preset.pick.model === route.model ? preset.instructions : undefined;
+  }
+
+  async #turnPreset(request: TurnRequest, ctx: ProfileContext) {
+    const pick = this.#turnModel(request, ctx);
+    if (await this.#guest(request)) return { pick };
+    if (request.preset) {
+      const presets = await this.#presets(request.profile);
+      const matches = presets.filter(p => p.id === request.preset || p.name.toLowerCase() === request.preset!.toLowerCase());
+      if (matches.length !== 1) throw new Error(`Unknown or ambiguous preset: ${request.preset}`);
+      const preset = matches[0]!;
+      return { pick: preset.pick, preset };
+    }
+    const id = await this.#presetId(request.profile, request.session.id, Boolean(pick.model || pick.provider));
+    return { pick, preset: id ? (await this.#presets(request.profile)).find(p => p.id === id) : undefined };
+  }
+
   async runTurn(turn: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
     const ctx = this.#getContext(turn.profile);
-    const request = this.#scoped(turn, ctx);
+    const guest = await this.#guest(turn);
+    const request = this.#scoped(turn, guest);
     const slash = await this.#handleSlashCommand(request, ctx);
     if (slash) return slash;
+    await this.#loadNamedSkills(request, ctx);
 
-    const routes = this.#resolveRoutes(
-      ctx,
-      request.provider ?? request.session.provider,
-      request.model ?? request.session.model,
-    );
+    const { pick, preset } = await this.#turnPreset(request, ctx);
+    const routes = this.#resolveRoutes(ctx, pick.provider, pick.model);
     if (routes.length === 0) {
       return {
         text: "no model provider is configured for this profile yet. check .env, auth.json, or claude-logins.",
@@ -639,12 +819,15 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     }
 
     const cwd = request.workdir || request.session.cwd || ctx.config.terminal?.cwd || process.cwd();
-    const systemPrompt = await span("build prompt", () => this.#sessionPrompt(request, ctx));
-    const reasoningEffort = await span("read chat settings", () => this.#resolveEffort(request, ctx));
-    const serviceTier = await span("read chat settings", () => this.#sessionTier(ctx, request.session.id, routes[0]!));
-    const specs = this.#toolSpecs(request, ctx, ctx.tools.registry.specs());
+    const origin = guest ? null : await readTaskOrigin(this.#runtime.store, request.session.id);
+    // Read every turn rather than frozen in the prompt snapshot, so a later rule from the requester applies.
+    const systemPrompt = [await span("build prompt", () => this.#sessionPrompt(request, ctx)), origin ? describeTaskOrigin(origin) : ""].filter(Boolean).join("\n\n");
+    const reasoningEffort = await span("read chat settings", () => this.#resolveEffort(request, ctx, pick.effort));
+    const serviceTier = await span("read chat settings", () => this.#sessionTier(ctx, request.session.id, routes[0]!, pick.speed));
+    const specs = this.#toolSpecs(request, ctx, ctx.tools.registry.specs(), guest);
     const callable = new Set(specs.map(spec => spec.name));
 
+    const handoff = await this.#handoffFor(request, ctx, guest);
     let roundText = "";
     this.#activeAsks.set(request.session.id, callbacks.ask);
     try {
@@ -653,11 +836,12 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         sessionId: request.session.id,
         routes,
         systemPrompt,
+        presetInstructions: this.#instructionsFor(preset, routes[0]!),
         tools: specs,
-        agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, cwd, callbacks) : undefined,
+        agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, cwd, callbacks, guest) : undefined,
         executor: {
           // A call to a tool the turn wasn't given never runs (tool_call reaches the rest through itself).
-          execute: (call: ToolCall, toolCtx) => callable.has(call.name) || !this.#guest(request, ctx)
+          execute: (call: ToolCall, toolCtx) => callable.has(call.name) || !guest
             ? ctx.tools.registry.call(call.name, call.arguments, toolCtx)
             : Promise.resolve({ error: `"${call.name}" isn't available here` }),
         },
@@ -674,6 +858,8 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         serviceTier,
         signal: request.signal,
         maxTurns: ctx.config.agent?.max_turns ?? 60,
+        handoff,
+        checkDelivery: !guest,
         callbacks: {
           onTextDelta: (delta) => {
             roundText += delta;
@@ -694,9 +880,14 @@ class WiredAgentFacade implements AgentRuntimeFacade {
           onSteer: (text, id, rowId) => {
             callbacks.steer?.({ id, text, rowId });
           },
+          // Sent as a live tool so every surface that follows tools hears it; the portal shows it as a label.
+          onHandoffStart: () => {
+            callbacks.tool({ callId: HANDOFF_LIVE_ID, name: HANDOFF_LIVE_ID, context: "", state: "running" });
+          },
         },
       });
 
+      if (result.status === "handoff") return { text: "", outcome: "success", persisted: true, handoff: result.handoff };
       if (result.status === "paused") return { text: "", outcome: "cancelled", persisted: true, paused: true };
       const outcome = result.status === "completed" ? "success" : result.status === "interrupted" ? "cancelled" : "failure";
       if (outcome === "failure") {
@@ -729,13 +920,16 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const antigravity = agy?.kind === "cli" ? agyUsage(agy.command) : Promise.resolve(null);
     const routerKey = ctx.auth.peek("openrouter");
     const router = routerKey ? openRouterUsage(routerKey, this.#options.fetch ?? fetch, this.#options.baseUrls?.openrouter) : null;
-    const [claudeAccounts, codexAccount, agyWindows, routerAccount] = await Promise.all([claude, codex, antigravity, router]);
+    const voiceKey = this.#runtime.vault(profile).get(ELEVENLABS.env_var);
+    const voice = voiceKey ? elevenLabsUsage(voiceKey, this.#options.fetch ?? fetch, this.#options.baseUrls?.elevenlabs) : null;
+    const [claudeAccounts, codexAccount, agyWindows, routerAccount, voiceAccount] = await Promise.all([claude, codex, antigravity, router, voice]);
     const rows = [];
     if (claudeAccounts.length) rows.push({ provider: "claude-subscription", label: "Claude subscription", accounts: claudeAccounts });
     if (codexAccount) rows.push({ provider: "openai-codex", label: "ChatGPT (Codex)", accounts: [{ label: "", ...codexAccount,
       note: codexAccount.windows.length ? null : "Usage could not be read from ChatGPT" }] });
     if (agyWindows?.length) rows.push({ provider: "antigravity", label: "Antigravity", accounts: [{ label: "", windows: agyWindows, note: null }] });
     if (routerAccount) rows.push({ provider: "openrouter", label: "OpenRouter", accounts: [routerAccount] });
+    if (voiceAccount) rows.push({ provider: "elevenlabs", label: "ElevenLabs", accounts: [voiceAccount] });
     return rows;
   }
 
@@ -764,8 +958,9 @@ class WiredAgentFacade implements AgentRuntimeFacade {
 
   providers(profile: string): Promise<unknown[]> {
     const ctx = this.#getContext(profile);
-    return Promise.resolve(
-      ctx.registry.status().map((s) => {
+    const voice = this.#runtime.vault(profile).about(ELEVENLABS.env_var) !== null;
+    return Promise.resolve([
+      ...ctx.registry.status().map((s) => {
         const meta = PROVIDER_META[s.id];
         return Object.assign({
           slug: s.id,
@@ -780,10 +975,18 @@ class WiredAgentFacade implements AgentRuntimeFacade {
           signup_url: meta?.signupUrl ?? "",
         }, accountSettings(ctx.profileHome, s.id));
       }),
-    );
+      { ...ELEVENLABS, connected: voice, source: voice ? ELEVENLABS.env_var : "" },
+    ]);
   }
 
   async setProviderKey(profile: string, slug: string, value: string): Promise<void> {
+    if (slug === ELEVENLABS.slug) {
+      if (!value.trim()) throw new Error("API key cannot be empty");
+      this.#runtime.vault(profile).put(ELEVENLABS.env_var, value.trim(), { note: "ElevenLabs key for reading replies aloud", origin: "you" });
+      this.#runtime.emit("secrets_changed");
+      this.#runtime.emit("providers_changed");
+      return;
+    }
     const canonical = canonicalProviderId(slug);
     const meta = PROVIDER_META[canonical];
     if (!meta || meta.kind !== "key" || !meta.envVar) {
@@ -796,6 +999,12 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   async removeProviderKey(profile: string, slug: string): Promise<void> {
+    if (slug === ELEVENLABS.slug) {
+      this.#runtime.vault(profile).remove(ELEVENLABS.env_var);
+      this.#runtime.emit("secrets_changed");
+      this.#runtime.emit("providers_changed");
+      return;
+    }
     const canonical = canonicalProviderId(slug);
     const meta = PROVIDER_META[canonical];
     if (!meta || meta.envVars.length === 0) {
@@ -837,12 +1046,12 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     return tier === "priority" ? "fast" : typeof tier === "string" ? tier : "";
   }
 
-  async #sessionSpeed(ctx: ProfileContext, sessionId: string) {
-    return await this.#runtime.store.getKv(`session_speed:${sessionId}`) || this.#profileSpeed(ctx);
+  async #sessionSpeed(ctx: ProfileContext, sessionId: string, channelSpeed?: string) {
+    return await this.#runtime.store.getKv(`session_speed:${sessionId}`) || channelSpeed || this.#profileSpeed(ctx);
   }
 
-  async #sessionTier(ctx: ProfileContext, sessionId: string, route: ModelRoute) {
-    const speed = await this.#sessionSpeed(ctx, sessionId);
+  async #sessionTier(ctx: ProfileContext, sessionId: string, route: ModelRoute, channelSpeed?: string) {
+    const speed = await this.#sessionSpeed(ctx, sessionId, channelSpeed);
     if (!optionsFor(route.provider, route.model).speeds.includes(speed) || speed === "normal") return undefined;
     return speed === "fast" ? "priority" : speed;
   }
@@ -851,7 +1060,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const ctx = this.#getContext(profile);
     const cur = this.#defaultModelOf(ctx);
     const effort = typeof ctx.config.model?.reasoning_effort === "string" ? ctx.config.model.reasoning_effort : "";
-    return { ...cur, ...(effort ? { effort } : {}), speed: this.#profileSpeed(ctx), ...optionsFor(cur.provider, cur.model),
+    return { ...cur, presetId: await this.#runtime.store.getKv(`profile_preset:${profile}`) || undefined, ...(effort ? { effort } : {}), speed: this.#profileSpeed(ctx), ...optionsFor(cur.provider, cur.model),
       cacheRates6h: await this.#runtime.store.portalCacheRates(profile) };
   }
 
@@ -860,32 +1069,34 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   async setModelOptions(profile: string, body: unknown): Promise<void> {
-    const parsed = ModelBodySchema.parse(body ?? {});
+    const parsed = await this.#presetSelection(profile, body);
     const ctx = this.#getContext(profile);
     const cur = this.#defaultModelOf(ctx);
     const provider = canonicalProviderId(parsed.provider ?? cur.provider);
     const model = parsed.model ?? cur.model;
     if (!provider || !model) throw new Error("Pick a provider and model");
     updateConfigModel(ctx.profileHome, provider, model, parsed.effort, parsed.speed);
+    await this.#runtime.store.setKv(`profile_preset:${profile}`, parsed.presetId ?? "");
     await this.#reloadProfile(profile);
     this.#runtime.emit("providers_changed");
   }
 
-  async sessionModel(profile: string, sessionId: string): Promise<unknown> {
+  async sessionModel(profile: string, sessionId: string) {
     const ctx = this.#getContext(profile);
     const session = await this.#runtime.store.getSession(sessionId);
-    if (!session) throw new Error("No chat with that id");
+    if (!session || (session.profile_name ?? "default") !== profile) throw new Error("No chat with that id");
     const def = this.#defaultModelOf(ctx);
     const provider = session.provider ? canonicalProviderId(session.provider) : def.provider;
     const model = session.model ?? def.model;
     const savedEffort = await this.#runtime.store.getKv(`session_effort:${sessionId}`);
     const defaultEffort = typeof ctx.config.model?.reasoning_effort === "string" ? ctx.config.model.reasoning_effort : "";
-    const effort = savedEffort ?? defaultEffort;
+    const effort = savedEffort || defaultEffort;
     return {
       provider,
       model,
       ...(effort ? { effort } : {}),
       cacheRates6h: await this.#runtime.store.portalCacheRates(profile),
+      presetId: await this.#presetId(profile, sessionId, Boolean(session.model || session.provider)),
       overridden: Boolean(session.model || session.provider || savedEffort),
       speed: await this.#sessionSpeed(ctx, sessionId),
       ...optionsFor(provider, model),
@@ -899,11 +1110,12 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   async setSessionModel(profile: string, sessionId: string, body: unknown): Promise<unknown> {
-    const parsed = ModelBodySchema.parse(body ?? {});
+    const parsed = await this.#presetSelection(profile, body);
     const session = await this.#runtime.store.getSession(sessionId);
-    if (!session) throw new Error("No chat with that id");
+    if (!session || (session.profile_name ?? "default") !== profile) throw new Error("No chat with that id");
     const ctx = this.#getContext(profile);
     const def = this.#defaultModelOf(ctx);
+    const before = this.#chatModel(ctx, session);
     if (parsed.reset) {
       await this.#runtime.store.setSessionModel(sessionId, null, null);
       await this.#runtime.store.setKv(`session_effort:${sessionId}`, "");
@@ -919,22 +1131,24 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         await this.#runtime.store.setKv(`session_effort:${sessionId}`, parsed.effort);
       }
     }
-    const providers = await this.models(profile);
-    const updated = (await this.#runtime.store.getSession(sessionId))!;
-    const provider = updated.provider ? canonicalProviderId(updated.provider) : def.provider;
-    const model = updated.model ?? def.model;
-    const savedEffort = await this.#runtime.store.getKv(`session_effort:${sessionId}`);
-    const defaultEffort = typeof ctx.config.model?.reasoning_effort === "string" ? ctx.config.model.reasoning_effort : "";
-    const effort = savedEffort || defaultEffort;
-    return {
-      provider,
-      model,
-      ...(effort ? { effort } : {}),
-      providers,
-      overridden: Boolean(updated.model || updated.provider || savedEffort),
-      speed: await this.#sessionSpeed(ctx, sessionId),
-      ...optionsFor(provider, model),
-    };
+    await this.#runtime.store.setKv(`session_preset:${sessionId}`, parsed.presetId ?? "");
+    await this.#noteSwitch(ctx, sessionId, before);
+    return this.sessionModel(profile, sessionId);
+  }
+
+  /**
+   * A chat with history that moves to another model hands off on its next turn, so the new model starts
+   * from a note instead of a transcript it may not fit or read the same way. Switching back undoes it.
+   */
+  async #noteSwitch(ctx: ProfileContext, sessionId: string, before: { provider: string; model: string }): Promise<void> {
+    const session = await this.#runtime.store.getSession(sessionId);
+    if (!session || session.message_count === 0) return;
+    const key = `handoff_from:${sessionId}`;
+    const left = SwitchSchema.safeParse(JSON.parse(await this.#runtime.store.getKv(key) || "null"));
+    const from = left.success ? left.data : before;
+    const after = this.#chatModel(ctx, session);
+    if (canonicalProviderId(after.provider) === canonicalProviderId(from.provider) && after.model === from.model) await this.#runtime.store.deleteKv(key);
+    else await this.#runtime.store.setKv(key, JSON.stringify(from));
   }
 
   mcpServers(profile: string): Promise<unknown> {
@@ -1007,6 +1221,94 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     });
     await this.#reloadProfile(profile);
     this.#runtime.emit("mcp_changed");
+  }
+
+  async mcpStartSignin(profile: string, name: string, redirectUri: string): Promise<unknown> {
+    const ctx = this.#getContext(profile);
+    const cfg = ctx.config.mcp_servers?.[name];
+    if (!cfg) throw new Error(`No MCP server named "${name}"`);
+    if (!cfg.url) throw new Error("Servers run by a command sign in with keys, not a browser");
+    const store = new McpTokenStore(join(ctx.profileHome, "mcp-tokens"), name);
+    return this.#signInsMcp.start(profile, name, cfg.url, store, redirectUri);
+  }
+
+  mcpSignin(flowId: string): unknown {
+    return this.#signInsMcp.poll(flowId);
+  }
+
+  mcpCancelSignin(flowId: string): void {
+    this.#signInsMcp.cancel(flowId);
+  }
+
+  async mcpOauthCallback(name: string, code: string | null, state: string | null, error: string | null, iss: string | null): Promise<string> {
+    const { outcome, flow } = await this.#signInsMcp.callback(name, { code, state, error, iss });
+    if (flow) {
+      // The new tokens are on disk: reconnect so its tools come back without a restart.
+      await this.#getContext(flow.profile).mcp.start(flow.name).catch(() => undefined);
+      this.#runtime.emit("mcp_changed");
+    }
+    return outcome;
+  }
+
+  async judgeSlack(profile: string, input: SlackJudgeInput): Promise<SlackVerdict | null> {
+    const ctx = this.#getContext(profile);
+    const slack = slackSettings(ctx.config);
+    const pick = await this.#judgePick(profile, ctx, input.sessionId);
+    const routes = this.#resolveRoutes(ctx, pick.provider, pick.model);
+    if (routes.length === 0) return null;
+    const rules = [slack.append, slack.channelPrompts[input.channel]].filter(Boolean).join("\n\n");
+    const prompt = [
+      `[Channel instructions Nako follows here]\n${rules || "(none)"}`,
+      `[Recent messages, oldest first]\n${input.recent || "(none)"}`,
+      `[New message]\n${input.message}`,
+    ].join("\n\n");
+    let text = "";
+    try {
+      for await (const { route, event } of streamWithFallback(routes, {
+        sessionId: input.sessionId,
+        source: "slack",
+        systemPrompt: SLACK_JUDGE_PROMPT,
+        messages: [{ role: "user", content: prompt }],
+        maxTokens: 200,
+        reasoningEffort: pick.effort || undefined,
+        signal: AbortSignal.timeout(SLACK_JUDGE_TIMEOUT_MS),
+      })) {
+        if (event.type === "text-delta") text += event.text;
+        else if (event.type === "usage") await this.#runtime.store.recordUsage({ sessionId: input.sessionId, model: route.model, provider: route.provider, ...event.usage, cacheable: false });
+      }
+    } catch (error) {
+      console.error("slack judge: couldn't decide", error);
+      return null;
+    }
+    const [first = "", ...rest] = text.trim().split("\n");
+    const verdict = first.trim().toUpperCase();
+    if (verdict !== "RESPOND" && verdict !== "SKIP") return null;
+    return { respond: verdict === "RESPOND", reason: rest.join(" ").trim() };
+  }
+
+  /** The judge's model: the preset picked in Settings, else whatever the chat itself runs on. */
+  async #judgePick(profile: string, ctx: ProfileContext, sessionId: string): Promise<{ provider?: string; model?: string; effort?: string }> {
+    const { presetId } = await this.slackJudge(profile);
+    if (presetId) {
+      const preset = (await this.#presets(profile)).find(p => p.id === presetId);
+      if (preset) return preset.pick;
+      console.error(`slack judge: preset ${presetId} is gone; using the chat's model`);
+    }
+    const session = await this.#runtime.store.getSession(sessionId);
+    if (!session) return {};
+    const pick = this.#turnModel({ session }, ctx);
+    return { provider: pick.provider, model: pick.model, effort: await this.#resolveEffort({ session }, ctx, pick.effort) };
+  }
+
+  async slackJudge(profile: string): Promise<{ presetId?: string }> {
+    return { presetId: await this.#runtime.store.getKv(`slack_judge_preset:${profile}`) || undefined };
+  }
+
+  async setSlackJudge(profile: string, body: unknown): Promise<void> {
+    const parsed = ModelBodySchema.parse(body ?? {});
+    if (!parsed.reset && !parsed.presetId) throw new Error("Pick a preset for the judge");
+    if (parsed.presetId && !(await this.#presets(profile)).some(p => p.id === parsed.presetId)) throw new Error("No preset with that ID");
+    await this.#runtime.store.setKv(`slack_judge_preset:${profile}`, parsed.reset ? "" : parsed.presetId!);
   }
 
   commands(profile: string): Promise<CommandInfo[]> {

@@ -4,7 +4,7 @@ import { api } from "@/lib/api"
 import { favorite, favoriteId, type ModelFavorite } from "@/lib/model-favorites"
 
 const selection = d.object({ provider: d.string().min(1), model: d.string().min(1), effort: d.string(), speed: d.string() })
-const preset = d.object({ id: d.string(), name: d.string().trim().min(1).max(40), icon: d.string().max(32), pick: selection })
+const preset = d.object({ id: d.string(), name: d.string().trim().min(1).max(40), icon: d.string().max(32), instructions: d.string().optional(), pick: selection })
 export type ModelPreset = Infer<typeof preset>
 const picks = d.object({ presets: d.array(d.unknown()), favorites: d.array(d.unknown()) })
 
@@ -99,10 +99,8 @@ export function modelProviderKey(provider: string) {
   return provider
 }
 
-export function presetMatches(preset: ModelPreset, value: { provider: string; model: string; effort?: string; speed?: string }) {
-  const { pick } = preset
-  return modelProviderKey(pick.provider) === modelProviderKey(value.provider) && pick.model === value.model &&
-    pick.effort === (value.effort || "") && (pick.speed || "normal") === (value.speed || "normal")
+export function presetMatches(preset: ModelPreset, value: { presetId?: string }) {
+  return preset.id === value.presetId
 }
 
 export function presetDetails({ pick }: ModelPreset) {

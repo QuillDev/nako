@@ -1,12 +1,14 @@
 import type { ReactNode } from "react"
-import { CircleAlertIcon, BellIcon, GaugeIcon, BoxesIcon, ChartLineIcon, ChevronRightIcon, KeyRoundIcon, AudioLinesIcon, type LucideIcon, BlocksIcon, NetworkIcon, PlugIcon, SlidersHorizontalIcon, SparklesIcon, UserIcon } from "lucide-react"
+import { CircleAlertIcon, BellIcon, GaugeIcon, BoxesIcon, ChartLineIcon, ChevronRightIcon, KeyRoundIcon, type LucideIcon, BlocksIcon, NetworkIcon, PlugIcon, ScrollTextIcon, SlidersHorizontalIcon, SparklesIcon, UserIcon } from "lucide-react"
 import { navigate } from "@/hooks/use-portal"
 import { cn } from "@/lib/utils"
 import { PageHeader } from "./header"
 import { SettingsLoading } from "./settings-loading"
+import { GatewayLogLoading } from "./gateway-log-loading"
 import { UsageSkeleton } from "./usage-skeleton"
 
 export function SettingsPlaceholder({ page }: { page: string | null }) {
+  if (page === "gateway-log") return <GatewayLogLoading />
   return page === "usage" ? <UsageSkeleton /> : <SettingsLoading page={page ?? "general"} />
 }
 
@@ -44,7 +46,7 @@ function SettingsMenu({ buckets, current }: { buckets: Bucket[]; current: string
 
 type FrameProps = {
   page: string | null; hasEnvironments: boolean; environmentsTitle?: string; error?: string; children: ReactNode
-  unavailable?: Partial<Record<"providers" | "usage" | "secrets" | "voice" | "mcp" | "mesh", boolean>>
+  unavailable?: Partial<Record<"providers" | "usage" | "secrets" | "mcp", boolean>>
 }
 export function SettingsFrame({ page, hasEnvironments, environmentsTitle, unavailable = {}, error, children }: FrameProps) {
   const buckets: Bucket[] = [
@@ -57,16 +59,15 @@ export function SettingsFrame({ page, hasEnvironments, environmentsTitle, unavai
         { id: "errors", label: "Errors", icon: CircleAlertIcon },
         { id: "performance", label: "Performance", icon: GaugeIcon },
         { id: "usage", label: "Usage", icon: ChartLineIcon, unavailable: unavailable.usage },
+        { id: "gateway-log", label: "Gateway log", icon: ScrollTextIcon },
         { id: "providers", label: "Providers", icon: PlugIcon, unavailable: unavailable.providers },
         { id: "secrets", label: "Secrets", icon: KeyRoundIcon, unavailable: unavailable.secrets },
-        { id: "voice", label: "Voice", icon: AudioLinesIcon, unavailable: unavailable.voice },
         { id: "mcp", label: "MCP servers", icon: BlocksIcon, unavailable: unavailable.mcp },
       ],
     },
     {
       label: "Machines",
       pages: [
-        { id: "mesh", label: "Mesh", icon: NetworkIcon, unavailable: unavailable.mesh },
         { id: "environments", label: environmentsTitle || "Environments", icon: BoxesIcon, unavailable: !hasEnvironments },
       ],
     },

@@ -239,6 +239,7 @@ export const CronJobSchema = z.looseObject({
   skill: z.string().nullish(),
   context_from: z.array(z.string()).nullish(),
   enabled_toolsets: z.array(z.string()).nullish(),
+  preset: z.string().nullish(),
   model: z.string().nullish(),
   provider: z.string().nullish(),
   workdir: z.string().nullish(),

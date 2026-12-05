@@ -13,6 +13,8 @@ import { fitImageForModelSync, sniffImageType } from "../tools/vision.ts";
 export const COMPACTION_FINISH_REASON = "compaction";
 /** Compact once the estimate passes this share of the context window. */
 export const COMPACTION_THRESHOLD = 0.8;
+/** A chat compacts by this size even in a larger window: rounds past it are slow and reread the whole prompt. */
+export const COMPACTION_TOKEN_CAP = 400_000;
 const SUMMARY_PREFIX = "[Compacted conversation summary]\n";
 const IMAGE_ATTACH_RE = /\[Image attached at:\s*([^\n\]]+)\]/g;
 const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -26,6 +28,27 @@ export function estimateTokens(messages: ChatMessage[], systemPrompt = ""): numb
     if (msg.reasoning) chars += msg.reasoning.length;
   }
   return Math.ceil(chars / 4);
+}
+
+/** Chars per token for the handoff check: low on purpose, so code, JSON and non-English text don't run past it. */
+const SAFE_CHARS_PER_TOKEN = 3;
+/** What one image may cost; most providers charge well under this. */
+const SAFE_IMAGE_TOKENS = 2_000;
+
+/**
+ * A count of what a request will cost that errs high: the system prompt, every message with its
+ * images, tool calls and reasoning, and the tool definitions sent with it.
+ */
+export function generousTokens(messages: ChatMessage[], systemPrompt = "", tools: unknown[] = []): number {
+  let chars = systemPrompt.length + (tools.length ? JSON.stringify(tools).length : 0);
+  let images = 0;
+  for (const msg of messages) {
+    chars += messageText(msg.content).length + 32;
+    if (Array.isArray(msg.content)) images += msg.content.filter((part) => part.type === "image").length;
+    for (const call of msg.toolCalls ?? []) chars += call.name.length + JSON.stringify(call.arguments).length;
+    if (msg.reasoning) chars += msg.reasoning.length;
+  }
+  return Math.ceil(chars / SAFE_CHARS_PER_TOKEN) + images * SAFE_IMAGE_TOKENS;
 }
 
 export function isSummaryRow(row: MessageRow): boolean {
@@ -141,6 +164,8 @@ export type CompactionOptions = {
   force?: boolean;
   /** Share of the window the kept recent turns may use after compacting. */
   keepRatio?: number;
+  /** Prompt size the model reported for the last round; the estimate is scaled up to it when it runs low. */
+  measuredTokens?: number;
   signal?: AbortSignal;
 };
 
@@ -156,8 +181,10 @@ export async function compactIfNeeded(opts: CompactionOptions): Promise<Compacti
   const rows = await opts.store.getMessages(opts.sessionId, { activeOnly: true });
   const { summaries, conversation } = splitHistory(rows);
   const messages = conversation.map((r) => rowToMessage(r));
-  const tokensBefore = estimateTokens([...summaryMessages(summaries), ...messages], opts.systemPrompt);
-  const threshold = opts.contextWindow * (opts.thresholdRatio ?? COMPACTION_THRESHOLD);
+  const estimated = estimateTokens([...summaryMessages(summaries), ...messages], opts.systemPrompt);
+  const scale = Math.max(1, (opts.measuredTokens ?? 0) / estimated);
+  const tokensBefore = Math.ceil(estimated * scale);
+  const threshold = Math.min(opts.contextWindow * (opts.thresholdRatio ?? COMPACTION_THRESHOLD), COMPACTION_TOKEN_CAP);
   if (!opts.force && tokensBefore <= threshold) return { compacted: false, tokensBefore };
 
   const latestUser = conversation.findLastIndex(row => row.role === "user");
@@ -166,7 +193,7 @@ export async function compactIfNeeded(opts: CompactionOptions): Promise<Compacti
   let kept = 0;
   // Walk backwards in complete rounds. A retained tool result must have its assistant call.
   for (let i = conversation.length - 1; i >= 0; i--) {
-    kept += estimateTokens([messages[i]!]);
+    kept += estimateTokens([messages[i]!]) * scale;
     if (kept > keepBudget) break;
     if (conversation[i]!.role !== "tool") cut = i;
   }
@@ -192,7 +219,7 @@ export async function compactIfNeeded(opts: CompactionOptions): Promise<Compacti
     if (event.type === "text-delta") summary += event.text;
     else if (event.type === "usage") {
       usage = event.usage;
-      await opts.store.recordUsage({ sessionId: opts.sessionId, model: route.model, provider: route.provider, ...event.usage });
+      await opts.store.recordUsage({ sessionId: opts.sessionId, model: route.model, provider: route.provider, ...event.usage, cacheable: false });
     }
   }
   summary = summary.trim();

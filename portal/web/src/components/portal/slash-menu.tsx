@@ -4,8 +4,8 @@ import type { Command } from "@/lib/types"
 import { cn } from "@/lib/utils"
 
 // `/` at the start, then a bare name and whitespace or the end: what Hermes treats as a command.
-// `/usr/local` (a second slash) is prose.
-export const isCommand = (text: string) => /^\/[^\s/]*(?:\s|$)/.test(text.trim())
+// `/usr/local` (a second slash) is prose, and `/skill:<name>` is a message that loads a skill.
+export const isCommand = (text: string) => /^\/(?!skill:)[^\s/]*(?:\s|$)/.test(text.trim())
 
 // Commands whose name starts with what was typed come first, then ones that contain it.
 function matching(commands: Command[], typed: string) {
@@ -14,7 +14,7 @@ function matching(commands: Command[], typed: string) {
   return [...commands.filter(c => name(c).startsWith(needle)), ...commands.filter(c => !name(c).startsWith(needle) && name(c).includes(needle))]
 }
 
-// The `/` menu above the composer. Returns the list to render and a key handler for the textarea:
+// The `/` menu above the composer. Returns the list to render and a key handler for the text box:
 // arrows move, Tab or Enter fills the command in, Escape closes it until the text changes.
 export function useSlashMenu(commands: Command[]) {
   const { textInput } = usePromptInputController()
@@ -31,7 +31,7 @@ export function useSlashMenu(commands: Command[]) {
     setDismissed(null)
   }
 
-  const onKeyDownCapture = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+  const onKeyDownCapture = (e: KeyboardEvent<HTMLElement>) => {
     if (!options.length || e.nativeEvent.isComposing) return
     const handled = (run: () => void) => {
       e.preventDefault()
@@ -63,7 +63,7 @@ export function SlashMenu({ options, active, pick, onPicked }: { options: Comman
           className={cn("flex w-full items-baseline gap-3 rounded-md px-2 py-1.5 text-left", i === active && "bg-accent")}
           data-index={i}
           key={c.name}
-          // Keep focus in the textarea, so typing carries on after a pick.
+          // Keep focus in the text box, so typing carries on after a pick.
           onMouseDown={e => e.preventDefault()}
           onClick={() => {
             pick(c)

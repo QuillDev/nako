@@ -2,10 +2,11 @@ import { Skullet } from "@/components/ui/skeleton"
 import { SearchableDropdown } from "@/components/ui/searchable-dropdown"
 import { id } from "@/lib/id"
 import { useEffect, useState } from "react"
+import { useMarkdown } from "@/lib/markdown"
 import { api } from "@/lib/api"
 import { EllipsisIcon, PlusIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
+import { Modal } from "nakomponents"
 import { Input } from "@/components/ui/input"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { type ModelPreset, presetDetails, presetMatches, putModelPreset, removeModelPreset, useModelPresets, usePicksLoadState } from "@/lib/model-presets"
@@ -55,21 +56,25 @@ export function ModelPresetSettings({ value }: { value: ModelChoice }) {
       </div>
     </Skullet>
     {!editing && error && <p role="alert" className="text-destructive">{error}</p>}
-    {editing && <Dialog open onOpenChange={open => { if (!open) { setEditing(null); setError("") } }}>
-      <DialogContent className="max-h-[95dvh] overflow-y-auto sm:max-w-sm" aria-describedby={undefined}>
-        <DialogTitle>{presets.some(preset => preset.id === editing.id) ? "Edit preset" : "Add preset"}</DialogTitle>
-        <PresetForm value={value} preset={editing} error={error} onCancel={() => { setEditing(null); setError("") }} onSave={preset => {
-          putModelPreset(preset).then(() => { setEditing(null); setError("") }, e => setError(e instanceof Error ? e.message : String(e)))
-        }} />
-      </DialogContent>
-    </Dialog>}
+    {editing && <Modal open size="sm" title={presets.some(preset => preset.id === editing.id) ? "Edit preset" : "Add preset"}
+      onOpenChange={open => { if (!open) { setEditing(null); setError("") } }}>
+      <PresetForm value={value} preset={editing} error={error} onCancel={() => { setEditing(null); setError("") }} onSave={preset => {
+        putModelPreset(preset).then(() => { setEditing(null); setError("") }, e => setError(e instanceof Error ? e.message : String(e)))
+      }} />
+    </Modal>}
   </section>
+}
+
+function InstructionPreview({ text }: { text: string }) {
+  const markdown = useMarkdown()
+  return markdown ? <markdown.Streamdown mode="static">{text}</markdown.Streamdown> : <div className="whitespace-pre-wrap">{text}</div>
 }
 
 function PresetForm({ value, preset, error, onCancel, onSave }: { value: ModelChoice; preset: ModelPreset; error: string; onCancel: () => void; onSave: (preset: ModelPreset) => void }) {
   const [draft, setDraft] = useState(preset)
+  const [previewInstructions, setPreviewInstructions] = useState(false)
   const { pick } = draft
-  const routes = value.providers.flatMap(({ provider, label, models }) => models.map(model => ({ provider, model, label })))
+  const routes = (value.providers ?? []).flatMap(({ provider, label, models }) => models.map(model => ({ provider, model, label })))
   const route = (provider: string, model: string) => JSON.stringify([provider, model])
   const selected = route(pick.provider, pick.model)
   const available = routes.some(item => route(item.provider, item.model) === selected)
@@ -116,6 +121,13 @@ function PresetForm({ value, preset, error, onCancel, onSave }: { value: ModelCh
         }} />
     </div>
     <div className="grid grid-cols-2 gap-3">{tuning("effort", options(choices?.efforts, pick.effort))}{tuning("speed", options(choices?.speeds, pick.speed))}</div>
+    <div className="grid gap-1.5">
+      <div className="flex items-center justify-between">
+        <label htmlFor="preset-instructions">Instructions <span className="text-xs text-muted-foreground">Optional</span></label>
+        <div className="flex rounded-full border p-0.5">{["Write", "Preview"].map((label, i) => <button key={label} type="button" aria-pressed={previewInstructions === Boolean(i)} className="rounded-full px-2 py-0.5 text-xs aria-pressed:bg-muted" onClick={() => setPreviewInstructions(Boolean(i))}>{label}</button>)}</div>
+      </div>
+      {previewInstructions ? <div className="min-h-28 rounded-md border p-2"><InstructionPreview text={draft.instructions ?? ""} /></div> : <textarea id="preset-instructions" className="min-h-28 rounded-md border bg-transparent p-2 font-mono text-sm" maxLength={16000} value={draft.instructions ?? ""} onChange={e => setDraft({ ...draft, instructions: e.target.value })} />}
+    </div>
     {loaded?.error && <p role="alert" className="text-destructive">{loaded.error}</p>}
     {error && <p role="alert" className="text-destructive">{error}</p>}
     <div className="flex justify-end gap-2"><Button type="button" variant="ghost" onClick={onCancel}>Cancel</Button><Button type="submit" disabled={!draft.name.trim() || !available}>Save preset</Button></div>

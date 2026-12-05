@@ -1,6 +1,22 @@
 import { z } from "zod";
 import type { SessionStore } from "../db/sessions.ts";
-import { defineTool, type RegisteredTool } from "./registry.ts";
+import { defineTool, isContentResult, type RegisteredTool } from "./registry.ts";
+import { headTail } from "./shared.ts";
+
+const MAX_MESSAGE_CHARS = 20_000;
+
+/** Past messages read back as text: image data becomes a placeholder and long bodies keep head and tail. */
+function readableContent(raw: string | null): string | null {
+  if (!raw) return raw;
+  let text = raw;
+  if (raw.startsWith('{"content":[')) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (isContentResult(parsed)) text = parsed.content.map((p) => (p.type === "text" ? p.text : `[image ${p.mimeType} omitted]`)).join("\n");
+    } catch {}
+  }
+  return headTail(text, MAX_MESSAGE_CHARS).text;
+}
 
 export function createSessionTools(store: SessionStore): RegisteredTool[] {
   return [
@@ -27,7 +43,7 @@ export function createSessionTools(store: SessionStore): RegisteredTool[] {
             messages: page.map((m) => ({
               id: m.id,
               role: m.role,
-              content: m.content,
+              content: readableContent(m.content),
               tool_name: m.tool_name,
               timestamp: m.timestamp,
             })),

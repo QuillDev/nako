@@ -8,7 +8,6 @@ import {
   PromptInputButton,
   PromptInputProvider,
   PromptInputSubmit,
-  PromptInputTextarea,
   usePromptInputAttachments,
   usePromptInputController,
 } from "@/components/ai-elements/prompt-input"
@@ -17,11 +16,18 @@ import { navigate, type Portal } from "@/hooks/use-portal"
 import { onComposerPrompt } from "@/lib/composer-prompt"
 import { burstHearts, saysThanks } from "@/lib/hearts"
 import type { GroupColor } from "@/lib/types"
-import { GroupSwatch } from "./groups"
+import { Chip } from "@/components/ui/chip"
+import { GROUP_HEX } from "./groups"
+import { placeCaret } from "@/lib/composer-caret"
+import { MentionInput } from "./mention-input"
+import { MentionMenu, useMentionMenu } from "./mention-menu"
+import { SkillMenu, useSkillMenu } from "./skill-menu"
 import { isCommand, SlashMenu, useSlashMenu } from "./slash-menu"
-import { ComposerCacheRate, type ModelSelection, useComposerModel } from "./model-picker"
+import { type ModelSelection, useComposerModel } from "./model-picker"
 
 const MAX_FILE = 25 * 1024 * 1024
+
+const composerInput = (box: RefObject<HTMLDivElement | null>) => box.current?.querySelector<HTMLElement>("[data-composer-input]")
 
 function AttachButton() {
   const attachments = usePromptInputAttachments()
@@ -166,13 +172,9 @@ function ComposerStartAddon({
     <InputGroupAddon align="inline-start" className={`relative min-w-0 self-end pb-1.5 ${TALL.start}`}>
       <AttachButton />
       {attachedTarget ? (
-        <span
-          className="inline-flex h-6 max-w-[15rem] items-center gap-1.5 rounded-full bg-muted/75 px-2 text-[11px] font-normal text-muted-foreground"
-          data-composer-target
-        >
-          <GroupSwatch className="size-1.5 rounded-full" color={attachedTarget.color} />
-          <span className="truncate">to {attachedTarget.title}</span>
-        </span>
+        <Chip className="max-w-[15rem]" color={GROUP_HEX[attachedTarget.color]} data-composer-target variant="quiet">
+          to {attachedTarget.title}
+        </Chip>
       ) : picker}
     </InputGroupAddon>
   )
@@ -187,18 +189,19 @@ function composerPlaceholder(attachedTarget: AttachedTarget | undefined, running
 function ComposerBody({ session, placeholder, running, inChat, attached, attachedTarget, commands, send, command, stop, setError }: ComposerProps) {
   const [sending, setSending] = useState(false)
   const [model, setModel] = useState<ModelSelection>({})
-  const { picker, value } = useComposerModel(session, running, model, setModel)
+  const { picker } = useComposerModel(session, running, model, setModel)
   const box = useRef<HTMLDivElement>(null)
   const targeted = Boolean(attachedTarget)
   const { textInput } = usePromptInputController()
   const slash = useSlashMenu(inChat && !targeted ? commands : NO_COMMANDS)
+  const skill = useSkillMenu(commands)
+  const mention = useMentionMenu(!slash.options.length && !skill.options.length, session)
   useTuneFit(box)
   useEffect(() => {
     if (!session) return
     return onComposerPrompt(session, text => {
       textInput.setInput(text)
-      const textarea = box.current?.querySelector("textarea")
-      textarea?.focus()
+      placeCaret(composerInput(box), text.length)
     })
   }, [session, textInput])
 
@@ -207,7 +210,11 @@ function ComposerBody({ session, placeholder, running, inChat, attached, attache
     : `[&>[data-slot=input-group]]:items-end [&>[data-slot=input-group]]:rounded-3xl [&>[data-slot=input-group]]:bg-card ${TALL.group}`
 
   const slashMenu = (
-    <SlashMenu active={slash.active} onPicked={() => box.current?.querySelector("textarea")?.focus()} options={slash.options} pick={slash.pick} />
+    <>
+      <SlashMenu active={slash.active} onPicked={() => placeCaret(composerInput(box), textInput.value.length)} options={slash.options} pick={slash.pick} />
+      <SkillMenu active={skill.active} onPicked={at => placeCaret(composerInput(box), at)} options={skill.options} pick={skill.pick} />
+      <MentionMenu active={mention.active} onPicked={at => placeCaret(composerInput(box), at)} options={mention.options} pick={mention.pick} />
+    </>
   )
 
   return (
@@ -246,12 +253,18 @@ function ComposerBody({ session, placeholder, running, inChat, attached, attache
         }}
       >
         <ComposerStartAddon attachedTarget={attachedTarget} picker={picker} />
-        <PromptInputTextarea
+        <MentionInput
           className={TALL.text}
-          enterKeyHint="send"
-          onKeyDownCapture={slash.onKeyDownCapture}
+          onCaret={at => {
+            skill.track(at)
+            mention.track(at)
+          }}
+          onKeyDownCapture={e => {
+            slash.onKeyDownCapture(e)
+            if (!e.isPropagationStopped()) skill.onKeyDownCapture(e, placeCaret)
+            if (!e.isPropagationStopped()) mention.onKeyDownCapture(e)
+          }}
           placeholder={composerPlaceholder(attachedTarget, running, placeholder)}
-          rows={1}
         />
         <InputGroupAddon align="inline-end" className={`gap-1 self-end pb-1.5 ${TALL.end}`}>
           {running && !targeted && (
@@ -269,7 +282,6 @@ function ComposerBody({ session, placeholder, running, inChat, attached, attache
           <PromptInputSubmit className="rounded-full" disabled={sending} status={sending ? "submitted" : undefined} />
         </InputGroupAddon>
       </PromptInput>
-      {value && <ComposerCacheRate value={value} />}
     </div>
   )
 }

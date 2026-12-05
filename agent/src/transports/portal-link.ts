@@ -6,14 +6,15 @@
  * the hub what happens in portal threads. Frames are JSON: a call is `{id, call, args}`, its
  * answer `{id, result}` or `{id, error, type}` where `type` is "value", "connection" or "other".
  */
-import { storedToolCalls } from "../db/tool-calls.ts";
+import { lastThreadReply, projectThread, readThreadPage, readThreadStatus } from "./thread-page.ts";
+export { projectThread } from "./thread-page.ts";
 import { randomUUID } from "node:crypto";
 import { readBuildInfo } from "../build-info.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { sql } from "kysely";
 import { z } from "zod";
-import type { MessageRow, SessionRow } from "../db/schemas.ts";
+import type { SessionRow } from "../db/schemas.ts";
+import type { MessageSender } from "../db/sessions.ts";
 import type { GatewayState } from "../gateway/handover.ts";
 import type { InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
 import { startTally } from "../trace.ts";
@@ -23,17 +24,18 @@ import { LinkConnectionError, Peer, ValueError } from "./portal-peer.ts";
 export { CALL_TIMEOUT_MS, LinkConnectionError, Peer, ValueError } from "./portal-peer.ts";
 export const HOME_CHANNEL = "inbox";
 export const NEW_THREAD = "new";
-export const CHANNELS: Record<string, string> = { inbox: "Notifications", reviews: "Reviews" };
-const NOT_OUTSIDE = ["portal", "tool"];
-const OUTSIDE_PAGE = 50;
-const RESULT_CHARS = 2000;
-const CONTEXT_CHARS = 80;
+export const CHANNELS: Record<string, string> = { inbox: "Notifications" };
+
+/** A filter value from the portal: a non-empty string, else none. */
+const str = (v: unknown) => (typeof v === "string" && v ? v : null);
+/** A filter that takes one value or several: the non-empty strings given. */
+const strs = (v: unknown) => (Array.isArray(v) ? v : [v]).map(str).filter((x): x is string => x !== null);
 
 /** Turns sent per page of timings. */
 const TIMINGS_PAGE = 50;
 
 export const BACKEND_SYNC = [
-  "agent_errors", "turn_timings", "turn_timeline", "search_sessions", "sessions", "outside_sessions", "archived_sessions", "thread", "chat_of", "title_of",
+  "agent_errors", "turn_timings", "turn_timeline", "search_sessions", "sessions", "archived_sessions", "thread", "thread_page", "thread_status", "last_reply", "chat_of", "title_of",
   "session_of", "set_title", "set_archived", "is_archived", "set_pinned", "set_yolo", "commands", "processes",
   "process_log", "sign_off", "sign_off_models", "sign_off_model", "set_sign_off_model", "profiles", "use_profile",
   "models", "model", "usage", "use_reset", "secrets", "secret", "set_secret", "remove_secret", "providers",
@@ -41,10 +43,12 @@ export const BACKEND_SYNC = [
   "finish_account_signin", "account_signin", "cancel_account_signin", "remove_account", "mcp_servers", "mcp_catalog",
   "mcp_install", "mcp_add", "mcp_set_enabled", "mcp_remove", "mcp_test", "mcp_set_tools", "mcp_start_signin",
   "mcp_signin", "mcp_cancel_signin", "mcp_oauth_callback", "model_options", "set_model_options", "session_model",
+  "slack_judge", "set_slack_judge",
+  "chat_votes", "set_vote", "gateway_log", "gateway_filters", "gateway_message",
 ] as const;
 export const BACKEND_ASYNC = ["restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "resolve", "set_session_model"] as const;
 export const HUB_CALLS = [
-  "turn_started", "turn_finished", "outgoing", "ask", "tool", "message_steered", "sync_turns", "outside",
+  "turn_started", "turn_finished", "outgoing", "ask", "tool", "message_steered", "sync_turns",
   "sessions_changed", "secrets_changed", "providers_changed", "mcp_changed", "release_queued",
 ] as const;
 
@@ -53,7 +57,7 @@ export type HubCall = (typeof HUB_CALLS)[number];
 type Method = (...args: never[]) => unknown;
 
 /** Bun's client takes headers; the DOM lib's constructor type doesn't know that. */
-const BunWebSocket = WebSocket as unknown as new (url: string, options: Bun.WebSocketOptions) => WebSocket;
+export const BunWebSocket = WebSocket as unknown as new (url: string, options: Bun.WebSocketOptions) => WebSocket;
 
 export type PortalLinkOptions = {
   /** The portal server's data dir: holds `local-url`, `local-token` and `server.json`. */
@@ -89,56 +93,17 @@ function readServerCode(portalDir: string): string | null {
   }
 }
 
-function toolContext(args: Record<string, unknown>): string {
-  for (const key of ["command", "path", "url", "query", "pattern", "name", "code"]) {
-    const value = args[key];
-    if (typeof value === "string" && value.trim()) return value.trim().split("\n")[0]!.slice(0, CONTEXT_CHARS);
-  }
-  const first = Object.values(args).find((v): v is string => typeof v === "string" && v.trim() !== "");
-  return (first ?? "").trim().split("\n")[0]!.slice(0, CONTEXT_CHARS);
-}
-
-type CallInfo = { name: string | null; args: Record<string, unknown> };
-
-function collectCalls(toolCalls: string, calls: Map<string, CallInfo>): void {
-  for (const call of storedToolCalls(toolCalls)) {
-    calls.set(call.id, { name: call.name || null, args: call.arguments });
-  }
-}
-
-function toolMessage(row: MessageRow, call: CallInfo | undefined): Record<string, unknown> {
-  const args = call?.args ?? {};
-  return {
-    role: "tool",
-    name: call?.name ?? row.tool_name ?? "tool",
-    context: toolContext(args),
-    timestamp: row.timestamp,
-    ...(row.tool_call_id ? { tool_call_id: row.tool_call_id } : {}),
-    ...(Object.keys(args).length > 0 ? { args } : {}),
-    result: (row.content ?? "").slice(0, RESULT_CHARS),
-  };
-}
-
-/** A transcript in the portal's display shape: prompts, replies, and tool calls with results. */
-export function projectThread(rows: readonly MessageRow[]): Record<string, unknown>[] {
-  const calls = new Map<string, CallInfo>();
-  const messages: Record<string, unknown>[] = [];
-  for (const row of rows) {
-    if (row.role === "assistant" && row.tool_calls) collectCalls(row.tool_calls, calls);
-    if (row.role === "tool") {
-      messages.push(toolMessage(row, row.tool_call_id ? calls.get(row.tool_call_id) : undefined));
-    } else if ((row.role === "user" || row.role === "assistant") && row.content?.trim()) {
-      messages.push({
-        role: row.role,
-        text: row.content,
-        row_id: row.id,
-        timestamp: row.timestamp,
-        ...(row.display_kind ? { display_kind: row.display_kind } : {}),
-        ...(row.reasoning ? { reasoning: row.reasoning } : {}),
-      });
-    }
-  }
-  return messages;
+export function portalTarget(portalDir: string, home: string, booted: { version: string; build: string }, options: PortalLinkOptions = {}) {
+  const base = options.localUrl ?? readTrimmed(join(portalDir, "local-url"));
+  const token = options.token ?? readTrimmed(join(portalDir, "local-token"));
+  if (!base || !token) return null;
+  const url = new URL("/gateway", base.replace(/^http/, "ws"));
+  url.searchParams.set("code", options.code ?? readServerCode(portalDir) ?? "auto");
+  url.searchParams.set("backend", "bun");
+  url.searchParams.set("home", home);
+  url.searchParams.set("hermes_version", options.version ?? booted.version);
+  url.searchParams.set("hermes_build", options.build ?? booted.build);
+  return { url: url.toString(), token };
 }
 
 /** Turns a link error into a refusal the portal shows as-is. */
@@ -149,6 +114,11 @@ async function refusing<T>(work: () => T | Promise<T>): Promise<T> {
     if (error instanceof ValueError) throw error;
     throw new ValueError(error instanceof Error ? error.message : String(error));
   }
+}
+
+/** A query value the portal passed through, or null when it was missing or blank. */
+function queryValue(v: unknown): string | null {
+  return typeof v === "string" && v ? v : null;
 }
 
 function unsupported(what: string): () => never {
@@ -200,17 +170,7 @@ export class PortalLink {
 
   /** Where this link dials, with the token it sends, or null while the portal isn't set up. */
   target(): { url: string; token: string } | null {
-    const base = this.#options.localUrl ?? readTrimmed(join(this.#portalDir, "local-url"));
-    const token = this.#options.token ?? readTrimmed(join(this.#portalDir, "local-token"));
-    if (!base || !token) return null;
-    const url = new URL("/gateway", base.replace(/^http/, "ws"));
-    url.searchParams.set("code", this.#options.code ?? readServerCode(this.#portalDir) ?? "auto");
-    url.searchParams.set("backend", "bun");
-    url.searchParams.set("home", this.runtime.profileHome("default"));
-    const booted = this.#options.gatewayState?.() ?? this.#booted;
-    url.searchParams.set("hermes_version", this.#options.version ?? booted.version);
-    url.searchParams.set("hermes_build", this.#options.build ?? booted.build);
-    return { url: url.toString(), token };
+    return portalTarget(this.#portalDir, this.runtime.profileHome("default"), this.#options.gatewayState?.() ?? this.#booted, this.#options);
   }
 
   start(): void {
@@ -330,7 +290,7 @@ export class PortalLink {
     }
   }
 
-  call(method: HubCall, ...args: unknown[]): Promise<unknown> {
+  call(method: HubCall | "router_prepare" | "router_commit", ...args: unknown[]): Promise<unknown> {
     if (this.#relay && !this.#peer) return this.#relay.hub(method, args);
     const peer = this.#peer;
     if (!peer) return Promise.reject(new LinkConnectionError("the portal server isn't connected"));
@@ -384,17 +344,26 @@ export class PortalLink {
 
   /** Posts a message into a portal thread outside a turn (cron, another platform); returns the chat. */
   async post(chat: string, text: string): Promise<string> {
-    let target = chat || HOME_CHANNEL;
-    let title: string | undefined = CHANNELS[target];
+    const target = chat || HOME_CHANNEL;
+    let session: SessionRow | null;
     if (target === NEW_THREAD) {
-      target = randomUUID().replaceAll("-", "").slice(0, 16);
-      title = (text.trim().split("\n")[0] || "new thread").slice(0, 80);
+      const chatId = randomUUID().replaceAll("-", "").slice(0, 16);
+      const title = (text.trim().split("\n")[0] || "new thread").slice(0, 80);
+      session = await this.runtime.ensureChat("portal", chatId, { title });
+    } else if (target === HOME_CHANNEL) {
+      session = await this.runtime.ensureChat("portal", target, { title: CHANNELS[target] });
+    } else {
+      const row = await this.runtime.store.getSession(target);
+      if (row && (row.source !== "portal" || (row.profile_name ?? "default") !== this.runtime.profile || row.ended_at !== null)) {
+        throw new ValueError(`Portal thread not found: ${target}`);
+      }
+      session = row ?? await this.runtime.findChat("portal", target);
     }
-    const session = await this.runtime.ensureChat("portal", target, { title });
+    if (!session?.chat_id) throw new ValueError(`Portal thread not found: ${target}`);
     await this.runtime.store.appendMessage({ sessionId: session.id, role: "assistant", content: text });
-    this.tell("outgoing", target, randomUUID().replaceAll("-", ""), text);
+    this.tell("outgoing", session.chat_id, randomUUID().replaceAll("-", ""), text);
     this.tell("sessions_changed");
-    return target;
+    return session.chat_id;
   }
 
   async #portalSession(id: string): Promise<SessionRow | null> {
@@ -421,8 +390,21 @@ export class PortalLink {
     return new Map(rows.map((r) => [r.session_id, (r.content ?? "").replace(/\s+/g, " ").trim().slice(0, 120)]));
   }
 
+  /** The thread a chat started in: a handed-off thread previews as the chat's first message, not its note. */
+  async #firstThread(row: SessionRow): Promise<string> {
+    let current = row;
+    for (let hops = 0; current.parent_session_id && hops < 100; hops++) {
+      const parent = await this.runtime.store.getSession(current.parent_session_id);
+      if (parent?.end_reason !== "handoff") break;
+      current = parent;
+    }
+    return current.id;
+  }
+
   async #listRows(rows: readonly SessionRow[]): Promise<Record<string, unknown>[]> {
-    const previews = await this.#previews(rows.map((r) => r.id));
+    const firsts = new Map(await Promise.all(rows.map(async (r) => [r.id, await this.#firstThread(r)] as const)));
+    const byFirst = await this.#previews([...new Set(firsts.values())]);
+    const previews = new Map(rows.map((r) => [r.id, byFirst.get(firsts.get(r.id)!) ?? ""]));
     return rows.map((r) => ({
       id: r.id,
       chat_id: r.chat_id,
@@ -437,15 +419,16 @@ export class PortalLink {
     }));
   }
 
-  async #startTurn(chat: string, text: string, files: InboundFile[], id?: string): Promise<Record<string, unknown>> {
+  async #startTurn(chat: string, text: string, files: InboundFile[], id?: string, sender?: MessageSender): Promise<Record<string, unknown>> {
     const profile = this.runtime.profile;
     const { accepted, done } = await this.runtime.acceptInbound(
-      { platform: "portal", chatId: chat, text, id, files, profile, userId: "owner", displayName: "you" },
+      { platform: "portal", chatId: chat, text, id, files, profile, userId: "owner", displayName: "you", sender },
       this.sinkFor(chat),
     );
     void done.catch((error: unknown) => console.error(`portal: the turn in ${chat} failed`, error));
     return {
       delivery: accepted.delivery,
+      ...(accepted.sessionId ? { session: accepted.sessionId } : {}),
       id: accepted.id,
       timestamp: accepted.timestamp,
       ...(accepted.rowId !== undefined ? { row_id: accepted.rowId } : {}),
@@ -507,32 +490,27 @@ export class PortalLink {
         this.#listRows(await store.listSessions({ source: "portal", profileName: rt.profile, limit: 300 })),
       archived_sessions: async () =>
         this.#listRows(await store.listSessions({ source: "portal", archived: true, profileName: rt.profile, limit: 300 })),
-      outside_sessions: async (source?: string | null, offset?: number) => {
-        let q = db
-          .selectFrom("sessions")
-          .selectAll()
-          .where("source", "not in", NOT_OUTSIDE)
-          .where("profile_name", "=", rt.profile)
-          .where("hidden", "=", 0);
-        if (source) q = q.where("source", "=", source);
-        const rows = await q
-          .orderBy(sql`COALESCE(last_activity_at, started_at)`, "desc")
-          .limit(OUTSIDE_PAGE)
-          .offset(Math.max(0, Number(offset) || 0))
-          .execute();
-        const previews = await this.#previews(rows.map((r) => r.id));
-        return rows.map((r) => ({
-          id: r.id,
-          title: r.title || previews.get(r.id) || "untitled",
-          source: r.source,
-          last_active: Number(r.last_activity_at ?? r.started_at) || 0,
-        }));
-      },
       thread: async (session: string) => {
         const row = await this.#portalSession(String(session));
         if (!row || row.source === "tool") return null;
         const messages = projectThread(await store.getMessages(row.id));
         return { title: row.title ?? "", messages, source: row.source };
+      },
+      thread_page: async (session: string, before: number | null, since: number | null) => {
+        const row = await this.#portalSession(String(session));
+        if (!row || row.source === "tool") return null;
+        // A link to a thread that was handed off opens the chat where it continues.
+        const live = row.end_reason === "handoff" && row.chat_id ? await rt.findChat("portal", row.chat_id, rt.profile) : null;
+        if (live && live.id !== row.id) return { ...(await readThreadPage(store, live, before, since)), moved_to: live.id };
+        return readThreadPage(store, row, before, since);
+      },
+      thread_status: async (session: string, last: number, tools: number) => {
+        const row = await this.#portalSession(session);
+        return row && row.source !== "tool" ? readThreadStatus(store, row, Math.min(50, Math.max(1, last)), Math.min(50, Math.max(0, tools))) : null;
+      },
+      last_reply: async (session: string) => {
+        const row = await this.#portalSession(session);
+        return row && row.source !== "tool" ? lastThreadReply(store, row.id) : "";
       },
       chat_of: async (session: string) => {
         const row = await this.#portalSession(String(session));
@@ -601,14 +579,15 @@ export class PortalLink {
         await db.updateTable("sessions").set({ source: "portal", chat_id: String(chat) }).where("id", "=", row.id).execute();
         return row.id;
       },
-      inbound: (chat: string, text: string, files?: PortalFile[] | null, clientId?: string | null) => {
+      inbound: (chat: string, text: string, files?: PortalFile[] | null, clientId?: string | null, sender?: { type?: unknown; id?: unknown } | null) => {
         const decoded = (files ?? []).map((f) => ({
           filename: String(f.filename),
           content_type: f.content_type,
           data: Buffer.from(String(f.data), "base64"),
         }));
         // Accepted here; reports started vs queued immediately while the turn runs on through hub calls.
-        return this.#startTurn(String(chat), String(text ?? ""), decoded, clientId ? String(clientId) : undefined);
+        const from = sender?.type === "thread" && sender.id ? { type: "thread" as const, id: String(sender.id) } : undefined;
+        return this.#startTurn(String(chat), String(text ?? ""), decoded, clientId ? String(clientId) : undefined, from);
       },
       resolve: async (request: { id?: unknown }, result: unknown) => {
         const id = typeof request?.id === "string" ? request.id : "";
@@ -617,8 +596,47 @@ export class PortalLink {
       },
       set_session_model: (session: string, body: unknown) =>
         refusing(() => rt.facade.setSessionModel(rt.profile, String(session), body)),
+      ...this.#voteMethods(),
     };
     return methods;
+  }
+
+  /** The gateway log and the owner's own thumbs in a portal chat. */
+  #voteMethods() {
+    const rt = this.runtime;
+    const db = rt.store.db;
+    return {
+      gateway_log: (filters?: Record<string, unknown> | null) => {
+        const f = filters ?? {};
+        return rt.gatewayView.stream(rt.profile, { platform: strs(f.platform), channel: str(f.channel), user: strs(f.user), kind: str(f.kind),
+          text: str(f.text), to: f.to === true, before: typeof f.before === "number" ? f.before : null });
+      },
+      gateway_filters: () => rt.gatewayView.filters(rt.profile),
+      gateway_message: async (platform: string, channel: string, messageId: string) => {
+        const found = await rt.gatewayView.message(rt.profile, String(platform), String(channel), String(messageId));
+        if (!found) throw new ValueError("No message with that id");
+        return found;
+      },
+      chat_votes: async (session: string) => {
+        const row = await this.#portalSession(String(session));
+        return row ? rt.votes.portalVotes(row.id) : {};
+      },
+      // The owner's thumbs on a reply in a portal chat; 0 takes it back.
+      set_vote: async (session: string, rowId: number, vote: number) => {
+        const row = await this.#portalSession(String(session));
+        if (!row) throw new ValueError("No chat with that id");
+        const reply = await db.selectFrom("messages").select(["id", "content"]).where("id", "=", Number(rowId))
+          .where("session_id", "=", row.id).where("role", "=", "assistant").executeTakeFirst();
+        if (!reply) throw new ValueError("No reply with that id in this chat");
+        if (vote === 1 || vote === -1) {
+          await rt.votes.cast({ platform: "portal", channel: row.id, messageId: String(reply.id), voter: "owner", voterName: "You",
+            profile: rt.profile, vote, text: reply.content, reply: { sessionId: row.id, rowId: Number(reply.id) } });
+        } else {
+          await rt.votes.retract("portal", row.id, String(reply.id), "owner");
+        }
+        return null;
+      },
+    };
   }
 
   #settingsMethods() {
@@ -706,10 +724,26 @@ export class PortalLink {
           if (!rt.facade.mcpSetTools) throw new ValueError("Choosing MCP tools isn't available here");
           return rt.facade.mcpSetTools(rt.profile, String(name), Array.isArray(tools) ? tools.map(String) : [], Array.isArray(on) ? on.map(String) : []);
         }),
-      mcp_start_signin: unsupported("MCP sign-in"),
-      mcp_signin: unsupported("MCP sign-in"),
-      mcp_cancel_signin: unsupported("MCP sign-in"),
-      mcp_oauth_callback: unsupported("MCP sign-in"),
+      mcp_start_signin: (name: string, redirectUri: string) =>
+        refusing(() => {
+          if (!rt.facade.mcpStartSignin) throw new ValueError("MCP sign-in isn't available here");
+          return rt.facade.mcpStartSignin(rt.profile, String(name), String(redirectUri));
+        }),
+      mcp_signin: (flow: string) =>
+        refusing(() => {
+          if (!rt.facade.mcpSignin) throw new ValueError("MCP sign-in isn't available here");
+          return rt.facade.mcpSignin(String(flow));
+        }),
+      mcp_cancel_signin: (flow: string) =>
+        refusing(() => {
+          if (!rt.facade.mcpCancelSignin) throw new ValueError("MCP sign-in isn't available here");
+          rt.facade.mcpCancelSignin(String(flow));
+        }),
+      mcp_oauth_callback: (name: string, code: unknown, state: unknown, error: unknown, iss: unknown) =>
+        refusing(() => {
+          if (!rt.facade.mcpOauthCallback) return "expired";
+          return rt.facade.mcpOauthCallback(String(name), queryValue(code), queryValue(state), queryValue(error), queryValue(iss));
+        }),
       model_options: (provider: string, model: string) =>
         refusing(() => {
           if (!rt.facade.modelOptions) throw new ValueError("Model options aren't available here");
@@ -721,6 +755,12 @@ export class PortalLink {
           return rt.facade.setModelOptions(rt.profile, body);
         }),
       session_model: (session: string) => rt.facade.sessionModel(rt.profile, String(session)),
+      slack_judge: () => rt.facade.slackJudge?.(rt.profile) ?? null,
+      set_slack_judge: (body: unknown) =>
+        refusing(() => {
+          if (!rt.facade.setSlackJudge) throw new ValueError("The Slack judge isn't available here");
+          return rt.facade.setSlackJudge(rt.profile, body);
+        }),
     };
   }
 }

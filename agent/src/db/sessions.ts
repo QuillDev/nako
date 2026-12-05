@@ -65,7 +65,11 @@ export type CreateSessionInput = {
   cwd?: string | null;
   profileName?: string;
   archived?: boolean;
+  parentSessionId?: string | null;
 };
+
+/** Who sent a user-role message: the person, another thread, a cron job, a background process, or Nako herself. */
+export type MessageSender = { type: "user" | "thread" | "cron" | "process" | "agent"; id: string | null };
 
 export type AppendMessageInput = {
   sessionId: string;
@@ -81,6 +85,7 @@ export type AppendMessageInput = {
   reasoningSignature?: string | null;
   promptImages?: string | null;
   displayKind?: string | null;
+  sender?: MessageSender;
   active?: boolean;
 };
 
@@ -121,6 +126,14 @@ export function generateSessionId(now = new Date()): string {
   return `${stamp}_${randomBytes(4).toString("hex")}`;
 }
 
+export type TranscriptRow = Pick<MessageRow, "id" | "role" | "content" | "tool_calls" | "tool_call_id" | "tool_name" | "display_kind" | "finish_reason" | "reasoning" | "timestamp" | "sender_type" | "sender_id">;
+const transcriptFields = ["id", "role", "tool_calls", "tool_call_id", "tool_name", "display_kind", "finish_reason", "reasoning", "timestamp", "sender_type", "sender_id"] as const;
+
+// The same whitespace as String.trim() in projectThread. Keep whitespace-only rows out
+// of the boundary/lookaround queries without retrieving their contents.
+const trimChars = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
+const nonblank = (column: string) => sql<boolean>`trim(${sql.ref(column)}, ${trimChars}) <> ''`;
+
 export class SessionStore {
   readonly #appDb: AppDatabase;
 
@@ -149,7 +162,7 @@ export class SessionStore {
       model: input.model ?? null,
       provider: input.provider ?? null,
       system_prompt: null,
-      parent_session_id: null,
+      parent_session_id: input.parentSessionId ?? null,
       started_at: now,
       ended_at: null,
       end_reason: null,
@@ -173,6 +186,31 @@ export class SessionStore {
     };
     await this.#appDb.db.insertInto("sessions").values(row).execute();
     return row;
+  }
+
+  /**
+   * Ends a chat's session and opens the one that continues it on the same chat: the same title,
+   * model and settings, linked back through parent_session_id. Returns the new session.
+   */
+  async handOff(fromId: string): Promise<SessionRow> {
+    const from = await this.getSession(fromId);
+    if (!from) throw new Error(`No session ${fromId}`);
+    const next = await this.#appDb.db.transaction().execute(async (trx) => {
+      await trx.updateTable("sessions").set({ ended_at: Date.now() / 1000, end_reason: "handoff" }).where("id", "=", fromId).execute();
+      const store = new SessionStore({ ...this.#appDb, db: trx });
+      const created = await store.createSession({
+        source: from.source, chatId: from.chat_id, chatType: from.chat_type, userId: from.user_id, displayName: from.display_name,
+        title: from.title, model: from.model, provider: from.provider, cwd: from.cwd, profileName: from.profile_name ?? "default",
+        parentSessionId: fromId,
+      });
+      await trx.updateTable("sessions").set({ pinned: from.pinned }).where("id", "=", created.id).execute();
+      for (const key of ["session_effort", "session_speed", "session_preset", "task_origin"]) {
+        const row = await trx.selectFrom("kv").select("value").where("key", "=", `${key}:${fromId}`).executeTakeFirst();
+        if (row) await trx.insertInto("kv").values({ key: `${key}:${created.id}`, value: row.value }).onConflict((oc) => oc.column("key").doNothing()).execute();
+      }
+      return created;
+    });
+    return (await this.getSession(next.id))!;
   }
 
   async getSession(id: string): Promise<SessionRow | null> {
@@ -370,6 +408,8 @@ export class SessionStore {
           reasoning_signature: input.reasoningSignature ?? null,
           prompt_images: input.promptImages ?? null,
           display_kind: input.displayKind ?? null,
+          sender_type: input.sender?.type ?? null,
+          sender_id: input.sender?.id ?? null,
           compacted: 0,
           active: input.active === false ? 0 : 1,
           observed: 0,
@@ -416,6 +456,79 @@ export class SessionStore {
     return rows.map((r) => MessageRowSchema.parse(r));
   }
 
+  /** Up to `limit` of a chat's rows by id: the last ones before `before` (the newest with none), or
+   * the first ones from `after` on; oldest first. `more`: rows past the window remain that way. */
+  async getMessageWindow(sessionId: string, window: { before: number | null; after: number | null; limit: number; kind?: "spoken" | "projected" | "prompt" | "publishedPrompt" }): Promise<{ rows: TranscriptRow[]; more: boolean }> {
+    let q = this.db.selectFrom("messages").select(transcriptFields)
+      .select(sql<string | null>`case when role = 'tool' then null else content end`.as("content"))
+      .where("session_id", "=", sessionId).where("role", "in", ["assistant", "user", "tool"]);
+    if (window.kind === "prompt" || window.kind === "publishedPrompt") q = q.where("role", "=", "user").where(nonblank("content"));
+    if (window.kind === "publishedPrompt" || window.kind === "spoken") q = q.where(eb => eb.or([eb("display_kind", "is", null), eb("display_kind", "in", ["", "steer", "failed_turn"])]));
+    if (window.kind === "spoken") q = q.where("role", "!=", "tool").where(nonblank("content"));
+    if (window.kind === "projected") q = q.where(eb => eb.or([eb("role", "=", "tool"), nonblank("content")]));
+    if (window.after !== null) q = q.where("id", ">=", window.after).orderBy("id", "asc");
+    else {
+      if (window.before !== null) q = q.where("id", "<", window.before);
+      q = q.orderBy("id", "desc");
+    }
+    const rows = (await q.limit(window.limit + 1).execute()).map(r => Object.assign(r, { id: Number(r.id), timestamp: Number(r.timestamp) }));
+    const more = rows.length > window.limit;
+    if (more) rows.pop();
+    if (window.after === null) rows.reverse();
+    return { rows, more };
+  }
+
+  async hasRowsBefore(session: string, before: number) {
+    const row = await this.db.selectFrom("messages").select("id").where("session_id", "=", session)
+      .where("role", "in", ["assistant", "user", "tool"]).where("id", "<", before).limit(1).executeTakeFirst();
+    return Boolean(row);
+  }
+
+  async recentTools(session: string, from: number, limit: number): Promise<TranscriptRow[]> {
+    const rows = await this.db.selectFrom("messages").select(transcriptFields)
+      .select(sql<string>`substr(content, 1, 2000)`.as("content"))
+      .where("session_id", "=", session).where("role", "=", "tool").where("id", ">=", from)
+      .orderBy("id", "desc").limit(limit).execute();
+    return rows.toReversed().map(r => Object.assign(r, { id: Number(r.id), timestamp: Number(r.timestamp) }));
+  }
+
+  /** markPosts leaves a Notifications prompt open until a reply whose next projected
+   * row is not a tool. Only the roles on that boundary matter, including hidden rows. */
+  async postTurnOpen(session: string, prompt: number, before: number) {
+    const closed = await this.db.selectFrom("messages as a").select("a.id")
+      .where("a.session_id", "=", session).where("a.role", "=", "assistant").where(nonblank("a.content"))
+      .where("a.id", ">", prompt).where("a.id", "<", before)
+      .where(sql<boolean>`coalesce((select n.role from messages n where n.session_id = a.session_id and n.id > a.id
+        and (n.role = 'tool' or (n.role in ('user','assistant') and ${nonblank("n.content")})) order by n.id limit 1), '') <> 'tool'`)
+      .limit(1).executeTakeFirst();
+    return !closed;
+  }
+
+  async toolCallBefore(session: string, before: number, id: string) {
+    let query = this.db.selectFrom("messages").select(["id", "tool_calls"]).where("session_id", "=", session)
+      .where("role", "=", "assistant").where("tool_calls", "is not", null).orderBy("id", "desc");
+    if (this.kind === "sqlite") {
+      query = query.where(sql<boolean>`exists (select 1 from json_each(case when json_valid(tool_calls) then tool_calls else '[]' end) c
+        where c.type = 'object' and coalesce(nullif(c.value ->> 'id', ''), c.value ->> 'call_id') = ${id})`);
+    }
+    // Imported Postgres rows can contain malformed JSON. Decode just the call column in batches.
+    for (;;) {
+      const limit = this.kind === "sqlite" ? 1 : 64;
+      const rows = await query.where("id", "<", before).limit(limit).execute();
+      for (const row of rows) if (storedToolCalls(row.tool_calls).some(c => c.id === id)) return row.tool_calls;
+      if (rows.length < limit) return null;
+      before = Number(rows.at(-1)!.id);
+    }
+  }
+
+  /** The newest time among the rows a transcript shows: tool rows, and prompts or replies with text. */
+  async lastShownTimestamp(sessionId: string): Promise<number | null> {
+    const row = await this.db.selectFrom("messages").select("timestamp").where("session_id", "=", sessionId)
+      .where("role", "in", ["user", "assistant", "tool"]).where(eb => eb.or([eb("role", "=", "tool"), nonblank("content")]))
+      .orderBy("timestamp", "desc").limit(1).executeTakeFirst();
+    return row ? Number(row.timestamp) : null;
+  }
+
   async markMessagesCompacted(sessionId: string, upToMessageId: number, summaryContent: string, preserveUser?: number, foldedSummaries: number[] = []): Promise<void> {
     const ts = Date.now() / 1000;
     await this.#appDb.db.transaction().execute(async (trx) => {
@@ -458,6 +571,8 @@ export class SessionStore {
     cacheWriteTokens?: number;
     reasoningTokens?: number;
     estimatedCostUsd?: number;
+    /** False for a prompt no cache could hold, like a compaction summary; it stays out of the Portal cache rate. */
+    cacheable?: boolean;
   }): Promise<void> {
     const now = Date.now() / 1000;
     const cacheRead = input.cacheReadTokens ?? 0;
@@ -480,7 +595,7 @@ export class SessionStore {
         .execute();
 
       await trx.deleteFrom("portal_cache_usage").where("recorded_at", "<", now - SIX_HOURS).execute();
-      if (input.inputTokens > 0 && input.cacheReadTokens !== undefined) {
+      if (input.inputTokens > 0 && input.cacheReadTokens !== undefined && input.cacheable !== false) {
         await sql`INSERT INTO portal_cache_usage (profile_name, provider, recorded_at, input_tokens, cache_read_tokens)
           SELECT coalesce(profile_name, 'default'), ${input.provider}, ${now}, ${input.inputTokens}, ${cacheRead}
           FROM sessions WHERE id = ${input.sessionId} AND source = 'portal'`.execute(trx);

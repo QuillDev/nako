@@ -133,6 +133,26 @@ test("Slack stays silent on NO_REPLY and posts ordinary replies once they finish
   } finally { await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
+test("a failed turn never shows its error in the chat: the home DM gets it, the asker a short note", async () => {
+  const root = mkdtempSync(join(tmpdir(), "nako-failed-"));
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
+  const writes: Array<{ channel: string; text: string }> = [];
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(req) {
+    const body = await req.json();
+    writes.push({ channel: body.channel, text: body.text });
+    return Response.json({ ok: true, ts: "2.0" });
+  } });
+  try {
+    const slack = new SlackTransport(runtime, { botToken: "test", appToken: "test", homeChannel: "DHOME", apiUrl: `http://127.0.0.1:${server.port}` });
+    const session = await runtime.ensureChat("slack", "C1");
+    await slack.resumeSink("C1").finished?.(session, { text: "The turn failed: Unable to connect", outcome: "failure" });
+    expect(writes).toEqual([
+      { channel: "DHOME", text: "a turn in C1 failed: The turn failed: Unable to connect" },
+      { channel: "C1", text: "something went wrong on my end, try again in a minute." },
+    ]);
+  } finally { await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
 test("an untagged reply joins a thread the bot posted in, even when someone else started it", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-slack-joined-"));
   const prompts: string[] = [];
@@ -172,4 +192,76 @@ test("an untagged reply joins a thread the bot posted in, even when someone else
     expect(prompts).toEqual(["what is that row?"]);
     expect(await runtime.findChat("slack", "C1:300.1", "default")).toBeNull();
   } finally { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Slack posts markdown as mrkdwn: links, bold, headers and strikes convert, code and Slack tags stay", async () => {
+  const runtime = new NakoRuntime({ rootHome: mkdtempSync(join(tmpdir(), "nako-slack-")), database: await openDatabase(":memory:"), facade: createStubFacade() });
+  const posts: string[] = [];
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(req) {
+    posts.push(((await req.json()) as { text: string }).text);
+    return Response.json({ ok: true, ts: "1" });
+  } });
+  const slack = new SlackTransport(runtime, { botToken: "test", appToken: "test", homeChannel: "C1", apiUrl: `http://127.0.0.1:${server.port}` });
+  try {
+    await slack.deliver(null, [
+      "## Done **today**",
+      "**shipped** the fix, ~~not~~ *really* [open the thread](https://portal.nako.bot/#/c/abc) for <@U012345678>",
+      "`[x](y) **z**` and <https://a.b|kept>",
+      "```ts\n**raw** [a](b)\n```",
+    ].join("\n"));
+    expect(posts).toEqual([[
+      "*Done today*",
+      "*shipped* the fix, ~not~ _really_ <https://portal.nako.bot/#/c/abc|open the thread> for <@U012345678>",
+      "`[x](y) **z**` and <https://a.b|kept>",
+      "```\n**raw** [a](b)\n```",
+    ].join("\n")]);
+  } finally {
+    server.stop(true);
+  }
+});
+
+const cell = (text: string) => ({ type: "raw_text", text });
+
+test("Slack posts markdown tables as table blocks between the prose, numbers right-aligned", async () => {
+  const runtime = new NakoRuntime({ rootHome: mkdtempSync(join(tmpdir(), "nako-slack-")), database: await openDatabase(":memory:"), facade: createStubFacade() });
+  const posts: unknown[] = [];
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(req) {
+    posts.push(await req.json());
+    return Response.json({ ok: true, ts: "1" });
+  } });
+  const slack = new SlackTransport(runtime, { botToken: "test", appToken: "test", homeChannel: "C1", apiUrl: `http://127.0.0.1:${server.port}` });
+  const empty = { type: "rich_text", elements: [{ type: "rich_text_section", elements: [] }] };
+  try {
+    await slack.deliver(null, [
+      "the **entry**:",
+      "| account | debit | credit |",
+      "|---|---|---|",
+      "| Cash | 1,200.00 | |",
+      "| `Revenue` | | (1,200.00) |",
+      "",
+      "```",
+      "| not | a table |",
+      "|---|---|",
+      "```",
+    ].join("\n"));
+    expect(posts).toEqual([{
+      channel: "C1",
+      text: "the *entry*:\n| account | debit | credit |\n|---|---|---|\n| Cash | 1,200.00 | |\n| `Revenue` | | (1,200.00) |\n```\n| not | a table |\n|---|---|\n```",
+      blocks: [
+        { type: "section", text: { type: "mrkdwn", text: "the *entry*:" } },
+        {
+          type: "table",
+          column_settings: [{ align: "left" }, { align: "right" }, { align: "right" }],
+          rows: [
+            [cell("account"), cell("debit"), cell("credit")],
+            [cell("Cash"), cell("1,200.00"), empty],
+            [cell("Revenue"), empty, cell("(1,200.00)")],
+          ],
+        },
+        { type: "section", text: { type: "mrkdwn", text: "```\n| not | a table |\n|---|---|\n```" } },
+      ],
+    }]);
+  } finally {
+    server.stop(true);
+  }
 });

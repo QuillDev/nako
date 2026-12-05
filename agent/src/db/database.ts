@@ -17,6 +17,7 @@ import {
 import { Pool } from "pg";
 import type { z } from "zod";
 import type { Database } from "./schemas.ts";
+import { backfillMessageSenders } from "./message-senders.ts";
 
 export type DbDialectKind = "sqlite" | "postgres";
 
@@ -63,7 +64,13 @@ class BunSqliteDriver implements Driver {
   #lock: Promise<void> = Promise.resolve();
   #releaseLock: (() => void) | null = null;
 
-  constructor(path: string) {
+  constructor(path: string, readonly = false) {
+    if (readonly) {
+      this.#db = new BunSqlite(path, { readonly: true });
+      this.#db.run("PRAGMA busy_timeout = 5000");
+      this.#connection = new BunSqliteConnection(this.#db);
+      return;
+    }
     if (path !== ":memory:") {
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     }
@@ -183,11 +190,14 @@ const SQLITE_SCHEMA_STATEMENTS = [
     reasoning_signature TEXT,
     prompt_images TEXT,
     display_kind TEXT,
+    sender_type TEXT,
+    sender_id TEXT,
     compacted INTEGER NOT NULL DEFAULT 0,
     active INTEGER NOT NULL DEFAULT 1,
     observed INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)`,
+  `CREATE INDEX IF NOT EXISTS idx_messages_session_time ON messages(session_id, timestamp)`,
   `CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(content, content='messages', content_rowid='id')`,
   `CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
     INSERT INTO messages_fts(rowid, content) VALUES (new.id, COALESCE(new.content, ''));
@@ -254,6 +264,50 @@ const SQLITE_SCHEMA_STATEMENTS = [
     PRIMARY KEY (turn_id, seq)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_turn_spans_name ON turn_spans(name)`,
+  `CREATE TABLE IF NOT EXISTS reply_messages (
+    platform TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    row_id INTEGER,
+    PRIMARY KEY (platform, channel, message_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS reply_votes (
+    platform TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    voter TEXT NOT NULL,
+    voter_name TEXT,
+    profile TEXT NOT NULL,
+    vote INTEGER NOT NULL,
+    session_id TEXT,
+    row_id INTEGER,
+    text TEXT,
+    voted_at REAL NOT NULL,
+    PRIMARY KEY (platform, channel, message_id, voter)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_reply_votes_at ON reply_votes(voted_at)`,
+  `CREATE TABLE IF NOT EXISTS platform_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at REAL NOT NULL,
+    profile TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    message_id TEXT,
+    thread_id TEXT,
+    user_id TEXT,
+    user_name TEXT,
+    text TEXT,
+    detail TEXT,
+    reason TEXT,
+    target_id TEXT,
+    session_id TEXT,
+    raw TEXT,
+    backfilled INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_events_at ON platform_events(at)`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_events_message ON platform_events(platform, channel, message_id)`,
 ];
 
 const POSTGRES_SCHEMA_STATEMENTS = [
@@ -308,11 +362,14 @@ const POSTGRES_SCHEMA_STATEMENTS = [
     reasoning_signature TEXT,
     prompt_images TEXT,
     display_kind TEXT,
+    sender_type TEXT,
+    sender_id TEXT,
     compacted INTEGER NOT NULL DEFAULT 0,
     active INTEGER NOT NULL DEFAULT 1,
     observed INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)`,
+  `CREATE INDEX IF NOT EXISTS idx_messages_session_time ON messages(session_id, timestamp)`,
   `CREATE INDEX IF NOT EXISTS idx_messages_fts ON messages USING GIN (to_tsvector('english', COALESCE(content, '')))`,
   `CREATE TABLE IF NOT EXISTS session_model_usage (
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -369,6 +426,50 @@ const POSTGRES_SCHEMA_STATEMENTS = [
     PRIMARY KEY (turn_id, seq)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_turn_spans_name ON turn_spans(name)`,
+  `CREATE TABLE IF NOT EXISTS reply_messages (
+    platform TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    row_id BIGINT,
+    PRIMARY KEY (platform, channel, message_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS reply_votes (
+    platform TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    voter TEXT NOT NULL,
+    voter_name TEXT,
+    profile TEXT NOT NULL,
+    vote INTEGER NOT NULL,
+    session_id TEXT,
+    row_id BIGINT,
+    text TEXT,
+    voted_at DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (platform, channel, message_id, voter)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_reply_votes_at ON reply_votes(voted_at)`,
+  `CREATE TABLE IF NOT EXISTS platform_events (
+    id BIGSERIAL PRIMARY KEY,
+    at DOUBLE PRECISION NOT NULL,
+    profile TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    message_id TEXT,
+    thread_id TEXT,
+    user_id TEXT,
+    user_name TEXT,
+    text TEXT,
+    detail TEXT,
+    reason TEXT,
+    target_id TEXT,
+    session_id TEXT,
+    raw TEXT,
+    backfilled INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_events_at ON platform_events(at)`,
+  `CREATE INDEX IF NOT EXISTS idx_platform_events_message ON platform_events(platform, channel, message_id)`,
 ];
 
 export function isPostgresUrl(target: string): boolean {
@@ -383,7 +484,10 @@ const SQLITE_MIGRATIONS: Array<{ table: string; column: string; ddl: string }> =
   { table: "messages", column: "reasoning_signature", ddl: "ALTER TABLE messages ADD COLUMN reasoning_signature TEXT" },
   { table: "messages", column: "prompt_images", ddl: "ALTER TABLE messages ADD COLUMN prompt_images TEXT" },
   { table: "messages", column: "display_kind", ddl: "ALTER TABLE messages ADD COLUMN display_kind TEXT" },
+  { table: "messages", column: "sender_type", ddl: "ALTER TABLE messages ADD COLUMN sender_type TEXT" },
+  { table: "messages", column: "sender_id", ddl: "ALTER TABLE messages ADD COLUMN sender_id TEXT" },
   { table: "turn_traces", column: "started_by", ddl: "ALTER TABLE turn_traces ADD COLUMN started_by TEXT" },
+  { table: "platform_events", column: "backfilled", ddl: "ALTER TABLE platform_events ADD COLUMN backfilled INTEGER NOT NULL DEFAULT 0" },
 ];
 
 const POSTGRES_MIGRATIONS = [
@@ -394,8 +498,27 @@ const POSTGRES_MIGRATIONS = [
   "ALTER TABLE messages ADD COLUMN IF NOT EXISTS reasoning_signature TEXT",
   "ALTER TABLE messages ADD COLUMN IF NOT EXISTS prompt_images TEXT",
   "ALTER TABLE messages ADD COLUMN IF NOT EXISTS display_kind TEXT",
+  "ALTER TABLE messages ADD COLUMN IF NOT EXISTS sender_type TEXT",
+  "ALTER TABLE messages ADD COLUMN IF NOT EXISTS sender_id TEXT",
   "ALTER TABLE turn_traces ADD COLUMN IF NOT EXISTS started_by TEXT",
+  "ALTER TABLE platform_events ADD COLUMN IF NOT EXISTS backfilled INTEGER NOT NULL DEFAULT 0",
 ];
+
+function sqliteDatabase(target: string, readonly: boolean) {
+  return new Kysely<Database>({
+    dialect: {
+      createAdapter: () => new SqliteAdapter(),
+      createDriver: () => new BunSqliteDriver(target, readonly),
+      createIntrospector: (instance) => new SqliteIntrospector(instance),
+      createQueryCompiler: () => new SqliteQueryCompiler(),
+    },
+  });
+}
+
+export function readOnlyDatabase(path: string): AppDatabase {
+  const db = sqliteDatabase(path, true);
+  return { kind: "sqlite", db, close: () => db.destroy() };
+}
 
 export async function openDatabase(target: string): Promise<AppDatabase> {
   if (isPostgresUrl(target)) {
@@ -409,6 +532,7 @@ export async function openDatabase(target: string): Promise<AppDatabase> {
     for (const stmt of POSTGRES_MIGRATIONS) {
       await sql.raw(stmt).execute(db);
     }
+    await backfillMessageSenders(db);
     return {
       kind: "postgres",
       db,
@@ -418,14 +542,7 @@ export async function openDatabase(target: string): Promise<AppDatabase> {
     };
   }
 
-  const db = new Kysely<Database>({
-    dialect: {
-      createAdapter: () => new SqliteAdapter(),
-      createDriver: () => new BunSqliteDriver(target),
-      createIntrospector: (instance) => new SqliteIntrospector(instance),
-      createQueryCompiler: () => new SqliteQueryCompiler(),
-    },
-  });
+  const db = sqliteDatabase(target, false);
   for (const stmt of SQLITE_SCHEMA_STATEMENTS) {
     await sql.raw(stmt).execute(db);
   }
@@ -442,6 +559,7 @@ export async function openDatabase(target: string): Promise<AppDatabase> {
       cols.add(mig.column);
     }
   }
+  await backfillMessageSenders(db);
   return {
     kind: "sqlite",
     db,

@@ -5,6 +5,7 @@ import { z } from "zod";
 import type { McpServerConfig } from "../config/index.ts";
 import { defineTool, type ToolRegistry } from "../tools/registry.ts";
 import { McpConnection, type McpToolInfo, transportKind } from "./client.ts";
+import { McpTokenStore, refreshIfNeeded } from "./oauth.ts";
 
 type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>;
 
@@ -59,6 +60,7 @@ export class McpManager {
   readonly #env: Record<string, string | undefined> | undefined;
   readonly #fetch: FetchLike | undefined;
   readonly #servers = new Map<string, ServerEntry>();
+  readonly #refreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(options: {
     registry: ToolRegistry;
@@ -114,11 +116,37 @@ export class McpManager {
       entry.state = connection?.authorizationUrl ? "needs_auth" : "error";
       if (connection?.authorizationUrl) entry.error = `Sign-in needed: ${connection.authorizationUrl}`;
     }
+    this.#keepSignedIn(name);
     return this.#statusOf(name, entry, connection?.authorizationUrl ?? null);
+  }
+
+  /**
+   * Refreshes a server's OAuth tokens when they come due, even while nothing calls it. Some
+   * servers (the ERP) only renew a session that is still alive, so a refresh that waits for the
+   * next tool call after an idle hour finds the session gone and needs a new browser sign-in.
+   */
+  #keepSignedIn(name: string): void {
+    clearTimeout(this.#refreshTimers.get(name));
+    this.#refreshTimers.delete(name);
+    const store = new McpTokenStore(this.#tokenDir, name);
+    const tokens = store.tokens();
+    if (!tokens?.refresh_token || tokens.expires_at === undefined) return;
+    const dueMs = Math.max(0, (tokens.expires_at - 60) * 1000 - Date.now());
+    const timer = setTimeout(() => {
+      this.#refreshTimers.delete(name);
+      refreshIfNeeded(store, this.#fetch).then(
+        () => this.#keepSignedIn(name),
+        () => undefined,
+      );
+    }, dueMs);
+    timer.unref?.();
+    this.#refreshTimers.set(name, timer);
   }
 
   async stop(name: string): Promise<McpServerStatus> {
     const entry = this.#entry(name);
+    clearTimeout(this.#refreshTimers.get(name));
+    this.#refreshTimers.delete(name);
     await this.#disconnect(name, entry);
     entry.state = entry.config.enabled === false ? "disabled" : "stopped";
     return this.#statusOf(name, entry, null);
@@ -241,6 +269,8 @@ export class McpManager {
   }
 
   async shutdown(): Promise<void> {
+    for (const timer of this.#refreshTimers.values()) clearTimeout(timer);
+    this.#refreshTimers.clear();
     await Promise.allSettled([...this.#servers.entries()].map(([name, e]) => this.#disconnect(name, e)));
   }
 }

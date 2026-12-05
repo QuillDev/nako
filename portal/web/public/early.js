@@ -6,7 +6,7 @@
   const early = { "/api/me": read("/api/me"), "/api/sessions": read("/api/sessions") }
   const chat = location.hash.match(/^#\/c\/([\w.-]+)/)
   if (chat) {
-    const path = `/api/sessions/${encodeURIComponent(chat[1])}`
+    const path = `/api/sessions/${encodeURIComponent(chat[1])}?paging=row`
     early[path] = read(path)
   }
   window.__early = early

@@ -166,6 +166,7 @@ test("a call is named by what it waits on, and ordinary work is not a wait", () 
   expect(shell("for i in $(seq 1 20); do gh pr checks 12 | grep -q pending || break; sleep 30; done")).toBe("poll: ci or review");
   expect(shell("while systemctl --user is-active -q job; do sleep 10; done")).toBe("poll: systemd unit");
   expect(shell("until curl -fs localhost:3000/health; do sleep 2; done")).toBe("poll: server or port");
+  expect(shell("gh run watch 12 --exit-status")).toBe("ci watch");
   expect(shell("gh pr checks 12 --watch --interval 20")).toBe("ci watch");
   // The same loop started in the background blocks nothing.
   expect(shell("while true; do sleep 5; done", { background: true })).toBeNull();

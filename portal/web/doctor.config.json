@@ -161,6 +161,7 @@
           "src/components/portal/screen-loading.tsx",
           "src/components/portal/settings.tsx",
           "src/components/portal/sidebar.tsx",
+          "src/components/portal/transcript.tsx",
           "src/components/portal/usage-settings.tsx"
         ],
         "rules": [
@@ -185,8 +186,7 @@
       },
       {
         "files": [
-          "src/components/portal/elsewhere.tsx",
-          "src/components/portal/secrets.tsx"
+            "src/components/portal/secrets.tsx"
         ],
         "rules": [
           "react-doctor/no-loading-flag-reset-outside-finally"
@@ -219,14 +219,6 @@
       },
       {
         "files": [
-          "src/components/portal/mesh.tsx"
-        ],
-        "rules": [
-          "react-doctor/no-reset-all-state-on-prop-change"
-        ]
-      },
-      {
-        "files": [
           "src/components/portal/sidebar-utils.ts"
         ],
         "rules": [
@@ -248,7 +240,9 @@
           "src/components/portal/chat-search.tsx",
           "src/components/portal/groups.tsx",
           "src/components/portal/markdown-link.tsx",
+          "src/components/portal/mention-menu.tsx",
           "src/components/portal/model-picker.tsx",
+          "src/components/portal/pr-chip.tsx",
           "src/components/portal/presence.tsx",
           "src/components/portal/processes.tsx",
           "src/components/portal/sidebar-rows.tsx",

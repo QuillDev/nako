@@ -2,12 +2,16 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
 import type { ProviderSignIns } from "./providers/signin.ts";
-import { RestartInterrupt, SteeringQueue } from "./agent/loop.ts";
+import { HANDOFF_HIDDEN, HANDOFF_KIND, type Handoff, type QueuedSteer, RestartInterrupt, SteeringQueue } from "./agent/loop.ts";
 import { getProfileHome, listProfiles, loadSoulPrompt, validateProfileName } from "./config/index.ts";
 import type { AppDatabase } from "./db/database.ts";
 import type { MessageRow, SessionRow } from "./db/schemas.ts";
 import { fitImageForModelSync, sniffImageType } from "./tools/vision.ts";
-import { SessionStore } from "./db/sessions.ts";
+import { type MessageSender, SessionStore } from "./db/sessions.ts";
+import { GatewayView } from "./db/gateway-view.ts";
+import { PlatformLog } from "./db/platform-log.ts";
+import { VoteStore } from "./db/votes.ts";
+import { AccessStore } from "./db/access.ts";
 import { readBuildInfo } from "./build-info.ts";
 import { runTraced, span, TurnTrace } from "./trace.ts";
 import { SecretsVault } from "./vault/vault.ts";
@@ -45,6 +49,7 @@ export type ActiveTurnSnapshot = {
 };
 
 export type InboundAccepted = {
+  sessionId?: string;
   delivery: "started" | "queued" | "stopped";
   id: string;
   timestamp: number;
@@ -73,6 +78,7 @@ export type TurnRequest = {
   workdir?: string | null;
   model?: string | null;
   provider?: string | null;
+  preset?: string | null;
   enabledToolsets?: string[] | null;
   reasoningEffort?: string | null;
   signal: AbortSignal;
@@ -95,6 +101,8 @@ export type TurnOutput = {
   persisted?: boolean;
   /** True when the turn stopped for a restart with its transcript ready to continue. */
   paused?: boolean;
+  /** Set when the chat moved to a fresh thread; the runtime opens it and carries on there. */
+  handoff?: Handoff;
   usage?: {
     model: string;
     provider: string;
@@ -133,11 +141,23 @@ export interface AgentRuntimeFacade {
   mcpRemove?: (profile: string, name: string) => Promise<void>;
   mcpTest?: (profile: string, name: string) => Promise<unknown>;
   mcpSetTools?: (profile: string, name: string, tools: string[], on: string[]) => Promise<void>;
+  mcpStartSignin?: (profile: string, name: string, redirectUri: string) => Promise<unknown>;
+  mcpSignin?: (flowId: string) => unknown;
+  mcpCancelSignin?: (flowId: string) => void;
+  mcpOauthCallback?: (name: string, code: string | null, state: string | null, error: string | null, iss: string | null) => Promise<string>;
   commands: (profile: string) => Promise<CommandInfo[]>;
   processes?: (profile: string, sessionId: string) => Promise<unknown[]>;
   processLog?: (profile: string, sessionId: string, procId: string, lines?: number) => Promise<unknown>;
   shutdown?: () => Promise<void>;
+  /** Whether Nako should answer an untagged Slack message; null when the judge couldn't decide. */
+  judgeSlack?: (profile: string, input: SlackJudgeInput) => Promise<SlackVerdict | null>;
+  /** The preset the Slack judge runs on; no preset means it uses each chat's own model. */
+  slackJudge?: (profile: string) => Promise<{ presetId?: string }>;
+  setSlackJudge?: (profile: string, body: unknown) => Promise<void>;
 }
+
+export type SlackJudgeInput = { sessionId: string; channel: string; recent: string; message: string };
+export type SlackVerdict = { respond: boolean; reason: string };
 
 export const NO_AGENT_REPLY = "nako-bun has no model provider wired in yet, so this message wasn't answered.";
 
@@ -171,17 +191,24 @@ export type InboundMessage = {
   workdir?: string | null;
   model?: string | null;
   provider?: string | null;
+  preset?: string | null;
   enabledToolsets?: string[] | null;
   reasoningEffort?: string | null;
   /** What sent it when that wasn't a person typing: a background process ending. */
   trigger?: TurnTrigger;
+  /** Who sent it, saved on its row; a person (`userId`) when unset. */
+  sender?: MessageSender;
 };
+
+function senderOf(message: InboundMessage): MessageSender {
+  return message.sender ?? { type: "user", id: message.userId ?? null };
+}
 
 /** What started a turn: a message, a cron job, a background process ending, or a restart continuing one. */
 export type TurnTrigger = "message" | "cron" | "process" | "resume";
 
 /** What a turn runs with besides its transcript; saved with a paused turn so it resumes the same way. */
-type TurnSettings = Pick<InboundMessage, "platform" | "chatId" | "replyThread" | "workdir" | "model" | "provider" | "enabledToolsets" | "reasoningEffort">;
+type TurnSettings = Pick<InboundMessage, "platform" | "chatId" | "replyThread" | "workdir" | "model" | "provider" | "preset" | "enabledToolsets" | "reasoningEffort">;
 
 const RESUME_PREFIX = "resume_turn:";
 
@@ -247,6 +274,10 @@ export class NakoRuntime {
   readonly rootHome: string;
   readonly database: AppDatabase;
   readonly store: SessionStore;
+  readonly votes: VoteStore;
+  readonly access: AccessStore;
+  readonly platformLog: PlatformLog;
+  readonly gatewayView: GatewayView;
   facade: AgentRuntimeFacade;
   #profile: string;
   readonly #vaults = new Map<string, SecretsVault>();
@@ -261,6 +292,10 @@ export class NakoRuntime {
     this.rootHome = options.rootHome;
     this.database = options.database;
     this.store = new SessionStore(options.database);
+    this.votes = new VoteStore(this.store);
+    this.access = new AccessStore(this.store);
+    this.platformLog = new PlatformLog(this.store);
+    this.gatewayView = new GatewayView(this.store);
     this.facade = options.facade ?? createStubFacade();
     this.#profile = validateProfileName(options.profile ?? "default");
   }
@@ -415,7 +450,7 @@ export class NakoRuntime {
       }),
     );
     return {
-      accepted: { delivery: "started", id: message.id || String(saved.row.id), rowId: saved.row.id, timestamp: saved.row.timestamp },
+      accepted: { sessionId: session.id, delivery: "started", id: message.id || String(saved.row.id), rowId: saved.row.id, timestamp: saved.row.timestamp },
       done,
     };
   }
@@ -436,14 +471,27 @@ export class NakoRuntime {
     const timestamp = Date.now() / 1000;
     if (steered.content.trim()) {
       active.queued.push({ id, text: steered.content, timestamp });
-      active.steering.push(steered.content, steered.promptImages, id, timestamp);
+      active.steering.push(steered.content, steered.promptImages, id, timestamp, senderOf(message));
     }
-    return { delivery: "queued", id, timestamp, text: steered.content };
+    return { sessionId, delivery: "queued", id, timestamp, text: steered.content };
   }
 
   /** A message a newer Nako relayed here, for a turn this one runs; null once that turn is over. */
   joinRunningTurn(sessionId: string, message: InboundMessage): InboundAccepted | null {
     return this.#turns.has(sessionId) ? this.#joinTurn(sessionId, message.profile ?? this.#profile, message) : null;
+  }
+
+  /** Saves a message to its chat without a turn, after whatever that chat is already running. */
+  async recordInbound(message: InboundMessage): Promise<void> {
+    const profile = message.profile ?? this.#profile;
+    const session = await this.ensureChat(message.platform, message.chatId, {
+      profile,
+      title: message.title,
+      userId: message.userId,
+      displayName: message.displayName,
+      chatType: message.chatType,
+    });
+    await this.#enqueue(session.id, () => this.#saveUserMessage(session.id, profile, message));
   }
 
   /** Runs one message through the agent, one turn at a time per session. */
@@ -484,13 +532,13 @@ export class NakoRuntime {
   async #saveUserMessage(sessionId: string, profile: string, message: InboundMessage): Promise<{ row: MessageRow; attachments: string[] }> {
     const profileHome = this.profileHome(profile);
     const saved = (message.files ?? []).map((file) => ({ file, path: this.#saveAttachment(profileHome, file) }));
-    const row = await this.store.appendMessage({ sessionId, role: "user", ...attachmentMessage(message.text, saved) });
+    const row = await this.store.appendMessage({ sessionId, role: "user", ...attachmentMessage(message.text, saved), sender: senderOf(message) });
     return { row, attachments: saved.map((a) => a.path) };
   }
 
   async #savePaused(sessionId: string, profile: string, settings: TurnSettings): Promise<void> {
-    const { platform, chatId, replyThread, workdir, model, provider, enabledToolsets, reasoningEffort } = settings;
-    const record = { profile, platform, chatId, replyThread, workdir, model, provider, enabledToolsets, reasoningEffort };
+    const { platform, chatId, replyThread, workdir, model, provider, preset, enabledToolsets, reasoningEffort } = settings;
+    const record = { profile, platform, chatId, replyThread, workdir, model, provider, preset, enabledToolsets, reasoningEffort };
     await this.store.setKv(`${RESUME_PREFIX}${sessionId}`, JSON.stringify(record));
   }
 
@@ -543,6 +591,7 @@ export class NakoRuntime {
           workdir: settings.workdir,
           model: settings.model,
           provider: settings.provider,
+          preset: settings.preset,
           enabledToolsets: settings.enabledToolsets,
           reasoningEffort: settings.reasoningEffort,
           signal: controller.signal,
@@ -573,6 +622,7 @@ export class NakoRuntime {
     } finally {
       if (this.#turns.get(sessionId) === entry) this.#turns.delete(sessionId);
     }
+    if (output.handoff && !controller.signal.aborted) return this.#continueHandoff(session, profile, settings, sink, output.handoff, steering.drain());
     if (controller.signal.reason instanceof RestartInterrupt) output = { text: "", outcome: "cancelled", persisted: true, paused: true };
     else if (controller.signal.aborted) output = { ...output, outcome: "cancelled" };
     if (output.paused && settings.platform !== "cron") await this.#savePaused(sessionId, profile, settings);
@@ -591,6 +641,29 @@ export class NakoRuntime {
     }
     await span("tell turn finished", async () => sink.finished?.(session, output));
     return output;
+  }
+
+  /**
+   * Ends the thread and opens its successor on the same chat, seeded with Nako's note and the
+   * messages she hadn't answered, then runs the next turn there with the same sink.
+   */
+  async #continueHandoff(from: SessionRow, profile: string, settings: TurnSettings, sink: TurnSink, handoff: Handoff,
+    queued: QueuedSteer[]): Promise<TurnOutput> {
+    const next = await span("hand off thread", () => this.store.handOff(from.id));
+    const name = (from.title ?? "").replace(/\s+/g, " ").replaceAll('"', "'").slice(0, 80) || "untitled";
+    await this.store.appendMessage({
+      sessionId: next.id, role: "user", sender: { type: "agent", id: from.id }, displayKind: HANDOFF_KIND,
+      content: `[Handed off from the previous thread "${name}" (session ${from.id}). Your note is below. For anything it leaves out, query the old thread with history_query, e.g. SELECT role, content FROM messages WHERE session_id = '${from.id}' ORDER BY id DESC LIMIT 20, or search it by adding AND content LIKE '%word%'.]\n\n${handoff.note}`,
+    });
+    // Unanswered messages already show above the divider; queued ones were never saved, so they show here.
+    for (const message of handoff.pending) {
+      await this.store.appendMessage({ sessionId: next.id, role: "user", content: message.content, promptImages: message.promptImages, sender: message.sender, displayKind: HANDOFF_HIDDEN });
+    }
+    for (const message of queued) {
+      await this.store.appendMessage({ sessionId: next.id, role: "user", content: message.content, promptImages: message.promptImages, sender: message.sender });
+    }
+    this.emit("sessions_changed");
+    return this.#enqueue(next.id, () => this.#runTurn(next.id, profile, settings, sink, { text: "", attachments: [] }));
   }
 
   /**
@@ -644,7 +717,7 @@ export class NakoRuntime {
         const history = await this.store.getMessages(sessionId, { activeOnly: true });
         if (history.at(-1)?.role === "assistant") {
           // Stopped while the model was replying: nothing to answer yet, so say what happened.
-          await this.store.appendMessage({ sessionId, role: "user", content: "[Nako restarted while you were replying. Continue where you left off.]" });
+          await this.store.appendMessage({ sessionId, role: "user", content: "[Nako restarted while you were replying. Continue where you left off.]", sender: { type: "agent", id: null } });
         }
         const trace = new TurnTrace();
         return runTraced(trace, () => this.#tracedTurn(trace, { sessionId, profile: saved.profile, source: saved.platform, trigger: "resume" }, () =>

@@ -240,7 +240,11 @@ export class ToolRegistry {
                 : await this.call(c.name, c.arguments, ctx),
             );
           }
-          return { results };
+          // Image results stay images: a JSON wrapper would carry their base64 as text.
+          if (!results.some(isContentResult)) return { results };
+          return {
+            content: results.flatMap((r): ContentPart[] => (isContentResult(r) ? r.content : [{ type: "text", text: JSON.stringify(r) }])),
+          };
         },
       }),
     ];

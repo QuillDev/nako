@@ -26,20 +26,6 @@ switch ($Channel) {
 }
 
 if (-not (Get-Command tar -ErrorAction SilentlyContinue)) { throw "tar is required. Install it and try again." }
-function Find-Uv {
-  $Cmd = Get-Command uv -ErrorAction SilentlyContinue
-  if ($Cmd) { return $Cmd.Source }
-  $Fallback = Join-Path $HOME ".local\bin\uv.exe"
-  if (Test-Path $Fallback) { return $Fallback }
-  return $null
-}
-$Uv = Find-Uv
-if (-not $Uv) {
-  Say "installing uv..."
-  Invoke-RestMethod https://astral.sh/uv/install.ps1 | Invoke-Expression
-  $Uv = Find-Uv
-  if (-not $Uv) { throw "uv installed but could not be located." }
-}
 function Find-Bun {
   $Cmd = Get-Command bun -ErrorAction SilentlyContinue
   if ($Cmd) { return $Cmd.Source }
@@ -86,17 +72,12 @@ if (Test-Path $Dest) {
       & $Bun install --frozen-lockfile --production
       if ($LASTEXITCODE -ne 0) { throw "bun install failed" }
     } finally { Pop-Location }
+    Push-Location (Join-Path $Stage "app\portal\server")
+    try {
+      & $Bun install --frozen-lockfile --production
+      if ($LASTEXITCODE -ne 0) { throw "bun install failed" }
+    } finally { Pop-Location }
     Move-Item (Join-Path $Stage "app") $Dest
-    # Build the venv at its final path: console entry points contain absolute paths.
-    & $Uv venv --python 3.14 (Join-Path $Dest "portal\.venv")
-    if ($LASTEXITCODE -ne 0) { throw "uv venv failed" }
-    # Releases before 0.3.10 don't carry the requirements file; they pinned these two.
-    $Requirements = Join-Path $Dest "scripts\release\portal-requirements.txt"
-    if (-not (Test-Path $Requirements)) { Set-Content -Path $Requirements -Value "aiohttp==3.14.5", "cryptography==50.0.2" -Encoding Ascii }
-    $Python = Join-Path $Dest "portal\.venv\Scripts\python.exe"
-    if (-not (Test-Path $Python)) { $Python = Join-Path $Dest "portal/.venv/bin/python" }
-    & $Uv pip install --python $Python -r $Requirements
-    if ($LASTEXITCODE -ne 0) { throw "uv pip install failed" }
     Set-Content -Path (Join-Path $Dest "VERSION") -Value $Version -Encoding Ascii
   } catch {
     if (Test-Path $Dest) { Remove-Item -Recurse -Force $Dest }
@@ -181,7 +162,8 @@ New-Item -ItemType Directory -Path $Logs -Force | Out-Null
 $Ps = (Get-Process -Id $PID).Path
 $Launchers = @{
   "supervisor" = "& `"$Bun`" `"$Current\agent\bin\nako-bun.ts`" serve --portal-dir `"$HOME\.nako\nako-portal`" --port 8650 *>> `"$Logs\supervisor.log`""
-  "portal" = "& `"$Current\portal\.venv\Scripts\python.exe`" `"$Current\portal\dashboard\serve.py`" `"$PortalConfig`" *>> `"$Logs\portal.log`""
+  # The portal runs on Bun alone, whatever server.json's "front" says.
+  "portal" = "& `"$Bun`" `"$Current\portal\server\serve.ts`" `"$PortalConfig`" *>> `"$Logs\portal.log`""
   "update" = "& `"$Ps`" -NoProfile -ExecutionPolicy Bypass -File `"$Current\scripts\install.ps1`" *>> `"$Logs\update.log`""
 }
 $Tasks = @("supervisor", "update")

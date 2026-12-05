@@ -17,16 +17,14 @@ export type ChatActions = Pick<Portal, "pin" | "archive"> & {
   setLead?: (groupId: string, session: string | null) => void
 }
 
-// `groupable`: this machine's chat (another machine's chats can't go in this portal's groups).
 export function sessionActions(
   { pin, archive, rename, group, setLead }: ChatActions,
   session: string,
   pinned: boolean,
-  groupable = true,
   chatGroup?: ChatGroup | null,
 ): SessionAction[] {
   const leadAction: SessionAction[] =
-    groupable && chatGroup && setLead
+    chatGroup && setLead
       ? chatGroup.lead_session === session
         ? [{ label: "Clear main chat", icon: ArrowDownIcon, run: () => setLead(chatGroup.id, null) }]
         : [{ label: "Set as main chat", icon: ArrowUpIcon, run: () => setLead(chatGroup.id, session) }]
@@ -34,7 +32,7 @@ export function sessionActions(
   return [
     { label: "Rename", icon: PencilIcon, run: () => rename(session) },
     { label: pinned ? "Unpin" : "Pin", icon: pinned ? PinOffIcon : PinIcon, run: () => pin(session, !pinned) },
-    ...(groupable ? [{ label: "Move to group…", icon: FolderIcon, run: () => group(session) }] : []),
+    { label: "Move to group…", icon: FolderIcon, run: () => group(session) },
     ...leadAction,
     { label: "Archive", icon: ArchiveIcon, run: () => archive(session) },
   ]

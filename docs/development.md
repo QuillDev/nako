@@ -1,12 +1,12 @@
 # Nako
 
-One repository, two independent services. `agent/` is the Bun runtime; `portal/` contains the web app, Electron and Android shells, and the transitional Python server. No Python agent is included or required to run the pair. The two services communicate over the existing authenticated loopback gateway link. One UI deployment serves all three clients.
+One repository, two independent services. `agent/` is the Bun runtime; `portal/` contains the Bun portal server, the web app, and the Electron and Android shells. Nothing in either service needs Python. The two services communicate over the existing authenticated loopback gateway link. One UI deployment serves all three clients.
 
-Generated from [nakokit](https://github.com/QuillDev/nakokit/tree/06a3417) with SQLite. Its example UI and API are replaced by the existing apps, not shipped as a second portal. The agent already uses Elysia, Eden, Zod and Kysely; the web client uses React 19, Vite 8, Tailwind 4 and nakomponents. Replacing the Python HTTP and socket handlers is the next stage, not a prerequisite for developing here.
+Generated from [nakokit](https://github.com/QuillDev/nakokit/tree/06a3417) with SQLite. Its example UI and API are replaced by the existing apps, not shipped as a second portal. The agent already uses Elysia, Eden, Zod and Kysely; the web client uses React 19, Vite 8, Tailwind 4 and nakomponents.
 
 ## Development
 
-From the repository root on Linux or macOS, install Bun 1.4.2, Node 26/npm and uv. Run `bun run setup`, then `bun run check`. The root check runs agent checks, checks the built Portal bundle against the committed assets, and runs the Python tests. Set `NAKO_TEST_POSTGRES_URL` to a disposable test database to include Postgres integration tests. CI runs no tests; whoever changes the code runs the checks that cover it before merging.
+From the repository root on Linux or macOS, install Bun 1.4.2 and Node 26/npm. Run `bun run setup`, then `bun run check`. The root check runs agent checks, runs the portal server checks, and checks the built Portal bundle against the committed assets. Set `NAKO_TEST_POSTGRES_URL` to a disposable test database to include Postgres integration tests. CI runs no tests; whoever changes the code runs the checks that cover it before merging.
 
 ## Branches
 
@@ -28,6 +28,9 @@ For a headless sandbox, set `NAKO_BUN_HOME` to a fresh private directory and run
 
 For user systemd deployments, install the units in [scripts/systemd](../scripts/systemd/) under `~/.config/systemd/user/` and point `~/.local/share/nako/current` at the release to run. Both units can read site-specific environment settings from `~/.config/nako/gateway.env`. Put custom ingress flags, including the Portal directory and API port, on `nako-bun-supervisor.service`. After changing `current`, `systemctl --user restart nako-bun.service` hands over to it; the agent unit stays up. Stopping `nako-bun-supervisor.service` stops every process of the chain the normal way: running turns pause after their tool calls and continue on the next start.
 
+On Linux with a configured Portal, the first update from 0.3.12 uses the old launcher's `serve` entry to bring up the router. The first worker checks its private API and link before takeover. The router binds the released port, connects to Portal, and waits for Portal to acknowledge the release before it registers as the service's main process. The old agent finishes its active turns. Later updates replace workers, not the router. A cold start runs the router from the selected release. Headless and non-systemd starts retain their existing entry points.
+
+
 The first update from a release that still runs gateway workers restarts the agent once, since that release can't hand over in place. Its running turns pause and continue after the restart. Later updates hand over in place. The Portal server has its own service lifecycle.
 
 ## Migration boundaries
@@ -44,4 +47,4 @@ Before switching installs: prove passkey and session continuity, send/stream/rec
 
 `bun portal/server/chat-main.ts <sandbox-server.json> <free-port> <new-link-directory>` serves existing-passkey login and authenticated text chat together. Start the sandbox Bun agent with `--portal-dir <new-link-directory>`; the agent link is a separate private listener, not a public proxy target. No Python process participates in this path. Use a disposable initialized Portal DB, and don't repoint a live agent.
 
-This is not a replacement for the full public Portal yet. It supports listing, opening, creating and sending text chats, live reply edits, and reconnecting mid-turn. Files, interactive requests, notifications, full sidebar state, settings, mesh, offline reads and native update delivery are not served here. The normal start and release commands still use the existing server.
+This is not a replacement for the full public Portal yet. It supports listing, opening, creating and sending text chats, live reply edits, and reconnecting mid-turn. Files, interactive requests, notifications, full sidebar state, settings, offline reads and native update delivery are not served here. The normal start and release commands still use the existing server.

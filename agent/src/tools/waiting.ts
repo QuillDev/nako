@@ -3,8 +3,15 @@
 const LOOP = /\b(while|until|for)\b[\s\S]*\bsleep \d/;
 const FIXED_SLEEP = /(^|[;&|\n]\s*)sleep \d/;
 
+/** Restrict automatic handoff to a single read-only watcher, not arbitrary scripts that mention it. */
+export function standaloneWatch(command: string): boolean {
+  const words = command.trim();
+  if (!/^[\w ./=:@-]+$/.test(words)) return false;
+  return /^gh +run +watch(?: |$)/.test(words) || (/^gh +pr +checks(?: |$)/.test(words) && /(?:^| )--watch(?: |$)/.test(words));
+}
+
 function shellWait(command: string): string | null {
-  if (/gh (pr checks|run watch)[^|;&]*watch/.test(command)) return "ci watch";
+  if (standaloneWatch(command) || /gh pr checks[^|;&]*--watch/.test(command)) return "ci watch";
   if (LOOP.test(command)) {
     if (/\bgh (pr|run|api)\b/.test(command)) return "poll: ci or review";
     if (/systemctl|journalctl/.test(command)) return "poll: systemd unit";

@@ -37,7 +37,7 @@ if [[ -n $check ]]; then
   exit 0
 fi
 
-for tool in curl tar uv; do command -v "$tool" >/dev/null || die "$tool is required. install it and try again."; done
+for tool in curl tar; do command -v "$tool" >/dev/null || die "$tool is required. install it and try again."; done
 if ! command -v bun >/dev/null; then
   if [[ ! -x $HOME/.bun/bin/bun ]]; then
     say "installing bun..."
@@ -98,6 +98,7 @@ if [[ ! -f $portal_config ]]; then
   echo "http://127.0.0.1:8798" >"$portal_data/local-url"
   (umask 077; PORTAL_DATA=$portal_data AGENT_HOME=${NAKO_BUN_HOME:-$HOME/.nako-bun} "$bun" -e 'const e = process.env; console.log(JSON.stringify({ data: e.PORTAL_DATA, home: e.AGENT_HOME, origin: "http://localhost:8797", port: 8797, contact: "mailto:owner@localhost", code: "local" }, null, 2))' >"$portal_config")
 fi
+# Older releases also hold a .venv and __pycache__ in portal/; they say nothing about whether the portal changed.
 portal_changed() { [[ ! -d $old/portal ]] || ! diff -rq -x .venv -x __pycache__ "$old/portal" "$dest/portal" >/dev/null; }
 refused() {
   ln -sfn "$old" "$root/current"

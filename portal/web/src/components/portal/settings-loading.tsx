@@ -8,38 +8,23 @@ export function ProviderListHeader({ onAdd }: { onAdd?: () => void }) {
   </div>
 }
 
-const ROW_PAGES = new Set(["general", "notifications", "nako", "profile", "presets", "signoff", "voice", "account", "gateway"])
+const ROW_PAGES = new Set(["general", "notifications", "nako", "profile", "presets", "signoff", "account", "gateway"])
 const PAGE_IDS: Record<string, string> = {
   providers: "settings-providers",
   secrets: "settings-secrets",
   mcp: "settings-mcp",
-  mesh: "settings-mesh",
   environments: "settings-environments",
   gateway: "settings-gateway",
   profile: "settings-profile",
   presets: "settings-presets",
   signoff: "settings-signoff",
-  voice: "settings-voice",
   account: "settings-passkeys",
 }
 
 export function SettingsLoading({ page, rows = 3 }: { page: string; rows?: number }) {
   const search = page === "mcp" || page === "secrets"
   const id = PAGE_IDS[page]
-  const body = page === "mesh" ? (
-    <div className="flex flex-col gap-4">
-      <div className="relative mx-auto aspect-square w-full max-w-xl sm:aspect-[4/3]">
-        <svg className="absolute size-full stroke-border" preserveAspectRatio="none" viewBox="0 0 100 100" {...{ "skullet-ignore": "" }}>{[[50, 18], [20, 68], [80, 68]].map(([x, y]) => <line key={x} x1="50" y1="50" x2={x} y2={y} vectorEffect="non-scaling-stroke" />)}</svg>
-        {[[50, 50, "hub"], [50, 18, "laptop"], [20, 68, "desktop"], [80, 68, "homelab"]].map(([x, y, name], i) => (
-          <div key={String(name)} style={{ left: `${x}%`, top: `${y}%` }} className="absolute flex -translate-x-1/2 -translate-y-1/2 flex-col items-center gap-1.5">
-            <span className={i ? "size-12 rounded-full border-2 bg-card" : "size-14 rounded-full border-2 bg-card"} {...{ "skullet-block": "" }} />
-            <span className="font-medium text-sm">{name}</span>
-          </div>
-        ))}
-      </div>
-      <div className="flex justify-end"><Button size="sm" variant="outline"><PlusIcon />Add machine</Button></div>
-    </div>
-  ) : ROW_PAGES.has(page) ? (
+  const body = ROW_PAGES.has(page) ? (
     <div className="flex flex-col gap-2">
       {Array.from({ length: rows }, (_, i) => (
         <div className="flex min-h-9 items-center justify-between gap-4 text-sm" key={i}>

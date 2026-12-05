@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import YAML from "yaml";
@@ -56,17 +56,16 @@ export const AppConfigSchema = z
       })
       .passthrough()
       .optional(),
-    memory: z
-      .object({
-        user_profile_enabled: z.boolean().optional(),
-        user_char_limit: z.number().optional(),
-      })
-      .passthrough()
-      .optional(),
     mcp_servers: z.record(z.string(), McpServerConfigSchema).optional(),
     platforms: z.record(z.string(), z.unknown()).optional(),
     slack: z.looseObject({
       channel_prompts: z.record(z.string(), z.string()).optional(),
+      channel_models: z.record(z.string(), z.object({
+        provider: z.string(),
+        model: z.string(),
+        effort: z.string().optional(),
+        speed: z.string().optional(),
+      })).optional(),
       free_response_channels: z.union([z.string(), z.array(z.string())]).optional(),
     }).optional(),
     platform_hints: z.record(z.string(), z.looseObject({ append: z.string().optional() })).optional(),
@@ -90,6 +89,8 @@ const SlackExtraSchema = z.looseObject({
   free_response_channels: z.union([z.string(), z.array(z.string())]).optional(),
   allow_bots: z.union([z.string(), z.boolean()]).optional(),
   allow_admin_from: z.union([z.string(), z.array(z.string())]).optional(),
+  no_access_note: z.string().optional(),
+  notify_access_requests: z.union([z.string(), z.boolean()]).optional(),
 });
 
 /** A config list given either as "a,b" or as a YAML list. */
@@ -106,7 +107,10 @@ export function slackSettings(config: AppConfig) {
     freeResponseChannels: idList(channels),
     adminUsers: idList(extra.allow_admin_from ?? []),
     allowBots: extra.allow_bots !== false && extra.allow_bots !== "none",
+    noAccessNote: extra.no_access_note,
+    notifyAccessRequests: extra.notify_access_requests !== false && extra.notify_access_requests !== "false",
     channelPrompts: config.slack?.channel_prompts ?? {},
+    channelModels: config.slack?.channel_models ?? {},
     append: config.platform_hints?.slack?.append ?? "",
   };
 }
@@ -176,6 +180,27 @@ export function ensureProfileDirs(profileHome: string): void {
   if (isNew) writeFileSync(join(profileHome, "SOUL.md"), DEFAULT_SOUL, { mode: 0o600 });
 }
 
+/** Everything in SOUL.md after this line is for the owner's chats; a guest's chat stops reading here. */
+export const OWNER_ONLY_MARK = "<!-- owner only below -->";
+
+/** Profiles used to keep standing rules in memory files the agent could rewrite; their entries join SOUL.md once. */
+export function foldMemoryIntoSoul(profileHome: string): void {
+  const entries: string[] = [];
+  const files = ["USER.md", "MEMORY.md"].map((name) => join(profileHome, "memories", name)).filter((path) => existsSync(path));
+  for (const path of files) {
+    for (const entry of readFileSync(path, "utf8").trim().split(/\n§\n/).map((e) => e.trim()).filter(Boolean)) {
+      if (!entries.includes(entry)) entries.push(entry);
+    }
+  }
+  if (entries.length) {
+    const soulPath = join(profileHome, "SOUL.md");
+    const soul = existsSync(soulPath) ? readFileSync(soulPath, "utf8").trimEnd() : "";
+    const head = soul.includes(OWNER_ONLY_MARK) ? soul : `${soul}\n\n${OWNER_ONLY_MARK}\n\n## Standing rules`;
+    writeFileSync(soulPath, `${head}\n\n${entries.map((e) => `- ${e}`).join("\n")}\n`, { mode: 0o600 });
+  }
+  for (const path of files) renameSync(path, `${path}.folded`);
+}
+
 export function parseEnvFile(content: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const rawLine of content.split(/\r?\n/)) {
@@ -208,6 +233,26 @@ export function loadProfileConfig(profileHome: string): AppConfig {
   const parsed = YAML.parse(readFileSync(cfgPath, "utf8")) as unknown;
   if (!parsed || typeof parsed !== "object") return {};
   return AppConfigSchema.parse(parsed);
+}
+
+const liveConfigs = new Map<string, { stamp: string; config: AppConfig }>();
+
+/** The profile's config.yaml as it is now, read again only when the file changed; a broken edit keeps the last good copy. */
+export function liveProfileConfig(profileHome: string): AppConfig {
+  const stat = statSync(join(profileHome, "config.yaml"), { throwIfNoEntry: false });
+  const stamp = stat ? `${stat.mtimeMs}:${stat.size}` : "missing";
+  const cached = liveConfigs.get(profileHome);
+  if (cached?.stamp === stamp) return cached.config;
+  let config: AppConfig;
+  try {
+    config = loadProfileConfig(profileHome);
+  } catch (error) {
+    if (!cached) throw error;
+    console.error(`config: ${profileHome}/config.yaml doesn't parse, keeping the last good copy`, error);
+    config = cached.config;
+  }
+  liveConfigs.set(profileHome, { stamp, config });
+  return config;
 }
 
 export function loadSoulPrompt(profileHome: string): string {

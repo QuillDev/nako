@@ -98,7 +98,6 @@
     {
       "files": [
         "src/components/portal/groups.tsx",
-        "src/components/portal/mesh.tsx",
         "src/components/portal/providers.tsx",
         "src/components/portal/secrets-settings.tsx",
         "src/components/portal/secrets.tsx",
@@ -127,11 +126,12 @@
         "src/components/portal/html-viewer.tsx",
         "src/components/portal/image-viewer.tsx",
         "src/components/portal/mcp.tsx",
-        "src/components/portal/mesh.tsx",
+        "src/components/portal/mention-menu.tsx",
         "src/components/portal/preset-emoji.tsx",
         "src/components/portal/screen-loading.tsx",
         "src/components/portal/secrets.tsx",
         "src/components/portal/sidebar-footer.tsx",
+        "src/components/portal/skill-menu.tsx",
         "src/components/portal/slash-menu.tsx",
         "src/components/portal/transcript.tsx",
         "src/components/portal/updating.tsx",
@@ -156,9 +156,9 @@
     {
       "files": [
         "src/components/portal/chat-search.tsx",
-        "src/components/portal/elsewhere.tsx",
         "src/components/portal/html-viewer.tsx",
         "src/components/portal/mcp.tsx",
+        "src/components/portal/mention-menu.tsx",
         "src/components/portal/model-picker.tsx",
         "src/components/portal/model-preset-settings.tsx",
         "src/components/portal/preset-emoji.tsx",
@@ -170,7 +170,6 @@
         "src/lib/environments.ts",
         "src/lib/machine-load.ts",
         "src/lib/mcp.ts",
-        "src/lib/mesh.ts",
         "src/lib/providers.ts",
         "src/lib/secrets.ts"
       ],
@@ -190,7 +189,6 @@
       "files": [
         "src/components/portal/chat-search.tsx",
         "src/components/portal/code-fullscreen.tsx",
-        "src/components/portal/elsewhere.tsx",
         "src/components/portal/table-menu.tsx"
       ],
       "rules": {
@@ -213,14 +211,14 @@
       "files": [
         "src/components/portal/chat-find.tsx",
         "src/components/portal/chat.tsx",
-        "src/components/portal/elsewhere.tsx",
         "src/components/portal/image-viewer.tsx",
+        "src/components/portal/mention-menu.tsx",
         "src/components/portal/model-picker.tsx",
         "src/components/portal/process-log.tsx",
         "src/components/portal/processes.tsx",
         "src/components/portal/providers.tsx",
-        "src/components/portal/slash-menu.tsx",
-        "src/lib/mesh.ts"
+        "src/components/portal/skill-menu.tsx",
+        "src/components/portal/slash-menu.tsx"
       ],
       "rules": {
         "react/exhaustive-effect-dependencies": "off"
@@ -229,8 +227,7 @@
     {
       "files": [
         "src/components/portal/chat-find.tsx",
-        "src/components/portal/chat.tsx",
-        "src/components/portal/elsewhere.tsx"
+        "src/components/portal/chat.tsx"
       ],
       "rules": {
         "react/immutability": "off"
@@ -292,13 +289,13 @@
       "files": [
         "src/components/ai-elements/reasoning.tsx",
         "src/components/portal/chat-find.tsx",
-        "src/components/portal/elsewhere.tsx",
         "src/components/portal/mcp.tsx",
-        "src/components/portal/mesh.tsx",
+        "src/components/portal/mention-menu.tsx",
         "src/components/portal/presence.tsx",
         "src/components/portal/process-log.tsx",
         "src/components/portal/secrets.tsx",
         "src/components/portal/settings.tsx",
+        "src/components/portal/skill-menu.tsx",
         "src/components/portal/slash-menu.tsx"
       ],
       "rules": {

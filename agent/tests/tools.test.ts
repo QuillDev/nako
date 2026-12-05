@@ -7,7 +7,6 @@ import { z } from "zod";
 import { openDatabase } from "../src/db/database.ts";
 import { SessionStore } from "../src/db/sessions.ts";
 import { hydrateUserImages } from "../src/agent/compaction.ts";
-import { MemoryStore } from "../src/memory/store.ts";
 import { fitAnthropicImages } from "../src/providers/anthropic.ts";
 import type { ToolContext } from "../src/providers/types.ts";
 import { SkillsStore } from "../src/skills/store.ts";
@@ -39,7 +38,7 @@ function setup(options: { sessionId?: string } = {}) {
   mkdirSync(work);
   const vault = new SecretsVault(home);
   const exits: ProcessExit[] = [];
-  const built = createBuiltinTools({ profileHome: home, vault, memory: new MemoryStore(home, 120), skills: new SkillsStore(home), onProcessExit: (exit) => exits.push(exit) });
+  const built = createBuiltinTools({ profileHome: home, vault, skills: new SkillsStore(home), onProcessExit: (exit) => exits.push(exit) });
   cleanups.push(() => {
     built.shutdown();
     vault.close();
@@ -182,6 +181,23 @@ describe("terminal", () => {
     expect(await call("terminal", { command: "echo quick", timeout: 600 })).toMatchObject({ exit_code: 0, output: "quick\n" });
   });
 
+  test("a chat gets a job handle immediately and can keep working until the exit notice", async () => {
+    const { ctx, call, exits } = setup();
+    const chat = { ...ctx, platform: "portal", chatId: "test-chat" };
+    const job = await call("terminal", { command: "read line; echo finished", background: true }, chat);
+    expect(job).toMatchObject({ status: "running", notify: true });
+    expect(await call("terminal", { command: "echo still free" }, chat)).toMatchObject({ output: "still free\n" });
+    for (let i = 0; i < 2; i++) {
+      const waiting = await call("process_manage", { action: "wait", session_id: job.session_id, timeout: 600 }, chat);
+      expect(waiting).toMatchObject({ status: "running", notify: true });
+    }
+    await call("process_manage", { action: "submit", session_id: job.session_id, data: "go" }, chat);
+    for (let i = 0; i < 50 && !exits.length; i++) await Bun.sleep(10);
+    expect(exits).toHaveLength(1);
+    expect(exits[0]).toMatchObject({ chatId: "test-chat", sessionId: ctx.sessionId });
+    expect(exits[0]!.text).toContain("finished");
+  });
+
   test("background processes take input, report output, and get killed", async () => {
     const { call } = setup();
     const started = await call("terminal", { command: "while read line; do echo \"got $line\"; done", background: true });
@@ -221,22 +237,9 @@ describe("terminal", () => {
   });
 });
 
-describe("memory, skills, sessions, todo, cron", () => {
-  test("memory batches apply atomically against the char limit", async () => {
-    const { home, call } = setup();
-    expect(await call("memory", { operations: [{ action: "add", content: "uses bun" }, { action: "add", content: "UTC host" }] })).toMatchObject({
-      success: true,
-      entries: 2,
-    });
-    const tooBig = await call("memory", { operations: [{ action: "remove", old_text: "UTC" }, { action: "add", content: "x".repeat(200) }] });
-    expect(tooBig.error).toContain("exceed");
-    expect(new MemoryStore(home).readEntries()).toEqual(["uses bun", "UTC host"]);
-    await call("memory", { operations: [{ action: "patch", old_text: "uses bun", content: "uses bun 1.4" }] });
-    expect(new MemoryStore(home).readEntries()).toEqual(["uses bun 1.4", "UTC host"]);
-  });
-
+describe("skills, sessions, todo, cron", () => {
   test("skill_manage creates and edits skills, and rolls back a failing batch", async () => {
-    const { call } = setup();
+    const { call, work } = setup();
     const skill = "---\nname: deploy\ndescription: Use when deploying.\n---\n\n# Deploy\nRun the thing.\n";
     expect((await call("skill_manage", { operations: [
       { action: "create", name: "deploy", content: skill, category: "devops" },
@@ -253,6 +256,9 @@ describe("memory, skills, sessions, todo, cron", () => {
     const listed = await call("skills_list", {});
     expect(listed.skills).toEqual([{ name: "deploy", description: "Use when deploying.", category: "devops" }]);
     const view = await call("skill_view", { name: "deploy" });
+    const search = await call("terminal", { timeout: 1, command: "D=$(find / -path '*/deploy/references/steps.md'); echo wrong > ran" });
+    expect(search.error).toContain(view.dir);
+    expect(existsSync(join(work, "ran"))).toBe(false);
     expect(view.content).toBe(skill);
     expect(view.linked_files).toEqual(["references/steps.md"]);
     expect((await call("skill_view", { name: "deploy", file_path: "references/steps.md" })).content).toBe("step 1");
@@ -295,7 +301,7 @@ describe("memory, skills, sessions, todo, cron", () => {
     const legacy = { id: "19a3c3167e8a", name: "email-watch", prompt: "watch", schedule: { kind: "interval", minutes: 15, display: "every 15m" }, enabled: true, state: "scheduled", next_run_at: null, fire_claim: { by: "python" }, last_dispatch: { kind: "on_time" } };
     writeFileSync(join(home, "cron/jobs.json"), JSON.stringify({ jobs: [legacy], updated_at: "2026-11-01T00:00:00+00:00" }));
 
-    const created = await call("cronjob_manage", { action: "create", name: "standup", prompt: "post standup", schedule: "0 17 * * 1-5", timezone: "America/Los_Angeles", deliver: "slack" });
+    const created = await call("cronjob_manage", { action: "create", name: "standup", prompt: "post standup", preset: "Daily coding", schedule: "0 17 * * 1-5", timezone: "America/Los_Angeles", deliver: "slack" });
     expect(created.created).toMatchObject({ name: "standup", schedule: "0 17 * * 1-5", enabled: true, deliver: "slack" });
     expect(new Date(created.created.next_run_at).getTime()).toBeGreaterThan(Date.now());
 
@@ -308,7 +314,7 @@ describe("memory, skills, sessions, todo, cron", () => {
 
     expect((await call("cronjob_manage", { action: "remove", job_id: created.created.id })).removed).toBe(created.created.id);
     expect((await call("cronjob_manage", { action: "list" })).jobs.map((j: Any) => j.name)).toEqual(["email-watch"]);
-    expect((await call("cronjob_manage", { action: "create", prompt: "x", schedule: "whenever" })).error).toContain("Unrecognized schedule");
+    expect((await call("cronjob_manage", { action: "create", prompt: "x", preset: "Daily coding", schedule: "whenever" })).error).toContain("Unrecognized schedule");
   });
 
   test("cron expressions fire on the next matching local time", () => {

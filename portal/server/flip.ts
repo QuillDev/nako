@@ -23,6 +23,7 @@ import { Hub, NEEDS_YOU, WORKING } from "./hub/hub.ts";
 import { GatewayLink, type GatewaySocket } from "./hub/link.ts";
 import { Offline } from "./overview/offline.ts";
 import { GroupInspector, previewHostsFor } from "./overview/overview.ts";
+import { PyValueError } from "./pyjson.ts";
 import { PyTimeoutError, keepClose, portalOrigin, requireLogin, type Handler } from "./reply.ts";
 import { groupHandlers, groupRoutes } from "./routes/groups.ts";
 import { localApp } from "./routes/local.ts";
@@ -72,6 +73,15 @@ function gatewayChanged(hub: Hub, store: Store, inspector: GroupInspector, ops: 
       } catch (error) {
         console.warn("portal: migrating stored chat refs failed:", error);
       }
+      const before = hub.turnEpoch;
+      try {
+        const turns = await hub.backend("active_turns");
+        if (Array.isArray(turns)) await hub.reconcileTurns(turns, before);
+      } catch (error) {
+        if (!(error instanceof PyValueError && error.message === "no such call: active_turns")) {
+          console.warn("portal: syncing active turns failed:", error);
+        }
+      }
       await hub.broadcast({ kind: "hub.connected", hermes: hub.hermesBuild });
       return;
     }
@@ -80,6 +90,7 @@ function gatewayChanged(hub: Hub, store: Store, inspector: GroupInspector, ops: 
     hub.running.clear();
     hub.turnSessions.clear();
     hub.commandTurns.clear();
+    hub.startedIn.clear();
     hub.progress.clear();
     hub.queued.clear();
     hub.requests.clear();

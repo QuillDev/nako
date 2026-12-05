@@ -136,6 +136,16 @@ export class Hub {
   readonly #modelsCache = new Map<string, unknown>();
   readonly #modelsLocks = new Map<string, Slots>();
   #modelsGen = 0;
+  #turnEpoch = 0;
+  readonly #turnTouched = new Map<string, number>();
+
+  get turnEpoch() {
+    return this.#turnEpoch;
+  }
+
+  #touchTurn(session: string) {
+    this.#turnTouched.set(session, ++this.#turnEpoch);
+  }
 
   constructor(backend: AgentCall, options: HubOptions = {}) {
     this.backend = backend;
@@ -476,6 +486,7 @@ export class Hub {
         text: pyStr(or(get(ack, "text"), text)),
         timestamp: asFloat(pyFloatOf(or(get(ack, "timestamp"), this.#now()))),
       };
+      this.#touchTurn(session);
       this.running.add(session);
       if (!this.progress.has(session)) this.progress.set(session, { messages: new Map(), tools: new Map() });
       let pending = this.queued.get(session);
@@ -486,6 +497,7 @@ export class Hub {
       return { status: "queued", id: entry.id, timestamp: entry.timestamp };
     }
     if (delivery === "started") {
+      this.#touchTurn(session);
       this.running.add(session);
       if (!this.progress.has(session)) this.progress.set(session, { messages: new Map(), tools: new Map() });
       await this.setStatus(session, WORKING);
@@ -494,6 +506,10 @@ export class Hub {
       if (get(ack, "timestamp") !== null) result.timestamp = get(ack, "timestamp");
       return result;
     }
+    if (delivery === "stopped") {
+      return { status: "stopped" };
+    }
+    this.#touchTurn(session);
     await this.setStatus(session, WORKING);
     return { status: "sent" };
   }
@@ -563,8 +579,8 @@ export class Hub {
 
   /** A `/command` is an ordinary message to the gateway, which runs it and answers in the chat. */
   async command(session: string, text: unknown) {
-    await this.send(session, text);
-    return { output: null, sent: true as const };
+    const result = await this.send(session, text);
+    return { output: null, sent: result.status !== "stopped" };
   }
 
   // What the gateway does in a thread (called over the link)
@@ -609,12 +625,14 @@ export class Hub {
   async turnStarted(chat: string) {
     const session = await this.sessionOf(chat);
     if (session === null) return;
+    this.#touchTurn(session);
     // A handoff continues the same turn in a new thread: the chat on screen follows it.
     const prev = this.startedIn.get(chat);
     this.startedIn.set(chat, session);
     if (prev !== undefined && prev !== session && this.running.has(prev)) {
       this.running.delete(prev);
       this.progress.delete(prev);
+      this.queued.delete(prev);
       this.status.delete(prev);
       await this.moveViewers(prev, session);
     }
@@ -631,15 +649,22 @@ export class Hub {
   }
 
   async turnFinished(chat: string, outcome: unknown) {
+    const startedIn = this.startedIn.get(chat);
     this.startedIn.delete(chat);
     const started = this.turnSessions.get(chat);
     this.turnSessions.delete(chat);
     // Always resolve fresh: context compaction or /new can rotate chat -> child session mid-turn.
     const session = await this.sessionOf(chat);
-    if (started !== undefined && started[0] !== session) {
-      this.running.delete(started[0]);
-      this.progress.delete(started[0]);
-      this.queued.delete(started[0]);
+    for (const prev of new Set([started?.[0], startedIn])) {
+      if (prev && prev !== session) {
+        this.running.delete(prev);
+        this.progress.delete(prev);
+        this.queued.delete(prev);
+        if (this.status.get(prev) === WORKING) {
+          this.status.delete(prev);
+          await this.broadcast({ kind: "status", session: prev, status: null, unread: false } as unknown as Frame);
+        }
+      }
     }
     if (session === null) return;
     // An archived chat is out of sight on purpose; it doesn't ping when a turn ends.
@@ -713,13 +738,17 @@ export class Hub {
     await this.event(session, "message.steered", payload);
   }
 
-  /** Restore running turns, live tools and queued messages after a reconnect or a portal restart. */
+  /** Restore running turns, live tools, queued messages and open requests after a reconnect or a portal restart. */
   async syncTurns(turns: unknown) {
     for (const turn of truthy(turns) ? listOf(plain(turns)) : []) {
       const session = pyStr(or(get(turn, "session"), ""));
       if (!session) continue;
       const chat = get(turn, "chat");
-      if (truthy(chat)) this.turnSessions.set(pyStr(chat), [session, this.#monotonic() + TURN_SESSION_TTL]);
+      if (truthy(chat)) {
+        const chatId = pyStr(chat);
+        this.turnSessions.set(chatId, [session, this.#monotonic() + TURN_SESSION_TTL]);
+        this.startedIn.set(chatId, session);
+      }
       this.running.add(session);
       let progress = this.progress.get(session);
       if (!progress) this.progress.set(session, (progress = { messages: new Map(), tools: new Map() }));
@@ -738,9 +767,64 @@ export class Hub {
         .map((q) => ({ id: pyStr(or(get(q, "id"), "")), text: pyStr(or(get(q, "text"), "")), timestamp: asFloat(pyFloatOf(or(get(q, "timestamp"), this.#now()))) }) as QueuedMessage);
       if (queued.length) this.queued.set(session, queued);
       else this.queued.delete(session);
-      if (![...this.requests.values()].some((r) => r.session === session)) await this.setStatus(session, WORKING);
+      let restoredRequest = false;
+      for (const req of truthy(get(turn, "requests")) ? listOf(get(turn, "requests")) : []) {
+        const id = pyStr(or(get(req, "id"), ""));
+        if (!id || this.requests.has(id)) continue;
+        const entry = { ...plainObject(req), session } as HubRequest;
+        this.requests.set(id, entry);
+        restoredRequest = true;
+        await this.publish(session, { kind: "request", request: requestView(entry) });
+      }
+      if (restoredRequest) await this.setStatus(session, NEEDS_YOU);
+      else if (![...this.requests.values()].some((r) => r.session === session)) await this.setStatus(session, WORKING);
       await this.event(session, "turn.synced", { running: true, live: progressView(progress), queued: [...(this.queued.get(session) ?? [])] });
     }
+  }
+
+  /** Reconcile against an authoritative active-turns snapshot: drop turns that ended while disconnected and restore live ones. */
+  async reconcileTurns(turns: unknown, beforeEpoch = this.#turnEpoch) {
+    const items = truthy(turns) ? listOf(plain(turns)) : [];
+    const active = new Set<string>();
+    const activeRequests = new Set<string>();
+    for (const turn of items) {
+      const session = pyStr(or(get(turn, "session"), ""));
+      if (!session) continue;
+      active.add(session);
+      for (const req of truthy(get(turn, "requests")) ? listOf(get(turn, "requests")) : []) {
+        const id = pyStr(or(get(req, "id"), ""));
+        if (id) activeRequests.add(id);
+      }
+    }
+    const stale = new Set<string>();
+    for (const session of this.running) if (!active.has(session)) stale.add(session);
+    for (const [session, status] of this.status) {
+      if ((status === WORKING || status === NEEDS_YOU) && !active.has(session)) stale.add(session);
+    }
+    for (const [id, req] of [...this.requests]) {
+      if (activeRequests.has(id)) continue;
+      if ((this.#turnTouched.get(req.session) ?? 0) > beforeEpoch) continue;
+      this.requests.delete(id);
+      await this.publish(req.session, { kind: "request.closed", id });
+      if (this.status.get(req.session) === NEEDS_YOU && active.has(req.session) && ![...this.requests.values()].some((r) => r.session === req.session)) {
+        await this.setStatus(req.session, WORKING);
+      }
+    }
+    for (const session of stale) {
+      if ((this.#turnTouched.get(session) ?? 0) > beforeEpoch) continue;
+      this.running.delete(session);
+      this.progress.delete(session);
+      this.queued.delete(session);
+      this.lastText.delete(session);
+      for (const [chat, [sid]] of [...this.turnSessions]) if (sid === session) this.turnSessions.delete(chat);
+      for (const [chat, sid] of [...this.startedIn]) if (sid === session) this.startedIn.delete(chat);
+      if (this.status.get(session) === WORKING || this.status.get(session) === NEEDS_YOU) {
+        this.status.delete(session);
+        await this.broadcast({ kind: "status", session, status: null, unread: false } as unknown as Frame);
+      }
+      await this.event(session, "message.complete", { status: "complete" });
+    }
+    await this.syncTurns(items);
   }
 
   /**
@@ -776,6 +860,7 @@ export class Hub {
     const session = await this.sessionOf(chat);
     if (cached !== undefined) this.rotateTurn(chat, cached[0], session);
     if (session === null) return;
+    this.#touchTurn(session);
     const entry = { ...plainObject(request), session } as HubRequest;
     this.requests.set(item(entry, "id") as string, entry);
     await this.setStatus(session, NEEDS_YOU);

@@ -31,7 +31,7 @@ export type BackendMethod =
   | "mcp_add" | "mcp_set_enabled" | "mcp_remove" | "mcp_test" | "mcp_set_tools" | "mcp_start_signin" | "mcp_signin"
   | "mcp_cancel_signin" | "mcp_oauth_callback" | "model_options" | "set_model_options" | "session_model"
   | "chat_votes" | "set_vote" | "slack_judge" | "set_slack_judge" | "gateway_log" | "gateway_filters"
-  | "gateway_message"
+  | "gateway_message" | "active_turns"
   // BACKEND_ASYNC
   | "restart_work" | "restart_thread" | "gateway_handoff" | "new_thread" | "adopt" | "inbound" | "resolve" | "set_session_model";
 
@@ -138,6 +138,7 @@ export type Upload = { filename: string; content_type?: string; data: Uint8Array
 export type Sent =
   | { status: "queued"; id: string; timestamp: number }
   | { status: "started"; id: string; row_id?: Json; timestamp?: Json }
+  | { status: "stopped" }
   | { status: "sent" };
 
 /** The tool frame states `tool()` gets from the gateway. */

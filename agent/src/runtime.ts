@@ -46,6 +46,7 @@ export type ActiveTurnSnapshot = {
   chat: string;
   tools: ToolEvent[];
   queued: QueuedMessage[];
+  requests?: Array<AskRequest & { id: string }>;
 };
 
 export type InboundAccepted = {
@@ -255,7 +256,12 @@ type ActiveTurn = {
   queued: QueuedMessage[];
 };
 
-type PendingAsk = { resolve: (value: unknown) => void; reject: (error: Error) => void };
+type PendingAsk = {
+  sessionId: string;
+  request: AskRequest & { id: string };
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+};
 
 type ChatOptions = { title?: string | null; profile?: string; cwd?: string | null; userId?: string | null; displayName?: string | null; chatType?: string };
 
@@ -392,16 +398,18 @@ export class NakoRuntime {
     }));
   }
 
-  /** Active portal turns with their live tools and queued steering messages, for reconnect sync. */
+  /** Active portal turns with their live tools, queued steering messages and open requests, for reconnect sync. */
   activePortalTurns(): ActiveTurnSnapshot[] {
     const out: ActiveTurnSnapshot[] = [];
     for (const [session, entry] of this.#turns) {
       if (entry.platform !== "portal") continue;
+      const requests = [...this.#asks.values()].filter((ask) => ask.sessionId === session).map((ask) => ask.request);
       out.push({
         session,
         chat: entry.chatId,
         tools: [...entry.tools.values()],
         queued: entry.queued.map((item) => ({ id: item.id, text: item.text, timestamp: item.timestamp })),
+        ...(requests.length ? { requests } : {}),
       });
     }
     return out;
@@ -731,8 +739,9 @@ export class NakoRuntime {
     if (!sink.ask) throw new Error("Nobody is here to answer that");
     signal.throwIfAborted();
     const id = randomUUID().replaceAll("-", "");
+    const payload = { id, method: request.method, params: request.params, private: request.private ?? {} };
     const answered = new Promise<unknown>((resolve, reject) => {
-      this.#asks.set(id, { resolve, reject });
+      this.#asks.set(id, { sessionId: session.id, request: payload, resolve, reject });
     });
     const cancel = () => this.#asks.get(id)?.reject(signal.reason);
     signal.addEventListener("abort", cancel, { once: true });

@@ -10,7 +10,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import process from "node:process";
 import type { BuildInfo } from "../build-info.ts";
-import type { InboundAccepted, InboundMessage, NakoRuntime } from "../runtime.ts";
+import type { ActiveTurnSnapshot, InboundAccepted, InboundMessage, NakoRuntime } from "../runtime.ts";
 import type { DiscordSession } from "../transports/discord.ts";
 import { callEndpoint, postHandoff, readEndpoint, type Endpoint } from "./control.ts";
 
@@ -99,6 +99,32 @@ export class Handover {
   /** The other Nako of this chain running a session's turn, if one is. */
   ownerOf(sessionId: string): Endpoint | null {
     return [...this.#retiring.values()].find(slot => slot.threads.some(thread => thread.id === sessionId))?.endpoint ?? null;
+  }
+
+  /** Active portal turns across this release and every retiring release still draining. */
+  async activePortalTurns(): Promise<ActiveTurnSnapshot[]> {
+    this.#forget();
+    const turns = new Map<string, ActiveTurnSnapshot>();
+    for (const turn of this.#options.runtime.activePortalTurns()) turns.set(turn.session, turn);
+    for (const slot of this.#retiring.values()) {
+      const remote = await callEndpoint(slot.endpoint, "activePortalTurns").catch(() => null) as ActiveTurnSnapshot[] | null;
+      if (Array.isArray(remote)) {
+        for (const turn of remote) if (!turns.has(turn.session)) turns.set(turn.session, turn);
+        continue;
+      }
+      for (const thread of slot.threads) {
+        if (thread.platform !== "portal" || turns.has(thread.id)) continue;
+        const row = await this.#options.runtime.store.getSession(thread.id);
+        if (!row?.chat_id) continue;
+        turns.set(thread.id, {
+          session: thread.id,
+          chat: row.chat_id,
+          tools: thread.tools.map((name, i) => ({ callId: `retiring-${i}`, name, context: "", state: "running" })),
+          queued: [],
+        });
+      }
+    }
+    return [...turns.values()];
   }
 
   /** At startup: take ingress over from the Nako that started this one, or start fresh. */
@@ -288,6 +314,7 @@ export class Handover {
       // A message for a turn this Nako still runs; null when that turn already ended.
       join: (sessionId: string, message: ReturnType<typeof encode>) => runtime.joinRunningTurn(sessionId, decode(message)),
       answer: (id: string, result: unknown) => runtime.resolveAsk(id, result),
+      activePortalTurns: () => runtime.activePortalTurns(),
       processes: (profile: string, sessionId: string) => runtime.facade.processes?.(profile, sessionId) ?? [],
       processLog: (profile: string, sessionId: string, procId: string, lines?: number) =>
         runtime.facade.processLog?.(profile, sessionId, procId, lines) ?? null,

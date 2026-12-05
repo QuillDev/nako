@@ -26,7 +26,7 @@ import { type CronJob as SchedulerCronJob, CronScheduler, type Deliverer } from 
 import { openDatabase } from "../src/db/database.ts";
 import { describeTarget, migrate } from "../src/migrate/migrator.ts";
 import type { SessionStore } from "../src/db/sessions.ts";
-import { type AgentRuntimeFacade, NakoRuntime } from "../src/runtime.ts";
+import { type ActiveTurnSnapshot, type AgentRuntimeFacade, NakoRuntime } from "../src/runtime.ts";
 import { buildTraceReport, callGroups, type CallRow, callRows, type TraceReport } from "../src/trace-report.ts";
 import { createApi } from "../src/server/api.ts";
 import { SkillsStore } from "../src/skills/store.ts";
@@ -194,6 +194,7 @@ type TransportOptions = {
   portalDir: string;
   deliverers: Record<string, Deliverer>;
   gatewayState: () => GatewayState;
+  activeTurns: () => Promise<ActiveTurnSnapshot[]>;
   handoff: () => Promise<GatewayState>;
 };
 
@@ -202,7 +203,7 @@ function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
   const { values, env, profile, profileHome, portalDir, deliverers } = options;
   let portal: PortalLink | null = null;
   if (!values["no-portal"]) {
-    const link = new PortalLink(runtime, { portalDir, localUrl: env.NAKO_ROUTER_URL, token: env.NAKO_ROUTER_KEY, gatewayState: options.gatewayState, handoff: options.handoff });
+    const link = new PortalLink(runtime, { portalDir, localUrl: env.NAKO_ROUTER_URL, token: env.NAKO_ROUTER_KEY, gatewayState: options.gatewayState, activeTurns: options.activeTurns, handoff: options.handoff });
     if (link.target()) {
       portal = link;
       deliverers.portal = async (to, text) => {
@@ -406,7 +407,7 @@ async function serve(argv: string[]) {
   });
   const { portal, discord, slack } = makeTransports(runtime, {
     values, env, profile, profileHome, portalDir, deliverers,
-    gatewayState: () => handover.state(), handoff: () => handover.handoff(directory, true),
+    gatewayState: () => handover.state(), activeTurns: () => handover.activePortalTurns(), handoff: () => handover.handoff(directory, true),
   });
 
   if (!values["no-cron"]) for (const prof of runtime.profiles()) schedulers.set(prof, makeScheduler(prof));

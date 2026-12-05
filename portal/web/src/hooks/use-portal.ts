@@ -13,7 +13,7 @@ import { reloadSecrets } from "@/lib/secrets"
 import { clearMiniThreads } from "@/lib/mini-thread"
 import { cachedLive, caughtUp, isCurrentRequest, type OutboxItem, pruneOutbox, reconcileSession, removeQueued, upsertQueued } from "@/lib/portal-state"
 import { rememberGroups, rememberTitles } from "@/lib/session-refs"
-import { type Backends, ChatGroup, type Command, type CommandNote, type Frame, type GroupColor, type Live, type Me, type OpenSession, type SessionRow } from "@/lib/types"
+import { type Backends, ChatGroup, type Command, type CommandNote, type Frame, type GroupColor, type Live, type Me, type OpenSession, type SessionRow, type Status } from "@/lib/types"
 
 /** Whether this page is on screen and focused, i.e. you'd see a reply land without an alert. */
 const looking = () => document.visibilityState === "visible" && document.hasFocus()
@@ -70,6 +70,15 @@ const FRESH_MS = 3000
 
 type Cached = { opened: OpenSession; at: number }
 
+function applyStatusToRow(row: SessionRow, status: Status | null, finished: boolean): SessionRow {
+  const group_status = row.group
+    ? status === "working" ? "working"
+      : status === "needs you" ? "needs_you"
+      : row.group_status === "working" ? "idle" : row.group_status
+    : row.group_status
+  return { ...row, status, finished, ...(row.group ? { group_status } : {}) }
+}
+
 // at: when it last caught up; a read that recent opens the chat without reading it again.
 function remember(cache: Map<string, Cached>, opened: OpenSession, at: number) {
   cache.delete(opened.session)
@@ -120,6 +129,8 @@ export function usePortal() {
   const retryRef = useRef(1000)
   const cacheRef = useRef(new Map<string, Cached>())
   const inflightRef = useRef(new Map<string, Promise<OpenSession>>())
+  const sessionsSeqRef = useRef({ next: 0, applied: 0 })
+  const liveStatusRef = useRef(new Map<string, { seq: number; status: Status | null; finished: boolean }>())
 
   const applyBackend = useCallback((next: Backends) => {
     const moved = backendRef.current !== null && backendRef.current.active !== next.active
@@ -130,6 +141,8 @@ export function usePortal() {
     if (currentRef.current) navigate("#/")
     cacheRef.current = new Map()
     inflightRef.current = new Map()
+    sessionsSeqRef.current.applied = ++sessionsSeqRef.current.next
+    liveStatusRef.current.clear()
     clearMiniThreads()
     void reloadMcp()
     void reloadProviders()
@@ -161,8 +174,19 @@ export function usePortal() {
   }, [read])
 
   const loadSessions = useCallback(async () => {
+    const seq = ++sessionsSeqRef.current.next
     try {
-      const rows = await api<SessionRow[]>("/api/sessions")
+      const fetched = await api<SessionRow[]>("/api/sessions")
+      if (seq < sessionsSeqRef.current.applied) return
+      sessionsSeqRef.current.applied = seq
+      const liveStatus = liveStatusRef.current
+      const rows = fetched.map(row => {
+        const newer = liveStatus.get(row.id)
+        return newer && newer.seq > seq ? applyStatusToRow(row, newer.status, newer.finished) : row
+      })
+      for (const [id, entry] of liveStatus) {
+        if (entry.seq <= seq) liveStatus.delete(id)
+      }
       // The same list again (a reconnect, another tab's change elsewhere) leaves the sidebar as it is.
       setSessions(shown => (JSON.stringify(shown) === JSON.stringify(rows) ? shown : rows))
       setSessionsState("ready")
@@ -239,17 +263,43 @@ export function usePortal() {
           return
         case "hub.disconnected":
           setAgent(null)
-          return setConnected(false)
+          setConnected(false)
+          sessionsSeqRef.current.applied = ++sessionsSeqRef.current.next
+          liveStatusRef.current.clear()
+          setSessions(rows => rows.map(r => (r.status === "working" || r.status === "needs you" || r.group_status === "working" ? applyStatusToRow(r, null, Boolean(r.finished)) : r)))
+          setCurrent(c => (c?.running ? { ...c, running: false } : c))
+          return
         case "sessions.changed":
           loadSessions()
           // A post can land in the open notifications chat; reading it there also marks it seen.
           if (currentRef.current && !currentRef.current.running) refresh(currentRef.current.session)
           return
-        case "status":
-          setSessions(rows => rows.map(r => (r.id === frame.session ? { ...r, status: frame.status, finished: Boolean(frame.unread) } : r)))
+        case "status": {
+          const finished = Boolean(frame.unread)
+          const seq = ++sessionsSeqRef.current.next
+          liveStatusRef.current.set(frame.session, { seq, status: frame.status, finished })
+          setSessions(rows => rows.map(r => (r.id === frame.session ? applyStatusToRow(r, frame.status, finished) : r)))
+          const cached = cacheRef.current.get(frame.session)
+          if (cached) {
+            cached.at = 0
+            cached.opened = { ...cached.opened, status: frame.status, running: frame.status === "working" || frame.status === "needs you" }
+          }
+          const open = currentRef.current
+          if (open?.session === frame.session) {
+            if (frame.status === "working" && !open.running) {
+              generation.current.turn += 1
+              setCurrent(c => (c?.session === frame.session ? { ...c, running: true, status: frame.status } : c))
+              setLive(l => l || emptyLive())
+            } else if ((frame.status === "done" || frame.status === "failed" || frame.status === null) && open.running) {
+              generation.current.turn += 1
+              setCurrent(c => (c?.session === frame.session ? { ...c, running: false, queued: [], status: frame.status } : c))
+              void refresh(frame.session)
+            }
+          }
           // A grouped chat's group status comes from its transcript, so the server has to recompute it.
           if (sessionsRef.current.some(r => r.id === frame.session && r.group)) loadSessions()
           return
+        }
         case "alert":
         case "status.synced":
         case "sticker":
@@ -533,7 +583,9 @@ export function usePortal() {
         const ack = await api<{ status?: string; id?: string; row_id?: number; timestamp?: number }>(sessionPath(session, "/messages"), { method: "POST", form })
         generation.current.turn += 1
         pendingFilesRef.current.delete(clientId)
-        if (ack.status === "queued") {
+        if (ack.status === "stopped") {
+          updateOutbox(items => items.filter(i => i.id !== clientId))
+        } else if (ack.status === "queued") {
           const item = { id: ack.id || clientId, text, timestamp: ack.timestamp ?? Date.now() / 1000, ...(images.length ? { images } : {}) }
           updateOutbox(items => items.filter(i => i.id !== clientId))
           setCurrent(c => (c?.session === session ? { ...c, running: true, queued: upsertQueued(c.queued, item) } : c))

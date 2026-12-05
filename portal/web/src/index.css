@@ -29,6 +29,11 @@
   }
 }
 
+::highlight(doc-match) {
+  background-color: color-mix(in srgb, var(--primary) 26%, transparent);
+  color: var(--foreground);
+}
+
 /* Text entry already has a caret. Do not wash out its background on focus. */
 :where(button, a[href], select, [tabindex]:not([tabindex="-1"])):not(input, textarea, [contenteditable]):focus-visible {
   background-image: linear-gradient(var(--focus-fill), var(--focus-fill));

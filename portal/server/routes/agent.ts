@@ -159,5 +159,35 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
       signedIn(request);
       return json(await call("commands"));
     },
+    "GET /api/docs": async (request) => {
+      signedIn(request);
+      return json(await call("docs_list"));
+    },
+    "GET /api/docs/search": async (request) => {
+      signedIn(request);
+      const params = query(request);
+      const q = (params.get("q") ?? "").trim();
+      if (q.length > 500) throw rawJsonError(400, '{"error":"Search query is too long"}');
+      const rawLimit = params.get("limit");
+      if (rawLimit !== null && (!ASCII_DECIMAL.test(rawLimit) || Number(rawLimit) < 1 || Number(rawLimit) > 50)) {
+        throw rawJsonError(400, '{"error":"Invalid search limit"}');
+      }
+      return json(await call("docs_search", q, rawLimit ? Number(rawLimit) : 30));
+    },
+    "GET /api/docs/item": async (request) => {
+      signedIn(request);
+      const params = query(request);
+      const id = (params.get("id") ?? "").trim();
+      const tab = params.get("tab")?.trim() || null;
+      if (!id || id.length > 500 || (tab && tab.length > 200)) {
+        throw rawJsonError(400, '{"error":"Invalid document request"}');
+      }
+      try {
+        return json(await call("docs_read", id, tab));
+      } catch (error) {
+        if (error instanceof PyValueError) throw rawJsonError(404, '{"error":"No document with that id"}');
+        throw error;
+      }
+    },
   };
 }

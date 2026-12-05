@@ -1,6 +1,5 @@
-import { type DragEvent, useCallback, useState } from "react";
+import type { DragEvent } from "react";
 import { age } from "@/lib/times";
-import { d } from "@/lib/decode";
 import type { ChatGroup, SessionRow } from "@/lib/types";
 
 // A line in the list: one chat, or a chat group with its chats (newest first).
@@ -33,27 +32,6 @@ export function sections(rows: SessionRow[]) {
     else out.push([label, [entry]]);
   }
   return out;
-}
-
-// Groups folded shut on this device.
-const FOLDED = "nako-folded-groups";
-export function useFolded() {
-  const [folded, setFolded] = useState<Set<string>>(() => {
-    try {
-      return new Set(d.array(d.string()).parse(JSON.parse(localStorage.getItem(FOLDED) || "[]")));
-    } catch {
-      return new Set();
-    }
-  });
-  const toggle = useCallback((id: string) => {
-    setFolded((now) => {
-      const next = new Set(now);
-      if (!next.delete(id)) next.add(id);
-      localStorage.setItem(FOLDED, JSON.stringify([...next]));
-      return next;
-    });
-  }, []);
-  return [folded, toggle] as const;
 }
 
 // Dragging a chat onto a group files it there; dropping it anywhere else in the list takes it out

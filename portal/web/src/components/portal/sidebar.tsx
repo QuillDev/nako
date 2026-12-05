@@ -11,7 +11,7 @@ import { LoadingRows } from "./screen-loading";
 import { LoadWarning } from "./load-warning";
 import { useGroupPicker, useGroupRename } from "./groups";
 import { useRenameDialog } from "./session-actions";
-import { CHAT_DRAG, canDrag, type ChatDrag, sections, useFolded } from "./sidebar-utils";
+import { CHAT_DRAG, canDrag, type ChatDrag, sections } from "./sidebar-utils";
 import { ChannelRow, ChatRow, GroupBlock } from "./sidebar-rows";
 import { AgentVersion, ConnectionDot } from "./sidebar-footer";
 
@@ -27,7 +27,6 @@ export const Sidebar = memo(function Sidebar({ className, currentSession, curren
   const rename = useRenameDialog({ ...portal, current: currentSession ? { session: currentSession, title: currentTitle ?? "" } : null });
   const picker = useGroupPicker(portal);
   const renameGroup = useGroupRename(portal);
-  const [folded, fold] = useFolded();
   const { sessions, pin, archive, prefetch, setGroup, updateGroup, deleteGroup, archiveGroup } = portal;
   const listed = useMemo(
     () =>
@@ -176,10 +175,7 @@ export const Sidebar = memo(function Sidebar({ className, currentSession, curren
             {items.map((entry) =>
               entry.kind === "group" ? (
                 <GroupBlock
-                  actions={actions}
                   drag={drag}
-                  fold={fold}
-                  folded={folded.has(entry.group.id)}
                   go={go}
                   group={entry.group}
                   groupActions={groupActions}

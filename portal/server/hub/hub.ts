@@ -333,10 +333,10 @@ export class Hub {
   async openPage(session: string, before: number | null = null, since: number | null = null) {
     const thread = plain(await this.backend("thread_page", session, before, since));
     if (!thread) throw new PyValueError("No such chat");
-    const opened = await this.openedState(session, or(get(thread, "title"), ""), get(thread, "source"), item(thread, "messages") as unknown[], get(thread, "last_active"));
+    const movedTo = get(thread, "moved_to");
+    const opened = await this.openedState(movedTo ? String(movedTo) : session, or(get(thread, "title"), ""), get(thread, "source"), item(thread, "messages") as unknown[], get(thread, "last_active"));
     const next = get(thread, "next");
     const refreshFrom = get(thread, "refreshFrom");
-    const movedTo = get(thread, "moved_to");
     return { ...opened, start: 0, cursor: Number(item(thread, "cursor")),
       ...(next ? { next: Number(next) } : {}), ...(refreshFrom ? { refreshFrom: Number(refreshFrom) } : {}),
       ...(movedTo ? { moved_to: String(movedTo) } : {}) };
@@ -464,6 +464,11 @@ export class Hub {
       ack = await this.backend("inbound", chat, text, files);
     }
     const delivery = isMapping(ack) ? get(ack, "delivery") : null;
+    const acceptedIn = isMapping(ack) ? get(ack, "session") : null;
+    if (typeof acceptedIn === "string" && acceptedIn !== session) {
+      await this.moveViewers(session, acceptedIn);
+      session = acceptedIn;
+    }
     if (delivery === "queued") {
       const entry = {
         // `ack.get("id") or client_id or uuid4().hex`: a fresh id only when neither is there.
@@ -596,6 +601,11 @@ export class Hub {
     return session;
   }
 
+  private async moveViewers(from: string, to: string) {
+    for (const viewer of [...(this.subscribers.get(from) ?? [])]) this.watch(viewer, to);
+    await this.broadcast({ kind: "session.moved", from, to });
+  }
+
   async turnStarted(chat: string) {
     const session = await this.sessionOf(chat);
     if (session === null) return;
@@ -606,7 +616,7 @@ export class Hub {
       this.running.delete(prev);
       this.progress.delete(prev);
       this.status.delete(prev);
-      await this.broadcast({ kind: "session.moved", from: prev, to: session });
+      await this.moveViewers(prev, session);
     }
     if (this.commandTurns.has(chat)) {
       this.commandTurns.delete(chat);

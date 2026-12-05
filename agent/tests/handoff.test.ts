@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createAgentFacade } from "../src/agent/facade.ts";
 import { ensureProfileDirs } from "../src/config/index.ts";
 import { openDatabase } from "../src/db/database.ts";
+import { readThreadPage } from "../src/transports/thread-page.ts";
 import { NakoRuntime } from "../src/runtime.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -65,6 +66,16 @@ test("a full chat hands off to a linked thread that starts from Nako's note and 
   expect(contents[0]).toContain(first.id);
   expect(contents[1]).toBe("now do the CSV parser");
   expect(contents.at(-1)).toBe("picking up the CSV parser");
+  // A portal refresh from the original question reads through the handoff without dropping it.
+  const question = (await runtime.store.getMessages(first.id)).find(m => m.content === "now do the CSV parser")!;
+  let since: number | undefined = question.id;
+  const said: unknown[] = [];
+  while (since) {
+    const page = await readThreadPage(runtime.store, next!, null, since);
+    said.push(...page.messages.filter(m => m.role !== "tool" && (m.origin as { type?: string } | undefined)?.type !== "handoff").map(m => m.text));
+    since = page.next;
+  }
+  expect(said).toEqual(["now do the CSV parser", "picking up the CSV parser"]);
   // The new thread's request carries the note, not the old transcript.
   expect(wires[1]).toContain("NOTE: finish the importer");
   expect(wires[1]).not.toContain("use the vendor format");

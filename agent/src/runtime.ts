@@ -49,6 +49,7 @@ export type ActiveTurnSnapshot = {
 };
 
 export type InboundAccepted = {
+  sessionId?: string;
   delivery: "started" | "queued" | "stopped";
   id: string;
   timestamp: number;
@@ -449,7 +450,7 @@ export class NakoRuntime {
       }),
     );
     return {
-      accepted: { delivery: "started", id: message.id || String(saved.row.id), rowId: saved.row.id, timestamp: saved.row.timestamp },
+      accepted: { sessionId: session.id, delivery: "started", id: message.id || String(saved.row.id), rowId: saved.row.id, timestamp: saved.row.timestamp },
       done,
     };
   }
@@ -472,7 +473,7 @@ export class NakoRuntime {
       active.queued.push({ id, text: steered.content, timestamp });
       active.steering.push(steered.content, steered.promptImages, id, timestamp, senderOf(message));
     }
-    return { delivery: "queued", id, timestamp, text: steered.content };
+    return { sessionId, delivery: "queued", id, timestamp, text: steered.content };
   }
 
   /** A message a newer Nako relayed here, for a turn this one runs; null once that turn is over. */

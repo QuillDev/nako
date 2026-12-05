@@ -156,7 +156,7 @@ export function GatewayLog() {
       <div className="flex flex-wrap gap-2">
         <MultiSelect className={`w-56 ${PILL}`} label="Platforms" placeholder="All platforms" value={platforms} options={PLATFORMS} onValueChange={onPlatforms} maxVisibleTags={2} />
         <SearchableDropdown label="Channel" value={channel} options={channelOptions} onPick={pick(channel, setChannel)} />
-        <MultiSelect className={`w-52 ${PILL}`} label="People" placeholder="Anyone" value={users} options={peopleOptions} onValueChange={onUsers} maxVisibleTags={1} />
+        <MultiSelect className={`w-52 ${PILL}`} label="People" placeholder="Anyone" value={users} options={peopleOptions} onValueChange={onUsers} maxVisibleTags={1} showSelectAll />
         <SearchableDropdown label="Kind" value={kind} options={KINDS} onPick={pick(kind, setKind)} />
         <Button aria-pressed={toNako} className="font-normal aria-pressed:bg-accent" onClick={() => { restart(); setToNako(on => !on) }} size="sm" variant="outline">To Nako</Button>
       </div>

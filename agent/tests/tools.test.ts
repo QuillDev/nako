@@ -317,6 +317,24 @@ describe("skills, sessions, todo, cron", () => {
     expect((await call("cronjob_manage", { action: "create", prompt: "x", preset: "Daily coding", schedule: "whenever" })).error).toContain("Unrecognized schedule");
   });
 
+  test("cronjob_manage rejects a preset that doesn't exist instead of failing at run time", async () => {
+    const home = tempDir();
+    const presets = [{ id: "p1", name: "Daily coding" }, { id: "p2", name: "Deep work" }];
+    const built = createBuiltinTools({ profileHome: home, listPresets: async () => presets });
+    cleanups.push(() => built.shutdown());
+    const ctx: ToolContext = { sessionId: "s1", profileName: "default", profileHome: home, cwd: home };
+    const call = async (args: unknown) => (await built.registry.call("cronjob_manage", args, ctx)) as Any;
+
+    const bad = await call({ action: "create", prompt: "ping", preset: "default", schedule: "2026-12-05T10:00:00" });
+    expect(bad.error).toBe('Unknown preset "default". Available presets: Daily coding, Deep work');
+    expect((await call({ action: "list" })).jobs).toEqual([]);
+
+    const byName = await call({ action: "create", prompt: "ping", preset: "daily CODING", schedule: "every 1h" });
+    expect(byName.created.preset).toBe("daily CODING");
+    expect((await call({ action: "create", prompt: "ping", preset: "p2", schedule: "every 1h" })).created).toBeDefined();
+    expect((await call({ action: "edit", job_id: byName.created.id, preset: "nope" })).error).toContain('Unknown preset "nope"');
+  });
+
   test("cron expressions fire on the next matching local time", () => {
     // Friday 2026-11-27 12:00 PST → 17:00 PST the same day.
     expect(nextCronRun("0 17 * * 1-5", new Date("2026-11-27T20:00:00Z"), "America/Los_Angeles").toISOString()).toBe("2026-11-28T01:00:00.000Z");

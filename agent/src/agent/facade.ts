@@ -460,6 +460,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         finish: (server, code, state, error, iss) => this.mcpOauthCallback(server, code, state, error, iss),
       },
       runCronJob: this.#options.runCronJob,
+      listPresets: (name) => this.#presets(name),
       onProcessExit: this.#options.onProcessExit,
       onSecretRequest: async (req) => {
         const ask = this.#activeAsks.get(req.sessionId);

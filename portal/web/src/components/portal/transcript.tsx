@@ -832,7 +832,8 @@ export const Transcript = memo(function Transcript({
   compact?: boolean
   onRetry?: (clientId: string) => void
 }) {
-  const votes = useChatVotes(session, !compact)
+  // A message shown outside its chat (the gateway log) has no session to vote in.
+  const votes = useChatVotes(session, !compact && session !== "")
   const sessionPrs = useMemo(() => {
     const known: PrRepos = new Map()
     for (const link of prs ?? []) {

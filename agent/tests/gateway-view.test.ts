@@ -85,6 +85,8 @@ test("platforms and people take several values, and the to-Nako filter keeps men
   await log.record({ ...discord, channel: "G1", messageId: "11", text: "lunch?", raw: { guild_id: "S1", mentions: [] } });
   await log.record({ ...discord, channel: "DM1", messageId: "12", text: "hi there", raw: { mentions: [] } });
   view.knowBot("discord", "DBOT");
+  expect((await view.filters("default")).bots.toSorted((a, b) => a.user.localeCompare(b.user)))
+    .toEqual([{ platform: "discord", user: "DBOT" }, { platform: "slack", user: "UBOT" }]);
   const texts = async (f: Parameters<GatewayView["stream"]>[1]) => (await view.stream("default", f)).rows.map((r) => r.text).toSorted();
   expect(await texts({ to: true })).toEqual(["<@UBOT> can you check", "hey <@DBOT>", "hi there", "quick one", "rerun the accrual check", "thanks, NAKO!"].toSorted());
   expect(await texts({ to: true, platform: ["slack", "discord"], user: ["discord:URILEY"] })).toEqual(["hey <@DBOT>", "hi there"]);

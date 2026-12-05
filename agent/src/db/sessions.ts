@@ -204,7 +204,7 @@ export class SessionStore {
         parentSessionId: fromId,
       });
       await trx.updateTable("sessions").set({ pinned: from.pinned }).where("id", "=", created.id).execute();
-      for (const key of ["session_effort", "session_speed", "session_preset"]) {
+      for (const key of ["session_effort", "session_speed", "session_preset", "task_origin"]) {
         const row = await trx.selectFrom("kv").select("value").where("key", "=", `${key}:${fromId}`).executeTakeFirst();
         if (row) await trx.insertInto("kv").values({ key: `${key}:${created.id}`, value: row.value }).onConflict((oc) => oc.column("key").doNothing()).execute();
       }

@@ -8,6 +8,7 @@ import { createAccessTools } from "./access.ts";
 import { BrowserSessions, createBrowserTools } from "./browser.ts";
 import { createComputerUseTools } from "./computer_use.ts";
 import { type CronJob, createCronTools } from "./cron.ts";
+import { createDocSearchTools } from "./docs.ts";
 import { CodeWorkerPool, createExecuteCodeTools } from "./execute_code.ts";
 import { createFileTools } from "./files.ts";
 import { createGroupTools, type PortalApiCall } from "./groups.ts";
@@ -33,6 +34,7 @@ const DEFERRED = new Set([
   "browser_vault",
   "computer_use",
   "cronjob_manage",
+  "doc_search",
   "image_generate",
   "session_search",
   "message_log",
@@ -119,6 +121,7 @@ export function createBuiltinTools(deps: BuiltinToolDeps): BuiltinTools {
     ...createComputerUseTools({ profileHome: deps.profileHome }),
     ...createImageGenTools({ profileHome: deps.profileHome, env, config: deps.config?.image_gen }),
     ...createCronTools({ profileHome: deps.profileHome, runJob: deps.runCronJob }),
+    ...createDocSearchTools({ profileHome: deps.profileHome, env }),
     ...createTodoTools(),
     ...optionalTools(deps),
   ];

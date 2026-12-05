@@ -71,6 +71,7 @@ export type BuiltinToolDeps = {
   slackActions?: () => SlackActions | null;
   mcpSignIn?: McpSignInHost;
   runCronJob?: (job: CronJob, ctx: ToolContext) => Promise<unknown>;
+  listPresets?: (profile: string) => Promise<{ id: string; name: string }[]>;
   onProcessExit?: (exit: ProcessExit) => void;
 };
 
@@ -120,7 +121,7 @@ export function createBuiltinTools(deps: BuiltinToolDeps): BuiltinTools {
     }),
     ...createComputerUseTools({ profileHome: deps.profileHome }),
     ...createImageGenTools({ profileHome: deps.profileHome, env, config: deps.config?.image_gen }),
-    ...createCronTools({ profileHome: deps.profileHome, runJob: deps.runCronJob }),
+    ...createCronTools({ profileHome: deps.profileHome, runJob: deps.runCronJob, listPresets: deps.listPresets }),
     ...createDocSearchTools({ profileHome: deps.profileHome, env }),
     ...createTodoTools(),
     ...optionalTools(deps),

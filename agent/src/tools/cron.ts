@@ -284,19 +284,31 @@ export function createCronTools(deps: {
   profileHome: string;
   /** Runs a job now (the scheduler). Without it, `run` makes the job due immediately. */
   runJob?: (job: CronJob, ctx: ToolContext) => Promise<unknown>;
+  /** Lists the profile's presets, so a bad preset fails at create time instead of at run time. */
+  listPresets?: (profile: string) => Promise<{ id: string; name: string }[]>;
   now?: () => Date;
 }): RegisteredTool[] {
   const store = new CronJobStore(deps.profileHome);
   const now = deps.now ?? (() => new Date());
+  // Same match rule the scheduler uses when the job runs (facade #turnPreset): id, or name ignoring case.
+  const checkPreset = async (preset: string | undefined, ctx: ToolContext): Promise<void> => {
+    if (!preset || !deps.listPresets) return;
+    const presets = await deps.listPresets(ctx.profileName ?? "default");
+    const matches = presets.filter((p) => p.id === preset || p.name.toLowerCase() === preset.toLowerCase());
+    if (matches.length === 1) return;
+    const names = presets.map((p) => p.name).join(", ") || "none";
+    throw new Error(`${matches.length ? "Ambiguous" : "Unknown"} preset "${preset}". Available presets: ${names}`);
+  };
   return [
     defineTool({
       name: "cronjob_manage",
       description:
-        "Schedule recurring or one-off agent tasks: create, list, edit, pause, resume, remove, run. New agent jobs require a named preset; script-only jobs do not. Schedules: 'every 15m' / '2h' / '1d', a 5-field cron expression (with optional timezone), or an ISO timestamp for a one-off.",
+        "Schedule recurring or one-off agent tasks: create, list, edit, pause, resume, remove, run. New agent jobs require a named preset (an existing preset's name or id; an unknown one is rejected with the list of valid names); script-only jobs do not. Schedules: 'every 15m' / '2h' / '1d', a 5-field cron expression (with optional timezone), or an ISO timestamp for a one-off.",
       parameters: CronArgsSchema,
       execute: async (args, ctx) => {
         const file = store.read();
         if (args.action === "list") return { jobs: file.jobs.map(summary) };
+        await checkPreset(args.preset, ctx);
 
         if (args.action === "create") {
           if (!args.no_agent && !args.preset) return { error: "Choose a named preset for the scheduled agent" };

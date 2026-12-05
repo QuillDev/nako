@@ -35,8 +35,8 @@ const strs = (v: unknown) => (Array.isArray(v) ? v : [v]).map(str).filter((x): x
 const TIMINGS_PAGE = 50;
 
 export const BACKEND_SYNC = [
-  "agent_errors", "turn_timings", "turn_timeline", "search_sessions", "sessions", "archived_sessions", "thread", "thread_page", "thread_status", "last_reply", "chat_of", "title_of",
-  "session_of", "set_title", "set_archived", "is_archived", "set_pinned", "set_yolo", "commands", "processes",
+  "agent_errors", "turn_timings", "turn_timeline", "search_sessions", "sessions", "archived_sessions", "thread", "thread_page", "thread_status", "last_reply", "chat_of", "chats_of", "title_of",
+  "session_of", "sessions_of", "set_title", "set_archived", "is_archived", "set_pinned", "set_yolo", "commands", "processes",
   "process_log", "sign_off", "sign_off_models", "sign_off_model", "set_sign_off_model", "profiles", "use_profile",
   "models", "model", "usage", "use_reset", "secrets", "secret", "set_secret", "remove_secret", "providers",
   "set_provider_key", "remove_provider_key", "start_provider_signin", "provider_signin", "start_account_signin",
@@ -354,10 +354,16 @@ export class PortalLink {
       session = await this.runtime.ensureChat("portal", target, { title: CHANNELS[target] });
     } else {
       const row = await this.runtime.store.getSession(target);
-      if (row && (row.source !== "portal" || (row.profile_name ?? "default") !== this.runtime.profile || row.ended_at !== null)) {
-        throw new ValueError(`Portal thread not found: ${target}`);
+      if (row) {
+        if (row.source !== "portal" || (row.profile_name ?? "default") !== this.runtime.profile) {
+          throw new ValueError(`Portal thread not found: ${target}`);
+        }
+        const live = await this.runtime.store.liveSession(row);
+        if (!live || live.ended_at !== null) throw new ValueError(`Portal thread not found: ${target}`);
+        session = live;
+      } else {
+        session = await this.runtime.findChat("portal", target);
       }
-      session = row ?? await this.runtime.findChat("portal", target);
     }
     if (!session?.chat_id) throw new ValueError(`Portal thread not found: ${target}`);
     await this.runtime.store.appendMessage({ sessionId: session.id, role: "assistant", content: text });
@@ -369,6 +375,11 @@ export class PortalLink {
   async #portalSession(id: string): Promise<SessionRow | null> {
     const row = await this.runtime.store.getSession(id);
     return row && (row.profile_name ?? "default") === this.runtime.profile ? row : null;
+  }
+
+  async #livePortalSession(id: string): Promise<SessionRow | null> {
+    const row = await this.#portalSession(id);
+    return row ? this.runtime.store.liveSession(row) : null;
   }
 
   async #previews(ids: readonly string[]): Promise<Map<string, string>> {
@@ -469,20 +480,24 @@ export class PortalLink {
         const portal = hits.filter((h) => h.source === "portal");
         const ids = [...new Set(portal.map((h) => h.sessionId))];
         if (ids.length === 0) return [];
-        const owned = await db
+        const resolved = await store.liveSessionsOf(ids, { source: "portal", profileName: rt.profile });
+        if (resolved.size === 0) return [];
+        const liveIds = [...new Set(resolved.values())];
+        const liveRows = await db
           .selectFrom("sessions")
-          .select("id")
-          .where("id", "in", ids)
-          .where("profile_name", "=", rt.profile)
-          .where("ended_at", "is", null)
+          .select(["id", "title", "archived"])
+          .where("id", "in", liveIds)
           .execute();
-        const keep = new Set(owned.map((r) => r.id));
+        const liveById = new Map(liveRows.map((r) => [r.id, r]));
         const seen = new Set<string>();
         const out: Record<string, unknown>[] = [];
         for (const hit of portal) {
-          if (!keep.has(hit.sessionId) || seen.has(hit.sessionId)) continue;
-          seen.add(hit.sessionId);
-          out.push({ id: hit.sessionId, title: hit.title || "untitled", snippet: hit.snippet, archived: hit.archived, at: hit.timestamp });
+          const liveId = resolved.get(hit.sessionId);
+          if (!liveId || seen.has(liveId)) continue;
+          const live = liveById.get(liveId);
+          if (!live) continue;
+          seen.add(liveId);
+          out.push({ id: liveId, title: live.title || hit.title || "untitled", snippet: hit.snippet, archived: live.archived !== 0, at: hit.timestamp });
         }
         return out.slice(0, 20);
       },
@@ -500,24 +515,25 @@ export class PortalLink {
         const row = await this.#portalSession(String(session));
         if (!row || row.source === "tool") return null;
         // A link to a thread that was handed off opens the chat where it continues.
-        const live = row.end_reason === "handoff" && row.chat_id ? await rt.findChat("portal", row.chat_id, rt.profile) : null;
+        const live = await store.liveSession(row);
         if (live && live.id !== row.id) return { ...(await readThreadPage(store, live, before, since)), moved_to: live.id };
         return readThreadPage(store, row, before, since);
       },
       thread_status: async (session: string, last: number, tools: number) => {
-        const row = await this.#portalSession(session);
+        const row = await this.#livePortalSession(String(session));
         return row && row.source !== "tool" ? readThreadStatus(store, row, Math.min(50, Math.max(1, last)), Math.min(50, Math.max(0, tools))) : null;
       },
       last_reply: async (session: string) => {
-        const row = await this.#portalSession(session);
+        const row = await this.#livePortalSession(String(session));
         return row && row.source !== "tool" ? lastThreadReply(store, row.id) : "";
       },
       chat_of: async (session: string) => {
         const row = await this.#portalSession(String(session));
         return row?.source === "portal" ? row.chat_id : null;
       },
+      chats_of: async (sessions: unknown) => Object.fromEntries(await store.chatsOf(strs(sessions), { source: "portal" })),
       title_of: async (session: string) => {
-        const row = await this.#portalSession(String(session));
+        const row = await this.#livePortalSession(String(session));
         return row ? (row.title ?? "") : null;
       },
       session_of: async (chat: string) => {
@@ -529,18 +545,22 @@ export class PortalLink {
         }
         return null;
       },
+      sessions_of: async (chats: unknown) => Object.fromEntries(await store.liveSessionsOf(strs(chats), { source: "portal", preferProfile: rt.profile })),
       set_title: async (session: string, title: string) => {
-        await store.setTitle(String(session), String(title));
+        const live = await this.#livePortalSession(String(session));
+        await store.setTitle(live?.id ?? String(session), String(title));
       },
       set_archived: async (session: string, archived: boolean) => {
-        await store.setArchived(String(session), Boolean(archived));
+        const live = await this.#livePortalSession(String(session));
+        await store.setArchived(live?.id ?? String(session), Boolean(archived));
       },
       is_archived: async (session: string) => {
-        const row = await this.#portalSession(String(session));
+        const row = await this.#livePortalSession(String(session));
         return row?.source === "portal" && row.archived !== 0;
       },
       set_pinned: async (session: string, pinned: boolean) => {
-        await store.setPinned(String(session), Boolean(pinned));
+        const live = await this.#livePortalSession(String(session));
+        await store.setPinned(live?.id ?? String(session), Boolean(pinned));
       },
       set_yolo: async (chat: string) => {
         await store.setKv(`yolo:portal:${rt.profile}:${String(chat)}`, "1");

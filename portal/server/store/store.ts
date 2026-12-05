@@ -671,4 +671,68 @@ export class Store {
       : this.run(`${PR_COLUMNS} ORDER BY linked_at DESC`);
     return rows.map(prRow);
   }
+
+  hasSessionPrs(): boolean {
+    return this.run("SELECT 1 FROM session_prs LIMIT 1").length > 0;
+  }
+
+  /** PR links matching any of `keys` (e.g. canonical chat id plus an unmigrated legacy session id), deduped newest first. */
+  sessionPrsForKeys(keys: readonly string[]): SessionPr[] {
+    const unique = [...new Set(keys.filter(Boolean))];
+    if (unique.length === 0) return [];
+    if (unique.length === 1) return this.sessionPrs(unique[0]!);
+    const marks = unique.map(() => "?").join(", ");
+    const rows = this.run(`${PR_COLUMNS} WHERE session IN (${marks}) ORDER BY linked_at DESC`, unique).map(prRow);
+    const seen = new Set<string>();
+    const out: SessionPr[] = [];
+    for (const row of rows) {
+      const k = `${row.repo}#${row.number}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(row);
+    }
+    return out;
+  }
+
+  /** Distinct stored chat/session refs in `chat_groups.lead_session` and `session_prs.session`, for one-time migration. */
+  storedChatRefs(): string[] {
+    const refs = new Set<string>();
+    for (const [lead] of this.run("SELECT DISTINCT lead_session FROM chat_groups WHERE lead_session IS NOT NULL AND lead_session <> ''")) {
+      if (typeof lead === "string" && lead) refs.add(lead);
+    }
+    for (const [session] of this.run("SELECT DISTINCT session FROM session_prs WHERE session <> ''")) {
+      if (typeof session === "string" && session) refs.add(session);
+    }
+    return [...refs];
+  }
+
+  /** Idempotently rewrite legacy session ids in `chat_groups.lead_session` and `session_prs.session` to their stable `chat_id`. */
+  migrateChatRefs(chatBySession: ReadonlyMap<string, string>): { groups: number; prs: number } {
+    const pairs = [...chatBySession.entries()].filter(([sid, chat]) => sid && chat && sid !== chat);
+    if (pairs.length === 0) return { groups: 0, prs: 0 };
+    return this.tx(() => {
+      let groups = 0;
+      let prs = 0;
+      for (const [sid, chat] of pairs) {
+        groups += this.changes("UPDATE chat_groups SET lead_session=? WHERE lead_session=?", [chat, sid]).changes;
+        const moved = this.changes(
+          "INSERT INTO session_prs (session, repo, number, url, title, branch, base, state, linked_at) " +
+            "SELECT ?, repo, number, url, title, branch, base, state, linked_at FROM session_prs WHERE session=? " +
+            "ON CONFLICT(session, repo, number) DO UPDATE SET " +
+            "url=CASE WHEN excluded.linked_at >= session_prs.linked_at THEN excluded.url ELSE session_prs.url END, " +
+            "title=CASE WHEN excluded.title<>'' AND (session_prs.title='' OR excluded.linked_at >= session_prs.linked_at) THEN excluded.title ELSE session_prs.title END, " +
+            "branch=CASE WHEN excluded.branch<>'' AND (session_prs.branch='' OR excluded.linked_at >= session_prs.linked_at) THEN excluded.branch ELSE session_prs.branch END, " +
+            "base=CASE WHEN excluded.base<>'' AND (session_prs.base='' OR excluded.linked_at >= session_prs.linked_at) THEN excluded.base ELSE session_prs.base END, " +
+            "state=CASE WHEN excluded.linked_at >= session_prs.linked_at THEN excluded.state ELSE session_prs.state END, " +
+            "linked_at=MAX(session_prs.linked_at, excluded.linked_at)",
+          [chat, sid],
+        ).changes;
+        if (moved > 0) {
+          this.run("DELETE FROM session_prs WHERE session=?", [sid]);
+          prs += moved;
+        }
+      }
+      return { groups, prs };
+    });
+  }
 }

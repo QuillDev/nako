@@ -25,6 +25,8 @@ export type OwnerState = {
   panel: RestartPanel;
   /** `Portal.shown`: the files each chat's transcript shows, forgotten on a profile or backend switch. */
   shown: { clear(): void };
+  /** Shared session <-> chat resolver, cleared on a profile or backend switch. */
+  chatRefs?: { clear(): void } | null;
   /** `Portal.inspector` and `Portal.prs`: reset when the backend moves; `prs` is also /api/me's flag. */
   inspector?: { reset?(): void } | null;
   prs?: { invalidateHome?(): void } | null;
@@ -69,7 +71,7 @@ function object(body: unknown) {
 const text = (value: unknown) => (pyTruthy(value) ? pyStr(value) : "");
 
 export function ownerRoutes(store: Store, origin: Origin, state: OwnerState): Record<string, Handler> {
-  const { hub, backends, panel, shown, inspector = null, prs = null } = state;
+  const { hub, backends, panel, shown, chatRefs = null, inspector = null, prs = null } = state;
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const require = (request: Request) => requireLogin(store, request, cookie);
 
@@ -116,6 +118,7 @@ export function ownerRoutes(store: Store, origin: Origin, state: OwnerState): Re
         throw error;
       }
       shown.clear();
+      chatRefs?.clear();
       resetReaders();
       return json(answer);
     },
@@ -136,6 +139,7 @@ export function ownerRoutes(store: Store, origin: Origin, state: OwnerState): Re
       hub.inboxes = null;
       hub.invalidateModels();
       shown.clear();
+      chatRefs?.clear();
       await hub.broadcast({ kind: "profile.changed", profile: name } as Frame);
       return json(profile);
     },

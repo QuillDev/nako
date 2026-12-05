@@ -6,6 +6,7 @@
  * byte for byte. `/gateway` (the agent's link) is passed in by whoever owns it.
  */
 import { LinkConnectionError } from "../../../agent/src/transports/portal-peer.ts";
+import { ChatRefs, chatRefsForHub } from "../chat-refs.ts";
 import type { Hub } from "../hub/api.ts";
 import { PyError, get as prGet, isDict as prIsDict, toInt } from "../prs/py.ts";
 import { parsePrRef } from "../prs/logic.ts";
@@ -19,7 +20,7 @@ import { connected, sessionParam, type GroupHandlers } from "./groups.ts";
 // Maximum tool result text returned by local transcript reads.
 const TOOL_RESULT_CHARS = 600;
 
-export type LocalDeps = { store: Store; hub: Hub; groups: GroupHandlers; gateway?: Handler };
+export type LocalDeps = { store: Store; hub: Hub; groups: GroupHandlers; chatRefs?: ChatRefs; gateway?: Handler };
 
 /** `body.get(...)` on JSON that isn't an object is an AttributeError in Python: a 500. */
 function object(body: unknown) {
@@ -57,7 +58,8 @@ function spoken(m: Record<string, unknown>) {
   return pyStrip(text) !== "";
 }
 
-function sessionRoutes({ store, hub, groups }: LocalDeps): Record<string, Handler> {
+function sessionRoutes({ store, hub, groups, chatRefs }: LocalDeps): Record<string, Handler> {
+  const refs = chatRefs ?? chatRefsForHub(hub);
   return {
     "GET /profiles/{profile}/presets": (_request, params) => json(store.modelPicks(params.profile).presets),
     "POST /profiles/{profile}/presets": async (request, { profile }) => {
@@ -122,23 +124,28 @@ function sessionRoutes({ store, hub, groups }: LocalDeps): Record<string, Handle
     },
     "POST /sessions/{session}/group": groups.setGroup,
     "POST /sessions/{session}/meta": groups.setThreadMeta,
-    "GET /sessions/{session}/prs": (_request, params) => json(store.sessionPrs(sessionParam(params))),
+    "GET /sessions/{session}/prs": async (_request, params) => json(await refs.prsForSession(store, sessionParam(params))),
     "POST /sessions/{session}/prs": async (request, params) => {
       const session = sessionParam(params);
       const raw = await readJson(request);
       const [repo, number, url] = parsePrRef(raw);
       const body = object(raw);
       const clean = (key: string, fallback = "") => pyStrip(pyStr(or(get(body, key), fallback)));
-      const attached = store.attachSessionPr(session, {
+      const chat = await refs.toChat(session);
+      const attached = store.attachSessionPr(chat ?? session, {
         repo, number: number as number, url, title: clean("title"), branch: clean("branch"), base: clean("base"), state: pyLower(clean("state", "open")),
       });
       await hub.broadcast({ kind: "prs.changed" });
-      return json(attached);
+      const live = chat ? ((await refs.toSession(chat)) ?? session) : session;
+      return json(attached.session === live ? attached : { ...attached, session: live });
     },
     "DELETE /sessions/{session}/prs/{owner}/{repo}/{number}": async (_request, params) => {
       const session = sessionParam(params);
       const [repo, number] = parsePrRef({ repo: `${params.owner}/${params.repo}`, number: params.number });
-      const removed = store.detachSessionPr(session, repo, number as number);
+      const chat = await refs.toChat(session);
+      const removedChat = chat ? store.detachSessionPr(chat, repo, number as number) : false;
+      const removedLegacy = !chat || chat !== session ? store.detachSessionPr(session, repo, number as number) : false;
+      const removed = removedChat || removedLegacy;
       if (removed) await hub.broadcast({ kind: "prs.changed" });
       return json({ removed, session, pr: `${repo}#${number}` });
     },

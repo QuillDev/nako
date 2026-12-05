@@ -4,6 +4,7 @@
  * them. Each takes the portal's store, the chat core (`Hub`) and, when there is one, the read-only
  * transcript inspector.
  */
+import { ChatRefs, chatRefsForHub } from "../chat-refs.ts";
 import type { Hub } from "../hub/api.ts";
 import { STATUS_DONE, STATUS_IDLE, STATUS_NEEDS_YOU, STATUS_WAITING, STATUS_WORKING, cleanSnippet, isBackgroundThread, sortThreads, summarizeCounts, type GroupInspector } from "../overview/overview.ts";
 import { SqliteError as DbError } from "../overview/db.ts";
@@ -23,6 +24,8 @@ export type GroupDeps = {
   hub: Hub;
   /** `group_overview.GroupInspector`, else null (no state.db to read). */
   inspector: GroupInspector | null;
+  /** Shared session <-> chat resolver; defaults to a hub-backed instance. */
+  chatRefs?: ChatRefs;
   /** Preview mode: spawn, broadcast and archive-idle only ever answer a dry run. */
   readOnly: boolean;
   clock: () => number;
@@ -70,7 +73,8 @@ export function connected<T extends Pick<Hub, "connected">>(hub: T) {
   return hub;
 }
 
-export function groupHandlers({ store, hub, inspector, readOnly, clock }: GroupDeps) {
+export function groupHandlers({ store, hub, inspector, chatRefs, readOnly, clock }: GroupDeps) {
+  const refs = chatRefs ?? chatRefsForHub(hub);
   const requestSessions = () => new Set([...hub.requests.values()].map((r) => r.session).filter((s) => pyTruthy(s)));
 
   function fallbackStatus(row: unknown, explicit: unknown = null, archived = false) {
@@ -145,15 +149,19 @@ export function groupHandlers({ store, hub, inspector, readOnly, clock }: GroupD
 
   const changed = () => hub.broadcast({ kind: "sessions.changed" });
 
-  /** `_ensure_lead_member`: a group's lead chat is one of its members. */
-  async function ensureLeadMember(group: Group) {
+  /** `_ensure_lead_member`: store the lead by stable chat id, ensure membership, and return the live view. */
+  async function ensureLeadMember(group: Group): Promise<Group> {
     const lead = group.lead_session;
-    if (!lead || !hub.connected) return;
-    const chat = await hub.backend("chat_of", lead);
+    if (!lead || !hub.connected) return group;
+    const chat = await refs.toChat(lead);
     if (pyTruthy(chat)) {
-      store.setChatGroup(chat as string, group.id);
-      store.clearLeadSession(lead, group.id);
+      const chatId = chat as string;
+      if (chatId !== lead) group = store.updateGroup(group.id, { lead_session: chatId });
+      store.setChatGroup(chatId, group.id);
+      store.clearLeadSession(chatId, group.id);
+      if (chatId !== lead) store.clearLeadSession(lead, group.id);
     }
+    return refs.resolveGroup(group);
   }
 
   const active = async (group: Group) => (await groupThreads(group)).filter((t) => !pyTruthy(t.archived));
@@ -173,10 +181,12 @@ export function groupHandlers({ store, hub, inspector, readOnly, clock }: GroupD
     } catch (error) {
       if (!(error instanceof LinkConnectionError)) throw error;
     }
+    const known = refs.observe(rows);
     const groupedChats = new Set<unknown>(rows.map((row) => get(row, "chat")).filter((chat) => member.has(chat as string)));
     const inspected = groupedChats.size ? inspectChats(groupedChats) : new Map<unknown, Thread>();
     const metaMap = groupedChats.size ? store.threadMetaMap() : new Map();
-    const out = store.groups().map((group) => ({
+    const resolved = await refs.resolveGroups(store.groups(), known);
+    const out = resolved.map((group) => ({
       ...group, chats: [] as unknown[],
       counts: { total: 0, [STATUS_WORKING]: 0, [STATUS_NEEDS_YOU]: 0, [STATUS_WAITING]: 0, [STATUS_IDLE]: 0, [STATUS_DONE]: 0 } as Record<string, number>,
     }));
@@ -201,8 +211,8 @@ export function groupHandlers({ store, hub, inspector, readOnly, clock }: GroupD
 
   const createGroup: Handler = async (request) => {
     const body = object(await readJson(request, true));
-    const group = store.createGroup(get(body, "name"), or(get(body, "color"), null), or(get(body, "goal"), ""), get(body, "lead_session"));
-    await ensureLeadMember(group);
+    let group = store.createGroup(get(body, "name"), or(get(body, "color"), null), or(get(body, "goal"), ""), get(body, "lead_session"));
+    group = await ensureLeadMember(group);
     await changed();
     return reply(group);
   };
@@ -213,14 +223,15 @@ export function groupHandlers({ store, hub, inspector, readOnly, clock }: GroupD
     const changes: Parameters<Store["updateGroup"]>[1] = { name: get(body, "name"), color: or(get(body, "color"), null) };
     if (has(body, "goal")) changes.goal = get(body, "goal");
     if (has(body, "lead_session")) changes.lead_session = get(body, "lead_session");
-    const group = store.updateGroup(params.group, changes);
-    if (has(body, "lead_session") && group.lead_session) await ensureLeadMember(group);
+    let group = store.updateGroup(params.group, changes);
+    if (has(body, "lead_session") && group.lead_session) group = await ensureLeadMember(group);
+    else group = await refs.resolveGroup(group);
     await changed();
     return reply(group);
   };
 
   const deleteGroup: Handler = async (_request, params) => {
-    const group = store.deleteGroup(params.group);
+    const group = await refs.resolveGroup(store.deleteGroup(params.group));
     await changed();
     return reply(group);
   };
@@ -232,10 +243,13 @@ export function groupHandlers({ store, hub, inspector, readOnly, clock }: GroupD
     const live = connected(hub);
     const chat = await live.backend("chat_of", session);
     if (!pyTruthy(chat)) throw new PyValueError("Only portal chats can be grouped");
-    const group = store.setChatGroup(chat as string, or(get(object(raw), "group"), null));
-    store.clearLeadSession(session, group ? group.id : null);
+    const chatId = chat as string;
+    refs.remember(session, chatId);
+    const group = store.setChatGroup(chatId, or(get(object(raw), "group"), null));
+    store.clearLeadSession(chatId, group ? group.id : null);
+    if (chatId !== session) store.clearLeadSession(session, group ? group.id : null);
     await changed();
-    return reply({ session, group });
+    return reply({ session, group: group ? await refs.resolveGroup(group) : null });
   };
 
   /** A portal thread's explicit task_state, short summary, or artifact links. */
@@ -255,8 +269,9 @@ export function groupHandlers({ store, hub, inspector, readOnly, clock }: GroupD
 
   /** Live group state: lead chat, child threads, status counts, and extracted artifacts. */
   const groupOverview: Handler = async (_request, params) => {
-    const group = store.group(params.group);
-    const threads = await groupThreads(group);
+    const raw = store.group(params.group);
+    const threads = await groupThreads(raw);
+    const group = await refs.resolveGroup(raw, refs.observe(threads));
     const lead = group.lead_session;
     const shown = threads.map((t) => {
       const { chat: _chat, ...rest } = fields(t);
@@ -271,33 +286,34 @@ export function groupHandlers({ store, hub, inspector, readOnly, clock }: GroupD
 
   /** A new thread inside the group, optionally starting from its shared goal. */
   const groupSpawn: Handler = async (request, params) => {
-    const group = store.group(params.group);
+    const raw = store.group(params.group);
     const body = object(await readJson(request, true));
     const text = pyStrip(pyStr(or(get(body, "text"), "")));
     if (!text) throw new PyValueError("Write a prompt first");
     const title = pySlice(pyStrip(pyStr(or(get(body, "title"), ""))), 200) || null;
     const inheritGoal = get(body, "inherit_goal", true) !== false;
     const dryRun = pyTruthy(get(body, "dry_run")) || readOnly;
-    const composed = inheritGoal && group.goal ? `[Group goal: ${group.name}]\n${group.goal}\n\n${text}` : text;
-    if (dryRun) return reply({ dry_run: true, read_only: readOnly, group, title, composed_text: composed });
+    const composed = inheritGoal && raw.goal ? `[Group goal: ${raw.name}]\n${raw.goal}\n\n${text}` : text;
+    if (dryRun) return reply({ dry_run: true, read_only: readOnly, group: await refs.resolveGroup(raw), title, composed_text: composed });
     const live = connected(hub);
     const pick = !new URL(request.url).pathname.startsWith("/api/") || pyTruthy(get(body, "preset")) ? store.spawnPick(body) : null;
     const created = await live.create(composed, [], title, null, false, false, or(get(body, "from"), null), pick);
     const chat = await live.backend("chat_of", get(created, "session"));
-    if (pyTruthy(chat)) store.setChatGroup(chat as string, group.id);
+    if (pyTruthy(chat)) store.setChatGroup(chat as string, raw.id);
     await changed();
-    return reply({ dry_run: false, read_only: false, group, ...fields(created) });
+    return reply({ dry_run: false, read_only: false, group: await refs.resolveGroup(raw), ...fields(created) });
   };
 
   /** A follow-up to chosen or active threads of the group (or a preview of who would get it). */
   const groupBroadcast: Handler = async (request, params) => {
-    const group = store.group(params.group);
+    const raw = store.group(params.group);
     const body = object(await readJson(request, true));
     const text = pyStrip(pyStr(or(get(body, "text"), "")));
     if (!text) throw new PyValueError("Write a follow-up message first");
     const scope = pyStr(or(get(body, "scope"), "active"));
     const wanted = selection(body);
-    const threads = await active(group);
+    const threads = await active(raw);
+    const group = await refs.resolveGroup(raw, refs.observe(threads));
     let targets: Thread[];
     if (wanted !== null) targets = threads.filter((t) => wanted.has(t.id as string));
     else if (scope === STATUS_NEEDS_YOU) targets = threads.filter((t) => t.status === STATUS_NEEDS_YOU);
@@ -324,12 +340,13 @@ export function groupHandlers({ store, hub, inspector, readOnly, clock }: GroupD
 
   /** Archive the group's idle and finished threads (or preview which). */
   const groupArchiveIdle: Handler = async (request, params) => {
-    const group = store.group(params.group);
+    const raw = store.group(params.group);
     // `await request.json() if request.can_read_body else {}`
     const empty = (await request.clone().arrayBuffer()).byteLength === 0;
     const body = object(empty ? new Map() : await readJson(request, true));
     const wanted = selection(body);
-    const threads = await active(group);
+    const threads = await active(raw);
+    const group = await refs.resolveGroup(raw, refs.observe(threads));
     const targets = wanted !== null
       ? threads.filter((t) => wanted.has(t.id as string))
       : threads.filter((t) => t.id !== group.lead_session && !pyTruthy(t.pinned) && (t.status === STATUS_IDLE || t.status === STATUS_DONE));

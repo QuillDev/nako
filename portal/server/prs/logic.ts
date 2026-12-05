@@ -652,16 +652,31 @@ export function rankInferredOwner(
   return { session: winner.session, title: winner.title, source: winner.source, archived: winner.archived, explicit: false };
 }
 
+/** Resolve a stored chat ref (chat_id or legacy session_id) to its live session id using `meta` and `liveByChat`. */
+function resolveChatRef(ref: unknown, meta: PyDict<unknown[]>, liveByChat?: PyDict<unknown>): unknown {
+  if (!truthy(ref) || !liveByChat) return ref;
+  const direct = liveByChat.get(ref);
+  if (truthy(direct)) return direct;
+  const entry = metaGet(meta, ref);
+  const chatId = truthy(entry) ? at(entry, 2) : "";
+  if (truthy(chatId)) {
+    const live = liveByChat.get(chatId);
+    if (truthy(live)) return live;
+  }
+  return ref;
+}
+
 /** Attach the owning chat's group primary (lead) session when one is configured. */
-export function attachGroupLead(owner: unknown, meta: PyDict<unknown[]>, chatGroups: unknown): unknown {
+export function attachGroupLead(owner: unknown, meta: PyDict<unknown[]>, chatGroups: unknown, liveByChat?: PyDict<unknown>): unknown {
   if (!truthy(owner) || !eq(get(owner, "source"), "portal") || !truthy(chatGroups)) return owner;
   const sid = get(owner, "session");
   if (!truthy(sid)) return owner;
   const entry = metaGet(meta, sid);
   const chatId = truthy(entry) ? at(entry, 2) : "";
   const group = or(truthy(chatId) ? get(chatGroups, chatId) : null, () => get(chatGroups, sid));
-  const lead = truthy(group) ? get(group, "lead_session") : null;
-  if (!truthy(lead)) return owner;
+  const rawLead = truthy(group) ? get(group, "lead_session") : null;
+  if (!truthy(rawLead)) return owner;
+  const lead = resolveChatRef(rawLead, meta, liveByChat);
   const leadEntry = metaGet(meta, lead);
   const out: Dict = {};
   for (const [k, v] of Object.entries(owner as Dict)) put(out, k, v);
@@ -706,10 +721,13 @@ export function assembleView(raw: unknown, opts: ViewOptions = {}): Dict {
   const rawPrs = iter(or(get(raw, "prs"), []));
   const merged = iter(or(get(raw, "merged"), []));
   const meta = new PyDict<unknown[]>();
+  const liveByChat = new PyDict<unknown>();
   const titles = or(opts.session_titles ?? null, {});
   for (const sid of iter(titles)) {
     const entry = at(titles, sid);
-    meta.set(sid, [at(entry, 0), truthy(at(entry, 1)), compare(len(entry), ">", 2) ? at(entry, 2) : ""]);
+    const chatId = compare(len(entry), ">", 2) ? at(entry, 2) : "";
+    meta.set(sid, [at(entry, 0), truthy(at(entry, 1)), chatId]);
+    if (truthy(chatId) && !liveByChat.has(chatId)) liveByChat.set(chatId, sid);
   }
 
   const explicitByPr = new PyDict<unknown[]>();
@@ -741,7 +759,7 @@ export function assembleView(raw: unknown, opts: ViewOptions = {}): Dict {
     let owner: unknown = null;
     const exp = explicitByPr.get(key) ?? null;
     if (truthy(exp)) {
-      const sid = at(at(exp, 0), "session");
+      const sid = resolveChatRef(at(at(exp, 0), "session"), meta, liveByChat);
       const [title, archived] = unpack3(metaGet(meta, sid) ?? ["", false, ""]);
       owner = { session: sid, title, source: "portal", archived, explicit: true };
     } else if (inferredOwners !== null && contains(inferredOwners, key)) {
@@ -755,7 +773,7 @@ export function assembleView(raw: unknown, opts: ViewOptions = {}): Dict {
         owner = { session: sid, title, source: or(get(pre, "source"), "portal"), archived, explicit: false };
       }
     }
-    owner = attachGroupLead(owner, meta, chatGroups);
+    owner = attachGroupLead(owner, meta, chatGroups, liveByChat);
 
     const item: Dict = {
       key,
@@ -794,9 +812,9 @@ export function assembleView(raw: unknown, opts: ViewOptions = {}): Dict {
     const status = state === "merged" ? "merged" : "pending";
     const tone = state === "merged" ? "merged" : state === "closed" ? "muted" : "pending";
     const label = state === "merged" ? "merged" : state;
-    const sid = at(link, "session");
+    const sid = resolveChatRef(at(link, "session"), meta, liveByChat);
     const [title, archived] = unpack3(metaGet(meta, sid) ?? ["", false, ""]);
-    const mergedOwner = attachGroupLead({ session: sid, title, source: "portal", archived, explicit: true }, meta, chatGroups);
+    const mergedOwner = attachGroupLead({ session: sid, title, source: "portal", archived, explicit: true }, meta, chatGroups, liveByChat);
     items.set(key, {
       key,
       repo: at(link, "repo"),
@@ -874,7 +892,8 @@ export function assembleView(raw: unknown, opts: ViewOptions = {}): Dict {
   }
   for (const [key, links] of explicitByPr.entries()) {
     for (const link of links) {
-      const list = bySession.setdefault(at(link, "session"), []);
+      const sid = resolveChatRef(at(link, "session"), meta, liveByChat);
+      const list = bySession.setdefault(sid, []);
       if (!contains(list, key)) list.push(key);
     }
   }

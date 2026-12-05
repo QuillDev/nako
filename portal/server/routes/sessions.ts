@@ -16,17 +16,19 @@ import { shownFiles } from "../transcript/media.ts";
 import { PyLibraryValueError, WORD_CLASS, pyIntText, pySplit } from "../transcript/py.ts";
 import { DIGITS } from "../transcript/unicode-tables.ts";
 import { SESSION_ID } from "../transcript/transcript.ts";
+import { ChatRefs } from "../chat-refs.ts";
 import type { Hub } from "../hub/api.ts";
 
 /** The hub as these routes use it. */
 export type SessionsHub = Pick<Hub, "connected" | "inboxes" | "requests" | "status" | "running"> & {
+  backend?: Hub["backend"];
   sessions(): Promise<Record<string, unknown>[]>;
   archived(): Promise<unknown>;
   openPage(session: string, before: number | null, since: number | null): Promise<Record<string, unknown>>;
 };
 /** `group_overview.GroupInspector`, or null where server.py has none. */
 export type Inspector = Pick<GroupInspector, "available" | "inspectChats" | "sessionPullLinks">;
-export type SessionsOptions = { inspector?: Inspector | null; clock?: () => number };
+export type SessionsOptions = { inspector?: Inspector | null; chatRefs?: ChatRefs | null; clock?: () => number };
 
 /** How long the files a transcript shows are remembered before it's read again (SHOWN_FILES_TTL). */
 export const SHOWN_FILES_TTL = 30;
@@ -70,15 +72,16 @@ export class ShownFiles {
     const cache = this.#shown;
     const page = await hub.openPage(session, before, since);
     if (cache !== this.#shown) throw new LinkConnectionError("Chat source changed");
+    const target = typeof page.moved_to === "string" ? page.moved_to : session;
     const now = this.clock();
     const from = since ?? Number(page.cursor ?? 0), to = before ?? Number(page.next ?? Infinity);
     for (const [chat, grants] of cache) {
       for (const [row, grant] of grants) {
-        if (grant.until < now || (chat === session && (row === 0 || (row >= from && row < to)))) grants.delete(row);
+        if (grant.until < now || (chat === target && (row === 0 || (row >= from && row < to)))) grants.delete(row);
       }
       if (!grants.size) cache.delete(chat);
     }
-    const grants = cache.get(session) ?? new Map();
+    const grants = cache.get(target) ?? new Map();
     for (const message of page.messages as Record<string, unknown>[]) {
       const files = shownFiles([message]);
       if (!files.size) continue;
@@ -87,7 +90,7 @@ export class ShownFiles {
       for (const path of files) grant.files.add(path);
       grants.set(row, grant);
     }
-    if (grants.size) cache.set(session, grants);
+    if (grants.size) cache.set(target, grants);
     return page;
   }
 
@@ -104,7 +107,11 @@ export class ShownFiles {
   }
 }
 
-export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, shown: ShownFiles, { inspector = null }: SessionsOptions = {}): Record<string, Handler> {
+export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, shown: ShownFiles, { inspector = null, chatRefs = null }: SessionsOptions = {}): Record<string, Handler> {
+  const refs = chatRefs ?? new ChatRefs({
+    call: (m, ...a) => (hub.backend ? hub.backend(m, ...a) : Promise.resolve(null)),
+    isConnected: () => Boolean(hub.backend && hub.connected),
+  });
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const signedIn = (request: Request) => requireLogin(store, request, cookie);
 
@@ -141,7 +148,8 @@ export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, s
       const live = online();
       if (new URL(request.url).searchParams.get("archived") === "only") return json(await live.archived());
       const rows = await live.sessions();
-      const member = store.chatGroups();
+      const known = refs.observe(rows);
+      const member = await refs.resolveChatGroups(store.chatGroups(), known);
       const grouped = new Set(rows.map((row) => row.chat).filter((chat) => member.has(chat as string)));
       const inspected = grouped.size ? inspect(grouped) : new Map<unknown, Thread>();
       const threadMeta = grouped.size ? store.threadMetaMap() : new Map();
@@ -166,14 +174,15 @@ export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, s
       const position = (key: string) => query.has(key) ? Math.min(Number.MAX_SAFE_INTEGER, index(query.get(key)!)) : null;
       const before = position("before"), since = position("since");
       const opened = await shown.page(hub, session, since === null ? before : null, since || null);
+      const liveSession = typeof opened.moved_to === "string" ? opened.moved_to : session;
       // Only the Notifications chat keeps a read mark, so other chats skip relisting every chat.
-      if (hub.connected && (hub.inboxes === null || hub.inboxes.has(session))) {
-        const listed = (await hub.sessions()).find((row) => row.id === session);
-        if (listed && listed.notifications) store.setMeta(`seen:${session}`, listed.message_count);
+      if (hub.connected && (hub.inboxes === null || hub.inboxes.has(liveSession))) {
+        const listed = (await hub.sessions()).find((row) => row.id === liveSession);
+        if (listed && listed.notifications) store.setMeta(`seen:${liveSession}`, listed.message_count);
       }
-      const prs = store.sessionPrs(session).map(({ repo, number, url }) => ({ key: `${repo}#${number}`, url }));
+      const prs = (await refs.prsForSession(store, liveSession)).map(({ repo, number, url }) => ({ key: `${repo}#${number}`, url }));
       try {
-        if (inspector) prs.push(...inspector.sessionPullLinks(session));
+        if (inspector) prs.push(...inspector.sessionPullLinks(liveSession));
       } catch (error) {
         if (!(error instanceof SqliteError)) throw error;
       }

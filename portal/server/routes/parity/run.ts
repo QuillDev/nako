@@ -5,6 +5,7 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { LinkConnectionError } from "../../../../agent/src/transports/portal-peer.ts";
+import { chatRefsForHub } from "../../chat-refs.ts";
 import type { Hub } from "../../hub/api.ts";
 import { GroupInspector } from "../../overview/overview.ts";
 import { PyValueError } from "../../pyjson.ts";
@@ -48,6 +49,22 @@ class FakeHub {
     if (method === "chat_of") {
       this.log.push(["backend.chat_of", args[0]]);
       return this.chats.get(args[0] as string) ?? null;
+    }
+    if (method === "chats_of") {
+      const out: Record<string, string> = {};
+      for (const sid of args[0] as string[]) {
+        const chat = this.chats.get(sid);
+        if (typeof chat === "string" && chat) out[sid] = chat;
+      }
+      return out;
+    }
+    if (method === "sessions_of") {
+      const wanted = new Set(args[0] as string[]);
+      const out: Record<string, string> = {};
+      for (const [sid, chat] of this.chats) {
+        if (typeof chat === "string" && wanted.has(chat)) out[chat] = sid;
+      }
+      return out;
     }
     if (method === "archived_sessions") {
       this.log.push(["backend.archived_sessions"]);
@@ -165,12 +182,13 @@ export async function runCase(index: number, c: Case, where: string): Promise<st
   let hex = 0;
   const store = new Store(`${where}/data/portal.db`, { clock: () => NOW, tokenHex: (n) => (++hex).toString(16).padStart(n * 2, "0") });
   const hub = new FakeHub(c.hub ?? {});
+  const chatRefs = chatRefsForHub(hub as unknown as Hub);
   const inspector = c.inspector ? new GroupInspector(`${where}/home`, { previewHosts: ["example.test"], ownHosts: [HOST], clock: () => NOW }) : null;
-  const handlers = groupHandlers({ store, hub: hub as unknown as Hub, inspector, readOnly: c.read_only ?? false, clock: () => NOW });
+  const handlers = groupHandlers({ store, hub: hub as unknown as Hub, inspector, chatRefs, readOnly: c.read_only ?? false, clock: () => NOW });
   const origin = portalOrigin(ORIGIN);
   const apps = {
     public: portal(origin, groupRoutes(handlers, (r) => requireLogin(store, r, "__Host-portal"))),
-    local: localApp(TOKEN, { store, hub: hub as unknown as Hub, groups: handlers }),
+    local: localApp(TOKEN, { store, hub: hub as unknown as Hub, groups: handlers, chatRefs }),
   };
   const out: string[] = [];
   try {

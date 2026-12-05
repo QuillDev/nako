@@ -246,6 +246,44 @@ export class Offline {
     return found.length && truthy(found[0]![0]) ? found[0]![0] : null;
   }
 
+  chatsOf(sessions: unknown): Record<string, string> {
+    const ids = [...new Set(pyIter(truthy(sessions) ? sessions : []).filter((v): v is string => typeof v === "string" && v.length > 0))];
+    const out: Record<string, string> = {};
+    if (!ids.length) return out;
+    const marks = ids.map(() => "?").join(",");
+    for (const home of homes(this.home)) {
+      for (const [id, chat] of query(home, `SELECT id, chat_id FROM sessions WHERE source='portal' AND id IN (${marks}) AND chat_id IS NOT NULL`, ids)) {
+        if (typeof id === "string" && typeof chat === "string" && chat && !(id in out)) out[id] = chat;
+      }
+    }
+    return out;
+  }
+
+  sessionOf(chat: unknown, profile?: string): string | null {
+    if (typeof chat !== "string" || !chat) return null;
+    return this.sessionsOf([chat], profile)[chat] ?? null;
+  }
+
+  sessionsOf(refs: unknown, profile?: string): Record<string, string> {
+    const list = [...new Set(pyIter(truthy(refs) ? refs : []).filter((v): v is string => typeof v === "string" && v.length > 0))];
+    const out: Record<string, string> = {};
+    if (!list.length) return out;
+    const marks = list.map(() => "?").join(",");
+    for (const home of homes(this.home)) {
+      const cols = new Set(query(home, "PRAGMA table_info(sessions)").map((r) => String(r[1] ?? "")));
+      if (!cols.size) continue;
+      const live = cols.has("ended_at") ? " AND ended_at IS NULL" : "";
+      const order = profile && cols.has("profile_name")
+        ? "ORDER BY CASE WHEN COALESCE(profile_name, 'default')=? THEN 0 ELSE 1 END, started_at DESC"
+        : "ORDER BY started_at DESC";
+      const params: unknown[] = profile && cols.has("profile_name") ? [...list, profile] : list;
+      for (const [id, chat] of query(home, `SELECT id, chat_id FROM sessions WHERE source='portal' AND chat_id IN (${marks})${live} ${order}`, params)) {
+        if (typeof id === "string" && typeof chat === "string" && chat && !(chat in out)) out[chat] = id;
+      }
+    }
+    return out;
+  }
+
   titleOf(session: unknown): unknown {
     for (const home of homes(this.home)) {
       const found = query(home, "SELECT title FROM sessions WHERE id=?", [session]);

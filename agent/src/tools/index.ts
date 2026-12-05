@@ -89,7 +89,7 @@ function optionalTools(deps: BuiltinToolDeps): RegisteredTool[] {
   if (deps.onSendMessage) out.push(...createMessagingTools(deps.onSendMessage, deps.slackActions));
   if (deps.mcpSignIn) out.push(...createMcpSignInTools(deps.mcpSignIn));
   if (deps.portalDir || deps.portalApiCall) {
-    const portalDeps = { portalDir: deps.portalDir ?? "", call: deps.portalApiCall };
+    const portalDeps = { portalDir: deps.portalDir ?? "", call: deps.portalApiCall, sessions: deps.sessions };
     out.push(...createGroupTools(portalDeps));
   }
   return out;

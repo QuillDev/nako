@@ -13,6 +13,7 @@ import { contextWindowFor, type ModelRoute, streamWithFallback } from "../provid
 import type { AgentToolHost, ChatMessage, StreamEvent, ToolCall, ToolContext, ToolSchemaSpec, UsageStats } from "../providers/types.ts";
 import { COMPACTION_THRESHOLD, COMPACTION_TOKEN_CAP, compactIfNeeded, generousTokens, hydrateUserImages, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
 import { annotate, endedSpan, setRound, span, startSpan } from "../trace.ts";
+import { deliveryCheck, postedTo, readTaskOrigin } from "./task-origin.ts";
 
 export interface ToolExecutor {
   execute(call: ToolCall, ctx: ToolContext): Promise<unknown>;
@@ -66,6 +67,16 @@ const MEASURED_KEY = (sessionId: string) => `context_measured:${sessionId}`;
 
 /** Handoff rows the chat doesn't draw: the note request, and copies of messages already shown above. */
 export const HANDOFF_HIDDEN = "handoff_hidden";
+/** The end-of-turn question to a thread that owes its requester a message; private like other notices. */
+export const DELIVERY_CHECK_KIND = "delivery_check";
+
+function parseResult(content: string): unknown {
+  try {
+    return JSON.parse(content);
+  } catch {
+    return null;
+  }
+}
 
 /** What the next thread starts from: Nako's note, then the user's messages she hadn't answered yet. */
 export type Handoff = { note: string; pending: { content: string; promptImages: string | null; sender: MessageSender }[] };
@@ -140,6 +151,8 @@ export type RunTurnOptions = {
    * first round for that reason; \`noteRoutes\` writes the note on another model (the one a switch left).
    */
   handoff?: false | { now?: string; noteRoutes?: ModelRoute[] };
+  /** Before ending, check the turn told the request's chat what it owes (see task-origin.ts). */
+  checkDelivery?: boolean;
   callbacks?: TurnCallbacks;
 };
 
@@ -288,6 +301,11 @@ class TurnRunner {
   /** True while the handoff note is written; it isn't streamed to the chat as a reply. */
   #writingNote = false;
   #handoff: Handoff | undefined;
+  /** Targets this turn posted to without an error. */
+  readonly #posted: Array<{ name: string; args: unknown; result: unknown }> = [];
+  #deliveryChecked = false;
+  /** The reply the turn gave before the delivery check; the check's own exchange stays private. */
+  #replyBeforeCheck: string | undefined;
 
   constructor(opts: RunTurnOptions) {
     this.#opts = opts;
@@ -337,7 +355,8 @@ class TurnRunner {
 
     if (output.calls.length === 0) {
       if (signal?.aborted) return "interrupted";
-      return (await this.#injectSteering()) ? null : "completed";
+      if (await this.#injectSteering()) return null;
+      return (await this.#checkDelivery()) ? null : "completed";
     }
     const outcomes = await this.#runTools(output.calls);
     if (signal?.aborted) return "interrupted";
@@ -652,6 +671,7 @@ class TurnRunner {
         const outcome = await runTool(this.#opts.executor, call, ctx, this.#opts.signal);
         end({ resultChars: outcome.content.length, isError: outcome.isError, ...(outcome.exitCode === undefined ? {} : { exitCode: outcome.exitCode }), ...failureAttrs(outcome.failure) });
         this.#callbacks.onToolEnd?.(call, outcome);
+        if (!outcome.isError) this.#posted.push({ name: call.name, args: call.arguments, result: parseResult(outcome.content) });
         return outcome;
       }),
     );
@@ -686,6 +706,20 @@ class TurnRunner {
     return true;
   }
 
+  /**
+   * A thread working for a request elsewhere (a Slack thread) that ends a turn without posting there
+   * is asked once, in a row the Portal doesn't draw, whether the requester is owed a message now.
+   */
+  async #checkDelivery(): Promise<boolean> {
+    if (!this.#opts.checkDelivery || this.#deliveryChecked || this.#writingNote) return false;
+    const origin = await readTaskOrigin(this.#opts.store, this.#opts.sessionId);
+    if (!origin || this.#posted.some(p => postedTo(p.name, p.args, p.result, origin.replyTo))) return false;
+    this.#deliveryChecked = true;
+    this.#replyBeforeCheck = this.#lastText;
+    await this.#opts.store.appendMessage({ sessionId: this.#opts.sessionId, role: "user", content: deliveryCheck(origin), sender: { type: "agent", id: null }, displayKind: DELIVERY_CHECK_KIND });
+    return true;
+  }
+
   async #injectSteering(): Promise<boolean> {
     const queued = this.#opts.steering?.drain() ?? [];
     for (const message of queued) {
@@ -704,7 +738,7 @@ class TurnRunner {
   }
 
   #finish(status: TurnStatus): TurnResult {
-    const result: TurnResult = { status, text: this.#lastText, rounds: this.#rounds, usage: this.#usage };
+    const result: TurnResult = { status, text: this.#replyBeforeCheck ?? this.#lastText, rounds: this.#rounds, usage: this.#usage };
     annotate({
       status, rounds: this.#rounds, inputTokens: this.#usage.inputTokens, outputTokens: this.#usage.outputTokens,
       cacheReadTokens: this.#usage.cacheReadTokens ?? 0, cacheWriteTokens: this.#usage.cacheWriteTokens ?? 0,

@@ -24,6 +24,7 @@ import type { SendMessageFn, SlackActions } from "../tools/messaging.ts";
 import { COMPACTION_THRESHOLD, compactIfNeeded, estimateTokens, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
 import { MACHINE_SOURCES } from "../providers/claude-cache-warmer.ts";
 import { runAgentTurn } from "./loop.ts";
+import { describeTaskOrigin, readTaskOrigin } from "./task-origin.ts";
 import { slackSenderHint, slackSilenceHint } from "../transports/slack-silence.ts";
 import { discordGuest, discordGuestHint, discordSenderHint } from "../transports/discord.ts";
 import { buildSystemPrompt } from "./prompt.ts";
@@ -818,7 +819,9 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     }
 
     const cwd = request.workdir || request.session.cwd || ctx.config.terminal?.cwd || process.cwd();
-    const systemPrompt = await span("build prompt", () => this.#sessionPrompt(request, ctx));
+    const origin = guest ? null : await readTaskOrigin(this.#runtime.store, request.session.id);
+    // Read every turn rather than frozen in the prompt snapshot, so a later rule from the requester applies.
+    const systemPrompt = [await span("build prompt", () => this.#sessionPrompt(request, ctx)), origin ? describeTaskOrigin(origin) : ""].filter(Boolean).join("\n\n");
     const reasoningEffort = await span("read chat settings", () => this.#resolveEffort(request, ctx, pick.effort));
     const serviceTier = await span("read chat settings", () => this.#sessionTier(ctx, request.session.id, routes[0]!, pick.speed));
     const specs = this.#toolSpecs(request, ctx, ctx.tools.registry.specs(), guest);
@@ -856,6 +859,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         signal: request.signal,
         maxTurns: ctx.config.agent?.max_turns ?? 60,
         handoff,
+        checkDelivery: !guest,
         callbacks: {
           onTextDelta: (delta) => {
             roundText += delta;

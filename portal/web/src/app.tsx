@@ -7,6 +7,7 @@ import { DesktopLink } from "@/components/portal/desktop-link"
 import { Chat } from "@/components/portal/chat"
 import { ChatSearch } from "@/components/portal/chat-search"
 import { DrawerLayout } from "@/components/portal/drawer"
+import { PageHeader } from "@/components/portal/header"
 import { SettingsFrame, SettingsPlaceholder } from "@/components/portal/settings-frame"
 import { Sidebar } from "@/components/portal/sidebar"
 import { UpdatingScreen } from "@/components/portal/updating"
@@ -68,6 +69,12 @@ function screen<P extends object>(load: () => Promise<ComponentType<P>>, fallbac
 
 const Settings = screen(() => import("@/components/portal/settings").then(m => m.Settings),
   ({ page, portal }) => <SettingsFrame page={page} hasEnvironments={Boolean(portal.me?.environments)}><SettingsPlaceholder page={page} /></SettingsFrame>)
+const Docs = screen(() => import("@/components/portal/docs").then(m => m.Docs), () => (
+  <>
+    <PageHeader title="Docs" />
+    <div className="flex flex-1 items-center justify-center p-6 text-muted-foreground text-sm">Loading docs…</div>
+  </>
+))
 
 // Settings is one tap away from every chat; fetch it once things are quiet so it opens at once.
 function useWarmSettings(signedIn: boolean) {
@@ -133,7 +140,15 @@ function AppContent() {
           />
         }
       >
-        <main className="relative flex min-w-0 flex-1 flex-col">{portal.route.view === "settings" ? <Settings page={portal.route.page} portal={portal} /> : <Chat portal={portal} />}</main>
+        <main className="relative flex min-w-0 flex-1 flex-col">
+          {portal.route.view === "settings" ? (
+            <Settings page={portal.route.page} portal={portal} />
+          ) : portal.route.view === "docs" ? (
+            <Docs docId={portal.route.docId} tab={portal.route.tab} />
+          ) : (
+            <Chat portal={portal} />
+          )}
+        </main>
       </DrawerLayout>
       <ChatSearch sessions={portal.sessions} unarchive={portal.unarchive} />
 

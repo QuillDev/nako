@@ -239,7 +239,7 @@ export class GatewayView {
     return { rows: page, before: page.length === limit ? page.at(-1)!.at : null };
   }
 
-  /** The channels and people the stream's pickers offer. */
+  /** The channels and people the stream's pickers offer, and the bot's own ids, so a mention of it reads as Nako. */
   async filters(profile: string) {
     const channels = await this.#db.selectFrom("platform_events").select(["platform", "channel"]).where("profile", "=", profile)
       .where("kind", "in", ["message", "sent"]).groupBy(["platform", "channel"]).execute();
@@ -250,6 +250,7 @@ export class GatewayView {
     return {
       channels: channels.map((c) => ({ platform: c.platform, channel: c.channel, name: names.get(channelNameKey(profile, c.platform, c.channel)) ?? null })),
       people: people.map((p) => ({ platform: p.platform, user: p.user_id!, name: p.user_name ?? null })),
+      bots: await this.#botIds(profile),
     };
   }
 

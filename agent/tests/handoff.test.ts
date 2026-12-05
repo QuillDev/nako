@@ -178,3 +178,59 @@ test("a turn the provider measured near the line hands off on the next message's
   expect((await runtime.store.getSession(first.id))?.end_reason).toBe("handoff");
   expect(wires).toHaveLength(3);
 });
+
+test("stale session ids keep resolving to the live thread across handoffs", async () => {
+  const { PortalLink } = await import("../src/transports/portal-link.ts");
+  const { createGroupTools } = await import("../src/tools/groups.ts");
+  const { readTaskOrigin, writeTaskOrigin } = await import("../src/agent/task-origin.ts");
+  const { runtime, first } = await setup("");
+  await runtime.store.appendMessage({ sessionId: first.id, role: "user", content: "findable_pre_handoff_marker" });
+  await writeTaskOrigin(runtime.store, first.id, { replyTo: "slack:C1:1.0", rules: "keep it short" });
+
+  const mid = await runtime.store.handOff(first.id);
+  const live = await runtime.store.handOff(mid.id);
+  await runtime.store.appendMessage({ sessionId: live.id, role: "assistant", content: "reply on live thread" });
+
+  // Batch lookups map every segment to the same stable chat id and resolve both chat_id and legacy session ids to the live session.
+  expect(await runtime.store.chatsOf([first.id, mid.id, live.id], { source: "portal" })).toEqual(
+    new Map([[first.id, "chat-1"], [mid.id, "chat-1"], [live.id, "chat-1"]]),
+  );
+  expect(await runtime.store.liveSessionsOf(["chat-1", first.id], { source: "portal", preferProfile: "default" })).toEqual(
+    new Map([["chat-1", live.id], [first.id, live.id]]),
+  );
+
+  const link = new PortalLink(runtime, { portalDir: runtime.rootHome });
+  const rpc = link.methods() as Record<string, (...args: unknown[]) => Promise<unknown>>;
+  expect(await rpc.chats_of!([first.id, live.id])).toEqual({ [first.id]: "chat-1", [live.id]: "chat-1" });
+  expect(await rpc.sessions_of!(["chat-1", first.id])).toEqual({ "chat-1": live.id, [first.id]: live.id });
+
+  // Reads, edits, search, posts and model updates given the old session id all follow the handoff to the live session.
+  const status = await rpc.thread_status!(first.id, 4, 0) as { messages: Array<{ text?: string }> };
+  expect(status.messages.some((m) => m.text === "reply on live thread")).toBe(true);
+  await rpc.set_title!(first.id, "renamed via stale id");
+  expect((await runtime.store.getSession(live.id))?.title).toBe("renamed via stale id");
+  const hits = await rpc.search_sessions!("findable_pre_handoff_marker") as Array<{ id: string }>;
+  expect(hits.map((h) => h.id)).toContain(live.id);
+  expect(await link.post(first.id, "posted to stale id")).toBe("chat-1");
+  expect((await runtime.store.getMessages(live.id)).some((m) => m.content === "posted to stale id")).toBe(true);
+  await runtime.facade.setSessionModel("default", first.id, { provider: "anthropic", model: "claude-haiku-4-5" });
+  expect((await runtime.store.getSession(live.id))?.model).toBe("claude-haiku-4-5");
+
+  // Following up through spawn_thread with an old session id updates task_origin on the live session and returns its id.
+  let postedPath = "";
+  const spawn = createGroupTools({
+    portalDir: runtime.rootHome,
+    sessions: runtime.store,
+    call: async (_method, path) => {
+      postedPath = path;
+      return { status: "sent" };
+    },
+  }).find((t) => t.name === "spawn_thread")!;
+  const result = await spawn.execute(
+    { to: first.id, brief: "follow up", reply_to: "slack:C1:1.0", rules: "updated rule" } as never,
+    { sessionId: live.id, profileName: "default", profileHome: runtime.rootHome, cwd: runtime.rootHome } as never,
+  );
+  expect(result).toEqual({ session_id: live.id });
+  expect(postedPath).toBe(`/sessions/${encodeURIComponent(live.id)}/messages`);
+  expect(await readTaskOrigin(runtime.store, live.id)).toEqual({ replyTo: "slack:C1:1.0", rules: "updated rule" });
+});

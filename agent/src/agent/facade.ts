@@ -1083,12 +1083,14 @@ class WiredAgentFacade implements AgentRuntimeFacade {
 
   async sessionModel(profile: string, sessionId: string) {
     const ctx = this.#getContext(profile);
-    const session = await this.#runtime.store.getSession(sessionId);
+    const raw = await this.#runtime.store.getSession(sessionId);
+    const session = raw ? await this.#runtime.store.liveSession(raw) : null;
     if (!session || (session.profile_name ?? "default") !== profile) throw new Error("No chat with that id");
+    const id = session.id;
     const def = this.#defaultModelOf(ctx);
     const provider = session.provider ? canonicalProviderId(session.provider) : def.provider;
     const model = session.model ?? def.model;
-    const savedEffort = await this.#runtime.store.getKv(`session_effort:${sessionId}`);
+    const savedEffort = await this.#runtime.store.getKv(`session_effort:${id}`);
     const defaultEffort = typeof ctx.config.model?.reasoning_effort === "string" ? ctx.config.model.reasoning_effort : "";
     const effort = savedEffort || defaultEffort;
     return {
@@ -1096,9 +1098,9 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       model,
       ...(effort ? { effort } : {}),
       cacheRates6h: await this.#runtime.store.portalCacheRates(profile),
-      presetId: await this.#presetId(profile, sessionId, Boolean(session.model || session.provider)),
+      presetId: await this.#presetId(profile, id, Boolean(session.model || session.provider)),
       overridden: Boolean(session.model || session.provider || savedEffort),
-      speed: await this.#sessionSpeed(ctx, sessionId),
+      speed: await this.#sessionSpeed(ctx, id),
       ...optionsFor(provider, model),
     };
   }
@@ -1111,29 +1113,31 @@ class WiredAgentFacade implements AgentRuntimeFacade {
 
   async setSessionModel(profile: string, sessionId: string, body: unknown): Promise<unknown> {
     const parsed = await this.#presetSelection(profile, body);
-    const session = await this.#runtime.store.getSession(sessionId);
+    const raw = await this.#runtime.store.getSession(sessionId);
+    const session = raw ? await this.#runtime.store.liveSession(raw) : null;
     if (!session || (session.profile_name ?? "default") !== profile) throw new Error("No chat with that id");
+    const id = session.id;
     const ctx = this.#getContext(profile);
     const def = this.#defaultModelOf(ctx);
     const before = this.#chatModel(ctx, session);
     if (parsed.reset) {
-      await this.#runtime.store.setSessionModel(sessionId, null, null);
-      await this.#runtime.store.setKv(`session_effort:${sessionId}`, "");
-      await this.#runtime.store.setKv(`session_speed:${sessionId}`, "");
+      await this.#runtime.store.setSessionModel(id, null, null);
+      await this.#runtime.store.setKv(`session_effort:${id}`, "");
+      await this.#runtime.store.setKv(`session_speed:${id}`, "");
     } else {
       const provider = parsed.provider ? canonicalProviderId(parsed.provider) : (session.provider ?? def.provider);
       const kept = session.model ?? def.model;
       const model = parsed.model ?? (parsed.provider ? await this.#modelOffered(profile, provider, kept) : kept);
       if (!model) throw new Error("Pick a model");
-      await this.#runtime.store.setSessionModel(sessionId, model, provider);
-      if (parsed.speed !== undefined) await this.#runtime.store.setKv(`session_speed:${sessionId}`, parsed.speed);
+      await this.#runtime.store.setSessionModel(id, model, provider);
+      if (parsed.speed !== undefined) await this.#runtime.store.setKv(`session_speed:${id}`, parsed.speed);
       if (parsed.effort !== undefined) {
-        await this.#runtime.store.setKv(`session_effort:${sessionId}`, parsed.effort);
+        await this.#runtime.store.setKv(`session_effort:${id}`, parsed.effort);
       }
     }
-    await this.#runtime.store.setKv(`session_preset:${sessionId}`, parsed.presetId ?? "");
-    await this.#noteSwitch(ctx, sessionId, before);
-    return this.sessionModel(profile, sessionId);
+    await this.#runtime.store.setKv(`session_preset:${id}`, parsed.presetId ?? "");
+    await this.#noteSwitch(ctx, id, before);
+    return this.sessionModel(profile, id);
   }
 
   /**

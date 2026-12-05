@@ -28,7 +28,7 @@ export const CALL_TIMEOUT_MS = 180_000;
 /** aiohttp pings every 20 s and drops a link that misses the pong; Bun closes a socket silent this long. */
 export const IDLE_TIMEOUT_S = 30;
 /** Reads the server answers itself from the session store while no agent is connected. */
-export const OFFLINE_READS = ["thread", "thread_page", "thread_status", "chat_of", "title_of", "search_sessions"] as const;
+export const OFFLINE_READS = ["thread", "thread_page", "thread_status", "chat_of", "chats_of", "title_of", "session_of", "sessions_of", "search_sessions"] as const;
 /** What the agent tells the hub. */
 export const HUB_CALLS = ["turn_started", "turn_finished", "outgoing", "ask", "tool", "message_steered", "sync_turns", "sessions_changed", "secrets_changed", "providers_changed", "mcp_changed"] as const;
 

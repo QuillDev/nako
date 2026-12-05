@@ -17,6 +17,7 @@ import type { Server } from "bun";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Pusher, Vapid } from "./auth/push.ts";
+import { chatRefsForHub, type ChatRefs } from "./chat-refs.ts";
 import type { Frame, Hub as HubApi } from "./hub/api.ts";
 import { Hub, NEEDS_YOU, WORKING } from "./hub/hub.ts";
 import { GatewayLink, type GatewaySocket } from "./hub/link.ts";
@@ -48,9 +49,10 @@ export type FlipOptions = {
 };
 
 /** Python's `Portal.gateway_changed` and `_reset_backend_readers`. */
-function gatewayChanged(hub: Hub, store: Store, inspector: GroupInspector, ops: MachineOps, shown: ShownFiles) {
+function gatewayChanged(hub: Hub, store: Store, inspector: GroupInspector, ops: MachineOps, shown: ShownFiles, chatRefs: ChatRefs) {
   return async (connected: boolean) => {
     shown.clear();
+    chatRefs.clear();
     inspector.reset();
     // The machine panel rereads the agent's version when one dials in (`ops.gateway_changed`).
     void ops.gatewayChanged(connected)?.catch((error) => console.warn("portal: reading the agent version failed:", error));
@@ -65,6 +67,11 @@ function gatewayChanged(hub: Hub, store: Store, inspector: GroupInspector, ops: 
       }
       hub.invalidateModels();
       hub.connected = true;
+      try {
+        await chatRefs.migrate(store);
+      } catch (error) {
+        console.warn("portal: migrating stored chat refs failed:", error);
+      }
       await hub.broadcast({ kind: "hub.connected", hermes: hub.hermesBuild });
       return;
     }
@@ -119,10 +126,21 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
     }
   }
   link.offline = {
-    thread_page: (session, before, since) => offlineRead(String(session), (db, row) => readThreadPage(db, row, before === null ? null : Number(before), since === null ? null : Number(since))),
-    thread_status: (session, last, tools) => offlineRead(String(session), (db, row) => readThreadStatus(db, row, Number(last), Number(tools))),
+    thread_page: (session, before, since) => offlineRead(String(session), async (db, row) => {
+      const live = await db.liveSession(row);
+      const target = live ?? row;
+      const page = await readThreadPage(db, target, before === null ? null : Number(before), since === null ? null : Number(since));
+      return target.id !== row.id ? { ...page, moved_to: target.id } : page;
+    }),
+    thread_status: (session, last, tools) => offlineRead(String(session), async (db, row) => {
+      const live = await db.liveSession(row);
+      return readThreadStatus(db, live ?? row, Number(last), Number(tools));
+    }),
     chat_of: (session) => offline.chatOf(session),
+    chats_of: (sessions) => offline.chatsOf(sessions),
     title_of: (session) => offline.titleOf(session),
+    session_of: (chat) => offline.sessionOf(chat, String(store.meta("profile", "default"))),
+    sessions_of: (chats) => offline.sessionsOf(chats, String(store.meta("profile", "default"))),
     search_sessions: (text) => offline.searchSessions(text),
   };
   const inspector = new GroupInspector(activeHome, { previewHosts: previewHostsFor(config.origin), ownHosts: [origin.hostname], clock: options.clock });
@@ -131,7 +149,8 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   // hub.ts keeps titles as whatever the backend gave (api.ts says string); the routes only read them.
   const api = hub as unknown as HubApi;
-  const groups = groupHandlers({ store, hub: api, inspector, readOnly: false, clock });
+  const chatRefs = chatRefsForHub(api);
+  const groups = groupHandlers({ store, hub: api, inspector, chatRefs, readOnly: false, clock });
   // The files each chat's transcript shows (`Portal.shown`), shared by opening a chat and /api/file.
   const shown = new ShownFiles(clock);
   const sockets = new Sockets(api);
@@ -141,7 +160,7 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
   const panel = restartPanel(store, api, ops);
   // The restart watchdog runs for the server's life (Python's cleanup_ctx).
   panel.lifecycle();
-  link.onChange = gatewayChanged(hub, store, inspector, ops, shown);
+  link.onChange = gatewayChanged(hub, store, inspector, ops, shown, chatRefs);
 
   /** The calls the pass-through routes make, now over the link instead of the tap. */
   const agent = {
@@ -153,12 +172,12 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
 
   /** The public routes that need hub state. */
   const routes: Record<string, Handler> = {
-    ...sessionsRoutes(store, origin, hub, shown, { inspector }),
+    ...sessionsRoutes(store, origin, hub, shown, { inspector, chatRefs }),
     ...fileRoutes(store, origin, hub, shown),
     ...changesRoutes(store, origin, api),
     // Signing out and removing a passkey close the sockets of the logins they end; /ws fills the list.
     ...loginRoutes(store, origin, sockets),
-    ...ownerRoutes(store, origin, { hub: api, backends: link, panel, shown, inspector, environments: options.environments ?? null, machineLoad: load.available ? load : null }),
+    ...ownerRoutes(store, origin, { hub: api, backends: link, panel, shown, chatRefs, inspector, environments: options.environments ?? null, machineLoad: load.available ? load : null }),
     ...socketRoutes(store, origin, api, sockets),
     ...sessionWriteRoutes(store, origin, api),
     ...messageRoutes(store, origin, api),
@@ -171,7 +190,7 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
     const token = readFileSync(join(config.data, "local-token"), "utf8").trim();
     let server: Server<GatewaySocket> | undefined;
     const gateway: Handler = (request) => link.handle(request, server!) as Response;
-    const app = localApp(token, { store, hub: api, groups, gateway });
+    const app = localApp(token, { store, hub: api, groups, chatRefs, gateway });
     server = Bun.serve<GatewaySocket>({ hostname: "127.0.0.1", port, fetch: async (request) => keepClose(request, await app(request)), websocket: link.websocket });
     return server;
   }

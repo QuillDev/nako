@@ -609,7 +609,9 @@ export function inferPrOwners(prs: unknown[], stateDb: string | null): Dict {
     const latestByChat = new PyDict<unknown[]>();
     const sessionById = new PyDict<unknown[]>();
     try {
-      for (const srow of rows(con, "SELECT id, chat_id, title, archived, COALESCE(last_activity_at, started_at, 0) AS ts FROM sessions ORDER BY ts DESC")) {
+      const cols = new Set(rows(con, "PRAGMA table_info(sessions)").map(r => String(r.name ?? "")));
+      const order = cols.has("ended_at") ? "ORDER BY (ended_at IS NOT NULL), ts DESC" : "ORDER BY ts DESC";
+      for (const srow of rows(con, `SELECT id, chat_id, title, archived, COALESCE(last_activity_at, started_at, 0) AS ts FROM sessions ${order}`)) {
         const sid = srow.id;
         const info = [sid, or(srow.title, ""), truthy(srow.archived)];
         sessionById.set(sid, [...info, toFloat(or(srow.ts, 0))]);
@@ -728,9 +730,11 @@ export function sessionMeta(stateDb: string | null): Dict {
   let con: Database | null = null;
   try {
     con = connectRo(stateDb);
+    const cols = new Set(rows(con, "PRAGMA table_info(sessions)").map(r => String(r.name ?? "")));
+    const order = cols.has("ended_at") ? "ORDER BY (ended_at IS NOT NULL), COALESCE(last_activity_at, started_at) DESC" : "ORDER BY COALESCE(last_activity_at, started_at) DESC";
     const found = rows(
       con,
-      "SELECT id, title, archived, chat_id FROM sessions WHERE source = 'portal' ORDER BY COALESCE(last_activity_at, started_at) DESC LIMIT 4000",
+      `SELECT id, title, archived, chat_id FROM sessions WHERE source = 'portal' ${order} LIMIT 4000`,
     );
     const out = new PyDict<unknown[]>();
     for (const r of found) out.set(r.id, [or(r.title, ""), truthy(r.archived), or(r.chat_id, "")]);

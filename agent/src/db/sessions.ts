@@ -234,6 +234,100 @@ export class SessionStore {
     return row ? SessionRowSchema.parse(row) : null;
   }
 
+  /** Follows a handed-off session to the live session continuing its chat. Zero extra queries when already live. */
+  async liveSession(idOrRow: string | SessionRow): Promise<SessionRow | null> {
+    const row = typeof idOrRow === "string" ? await this.getSession(idOrRow) : idOrRow;
+    if (!row || row.ended_at === null) return row;
+    if (row.end_reason !== "handoff" || !row.chat_id) return row;
+    const live = await this.#appDb.db
+      .selectFrom("sessions")
+      .selectAll()
+      .where("source", "=", row.source)
+      .where("chat_id", "=", row.chat_id)
+      .where("ended_at", "is", null)
+      .where(sql<string>`coalesce(profile_name, 'default')`, "=", row.profile_name ?? "default")
+      .orderBy("started_at", "desc")
+      .executeTakeFirst();
+    return live ? SessionRowSchema.parse(live) : row;
+  }
+
+  /** Batch session id -> stable chat_id lookup. */
+  async chatsOf(sessionIds: readonly string[], options?: { source?: string; profileName?: string }): Promise<Map<string, string>> {
+    const unique = [...new Set(sessionIds.filter(Boolean))];
+    const out = new Map<string, string>();
+    for (let i = 0; i < unique.length; i += 500) {
+      let q = this.#appDb.db
+        .selectFrom("sessions")
+        .select(["id", "chat_id"])
+        .where("id", "in", unique.slice(i, i + 500))
+        .where("chat_id", "is not", null);
+      if (options?.source) q = q.where("source", "=", options.source);
+      if (options?.profileName) q = q.where(sql<string>`coalesce(profile_name, 'default')`, "=", options.profileName);
+      for (const row of await q.execute()) {
+        if (row.chat_id) out.set(row.id, row.chat_id);
+      }
+    }
+    return out;
+  }
+
+  /** Batch chat_id (or legacy session_id) -> current live session_id lookup. */
+  async liveSessionsOf(
+    refs: readonly string[],
+    options?: { source?: string; profileName?: string; preferProfile?: string },
+  ): Promise<Map<string, string>> {
+    const unique = [...new Set(refs.filter(Boolean))];
+    const out = new Map<string, string>();
+    if (unique.length === 0) return out;
+    const byChat = async (chatIds: string[], profileName?: string) => {
+      const found = new Map<string, string>();
+      for (let i = 0; i < chatIds.length; i += 500) {
+        let q = this.#appDb.db
+          .selectFrom("sessions")
+          .select(["id", "chat_id"])
+          .where("chat_id", "in", chatIds.slice(i, i + 500))
+          .where("ended_at", "is", null);
+        if (options?.source) q = q.where("source", "=", options.source);
+        if (profileName) q = q.where(sql<string>`coalesce(profile_name, 'default')`, "=", profileName);
+        else if (options?.preferProfile) {
+          q = q.orderBy(sql`case when coalesce(profile_name, 'default') = ${options.preferProfile} then 0 else 1 end`, "asc");
+        }
+        for (const row of await q.orderBy("started_at", "desc").execute()) {
+          if (row.chat_id && !found.has(row.chat_id)) found.set(row.chat_id, row.id);
+        }
+      }
+      return found;
+    };
+    for (const [chat, id] of await byChat(unique, options?.profileName)) out.set(chat, id);
+    const missing = unique.filter((ref) => !out.has(ref));
+    if (missing.length === 0) return out;
+    const byProfile = new Map<string, Array<{ sid: string; chat: string }>>();
+    for (let i = 0; i < missing.length; i += 500) {
+      let q = this.#appDb.db
+        .selectFrom("sessions")
+        .select(["id", "chat_id", "ended_at", "end_reason", "profile_name"])
+        .where("id", "in", missing.slice(i, i + 500));
+      if (options?.source) q = q.where("source", "=", options.source);
+      if (options?.profileName) q = q.where(sql<string>`coalesce(profile_name, 'default')`, "=", options.profileName);
+      for (const row of await q.execute()) {
+        if (row.ended_at === null) out.set(row.id, row.id);
+        else if (row.end_reason === "handoff" && row.chat_id) {
+          const prof = row.profile_name ?? "default";
+          const list = byProfile.get(prof) ?? [];
+          list.push({ sid: row.id, chat: row.chat_id });
+          byProfile.set(prof, list);
+        }
+      }
+    }
+    for (const [prof, entries] of byProfile) {
+      const liveForLegacy = await byChat([...new Set(entries.map((e) => e.chat))], prof);
+      for (const { sid, chat } of entries) {
+        const live = liveForLegacy.get(chat);
+        if (live) out.set(sid, live);
+      }
+    }
+    return out;
+  }
+
   async listSessions(options?: {
     source?: string;
     archived?: boolean;

@@ -420,6 +420,59 @@ export class GroupInspector {
     return truthy(gitBranch) ? gitBranch : scan.branches.length ? scan.branches.at(-1)! : null;
   }
 
+  private sessionColumns(db: Database): Set<string> {
+    return new Set(rows(db, "PRAGMA table_info(sessions)").map((r) => String(r[1] ?? "")));
+  }
+
+  /** Ordered handoff lineage `[oldest, ..., sid]`; returns `[sid]` with zero queries when never handed off. */
+  private handoffChain(db: Database, sid: unknown, parentHint: unknown, cols: Set<string>): unknown[] {
+    if (!cols.has("parent_session_id") || !cols.has("end_reason") || parentHint === null) return [sid];
+    const chain: unknown[] = [sid];
+    const seen = new Set<string>([hkey(sid)]);
+    let parent: unknown = parentHint;
+    if (parent === undefined) {
+      const first = rows(db, "SELECT parent_session_id FROM sessions WHERE id = ?", [sid]);
+      parent = first.length ? first[0]![0] : null;
+    }
+    for (let hops = 0; truthy(parent) && hops < 100; hops++) {
+      const key = hkey(parent);
+      if (seen.has(key)) break;
+      const found = rows(db, "SELECT parent_session_id, end_reason FROM sessions WHERE id = ?", [parent]);
+      if (!found.length || found[0]![1] !== "handoff") break;
+      seen.add(key);
+      chain.push(parent);
+      parent = found[0]![0];
+    }
+    return chain.reverse();
+  }
+
+  private scanChain(db: Database, sid: unknown, parentHint: unknown, cols: Set<string>): Scan {
+    const chain = this.handoffChain(db, sid, parentHint, cols);
+    if (chain.length === 1) return this.scanMessages(db, sid);
+    const merged = new Scan();
+    for (const part of chain) {
+      const scan = this.scanMessages(db, part);
+      if (!merged.parent && scan.parent) merged.parent = scan.parent;
+      for (const [k, pr] of scan.prs) merged.prs.set(k, pr);
+      for (const [label, link] of scan.previews) {
+        merged.previews.delete(label);
+        merged.previews.set(label, link);
+      }
+      for (const path of scan.paths) {
+        const at = merged.paths.indexOf(path);
+        if (at >= 0) merged.paths.splice(at, 1);
+        merged.paths.push(path);
+      }
+      merged.branches.push(...scan.branches);
+    }
+    merged.paths = merged.paths.slice(-KEEP_PATHS);
+    merged.branches = merged.branches.slice(-KEEP_BRANCHES);
+    if (merged.previews.size > KEEP_PREVIEWS) {
+      for (const label of [...merged.previews.keys()].slice(0, -KEEP_PREVIEWS)) merged.previews.delete(label);
+    }
+    return merged;
+  }
+
   /** All known PRs for a session already authorized by the transcript route, not the dock's top four. */
   sessionPullLinks(session: string) {
     const statePath = this.state;
@@ -428,7 +481,8 @@ export class GroupInspector {
     this.lastState = statePath;
     const db = connectRo(statePath);
     try {
-      return [...this.scanMessages(db, session).prs.values()].map(({ key, url }) => ({ key, url }));
+      const cols = this.sessionColumns(db);
+      return [...this.scanChain(db, session, undefined, cols).prs.values()].map(({ key, url }) => ({ key, url }));
     } finally {
       db.close();
     }
@@ -455,10 +509,13 @@ export class GroupInspector {
   }
 
   private inspect(db: Database, chats: unknown[], now: number, hubStatus: unknown, requests: Set<string>, threadMeta: unknown, statusOnly: boolean) {
+    const cols = this.sessionColumns(db);
+    const liveOnly = cols.has("ended_at") ? " AND ended_at IS NULL" : "";
+    const parentCol = cols.has("parent_session_id") ? ", parent_session_id" : ", NULL";
     const sessions = rows(db, "SELECT id, chat_id, title, archived, auto_archived, pinned, message_count, " +
-      "COALESCE(last_activity_at, started_at), last_activity_description, started_at, git_branch, cwd " +
-      `FROM sessions WHERE chat_id IN (${chats.map(() => "?").join(",")}) AND source = 'portal' ` +
-      "AND COALESCE(hidden, 0) = 0 ORDER BY COALESCE(last_activity_at, started_at) DESC", chats);
+      `COALESCE(last_activity_at, started_at), last_activity_description, started_at, git_branch, cwd${parentCol} ` +
+      `FROM sessions WHERE chat_id IN (${chats.map(() => "?").join(",")}) AND source = 'portal'` +
+      `${liveOnly} AND COALESCE(hidden, 0) = 0 ORDER BY COALESCE(last_activity_at, started_at) DESC`, chats);
     const leases = new PyMap<unknown>();
     const admissions = new PyMap<Set<unknown>>();
     optional(() => {
@@ -473,9 +530,9 @@ export class GroupInspector {
       (error) => error.before.forEach(admit));
 
     const out = new Map<unknown, Thread>();
-    for (const [sid, chatId, title, archivedRaw, autoArchived, pinnedRaw, count, active, activityDesc, started, gitBranch, cwd] of sessions) {
+    for (const [sid, chatId, title, archivedRaw, autoArchived, pinnedRaw, count, active, activityDesc, started, gitBranch, cwd, parentSessionId] of sessions) {
       const archived = truthy(archivedRaw) || truthy(autoArchived);
-      const scan = statusOnly ? null : this.scanMessages(db, sid);
+      const scan = statusOnly ? null : this.scanChain(db, sid, parentSessionId, cols);
       const tail = rows(db, `SELECT role, substr(content, 1, ${TAIL_CHARS}), tool_calls, tool_call_id, timestamp FROM messages ` +
         `WHERE session_id = ? AND active = 1 AND COALESCE(observed, 0) = 0 ORDER BY id DESC LIMIT ${TAIL_ROWS}`, [sid]) as Tail[];
       const statusSet = admissions.get(sid) ?? new Set();

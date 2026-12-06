@@ -48,7 +48,6 @@
       },
       {
         "files": [
-          "src/components/portal/gateway-restart.tsx",
           "src/components/portal/process-log.tsx",
           "src/hooks/use-portal.ts"
         ],
@@ -98,8 +97,6 @@
       },
       {
         "files": [
-          "src/components/portal/gateway-restart.tsx",
-          "src/components/portal/settings-frame.tsx",
           "src/components/portal/transcript.tsx",
           "src/components/portal/usage-settings.tsx"
         ],

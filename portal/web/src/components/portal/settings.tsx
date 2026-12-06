@@ -5,7 +5,6 @@ import { Input } from "@/components/ui/input"
 import { Skullet } from "@/components/ui/skeleton"
 import { SearchableDropdown } from "@/components/ui/searchable-dropdown"
 import { Switch } from "@/components/ui/switch"
-import { GatewayRestart } from "./gateway-restart"
 import { type Portal } from "@/hooks/use-portal"
 import { api, ApiError } from "@/lib/api"
 import { cancelled, register } from "@/lib/passkeys"
@@ -246,13 +245,12 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
       </>
     ),
     errors: <AgentErrors />,
-    "gateway-log": <GatewayLog />,
+    logs: <GatewayLog />,
     performance: <PerformanceSettings session={portal.route.view === "settings" ? portal.route.fromChat : undefined} />,
     usage: usage !== "unsupported" && usage !== "failed" && <UsageSettings state={usage} providers={providers || null} session={portal.route.view === "settings" ? portal.route.fromChat : undefined} onUpdate={setUsage} onError={setError} />,
     providers: <ProvidersSettings onError={setError} />,
     secrets: <SecretsSettings onError={setError} />,
     mcp: <McpSettings onError={setError} />,
-    gateway: <GatewayRestart />,
     environments: <EnvironmentsSettings />,
     account: (
       <>

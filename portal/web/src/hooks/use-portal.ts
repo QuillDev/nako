@@ -41,7 +41,7 @@ function parseRoute(hash: string): Route {
   if (chat) return { view: "chat", session: chat[1] }
   if (hash === "#/new") return { view: "new" }
   const settings = hash.match(/^#\/settings(?:\/([\w-]+))?$/)
-  if (settings) return { view: "settings", page: settings[1] ?? null }
+  if (settings) return { view: "settings", page: settings[1] === "gateway-log" ? "logs" : (settings[1] ?? null) }
   // Environments had its own page before it moved into Settings.
   if (hash === "#/environments") return { view: "settings", page: "environments" }
   const docs = hash.match(/^#\/docs(?:\/([^?]+))?(?:\?(.*))?$/)

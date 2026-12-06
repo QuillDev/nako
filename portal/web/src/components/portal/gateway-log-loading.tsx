@@ -15,7 +15,7 @@ export function GatewayRowSkeletons({ count = 6 }: { count?: number }) {
 }
 
 export function GatewayLogLoading() {
-  return <div aria-label="Loading gateway log" aria-busy="true" className="flex flex-col gap-3 text-sm">
+  return <div aria-label="Loading logs" aria-busy="true" className="flex flex-col gap-3 text-sm">
     <div className="flex h-9 items-center gap-2 rounded-[10px] border border-input px-3 text-muted-foreground"><SearchIcon className="size-4" />Search messages</div>
     <div aria-hidden="true" className="flex flex-wrap gap-2" inert>
       <div className="flex h-8 w-56 items-center justify-between rounded-full border border-input px-3 text-muted-foreground">All platforms<ChevronDownIcon className="size-3.5" /></div>

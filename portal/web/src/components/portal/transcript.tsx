@@ -1,4 +1,4 @@
-import { AlertCircleIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, ClockIcon, CopyIcon, CornerDownLeftIcon, FileIcon, ForwardIcon, ImageOffIcon, LoaderCircleIcon, LoaderIcon, PauseIcon, ThumbsDownIcon, ThumbsUpIcon, Volume2Icon, XIcon } from "lucide-react"
+import { AlertCircleIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, ClockIcon, CopyIcon, CornerDownLeftIcon, FileIcon, ForwardIcon, HammerIcon, ImageOffIcon, LoaderCircleIcon, LoaderIcon, PauseIcon, ThumbsDownIcon, ThumbsUpIcon, Volume2Icon, XIcon } from "lucide-react"
 import { createContext, memo, type MouseEvent, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react"
 import { useStickToBottomContext } from "use-stick-to-bottom"
 import { ChainOfThought, ChainOfThoughtContent, ChainOfThoughtHeader, ChainOfThoughtStep } from "@/components/ai-elements/chain-of-thought"
@@ -154,7 +154,7 @@ const Steps = memo(function Steps({ steps }: { steps: Step[] }) {
   const label = `${steps.length} tool ${steps.length === 1 ? "call" : "calls"}`
   return (
     <ChainOfThought className="-my-2" defaultOpen={false}>
-      <ChainOfThoughtHeader className="w-fit" onClick={stopScroll}>{label}</ChainOfThoughtHeader>
+      <ChainOfThoughtHeader className="w-fit" icon={HammerIcon} onClick={stopScroll}>{label}</ChainOfThoughtHeader>
       <ChainOfThoughtContent>
         {steps.map(s => (
           <ChainOfThoughtStep

@@ -34,8 +34,29 @@ export type DocSheetTab = {
   gid: string;
 };
 
+export type DocSlide = {
+  index: number;
+  title: string;
+  asset: string;
+  notes: string;
+};
+
+export type DocAssetRef = {
+  path: string;
+  content_type: string;
+  filename: string;
+};
+
 export type DocReadResult =
   | { kind: "markdown"; doc: DocSummary; markdown: string }
+  | {
+      kind: "slides";
+      doc: DocSummary;
+      revision_key: string;
+      pdf_available: boolean;
+      slides: DocSlide[];
+      markdown: string;
+    }
   | {
       kind: "sheet";
       doc: DocSummary;
@@ -112,6 +133,86 @@ type SearchHitRow = {
 
 const MAX_SHEET_ROWS = 5000;
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
+const SAFE_SLIDE_PNG = /^[A-Za-z0-9._-]+\.png$/;
+const SAFE_SLIDE_PDF = /^[A-Za-z0-9._-]+\.pdf$/;
+const SAFE_ASSET_NAME = /^[A-Za-z0-9._-]+$/;
+
+type SlideManifestRaw = {
+  doc_id?: unknown;
+  revision_key?: unknown;
+  pdf_file?: unknown;
+  slides?: unknown;
+};
+
+type ValidSlidePreview = {
+  dir: string;
+  revision_key: string;
+  pdf_file: string;
+  pdf_available: boolean;
+  slides: DocSlide[];
+};
+
+function sanitizeRefKey(docId: string): string {
+  return docId.replace(/[^A-Za-z0-9._-]+/g, "_");
+}
+
+function sanitizeDownloadBase(name: string): string {
+  const safeChars = Array.from(name, (ch) => {
+    const code = ch.codePointAt(0) ?? 0;
+    return code < 32 || "/\\:*?\"<>|".includes(ch) ? "_" : ch;
+  }).join("");
+  const cleaned = safeChars.replace(/\s+/g, " ").trim();
+  return cleaned.slice(0, 120) || "deck";
+}
+
+function parseManifestSlide(item: unknown, dir: string, fallbackIndex: number): DocSlide | null {
+  if (!item || typeof item !== "object") return null;
+  const rec = item as Record<string, unknown>;
+  const asset = typeof rec.asset === "string" ? rec.asset : "";
+  if (!SAFE_SLIDE_PNG.test(asset)) return null;
+  const assetPath = safeInside(dir, asset);
+  if (!assetPath || !existsSync(assetPath)) return null;
+  const idx = typeof rec.index === "number" && Number.isInteger(rec.index) && rec.index > 0 ? rec.index : fallbackIndex;
+  return {
+    index: idx,
+    title: typeof rec.title === "string" ? rec.title : "",
+    asset,
+    notes: typeof rec.notes === "string" ? rec.notes : "",
+  };
+}
+
+function readSlidesPreview(storeRoot: string, docId: string): ValidSlidePreview | null {
+  const dir = safeInside(join(storeRoot, "previews"), sanitizeRefKey(docId));
+  if (!dir) return null;
+  const manifestPath = join(dir, "manifest.json");
+  if (!existsSync(manifestPath)) return null;
+  let raw = "";
+  try {
+    raw = readFileSync(manifestPath, "utf8");
+  } catch {
+    return null;
+  }
+  const parsed = safeJsonParse<SlideManifestRaw>(raw);
+  if (!parsed || parsed.doc_id !== docId || !Array.isArray(parsed.slides) || parsed.slides.length === 0) {
+    return null;
+  }
+  const slides: DocSlide[] = [];
+  for (const item of parsed.slides) {
+    const slide = parseManifestSlide(item, dir, slides.length + 1);
+    if (!slide) return null;
+    slides.push(slide);
+  }
+  const rawPdf = typeof parsed.pdf_file === "string" ? parsed.pdf_file : "";
+  const pdfPath = rawPdf && SAFE_SLIDE_PDF.test(rawPdf) ? safeInside(dir, rawPdf) : null;
+  const pdfAvailable = Boolean(pdfPath && existsSync(pdfPath));
+  return {
+    dir,
+    revision_key: typeof parsed.revision_key === "string" ? parsed.revision_key : "",
+    pdf_file: pdfAvailable ? rawPdf : "",
+    pdf_available: pdfAvailable,
+    slides,
+  };
+}
 
 export function resolveDocStoreRoot(profileHome: string, env?: Record<string, string | undefined>): string {
   const source = env ?? process.env;
@@ -375,6 +476,19 @@ export function readCachedDocContent(
       return readSheetFromDir(doc, dir, tab);
     }
     const mdPath = join(dir, "content.md");
+    if (doc.doc_type === "slides") {
+      const preview = readSlidesPreview(storeRoot, doc.doc_id);
+      if (preview) {
+        return {
+          kind: "slides",
+          doc,
+          revision_key: preview.revision_key,
+          pdf_available: preview.pdf_available,
+          slides: preview.slides,
+          markdown: existsSync(mdPath) ? readBoundedText(mdPath) : "",
+        };
+      }
+    }
     if (existsSync(mdPath)) {
       return { kind: "markdown", doc, markdown: readBoundedText(mdPath) };
     }
@@ -397,6 +511,53 @@ export function readCachedDocContent(
       return { kind: "sheet", doc, tabs: [{ title: doc.name, gid: "0" }], active_tab: doc.name, rows, formulas: {}, truncated };
     }
     return { kind: "unsupported", doc };
+  } finally {
+    db.close();
+  }
+}
+
+export function resolveCachedDocAsset(
+  profileHome: string,
+  docId: string,
+  assetName: string,
+  env?: Record<string, string | undefined>,
+): DocAssetRef {
+  if (!assetName || assetName === "." || assetName === ".." || !SAFE_ASSET_NAME.test(assetName)) {
+    throw new DocNotFoundError("No cached document asset with that name");
+  }
+  const storeRoot = resolveDocStoreRoot(profileHome, env);
+  const db = openIndex(storeRoot);
+  if (!db) throw new DocNotFoundError("Local document cache is not initialized");
+  try {
+    const row = db
+      .query<{ doc_id: string; name: string; doc_type: string }, [string]>(
+        `SELECT doc_id, name, doc_type FROM docs WHERE doc_id = ? AND trashed = 0`,
+      )
+      .get(docId);
+    if (!row || row.doc_type !== "slides") {
+      throw new DocNotFoundError("No cached document asset with that id");
+    }
+    const preview = readSlidesPreview(storeRoot, row.doc_id);
+    if (!preview) throw new DocNotFoundError("No preview assets cached for that document");
+
+    if (preview.pdf_available && assetName === preview.pdf_file) {
+      const fullPath = safeInside(preview.dir, preview.pdf_file);
+      if (!fullPath || !existsSync(fullPath)) throw new DocNotFoundError("Cached PDF asset is missing");
+      return {
+        path: fullPath,
+        content_type: "application/pdf",
+        filename: `${sanitizeDownloadBase(row.name)}.pdf`,
+      };
+    }
+    const slide = preview.slides.find((s) => s.asset === assetName);
+    if (!slide) throw new DocNotFoundError("No cached slide asset with that name");
+    const fullPath = safeInside(preview.dir, slide.asset);
+    if (!fullPath || !existsSync(fullPath)) throw new DocNotFoundError("Cached slide asset is missing");
+    return {
+      path: fullPath,
+      content_type: "image/png",
+      filename: slide.asset,
+    };
   } finally {
     db.close();
   }

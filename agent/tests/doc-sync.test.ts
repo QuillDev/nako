@@ -176,6 +176,10 @@ class FakeGoogleBackend implements GoogleBackend {
   docs = new Map<string, Record<string, unknown>>();
   sheets = new Map<string, { title: string; tabs: FakeSheetTab[] }>();
   blobs = new Map<string, Uint8Array>();
+  slidePdfs = new Map<string, Uint8Array>();
+  pdfExportCalls = 0;
+  pptxExportCalls = 0;
+  lastPdfExportUrl: string | undefined;
   changes: DriveChange[] = [];
   exportOverride: ((fileId: string) => Promise<string>) | null = null;
 
@@ -262,18 +266,24 @@ class FakeGoogleBackend implements GoogleBackend {
     this.blobs.set(id, bytes);
   }
 
-  addSlides(id: string, name: string, pptxBytes: Uint8Array, opts: { parents: string[] }): void {
+  addSlides(
+    id: string,
+    name: string,
+    pptxBytes: Uint8Array,
+    opts: { parents: string[]; version?: string; modified?: string; pdfBytes?: Uint8Array },
+  ): void {
     this.files.set(id, {
       id,
       name,
       mimeType: SLIDES_MIME,
       parents: [...opts.parents],
-      modifiedTime: "2026-12-05T10:00:00Z",
-      version: "1",
+      modifiedTime: opts.modified ?? "2026-12-05T10:00:00Z",
+      version: opts.version ?? "1",
       webViewLink: `https://docs.google.com/presentation/d/${id}/edit`,
       trashed: false,
     });
     this.blobs.set(id, pptxBytes);
+    if (opts.pdfBytes) this.slidePdfs.set(id, opts.pdfBytes);
   }
 
   moveFile(id: string, newParents: string[]): void {
@@ -328,7 +338,17 @@ class FakeGoogleBackend implements GoogleBackend {
 
   async exportPresentationPptx(fileId: string): Promise<Uint8Array> {
     this.apiCalls += 1;
+    this.pptxExportCalls += 1;
     return this.blobs.get(fileId)!;
+  }
+
+  async exportPresentationPdf(fileId: string, exportUrl?: string): Promise<Uint8Array> {
+    this.apiCalls += 1;
+    this.pdfExportCalls += 1;
+    this.lastPdfExportUrl = exportUrl;
+    const pdf = this.slidePdfs.get(fileId);
+    if (!pdf) throw new Error(`No PDF fixture for ${fileId}`);
+    return pdf;
   }
 
   async getSpreadsheetMeta(sheetId: string): Promise<SpreadsheetMeta> {
@@ -888,5 +908,88 @@ describe("native doc sync: health and service", () => {
     expect(recovered?.alert?.kind).toBe("recovered");
     expect(delivered).toEqual([{ message: "doc sync recovered and is healthy again.", target: "slack:D123" }]);
     expect(listCachedDocs(home, {}).healthy).toBe(true);
+  });
+
+  test("caches slide PDF + PNG previews outside git, skips PDF re-export on unchanged revision, and cleans up on shrink/trash", async () => {
+    const gs = Bun.which("gs");
+    if (!gs) return;
+
+    const home = makeTempHome();
+    const store = DocStore.forProfile(home, {});
+    store.ensureInitialized();
+    const makePdf = (labels: string[]): Uint8Array => {
+      const dir = mkdtempSync(join(tmpdir(), "nako-test-slide-pdf-"));
+      try {
+        const psPath = join(dir, "in.ps");
+        const pdfPath = join(dir, "out.pdf");
+        const ps = ["%!PS-Adobe-3.0", "/Helvetica findfont 24 scalefont setfont", ...labels.map((l) => `72 500 moveto (${l}) show showpage`)].join("\n");
+        writeFileSync(psPath, `${ps}\n`, "utf8");
+        const proc = Bun.spawnSync([gs, "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=pdfwrite", `-sOutputFile=${pdfPath}`, psPath]);
+        if (proc.exitCode !== 0) throw new Error("Failed to build test PDF");
+        return new Uint8Array(readFileSync(pdfPath));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+
+    const backend = new FakeGoogleBackend();
+    backend.addFolder(DEFAULT_WORK_FOLDER_ID, "Finance x Nako");
+    const pptx = makeSamplePptx();
+    backend.addSlides("deck_vis", "Board Deck", pptx, {
+      parents: [DEFAULT_WORK_FOLDER_ID],
+      version: "1",
+      modified: "2026-12-05T10:00:00Z",
+      pdfBytes: makePdf(["Slide 1 Summary", "Slide 2 Forecast"]),
+    });
+    const deckMeta = backend.files.get("deck_vis")!;
+    deckMeta.exportLinks = {
+      "application/pdf": "https://docs.google.com/feeds/download/presentations/Export?id=deck_vis&exportFormat=pdf",
+    };
+
+    await pullDriveFile(store, backend, "work", "deck_vis", { track: true });
+    expect(backend.pdfExportCalls).toBe(1);
+    expect(backend.pptxExportCalls).toBe(0);
+    expect(backend.lastPdfExportUrl).toBe(
+      "https://docs.google.com/feeds/download/presentations/Export?id=deck_vis&exportFormat=pdf",
+    );
+
+    const docId = "gdrive:work:deck_vis";
+    const pdir = store.previewDirFor(docId);
+    expect(existsSync(join(pdir, "deck.pdf"))).toBe(true);
+    expect(existsSync(join(pdir, "slide-001.png"))).toBe(true);
+    expect(existsSync(join(pdir, "slide-002.png"))).toBe(true);
+    const view = readCachedDocContent(home, docId, null, {});
+    expect(view.kind).toBe("slides");
+    if (view.kind === "slides") {
+      expect(view.pdf_available).toBe(true);
+      expect(view.slides.length).toBe(2);
+      expect(view.slides[0]?.title).toBe("Slide 1 Summary");
+      expect(view.slides[1]?.title).toBe("Slide 2 Forecast");
+      expect(view.markdown).toContain("## Slide 2: Slide 2 Forecast");
+    }
+    const hits = searchCachedDocs(home, "Forecast", 10, {}).results;
+    expect(hits.some((h) => h.doc_id === docId)).toBe(true);
+
+    // Re-pulling the exact same revision must reuse cached PDF and make zero export calls.
+    await pullDriveFile(store, backend, "work", "deck_vis", { track: true });
+    expect(backend.pdfExportCalls).toBe(1);
+    expect(backend.pptxExportCalls).toBe(0);
+
+    // Updating to a 1-slide deck re-exports once and removes stale slide-002.png.
+    backend.addSlides("deck_vis", "Board Deck", pptx, {
+      parents: [DEFAULT_WORK_FOLDER_ID],
+      version: "2",
+      modified: "2026-12-05T11:00:00Z",
+      pdfBytes: makePdf(["Slide 1 Only"]),
+    });
+    await pullDriveFile(store, backend, "work", "deck_vis", { track: true });
+    expect(backend.pdfExportCalls).toBe(2);
+    expect(backend.pptxExportCalls).toBe(0);
+    expect(existsSync(join(pdir, "slide-001.png"))).toBe(true);
+    expect(existsSync(join(pdir, "slide-002.png"))).toBe(false);
+
+    // Trashing removes preview assets.
+    store.markTrashed(docId);
+    expect(existsSync(pdir)).toBe(false);
   });
 });

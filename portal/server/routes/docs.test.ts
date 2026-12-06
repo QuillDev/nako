@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentCall } from "../agent-link.ts";
@@ -43,6 +43,7 @@ test("docs routes require sign-in", async () => {
     expect((await req("/api/docs", false)).status).toBe(401);
     expect((await req("/api/docs/search?q=refurb", false)).status).toBe(401);
     expect((await req("/api/docs/item?id=doc1", false)).status).toBe(401);
+    expect((await req("/api/docs/asset?id=doc1&name=slide-001.png", false)).status).toBe(401);
     expect(calls).toEqual([]);
   } finally {
     cleanup();
@@ -104,5 +105,44 @@ test("docs routes forward valid requests, validate inputs, and map not-found err
     ]);
   } finally {
     cleanup();
+  }
+});
+
+test("docs asset route validates inputs, serves inline slide images and downloadable PDFs, and maps missing to 404", async () => {
+  const assetRoot = mkdtempSync(join(tmpdir(), "nako-docs-asset-"));
+  const pngPath = join(assetRoot, "slide-001.png");
+  const pdfPath = join(assetRoot, "deck.pdf");
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]);
+  writeFileSync(pngPath, pngBytes);
+  writeFileSync(pdfPath, "%PDF-1.4\n");
+
+  const { req, cleanup } = setup(async (method, ...args) => {
+    if (method !== "docs_asset") throw new Error(`unexpected call ${method}`);
+    if (args[0] === "missing") throw new PyValueError("No cached document asset with that id");
+    if (args[1] === "slide-001.png") return { path: pngPath, content_type: "image/png", filename: "slide-001.png" };
+    if (args[1] === "deck.pdf") return { path: pdfPath, content_type: "application/pdf", filename: "Board Deck.pdf" };
+    throw new PyValueError("No cached slide asset with that name");
+  });
+  try {
+    expect((await req("/api/docs/asset?id=deck1")).status).toBe(400);
+    expect((await req("/api/docs/asset?id=deck1&name=..")).status).toBe(400);
+    expect((await req("/api/docs/asset?id=deck1&name=a%2Fb.png")).status).toBe(400);
+
+    const pngRes = await req("/api/docs/asset?id=deck1&name=slide-001.png");
+    expect(pngRes.status).toBe(200);
+    expect(pngRes.headers.get("Content-Type")).toBe("image/png");
+    expect(pngRes.headers.get("Content-Disposition")).toContain("inline");
+    expect(new Uint8Array(await pngRes.arrayBuffer())).toEqual(pngBytes);
+
+    const pdfRes = await req("/api/docs/asset?id=deck1&name=deck.pdf&download=1");
+    expect(pdfRes.status).toBe(200);
+    expect(pdfRes.headers.get("Content-Type")).toBe("application/pdf");
+    expect(pdfRes.headers.get("Content-Disposition")).toContain("attachment");
+    expect(pdfRes.headers.get("Content-Disposition")).toContain("Board Deck.pdf");
+
+    expect((await req("/api/docs/asset?id=missing&name=slide-001.png")).status).toBe(404);
+  } finally {
+    cleanup();
+    rmSync(assetRoot, { recursive: true, force: true });
   }
 });

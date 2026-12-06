@@ -9,9 +9,16 @@ import { HttpError, httpError, json, readJson, requireLogin, type Handler, type 
 import { isDict, PyFloat, pyGet, pyLen, pyStr, pyStrip, pyTruthy } from "../store/python.ts";
 import type { Store } from "../store/store.ts";
 import { pyFloatOf } from "../voice/voice.ts";
+import { fileResponse } from "./static.ts";
 
 const MAX_SAFE = 2 ** 53;
 const ASCII_DECIMAL = /^[0-9]+$/;
+const SAFE_DOC_ASSET_NAME = /^[A-Za-z0-9._-]+$/;
+const DOC_ASSET_CACHE = "private, max-age=86400";
+const quoteFilename = (name: string) =>
+  Array.from(Buffer.from(name, "utf8"), (b) =>
+    /[A-Za-z0-9_.\-~]/.test(String.fromCharCode(b)) ? String.fromCharCode(b) : `%${b.toString(16).toUpperCase().padStart(2, "0")}`,
+  ).join("");
 /** `web.HTTPxxx(text=raw, content_type="application/json")`, the body written by hand. */
 const rawJsonError = (status: number, body: string) => new HttpError(new Response(body, { status, headers: { "Content-Type": "application/json; charset=utf-8" } }));
 
@@ -203,6 +210,37 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
         if (error instanceof PyValueError) throw rawJsonError(404, '{"error":"No document with that id"}');
         throw error;
       }
+    },
+    "GET /api/docs/asset": async (request) => {
+      signedIn(request);
+      const params = query(request);
+      const id = (params.get("id") ?? "").trim();
+      const name = (params.get("name") ?? "").trim();
+      const download = params.get("download") === "1";
+      if (!id || id.length > 500 || !name || name.length > 120 || name === "." || name === ".." || !SAFE_DOC_ASSET_NAME.test(name)) {
+        throw rawJsonError(400, '{"error":"Invalid document asset request"}');
+      }
+      let asset: unknown;
+      try {
+        asset = await call("docs_asset", id, name);
+      } catch (error) {
+        if (error instanceof PyValueError) throw rawJsonError(404, '{"error":"No document asset with that id"}');
+        throw error;
+      }
+      if (!isDict(asset)) throw rawJsonError(404, '{"error":"No document asset with that id"}');
+      const filePath = pyStr(pyGet(asset, "path", ""));
+      const contentType = pyStr(pyGet(asset, "content_type", "application/octet-stream"));
+      const filename = pyStr(pyGet(asset, "filename", name)) || name;
+      if (!filePath) throw rawJsonError(404, '{"error":"No document asset with that id"}');
+      const plain = Array.from(filename, (c) => (c.codePointAt(0)! >= 32 && c.codePointAt(0)! < 127 && c !== '"' && c !== "\\" ? c : "_")).join("");
+      const disposition = download ? "attachment" : "inline";
+      return fileResponse(request, filePath, {
+        "Content-Type": contentType,
+        "Content-Disposition": `${disposition}; filename="${plain}"; filename*=UTF-8''${quoteFilename(filename)}`,
+        "Cache-Control": DOC_ASSET_CACHE,
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox",
+      });
     },
   };
 }

@@ -3,6 +3,7 @@ import {
   ChevronRightIcon,
   FileTextIcon,
   PanelLeftIcon,
+  PresentationIcon,
   SearchIcon,
   Table2Icon,
   XIcon,
@@ -23,7 +24,9 @@ import {
   groupDocsByFolder,
   matchHeadingId,
   searchDocs,
+  slideHeadingText,
   splitSnippet,
+  headingSlug,
 } from "@/lib/docs"
 import { cn } from "@/lib/utils"
 import { DocReader } from "./docs-reader"
@@ -41,6 +44,9 @@ type JumpTarget = {
 function DocIcon({ type }: { type: string }) {
   if (type === "sheet" || type === "csv") {
     return <Table2Icon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+  }
+  if (type === "slides") {
+    return <PresentationIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
   }
   return <FileTextIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
 }
@@ -560,7 +566,17 @@ function resolveDocMeta(
 ) {
   const docs = list ? list.docs : []
   const activeTitle = docs.find((d) => d.doc_id === activeDocId)?.name ?? null
-  const visibleHeadings = content && content.kind === "markdown" && content.doc.doc_id === activeDocId ? headings : []
+  const visibleHeadings =
+    content && content.doc.doc_id === activeDocId
+      ? content.kind === "slides"
+        ? content.slides.map((slide) => {
+            const text = slideHeadingText(slide)
+            return { id: headingSlug(text), text }
+          })
+        : content.kind === "markdown"
+          ? headings
+          : []
+      : []
   const jump = resolveJump(jumpTarget, activeDocId)
   const { anchorId, anchorSeq } = resolveAnchor(activeDocId, visibleHeadings, jump.heading, selectedAnchor)
   return {

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DocNotFoundError, listCachedDocs, parseCsvRows, readCachedDocContent, resolveDocStoreRoot, searchCachedDocs } from "../src/docs-view.ts";
+import { DocNotFoundError, listCachedDocs, parseCsvRows, readCachedDocContent, resolveCachedDocAsset, resolveDocStoreRoot, searchCachedDocs } from "../src/docs-view.ts";
 
 const temps: string[] = [];
 
@@ -247,5 +247,67 @@ describe("docs-view", () => {
     const { home } = makeStore();
     expect(searchCachedDocs(home, "%", 10, {}).results).toEqual([]);
     expect(() => readCachedDocContent(home, "missing", null, {})).toThrow(DocNotFoundError);
+  });
+
+  test("reads cached slide previews, resolves slide/PDF assets, rejects unmanifested files, and falls back to markdown", () => {
+    const { home, storeRoot } = makeStore();
+    const db = new Database(join(storeRoot, "index.sqlite"));
+    const deckDir = join(storeRoot, "repo", "drive/work/Finance/Deck__deck1");
+    const rawPptxDir = join(storeRoot, "repo", "drive/work/Finance/Raw__deck2");
+    mkdirSync(deckDir, { recursive: true });
+    mkdirSync(rawPptxDir, { recursive: true });
+    writeFileSync(join(deckDir, "content.md"), "## Slide 1: Cover\n\nHello\n");
+    writeFileSync(join(rawPptxDir, "content.md"), "## Slide 1: Plain\n\nFallback\n");
+
+    const previewDir = join(storeRoot, "previews", "gdrive_work_deck1");
+    mkdirSync(previewDir, { recursive: true });
+    writeFileSync(join(previewDir, "deck.pdf"), "%PDF-1.4\n");
+    writeFileSync(join(previewDir, "slide-001.png"), new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(
+      join(previewDir, "manifest.json"),
+      JSON.stringify({
+        doc_id: "gdrive:work:deck1",
+        revision_key: "v=11|m=2026-12-05T22:47:02Z",
+        pdf_file: "deck.pdf",
+        slide_count: 1,
+        slides: [{ index: 1, title: "Cover", asset: "slide-001.png", notes: "Speak slowly" }],
+      }),
+    );
+
+    db.run(
+      `INSERT INTO docs (doc_id, source, account, remote_id, name, doc_type, folder_path, local_path, trashed)
+       VALUES (?, 'gdrive', 'work', ?, ?, 'slides', 'Finance', ?, 0)`,
+      ["gdrive:work:deck1", "deck1", "Board Deck", "drive/work/Finance/Deck__deck1"],
+    );
+    db.run(
+      `INSERT INTO docs (doc_id, source, account, remote_id, name, doc_type, folder_path, local_path, trashed)
+       VALUES (?, 'gdrive', 'work', ?, ?, 'slides', 'Finance', ?, 0)`,
+      ["gdrive:work:deck2", "deck2", "Raw PPTX", "drive/work/Finance/Raw__deck2"],
+    );
+    db.close();
+
+    const slidesDoc = readCachedDocContent(home, "gdrive:work:deck1", null, {});
+    expect(slidesDoc.kind).toBe("slides");
+    if (slidesDoc.kind === "slides") {
+      expect(slidesDoc.revision_key).toBe("v=11|m=2026-12-05T22:47:02Z");
+      expect(slidesDoc.pdf_available).toBe(true);
+      expect(slidesDoc.slides).toEqual([{ index: 1, title: "Cover", asset: "slide-001.png", notes: "Speak slowly" }]);
+      expect(slidesDoc.markdown).toContain("## Slide 1: Cover");
+    }
+
+    const fallbackDoc = readCachedDocContent(home, "gdrive:work:deck2", null, {});
+    expect(fallbackDoc.kind).toBe("markdown");
+
+    const pngRef = resolveCachedDocAsset(home, "gdrive:work:deck1", "slide-001.png", {});
+    expect(pngRef.content_type).toBe("image/png");
+    expect(pngRef.path).toBe(join(previewDir, "slide-001.png"));
+
+    const pdfRef = resolveCachedDocAsset(home, "gdrive:work:deck1", "deck.pdf", {});
+    expect(pdfRef.content_type).toBe("application/pdf");
+    expect(pdfRef.filename).toBe("Board Deck.pdf");
+
+    expect(() => resolveCachedDocAsset(home, "gdrive:work:deck1", "manifest.json", {})).toThrow(DocNotFoundError);
+    expect(() => resolveCachedDocAsset(home, "gdrive:work:deck1", "../index.sqlite", {})).toThrow(DocNotFoundError);
+    expect(() => resolveCachedDocAsset(home, "gdrive:work:deck2", "slide-001.png", {})).toThrow(DocNotFoundError);
   });
 });

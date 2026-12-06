@@ -1,7 +1,8 @@
-import { ExternalLinkIcon } from "lucide-react"
+import { DownloadIcon, ExternalLinkIcon } from "lucide-react"
 import { type ComponentProps, Fragment, type ReactNode, useEffect, useMemo, useRef, useState } from "react"
 import {
   buildMatchRegex,
+  docAssetUrl,
   type DocContentResponse,
   type DocHeading,
   type DocSummary,
@@ -12,6 +13,7 @@ import {
   parseHyperlinkFormula,
   prepareDocMarkdown,
   sheetColName,
+  slideHeadingText,
 } from "@/lib/docs"
 import { useMarkdown } from "@/lib/markdown"
 import { cn } from "@/lib/utils"
@@ -65,7 +67,7 @@ function clearCssHighlights() {
   registry?.delete("doc-match")
 }
 
-function DocFacts({ doc }: { doc: DocSummary }) {
+function DocFacts({ doc, extra }: { doc: DocSummary; extra?: Array<{ key: string; node: ReactNode }> }) {
   const edited = formatDocTime(doc.modified_time)
   const folder = doc.folder_path ? doc.folder_path.replaceAll("/", " / ") : ""
   const items: Array<{ key: string; node: ReactNode }> = []
@@ -94,6 +96,7 @@ function DocFacts({ doc }: { doc: DocSummary }) {
       })
     }
   }
+  if (extra) items.push(...extra)
   if (items.length === 0) return null
   return (
     <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-muted-foreground text-xs">
@@ -201,6 +204,131 @@ function MarkdownDocView({
           markdownText={prepared.markdown}
         />
       </article>
+    </div>
+  )
+}
+
+function SlidesDocView({
+  content,
+  anchor,
+  highlightQuery,
+}: {
+  content: Extract<DocContentResponse, { kind: "slides" }>
+  anchor: { id: string; seq: number } | null
+  highlightQuery: string
+}) {
+  const [mode, setMode] = useState<"slides" | "text">("slides")
+  const deckRef = useRef<HTMLDivElement>(null)
+  const markdown = useMarkdown()
+  const hasMarkdown = Boolean(content.markdown.trim())
+  const prepared = useMemo(
+    () => (hasMarkdown ? prepareDocMarkdown(content.markdown, content.doc.name) : null),
+    [hasMarkdown, content.markdown, content.doc.name],
+  )
+
+  useEffect(() => {
+    if (mode !== "slides" || !anchor || !deckRef.current) return
+    const target = deckRef.current.querySelector(`#${CSS.escape(anchor.id)}`)
+    if (target) target.scrollIntoView({ behavior: "smooth", block: "start" })
+  }, [mode, anchor])
+
+  const extraFacts = useMemo(() => {
+    if (!content.pdf_available) return undefined
+    const pdfHref = docAssetUrl(content.doc.doc_id, "deck.pdf", {
+      revisionKey: content.revision_key,
+      download: true,
+    })
+    return [
+      {
+        key: "download-pdf",
+        node: (
+          <a
+            className="inline-flex items-center gap-1 hover:text-foreground hover:underline underline-offset-2"
+            href={pdfHref}
+          >
+            PDF
+            <DownloadIcon className="size-3" />
+          </a>
+        ),
+      },
+    ]
+  }, [content.pdf_available, content.doc.doc_id, content.revision_key])
+
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto px-5 py-6 md:px-10 md:py-8">
+      <div className={cn("mx-auto w-full", mode === "slides" ? "max-w-[920px]" : "max-w-[680px]")}>
+        <header className="mb-6 flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 flex-1">
+            <h1 className="font-semibold text-xl tracking-tight text-foreground">{content.doc.name}</h1>
+            <DocFacts doc={content.doc} extra={extraFacts} />
+          </div>
+          {hasMarkdown && (
+            <div className="inline-flex shrink-0 items-center rounded-md border border-border/60 bg-muted/50 p-0.5 text-xs">
+              <button
+                className={cn(
+                  "rounded-[5px] px-2.5 py-1 font-medium transition-colors",
+                  mode === "slides" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
+                )}
+                onClick={() => setMode("slides")}
+                type="button"
+              >
+                Slides
+              </button>
+              <button
+                className={cn(
+                  "rounded-[5px] px-2.5 py-1 font-medium transition-colors",
+                  mode === "text" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
+                )}
+                onClick={() => setMode("text")}
+                type="button"
+              >
+                Text
+              </button>
+            </div>
+          )}
+        </header>
+
+        {mode === "text" && prepared ? (
+          <MarkdownBody
+            anchor={anchor}
+            highlightQuery={highlightQuery}
+            key={`${content.doc.doc_id}:text:${Boolean(markdown)}`}
+            markdownText={prepared.markdown}
+          />
+        ) : (
+          <div className="flex flex-col gap-7" ref={deckRef}>
+            {content.slides.map((slide, idx) => {
+              const heading = slideHeadingText(slide)
+              const id = headingSlug(heading)
+              const imgSrc = docAssetUrl(content.doc.doc_id, slide.asset, {
+                revisionKey: content.revision_key,
+              })
+              return (
+                <section className="scroll-mt-6" id={id} key={slide.asset}>
+                  <div className="mb-1.5 flex items-baseline gap-2 text-xs text-muted-foreground">
+                    <span className="shrink-0 tabular-nums">{slide.index}</span>
+                    {slide.title && <span className="min-w-0 truncate">{slide.title}</span>}
+                  </div>
+                  <div className="overflow-hidden rounded-lg border border-border/60 bg-white">
+                    <img
+                      alt={heading}
+                      className="block h-auto w-full"
+                      decoding="async"
+                      loading={idx < 2 ? "eager" : "lazy"}
+                      src={imgSrc}
+                    />
+                  </div>
+                  {slide.notes && (
+                    <p className="mt-2 whitespace-pre-wrap text-xs leading-relaxed text-muted-foreground">
+                      {slide.notes}
+                    </p>
+                  )}
+                </section>
+              )
+            })}
+          </div>
+        )}
+      </div>
     </div>
   )
 }
@@ -479,6 +607,16 @@ export function DocReader({
         highlightQuery={highlightQuery}
         onHeadings={onHeadings}
         rawMarkdown={content.markdown}
+      />
+    )
+  }
+  if (content.kind === "slides") {
+    return (
+      <SlidesDocView
+        anchor={anchor}
+        content={content}
+        highlightQuery={highlightQuery}
+        key={content.doc.doc_id}
       />
     )
   }

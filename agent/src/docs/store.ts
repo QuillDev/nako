@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { parseCsvRows, resolveDocStoreRoot } from "../docs-view.ts";
@@ -640,6 +641,7 @@ const gitBinary = existsSync("/usr/bin/git") ? "/usr/bin/git" : "git";
 export class DocStore {
   readonly root: string;
   readonly repoDir: string;
+  readonly previewsDir: string;
   readonly indexDbPath: string;
   readonly searchLogDbPath: string;
   readonly configPath: string;
@@ -649,6 +651,7 @@ export class DocStore {
   constructor(root: string) {
     this.root = resolve(root);
     this.repoDir = join(this.root, "repo");
+    this.previewsDir = join(this.root, "previews");
     this.indexDbPath = join(this.root, "index.sqlite");
     this.searchLogDbPath = join(this.root, "search_log.sqlite");
     this.configPath = join(this.root, "config.json");
@@ -1348,7 +1351,103 @@ export class DocStore {
         db.query("UPDATE docs SET trashed = 1, last_synced_at = ? WHERE doc_id = ?").run(utcNowIso(), docId);
       })();
     });
+    this.removeDocPreviews(docId);
     return true;
+  }
+
+  previewDirFor(docId: string): string {
+    return join(this.previewsDir, sanitizeRefKey(docId));
+  }
+
+  hasFreshSlidePreview(docId: string, revisionKey: string): boolean {
+    if (!revisionKey) return false;
+    const dir = this.previewDirFor(docId);
+    const manifestPath = join(dir, "manifest.json");
+    if (!existsSync(manifestPath)) return false;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as unknown;
+    } catch {
+      return false;
+    }
+    if (!parsed || typeof parsed !== "object") return false;
+    const rec = parsed as Record<string, unknown>;
+    if (rec.doc_id !== docId || rec.revision_key !== revisionKey) return false;
+    const pdfFile = typeof rec.pdf_file === "string" ? rec.pdf_file : "";
+    if (pdfFile && !existsSync(join(dir, pdfFile))) return false;
+    if (!Array.isArray(rec.slides) || rec.slides.length === 0) return false;
+    return rec.slides.every((item) => {
+      if (!item || typeof item !== "object") return false;
+      const asset = (item as Record<string, unknown>).asset;
+      return typeof asset === "string" && asset.length > 0 && !asset.includes("/") && !asset.includes("\\") && existsSync(join(dir, asset));
+    });
+  }
+
+  readCachedSlidePdf(docId: string, revisionKey: string): Uint8Array | null {
+    if (!this.hasFreshSlidePreview(docId, revisionKey)) return null;
+    const dir = this.previewDirFor(docId);
+    try {
+      const parsed = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8")) as Record<string, unknown>;
+      const pdfFile = typeof parsed.pdf_file === "string" ? parsed.pdf_file : "";
+      if (!pdfFile || pdfFile.includes("/") || pdfFile.includes("\\")) return null;
+      const pdfPath = join(dir, pdfFile);
+      return existsSync(pdfPath) ? new Uint8Array(readFileSync(pdfPath)) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  saveSlidePreviews(input: {
+    docId: string;
+    revisionKey: string;
+    pdfBytes: Uint8Array;
+    slidePngs: Uint8Array[];
+    slidesMeta?: Array<{ index: number; title: string; notes: string }>;
+  }): { slide_count: number; revision_key: string } {
+    if (input.slidePngs.length === 0) throw new Error("slidePngs must not be empty");
+    mkdirSync(this.previewsDir, { recursive: true });
+    const staging = join(this.previewsDir, `.staging-${randomUUID()}`);
+    mkdirSync(staging, { recursive: true });
+    const metaByIndex = new Map((input.slidesMeta ?? []).map((m) => [m.index, m]));
+    try {
+      const pdfFile = input.pdfBytes.length > 0 ? "deck.pdf" : "";
+      if (pdfFile) writeFileSync(join(staging, pdfFile), input.pdfBytes);
+      const slides = input.slidePngs.map((png, idx) => {
+        const slideIndex = idx + 1;
+        const asset = `slide-${String(slideIndex).padStart(3, "0")}.png`;
+        writeFileSync(join(staging, asset), png);
+        const meta = metaByIndex.get(slideIndex);
+        return { index: slideIndex, title: meta?.title ?? "", asset, notes: meta?.notes ?? "" };
+      });
+      const manifest = {
+        doc_id: input.docId,
+        revision_key: input.revisionKey,
+        pdf_file: pdfFile,
+        slide_count: slides.length,
+        updated_at: utcNowIso(),
+        slides,
+      };
+      writeFileSync(join(staging, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+      const target = this.previewDirFor(input.docId);
+      const backup = existsSync(target) ? join(this.previewsDir, `.old-${randomUUID()}`) : null;
+      if (backup) renameSync(target, backup);
+      try {
+        renameSync(staging, target);
+      } catch (err) {
+        if (backup && existsSync(backup) && !existsSync(target)) renameSync(backup, target);
+        throw err;
+      }
+      if (backup && existsSync(backup)) rmSync(backup, { recursive: true, force: true });
+      return { slide_count: slides.length, revision_key: input.revisionKey };
+    } catch (err) {
+      rmSync(staging, { recursive: true, force: true });
+      throw err;
+    }
+  }
+
+  removeDocPreviews(docId: string): void {
+    const dir = this.previewDirFor(docId);
+    if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
   }
 
   updateDocFolderPath(docId: string, newFolderPath: string, parents?: string[], options: { allowDirty?: boolean } = {}): boolean {

@@ -3,6 +3,51 @@ import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { inflateRawSync } from "node:zlib";
 
+export type SlideMeta = {
+  index: number;
+  title: string;
+  notes: string;
+};
+
+export function renderPdfToPngs(pdfBytes: Uint8Array, dpi = 150): Uint8Array[] {
+  if (!pdfBytes || pdfBytes.length === 0) return [];
+  const gs = Bun.which("gs");
+  if (!gs) throw new Error("Ghostscript (gs) is not installed");
+  const dir = mkdtempSync(join(tmpdir(), "nako-slide-render-"));
+  try {
+    const pdfPath = join(dir, "deck.pdf");
+    const outPattern = join(dir, "slide-%04d.png");
+    writeFileSync(pdfPath, pdfBytes);
+    const proc = Bun.spawnSync(
+      [
+        gs,
+        "-q",
+        "-dNOPAUSE",
+        "-dBATCH",
+        "-dSAFER",
+        "-sDEVICE=png16m",
+        `-r${dpi}`,
+        "-dTextAlphaBits=4",
+        "-dGraphicsAlphaBits=4",
+        `-sOutputFile=${outPattern}`,
+        pdfPath,
+      ],
+      { stdout: "pipe", stderr: "pipe", timeout: 180_000 },
+    );
+    if (proc.exitCode !== 0) {
+      const err = Buffer.from(proc.stderr).toString("utf8").trim();
+      throw new Error(`Ghostscript render failed (exit ${proc.exitCode}): ${err}`);
+    }
+    const files = readdirSync(dir)
+      .filter((name) => /^slide-\d+\.png$/.test(name))
+      .toSorted();
+    if (files.length === 0) throw new Error("Ghostscript produced no slide images");
+    return files.map((name) => new Uint8Array(readFileSync(join(dir, name))));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export function extractPdfPages(pdfBytes: Uint8Array): Array<[number, string]> {
   if (!pdfBytes || pdfBytes.length === 0) return [];
 
@@ -54,7 +99,48 @@ export function extractPdfPages(pdfBytes: Uint8Array): Array<[number, string]> {
     }
   }
 
-  return [[1, "(PDF text extraction unavailable or scanned image-only PDF)"]];
+  return [[1, PDF_TEXT_FALLBACK]];
+}
+
+const PDF_TEXT_FALLBACK = "(PDF text extraction unavailable or scanned image-only PDF)";
+
+export function extractPdfSlides(pdfBytes: Uint8Array): { markdown: string; slidesMeta: SlideMeta[] } {
+  if (!pdfBytes || pdfBytes.length === 0) return { markdown: "", slidesMeta: [] };
+  const pages = extractPdfPages(pdfBytes);
+  if (pages.length === 0) return { markdown: "", slidesMeta: [] };
+  if (pages.length === 1 && pages[0]?.[1] === PDF_TEXT_FALLBACK) {
+    return { markdown: `## Slide 1\n\n${PDF_TEXT_FALLBACK}\n`, slidesMeta: [] };
+  }
+
+  const slideBlocks: string[] = [];
+  const slidesMeta: SlideMeta[] = [];
+  for (const [pageNum, rawText] of pages) {
+    const cleanedLines = rawText
+      .replaceAll("\r\n", "\n")
+      .replaceAll("\r", "\n")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line, idx, arr) => line.length > 0 || (idx > 0 && arr[idx - 1] !== ""));
+    while (cleanedLines.length > 0 && cleanedLines[0] === "") cleanedLines.shift();
+    while (cleanedLines.length > 0 && cleanedLines.at(-1) === "") cleanedLines.pop();
+    if (cleanedLines.length === 0) continue;
+
+    const firstLine = cleanedLines[0]!;
+    const useTitle = firstLine.length <= 140;
+    const title = useTitle ? firstLine : "";
+    const heading = title ? `## Slide ${pageNum}: ${title}` : `## Slide ${pageNum}`;
+    const bodyLines = useTitle ? cleanedLines.slice(1) : cleanedLines;
+    while (bodyLines.length > 0 && bodyLines[0] === "") bodyLines.shift();
+    const body = bodyLines.join("\n").trim();
+
+    slideBlocks.push(body ? `${heading}\n\n${body}` : heading);
+    slidesMeta.push({ index: pageNum, title, notes: "" });
+  }
+
+  return {
+    markdown: slideBlocks.length > 0 ? `${slideBlocks.join("\n\n---\n\n")}\n` : "",
+    slidesMeta,
+  };
 }
 
 // Minimal ZIP central-directory reader for PPTX extraction (supports stored=0 and deflate=8).
@@ -401,7 +487,11 @@ function formatTextSlideItem(linesIn: Array<[string, boolean]>, stripTitleLine: 
   return chunksOut.join("\n\n");
 }
 
-function renderSlideMarkdown(entries: Map<string, Uint8Array>, slidePath: string, slideNum: number): string | null {
+function renderSlideEntry(
+  entries: Map<string, Uint8Array>,
+  slidePath: string,
+  slideNum: number,
+): { markdown: string; meta: SlideMeta } | null {
   const xml = readEntryText(entries, slidePath);
   if (!xml) return null;
   const root = parseXml(xml);
@@ -426,20 +516,34 @@ function renderSlideMarkdown(entries: Map<string, Uint8Array>, slidePath: string
 
   const notes = pptxSlideNotes(entries, slidePath);
   if (notes) bodyParts.push(`*Speaker notes:*\n\n${notes}`);
-  return bodyParts.length === 0 ? heading : `${heading}\n\n${bodyParts.join("\n\n")}`;
+  return {
+    markdown: bodyParts.length === 0 ? heading : `${heading}\n\n${bodyParts.join("\n\n")}`,
+    meta: { index: slideNum, title, notes },
+  };
+}
+
+export function extractPptxSlides(pptxBytes: Uint8Array): { markdown: string; slidesMeta: SlideMeta[] } {
+  if (!pptxBytes || pptxBytes.length === 0) return { markdown: "", slidesMeta: [] };
+  const entries = readZipEntries(pptxBytes);
+  if (entries.size === 0) return { markdown: "", slidesMeta: [] };
+
+  const slideBlocks: string[] = [];
+  const slidesMeta: SlideMeta[] = [];
+  const slidePaths = pptxOrderedSlides(entries);
+  for (let idx = 0; idx < slidePaths.length; idx++) {
+    const rendered = renderSlideEntry(entries, slidePaths[idx]!, idx + 1);
+    if (rendered) {
+      slideBlocks.push(rendered.markdown);
+      slidesMeta.push(rendered.meta);
+    }
+  }
+
+  return {
+    markdown: slideBlocks.length > 0 ? `${slideBlocks.join("\n\n---\n\n")}\n` : "",
+    slidesMeta,
+  };
 }
 
 export function extractPptxMarkdown(pptxBytes: Uint8Array): string {
-  if (!pptxBytes || pptxBytes.length === 0) return "";
-  const entries = readZipEntries(pptxBytes);
-  if (entries.size === 0) return "";
-
-  const slideBlocks: string[] = [];
-  const slidePaths = pptxOrderedSlides(entries);
-  for (let idx = 0; idx < slidePaths.length; idx++) {
-    const rendered = renderSlideMarkdown(entries, slidePaths[idx]!, idx + 1);
-    if (rendered) slideBlocks.push(rendered);
-  }
-
-  return slideBlocks.length > 0 ? `${slideBlocks.join("\n\n---\n\n")}\n` : "";
+  return extractPptxSlides(pptxBytes).markdown;
 }

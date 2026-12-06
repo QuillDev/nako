@@ -29,8 +29,23 @@ export type DocSheetTab = {
   gid: string
 }
 
+export type DocSlide = {
+  index: number
+  title: string
+  asset: string
+  notes: string
+}
+
 export type DocContentResponse =
   | { kind: "markdown"; doc: DocSummary; markdown: string }
+  | {
+      kind: "slides"
+      doc: DocSummary
+      revision_key: string
+      pdf_available: boolean
+      slides: DocSlide[]
+      markdown: string
+    }
   | {
       kind: "sheet"
       doc: DocSummary
@@ -90,6 +105,21 @@ export function docsHash(docId?: string | null, tab?: string | null): string {
   if (!docId) return "#/docs"
   const base = `#/docs/${encodeURIComponent(docId)}`
   return tab ? `${base}?tab=${encodeURIComponent(tab)}` : base
+}
+
+export function docAssetUrl(
+  docId: string,
+  name: string,
+  opts?: { revisionKey?: string; download?: boolean },
+): string {
+  const params = new URLSearchParams({ id: docId, name })
+  if (opts?.revisionKey) params.set("v", opts.revisionKey)
+  if (opts?.download) params.set("download", "1")
+  return `/api/docs/asset?${params.toString()}`
+}
+
+export function slideHeadingText(slide: DocSlide): string {
+  return slide.title ? `Slide ${slide.index}: ${slide.title}` : `Slide ${slide.index}`
 }
 
 const TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })

@@ -53,6 +53,13 @@ function fakeModel(root: string) {
         { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: `saw ${JSON.stringify(result.content)} steers=${steers.join(",")}` } },
         { type: "content_block_stop", index: 0 }, ...end("end_turn")]);
     }
+    const job = blocks.map((b) => /bg (\w+)/.exec(b.text ?? "")?.[1]).findLast(Boolean);
+    if (job) {
+      const input = { command: `while [ ! -f ${root}/${job}.release ]; do sleep 0.05; done; echo ${job}-done`, background: true, notify: true };
+      return sse([usage, { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: `toolu_${++calls}`, name: "terminal" } },
+        { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } },
+        { type: "content_block_stop", index: 0 }, ...end("tool_use")]);
+    }
     const name = blocks.map((b) => /gate (\w+)/.exec(b.text ?? "")?.[1]).findLast(Boolean);
     const command = name
       ? `touch ${root}/${name}.started; while [ ! -f ${root}/${name}.release ]; do sleep 0.05; done; echo ${name}-done-on-$PPID`
@@ -196,6 +203,27 @@ test("a handover keeps a running turn on the old release, relays its steering th
   cleanups.push(() => db.close());
   const replies = db.query("select s.chat_id as chat, count(*) as n from messages m join sessions s on s.id = m.session_id where m.role = 'assistant' and m.finish_reason = 'end_turn' group by s.chat_id order by s.chat_id").all();
   expect(replies).toEqual([{ chat: "chat-fresh", n: 1 }, { chat: "chat-long", n: 1 }]);
+}, 60_000);
+
+test("a background job an older release started reports its exit to the newest release", async () => {
+  const { root, home, portal, release, serve, handoff } = setup(() => new FakePortal());
+  const first = serve(release("1.0"));
+  await until(() => portal.hub.some((c) => c.call === "release_queued"));
+  await portal.call("inbound", "chat-job", "bg job", [], "m1");
+  await until(() => portal.replies("chat-job").length > 0);
+  // Another chat's turn keeps the old release alive after the handover.
+  await portal.call("inbound", "chat-long", "gate long", [], "m2");
+  await until(() => existsSync(join(root, "long.started")));
+  expect((await handoff(release("2.0"))).code).toBe(0);
+
+  writeFileSync(join(root, "job.release"), "");
+  const db = new Database(join(home, "state.db"), { readonly: true });
+  cleanups.push(() => db.close());
+  const noticeTurns = () => db.query("select version from turn_traces where started_by = 'process'").all() as { version: string }[];
+  await until(() => noticeTurns().length > 0);
+  expect(noticeTurns()).toEqual([{ version: "2.0" }]);
+  expect(alive(first.pid!)).toBe(true);
+  writeFileSync(join(root, "long.release"), "");
 }, 60_000);
 
 test("a release that fails after taking over gives ingress back to the one still serving", async () => {

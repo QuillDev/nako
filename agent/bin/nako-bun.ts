@@ -26,7 +26,8 @@ import { type CronJob as SchedulerCronJob, CronScheduler, type Deliverer } from 
 import { openDatabase } from "../src/db/database.ts";
 import { describeTarget, migrate } from "../src/migrate/migrator.ts";
 import type { SessionStore } from "../src/db/sessions.ts";
-import { type ActiveTurnSnapshot, type AgentRuntimeFacade, NakoRuntime } from "../src/runtime.ts";
+import { type ActiveTurnSnapshot, type AgentRuntimeFacade, NakoRuntime, type TurnSink } from "../src/runtime.ts";
+import type { ProcessExit } from "../src/tools/terminal.ts";
 import { buildTraceReport, callGroups, type CallRow, callRows, type TraceReport } from "../src/trace-report.ts";
 import { createApi } from "../src/server/api.ts";
 import { SkillsStore } from "../src/skills/store.ts";
@@ -169,6 +170,15 @@ function messageSender(deliverers: Record<string, Deliverer>, portalLink: () => 
     });
     return { ok: true, platform, chat_id: chatId };
   };
+}
+
+/** Tells a chat its background job ended: the notice joins a running turn, or starts one. A chat with nowhere to reply (a cron run) is skipped. */
+function tellChat(runtime: NakoRuntime, resumeSink: (platform: string, chatId: string) => TurnSink | undefined, exit: ProcessExit): void {
+  const { platform, chatId, text } = exit;
+  const sink = platform && chatId ? resumeSink(platform, chatId) : undefined;
+  if (!platform || !chatId || !sink) return;
+  runtime.handleInbound({ platform, chatId, profile: exit.profile, text, trigger: "process", sender: { type: "process", id: exit.processId } }, sink)
+    .catch((error: unknown) => console.error(`terminal: couldn't tell ${chatId} its process ended`, error));
 }
 
 /** A retiring Nako still runs the tools of the turns it kept, so their processes are read there. */
@@ -337,13 +347,10 @@ async function serve(argv: string[]) {
     onSendMessage: sendMessage,
     slackActions: () => slack,
     runCronJob: (job, ctx) => (schedulers.get(ctx.profileName) ?? makeScheduler(ctx.profileName)).runJob(job as unknown as SchedulerCronJob),
-    // The chat hears about it as a message: it joins a running turn, or starts one. A chat with nowhere to reply (a cron run) is skipped.
+    // A retired Nako not running that chat's turn passes the notice to the newest one, so two Nakos never run one chat.
     onProcessExit: (exit) => {
-      const { platform, chatId, text } = exit;
-      const sink = platform && chatId ? resumeSink(platform, chatId) : undefined;
-      if (!platform || !chatId || !sink) return;
-      runtime.handleInbound({ platform, chatId, profile: exit.profile, text, trigger: "process", sender: { type: "process", id: exit.processId } }, sink)
-        .catch((error: unknown) => console.error(`terminal: couldn't tell ${chatId} its process ended`, error));
+      if (!handover.retired || runtime.turns().some((turn) => turn.session === exit.sessionId)) return tellChat(runtime, resumeSink, exit);
+      handover.toNewest("processExit", exit).catch((error: unknown) => console.error(`terminal: couldn't pass ${exit.processId}'s exit to the newest Nako`, error));
     },
   });
   runtime.facade = readProcessesFromOwner(facade, (session) => handover.ownerOf(session));
@@ -434,6 +441,8 @@ async function serve(argv: string[]) {
       return (portal.methods()[method] as (...a: unknown[]) => unknown)(...args);
     },
     ...handover.methods(),
+    // A background job an older Nako started ended in a chat that Nako no longer runs.
+    processExit: (exit: ProcessExit) => tellChat(runtime, resumeSink, exit),
     // A retiring Nako's Portal calls, sent through this one's link.
     hub: async (method: HubCall, args: unknown[]) => {
       if (!portal) throw new Error("Portal isn't connected");

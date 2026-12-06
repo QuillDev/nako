@@ -232,6 +232,11 @@ export class Handover {
     return false;
   }
 
+  /** Calls the newest Nako of this chain. */
+  toNewest(method: string, ...args: unknown[]): Promise<unknown> {
+    return callEndpoint(this.#newest(), method, ...args);
+  }
+
   /** Where this Nako's Portal calls go once it retired: the newest Nako. */
   #hub(method: string, args: unknown[]): Promise<unknown> {
     return callEndpoint(this.#newest(), "hub", method, args);

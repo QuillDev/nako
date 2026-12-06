@@ -11,7 +11,7 @@ import type { MessageRow } from "../db/schemas.ts";
 import { z } from "zod";
 import { contextWindowFor, type ModelRoute, streamWithFallback } from "../providers/registry.ts";
 import type { AgentToolHost, ChatMessage, StreamEvent, ToolCall, ToolContext, ToolSchemaSpec, UsageStats } from "../providers/types.ts";
-import { COMPACTION_THRESHOLD, COMPACTION_TOKEN_CAP, compactIfNeeded, generousTokens, hydrateUserImages, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
+import { COMPACTION_THRESHOLD, COMPACTION_TOKEN_CAP, compactIfNeeded, generousTokens, hydrateUserImages, pairToolResults, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
 import { annotate, endedSpan, setRound, span, startSpan } from "../trace.ts";
 import { deliveryCheck, postedTo, readTaskOrigin } from "./task-origin.ts";
 
@@ -502,7 +502,7 @@ class TurnRunner {
       const images = Array.isArray(parts) ? parts.filter(part => part.type === "image") : [];
       latest.prompt_images = await this.#opts.store.snapshotMessageImages(latest.id, JSON.stringify(images));
     }
-    return { system: this.#opts.systemPrompt, messages: [...summaryMessages(summaries), ...conversation.map(rowToMessage)] };
+    return { system: this.#opts.systemPrompt, messages: [...summaryMessages(summaries), ...pairToolResults(conversation.map(rowToMessage))] };
   }
 
   async #streamWithContextRecovery(): Promise<RoundOutput> {

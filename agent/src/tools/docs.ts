@@ -10,7 +10,7 @@ export type DocSearchDeps = {
   env?: Record<string, string | undefined>;
 };
 
-const DOC_TYPES = ["doc", "sheet", "pdf", "csv", "text", "erp_context", "other"] as const;
+const DOC_TYPES = ["doc", "sheet", "slides", "pdf", "csv", "text", "erp_context", "other"] as const;
 const DOC_SOURCES = ["gdrive", "erp_context"] as const;
 const FTS_OPERATORS = new Set(["OR", "AND", "NOT"]);
 
@@ -392,7 +392,7 @@ export function createDocSearchTools(deps: DocSearchDeps): RegisteredTool[] {
         const indexPath = join(storeRoot, "index.sqlite");
         if (!existsSync(indexPath)) {
           return {
-            error: `Local document cache index not initialized at ${indexPath}. Run google_api.py cache sync first.`,
+            error: `Local document cache index not initialized at ${indexPath}. Run nako docs sync first.`,
           };
         }
 

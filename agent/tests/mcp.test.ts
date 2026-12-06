@@ -199,6 +199,44 @@ describe("MCP Streamable HTTP servers with OAuth", () => {
   }, 30_000);
 });
 
+describe("MCP Streamable HTTP servers with a bearer header from .env", () => {
+  test("a token renewed in .env is used on the next tool call, with no restart", async () => {
+    const home = tempDir();
+    let accepted = "token-1";
+    const server = Bun.serve({
+      port: 0,
+      fetch: async (req) => {
+        if (req.headers.get("authorization") !== `Bearer ${accepted}`) return new Response("unauthorized", { status: 401 });
+        const mcp = new McpServer({ name: "erp", version: "0.0.1" });
+        mcp.registerTool("whoami", { description: "Who the token belongs to", inputSchema: {} }, async () => ({
+          content: [{ type: "text", text: `signed in with ${accepted}` }],
+        }));
+        const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+        await mcp.connect(transport);
+        return transport.handleRequest(req);
+      },
+    });
+    cleanups.push(() => server.stop(true));
+
+    writeFileSync(join(home, ".env"), "ERP_TOKEN=token-1\n");
+    const registry = new ToolRegistry();
+    const manager = new McpManager({
+      registry,
+      profileHome: home,
+      env: { ERP_TOKEN: "token-1" },
+      servers: { erp: { url: `http://127.0.0.1:${server.port}/mcp`, headers: { Authorization: "Bearer ${ERP_TOKEN}" }, deferred: false } },
+    });
+    cleanups.push(() => manager.shutdown());
+    expect(await manager.start("erp")).toMatchObject({ state: "connected", tools: 1 });
+    expect(await registry.call("mcp__erp__whoami", {}, ctx(home))).toBe("signed in with token-1");
+
+    // The old token stops working and a renewal job writes the new one into .env.
+    accepted = "token-2";
+    writeFileSync(join(home, ".env"), "ERP_TOKEN=token-2\n");
+    expect(await registry.call("mcp__erp__whoami", {}, ctx(home))).toBe("signed in with token-2");
+  }, 30_000);
+});
+
 /** An OAuth-protected MCP server that signs in through the browser, like the ERP. */
 function oauthServer() {
   const codes = new Map<string, { challenge: string; redirect: string }>();

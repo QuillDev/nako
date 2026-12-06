@@ -1,6 +1,7 @@
 import { ExternalLinkIcon, LoaderCircleIcon, MessageSquareIcon, SquareIcon, Trash2Icon } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { api, ApiError } from "@/lib/api"
 import { d, type Infer } from "@/lib/decode"
 import { useChatTitle } from "@/lib/session-refs"
@@ -58,8 +59,8 @@ export function DesktopsSettings() {
     const timer = setInterval(() => void read(), 10_000)
     return () => { controller.abort(); clearInterval(timer) }
   }, [])
+  const [purging, setPurging] = useState<Desktop | null>(null)
   const act = async (desk: Desktop, action: "stop" | "purge") => {
-    if (action === "purge" && !confirm(`Delete ${desk.name} and its Chrome profile?`)) return
     setBusy(desk.name)
     try {
       await api(`/api/desktops/${encodeURIComponent(desk.name)}/${action}`, { method: "POST" })
@@ -96,7 +97,7 @@ export function DesktopsSettings() {
                 </Button>
               )}
               {!desk.pinned && (
-                <Button aria-label={`Purge ${desk.name}`} className="size-7 shrink-0 text-muted-foreground" disabled={busy === desk.name} onClick={() => void act(desk, "purge")} size="icon" title="Purge" variant="outline">
+                <Button aria-label={`Purge ${desk.name}`} className="size-7 shrink-0 text-muted-foreground" disabled={busy === desk.name} onClick={() => setPurging(desk)} size="icon" title="Purge" variant="outline">
                   <Trash2Icon className="size-3.5" />
                 </Button>
               )}
@@ -104,6 +105,31 @@ export function DesktopsSettings() {
           )
         })}
       </ul>
+      <Dialog onOpenChange={open => !open && setPurging(null)} open={purging !== null}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Delete {purging?.name}?</DialogTitle>
+            <DialogDescription>Its Chrome profile goes with it.</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <DialogClose asChild>
+              <Button size="sm" variant="ghost">Cancel</Button>
+            </DialogClose>
+            <Button
+              className="text-destructive hover:text-destructive"
+              onClick={() => {
+                const desk = purging
+                setPurging(null)
+                if (desk) void act(desk, "purge")
+              }}
+              size="sm"
+              variant="outline"
+            >
+              Delete
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

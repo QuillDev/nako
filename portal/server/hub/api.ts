@@ -31,7 +31,7 @@ export type BackendMethod =
   | "mcp_add" | "mcp_set_enabled" | "mcp_remove" | "mcp_test" | "mcp_set_tools" | "mcp_start_signin" | "mcp_signin"
   | "mcp_cancel_signin" | "mcp_oauth_callback" | "model_options" | "set_model_options" | "session_model"
   | "chat_votes" | "set_vote" | "slack_judge" | "set_slack_judge" | "gateway_log" | "gateway_filters"
-  | "gateway_message" | "active_turns"
+  | "gateway_message" | "gateway_context" | "active_turns"
   | "docs_list" | "docs_read" | "docs_search"
   // BACKEND_ASYNC
   | "restart_work" | "restart_thread" | "gateway_handoff" | "new_thread" | "adopt" | "inbound" | "resolve" | "set_session_model";

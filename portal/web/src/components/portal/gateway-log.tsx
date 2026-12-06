@@ -11,6 +11,7 @@ import { useEmojiNames } from "@/lib/emoji-names"
 import { fullTime } from "@/lib/times"
 import type { HistoryMessage } from "@/lib/types"
 import { useDrawer } from "./drawer"
+import { GatewayContext } from "./gateway-context"
 import { GatewayRowSkeletons } from "./gateway-log-loading"
 import { PANEL, SHEET } from "./panel"
 import { SourceMark } from "./source-mark"
@@ -249,6 +250,9 @@ export function GatewayLog() {
 function MessageDialog({ row, detail, error, phone, glyph, names, onClose, onOpenChat }: {
   row: Row | null; detail: Detail | null; error: string; phone: boolean; glyph: (name: string) => string; names: Names; onClose: () => void; onOpenChat: (session: string) => void
 }) {
+  // Context stays on for the message it was turned on for; opening another starts on that message alone.
+  const [contextFor, setContextFor] = useState<string | null>(null)
+  const context = row !== null && contextFor === row.key
   return (
     <Dialog open={row !== null} onOpenChange={next => { if (!next) onClose() }}>
       <DialogContent className={`${phone ? SHEET : PANEL} max-h-[85vh] overflow-y-auto sm:max-w-3xl`} showCloseButton={false}>
@@ -262,8 +266,13 @@ function MessageDialog({ row, detail, error, phone, glyph, names, onClose, onOpe
               </div>
               <Button aria-label="Close" onClick={onClose} size="icon" variant="ghost"><XIcon /></Button>
             </div>
-            {error ? <p role="alert">{error}</p> : <MessageBody detail={detail} glyph={glyph} names={names} />}
-            {detail?.session && <Button className="self-start" onClick={() => onOpenChat(detail.session!)} size="sm" variant="outline">Open chat</Button>}
+            {error ? <p role="alert">{error}</p>
+              : context ? <GatewayContext key={row.key} channel={row.channel} message={row.message_id} platform={row.platform} render={(text, nako) => readable(text, row.platform, names, nako ? "markdown" : "text")} />
+              : <MessageBody detail={detail} glyph={glyph} names={names} />}
+            <div className="flex flex-wrap gap-2">
+              <Button aria-pressed={context} className="aria-pressed:bg-accent" onClick={() => setContextFor(context ? null : row.key)} size="sm" variant="outline">{context ? "Just this message" : "Show in context"}</Button>
+              {detail?.session && <Button onClick={() => onOpenChat(detail.session!)} size="sm" variant="outline">Open chat</Button>}
+            </div>
           </>
         )}
       </DialogContent>

@@ -765,14 +765,28 @@ const LiveTail = memo(function LiveTail({
     const turn = messages.slice(messages.findLastIndex(m => m.role === "user") + 1)
     return new Set(turn.filter(m => m.role === "assistant").map(m => m.text.trim()))
   }, [messages])
+  const savedTools = useMemo(() => new Set(messages.flatMap(m => (m.role === "tool" && m.tool_call_id ? [m.tool_call_id] : []))), [messages])
   const written = live?.messages.filter(m => m.text.trim() && !saved.has(m.text.trim())) ?? []
   const pending = written
+  // Each message sits after the tool calls she had started when she wrote it.
+  const tools = live?.tools ?? []
+  const stepsBetween = (from: number, to: number): Step[] =>
+    tools.slice(from, to).filter(t => !savedTools.has(t.id)).map((t, i) => ({ key: t.id || String(from + i), name: t.name, context: oneLine(t.context), state: t.state }))
+  let shownTools = 0
+  const rows: ReactNode[] = []
+  pending.forEach((m, i) => {
+    const upTo = Math.max(shownTools, Math.min(m.after ?? 0, tools.length))
+    const steps = stepsBetween(shownTools, upTo)
+    if (steps.length) rows.push(<Steps key={`live-tools-${shownTools}`} steps={steps} />)
+    shownTools = upTo
+    rows.push(<Assistant key={m.id} session={session} streaming={running && i === pending.length - 1 && shownTools === tools.length} text={m.text} />)
+  })
+  const rest = stepsBetween(shownTools, tools.length)
+  if (rest.length) rows.push(<Steps key={`live-tools-${shownTools}`} steps={rest} />)
   return (
     <>
-      {pending.map((m, i) => (
-        <Assistant key={m.id} session={session} streaming={running && i === pending.length - 1} text={m.text} />
-      ))}
-      {running && !pending.length && (
+      {rows}
+      {running && (!pending.length || shownTools < tools.length) && (
         <Shimmer className="self-start text-sm">{live?.tools.some(t => t.id === "handoff" && t.state === "running") ? "starting a new thread…" : "working…"}</Shimmer>
       )}
     </>

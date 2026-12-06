@@ -1,11 +1,13 @@
-import { ExternalLinkIcon, LoaderCircleIcon, MessageSquareIcon, SquareIcon, Trash2Icon } from "lucide-react"
+import { ExternalLinkIcon, LoaderCircleIcon, MessageSquareIcon, SquareIcon, Trash2Icon, XIcon } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { api, ApiError } from "@/lib/api"
 import { d, type Infer } from "@/lib/decode"
 import { useChatTitle } from "@/lib/session-refs"
 import { cn } from "@/lib/utils"
+import { useDrawer } from "./drawer"
+import { PANEL, SHEET, SlideToConfirm } from "./panel"
 
 const Desktop = d.object({
   name: d.string(),
@@ -60,6 +62,7 @@ export function DesktopsSettings() {
     return () => { controller.abort(); clearInterval(timer) }
   }, [])
   const [purging, setPurging] = useState<Desktop | null>(null)
+  const { phone } = useDrawer()
   const act = async (desk: Desktop, action: "stop" | "purge") => {
     setBusy(desk.name)
     try {
@@ -70,6 +73,11 @@ export function DesktopsSettings() {
     } finally {
       setBusy(null)
     }
+  }
+  const purge = () => {
+    const desk = purging
+    setPurging(null)
+    if (desk) void act(desk, "purge")
   }
   return (
     <div className="flex flex-col">
@@ -106,28 +114,24 @@ export function DesktopsSettings() {
         })}
       </ul>
       <Dialog onOpenChange={open => !open && setPurging(null)} open={purging !== null}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Delete {purging?.name}?</DialogTitle>
-            <DialogDescription>Its Chrome profile goes with it.</DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
+        <DialogContent className={phone ? SHEET : PANEL} onOpenAutoFocus={e => e.preventDefault()} showCloseButton={false}>
+          <div className="flex items-start gap-2">
+            <div className="min-w-0 flex-1">
+              <DialogTitle className="font-medium text-base">Delete {purging?.name}?</DialogTitle>
+              <DialogDescription className="text-xs">Its Chrome profile goes with it.</DialogDescription>
+            </div>
             <DialogClose asChild>
-              <Button size="sm" variant="ghost">Cancel</Button>
+              <Button aria-label="Close" className="rounded-full text-muted-foreground" size="icon-sm" variant="ghost"><XIcon /></Button>
             </DialogClose>
-            <Button
-              className="text-destructive hover:text-destructive"
-              onClick={() => {
-                const desk = purging
-                setPurging(null)
-                if (desk) void act(desk, "purge")
-              }}
-              size="sm"
-              variant="outline"
-            >
-              Delete
-            </Button>
-          </DialogFooter>
+          </div>
+          {phone ? (
+            <SlideToConfirm key={purging?.name ?? ""} disabled={false} label="Slide to delete" onConfirm={purge} />
+          ) : (
+            <div className="flex justify-end gap-2">
+              <DialogClose asChild><Button size="sm" variant="ghost">Cancel</Button></DialogClose>
+              <Button onClick={purge} size="sm" variant="destructive">Delete</Button>
+            </div>
+          )}
         </DialogContent>
       </Dialog>
     </div>

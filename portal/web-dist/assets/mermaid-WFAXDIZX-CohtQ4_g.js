@@ -1,1 +1,0 @@
-export{i as Mermaid}from"./dist-BwUKyRo5.js";

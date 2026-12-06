@@ -2,7 +2,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import YAML from "yaml";
 import { z } from "zod";
-import type { McpServerConfig } from "../config/index.ts";
+import { loadProfileEnv, type McpServerConfig } from "../config/index.ts";
 import { defineTool, type ToolRegistry } from "../tools/registry.ts";
 import { McpConnection, type McpToolInfo, transportKind } from "./client.ts";
 import { McpTokenStore, refreshIfNeeded } from "./oauth.ts";
@@ -84,6 +84,11 @@ export class McpManager {
     return join(this.#profileHome, "mcp-tokens");
   }
 
+  /** Read on every connect, so a token rewritten in the profile's .env works without a restart. */
+  #currentEnv(): Record<string, string | undefined> {
+    return { ...(this.#env ?? process.env), ...loadProfileEnv(this.#profileHome) };
+  }
+
   #entry(name: string): ServerEntry {
     const entry = this.#servers.get(name);
     if (!entry) throw new Error(`No MCP server named "${name}"`);
@@ -102,7 +107,7 @@ export class McpManager {
     entry.error = null;
     let connection: McpConnection | null = null;
     try {
-      connection = new McpConnection(name, entry.config, { tokenDir: this.#tokenDir, env: this.#env, fetch: this.#fetch });
+      connection = new McpConnection(name, entry.config, { tokenDir: this.#tokenDir, env: this.#currentEnv(), fetch: this.#fetch });
       await connection.connect();
       entry.tools = await connection.listTools();
       entry.connection = connection;
@@ -174,8 +179,8 @@ export class McpManager {
           source: `mcp:${name}`,
           execute: async (args, ctx) => {
             let live = this.#servers.get(name)?.connection;
-            if (!live?.connected) {
-              // The server went away (crash, idle close): reconnect once before failing the call.
+            if (!live?.connected || live.headersChanged(this.#currentEnv())) {
+              // The server went away (crash, idle close) or its .env token changed: reconnect once before failing the call.
               const restarted = await this.start(name);
               live = this.#servers.get(name)?.connection;
               if (restarted.state !== "connected" || !live) return { error: `MCP server "${name}" is ${restarted.state}: ${restarted.error ?? ""}` };
@@ -229,7 +234,7 @@ export class McpManager {
   async test(name: string): Promise<{ ok: boolean; tools: string[]; error: string | null; elapsed_ms: number }> {
     const entry = this.#entry(name);
     const started = Date.now();
-    const conn = new McpConnection(name, entry.config, { tokenDir: this.#tokenDir, env: this.#env, fetch: this.#fetch });
+    const conn = new McpConnection(name, entry.config, { tokenDir: this.#tokenDir, env: this.#currentEnv(), fetch: this.#fetch });
     try {
       await conn.connect();
       const tools = await conn.listTools();

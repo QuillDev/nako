@@ -155,6 +155,21 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
         throw error;
       }
     },
+    "GET /api/gateway/context": async (request) => {
+      signedIn(request);
+      const params = query(request);
+      const platform = params.get("platform") || "", channel = params.get("channel") || "", message = params.get("message") || "";
+      const dir = params.get("dir") || "around";
+      if (!/^[a-z]{1,20}$/.test(platform) || !channel || channel.length > 200 || !message || message.length > 200 || !/^(around|older|newer)$/.test(dir)) {
+        throw rawJsonError(400, '{"error":"Invalid context request"}');
+      }
+      try {
+        return json(await call("gateway_context", platform, channel, message, dir));
+      } catch (error) {
+        if (error instanceof PyValueError) throw rawJsonError(404, '{"error":"No message with that id"}');
+        throw error;
+      }
+    },
     "GET /api/commands": async (request) => {
       signedIn(request);
       return json(await call("commands"));

@@ -2,7 +2,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renam
 import { join } from "node:path";
 import { resolveDocStoreRoot } from "../docs-view.ts";
 import { buildErpBackend, DEFAULT_ERP_SERVER_NAME, type ErpContextBackend } from "./erp.ts";
-import { extractPdfPages, extractPptxMarkdown } from "./extract.ts";
+import { extractPdfPages, extractPdfSlides, extractPptxSlides, renderPdfToPngs, type SlideMeta } from "./extract.ts";
 import {
   DOC_MIME,
   FOLDER_MIME,
@@ -322,6 +322,8 @@ type PulledDriveContent = {
   chunks: DocChunkInput[];
   extraMeta: Record<string, unknown>;
   headRev: string;
+  slidesMeta?: SlideMeta[];
+  pdfBytes?: Uint8Array;
 };
 
 async function pullGoogleDocContent(
@@ -353,6 +355,40 @@ async function pullGoogleDocContent(
   };
 }
 
+async function pullGoogleSlidesContent(
+  store: DocStore,
+  backend: GoogleBackend,
+  docId: string,
+  fileId: string,
+  fileMeta: DriveFileMeta,
+  webLink: string,
+  headRev: string,
+): Promise<PulledDriveContent> {
+  const revisionKey = slidePreviewRevisionKey(fileMeta, headRev);
+  let pdfBytes = revisionKey ? store.readCachedSlidePdf(docId, revisionKey) : null;
+  if (!pdfBytes && backend.exportPresentationPdf) {
+    try {
+      pdfBytes = await backend.exportPresentationPdf(fileId, fileMeta.exportLinks?.["application/pdf"]);
+    } catch {
+      pdfBytes = null;
+    }
+  }
+  const extracted =
+    pdfBytes && pdfBytes.length > 0
+      ? extractPdfSlides(pdfBytes)
+      : extractPptxSlides(await backend.exportPresentationPptx(fileId));
+  let mdText = extracted.markdown;
+  if (mdText && !mdText.endsWith("\n")) mdText += "\n";
+  return {
+    files: { "content.md": mdText },
+    chunks: chunkMarkdownDoc(mdText, { webViewLink: webLink }),
+    extraMeta: {},
+    headRev,
+    slidesMeta: extracted.slidesMeta,
+    ...(pdfBytes && pdfBytes.length > 0 ? { pdfBytes } : {}),
+  };
+}
+
 function isPlainTextFile(mime: string, lowerName: string): boolean {
   return (
     mime.startsWith("text/") ||
@@ -363,8 +399,11 @@ function isPlainTextFile(mime: string, lowerName: string): boolean {
 }
 
 async function extractDriveContent(
+  store: DocStore,
   backend: GoogleBackend,
+  docId: string,
   fileId: string,
+  fileMeta: DriveFileMeta,
   name: string,
   mime: string,
   webLink: string,
@@ -377,11 +416,20 @@ async function extractDriveContent(
     const pulled = await pullSheetTabs(backend, fileId);
     return { files: pulled.files, chunks: chunkSheetTabs(pulled.tabsData, { fileId, webViewLink: webLink }), extraMeta: {}, headRev };
   }
-  if (mime === SLIDES_MIME || mime === PPTX_MIME || lowerName.endsWith(".pptx")) {
-    const raw = mime === SLIDES_MIME ? await backend.exportPresentationPptx(fileId) : await backend.downloadFileBytes(fileId);
-    let mdText = extractPptxMarkdown(raw);
+  if (mime === SLIDES_MIME) {
+    return pullGoogleSlidesContent(store, backend, docId, fileId, fileMeta, webLink, headRev);
+  }
+  if (mime === PPTX_MIME || lowerName.endsWith(".pptx")) {
+    const extracted = extractPptxSlides(await backend.downloadFileBytes(fileId));
+    let mdText = extracted.markdown;
     if (mdText && !mdText.endsWith("\n")) mdText += "\n";
-    return { files: { "content.md": mdText }, chunks: chunkMarkdownDoc(mdText, { webViewLink: webLink }), extraMeta: {}, headRev };
+    return {
+      files: { "content.md": mdText },
+      chunks: chunkMarkdownDoc(mdText, { webViewLink: webLink }),
+      extraMeta: {},
+      headRev,
+      slidesMeta: extracted.slidesMeta,
+    };
   }
   if (mime === PDF_MIME || lowerName.endsWith(".pdf")) {
     const pages = extractPdfPages(await backend.downloadFileBytes(fileId));
@@ -454,7 +502,8 @@ export async function pullDriveFile(
 
   const folderPath = await ensureFolderAncestors(store, backend, acct, parents);
   const webLink = fileMeta.webViewLink ?? "";
-  const pulled = await extractDriveContent(backend, fileId, name, mime, webLink, fileMeta.headRevisionId ?? "", options.docJson);
+  const headRev = fileMeta.headRevisionId ?? "";
+  const pulled = await extractDriveContent(store, backend, docId, fileId, fileMeta, name, mime, webLink, headRev, options.docJson);
 
   const saved = store.saveDocument({
     docId,
@@ -480,8 +529,41 @@ export async function pullDriveFile(
     extraMeta: pulled.extraMeta,
     allowDirty: options.allowDirty,
   });
+  if (mime === SLIDES_MIME && pulled.pdfBytes) {
+    syncSlidePreviews(store, docId, fileMeta, pulled.headRev, saved.commit, pulled.pdfBytes, pulled.slidesMeta ?? []);
+  }
   if (options.track ?? true) store.addTrackedFile(acct, fileId);
   return saved;
+}
+
+function slidePreviewRevisionKey(fileMeta: DriveFileMeta, headRev: string): string {
+  const version = fileMeta.version != null ? String(fileMeta.version) : "";
+  const modifiedTime = fileMeta.modifiedTime ?? "";
+  const revParts = [
+    version ? `v=${version}` : "",
+    modifiedTime ? `m=${modifiedTime}` : "",
+    headRev ? `r=${headRev}` : "",
+  ].filter(Boolean);
+  return revParts.join("|");
+}
+
+function syncSlidePreviews(
+  store: DocStore,
+  docId: string,
+  fileMeta: DriveFileMeta,
+  headRev: string,
+  commit: string,
+  pdfBytes: Uint8Array,
+  slidesMeta: SlideMeta[],
+): void {
+  const revisionKey = slidePreviewRevisionKey(fileMeta, headRev) || `c=${commit}`;
+  if (store.hasFreshSlidePreview(docId, revisionKey)) return;
+  try {
+    const slidePngs = renderPdfToPngs(pdfBytes);
+    store.saveSlidePreviews({ docId, revisionKey, pdfBytes, slidePngs, slidesMeta });
+  } catch {
+    // Fail-soft: keep markdown/FTS5 sync healthy when gs is absent or rendering fails.
+  }
 }
 
 function loadJsonState<T>(store: DocStore, key: string): Record<string, T> {

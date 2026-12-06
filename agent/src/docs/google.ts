@@ -11,7 +11,7 @@ export const PDF_MIME = "application/pdf";
 export const DRIVE_META_FIELDS =
   "id,name,mimeType,parents,owners(emailAddress,displayName)," +
   "modifiedTime,version,headRevisionId,lastModifyingUser(emailAddress,displayName)," +
-  "webViewLink,md5Checksum,size,trashed";
+  "webViewLink,exportLinks,md5Checksum,size,trashed";
 
 export type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>;
 
@@ -26,6 +26,7 @@ export type DriveFileMeta = {
   version?: string | number;
   headRevisionId?: string;
   webViewLink?: string;
+  exportLinks?: Record<string, string>;
   md5Checksum?: string;
   size?: string | number;
   trashed?: boolean;
@@ -69,6 +70,7 @@ export interface GoogleBackend {
   getDocument(docId: string): Promise<Record<string, unknown>>;
   exportDocMarkdown(fileId: string): Promise<string>;
   exportPresentationPptx(fileId: string): Promise<Uint8Array>;
+  exportPresentationPdf?(fileId: string, exportUrl?: string): Promise<Uint8Array>;
   getSpreadsheetMeta(sheetId: string): Promise<SpreadsheetMeta>;
   batchGetSheetValues(sheetId: string, ranges: string[], valueRenderOption?: "FORMATTED_VALUE" | "FORMULA"): Promise<ValueRange[]>;
   downloadFileBytes(fileId: string): Promise<Uint8Array>;
@@ -201,6 +203,22 @@ function parseRetryAfter(headers: Headers): number | null {
 
 const DEFAULT_GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token";
 const TOKEN_REFRESH_SKEW_MS = 60_000;
+
+function safeGoogleExportUrl(raw: string | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "https:") return null;
+    if (u.hostname !== "docs.google.com" && u.hostname !== "www.googleapis.com") return null;
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+function isPdfHeader(bytes: Uint8Array): boolean {
+  return bytes.length >= 5 && bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46 && bytes[4] === 0x2d;
+}
 
 export class RealGoogleBackend implements GoogleBackend {
   apiCalls = 0;
@@ -410,6 +428,21 @@ export class RealGoogleBackend implements GoogleBackend {
 
   async exportPresentationPptx(fileId: string): Promise<Uint8Array> {
     const params = new URLSearchParams({ mimeType: PPTX_MIME });
+    const res = await this.#request(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/export?${params.toString()}`);
+    return new Uint8Array(await res.arrayBuffer());
+  }
+
+  async exportPresentationPdf(fileId: string, exportUrl?: string): Promise<Uint8Array> {
+    const directUrl = safeGoogleExportUrl(exportUrl) ??
+      `https://docs.google.com/feeds/download/presentations/Export?id=${encodeURIComponent(fileId)}&exportFormat=pdf`;
+    try {
+      const res = await this.#request(directUrl);
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (isPdfHeader(bytes)) return bytes;
+    } catch {
+      // Fall back to Drive API export if the direct web export link fails.
+    }
+    const params = new URLSearchParams({ mimeType: PDF_MIME });
     const res = await this.#request(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/export?${params.toString()}`);
     return new Uint8Array(await res.arrayBuffer());
   }

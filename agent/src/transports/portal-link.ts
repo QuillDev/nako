@@ -17,7 +17,7 @@ import type { SessionRow } from "../db/schemas.ts";
 import type { MessageSender } from "../db/sessions.ts";
 import type { GatewayState } from "../gateway/handover.ts";
 import type { ActiveTurnSnapshot, InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
-import { DocNotFoundError, listCachedDocs, readCachedDocContent, searchCachedDocs } from "../docs-view.ts";
+import { DocNotFoundError, listCachedDocs, readCachedDocContent, resolveCachedDocAsset, searchCachedDocs } from "../docs-view.ts";
 import { startTally } from "../trace.ts";
 import { groupBy, phasesOf, timedTurns, turnSteps } from "../trace-report.ts";
 
@@ -46,7 +46,7 @@ export const BACKEND_SYNC = [
   "mcp_signin", "mcp_cancel_signin", "mcp_oauth_callback", "model_options", "set_model_options", "session_model",
   "slack_judge", "set_slack_judge",
   "chat_votes", "set_vote", "gateway_log", "gateway_filters", "gateway_message", "gateway_context", "active_turns",
-  "docs_list", "docs_read", "docs_search",
+  "docs_list", "docs_read", "docs_search", "docs_asset",
 ] as const;
 export const BACKEND_ASYNC = ["restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "resolve", "set_session_model"] as const;
 export const HUB_CALLS = [
@@ -670,6 +670,14 @@ export class PortalLink {
       },
       docs_search: (query: string, limit?: number | null) =>
         searchCachedDocs(rt.profileHome(rt.profile), String(query ?? ""), typeof limit === "number" ? limit : 30),
+      docs_asset: (docId: string, name: string) => {
+        try {
+          return resolveCachedDocAsset(rt.profileHome(rt.profile), String(docId ?? ""), String(name ?? ""));
+        } catch (error) {
+          if (error instanceof DocNotFoundError) throw new ValueError(error.message);
+          throw error;
+        }
+      },
       chat_votes: async (session: string) => {
         const row = await this.#portalSession(String(session));
         return row ? rt.votes.portalVotes(row.id) : {};

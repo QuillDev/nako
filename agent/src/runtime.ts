@@ -658,6 +658,16 @@ export class NakoRuntime {
   async #continueHandoff(from: SessionRow, profile: string, settings: TurnSettings, sink: TurnSink, handoff: Handoff,
     queued: QueuedSteer[]): Promise<TurnOutput> {
     const next = await span("hand off thread", () => this.store.handOff(from.id));
+    if (!next) {
+      // Another turn already continued this chat. Messages only this turn held go to that thread.
+      const live = (await this.store.liveSession(from.id)) ?? from;
+      for (const message of queued) {
+        await this.store.appendMessage({ sessionId: live.id, role: "user", content: message.content, promptImages: message.promptImages, sender: message.sender });
+      }
+      const output: TurnOutput = { text: "", outcome: "success", persisted: true };
+      await sink.finished?.(live, output);
+      return output;
+    }
     const name = (from.title ?? "").replace(/\s+/g, " ").replaceAll('"', "'").slice(0, 80) || "untitled";
     await this.store.appendMessage({
       sessionId: next.id, role: "user", sender: { type: "agent", id: from.id }, displayKind: HANDOFF_KIND,

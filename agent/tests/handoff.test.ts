@@ -179,6 +179,17 @@ test("a turn the provider measured near the line hands off on the next message's
   expect(wires).toHaveLength(3);
 });
 
+test("a thread that was already handed off is not continued a second time", async () => {
+  const { runtime, first } = await setup("");
+  const next = (await runtime.store.handOff(first.id))!;
+
+  expect(await runtime.store.handOff(first.id)).toBeNull();
+
+  const chats = await runtime.store.db.selectFrom("sessions").select("id").where("chat_id", "=", "chat-1").execute();
+  expect(chats.map((row) => row.id).toSorted()).toEqual([first.id, next.id].toSorted());
+  expect((await runtime.findChat("portal", "chat-1"))?.id).toBe(next.id);
+});
+
 test("stale session ids keep resolving to the live thread across handoffs", async () => {
   const { PortalLink } = await import("../src/transports/portal-link.ts");
   const { createGroupTools } = await import("../src/tools/groups.ts");
@@ -187,8 +198,8 @@ test("stale session ids keep resolving to the live thread across handoffs", asyn
   await runtime.store.appendMessage({ sessionId: first.id, role: "user", content: "findable_pre_handoff_marker" });
   await writeTaskOrigin(runtime.store, first.id, { replyTo: "slack:C1:1.0", rules: "keep it short" });
 
-  const mid = await runtime.store.handOff(first.id);
-  const live = await runtime.store.handOff(mid.id);
+  const mid = (await runtime.store.handOff(first.id))!;
+  const live = (await runtime.store.handOff(mid.id))!;
   await runtime.store.appendMessage({ sessionId: live.id, role: "assistant", content: "reply on live thread" });
 
   // Batch lookups map every segment to the same stable chat id and resolve both chat_id and legacy session ids to the live session.

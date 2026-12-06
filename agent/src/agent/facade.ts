@@ -187,8 +187,8 @@ export type AgentFacadeOptions = {
 /** The live tool id a turn sends while it writes a handoff note. */
 const HANDOFF_LIVE_ID = "handoff";
 
-/** How to find earlier context; history_query's own description holds the tables. */
-const LOOKUP_HINT = "Past context: before answering about earlier work, a person, a decision, or anything Slack or Discord said, look it up with history_query (read-only SQL over every chat, tool call and Slack/Discord message) instead of guessing. Search wide first (FTS or LIKE), then read the matching thread.";
+/** How to find what isn't in context; search_context's own description holds the row shape. */
+const LOOKUP_HINT = "Finding what isn't in your context: before answering about earlier work, a person, a decision, a doc, or anything Slack or Discord said, look it up instead of guessing. First decide where the answer most likely lives from what's asked (a decision or ask: Slack, Discord and past chats; a spec, plan or number: docs; a meeting: Calendar, then docs; whether something shipped: GitHub; ledger facts: the ERP docs and the data). search_context searches chats, Slack, Discord and cached docs in one call; start there with plain words, narrow with channels, dates or sql, then read the matching thread or doc. Then check the other sources (Gmail, Calendar, GitHub, live data, Drive beyond the cache) before saying it isn't there. If nothing turns up, say where you looked and offer to ask whoever would know.";
 
 /** What a Discord guest may use: searching the web, and nothing that reads this machine or the network behind it. */
 const GUEST_TOOLS = new Set(["web_search"]);
@@ -213,7 +213,7 @@ const TOOLSET_BY_TOOL: Record<string, string> = {
   skill_view: "skills",
   skill_manage: "skills",
   session_search: "session_search",
-  history_query: "session_search",
+  search_context: "session_search",
   todo_list: "todo",
   secret_list: "secrets",
   secret_request: "secrets",

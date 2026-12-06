@@ -89,7 +89,7 @@ const HANDOFF_PROMPT = (reason: string) => `[This thread is being handed off to 
 - decisions, constraints and preferences the user stated in this thread
 - exact paths, branches, PRs, ids, commands and numbers you'll need
 - anything you promised the user
-Keep it dense; leave out anything you can look up again. The new thread can read this one in full with history_query, so name what to look up rather than pasting long output. The user's messages since your last reply are copied after your note and answered in the next thread: don't answer or repeat them here. Write only the note: no greeting, no sign-off.]`;
+Keep it dense; leave out anything you can look up again. The new thread can read this one in full with search_context, so name what to look up rather than pasting long output. The user's messages since your last reply are copied after your note and answered in the next thread: don't answer or repeat them here. Write only the note: no greeting, no sign-off.]`;
 
 /** The abort reason when Nako is restarting, so a stopped tool says why. */
 export class RestartInterrupt extends Error {

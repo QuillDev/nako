@@ -190,13 +190,16 @@ export class SessionStore {
 
   /**
    * Ends a chat's session and opens the one that continues it on the same chat: the same title,
-   * model and settings, linked back through parent_session_id. Returns the new session.
+   * model and settings, linked back through parent_session_id. Returns the new session, or null
+   * when the session had already ended, so one thread is never continued twice.
    */
-  async handOff(fromId: string): Promise<SessionRow> {
+  async handOff(fromId: string): Promise<SessionRow | null> {
     const from = await this.getSession(fromId);
     if (!from) throw new Error(`No session ${fromId}`);
     const next = await this.#appDb.db.transaction().execute(async (trx) => {
-      await trx.updateTable("sessions").set({ ended_at: Date.now() / 1000, end_reason: "handoff" }).where("id", "=", fromId).execute();
+      const ended = await trx.updateTable("sessions").set({ ended_at: Date.now() / 1000, end_reason: "handoff" })
+        .where("id", "=", fromId).where("ended_at", "is", null).executeTakeFirst();
+      if (!ended.numUpdatedRows) return null;
       const store = new SessionStore({ ...this.#appDb, db: trx });
       const created = await store.createSession({
         source: from.source, chatId: from.chat_id, chatType: from.chat_type, userId: from.user_id, displayName: from.display_name,
@@ -210,7 +213,7 @@ export class SessionStore {
       }
       return created;
     });
-    return (await this.getSession(next.id))!;
+    return next && (await this.getSession(next.id))!;
   }
 
   async getSession(id: string): Promise<SessionRow | null> {

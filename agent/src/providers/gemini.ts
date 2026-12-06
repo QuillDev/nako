@@ -165,8 +165,7 @@ function geminiUsage(u: Json): UsageStats {
 
 // The CLI has clipped flattened user prompts around 192 KB without returning an error.
 const AGY_PROMPT_LIMIT_BYTES = 180_000;
-// A warm agy process holds ~300 MB, so keep few and let idle ones go.
-const AGY_WARM_LIMIT = 6;
+// A warm agy process holds ~300 MB, so let idle ones go.
 const AGY_IDLE_MS = 15 * 60_000;
 
 type Image = Extract<ContentPart, { type: "image" }>;
@@ -259,7 +258,7 @@ export class AntigravityClient implements ProviderClient {
 
   readonly #timeoutMs: number;
   readonly #profileHome?: string;
-  /** Live conversations by chat, least recently used first. */
+  /** Live conversations by chat. */
   readonly #warm = new Map<string, WarmSession>();
   #closed = false;
 
@@ -310,9 +309,7 @@ export class AntigravityClient implements ProviderClient {
   /** Sends the messages agy hasn't seen and keeps the conversation for the chat's next request. */
   async *#continue(sessionId: string, warm: WarmSession, delta: ChatMessage[], prints: string[],
     host: AgentToolHost | undefined, signal: AbortSignal | undefined): AsyncGenerator<StreamEvent> {
-    this.#warm.delete(sessionId);
     this.#warm.set(sessionId, warm);
-    this.#evict();
     const images = [...warm.images];
     const prompt = formatAgyPrompt(delta, images);
     if (warm.seen.length) checkPromptBytes(this.id, prompt, "");
@@ -358,13 +355,6 @@ export class AntigravityClient implements ProviderClient {
     clearTimeout(warm.idle);
     if (this.#warm.get(sessionId) === warm) this.#warm.delete(sessionId);
     void warm.session.close();
-  }
-
-  #evict(): void {
-    for (const [sessionId, warm] of this.#warm) {
-      if (this.#warm.size <= AGY_WARM_LIMIT) return;
-      if (!warm.busy) this.#drop(sessionId, warm);
-    }
   }
 
   async close(): Promise<void> {

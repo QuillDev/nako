@@ -17,6 +17,9 @@ import type { SessionRow } from "../db/schemas.ts";
 import type { MessageSender } from "../db/sessions.ts";
 import type { GatewayState } from "../gateway/handover.ts";
 import type { ActiveTurnSnapshot, InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
+import { liveProfileConfig } from "../config/index.ts";
+import type { DesktopManager } from "../desktops/manager.ts";
+import { desktopManager } from "../desktops/reaper.ts";
 import { DocNotFoundError, listCachedDocs, readCachedDocContent, resolveCachedDocAsset, searchCachedDocs } from "../docs-view.ts";
 import { startTally } from "../trace.ts";
 import { groupBy, phasesOf, timedTurns, turnSteps } from "../trace-report.ts";
@@ -46,7 +49,7 @@ export const BACKEND_SYNC = [
   "mcp_signin", "mcp_cancel_signin", "mcp_oauth_callback", "model_options", "set_model_options", "session_model",
   "slack_judge", "set_slack_judge",
   "chat_votes", "set_vote", "gateway_log", "gateway_filters", "gateway_message", "gateway_context", "active_turns",
-  "docs_list", "docs_read", "docs_search", "docs_asset",
+  "docs_list", "docs_read", "docs_search", "docs_asset", "desktops", "desktop_stop", "desktop_purge",
 ] as const;
 export const BACKEND_ASYNC = ["restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "resolve", "set_session_model"] as const;
 export const HUB_CALLS = [
@@ -678,6 +681,18 @@ export class PortalLink {
           throw error;
         }
       },
+      desktops: async () => {
+        const rows = await this.#desktops().statuses();
+        // The owner's chat as the portal links it: the live session after handoffs, when it's a portal chat.
+        const ownerChat = async (owner: string | null) => {
+          const live = owner ? await this.#livePortalSession(owner) : null;
+          return live?.source === "portal" ? live.id : null;
+        };
+        return Promise.all(rows.map(async (d) => ({ name: d.name, state: d.state, since: d.since, viewer: d.viewer, cdp: d.cdp, pinned: d.pinned,
+          owner: d.owner, owner_chat: await ownerChat(d.owner) })));
+      },
+      desktop_stop: (name: string) => this.#desktopAction(name, (m) => m.stop(String(name))),
+      desktop_purge: (name: string) => this.#desktopAction(name, (m) => m.purge(String(name))),
       chat_votes: async (session: string) => {
         const row = await this.#portalSession(String(session));
         return row ? rt.votes.portalVotes(row.id) : {};
@@ -698,6 +713,21 @@ export class PortalLink {
         return null;
       },
     };
+  }
+
+  #desktops() {
+    return desktopManager(liveProfileConfig(this.runtime.profileHome(this.runtime.profile)), this.runtime.rootHome);
+  }
+
+  async #desktopAction(name: string, act: (manager: DesktopManager) => Promise<void>) {
+    const manager = this.#desktops();
+    if (!manager.read(String(name))) throw new ValueError("No desktop with that name");
+    try {
+      await act(manager);
+    } catch (error) {
+      throw new ValueError(error instanceof Error ? error.message : String(error));
+    }
+    return null;
   }
 
   #settingsMethods() {

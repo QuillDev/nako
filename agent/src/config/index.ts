@@ -80,6 +80,24 @@ export const AppConfigSchema = z
       })
       .optional(),
     browser: z.record(z.string(), z.unknown()).optional(),
+    desktops: z
+      .looseObject({
+        root: z.string().optional(),
+        unit_dir: z.string().optional(),
+        unit_prefix: z.string().optional(),
+        viewer_url: z.string().optional(),
+        expose_command: z.string().optional(),
+        unexpose_command: z.string().optional(),
+        idle_minutes: z.number().min(0).optional(),
+        display_base: z.number().int().positive().optional(),
+        port_base: z.number().int().positive().optional(),
+        max_slots: z.number().int().positive().optional(),
+        geometry: z.string().optional(),
+        chrome: z.string().optional(),
+        session_command: z.string().optional(),
+        novnc_dir: z.string().optional(),
+      })
+      .optional(),
     image_gen: z.record(z.string(), z.unknown()).optional(),
     prompt_caching: z.record(z.string(), z.unknown()).optional(),
     compression: z.record(z.string(), z.unknown()).optional(),

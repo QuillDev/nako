@@ -30,6 +30,7 @@ import {
 } from "@/lib/docs"
 import { cn } from "@/lib/utils"
 import { DocReader } from "./docs-reader"
+import { SectionJump } from "./docs-jump"
 import { PageHeader } from "./header"
 
 type JumpTarget = {
@@ -159,21 +160,15 @@ function FolderTree({
   closed,
   docId,
   activeDocId,
-  headings,
-  activeAnchor,
   onToggleFolder,
   onOpenDoc,
-  onSelectHeading,
 }: {
   groups: FolderGroup[]
   closed: Set<string>
   docId: string | null
   activeDocId: string | null
-  headings: DocHeading[]
-  activeAnchor: string | null
   onToggleFolder: (folder: string) => void
   onOpenDoc: (docId: string) => void
-  onSelectHeading: (id: string) => void
 }) {
   return (
     <div className="flex flex-col gap-1">
@@ -216,24 +211,6 @@ function FolderTree({
                         <span className="min-w-0 flex-1 truncate">{doc.name}</span>
                         {sub && <span className="shrink-0 text-[11px] text-muted-foreground">{sub}</span>}
                       </button>
-                      {selected && headings.length > 0 && (
-                        <div className={cn("my-1 ml-5 flex flex-col gap-0.5 border-l pl-2.5", !docId && "hidden md:flex")}>
-                          {headings.map((h) => (
-                            <button
-                              className={cn(
-                                "truncate rounded px-1.5 py-1 text-left text-xs transition-colors hover:text-foreground",
-                                activeAnchor === h.id ? "text-foreground" : "text-muted-foreground",
-                              )}
-                              key={h.id}
-                              onClick={() => onSelectHeading(h.id)}
-                              title={h.text}
-                              type="button"
-                            >
-                              {h.text}
-                            </button>
-                          ))}
-                        </div>
-                      )}
                     </div>
                   )
                 })}
@@ -257,12 +234,9 @@ function DocsRailBody({
   closedFolders,
   docId,
   activeDocId,
-  headings,
-  resolvedAnchor,
   onToggleFolder,
   onOpenDoc,
   onOpenHit,
-  onSelectHeading,
 }: {
   list: DocsListResponse | null
   listError: string
@@ -274,12 +248,9 @@ function DocsRailBody({
   closedFolders: Set<string>
   docId: string | null
   activeDocId: string | null
-  headings: DocHeading[]
-  resolvedAnchor: string | null
   onToggleFolder: (folder: string) => void
   onOpenDoc: (docId: string) => void
   onOpenHit: (hit: DocSearchHit, key: string) => void
-  onSelectHeading: (id: string) => void
 }) {
   if (listError) {
     return (
@@ -308,14 +279,11 @@ function DocsRailBody({
   }
   return (
     <FolderTree
-      activeAnchor={resolvedAnchor}
       activeDocId={activeDocId}
       closed={closedFolders}
       docId={docId}
       groups={groups}
-      headings={headings}
       onOpenDoc={onOpenDoc}
-      onSelectHeading={onSelectHeading}
       onToggleFolder={onToggleFolder}
     />
   )
@@ -470,12 +438,18 @@ function DocsHeader({
   list,
   railCollapsed,
   onToggleRail,
+  headings,
+  activeAnchor,
+  onSelectHeading,
 }: {
   docId: string | null
   activeTitle: string | null
   list: DocsListResponse | null
   railCollapsed: boolean
   onToggleRail: () => void
+  headings: DocHeading[]
+  activeAnchor: string | null
+  onSelectHeading: (id: string) => void
 }) {
   const railLabel = railCollapsed ? "Show docs list" : "Hide docs list"
   const title = docId && activeTitle ? (
@@ -490,6 +464,7 @@ function DocsHeader({
     <PageHeader back={docId ? () => navigate("#/docs") : undefined} title={title}>
       <div className="flex items-center gap-1">
         <SyncChip list={list} />
+        <SectionJump activeAnchor={activeAnchor} headings={headings} onSelectHeading={onSelectHeading} />
         <Button
           aria-label={railLabel}
           className="hidden text-muted-foreground md:inline-flex"
@@ -663,6 +638,9 @@ export function Docs({ docId, tab }: { docId: string | null; tab: string | null 
         activeTitle={meta.activeTitle}
         docId={docId}
         list={list}
+        activeAnchor={meta.anchorId}
+        headings={meta.visibleHeadings}
+        onSelectHeading={selectHeading}
         onToggleRail={toggleRail}
         railCollapsed={railCollapsed}
       />
@@ -683,16 +661,13 @@ export function Docs({ docId, tab }: { docId: string | null; tab: string | null 
               closedFolders={closedFolders}
               docId={docId}
               groups={groups}
-              headings={meta.visibleHeadings}
               hits={hits}
               list={list}
               listError={listError}
               onOpenDoc={openDoc}
               onOpenHit={openHit}
-              onSelectHeading={selectHeading}
               onToggleFolder={toggleFolder}
               query={query}
-              resolvedAnchor={meta.anchorId}
               searching={searching}
             />
           </div>

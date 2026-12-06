@@ -7,6 +7,10 @@ import type { SecretsVault } from "../vault/vault.ts";
 import { createAccessTools } from "./access.ts";
 import { BrowserSessions, createBrowserTools } from "./browser.ts";
 import { createComputerUseTools } from "./computer_use.ts";
+import { createDesktopTools } from "./desktop.ts";
+import { DesktopManager } from "../desktops/manager.ts";
+import { desktopsConfig } from "../desktops/reaper.ts";
+import { getRootHome, liveProfileConfig } from "../config/index.ts";
 import { type CronJob, createCronTools } from "./cron.ts";
 import { createDocSearchTools } from "./docs.ts";
 import { CodeWorkerPool, createExecuteCodeTools } from "./execute_code.ts";
@@ -33,6 +37,7 @@ const DEFERRED = new Set([
   "access_manage",
   "browser_vault",
   "computer_use",
+  "desktop",
   "cronjob_manage",
   "doc_search",
   "image_generate",
@@ -56,6 +61,8 @@ const DEFERRED = new Set([
 
 export type BuiltinToolDeps = {
   profileHome: string;
+  /** The Nako root desktops live under; defaults to $NAKO_BUN_HOME. */
+  rootHome?: string;
   config?: AppConfig;
   env?: Record<string, string | undefined>;
   skills?: SkillsStore;
@@ -105,6 +112,21 @@ export function createBuiltinTools(deps: BuiltinToolDeps): BuiltinTools {
   const pool = new CodeWorkerPool();
   const browserSessions = new BrowserSessions();
   const browserCfg = deps.config?.browser ?? {};
+  const rootHome = deps.rootHome ?? getRootHome();
+  const desktopConfig = () => {
+    try {
+      return liveProfileConfig(deps.profileHome);
+    } catch {
+      return deps.config;
+    }
+  };
+  const desktopEndpoint = (name: string) => {
+    const manager = new DesktopManager(desktopsConfig(desktopConfig()), rootHome);
+    const desk = manager.read(name);
+    if (!desk) return null;
+    manager.touch(name);
+    return `http://127.0.0.1:${desk.cdpPort}`;
+  };
 
   const tools = [
     ...createFileTools(),
@@ -118,7 +140,9 @@ export function createBuiltinTools(deps: BuiltinToolDeps): BuiltinTools {
       sessions: browserSessions,
       endpoint: typeof browserCfg.cdp_url === "string" ? browserCfg.cdp_url : undefined,
       chromePath: typeof browserCfg.chrome_path === "string" ? browserCfg.chrome_path : undefined,
+      desktopEndpoint,
     }),
+    ...createDesktopTools({ profileHome: deps.profileHome, rootHome, config: desktopConfig }),
     ...createComputerUseTools({ profileHome: deps.profileHome }),
     ...createImageGenTools({ profileHome: deps.profileHome, env, config: deps.config?.image_gen }),
     ...createCronTools({ profileHome: deps.profileHome, runJob: deps.runCronJob, listPresets: deps.listPresets }),

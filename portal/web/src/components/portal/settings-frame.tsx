@@ -1,5 +1,5 @@
 import type { ReactNode } from "react"
-import { CircleAlertIcon, BellIcon, GaugeIcon, BoxesIcon, ChartLineIcon, ChevronRightIcon, KeyRoundIcon, type LucideIcon, BlocksIcon, PlugIcon, ScrollTextIcon, SlidersHorizontalIcon, SparklesIcon, UserIcon } from "lucide-react"
+import { CircleAlertIcon, BellIcon, GaugeIcon, BoxesIcon, ChartLineIcon, ChevronRightIcon, KeyRoundIcon, MonitorIcon, type LucideIcon, BlocksIcon, PlugIcon, ScrollTextIcon, SlidersHorizontalIcon, SparklesIcon, UserIcon } from "lucide-react"
 import { navigate } from "@/hooks/use-portal"
 import { cn } from "@/lib/utils"
 import { PageHeader } from "./header"
@@ -74,6 +74,7 @@ export function SettingsFrame({ page, hasEnvironments, environmentsTitle, unavai
     {
       label: "Machines",
       pages: [
+        { id: "desktops", label: "Desktops", icon: MonitorIcon },
         { id: "environments", label: environmentsTitle || "Environments", icon: BoxesIcon, unavailable: !hasEnvironments },
       ],
     },

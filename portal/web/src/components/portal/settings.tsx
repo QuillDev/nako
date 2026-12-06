@@ -27,6 +27,7 @@ const McpSettings = lazy(() => import("./mcp").then(m => ({ default: m.McpSettin
 const ProvidersSettings = lazy(() => import("./providers").then(m => ({ default: m.ProvidersSettings })))
 const SignOffSettings = lazy(() => import("./sign-off-settings").then(m => ({ default: m.SignOffSettings })))
 const SlackJudgeSettings = lazy(() => import("./slack-judge-settings").then(m => ({ default: m.SlackJudgeSettings })))
+const DesktopsSettings = lazy(() => import("./desktops").then(m => ({ default: m.DesktopsSettings })))
 const EnvironmentsSettings = lazy(() => import("./environments").then(m => ({ default: m.EnvironmentsSettings })))
 const UsageSettings = lazy(() => import("./usage-settings").then(m => ({ default: m.UsageSettings })))
 const ModelPresetSettings = lazy(() => import("./model-preset-settings").then(m => ({ default: m.ModelPresetSettings })))
@@ -252,6 +253,7 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
     secrets: <SecretsSettings onError={setError} />,
     mcp: <McpSettings onError={setError} />,
     environments: <EnvironmentsSettings />,
+    desktops: <DesktopsSettings />,
     account: (
       <>
         <p className="pt-1 pb-1 text-muted-foreground text-xs">Session</p>

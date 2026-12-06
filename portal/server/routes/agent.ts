@@ -59,6 +59,18 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
     }
   }
 
+  /** Stop or purge one desktop; an unknown name or a refused purge (pinned) is a 400. */
+  async function desktopAction(request: Request, method: "desktop_stop" | "desktop_purge", name: string) {
+    signedIn(request);
+    if (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(name)) throw rawJsonError(400, '{"error":"Invalid desktop name"}');
+    try {
+      return json(await call(method, name));
+    } catch (error) {
+      if (error instanceof PyValueError) throw rawJsonError(400, JSON.stringify({ error: error.message }));
+      throw error;
+    }
+  }
+
   return {
     "GET /api/profile": async (request) => {
       signedIn(request);
@@ -181,6 +193,12 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
       signedIn(request);
       return json(await call("commands"));
     },
+    "GET /api/desktops": async (request) => {
+      signedIn(request);
+      return json(await call("desktops"));
+    },
+    "POST /api/desktops/{name}/stop": async (request, params) => desktopAction(request, "desktop_stop", params.name!),
+    "POST /api/desktops/{name}/purge": async (request, params) => desktopAction(request, "desktop_purge", params.name!),
     "GET /api/docs": async (request) => {
       signedIn(request);
       return json(await call("docs_list"));

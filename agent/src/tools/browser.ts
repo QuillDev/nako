@@ -223,6 +223,8 @@ export type BrowserDeps = {
   vault?: SecretsVault;
   endpoint?: string;
   chromePath?: string;
+  /** The CDP url of a Nako desktop by name (and marks it used), or null when there is none. */
+  desktopEndpoint?: (name: string) => string | null;
 };
 
 /** Live browser connections and their code workers, so the host can close them on exit. */
@@ -243,10 +245,10 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
   const pool = sessions.pool;
   const screenshots = new Map<string, string[]>();
   const workspace = join(deps.profileHome, "browser", "workspace");
-  const browserFor = (session: string) => {
+  const browserFor = (session: string, endpoint?: string) => {
     let b = browsers.get(session);
     if (!b) {
-      b = new CdpBrowser({ endpoint: deps.endpoint ?? process.env.NAKO_BROWSER_CDP_URL, profileHome: deps.profileHome, chromePath: deps.chromePath });
+      b = new CdpBrowser({ endpoint: endpoint ?? deps.endpoint ?? process.env.NAKO_BROWSER_CDP_URL, profileHome: deps.profileHome, chromePath: deps.chromePath });
       browsers.set(session, b);
     }
     return b;
@@ -255,15 +257,24 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
   const browserExec = defineTool({
     name: "browser_exec",
     description:
-      "Drive a real Chrome over CDP. `code` runs in a persistent Python (default) or Bun worker with helpers: new_tab(url), goto_url(url), wait_for_load(), page_info(), js(expr), cdp(method, **params), click_at_xy(x, y), fill_input(selector, text), capture_screenshot(). Variables persist per session; files go in the workspace dir (cwd). Screenshots taken come back as images.",
+      "Drive a real Chrome over CDP. `code` runs in a persistent Python (default) or Bun worker with helpers: new_tab(url), goto_url(url), wait_for_load(), page_info(), js(expr), cdp(method, **params), click_at_xy(x, y), fill_input(selector, text), capture_screenshot(). Variables persist per session; files go in the workspace dir (cwd). Screenshots taken come back as images. `desktop` drives the Chrome of a desktop opened with the desktop tool instead of the headless one.",
     parameters: z.object({
       code: z.string().min(1),
       language: z.enum(["python", "bun"]).default("python"),
       session: z.string().regex(/^[\w-]{1,64}$/).default("default"),
+      desktop: z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/).optional(),
       timeout_s: z.number().int().min(1).max(1800).default(300),
     }),
-    execute: async ({ code, language, session, timeout_s }) => {
-      const browser = browserFor(session);
+    execute: async ({ code, language, session: named, desktop, timeout_s }) => {
+      let endpoint: string | undefined;
+      if (desktop) {
+        const found = deps.desktopEndpoint?.(desktop);
+        if (!found) return { error: `no desktop ${desktop}; open it with the desktop tool first` };
+        endpoint = found;
+      }
+      // Keyed by port too, so a desktop purged and opened again on another slot gets a fresh connection.
+      const session = desktop && endpoint ? `desk-${desktop}-${new URL(endpoint).port}` : named;
+      const browser = browserFor(session, endpoint);
       const dir = join(workspace, session);
       mkdirSync(dir, { recursive: true });
       const key = `${session}:${language}`;

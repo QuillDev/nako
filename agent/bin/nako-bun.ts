@@ -27,6 +27,8 @@ import { listCachedDocs, resolveDocStoreRoot } from "../src/docs-view.ts";
 import { DocSyncService } from "../src/docs/service.ts";
 import { hasDocSyncConfigured, loadSyncHealth, runDocSyncCycle } from "../src/docs/sync.ts";
 import { openDatabase } from "../src/db/database.ts";
+import { desktopManager, DesktopReaper } from "../src/desktops/reaper.ts";
+import { runSetup } from "../src/desktops/setup.ts";
 import { describeTarget, migrate } from "../src/migrate/migrator.ts";
 import type { SessionStore } from "../src/db/sessions.ts";
 import { type ActiveTurnSnapshot, type AgentRuntimeFacade, NakoRuntime, type TurnSink } from "../src/runtime.ts";
@@ -58,6 +60,7 @@ const HELP = `nako-bun: the Nako Bun runtime
   secret list | set <name> [--note <text>] | get <name> | remove <name> | run <name> -- <command...>   [--profile <name>]
   slack post <channel>[:<thread_ts>] [--file <path>]... [--blocks <json file>] [--no-previews] < message   post markdown through the Slack connector; prints the ts
   slack edit <channel> <ts> [--blocks <json file>] < message | delete <channel> <ts> | download <file id or url> [--dir <dir>]   [--profile <name>]
+  desktop setup [--install] [--no-test] | list | open <name> | stop <name> | purge <name> | pin <name> | unpin <name>   [--profile <name>]   virtual desktops with a real Chrome
   access [list] | add <list> <id>... | remove <list> <id>...   [--profile <name>]   who may talk to Nako: ${Object.keys(ACCESS_LISTS).join(", ")}
   slack backfill [--channel <id>]... [--dry-run] [--pace <seconds>] [--profile <name>]   rebuild the gateway log from Slack history for chats the bot posted in; safe to rerun; one call every 3s unless --pace says otherwise
   profile list | create <name>
@@ -354,6 +357,7 @@ async function serve(argv: string[]) {
 
   const sendMessage = messageSender(deliverers, () => portal, () => slack);
   const docSyncServices = makeDocSyncServices(runtime, Boolean(values["no-doc-sync"]), sendMessage);
+  const desktopReaper = new DesktopReaper({ profileHome, rootHome: root, store: runtime.store });
 
   const makeScheduler = (prof: string): CronScheduler => {
     const home = runtime.profileHome(prof);
@@ -412,6 +416,7 @@ async function serve(argv: string[]) {
     if (!routed) listen(port);
     console.log(`api: http://127.0.0.1:${apiApp.server?.port}/api (token in ${join(root, "api-token")})`);
     startBackgroundServices(schedulers, docSyncServices);
+    desktopReaper.start();
     if (slack) {
       slack.start().catch((error: unknown) => console.error("slack: couldn't start", error));
       console.log("slack: connecting");
@@ -429,6 +434,7 @@ async function serve(argv: string[]) {
   };
   const dropIngress = async (relay: NonNullable<PortalLink["relay"]>) => {
     stopBackgroundServices(schedulers, docSyncServices);
+    desktopReaper.stop();
     if (listening && !routed) { await apiApp.stop(); listening = false; }
     slack?.stop();
     const session = discord?.suspend() ?? null;
@@ -515,6 +521,7 @@ async function serve(argv: string[]) {
     stopping = true;
     if (portal && !handover.retired) portal.queueRelease(nextServiceRelease());
     stopBackgroundServices(schedulers, docSyncServices);
+    desktopReaper.stop();
     console.log("shutdown: waiting for running turns to finish their tool calls");
     const [{ paused, forced }] = await Promise.all([runtime.drain(drainMs), handover.stopRetiring()]);
     console.log(`shutdown: ${paused} turn(s) saved to continue${forced > 0 ? `, ${forced} had tools stopped at the time limit` : ""}`);
@@ -791,6 +798,30 @@ async function accessCommand(argv: string[]): Promise<void> {
   });
 }
 
+/** Virtual desktops: the clean-machine setup check, and listing, opening, stopping and purging them. */
+async function desktopCommand(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: { profile: { type: "string" }, install: { type: "boolean" }, "no-test": { type: "boolean" } } });
+  const [sub = "list", name] = positionals;
+  const root = getRootHome();
+  const manager = desktopManager(loadProfileConfig(getProfileHome(validateProfileName(values.profile ?? "default"), root)), root);
+  if (sub === "setup") {
+    const report = await runSetup(manager, { install: Boolean(values.install), test: !values["no-test"], log: (line) => console.log(line) });
+    if (report.checks.some((c) => !c.ok) || report.test?.ok === false) process.exitCode = 1;
+    return;
+  }
+  if (sub === "list") {
+    const rows = await manager.statuses();
+    printTable([["name", "state", "owner", "since", "viewer", "cdp"], ...rows.map((d) => [d.name + (d.pinned ? " (pinned)" : ""), d.state, d.owner ?? "-", when(d.since), d.viewer, d.cdp])]);
+    return;
+  }
+  if (!name) fail(`desktop ${sub} <name>`);
+  if (sub === "open") console.log(JSON.stringify(await manager.open(name, null), null, 2));
+  else if (sub === "stop") await manager.stop(name);
+  else if (sub === "purge") await manager.purge(name);
+  else if (sub === "pin" || sub === "unpin") manager.setPinned(name, sub === "pin");
+  else fail(`Unknown desktop command "${sub}"`);
+}
+
 /** Posts, edits, deletes or downloads in Slack through the same connector the gateway uses, for scripts. */
 async function slackCommand(argv: string[]): Promise<void> {
   const [sub, ...rest] = argv;
@@ -1051,7 +1082,7 @@ async function docsCommand(argv: string[]): Promise<void> {
   fail(`Unknown docs command "${sub}". Use "docs sync" or "docs status".`);
 }
 
-const SUBCOMMANDS = { migrate: migrateCommand, cron: cronCommand, docs: docsCommand, sessions: sessionsCommand, secret: secretCommand, slack: slackCommand, access: accessCommand };
+const SUBCOMMANDS = { migrate: migrateCommand, cron: cronCommand, docs: docsCommand, sessions: sessionsCommand, secret: secretCommand, desktop: desktopCommand, slack: slackCommand, access: accessCommand };
 
 /** Runs a command; `serve` keeps running and returns null. */
 export async function main(argv: string[]): Promise<number | null> {

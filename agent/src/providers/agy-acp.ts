@@ -196,7 +196,7 @@ export class AgySession {
 
   private constructor(options: AgySessionOptions) {
     this.#systemPrompt = options.systemPrompt;
-    this.#bridge = options.tools.length ? serveAgyTools(() => this.#turn) : undefined;
+    this.#bridge = options.tools.length ? serveAgyTools(() => this.#turn, options.tools) : undefined;
     this.#geminiDir = privateGeminiDir(options.env, this.#bridge, options.tools);
     this.#proc = Bun.spawn([...options.command, "acp", "--include-default-customizations=false", ...this.#geminiDir.args], {
       cwd: options.cwd,

@@ -3,7 +3,12 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { openDatabase } from "../src/db/database.ts";
+import { AccessStore } from "../src/db/access.ts";
+import { PlatformLog } from "../src/db/platform-log.ts";
+import { SessionStore } from "../src/db/sessions.ts";
 import type { ToolContext } from "../src/providers/types.ts";
+import { createContextTools } from "../src/tools/context.ts";
 import { createBuiltinTools } from "../src/tools/index.ts";
 
 const cleanups: Array<() => unknown> = [];
@@ -182,104 +187,74 @@ function seedDocStore(profileHome: string) {
   return storeRoot;
 }
 
-describe("doc_search", () => {
-  test("searches FTS5 with subtree/type/date filters, excludes trashed, reads doc_id, and logs replayable searches + judgments", async () => {
-    const home = mkdtempSync(join(tmpdir(), "nako-doc-search-"));
+describe("search_context", () => {
+  test("searches chats, Slack and docs in one ranked list of same-shaped rows, with filters, sql and doc reads", async () => {
+    const home = mkdtempSync(join(tmpdir(), "nako-search-context-"));
     cleanups.push(() => rmSync(home, { recursive: true, force: true }));
     const storeRoot = seedDocStore(home);
+    const path = join(home, "state.db");
+    const db = await openDatabase(path);
+    cleanups.push(() => db.close());
+    const store = new SessionStore(db);
+    const access = new AccessStore(store);
 
-    const built = createBuiltinTools({ profileHome: home });
+    // A portal chat from before Slack logging began, and a Slack chat whose messages are also in the platform log.
+    const portal = await store.createSession({ source: "portal", chatId: "p1" });
+    await store.appendMessage({ sessionId: portal.id, role: "user", content: "what did we decide on the vintage curve", timestamp: 1_000 });
+    const slackChat = await store.createSession({ source: "slack", userId: "U1", chatId: "C1:1.0" });
+    const log = new PlatformLog(store);
+    await log.record({ profile: "default", platform: "slack", kind: "message", channel: "C1", messageId: "1.0", userId: "U1", userName: "kalen", text: "vintage curve looks off" });
+    await store.appendMessage({ sessionId: slackChat.id, role: "user", content: "vintage curve looks off", sender: { type: "user", id: "U1" } });
+    await store.setKv("gateway-channel:default:slack:C1", "eng-backend");
+
+    const built = createBuiltinTools({ profileHome: home, sessions: store, access, historyPath: path });
     cleanups.push(() => built.shutdown());
-    const ctx: ToolContext = { sessionId: "s1", profileName: "default", profileHome: home, cwd: home };
-    const call = async (args: unknown) => (await built.registry.call("doc_search", args, ctx)) as Record<string, any>;
+    const as = (sessionId: string, platform: string): ToolContext => ({ sessionId, platform, profileName: "default", profileHome: home, cwd: home });
+    const call = async (args: unknown, ctx = as(portal.id, "portal")) => (await built.registry.call("search_context", args, ctx)) as Record<string, any>;
 
-    // Punctuation-safe FTS5 query matching across active docs while excluding trashed ones.
-    const all = await call({ query: "scrap-rate OR vintage" });
-    expect(all.index_commit).toBe("abc123def4567890abc123def4567890abc123de");
-    expect(all.search_id).toBeTruthy();
-    expect(all.results.map((r: any) => r.doc_id)).toEqual(["gdrive:work:doc1", "gdrive:work:sheet1"]);
-    expect(all.results[0].deep_link).toBe("https://docs.google.com/document/d/doc1/edit#heading=h.vintages");
-    expect(all.results[1].deep_link).toBe("https://docs.google.com/spreadsheets/d/sheet1/edit#gid=0&range=A1:D25");
+    // One query reaches every channel; the Slack message shows once, and the trashed doc not at all.
+    const all = await call({ query: "vintage" });
+    expect(all.results.map((r: any) => [r.channel, r.place]).toSorted()).toEqual([
+      ["chat", "p1"],
+      ["doc", "Close Schedule"],
+      ["doc", "Op Model Logic"],
+      ["slack", "#eng-backend"],
+    ]);
+    const slack = all.results.find((r: any) => r.channel === "slack");
+    expect(slack).toMatchObject({ who: "kalen", place_id: "C1", link: "slack:C1/1.0" });
+    expect(all.results.find((r: any) => r.place === "Op Model Logic").link).toBe("https://docs.google.com/document/d/doc1/edit#heading=h.vintages");
 
-    // Folder subtree filter alone isolates the matching folder even when other active docs match the query.
-    const byFolder = await call({ query: "vintage", folder: "Finance x Nako/Month End Close" });
-    expect(byFolder.results.map((r: any) => r.doc_id)).toEqual(["gdrive:work:sheet1"]);
+    // Channel and date filters narrow it.
+    expect((await call({ query: "vintage", channels: ["doc"] })).results.map((r: any) => r.place_id).toSorted()).toEqual(["gdrive:work:doc1", "gdrive:work:sheet1"]);
+    expect((await call({ query: "vintage", channels: ["chat", "slack"], before: "1970-01-02" })).results.map((r: any) => r.channel)).toEqual(["chat"]);
 
-    // Type + date filters narrow results independently too.
-    const byTypeAndDate = await call({
-      query: "vintage",
-      doc_type: "doc",
-      modified_after: "2026-12-01T00:00:00Z",
-    });
-    expect(byTypeAndDate.results.map((r: any) => r.doc_id)).toEqual(["gdrive:work:doc1"]);
+    // Freeform sql reads every source through the same view, and refuses writes.
+    const bySource = await call({ sql: "SELECT channel, COUNT(*) FROM context WHERE text LIKE '%vintage%' GROUP BY channel ORDER BY channel" });
+    expect(bySource.rows).toEqual([["chat", 1], ["doc", 2], ["slack", 1]]);
+    const hits = await call({ query: "vintage", sql: "SELECT channel FROM hits WHERE channel = 'slack'" });
+    expect(hits.rows).toEqual([["slack"]]);
+    expect(await call({ sql: "DELETE FROM messages" })).toMatchObject({ error: expect.any(String) });
+    expect(await store.getMessages(portal.id)).toHaveLength(1);
+    // Without a local chat file (Postgres), docs are still searched and still can't be written.
+    const docsOnly = createContextTools({ profileHome: home, env: {} }).find((t) => t.name === "search_context")!;
+    const bare = { channels: ["doc"], params: [], limit: 30, max_cell: 4000 };
+    expect(await docsOnly.execute({ ...bare, sql: "DELETE FROM docs.chunks" } as never, as(portal.id, "portal"))).toMatchObject({ error: expect.any(String) });
+    expect(((await docsOnly.execute({ ...bare, query: "vintage" } as never, as(portal.id, "portal"))) as { results: unknown[] }).results).toHaveLength(2);
 
-    // Lowercase and/or/not are plain words, never FTS5 boolean operators; consecutive uppercase operators don't error.
-    const lowerOrNot = await call({ query: "whether or not to capitalize" });
-    expect(lowerOrNot.results.map((r: any) => r.doc_id)).toEqual(["gdrive:work:doc1"]);
-    const lowerNot = await call({ query: "revenue not recognized" });
-    expect(lowerNot.results.map((r: any) => r.doc_id)).toEqual(["gdrive:work:doc1"]);
-    const upperConsec = await call({ query: "vintage OR NOT capitalize" });
-    expect(upperConsec.results.length).toBeGreaterThan(0);
-
-    // Inspecting a single cached doc returns its metadata, base_commit, chunks, and truncation flag.
+    // A doc reads in full by id, and a judgment is recorded against the store's commit.
     const single = await call({ doc_id: "gdrive:work:doc1", limit: 1 });
-    expect(single.doc.name).toBe("Op Model Logic");
-    expect(single.doc.base_commit).toBe("");
-    expect(single.chunks).toHaveLength(1);
-    expect(single.total_chunks).toBe(2);
-    expect(single.has_more).toBe(true);
-    expect(single.chunks[0].location).toBe("Heading: Monthly Vintages");
-
-    // Record a hit linked to search_id and a standalone miss, then verify replayable SQLite log with index_commit.
-    const hit = await call({
-      log_outcome: "hit",
-      search_id: all.search_id,
-      doc_id: "gdrive:work:doc1",
-      chunk_location: "Heading: Monthly Vintages",
-    });
-    expect(hit).toMatchObject({ recorded: true, outcome: "hit", query: "scrap-rate OR vintage" });
-
-    const miss = await call({
-      log_outcome: "miss",
-      query: "bad debt allowance",
-      doc_id: "gdrive:work:doc1",
-      how_found: "rg",
-    });
-    expect(miss).toMatchObject({
-      recorded: true,
-      outcome: "miss",
-      doc_id: "gdrive:work:doc1",
-      index_commit: "abc123def4567890abc123def4567890abc123de",
-    });
-
+    expect(single).toMatchObject({ doc: { name: "Op Model Logic" }, total_chunks: 2, has_more: true });
+    expect(await call({ log_outcome: "miss", query: "bad debt", doc_id: "gdrive:work:doc1", how_found: "rg" })).toMatchObject({ recorded: true, index_commit: "abc123def4567890abc123def4567890abc123de" });
     const logDb = new Database(join(storeRoot, "search_log.sqlite"), { readonly: true });
-    const events = logDb.query<{ search_id: string; index_commit: string; query: string }, []>(
-      "SELECT search_id, index_commit, query FROM search_events ORDER BY rowid ASC",
-    ).all();
-    const judgments = logDb.query<{ outcome: string; doc_id: string; how_found: string; index_commit: string }, []>(
-      "SELECT outcome, doc_id, how_found, index_commit FROM search_judgments ORDER BY id ASC",
-    ).all();
+    expect(logDb.query("SELECT outcome, doc_id, how_found FROM search_judgments").all()).toEqual([{ outcome: "miss", doc_id: "gdrive:work:doc1", how_found: "rg" }]);
     logDb.close();
 
-    expect(events).toHaveLength(6);
-    expect(events[0]).toMatchObject({
-      search_id: all.search_id,
-      index_commit: "abc123def4567890abc123def4567890abc123de",
-      query: "scrap-rate OR vintage",
-    });
-    expect(judgments).toEqual([
-      {
-        outcome: "hit",
-        doc_id: "gdrive:work:doc1",
-        how_found: "",
-        index_commit: "abc123def4567890abc123def4567890abc123de",
-      },
-      {
-        outcome: "miss",
-        doc_id: "gdrive:work:doc1",
-        how_found: "rg",
-        index_commit: "abc123def4567890abc123def4567890abc123de",
-      },
-    ]);
+    // A Slack coworker sees only their own chats and traffic, and no docs.
+    const theirs = await store.createSession({ source: "slack", userId: "U2", chatId: "C2:2.0" });
+    await store.appendMessage({ sessionId: theirs.id, role: "user", content: "vintage from two", sender: { type: "user", id: "U2" } });
+    const coworker = await call({ query: "vintage" }, as(slackChat.id, "slack"));
+    expect(coworker.results.map((r: any) => r.channel)).toEqual(["slack"]);
+    expect(coworker.scope).toBeTruthy();
+    expect(await call({ doc_id: "gdrive:work:doc1" }, as(slackChat.id, "slack"))).toMatchObject({ error: expect.any(String) });
   });
 });

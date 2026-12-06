@@ -671,7 +671,7 @@ export class NakoRuntime {
     const name = (from.title ?? "").replace(/\s+/g, " ").replaceAll('"', "'").slice(0, 80) || "untitled";
     await this.store.appendMessage({
       sessionId: next.id, role: "user", sender: { type: "agent", id: from.id }, displayKind: HANDOFF_KIND,
-      content: `[Handed off from the previous thread "${name}" (session ${from.id}). Your note is below. For anything it leaves out, query the old thread with history_query, e.g. SELECT role, content FROM messages WHERE session_id = '${from.id}' ORDER BY id DESC LIMIT 20, or search it by adding AND content LIKE '%word%'.]\n\n${handoff.note}`,
+      content: `[Handed off from the previous thread "${name}" (session ${from.id}). Your note is below. For anything it leaves out, query the old thread with search_context, e.g. sql: SELECT who, text FROM context_chat WHERE place_id = '${from.id}' ORDER BY at DESC LIMIT 20, or search it by adding AND text LIKE '%word%'.]\n\n${handoff.note}`,
     });
     // Unanswered messages already show above the divider; queued ones were never saved, so they show here.
     for (const message of handoff.pending) {

@@ -104,41 +104,6 @@ test("a chat below the line stays put; /handoff, with or without a goal, hands o
   expect((await off.runtime.findChat("portal", "chat-1"))?.id).toBe(off.first.id);
 });
 
-test("history_query shows the owner every chat, a coworker only their own, and refuses writes", async () => {
-  const { createHistoryTools } = await import("../src/tools/history.ts");
-  const { SessionStore } = await import("../src/db/sessions.ts");
-  const { AccessStore } = await import("../src/db/access.ts");
-  const dir = mkdtempSync(join(tmpdir(), "nako-history-"));
-  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-  const path = join(dir, "state.db");
-  const db = await openDatabase(path);
-  cleanups.push(() => db.close());
-  const store = new SessionStore(db);
-  const mine = await store.createSession({ source: "slack", userId: "U1", chatId: "c1" });
-  const theirs = await store.createSession({ source: "slack", userId: "U2", chatId: "c2" });
-  const portal = await store.createSession({ source: "portal", chatId: "p1" });
-  await store.appendMessage({ sessionId: mine.id, role: "user", content: "premio from one", sender: { type: "user", id: "U1" } });
-  await store.appendMessage({ sessionId: theirs.id, role: "user", content: "premio from two", sender: { type: "user", id: "U2" } });
-  const tool = createHistoryTools({ path, sessions: store, access: new AccessStore(store) }).find((t) => t.name === "history_query")!;
-  const query = { sql: "SELECT m.content FROM messages_fts f JOIN messages m ON m.id = f.rowid WHERE messages_fts MATCH 'premio' ORDER BY m.id", params: [], limit: 10, max_cell: 4000 };
-  const as = (sessionId: string, platform: string) => ({ sessionId, platform, profileName: "default", profileHome: dir, cwd: dir });
-
-  expect(((await tool.execute(query as never, as(portal.id, "portal"))) as { rows: unknown[][] }).rows).toEqual([["premio from one"], ["premio from two"]]);
-  expect(((await tool.execute(query as never, as(mine.id, "slack"))) as { rows: unknown[][] }).rows).toEqual([["premio from one"]]);
-  expect(await tool.execute({ ...query, sql: "DELETE FROM messages" } as never, as(portal.id, "portal"))).toMatchObject({ error: expect.any(String) });
-
-  // Slack traffic: the owner sees all of it; a coworker sees what they sent and their own DM with Nako.
-  const { PlatformLog } = await import("../src/db/platform-log.ts");
-  const log = new PlatformLog(store);
-  await log.record({ profile: "default", platform: "slack", kind: "message", channel: "c1", userId: "U1", text: "slack premio from one" });
-  await log.record({ profile: "default", platform: "slack", kind: "sent", channel: "c1", userId: "BOT", text: "slack premio reply to one" });
-  await log.record({ profile: "default", platform: "slack", kind: "message", channel: "c2", userId: "U2", text: "slack premio from two" });
-  const slack = { ...query, sql: "SELECT text FROM platform_events WHERE text LIKE '%premio%' ORDER BY id" };
-  expect(((await tool.execute(slack as never, as(portal.id, "portal"))) as { rows: unknown[][] }).rows).toHaveLength(3);
-  expect(((await tool.execute(slack as never, as(mine.id, "slack"))) as { rows: unknown[][] }).rows).toEqual([["slack premio from one"], ["slack premio reply to one"]]);
-  expect(await store.getMessages(theirs.id)).toHaveLength(1);
-});
-
 test("switching models hands off on the next turn, with the note written by the model the chat left", async () => {
   const { runtime, first, wires } = await setup("");
   await runtime.facade.setSessionModel("default", first.id, { provider: "anthropic", model: "claude-haiku-4-5" });

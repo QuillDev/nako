@@ -25,7 +25,7 @@ import { DocSyncService } from "../src/docs/service.ts";
 import { colToA1, DEFAULT_WORK_FOLDER_ID, DocStore } from "../src/docs/store.ts";
 import { loadSyncHealth, pullDriveFile, runDocSyncCycle, syncErpContext, syncGoogleAccount } from "../src/docs/sync.ts";
 import { McpTokenStore } from "../src/mcp/oauth.ts";
-import { createDocSearchTools } from "../src/tools/docs.ts";
+import { createContextTools } from "../src/tools/context.ts";
 
 const temps: string[] = [];
 
@@ -406,7 +406,7 @@ class FakeGoogleBackend implements GoogleBackend {
 }
 
 describe("native doc sync: Google Drive", () => {
-  test("bootstraps Drive docs, paged sheets, slides, and CSV into docs-view and doc_search without spurious commits", async () => {
+  test("bootstraps Drive docs, paged sheets, slides, and CSV into docs-view and search_context without spurious commits", async () => {
     const home = makeTempHome();
     const store = DocStore.forProfile(home, {});
     store.ensureInitialized();
@@ -474,7 +474,7 @@ describe("native doc sync: Google Drive", () => {
     await pullDriveFile(store, backend, "work", "doc_vint", { track: false });
     expect(store.headCommit()).toBe(headBefore);
 
-    // Verify through real public readers (docs-view + doc_search tool).
+    // Verify through real public readers (docs-view + search_context tool).
     const listed = listCachedDocs(home, {});
     expect(listed.initialized).toBe(true);
     expect(listed.docs.length).toBe(5);
@@ -507,20 +507,21 @@ describe("native doc sync: Google Drive", () => {
       expect(slideRead.markdown.indexOf("| Line | Actual |")).toBeLessThan(slideRead.markdown.indexOf("Preliminary close figures"));
     }
 
-    const docSearch = createDocSearchTools({ profileHome: home, env: {} })[0]!;
+    const docSearch = createContextTools({ profileHome: home, env: {} }).find((t) => t.name === "search_context")!;
     const toolCtx = { sessionId: "test", profileName: "default", profileHome: home, cwd: home, signal: new AbortController().signal };
-    const vintHits = (await docSearch.execute({ query: "vintage", include_trashed: false, limit: 20 }, toolCtx)) as {
-      results: Array<{ doc_id: string; deep_link: string }>;
+    const vintHits = (await docSearch.execute({ query: "vintage", channels: ["doc"], params: [], limit: 20, max_cell: 4000 }, toolCtx)) as {
+      results: Array<{ place_id: string; link: string }>;
     };
-    const byId = new Map(vintHits.results.map((r) => [r.doc_id, r]));
-    expect(byId.get("gdrive:work:doc_vint")?.deep_link).toBe("https://docs.google.com/document/d/doc_vint/edit?tab=t.0#heading=h.vintages");
-    expect(byId.get("gdrive:work:sh_close")?.deep_link).toBe("https://docs.google.com/spreadsheets/d/sh_close/edit#gid=42&range=A1:C2");
+    const byId = new Map(vintHits.results.map((r) => [r.place_id, r]));
+    expect(byId.get("gdrive:work:doc_vint")?.link).toBe("https://docs.google.com/document/d/doc_vint/edit?tab=t.0#heading=h.vintages");
+    expect(byId.get("gdrive:work:sh_close")?.link).toBe("https://docs.google.com/spreadsheets/d/sh_close/edit#gid=42&range=A1:C2");
 
-    const slideHits = (await docSearch.execute({ query: "NZXT DTC split", doc_type: "slides", include_trashed: false, limit: 20 }, toolCtx)) as {
-      results: Array<{ doc_id: string; location: string }>;
-    };
-    expect(new Set(slideHits.results.map((r) => r.doc_id))).toEqual(new Set(["gdrive:work:deck_1", "gdrive:work:deck_2"]));
-    expect(slideHits.results[0]?.location).toBe("Heading: Slide 2: Subscription P&L");
+    const slideHits = (await docSearch.execute(
+      { query: "NZXT DTC split", channels: ["doc"], sql: "SELECT place_id, thread FROM hits WHERE detail LIKE 'slides %' ORDER BY rank", params: [], limit: 20, max_cell: 4000 },
+      toolCtx,
+    )) as { rows: Array<[string, string]> };
+    expect(new Set(slideHits.rows.map((r) => r[0]))).toEqual(new Set(["gdrive:work:deck_1", "gdrive:work:deck_2"]));
+    expect(slideHits.rows[0]?.[1]).toBe("Heading: Slide 2: Subscription P&L");
   });
 
   test("handles incremental change feed idle poll, retry queue, dirty-file protection, move, and trash", async () => {

@@ -12,7 +12,7 @@ import {
   usePromptInputController,
 } from "@/components/ai-elements/prompt-input"
 import { InputGroupAddon } from "@/components/ui/input-group"
-import { navigate, type Portal } from "@/hooks/use-portal"
+import { type Portal } from "@/hooks/use-portal"
 import { onComposerPrompt } from "@/lib/composer-prompt"
 import { burstHearts, saysThanks } from "@/lib/hearts"
 import type { GroupColor } from "@/lib/types"
@@ -232,10 +232,6 @@ function ComposerBody({ session, placeholder, running, inChat, attached, attache
         onError={e => setError(e.message)}
         onSubmit={async message => {
           if (!message.text.trim() && !message.files.length) return
-          if (!targeted && message.text.trim() === "!restart" && !message.files.length) {
-            navigate("#/settings/gateway")
-            return
-          }
           if (saysThanks(message.text)) burstHearts(box.current?.querySelector("form"))
           setSending(true)
           try {

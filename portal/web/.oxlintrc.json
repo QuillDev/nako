@@ -122,7 +122,6 @@
         "src/components/portal/chat-search.tsx",
         "src/components/portal/code-fullscreen.tsx",
         "src/components/portal/drawer.tsx",
-        "src/components/portal/gateway-restart.tsx",
         "src/components/portal/html-viewer.tsx",
         "src/components/portal/image-viewer.tsx",
         "src/components/portal/mcp.tsx",

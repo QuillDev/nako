@@ -206,7 +206,7 @@ export function GatewayLog() {
   const glyph = (name: string) => emojiOf(name).glyph ?? `:${name.replace(/::skin-tone-\d$/, "")}:`
 
   return (
-    <section aria-label="Gateway log" className="flex flex-col gap-3 text-sm">
+    <section aria-label="Logs" className="flex flex-col gap-3 text-sm">
       <label className="flex h-9 items-center gap-2 rounded-[10px] border border-input px-3 text-muted-foreground">
         <SearchIcon className="size-4 shrink-0" />
         <input aria-label="Search messages" className="min-w-0 flex-1 bg-transparent text-foreground outline-none placeholder:text-muted-foreground"

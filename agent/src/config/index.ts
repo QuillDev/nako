@@ -70,6 +70,15 @@ export const AppConfigSchema = z
     }).optional(),
     platform_hints: z.record(z.string(), z.looseObject({ append: z.string().optional() })).optional(),
     cron: z.record(z.string(), z.unknown()).optional(),
+    docs: z
+      .looseObject({
+        sync_enabled: z.boolean().optional(),
+        sync_interval_seconds: z.number().positive().optional(),
+        alert_target: z.string().optional(),
+        erp_server: z.string().optional(),
+        erp_api_url: z.string().optional(),
+      })
+      .optional(),
     browser: z.record(z.string(), z.unknown()).optional(),
     image_gen: z.record(z.string(), z.unknown()).optional(),
     prompt_caching: z.record(z.string(), z.unknown()).optional(),

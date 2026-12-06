@@ -23,6 +23,9 @@ import { callEndpoint, type Endpoint, handoffCommand, lockSupervisor, serveContr
 import { startRouter } from "../src/gateway/router.ts";
 import { type GatewayState, Handover } from "../src/gateway/handover.ts";
 import { type CronJob as SchedulerCronJob, CronScheduler, type Deliverer } from "../src/cron/scheduler.ts";
+import { listCachedDocs, resolveDocStoreRoot } from "../src/docs-view.ts";
+import { DocSyncService } from "../src/docs/service.ts";
+import { hasDocSyncConfigured, loadSyncHealth, runDocSyncCycle } from "../src/docs/sync.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { describeTarget, migrate } from "../src/migrate/migrator.ts";
 import type { SessionStore } from "../src/db/sessions.ts";
@@ -39,10 +42,11 @@ import { SecretsVault } from "../src/vault/vault.ts";
 
 const HELP = `nako-bun: the Nako Bun runtime
 
-  serve [--profile <name>] [--port <n>] [--no-portal] [--no-cron] [--no-discord] [--no-slack] [--no-mcp] [--portal-dir <dir>]
+  serve [--profile <name>] [--port <n>] [--no-portal] [--no-cron] [--no-doc-sync] [--no-discord] [--no-slack] [--no-mcp] [--portal-dir <dir>]
   handoff  Hand the running Nako over to this release; its running turns finish where they are
   migrate [--from <dir>] [--to <dir>] [--db <sqlite-path-or-pg-url>] [--days <n>] [--all]
   cron list | run <id-or-name> | pause <id-or-name> | resume <id-or-name>   [--profile <name>]
+  docs sync [--profile <name>] [--bootstrap] [--account <name>] [--drive-only] [--erp-only] | status [--profile <name>]
   sessions list [--archived] [--source <s>] [--limit <n>] [--profile <name>]
   sessions search <query> | archive <id> | unarchive <id> | rename <id> <title>
   trace [list] [--session <id>] [--limit <n>]   recent turns: time, rounds, history size
@@ -252,6 +256,7 @@ function serveOptions(argv: string[]) {
       port: { type: "string" },
       "no-portal": { type: "boolean" },
       "no-cron": { type: "boolean" },
+      "no-doc-sync": { type: "boolean" },
       "no-discord": { type: "boolean" },
       "no-slack": { type: "boolean" },
       "no-mcp": { type: "boolean" },
@@ -278,6 +283,48 @@ function startService(argv: string[]) {
   return serve(argv);
 }
 
+function makeDocSyncServices(
+  runtime: NakoRuntime,
+  disabled: boolean,
+  sendMessage: ReturnType<typeof messageSender>,
+): Map<string, DocSyncService> {
+  const services = new Map<string, DocSyncService>();
+  if (disabled) return services;
+  for (const prof of runtime.profiles()) {
+    services.set(
+      prof,
+      new DocSyncService({
+        profile: prof,
+        profileHome: runtime.profileHome(prof),
+        onAlert: async (message, target) => {
+          try {
+            await sendMessage({ target, message });
+          } catch {
+            console.warn(`docs: ${message}`);
+          }
+        },
+      }),
+    );
+  }
+  return services;
+}
+
+function startBackgroundServices(schedulers: Map<string, CronScheduler>, docSyncServices: Map<string, DocSyncService>): void {
+  for (const scheduler of schedulers.values()) scheduler.start();
+  if (schedulers.size) {
+    const enabled = [...schedulers.values()].reduce((n, s) => n + s.listJobs().filter((j) => j.enabled !== false).length, 0);
+    console.log(`cron: ${enabled} enabled jobs across ${schedulers.size} profile(s)`);
+  }
+  for (const docSync of docSyncServices.values()) docSync.start();
+  const configuredDocs = [...docSyncServices.values()].filter((s) => hasDocSyncConfigured(s.profileHome)).length;
+  if (configuredDocs > 0) console.log(`docs: background sync enabled for ${configuredDocs} profile(s)`);
+}
+
+function stopBackgroundServices(schedulers: Map<string, CronScheduler>, docSyncServices: Map<string, DocSyncService>): void {
+  for (const scheduler of schedulers.values()) scheduler.stop();
+  for (const docSync of docSyncServices.values()) docSync.stop();
+}
+
 async function serve(argv: string[]) {
   const values = serveOptions(argv);
   const root = getRootHome();
@@ -296,6 +343,7 @@ async function serve(argv: string[]) {
   const build = readBuildInfo();
 
   const sendMessage = messageSender(deliverers, () => portal, () => slack);
+  const docSyncServices = makeDocSyncServices(runtime, Boolean(values["no-doc-sync"]), sendMessage);
 
   const makeScheduler = (prof: string): CronScheduler => {
     const home = runtime.profileHome(prof);
@@ -356,11 +404,7 @@ async function serve(argv: string[]) {
     unlock = lockSupervisor(root);
     if (!routed) listen(port);
     console.log(`api: http://127.0.0.1:${apiApp.server?.port}/api (token in ${join(root, "api-token")})`);
-    for (const scheduler of schedulers.values()) scheduler.start();
-    if (schedulers.size) {
-      const enabled = [...schedulers.values()].reduce((n, s) => n + s.listJobs().filter((j) => j.enabled !== false).length, 0);
-      console.log(`cron: ${enabled} enabled jobs across ${schedulers.size} profile(s)`);
-    }
+    startBackgroundServices(schedulers, docSyncServices);
     if (slack) {
       slack.start().catch((error: unknown) => console.error("slack: couldn't start", error));
       console.log("slack: connecting");
@@ -377,7 +421,7 @@ async function serve(argv: string[]) {
     }
   };
   const dropIngress = async (relay: NonNullable<PortalLink["relay"]>) => {
-    for (const scheduler of schedulers.values()) scheduler.stop();
+    stopBackgroundServices(schedulers, docSyncServices);
     if (listening && !routed) { await apiApp.stop(); listening = false; }
     slack?.stop();
     const session = discord?.suspend() ?? null;
@@ -461,7 +505,7 @@ async function serve(argv: string[]) {
     if (stopping) return forceStop(runtime);
     stopping = true;
     if (portal && !handover.retired) portal.queueRelease(nextServiceRelease());
-    for (const scheduler of schedulers.values()) scheduler.stop();
+    stopBackgroundServices(schedulers, docSyncServices);
     console.log("shutdown: waiting for running turns to finish their tool calls");
     const [{ paused, forced }] = await Promise.all([runtime.drain(drainMs), handover.stopRetiring()]);
     console.log(`shutdown: ${paused} turn(s) saved to continue${forced > 0 ? `, ${forced} had tools stopped at the time limit` : ""}`);
@@ -948,7 +992,57 @@ async function cronCommand(argv: string[]): Promise<void> {
   fail(`Unknown cron command "${sub}"`);
 }
 
-const SUBCOMMANDS = { migrate: migrateCommand, cron: cronCommand, sessions: sessionsCommand, secret: secretCommand, slack: slackCommand, access: accessCommand };
+async function docsCommand(argv: string[]): Promise<void> {
+  const [sub = "status", ...rest] = argv;
+  const { values } = parseArgs({
+    args: rest,
+    allowPositionals: true,
+    options: {
+      profile: { type: "string" },
+      bootstrap: { type: "boolean" },
+      account: { type: "string" },
+      "drive-only": { type: "boolean" },
+      "erp-only": { type: "boolean" },
+    },
+  });
+  const root = getRootHome();
+  const profile = validateProfileName(values.profile ?? "default");
+  const home = getProfileHome(profile, root);
+  const env: Record<string, string | undefined> = { ...loadProfileEnv(home), ...process.env };
+  const cfg = loadProfileConfig(home).docs;
+
+  if (sub === "status") {
+    const storeRoot = resolveDocStoreRoot(home, env);
+    const listed = listCachedDocs(home, env);
+    const health = loadSyncHealth(storeRoot);
+    console.log(`store       ${storeRoot}`);
+    console.log(`initialized ${listed.initialized ? "yes" : "no"}`);
+    console.log(`docs        ${listed.docs.length}`);
+    console.log(`synced_at   ${listed.synced_at ?? health.last_success_at ?? "never"}`);
+    console.log(`healthy     ${listed.healthy ? "yes" : `no (${health.consecutive_failures} failure(s): ${health.last_error})`}`);
+    return;
+  }
+
+  if (sub === "sync") {
+    const res = await runDocSyncCycle({
+      profileHome: home,
+      env,
+      bootstrap: values.bootstrap ?? false,
+      account: values.account,
+      driveOnly: values["drive-only"] ?? false,
+      erpOnly: values["erp-only"] ?? false,
+      erpServerName: cfg?.erp_server,
+      erpApiUrl: cfg?.erp_api_url,
+    });
+    console.log(JSON.stringify(res, null, 2));
+    if (res.errors.length > 0) process.exitCode = 1;
+    return;
+  }
+
+  fail(`Unknown docs command "${sub}". Use "docs sync" or "docs status".`);
+}
+
+const SUBCOMMANDS = { migrate: migrateCommand, cron: cronCommand, docs: docsCommand, sessions: sessionsCommand, secret: secretCommand, slack: slackCommand, access: accessCommand };
 
 /** Runs a command; `serve` keeps running and returns null. */
 export async function main(argv: string[]): Promise<number | null> {

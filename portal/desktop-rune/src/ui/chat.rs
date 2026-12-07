@@ -6,11 +6,11 @@ use crate::model::{
 use crate::state::{ActivePopover, ActiveRoute, AppState};
 use crate::theme::user_bubble;
 use crate::ui::{avatar_el, page_header};
-use rune::{Color, Cx, El, ScrollSpec, SurfaceFit, col, el, icon, row, text};
+use rune::{Color, Cx, El, ScrollSpec, SurfaceFit, TextStyle, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Collapsible, ControlSize, CopyButton, FindBar,
-    FindBarAppearance, IconButton, IconButtonVariant, Kit, Markdown, Placement, Popover, Spinner,
-    TextInput, scroll_bar,
+    FindBarAppearance, IconButton, IconButtonVariant, Kit, Markdown, MarkdownStyle, Placement,
+    Popover, Spinner, TextInput, scroll_bar,
 };
 
 const APPROVAL_LABELS: &[(&str, &str)] = &[
@@ -579,7 +579,7 @@ fn render_block(
                 let muted = k.c.text_muted;
                 let disclosure = Collapsible::new("Thought for a few seconds", open)
                     .ghost()
-                    .control_size(ControlSize::Small)
+                    .control_size(ControlSize::Regular)
                     .arrow_always()
                     .leading(icon(&icons::BRAIN, 14.0).color(k.c.icon_muted))
                     .title_with(move |font, _| {
@@ -591,12 +591,16 @@ fn render_block(
                         }
                     })
                     .child(
-                        el().pt(4.0).pl(20.0).child(
-                            text(reason)
-                                .font(k.ty.text_small)
-                                .color(k.c.text_muted)
-                                .wrap()
-                                .selectable(true),
+                        col().w_full().pt(6.0).pb(4.0).pl(20.0).child(
+                            Markdown::new(&reason)
+                                .style(muted_markdown_style(k))
+                                .selectable(true)
+                                .wrap_anywhere(true)
+                                .on_link_tx(|_: &mut AppState, url, tx| {
+                                    let _ = tx.open_url(url);
+                                })
+                                .build(k)
+                                .key(format!("reason-md-{key}")),
                         ),
                     )
                     .build(k)
@@ -692,6 +696,7 @@ fn render_block(
         TranscriptBlock::Handoff { key, note } => {
             let open = s.expanded_handoff.contains(&key);
             let hkey = key.clone();
+            let md_key = format!("handoff-md-{key}");
             let muted = k.c.text_muted;
             col()
                 .key(key)
@@ -718,14 +723,21 @@ fn render_block(
                             }
                         })
                         .child(
-                            el().pl(12.0)
+                            col()
+                                .w_full()
+                                .pt(4.0)
+                                .pl(12.0)
                                 .border_sides([0.0, 0.0, 0.0, 2.0], k.c.border_base)
                                 .child(
-                                    text(note)
-                                        .font(k.ty.text_small)
-                                        .color(k.c.text_muted)
-                                        .wrap()
-                                        .selectable(true),
+                                    Markdown::new(&note)
+                                        .style(muted_markdown_style(k))
+                                        .selectable(true)
+                                        .wrap_anywhere(true)
+                                        .on_link_tx(|_: &mut AppState, url, tx| {
+                                            let _ = tx.open_url(url);
+                                        })
+                                        .build(k)
+                                        .key(md_key),
                                 ),
                         )
                         .build(k),
@@ -744,6 +756,38 @@ fn render_block(
                     .selectable(true),
             ),
     }
+}
+
+fn muted_markdown_style(k: &Kit) -> MarkdownStyle {
+    let body = TextStyle {
+        line_height: k.text_size(20.0),
+        ..k.ty.text_small
+    };
+    let heading = TextStyle {
+        weight: 600.0,
+        ..body
+    };
+    let code_block = TextStyle {
+        size: k.text_size(12.0),
+        line_height: k.text_size(18.0),
+        ..k.ty.mono
+    };
+    MarkdownStyle::from_kit(k)
+        .text(k.c.text_muted)
+        .muted(k.c.text_faint)
+        .heading_color(k.c.text_muted)
+        .strong_color(k.c.text_muted)
+        .inline_code_text(k.c.text_muted)
+        .body_font(body)
+        .heading_font(1, heading)
+        .heading_font(2, heading)
+        .heading_font(3, heading)
+        .code_block_font(code_block)
+        .paragraph_margin(0.0, 8.0)
+        .heading_margin(1, 12.0, 4.0)
+        .heading_margin(2, 10.0, 4.0)
+        .heading_margin(3, 8.0, 4.0)
+        .list(20.0, 3.0)
 }
 
 fn secret_share_card(s: &AppState, name: &str, k: &Kit) -> El {
@@ -874,7 +918,7 @@ fn render_tools_group(s: &AppState, key: String, steps: &[ToolStep], k: &Kit) ->
 
     Collapsible::new(label, open)
         .ghost()
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .arrow_always()
         .leading(icon(&icons::HAMMER, 14.0).color(k.c.icon_muted))
         .title_with(move |font, _| text(label_title).font(font).color(muted))

@@ -257,7 +257,9 @@ function KeyPanel({ provider, onClose, onError }: { provider: Provider; onClose:
       {replacing ? (
         <KeyField busy={busy} done={done} label={`New key for ${provider.label}`} onSave={replace} />
       ) : (
-        <p className="px-1 text-muted-foreground text-sm">An API key is saved for this profile.</p>
+        <p className="px-1 text-muted-foreground text-sm">
+          {provider.slug === "elevenlabs" ? "An API key is saved for this profile." : "An API key is saved and shared by every profile."}
+        </p>
       )}
       <div className="flex items-center gap-2 pt-1">
         <Button className="px-2 text-destructive hover:text-destructive" disabled={busy} onClick={remove} size="sm" variant="ghost">
@@ -303,7 +305,11 @@ function NewKeyPanel({ provider, onClose, onError }: { provider: Provider; onClo
         <CloseButton />
       </DialogHeader>
       <DialogDescription className="px-1 text-foreground">
-        {done ? "Saved." : "Paste your API key. It's saved to the profile you're using."}
+        {done
+          ? "Saved."
+          : provider.slug === "elevenlabs"
+            ? "Paste your API key. It's saved to the profile you're using."
+            : "Paste your API key. It's shared by every profile."}
       </DialogDescription>
       <KeyField busy={busy} done={done} label={`Key for ${provider.label}`} onSave={save} />
       {!done && provider.signup_url && (

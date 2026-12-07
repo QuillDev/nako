@@ -64,6 +64,7 @@ export type BuiltinToolDeps = {
   config?: AppConfig;
   liveConfig?: () => Promise<AppConfig> | AppConfig;
   env?: Record<string, string | undefined>;
+  providerKey?: (name: string) => string | undefined;
   skills?: SkillsStore;
   sessions?: SessionStore;
   access?: AccessStore;
@@ -142,7 +143,7 @@ export function createBuiltinTools(deps: BuiltinToolDeps): BuiltinTools {
     }),
     ...createDesktopTools({ profileHome: deps.profileHome, rootHome, config: desktopConfig }),
     ...createComputerUseTools({ profileHome: deps.profileHome }),
-    ...createImageGenTools({ profileHome: deps.profileHome, env, config: deps.config?.image_gen }),
+    ...createImageGenTools({ profileHome: deps.profileHome, env, providerKey: deps.providerKey, config: deps.config?.image_gen }),
     ...createCronTools({ profileHome: deps.profileHome, runJob: deps.runCronJob, listPresets: deps.listPresets }),
     ...createContextTools({ profileHome: deps.profileHome, env, path: deps.historyPath, sessions: deps.sessions, access: deps.access }),
     ...createTodoTools(),

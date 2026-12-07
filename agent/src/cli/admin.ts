@@ -338,25 +338,25 @@ const AuthFileSchema = z.looseObject({
   active_provider: z.string().nullish(),
 });
 
-/** Which credentials each profile has, by name only. */
+/** Shared model credentials and per-profile .env keys, by name only. */
 export function authCommand(): void {
   const root = getRootHome();
+  const shared: string[] = [];
+  const authPath = join(root, "auth.json");
+  if (existsSync(authPath)) {
+    const auth = AuthFileSchema.safeParse(JSON.parse(readFileSync(authPath, "utf8")));
+    if (auth.success) {
+      const names = [...new Set([...Object.keys(auth.data.providers ?? {}), ...Object.keys(auth.data.credential_pool ?? {})])].toSorted();
+      shared.push(`signed in: ${names.join(", ") || "none"}${auth.data.active_provider ? ` (active: ${auth.data.active_provider})` : ""}`);
+    }
+  }
+  const logins = join(root, "claude-logins");
+  if (existsSync(logins)) shared.push(`claude logins: ${readdirSync(logins).length}`);
+  console.log(`shared\n  ${shared.join("\n  ") || "no accounts"}`);
   for (const profile of listProfiles(root)) {
     const home = getProfileHome(profile, root);
-    const lines: string[] = [];
-    const authPath = join(home, "auth.json");
-    if (existsSync(authPath)) {
-      const auth = AuthFileSchema.safeParse(JSON.parse(readFileSync(authPath, "utf8")));
-      if (auth.success) {
-        const names = [...new Set([...Object.keys(auth.data.providers ?? {}), ...Object.keys(auth.data.credential_pool ?? {})])].toSorted();
-        lines.push(`signed in: ${names.join(", ") || "none"}${auth.data.active_provider ? ` (active: ${auth.data.active_provider})` : ""}`);
-      }
-    }
-    const logins = join(home, "claude-logins");
-    if (existsSync(logins)) lines.push(`claude logins: ${readdirSync(logins).length}`);
     const keys = Object.keys(loadProfileEnv(home)).filter((k) => /_(API_KEY|TOKEN)$/.test(k)).toSorted();
-    if (keys.length > 0) lines.push(`keys in .env: ${keys.join(", ")}`);
-    console.log(`${profile}\n  ${lines.join("\n  ") || "no credentials"}`);
+    console.log(`${profile}\n  ${keys.length > 0 ? `keys in .env: ${keys.join(", ")}` : "no keys in .env"}`);
   }
 }
 

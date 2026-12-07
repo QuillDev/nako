@@ -191,8 +191,8 @@ export class ClaudeCliClient implements ProviderClient {
   readonly id = "claude-subscription";
   readonly pool: ClaudePool;
   readonly warmer = new ClaudeCacheWarmer(req => this.keepAlive(req));
-  constructor(readonly auth: AuthLoader, readonly command = "claude", private readonly accounts?: ClaudeAccountStore) {
-    this.pool = new ClaudePool(account => probeUsage(command, account));
+  constructor(readonly auth: AuthLoader, readonly command = "claude", private readonly accounts?: ClaudeAccountStore, pool?: ClaudePool) {
+    this.pool = pool ?? new ClaudePool(account => probeUsage(command, account));
   }
 
   private async pickAccount(available: Credential[], model: string, key?: string): Promise<Credential | undefined> {

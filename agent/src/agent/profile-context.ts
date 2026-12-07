@@ -74,6 +74,7 @@ export type AgentFacadeOptions = {
 export type ContextAccess = {
   getContext: (profile: string) => Promise<ProfileContext>;
   reloadProfile: (profile: string) => Promise<void>;
+  reloadAuth: () => void;
 };
 
 /** What a Discord guest may use: searching the web, and nothing that reads this machine or the network behind it. */

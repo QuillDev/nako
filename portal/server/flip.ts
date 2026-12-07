@@ -23,8 +23,8 @@ import { Hub, NEEDS_YOU, WORKING } from "./hub/hub.ts";
 import { GatewayLink, type GatewaySocket } from "./hub/link.ts";
 import { Offline } from "./overview/offline.ts";
 import { GroupInspector, previewHostsFor } from "./overview/overview.ts";
-import { PyValueError } from "./pyjson.ts";
-import { PyTimeoutError, keepClose, portalOrigin, requireLogin, type Handler } from "./reply.ts";
+import { BadRequestError, GatewayTimeoutError } from "./errors.ts";
+import { keepClose, portalOrigin, requireLogin, type Handler } from "./reply.ts";
 import { groupHandlers, groupRoutes } from "./routes/groups.ts";
 import { localApp } from "./routes/local.ts";
 import { messageRoutes } from "./routes/messages.ts";
@@ -78,7 +78,7 @@ function gatewayChanged(hub: Hub, store: Store, inspector: GroupInspector, ops: 
         const turns = await hub.backend("active_turns");
         if (Array.isArray(turns)) await hub.reconcileTurns(turns, before);
       } catch (error) {
-        if (!(error instanceof PyValueError && error.message === "no such call: active_turns")) {
+        if (!(error instanceof BadRequestError && error.message === "no such call: active_turns")) {
           console.warn("portal: syncing active turns failed:", error);
         }
       }
@@ -112,7 +112,7 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
   });
   hub.signOffOn = store.meta("signoff", "on") !== "off";
   // A call the agent never answers: aiohttp's empty 504, as the tap answers it.
-  const link = new GatewayLink(config.code, { store, defaultHome: home, callTimeoutMs: options.callTimeoutMs, onStale: options.onStale, timedOut: (method) => new PyTimeoutError(`${method} timed out`) });
+  const link = new GatewayLink(config.code, { store, defaultHome: home, callTimeoutMs: options.callTimeoutMs, onStale: options.onStale, timedOut: (method) => new GatewayTimeoutError(`${method} timed out`) });
   link.serve(hub);
   const activeHome = () => link.activeHome ?? home;
   const offline = new Offline(activeHome);

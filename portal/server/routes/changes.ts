@@ -1,9 +1,8 @@
-/** Settings routes whose hub calls can tell open tabs to refresh. */
+/** Settings write routes whose hub calls broadcast changes to open tabs. */
 import { LinkConnectionError } from "../../../agent/src/transports/portal-peer.ts";
+import { BadRequestError, isRecord } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
-import { PyValueError } from "../pyjson.ts";
-import { httpError, json, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
-import { isDict, pyGet, pyJson, pyStr, pyTruthy, pyTypeName } from "../store/python.ts";
+import { httpError, json, jsonObject, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
 import { MISSING_SECRETS } from "./secrets.ts";
 
@@ -13,30 +12,24 @@ type ChangesHub = Pick<Hub, "connected" | "mcpChange" | "mcpSignin" | "setProvid
 
 const ok = () => json({ ok: true });
 
-/** Python's `.get` on a non-object raises AttributeError, not ValueError. */
-function dict(value: unknown) {
-  if (!isDict(value)) throw new TypeError(`'${pyTypeName(value)}' object has no attribute 'get'`);
-  return value;
-}
-
-/** urllib.parse.quote(name, safe='') also escapes the five punctuation marks JS leaves alone. */
 function quote(name: string) {
   return encodeURIComponent(name).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
-/** Scrub values before a backend failure reaches either the guard or a sign-in warning. */
+/** Scrub secret values before a backend failure reaches either the client or logs. */
 function safeMessage(message: string, values: unknown[]): string {
   const needles = new Set<string>();
   function collect(value: unknown) {
     if (value == null) return;
     if (Array.isArray(value)) value.forEach(collect);
-    if (isDict(value)) (value instanceof Map ? [...value.values()] : Object.values(value)).forEach(collect);
-    const text = pyStr(value);
-    if (text) needles.add(text);
-    if (typeof value === "string" && text) {
-      if (text.trim()) needles.add(text.trim());
-      needles.add(pyJson(text).slice(1, -1));
-      needles.add(JSON.stringify(text).slice(1, -1));
+    else if (isRecord(value)) Object.values(value).forEach(collect);
+    else {
+      const text = String(value);
+      if (text) needles.add(text);
+      if (typeof value === "string" && text) {
+        if (text.trim()) needles.add(text.trim());
+        needles.add(JSON.stringify(text).slice(1, -1));
+      }
     }
   }
   values.forEach(collect);
@@ -49,8 +42,7 @@ async function privateWrite<T>(work: () => Promise<T>, ...values: unknown[]): Pr
   try {
     return await work();
   } catch (error) {
-    // Everything else is handled by the guard without printing the exception.
-    if (error instanceof PyValueError) throw new PyValueError(safeMessage(error.message, values));
+    if (error instanceof BadRequestError) throw new BadRequestError(safeMessage(error.message, values));
     throw error;
   }
 }
@@ -59,7 +51,7 @@ async function poll(work: () => Promise<unknown>) {
   try {
     return json(await work());
   } catch (error) {
-    if (error instanceof PyValueError) return json({ error: error.message }, 404);
+    if (error instanceof BadRequestError) return json({ error: error.message }, 404);
     throw error;
   }
 }
@@ -68,8 +60,8 @@ async function signin(work: () => Promise<unknown>, logAction: string, fallback:
   try {
     return json(await privateWrite(work, ...values));
   } catch (error) {
-    if (error instanceof PyValueError) throw error;
-    const message = safeMessage(error instanceof Error ? error.message : pyStr(error), values);
+    if (error instanceof BadRequestError) throw error;
+    const message = safeMessage(error instanceof Error ? error.message : String(error), values);
     console.warn(`portal: ${logAction}: ${message}`);
     return json({ error: message || fallback }, 502);
   }
@@ -88,17 +80,17 @@ export function changesRoutes(store: Store, origin: Origin, hub: ChangesHub): Re
   };
   const routes: Record<string, Handler> = {
     "POST /api/mcp/catalog/{name}/install": async (request, { name }) => {
-      const env = pyGet(dict(await readJson(request, true)), "env");
-      return json(await privateWrite(() => online().mcpChange("mcp_install", name, isDict(env) ? env : {}), isDict(env) ? env : null));
+      const env = jsonObject(await readJson(request)).env;
+      return json(await privateWrite(() => online().mcpChange("mcp_install", name, isRecord(env) ? env : {}), isRecord(env) ? env : null));
     },
     "POST /api/mcp/servers": async (request) => {
-      const body = await readJson(request, true);
-      if (!isDict(body)) throw new PyValueError("bad server");
-      return json(await privateWrite(() => online().mcpChange("mcp_add", body), pyGet(body, "token"), pyGet(body, "env")));
+      const body = await readJson(request);
+      if (!isRecord(body)) throw new BadRequestError("bad server");
+      return json(await privateWrite(() => online().mcpChange("mcp_add", body), body.token, body.env));
     },
     "POST /api/mcp/servers/{name}/enabled": async (request, { name }) => {
-      const enabled = pyGet(dict(await readJson(request, true)), "enabled");
-      await online().mcpChange("mcp_set_enabled", name, pyTruthy(enabled));
+      const enabled = Boolean(jsonObject(await readJson(request)).enabled);
+      await online().mcpChange("mcp_set_enabled", name, enabled);
       return ok();
     },
     "POST /api/mcp/servers/{name}/remove": async (_request, { name }) => {
@@ -106,10 +98,9 @@ export function changesRoutes(store: Store, origin: Origin, hub: ChangesHub): Re
       return ok();
     },
     "POST /api/mcp/servers/{name}/tools": async (request, { name }) => {
-      const body = dict(await readJson(request, true));
-      const tools = pyGet(body, "tools"), on = pyGet(body, "on");
-      if (!Array.isArray(tools) || !Array.isArray(on)) throw new PyValueError("bad tool list");
-      await online().mcpChange("mcp_set_tools", name, tools.map(pyStr), on.map(pyStr));
+      const body = jsonObject(await readJson(request));
+      if (!Array.isArray(body.tools) || !Array.isArray(body.on)) throw new BadRequestError("bad tool list");
+      await online().mcpChange("mcp_set_tools", name, body.tools.map(String), body.on.map(String));
       return ok();
     },
     "POST /api/mcp/servers/{name}/signin": async (_request, { name }) => {
@@ -123,7 +114,7 @@ export function changesRoutes(store: Store, origin: Origin, hub: ChangesHub): Re
     },
     "POST /api/providers/{slug}/key": async (request, { slug }) => {
       const active = online();
-      const value = pyGet(dict(await readJson(request, true)), "value");
+      const value = jsonObject(await readJson(request)).value;
       await privateWrite(() => active.setProviderKey(slug, value), value);
       return ok();
     },
@@ -145,10 +136,9 @@ export function changesRoutes(store: Store, origin: Origin, hub: ChangesHub): Re
     },
     "POST /api/providers/{slug}/accounts/signin/{attempt}/code": async (request, { slug, attempt }) => {
       const active = online();
-      const body = await readJson(request, true);
-      const code = isDict(body) ? pyGet(body, "code") : null;
-      // Python evaluates body.get inside the sign-in try, so non-dicts get a logged 502.
-      return signin(async () => { dict(body); return active.finishAccountSignin(slug, attempt, code); }, "account sign-in failed", "That sign-in failed", [code]);
+      const body = jsonObject(await readJson(request));
+      const code = body.code ?? null;
+      return signin(() => active.finishAccountSignin(slug, attempt, code), "account sign-in failed", "That sign-in failed", [code]);
     },
     "POST /api/providers/{slug}/accounts/{account}/remove": async (_request, { slug, account }) => {
       await online().removeAccount(slug, account);
@@ -156,9 +146,8 @@ export function changesRoutes(store: Store, origin: Origin, hub: ChangesHub): Re
     },
     "POST /api/secrets/{name}": async (request, { name }) => {
       const active = await secrets();
-      const body = dict(await readJson(request, true));
-      const value = pyGet(body, "value");
-      await privateWrite(() => active.setSecret(name, value, pyGet(body, "note")), value);
+      const body = jsonObject(await readJson(request));
+      await privateWrite(() => active.setSecret(name, body.value, body.note ?? null), body.value);
       return ok();
     },
     "POST /api/secrets/{name}/remove": async (_request, { name }) => json({ removed: await (await secrets()).removeSecret(name) }),

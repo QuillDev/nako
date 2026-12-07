@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentCall } from "../agent-link.ts";
-import { PyValueError } from "../pyjson.ts";
+import { BadRequestError } from "../errors.ts";
 import { portal, portalOrigin } from "../reply.ts";
 import { Store } from "../store/store.ts";
 import { agentRoutes } from "./agent.ts";
@@ -57,7 +57,7 @@ test("docs routes forward valid requests, validate inputs, and map not-found err
     if (method === "docs_list") return { initialized: true, docs: [], synced_at: null, healthy: true, sync_error: "" };
     if (method === "docs_search") return { query: args[0], results: [] };
     if (method === "docs_read") {
-      if (args[0] === "missing") throw new PyValueError("No cached document with that id");
+      if (args[0] === "missing") throw new BadRequestError("No cached document with that id");
       return { kind: "text", doc: { doc_id: args[0] }, text: "hello" };
     }
     throw new Error(`unexpected call ${method}`);
@@ -118,10 +118,10 @@ test("docs asset route validates inputs, serves inline slide images and download
 
   const { req, cleanup } = setup(async (method, ...args) => {
     if (method !== "docs_asset") throw new Error(`unexpected call ${method}`);
-    if (args[0] === "missing") throw new PyValueError("No cached document asset with that id");
+    if (args[0] === "missing") throw new BadRequestError("No cached document asset with that id");
     if (args[1] === "slide-001.png") return { path: pngPath, content_type: "image/png", filename: "slide-001.png" };
     if (args[1] === "deck.pdf") return { path: pdfPath, content_type: "application/pdf", filename: "Board Deck.pdf" };
-    throw new PyValueError("No cached slide asset with that name");
+    throw new BadRequestError("No cached slide asset with that name");
   });
   try {
     expect((await req("/api/docs/asset?id=deck1")).status).toBe(400);

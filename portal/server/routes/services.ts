@@ -1,15 +1,10 @@
-/**
- * Routes over this machine's own services, answering as server.py does: the owner's environments
- * command, the installed release's update job, and chat search over the link tap. None of them
- * touches the hub's own state.
- */
+/** Routes for local machine services: chat search, environments command, and release updates. */
 import { LinkConnectionError } from "../../../agent/src/transports/portal-peer.ts";
 import type { AgentCall } from "../agent-link.ts";
-import type { Offline } from "../overview/offline.ts";
-import { pyLen, pyStrip } from "../transcript/py.ts";
-import { EnvironmentsError, type Environments } from "../machine/environments.ts";
-import { PyError } from "../machine/py.ts";
+import { BadRequestError } from "../errors.ts";
+import { EnvironmentNotFoundError, EnvironmentsError, type Environments } from "../machine/environments.ts";
 import type { ReleaseUpdate } from "../machine/release_update.ts";
+import type { Offline } from "../overview/offline.ts";
 import { httpError, json, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
 
@@ -19,22 +14,19 @@ const NO_RELEASE = "this portal doesn't run from an installed release";
 
 export function servicesRoutes(store: Store, origin: Origin, { environments, releaseUpdate, call, offline }: ServicesConfig): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
-  /** `_auth(handler)`: signed in first, then the handler. */
   const auth = (handler: Handler): Handler => (request, params) => {
     requireLogin(store, request, cookie);
     return handler(request, params);
   };
-
   const query = (request: Request) => new URL(request.url).searchParams;
 
   return {
     "GET /api/search": auth(async (request) => {
       const text = query(request).get("q") ?? "";
-      if (pyLen(pyStrip(text)) < 2) return json([]);
+      if (Array.from(text.trim()).length < 2) return json([]);
       try {
         return json(await call("search_sessions", text));
       } catch (error) {
-        // No agent connected: the hub's backend answers this read from the session store.
         if (error instanceof LinkConnectionError && error.message === "Nako is offline") return json(offline.searchSessions(text));
         throw error;
       }
@@ -55,7 +47,7 @@ export function servicesRoutes(store: Store, origin: Origin, { environments, rel
         await environments.stop(name!);
       } catch (error) {
         if (error instanceof EnvironmentsError) return json({ error: error.message }, 502);
-        if (error instanceof PyError && error.type === "LookupError") throw httpError(404, `${name} isn't running`);
+        if (error instanceof EnvironmentNotFoundError) throw httpError(404, `${name} isn't running`);
         throw error;
       }
       return json({ stopped: name });
@@ -71,7 +63,7 @@ export function servicesRoutes(store: Store, origin: Origin, { environments, rel
       try {
         return json(await releaseUpdate.start());
       } catch (error) {
-        if (error instanceof PyError && error.type === "ValueError") return json({ error: error.message }, 409);
+        if (error instanceof BadRequestError) return json({ error: error.message }, 409);
         throw error;
       }
     }),

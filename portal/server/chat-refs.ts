@@ -11,7 +11,7 @@
  */
 import { LinkConnectionError } from "../../agent/src/transports/portal-peer.ts";
 import type { BackendMethod } from "./hub/api.ts";
-import { PyValueError } from "./pyjson.ts";
+import { BadRequestError } from "./errors.ts";
 import type { Group, SessionPr, Store } from "./store/store.ts";
 
 export type ChatRefMethod = Extract<BackendMethod, "chat_of" | "chats_of" | "session_of" | "sessions_of">;
@@ -22,7 +22,7 @@ export type ChatRefSource = {
 };
 
 function isMissingMethod(error: unknown): boolean {
-  return (error instanceof PyValueError && error.message.startsWith("no such call:"))
+  return (error instanceof BadRequestError && error.message.startsWith("no such call:"))
     || (error instanceof Error && /^no (?:such call|backend)/.test(error.message));
 }
 

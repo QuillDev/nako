@@ -1,10 +1,8 @@
-/** Profile model and sign-off controls, machine load, and voice requests. */
+/** Profile model and sign-off controls, machine load, and voice generation routes. */
+import { isRecord } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
 import type { MachineLoad } from "../machine/machine_load.ts";
-import { PyError } from "../machine/py.ts";
-import { PyValueError } from "../pyjson.ts";
-import { httpError, json, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
-import { isDict, pyContains, pyEq, pyGet, pyItem, pyIter, pyStr, pyTruthy } from "../store/python.ts";
+import { httpError, json, jsonObject, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
 import type { Voice } from "../voice/voice.ts";
 import { connected, type GroupHandlers } from "./groups.ts";
@@ -16,13 +14,6 @@ export type MiscServices = {
   setThreadMeta: GroupHandlers["setThreadMeta"];
 };
 
-function dict(value: unknown) {
-  if (!isDict(value)) throw new TypeError("expected a Python dict");
-  return value;
-}
-
-const fields = (value: unknown) => new Map<string, unknown>(value instanceof Map ? value : Object.entries(dict(value)));
-
 export function miscRoutes(store: Store, origin: Origin, hub: MiscHub, services: MiscServices): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const auth = (handler: Handler): Handler => (request, params) => {
@@ -33,64 +24,57 @@ export function miscRoutes(store: Store, origin: Origin, hub: MiscHub, services:
 
   const model = async () => {
     const [current, providers] = await Promise.all([hub.backend("model"), hub.models()]);
-    if (current === null) throw httpError(404, "model-controls is not enabled");
-    return json(fields(current).set("providers", providers));
+    if (!isRecord(current)) throw httpError(404, "model-controls is not enabled");
+    return json({ ...current, providers });
   };
   const judge = async () => {
     const [current, providers] = await Promise.all([hub.backend("slack_judge"), hub.models()]);
-    if (current === null) throw httpError(404, "The Slack judge isn't available here");
-    return json(fields(current).set("provider", "").set("model", "").set("providers", providers));
+    if (!isRecord(current)) throw httpError(404, "The Slack judge isn't available here");
+    return json({ ...current, provider: "", model: "", providers });
   };
   const signoff = async () => {
     const [current, providers] = await Promise.all([hub.backend("sign_off_model"), hub.signOffModels()]);
-    const view = new Map<string, unknown>([["on", hub.signOffOn]]);
-    for (const [key, value] of fields(current)) view.set(key, value);
-    return json(view.set("providers", providers));
+    return json({ on: hub.signOffOn, ...(isRecord(current) ? current : {}), providers });
   };
 
   return {
     "GET /api/model": auth(model),
     "POST /api/model": auth(async (request) => {
-      await model(); // Even a malformed write first reads both the current model and its catalog.
-      await hub.backend("set_model_options", await readJson(request, true));
+      await model();
+      await hub.backend("set_model_options", await readJson(request));
       return model();
     }),
     "GET /api/slack-judge": auth(judge),
     "POST /api/slack-judge": auth(async (request) => {
-      await hub.backend("set_slack_judge", await readJson(request, true));
+      await hub.backend("set_slack_judge", await readJson(request));
       return judge();
     }),
     "GET /api/signoff": auth(signoff),
     "POST /api/signoff": auth(async (request) => {
-      const body = await readJson(request, true);
-      if (pyContains(body, "on")) {
-        hub.signOffOn = pyTruthy(pyItem(body, "on"));
+      const body = jsonObject(await readJson(request));
+      if (Object.hasOwn(body, "on")) {
+        hub.signOffOn = Boolean(body.on);
         store.setMeta("signoff", hub.signOffOn ? "on" : "off");
       }
-      const pick = pyGet(dict(body), "model");
-      if (pyTruthy(pick)) {
-        const from = pyGet(dict(body), "provider");
-        const provider = pyStr(pyTruthy(from) ? from : ""), name = pyStr(pick);
+      if (body.model) {
+        const provider = typeof body.provider === "string" ? body.provider : "";
+        const name = String(body.model);
         const offered = await hub.signOffModels();
-        if (!pyIter(offered).some(p => pyEq(pyItem(p, "provider"), provider) && pyContains(pyItem(p, "models"), name))) {
-          throw httpError(400, "That model isn't available");
-        }
+        const valid = Array.isArray(offered) && offered.some(
+          (p) => isRecord(p) && p.provider === provider && Array.isArray(p.models) && p.models.includes(name),
+        );
+        if (!valid) throw httpError(400, "That model isn't available");
         await hub.backend("set_sign_off_model", provider, name);
       }
       return signoff();
     }),
     "GET /api/machine-load": auth(() => {
       if (services.machineLoad === null) throw httpError(404, "machine load isn't available here");
-      try {
-        return json(services.machineLoad.read());
-      } catch (error) {
-        if (error instanceof PyError && ["ValueError", "UnicodeDecodeError"].includes(error.type)) throw new PyValueError(error.message);
-        throw error;
-      }
+      return json(services.machineLoad.read());
     }),
     "POST /api/voice/speak": auth(async (request) => {
-      const text = pyGet(dict(await readJson(request, true)), "text");
-      const [clip, words] = await services.voice.speak(pyStr(pyTruthy(text) ? text : ""), secret);
+      const body = jsonObject(await readJson(request));
+      const [clip, words] = await services.voice.speak(typeof body.text === "string" ? body.text : "", secret);
       return json({ clip, words });
     }),
     "GET /api/voice/providers/{provider}/options": auth(async (_request, { provider }) => json(await services.voice.options(provider!, secret))),

@@ -108,6 +108,7 @@ export function createContextTools(deps: ContextDeps): RegisteredTool[] {
         const docsPath = docIndexPath(resolveDocStoreRoot(deps.profileHome, deps.env));
         const reply = await run({
           path: deps.path,
+          profile: ctx.profileName,
           docsPath: reader.all && existsSync(docsPath) ? docsPath : undefined,
           ...(reader.all ? {} : { onlyUser: reader.userId! }),
           query: args.query,

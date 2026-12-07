@@ -77,7 +77,10 @@ export async function sessionsCommand(argv: string[]): Promise<void> {
     if (sub === "search") {
       const query = positionals.join(" ");
       if (!query) fail("sessions search <query>");
-      const hits = await store.searchMessages(query, { limit: z.coerce.number().int().positive().parse(values.limit ?? "20") });
+      const hits = await store.searchMessages(query, {
+        limit: z.coerce.number().int().positive().parse(values.limit ?? "20"),
+        profileName: runtime.profile,
+      });
       for (const hit of hits) {
         console.log(`${hit.sessionId}  ${when(hit.timestamp)}  ${hit.title ?? ""}\n  ${hit.role}: ${hit.snippet.replace(/\s+/g, " ")}`);
       }

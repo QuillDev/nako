@@ -257,4 +257,63 @@ describe("search_context", () => {
     expect(coworker.scope).toBeTruthy();
     expect(await call({ doc_id: "gdrive:work:doc1" }, as(slackChat.id, "slack"))).toMatchObject({ error: expect.any(String) });
   });
+
+  test("isolates chats, platform events, and sql queries per profile", async () => {
+    const home = mkdtempSync(join(tmpdir(), "nako-search-profile-"));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+    const path = join(home, "state.db");
+    const db = await openDatabase(path);
+    cleanups.push(() => db.close());
+    const store = new SessionStore(db);
+    const access = new AccessStore(store);
+    const log = new PlatformLog(store);
+
+    const defPortal = await store.createSession({ source: "portal", chatId: "dp1", title: "Default Chat", profileName: "default" });
+    await store.appendMessage({ sessionId: defPortal.id, role: "user", content: "secret lantern default", timestamp: 1_000 });
+    const workPortal = await store.createSession({ source: "portal", chatId: "wp1", title: "Work Chat", profileName: "work" });
+    await store.appendMessage({ sessionId: workPortal.id, role: "user", content: "secret lantern work", timestamp: 1_000 });
+
+    const defSlack = await store.createSession({ source: "slack", userId: "U1", chatId: "C1:1.0", profileName: "default" });
+    const workSlack = await store.createSession({ source: "slack", userId: "U1", chatId: "C9:9.0", profileName: "work" });
+    await log.record({ profile: "default", platform: "slack", kind: "message", channel: "C1", messageId: "1.0", userId: "U1", userName: "kalen", text: "lantern slack default" });
+    await log.record({ profile: "work", platform: "slack", kind: "message", channel: "C9", messageId: "9.0", userId: "U1", userName: "kalen", text: "lantern slack work" });
+    await store.appendMessage({ sessionId: defSlack.id, role: "user", content: "lantern slack default", sender: { type: "user", id: "U1" } });
+    await store.appendMessage({ sessionId: workSlack.id, role: "user", content: "lantern slack work", sender: { type: "user", id: "U1" } });
+
+    const built = createBuiltinTools({ profileHome: home, sessions: store, access, historyPath: path });
+    cleanups.push(() => built.shutdown());
+    const ctx = (profileName: string, sessionId: string, platform: string): ToolContext => ({ sessionId, platform, profileName, profileHome: home, cwd: home });
+    const call = async (args: unknown, c: ToolContext) => (await built.registry.call("search_context", args, c)) as Record<string, any>;
+
+    // Full-text query sees only the active profile's chats and platform events.
+    const defHits = await call({ query: "lantern" }, ctx("default", defPortal.id, "portal"));
+    expect(defHits.results.map((r: any) => [r.channel, r.place_id]).toSorted()).toEqual([
+      ["chat", defPortal.id],
+      ["slack", "C1"],
+    ]);
+    const workHits = await call({ query: "lantern" }, ctx("work", workPortal.id, "portal"));
+    expect(workHits.results.map((r: any) => [r.channel, r.place_id]).toSorted()).toEqual([
+      ["chat", workPortal.id],
+      ["slack", "C9"],
+    ]);
+
+    // Raw SQL queries over views and history tables stay within the active profile.
+    const workSessions = await call({ sql: "SELECT id FROM sessions" }, ctx("work", workPortal.id, "portal"));
+    expect(workSessions.rows.map((r: any) => r[0]).toSorted()).toEqual([workPortal.id, workSlack.id].toSorted());
+    expect((await call({ sql: "SELECT content FROM messages WHERE content LIKE '%lantern%' ORDER BY content" }, ctx("work", workPortal.id, "portal"))).rows).toEqual([
+      ["lantern slack work"],
+      ["secret lantern work"],
+    ]);
+    expect((await call({ sql: "SELECT channel FROM platform_events" }, ctx("work", workPortal.id, "portal"))).rows).toEqual([["C9"]]);
+
+    // Attempts to reach cross-profile tables or attach another database are blocked or empty.
+    expect((await call({ sql: "SELECT * FROM messages_fts" }, ctx("work", workPortal.id, "portal"))).rows).toEqual([]);
+    expect(await call({ sql: "SELECT * FROM main.sessions" }, ctx("work", workPortal.id, "portal"))).toMatchObject({ error: expect.any(String) });
+    expect(await call({ sql: `ATTACH DATABASE '${path}' AS leaked` }, ctx("work", workPortal.id, "portal"))).toMatchObject({ error: expect.any(String) });
+    expect(await call({ sql: "SELECT * FROM pragma_database_list" }, ctx("work", workPortal.id, "portal"))).toMatchObject({ error: expect.any(String) });
+
+    // A Slack coworker with the same user id across profiles sees only the active profile.
+    const workCoworker = await call({ query: "lantern" }, ctx("work", workSlack.id, "slack"));
+    expect(workCoworker.results.map((r: any) => [r.channel, r.place_id])).toEqual([["slack", "C9"]]);
+  });
 });

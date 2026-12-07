@@ -21,22 +21,6 @@ impl ThemePref {
             Self::Light => false,
         }
     }
-
-    pub fn next(self) -> Self {
-        match self {
-            Self::System => Self::Dark,
-            Self::Dark => Self::Light,
-            Self::Light => Self::System,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::System => "Theme: Auto",
-            Self::Dark => "Theme: Dark",
-            Self::Light => "Theme: Light",
-        }
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

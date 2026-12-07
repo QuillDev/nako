@@ -1,41 +1,40 @@
 use crate::backend::BackendCmd;
 use crate::icons;
 use crate::model::{ChatGroup, GROUP_COLORS, SessionRow, SidebarEntry, partition_sidebar_buckets};
-use crate::state::{ActiveRoute, AppState, SettingsPage};
-use crate::theme::NakoColors;
+use crate::state::{ActivePopover, ActiveRoute, AppState, SettingsPage};
+use crate::theme::group_color;
 use crate::ui::avatar_el;
-use rune::{Color, Cx, El, ScrollSpec, col, el, icon, row, text};
-use rune_kit::{IconButton, IconButtonVariant, Kit, scroll_bar};
+use rune::{Color, Cx, El, col, el, icon, row, text};
+use rune_kit::{
+    IconButton, IconButtonVariant, Kit, MenuItem, Sidebar, SidebarRow, context_menu,
+};
 use serde_json::json;
 
-pub const SIDEBAR_WIDTH: f32 = 264.0;
+pub const SIDEBAR_WIDTH: f32 = 256.0;
 
-pub fn view(s: &AppState, k: &Kit, c: &NakoColors, cx: &mut Cx<AppState>) -> El {
+pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
     let insets = cx.chrome_insets();
-    let top_pad = if insets.height > 0.0 {
-        insets.height.max(36.0) - 24.0
+    let top_pad = if insets.leading > 0.0 {
+        insets.height.max(36.0) + 4.0
     } else {
         10.0
     };
 
-    // Header row: Avatar + "Nako" + New Chat + Search + Docs + Collapse
-    let mut header = row()
-        .key("sidebar-header")
+    // Portal web sidebar top bar: Avatar + "Nako" + New Chat (+) + Hide chats (<).
+    let top_bar = row()
+        .key("sidebar-top-bar")
         .w_full()
         .center_y()
-        .gap(4.0)
-        .px(10.0)
-        .py(8.0)
-        .window_drag();
-    if insets.leading > 0.0 {
-        header = header.pt(top_pad + 18.0);
-    }
-
-    let docs_active = matches!(s.route, ActiveRoute::Docs);
-
-    header = header
+        .gap(6.0)
+        .pl(4.0)
+        .window_drag()
         .child(avatar_el(s, 22.0))
-        .child(text("Nako").font(k.ty.body_medium).color(c.fg).grow(1.0))
+        .child(
+            text("Nako")
+                .font(k.ty.body_medium)
+                .color(k.c.text_base)
+                .grow(1.0),
+        )
         .child(
             IconButton::new(&icons::PLUS)
                 .variant(IconButtonVariant::Ghost)
@@ -44,26 +43,43 @@ pub fn view(s: &AppState, k: &Kit, c: &NakoColors, cx: &mut Cx<AppState>) -> El 
                 .build(k),
         )
         .child(
-            IconButton::new(&icons::SEARCH)
+            IconButton::new(&icons::CHEVRON_LEFT)
                 .variant(IconButtonVariant::Ghost)
-                .label("Search chats")
-                .on_press(|s: &mut AppState| s.open_search())
-                .build(k),
-        )
-        .child(
-            IconButton::new(&icons::DOCS)
-                .variant(IconButtonVariant::Ghost)
-                .pressed(docs_active)
-                .label("Docs")
-                .on_press_tx(|s: &mut AppState, tx| s.open_docs(tx))
-                .build(k),
-        )
-        .child(
-            IconButton::new(&icons::SIDEBAR_LEFT)
-                .variant(IconButtonVariant::Ghost)
-                .label("Hide sidebar")
+                .label("Hide chats")
                 .on_press(|s: &mut AppState| s.toggle_sidebar())
                 .build(k),
+        );
+
+    // Full-width quiet Find button row matching portal/web.
+    let shortcut_hint = if cfg!(target_os = "macos") {
+        "⌘K"
+    } else {
+        "Ctrl+K"
+    };
+    let find_row = row()
+        .key("sidebar-find-btn")
+        .role("button")
+        .label("Find chats")
+        .focusable(true)
+        .w_full()
+        .h(32.0)
+        .center_y()
+        .gap(8.0)
+        .px(8.0)
+        .radius(6.0)
+        .hover_fill(k.c.hover)
+        .on_press(|s: &mut AppState| s.open_search())
+        .child(icon(&icons::SEARCH, 15.0).color(k.c.icon_muted))
+        .child(
+            text("Find")
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .grow(1.0),
+        )
+        .child(
+            text(shortcut_hint)
+                .font(k.ty.small)
+                .color(k.c.text_faint),
         );
 
     let open_id = match &s.route {
@@ -72,107 +88,102 @@ pub fn view(s: &AppState, k: &Kit, c: &NakoColors, cx: &mut Cx<AppState>) -> El 
     };
 
     let buckets = partition_sidebar_buckets(&s.sessions);
-    let mut list = col().w_full().gap(3.0).px(8.0).pb(12.0);
+    let mut sb = Sidebar::new()
+        .label("Chats")
+        .inset(8.0)
+        .header_gap(4.0)
+        .header_padding(top_pad, 6.0)
+        .row_gap(2.0)
+        .header(top_bar)
+        .header(find_row);
 
+    // Notifications & Docs always sit quietly at the top of the list (matching portal/web).
     if let Some(inbox) = buckets.inbox {
-        list = list.child(inbox_row(inbox, open_id == Some(inbox.id.as_str()), k, c));
+        sb = sb.child(inbox_row(inbox, open_id == Some(inbox.id.as_str()), k));
     }
 
-    for (label, entries) in buckets.sections {
-        list = list.child(section_label(label, k, c));
-        for entry in entries {
-            match entry {
-                SidebarEntry::Chat(r) => {
-                    list = list.child(chat_row(s, r, open_id == Some(r.id.as_str()), k, c));
-                }
-                SidebarEntry::Group(group, rows) => {
-                    list = list.child(group_block(s, &group, &rows, open_id, k, c));
+    let docs_selected = matches!(s.route, ActiveRoute::Docs);
+    sb = sb.child(
+        SidebarRow::new("Docs")
+            .icon(&icons::LIBRARY)
+            .selected(docs_selected)
+            .height(32.0)
+            .on_select(|s: &mut AppState, tx| s.open_docs(tx))
+            .build(k)
+            .key("sb-docs"),
+    );
+
+    if !s.sessions_loaded && !s.demo_mode {
+        sb = sb.child(
+            el().px(8.0).py(10.0).child(
+                text("Loading chats...")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            ),
+        );
+    } else if s.sessions.is_empty() {
+        sb = sb.child(
+            el().px(8.0).py(10.0).child(
+                text("no chats yet")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            ),
+        );
+    } else {
+        for (label, entries) in buckets.sections {
+            sb = sb.child(section_label(label, k));
+            for entry in entries {
+                match entry {
+                    SidebarEntry::Chat(r) => {
+                        sb = sb.child(chat_row(s, r, open_id == Some(r.id.as_str()), k, layer));
+                    }
+                    SidebarEntry::Group(group, rows) => {
+                        sb = sb.child(group_block(s, &group, &rows, open_id, k, layer));
+                    }
                 }
             }
         }
     }
 
-    if !s.sessions_loaded && !s.demo_mode {
-        list = list.child(
-            el().px(8.0).py(12.0).child(
-                text("Loading chats...")
-                    .font(k.ty.text_small)
-                    .color(c.muted_fg),
-            ),
-        );
-    } else if s.sessions.is_empty() {
-        list = list.child(
-            el().px(8.0)
-                .py(12.0)
-                .child(text("No chats yet").font(k.ty.text_small).color(c.muted_fg)),
-        );
-    }
-
-    let viewport = col()
-        .key("sidebar-scroll")
-        .grow(1.0)
-        .min_h(0.0)
-        .w_full()
-        .scroll(ScrollSpec::default())
-        .child(list);
-
-    let scroller = scroll_bar(k, "sidebar-scroll-area", "sidebar-scroll", viewport)
-        .grow(1.0)
-        .min_h(0.0)
-        .w_full();
+    // Footer: connection dot + version on left, Settings gear on right (no theme toggle).
+    sb = sb.footer(footer(s, k));
 
     col()
-        .key("sidebar")
+        .key("sidebar-frame")
         .w(SIDEBAR_WIDTH)
         .h_full()
         .min_h(0.0)
-        .fill(c.sidebar)
-        .border_sides([0.0, 1.0, 0.0, 0.0], c.border)
-        .child(header)
-        .child(scroller)
-        .child(footer(s, k, c))
+        .fill(k.c.bg_base)
+        .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_base)
+        .child(sb.build(k))
 }
 
-fn section_label(label: &str, k: &Kit, c: &NakoColors) -> El {
-    el().px(8.0)
-        .py(3.0)
-        .pt(8.0)
-        .child(text(label).font(k.ty.small_medium).color(c.faint_fg))
-}
-
-fn inbox_row(r: &SessionRow, selected: bool, k: &Kit, c: &NakoColors) -> El {
-    let id = r.id.clone();
-    let has_unread = r.unread.unwrap_or(false) || (r.finished.unwrap_or(false) && !selected);
-    let mut item = row()
-        .key(format!("sb-{}", r.id))
-        .role("button")
-        .label("Notifications")
-        .focusable(true)
+fn section_label(label: &str, k: &Kit) -> El {
+    let mut r = row()
         .w_full()
         .center_y()
-        .gap(8.0)
+        .gap(5.0)
         .px(8.0)
-        .py(7.0)
-        .radius(8.0)
-        .fill(if selected {
-            c.accent_surface
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover_fill(c.hover)
-        .on_press_tx(move |s: &mut AppState, tx| s.open_session(id.clone(), tx))
-        .child(icon(&icons::BELL, 14.0).color(c.muted_fg))
-        .child(
-            text("Notifications")
-                .font(k.ty.ui_medium)
-                .color(c.fg)
-                .grow(1.0)
-                .truncate(),
-        );
-    if has_unread {
-        item = item.child(dot(c.status_unread));
+        .pt(10.0)
+        .pb(3.0);
+    if label == "pinned" {
+        r = r.child(icon(&icons::PIN, 11.0).color(k.c.icon_faint));
     }
-    item
+    r.child(text(label).font(k.ty.small).color(k.c.text_faint))
+}
+
+fn inbox_row(r: &SessionRow, selected: bool, k: &Kit) -> El {
+    let id = r.id.clone();
+    let has_unread = r.unread.unwrap_or(false) || (r.finished.unwrap_or(false) && !selected);
+    let mut item = SidebarRow::new("Notifications")
+        .icon(&icons::BELL)
+        .selected(selected)
+        .height(32.0)
+        .on_select(move |s: &mut AppState, tx| s.open_session(id.clone(), tx));
+    if has_unread {
+        item = item.trailing(dot(k.c.success.icon));
+    }
+    item.build(k).key(format!("sb-{}", r.id))
 }
 
 fn group_block(
@@ -181,13 +192,17 @@ fn group_block(
     rows: &[&SessionRow],
     open_id: Option<&str>,
     k: &Kit,
-    c: &NakoColors,
+    layer: &mut Vec<El>,
 ) -> El {
     let folded = s.folded_groups.contains(&group.id);
-    let menu_open = s.group_menu_id.as_deref() == Some(group.id.as_str());
-    let swatch = c.group_color(&group.color);
+    let swatch = group_color(&group.color);
     let gid = group.id.clone();
-    let gid_menu = group.id.clone();
+    let gid_ctx = group.id.clone();
+
+    let ctx_point = match &s.popover {
+        ActivePopover::GroupContext { group_id, point } if group_id == &group.id => Some(*point),
+        _ => None,
+    };
 
     let needs_attention = rows.iter().any(|r| {
         matches!(r.status.as_deref(), Some("needs you") | Some("failed"))
@@ -202,160 +217,123 @@ fn group_block(
 
     let mut header = row()
         .key(format!("grp-hdr-{}", group.id))
+        .role("button")
+        .label(format!("Group {}", group.name))
+        .focusable(true)
         .w_full()
+        .h(28.0)
         .center_y()
-        .gap(4.0)
-        .px(4.0)
-        .py(3.0)
-        .pt(6.0)
+        .gap(6.0)
+        .px(6.0)
         .radius(6.0)
-        .fill(if menu_open {
-            c.accent_surface
+        .fill(if ctx_point.is_some() {
+            k.c.layer_03
         } else {
             Color::TRANSPARENT
         })
+        .hover_fill(k.c.hover)
+        .on_press(move |s: &mut AppState| {
+            if !s.folded_groups.remove(&gid) {
+                s.folded_groups.insert(gid.clone());
+            }
+        })
+        .on_secondary_press(move |s: &mut AppState, press, _| {
+            s.popover = ActivePopover::GroupContext {
+                group_id: gid_ctx.clone(),
+                point: press,
+            };
+        })
         .child(
-            row()
-                .key(format!("grp-main-{}", group.id))
-                .role("button")
-                .label(format!("Group {}", group.name))
-                .focusable(true)
+            icon(
+                if folded {
+                    &icons::CHEVRON_RIGHT
+                } else {
+                    &icons::CHEVRON_DOWN
+                },
+                12.0,
+            )
+            .color(k.c.icon_faint),
+        )
+        .child(el().size(8.0, 8.0).radius(4.0).fill(swatch))
+        .child(
+            text(&group.name)
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted)
                 .grow(1.0)
-                .min_w(0.0)
-                .center_y()
-                .gap(6.0)
-                .px(4.0)
-                .py(2.0)
-                .radius(5.0)
-                .hover_fill(c.hover)
-                .on_press(move |s: &mut AppState| {
-                    if !s.folded_groups.remove(&gid) {
-                        s.folded_groups.insert(gid.clone());
-                    }
-                })
-                .child(
-                    icon(
-                        if folded {
-                            &icons::CHEVRON_RIGHT
-                        } else {
-                            &icons::CHEVRON_DOWN
-                        },
-                        12.0,
-                    )
-                    .color(c.faint_fg),
-                )
-                .child(el().size(8.0, 8.0).radius(4.0).fill(swatch))
-                .child(
-                    text(&group.name)
-                        .font(k.ty.small_medium)
-                        .color(c.muted_fg)
-                        .grow(1.0)
-                        .truncate(),
-                ),
+                .truncate(),
         );
 
     if folded {
         if needs_attention {
-            header = header.child(dot(c.status_needs_you).key(format!("grp-dot-{}", group.id)));
+            header = header.child(dot(k.c.warning.icon).key(format!("grp-dot-{}", group.id)));
         } else if working {
-            header = header.child(dot(c.status_working).key(format!("grp-dot-{}", group.id)));
+            header = header.child(dot(k.c.bg_accent).key(format!("grp-dot-{}", group.id)));
         } else if unread {
-            header = header.child(dot(c.status_unread).key(format!("grp-dot-{}", group.id)));
+            header = header.child(dot(k.c.success.icon).key(format!("grp-dot-{}", group.id)));
         }
     }
 
-    header = header.child(
-        el().key(format!("grp-more-{}", group.id))
-            .role("button")
-            .label(format!("Group actions for {}", group.name))
-            .focusable(true)
-            .size(20.0, 20.0)
-            .radius(4.0)
-            .center()
-            .hover_fill(c.border_strong)
-            .on_press(move |s: &mut AppState| {
-                let next = s.group_menu_id.as_deref() != Some(gid_menu.as_str());
-                s.close_popovers();
-                if next {
-                    s.group_menu_id = Some(gid_menu.clone());
-                }
-            })
-            .child(icon(&icons::DOTS, 12.0).color(c.faint_fg)),
-    );
-
-    let mut block = col()
-        .key(format!("grp-{}", group.id))
-        .w_full()
-        .gap(2.0)
-        .child(header);
-
-    if menu_open {
-        let g_rename = group.clone();
-        let gid_del = group.id.clone();
-        let gid_arc = group.id.clone();
-        let member_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
-
-        let mut swatches = row().w_full().center_y().gap(5.0).px(4.0).py(2.0);
-        for &color_name in GROUP_COLORS {
-            let gid_col = group.id.clone();
-            let col_val = color_name.to_owned();
-            let active = group.color == color_name;
-            swatches = swatches.child(
-                el().role("button")
-                    .label(format!("Group color {color_name}"))
-                    .focusable(true)
-                    .size(16.0, 16.0)
-                    .radius(8.0)
-                    .fill(c.group_color(color_name))
-                    .border(if active { 2.0 } else { 0.0 }, c.fg)
-                    .on_press(move |s: &mut AppState| {
-                        for row in &mut s.sessions {
-                            if let Some(ref mut g) = row.group
-                                && g.id == gid_col
-                            {
-                                g.color = col_val.clone();
-                            }
+    // Color swatches inside right-click context menu for group
+    let mut swatches = row().w_full().center_y().gap(6.0).px(8.0).py(4.0);
+    for &color_name in GROUP_COLORS {
+        let gid_col = group.id.clone();
+        let col_val = color_name.to_owned();
+        let active = group.color == color_name;
+        swatches = swatches.child(
+            el().role("button")
+                .label(format!("Group color {color_name}"))
+                .focusable(true)
+                .size(16.0, 16.0)
+                .radius(8.0)
+                .fill(group_color(color_name))
+                .border(if active { 2.0 } else { 0.0 }, k.c.text_base)
+                .on_press(move |s: &mut AppState| {
+                    for row in &mut s.sessions {
+                        if let Some(ref mut g) = row.group
+                            && g.id == gid_col
+                        {
+                            g.color = col_val.clone();
                         }
-                        s.send_cmd(BackendCmd::UpdateGroup {
-                            group: gid_col.clone(),
-                            body: json!({ "color": col_val }),
-                        });
-                        s.group_menu_id = None;
-                    }),
-            );
-        }
+                    }
+                    s.send_cmd(BackendCmd::UpdateGroup {
+                        group: gid_col.clone(),
+                        body: json!({ "color": col_val }),
+                    });
+                    s.close_popovers();
+                }),
+        );
+    }
 
-        let actions = row()
-            .w_full()
-            .flex_wrap()
-            .gap(4.0)
-            .child(mini_action(
-                "Rename",
-                &icons::PENCIL,
-                k,
-                c,
-                move |s: &mut AppState| s.start_group_rename(&g_rename),
-            ))
-            .child(mini_action(
-                "Archive",
-                &icons::ARCHIVE,
-                k,
-                c,
-                move |s: &mut AppState| {
-                    s.group_menu_id = None;
+    let g_rename = group.clone();
+    let gid_arc = group.id.clone();
+    let gid_del = group.id.clone();
+    let member_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+
+    let header_with_menu = context_menu(format!("grp-ctx-{}", group.id), header, ctx_point)
+        .custom(swatches)
+        .separator()
+        .item(
+            MenuItem::new("Rename")
+                .icon(&icons::PENCIL)
+                .on_select(move |s: &mut AppState| s.start_group_rename(&g_rename)),
+        )
+        .item(
+            MenuItem::new("Archive group")
+                .icon(&icons::ARCHIVE)
+                .on_select(move |s: &mut AppState| {
+                    s.close_popovers();
                     s.send_cmd(BackendCmd::ArchiveGroup {
                         group: gid_arc.clone(),
                         sessions: member_ids.clone(),
                     });
-                },
-            ))
-            .child(mini_action(
-                "Ungroup",
-                &icons::TRASH,
-                k,
-                c,
-                move |s: &mut AppState| {
-                    s.group_menu_id = None;
+                }),
+        )
+        .item(
+            MenuItem::new("Ungroup")
+                .icon(&icons::FOLDER_MINUS)
+                .danger(true)
+                .on_select(move |s: &mut AppState| {
+                    s.close_popovers();
                     for row in &mut s.sessions {
                         if row.group.as_ref().is_some_and(|g| g.id == gid_del) {
                             row.group = None;
@@ -364,22 +342,16 @@ fn group_block(
                     s.send_cmd(BackendCmd::DeleteGroup {
                         group: gid_del.clone(),
                     });
-                },
-            ));
+                }),
+        )
+        .on_close(|s: &mut AppState| s.close_popovers())
+        .build(k, layer);
 
-        block = block.child(
-            col()
-                .key(format!("grp-act-{}", group.id))
-                .w_full()
-                .gap(4.0)
-                .padding(6.0)
-                .radius(7.0)
-                .fill(c.secondary)
-                .border(1.0, c.border)
-                .child(swatches)
-                .child(actions),
-        );
-    }
+    let mut block = col()
+        .key(format!("grp-{}", group.id))
+        .w_full()
+        .gap(2.0)
+        .child(header_with_menu);
 
     if !folded {
         let mut inner = col()
@@ -388,87 +360,51 @@ fn group_block(
             .pl(10.0)
             .border_sides([0.0, 0.0, 0.0, 2.0], swatch.alpha(0.35));
         for r in rows {
-            inner = inner.child(chat_row(s, r, open_id == Some(r.id.as_str()), k, c));
+            inner = inner.child(chat_row(s, r, open_id == Some(r.id.as_str()), k, layer));
         }
         block = block.child(inner);
     }
     block
 }
 
-fn chat_row(s: &AppState, r: &SessionRow, selected: bool, k: &Kit, c: &NakoColors) -> El {
+fn chat_row(
+    s: &AppState,
+    r: &SessionRow,
+    selected: bool,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
     let id = r.id.clone();
-    let menu_open = s.actions_menu_session.as_deref() == Some(r.id.as_str());
+    let id_ctx = r.id.clone();
     let title = if r.title.trim().is_empty() {
         "New chat"
     } else {
         r.title.as_str()
     };
 
-    let mut main_row = row()
+    let ctx_point = match &s.popover {
+        ActivePopover::ChatContext { session_id, point } if session_id == &r.id => Some(*point),
+        _ => None,
+    };
+
+    let mut item = SidebarRow::new(title)
+        .selected(selected || ctx_point.is_some())
+        .height(32.0)
+        .on_select(move |s: &mut AppState, tx| s.open_session(id.clone(), tx));
+
+    if let Some(status_dot) = status_dot(r, selected, k) {
+        item = item.trailing(status_dot.key(format!("sb-dot-{}", r.id)));
+    }
+
+    let built = item
+        .build(k)
         .key(format!("sb-row-{}", r.id))
-        .w_full()
-        .center_y()
-        .gap(4.0)
-        .px(4.0)
-        .py(3.0)
-        .radius(8.0)
-        .fill(if selected || menu_open {
-            c.accent_surface
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover_fill(c.hover)
-        .child(
-            row()
-                .key(format!("sb-main-{}", r.id))
-                .role("button")
-                .label(title)
-                .focusable(true)
-                .grow(1.0)
-                .min_w(0.0)
-                .center_y()
-                .gap(6.0)
-                .px(4.0)
-                .py(4.0)
-                .on_press_tx(move |s: &mut AppState, tx| s.open_session(id.clone(), tx))
-                .child(
-                    text(title)
-                        .font(k.ty.ui)
-                        .color(if selected { c.fg } else { c.fg.alpha(0.88) })
-                        .grow(1.0)
-                        .truncate(),
-                ),
-        );
-
-    if let Some(status_dot) = status_dot(r, selected, c) {
-        main_row = main_row.child(status_dot.key(format!("sb-dot-{}", r.id)));
-    }
-
-    if selected || menu_open {
-        let mid = r.id.clone();
-        main_row = main_row.child(
-            el().key(format!("sb-more-{}", r.id))
-                .role("button")
-                .label("Chat actions")
-                .focusable(true)
-                .size(20.0, 20.0)
-                .radius(4.0)
-                .center()
-                .hover_fill(c.border_strong)
-                .on_press(move |s: &mut AppState| {
-                    let next = s.actions_menu_session.as_deref() != Some(mid.as_str());
-                    s.close_popovers();
-                    if next {
-                        s.actions_menu_session = Some(mid.clone());
-                    }
-                })
-                .child(icon(&icons::DOTS, 12.0).color(c.muted_fg)),
-        );
-    }
-
-    if !menu_open {
-        return main_row;
-    }
+        .on_secondary_press(move |s: &mut AppState, press, _| {
+            s.popover = ActivePopover::ChatContext {
+                session_id: id_ctx.clone(),
+                point: press,
+            };
+        });
 
     let id_pin = r.id.clone();
     let pinned = r.is_pinned();
@@ -476,105 +412,63 @@ fn chat_row(s: &AppState, r: &SessionRow, selected: bool, k: &Kit, c: &NakoColor
     let id_grp = r.id.clone();
     let id_arc = r.id.clone();
 
-    let bar = row()
-        .key(format!("sb-act-{}", r.id))
-        .w_full()
-        .flex_wrap()
-        .gap(4.0)
-        .px(6.0)
-        .py(5.0)
-        .radius(6.0)
-        .fill(c.secondary)
-        .border(1.0, c.border)
-        .child(mini_action(
-            if pinned { "Unpin" } else { "Pin" },
-            &icons::PIN,
-            k,
-            c,
-            move |s: &mut AppState| {
-                s.actions_menu_session = None;
-                if let Some(row) = s.sessions.iter_mut().find(|x| x.id == id_pin) {
-                    row.pinned = Some(!pinned);
-                }
-                s.send_cmd(BackendCmd::PinSession {
-                    session: id_pin.clone(),
-                    pinned: !pinned,
-                });
-            },
-        ))
-        .child(mini_action(
-            "Rename",
-            &icons::PENCIL,
-            k,
-            c,
-            move |s: &mut AppState| {
-                s.start_rename(id_ren.clone());
-            },
-        ))
-        .child(mini_action(
-            "Group",
-            &icons::FOLDER,
-            k,
-            c,
-            move |s: &mut AppState| {
-                s.open_group_picker(id_grp.clone());
-            },
-        ))
-        .child(mini_action(
-            "Archive",
-            &icons::ARCHIVE,
-            k,
-            c,
-            move |s: &mut AppState| {
-                s.actions_menu_session = None;
-                s.sessions.retain(|x| x.id != id_arc);
-                s.send_cmd(BackendCmd::ArchiveSession {
-                    session: id_arc.clone(),
-                    archived: true,
-                });
-            },
-        ));
-
-    col().w_full().gap(3.0).child(main_row).child(bar)
+    context_menu(format!("sb-ctx-{}", r.id), built, ctx_point)
+        .item(
+            MenuItem::new(if pinned { "Unpin" } else { "Pin" })
+                .icon(&icons::PIN)
+                .on_select(move |s: &mut AppState| {
+                    s.close_popovers();
+                    if let Some(row) = s.sessions.iter_mut().find(|x| x.id == id_pin) {
+                        row.pinned = Some(!pinned);
+                    }
+                    s.send_cmd(BackendCmd::PinSession {
+                        session: id_pin.clone(),
+                        pinned: !pinned,
+                    });
+                }),
+        )
+        .item(
+            MenuItem::new("Rename")
+                .icon(&icons::PENCIL)
+                .on_select(move |s: &mut AppState| s.start_rename(id_ren.clone())),
+        )
+        .item(
+            MenuItem::new("Group")
+                .icon(&icons::FOLDER)
+                .on_select(move |s: &mut AppState| s.open_group_picker(id_grp.clone())),
+        )
+        .separator()
+        .item(
+            MenuItem::new("Archive")
+                .icon(&icons::ARCHIVE)
+                .on_select(move |s: &mut AppState| {
+                    s.close_popovers();
+                    s.sessions.retain(|x| x.id != id_arc);
+                    s.send_cmd(BackendCmd::ArchiveSession {
+                        session: id_arc.clone(),
+                        archived: true,
+                    });
+                }),
+        )
+        .on_close(|s: &mut AppState| s.close_popovers())
+        .build(k, layer)
 }
 
-fn mini_action(
-    label: &'static str,
-    glyph: &'static rune::Icon,
-    k: &Kit,
-    c: &NakoColors,
-    on_press: impl Fn(&mut AppState) + 'static,
-) -> El {
-    row()
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .center_y()
-        .gap(4.0)
-        .px(6.0)
-        .py(4.0)
-        .radius(5.0)
-        .hover_fill(c.hover)
-        .on_press(on_press)
-        .child(icon(glyph, 11.0).color(c.muted_fg))
-        .child(text(label).font(k.ty.small).color(c.muted_fg))
-}
-
-fn status_dot(r: &SessionRow, selected: bool, c: &NakoColors) -> Option<El> {
+fn status_dot(r: &SessionRow, selected: bool, k: &Kit) -> Option<El> {
     match r.status.as_deref() {
-        Some("working") => return Some(dot(c.status_working)),
-        Some("needs you") => return Some(dot(c.status_needs_you)),
-        Some("failed") => return Some(dot(c.status_failed)),
+        Some("working") => return Some(dot(k.c.bg_accent)),
+        Some("needs you") => return Some(dot(k.c.warning.icon)),
+        Some("failed") => return Some(dot(k.c.danger.icon)),
         _ => {}
     }
     match r.group_status.as_deref() {
-        Some("needs_you") => return Some(dot(c.status_needs_you)),
-        Some("working") => return Some(dot(c.status_working)),
-        Some("waiting") => return Some(dot(c.status_waiting)),
+        Some("needs_you") => return Some(dot(k.c.warning.icon)),
+        Some("working") => return Some(dot(k.c.bg_accent)),
+        Some("waiting") => return Some(dot(k.c.info.icon)),
         _ => {}
     }
     if r.finished.unwrap_or(false) && !selected {
-        return Some(dot(c.status_unread));
+        return Some(dot(k.c.success.icon));
     }
     None
 }
@@ -583,45 +477,41 @@ fn dot(color: Color) -> El {
     el().size(7.0, 7.0).radius(3.5).fill(color)
 }
 
-fn footer(s: &AppState, k: &Kit, c: &NakoColors) -> El {
+fn footer(s: &AppState, k: &Kit) -> El {
     let conn_color = if !s.connected && !s.demo_mode {
-        c.destructive
+        k.c.danger.icon
     } else if !s.linked && !s.demo_mode {
-        c.status_needs_you
+        k.c.warning.icon
     } else {
-        c.status_online
+        k.c.success.icon
     };
 
-    let version_str = s
-        .agent
-        .as_ref()
-        .map(|a| format!("v{} · rune", a.version))
-        .unwrap_or_else(|| "rune canary".to_owned());
+    let version_str = if !s.connected && !s.demo_mode {
+        "nako is offline".to_owned()
+    } else {
+        s.agent
+            .as_ref()
+            .map(|a| format!("v{}", a.version))
+            .unwrap_or_else(|| "rune".to_owned())
+    };
 
     let settings_active = matches!(s.route, ActiveRoute::Settings(_));
 
     row()
-        .key("sidebar-footer")
+        .key("sidebar-footer-bar")
         .w_full()
         .center_y()
-        .gap(6.0)
-        .px(10.0)
-        .py(8.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], c.border)
+        .gap(8.0)
+        .pt(6.0)
+        .px(4.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
         .child(dot(conn_color))
         .child(
             text(version_str)
                 .font(k.ty.small)
-                .color(c.muted_fg)
+                .color(k.c.text_muted)
                 .grow(1.0)
                 .truncate(),
-        )
-        .child(
-            IconButton::new(&icons::SUN_MOON)
-                .variant(IconButtonVariant::Ghost)
-                .label(s.config.theme.label())
-                .on_press(|s: &mut AppState| s.set_theme(s.config.theme.next()))
-                .build(k),
         )
         .child(
             IconButton::new(&icons::SETTINGS)

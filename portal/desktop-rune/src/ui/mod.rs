@@ -7,33 +7,33 @@ mod settings;
 mod sidebar;
 
 use crate::icons;
-use crate::state::{ActiveRoute, AppState, Screen, SettingsPage};
-use crate::theme::{NakoColors, nako_kit};
+use crate::state::{ActiveModal, ActivePopover, ActiveRoute, AppState, Screen, SettingsPage};
 use rune::{Cx, El, Key, KeyEvent, SurfaceFit, Tx, col, el, icon, row, text};
-use rune_kit::Kit;
+use rune_kit::{IconButton, IconButtonVariant, Kit, KitCx, WindowTitlebar};
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
-    let dark = s.is_dark(cx.system_dark());
-    let (kit, colors) = nako_kit(dark);
-    let mut layer = Vec::new();
+    cx.with_kit(&s.kit_theme, |cx| {
+        let k = cx.kit();
+        let mut layer = Vec::new();
 
-    let body = match s.screen {
-        Screen::Connect => connect::connect_screen(s, &kit, &colors, cx),
-        Screen::SignIn => connect::signin_screen(s, &kit, &colors, cx),
-        Screen::Main => main_shell(s, &kit, &colors, cx, &mut layer),
-    };
+        let body = match s.screen {
+            Screen::Connect => connect::connect_screen(s, &k, cx),
+            Screen::SignIn => connect::signin_screen(s, &k, cx),
+            Screen::Main => main_shell(s, &k, cx, &mut layer),
+        };
 
-    dialogs::build_dialogs(s, &kit, &colors, &mut layer);
+        dialogs::build_dialogs(s, &k, cx, &mut layer);
 
-    let root = col()
-        .key("nako-root")
-        .w_full()
-        .h_full()
-        .fill(colors.bg)
-        .on_key_preview(handle_global_keys)
-        .child(body);
+        let root = col()
+            .key("nako-root")
+            .w_full()
+            .h_full()
+            .fill(k.c.bg_base)
+            .on_key_preview(handle_global_keys)
+            .child(body);
 
-    rune_kit::root(root, layer)
+        rune_kit::root(root, layer)
+    })
 }
 
 pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -45,8 +45,8 @@ pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
     if let Some(ch) = cmd_char {
         match ch {
             'k' if s.screen == Screen::Main => {
-                if s.search_open {
-                    s.search_open = false;
+                if matches!(s.modal, ActiveModal::Search) {
+                    s.close_modal();
                 } else {
                     s.open_search();
                 }
@@ -76,55 +76,19 @@ pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
         }
     }
     if ev.key == Key::Escape {
-        if s.lightbox_url.is_some() {
-            s.lightbox_url = None;
-            return true;
-        }
-        if s.process_log.is_some() {
-            s.process_log = None;
-            return true;
-        }
-        if s.settings.editing_preset.is_some() {
-            s.settings.editing_preset = None;
-            return true;
-        }
-        if s.settings.new_secret_open {
-            s.settings.new_secret_open = false;
-            return true;
-        }
-        if s.model_confirm.is_some() {
-            s.model_confirm = None;
-            return true;
-        }
-        if s.group_picker_session.is_some() {
-            s.group_picker_session = None;
-            return true;
-        }
-        if s.group_rename_id.is_some() {
-            s.group_rename_id = None;
-            return true;
-        }
-        if s.search_open {
-            s.search_open = false;
-            return true;
-        }
-        if s.rename_target.is_some() {
-            s.rename_target = None;
+        if !matches!(s.modal, ActiveModal::None) {
+            if matches!(s.modal, ActiveModal::Lightbox { .. }) && s.image_zoom.owns_escape() {
+                s.image_zoom.fit(tx);
+                return true;
+            }
+            s.close_modal();
             return true;
         }
         if s.chat_find_open {
             s.chat_find_open = false;
             return true;
         }
-        if s.model_picker_open
-            || s.effort_popover_open
-            || s.speed_popover_open
-            || s.processes_open
-            || s.actions_menu_session.is_some()
-            || s.group_menu_id.is_some()
-            || s.settings.default_model_picker_open
-            || s.settings.slack_judge_picker_open
-        {
+        if !matches!(s.popover, ActivePopover::None) {
             s.close_popovers();
             return true;
         }
@@ -135,19 +99,18 @@ pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
 fn main_shell(
     s: &AppState,
     k: &Kit,
-    c: &NakoColors,
     cx: &mut Cx<AppState>,
     layer: &mut Vec<El>,
 ) -> El {
     let mut split = row().key("main-shell").w_full().h_full().min_h(0.0);
 
     if s.sidebar_open {
-        split = split.child(sidebar::view(s, k, c, cx));
+        split = split.child(sidebar::view(s, k, cx, layer));
     }
 
     let right_pane = match s.route {
-        ActiveRoute::Settings(page) => settings::view(s, page, k, c, cx, layer),
-        ActiveRoute::Docs => docs::view(s, k, c, cx),
+        ActiveRoute::Settings(page) => settings::view(s, page, k, cx, layer),
+        ActiveRoute::Docs => docs::view(s, k, cx),
         ActiveRoute::NewChat | ActiveRoute::Chat(_) => {
             let main_col = col()
                 .key("main-column")
@@ -155,7 +118,7 @@ fn main_shell(
                 .min_w(0.0)
                 .min_h(0.0)
                 .h_full()
-                .fill(c.bg)
+                .fill(k.c.bg_base)
                 .on_drop_hover(|s: &mut AppState, hovering, _| {
                     s.drop_hover = hovering;
                 })
@@ -163,9 +126,9 @@ fn main_shell(
                     s.drop_hover = false;
                     s.add_attachments(paths);
                 })
-                .child(chat::header(s, k, c, cx, layer))
-                .child(chat::body(s, k, c, layer))
-                .child(composer::view(s, k, c, layer));
+                .child(chat::header(s, k, cx, layer))
+                .child(chat::body(s, k, layer))
+                .child(composer::view(s, k, layer));
 
             let mut content = el()
                 .grow(1.0)
@@ -182,7 +145,7 @@ fn main_shell(
                     .h_full()
                     .center()
                     .padding(16.0)
-                    .fill(c.bg.alpha(0.86))
+                    .fill(k.c.bg_base.alpha(0.86))
                     .child(
                         col()
                             .w_full()
@@ -190,12 +153,12 @@ fn main_shell(
                             .center()
                             .gap(8.0)
                             .radius(14.0)
-                            .border(1.5, c.primary.alpha(0.6))
-                            .child(icon(&icons::PAPERCLIP, 24.0).color(c.primary))
+                            .border(1.5, k.c.bg_accent.alpha(0.6))
+                            .child(icon(&icons::PAPERCLIP, 24.0).color(k.c.icon_accent))
                             .child(
                                 text("Drop files to attach")
                                     .font(k.ty.body_medium)
-                                    .color(c.fg),
+                                    .color(k.c.text_base),
                             ),
                     );
                 content = content.child(overlay);
@@ -214,8 +177,61 @@ pub fn avatar_el(s: &AppState, size: f32) -> El {
         .pixels_fit(s.avatar_image.pixels(), SurfaceFit::Fit)
 }
 
+/// Borderless page header matching `PageHeader` in `portal/web/src/components/portal/header.tsx`,
+/// built on `rune_kit::WindowTitlebar` so dragging and platform chrome insets are handled natively.
+pub fn page_header(
+    key: &'static str,
+    title: impl Into<String>,
+    s: &AppState,
+    k: &Kit,
+    cx: &Cx<AppState>,
+    trailing: Vec<El>,
+) -> El {
+    let mut insets = cx.chrome_insets();
+    if s.sidebar_open {
+        // The sidebar already reserves the leading macOS traffic-light inset.
+        insets.leading = 0.0;
+    }
+
+    let mut bar = WindowTitlebar::from_insets(insets)
+        .key(key)
+        .height(insets.height.max(46.0))
+        .leading_padding(12.0)
+        .trailing_padding(10.0)
+        .gap(4.0)
+        .fill(k.c.bg_base);
+
+    if !s.sidebar_open {
+        bar = bar.leading(
+            IconButton::new(&icons::CHEVRON_RIGHT)
+                .variant(IconButtonVariant::Ghost)
+                .label("Show chats")
+                .on_press(|s: &mut AppState| s.toggle_sidebar())
+                .build(k),
+        );
+    }
+
+    bar = bar.tabs(
+        text(title.into())
+            .font(k.ty.body_medium)
+            .color(k.c.text_base)
+            .px(4.0)
+            .truncate(),
+    );
+
+    for item in trailing {
+        bar = bar.trailing(item);
+    }
+
+    if let Some(controls) = window_controls(k, needs_custom_window_controls()) {
+        bar = bar.trailing(controls);
+    }
+
+    bar.build(k)
+}
+
 /// Thin 10px Windows/Linux caption buttons for frameless windows (hidden on macOS native chrome).
-pub fn window_controls(c: &NakoColors, show_controls: bool) -> Option<El> {
+pub fn window_controls(k: &Kit, show_controls: bool) -> Option<El> {
     if !show_controls {
         return None;
     }
@@ -223,7 +239,7 @@ pub fn window_controls(c: &NakoColors, show_controls: bool) -> Option<El> {
         let hover_fill = if danger {
             crate::theme::rgb(0xe81123)
         } else {
-            c.hover
+            k.c.hover
         };
         el().key(key)
             .role("button")
@@ -233,7 +249,7 @@ pub fn window_controls(c: &NakoColors, show_controls: bool) -> Option<El> {
             .radius(6.0)
             .center()
             .hover_fill(hover_fill)
-            .child(icon(glyph, 10.0).color(c.muted_fg))
+            .child(icon(glyph, 10.0).color(k.c.icon_muted))
     };
 
     Some(
@@ -241,6 +257,7 @@ pub fn window_controls(c: &NakoColors, show_controls: bool) -> Option<El> {
             .key("window-controls")
             .center_y()
             .gap(2.0)
+            .pl(4.0)
             .child(
                 btn("win-min", &icons::WIN_MINIMIZE, "Minimize", false)
                     .on_press_tx(|_: &mut AppState, tx| tx.minimize()),

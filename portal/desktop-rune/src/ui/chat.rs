@@ -3,13 +3,14 @@ use crate::icons;
 use crate::model::{
     PortalRequest, ToolStep, TranscriptBlock, build_transcript_blocks, format_time, is_image_path,
 };
-use crate::state::{ActiveRoute, AppState};
-use crate::theme::NakoColors;
-use crate::ui::{avatar_el, needs_custom_window_controls, window_controls};
-use rune::{Cx, El, ScrollSpec, SurfaceFit, col, el, icon, row, text};
+use crate::state::{ActivePopover, ActiveRoute, AppState};
+use crate::theme::user_bubble;
+use crate::ui::{avatar_el, page_header};
+use rune::{Color, Cx, El, ScrollSpec, SurfaceFit, col, el, icon, row, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
-    Markdown, Placement, Popover, Spinner, TextInput, scroll_bar,
+    Badge, BadgeVariant, Button, ButtonVariant, Collapsible, ControlSize, CopyButton, FindBar,
+    FindBarAppearance, IconButton, IconButtonVariant, Kit, Markdown, Placement, Popover, Spinner,
+    TextInput, scroll_bar,
 };
 
 const APPROVAL_LABELS: &[(&str, &str)] = &[
@@ -22,11 +23,9 @@ const APPROVAL_LABELS: &[(&str, &str)] = &[
 pub fn header(
     s: &AppState,
     k: &Kit,
-    c: &NakoColors,
     cx: &mut Cx<AppState>,
     layer: &mut Vec<El>,
 ) -> El {
-    let insets = cx.chrome_insets();
     let title = match &s.route {
         ActiveRoute::NewChat => "New chat".to_owned(),
         ActiveRoute::Chat(id) => s
@@ -52,59 +51,30 @@ pub fn header(
         ActiveRoute::Docs => format!("{}/#/docs", s.origin_str()),
     };
 
-    let mut bar = row()
-        .key("chat-header")
-        .w_full()
-        .h(insets.height.max(46.0))
-        .px(12.0)
-        .center_y()
-        .gap(8.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], c.border)
-        .window_drag();
-
-    if !s.sidebar_open && insets.leading > 0.0 {
-        bar = bar.child(el().w(insets.leading));
-    }
-
-    if !s.sidebar_open {
-        bar = bar.child(
-            IconButton::new(&icons::SIDEBAR_LEFT)
-                .variant(IconButtonVariant::Ghost)
-                .label("Show chats")
-                .on_press(|s: &mut AppState| s.toggle_sidebar())
-                .build(k),
-        );
-    }
-
-    bar = bar.child(
-        text(title)
-            .font(k.ty.body_medium)
-            .color(c.fg)
-            .grow(1.0)
-            .truncate(),
-    );
-
+    let mut trailing = Vec::new();
     if let ActiveRoute::Chat(ref id) = s.route {
-        // Background processes popover when active or present
         if !s.processes.is_empty() {
-            bar = bar.child(processes_popover(s, id, k, c, layer));
+            trailing.push(processes_popover(s, id, k, layer));
         }
 
-        // In-chat Find toggle
-        bar = bar.child(
+        trailing.push(
             IconButton::new(&icons::SEARCH)
                 .variant(IconButtonVariant::Ghost)
                 .pressed(s.chat_find_open)
                 .label("Find in chat")
-                .on_press(|s: &mut AppState| {
+                .on_press_tx(|s: &mut AppState, tx| {
                     s.chat_find_open = !s.chat_find_open;
                     s.chat_find_idx = 0;
+                    if s.chat_find_open {
+                        tx.focus_when_shown("chat-find-input", true);
+                    }
                 })
-                .build(k),
+                .build(k)
+                .key("chat-header-find"),
         );
 
         let rid = id.clone();
-        bar = bar.child(
+        trailing.push(
             IconButton::new(&icons::REFRESH)
                 .variant(IconButtonVariant::Ghost)
                 .label("Refresh chat")
@@ -117,34 +87,32 @@ pub fn header(
                         session: rid.clone(),
                     });
                 })
-                .build(k),
+                .build(k)
+                .key("chat-header-refresh"),
         );
     }
 
-    bar = bar.child(
+    trailing.push(
         IconButton::new(&icons::EXTERNAL)
             .variant(IconButtonVariant::Ghost)
             .label("Open in browser")
             .on_press_tx(move |_: &mut AppState, tx| {
                 let _ = tx.open_url(&open_in_browser_url);
             })
-            .build(k),
+            .build(k)
+            .key("chat-header-open"),
     );
 
-    if let Some(controls) = window_controls(c, needs_custom_window_controls()) {
-        bar = bar.child(controls);
-    }
-
-    bar
+    page_header("chat-header", title, s, k, cx, trailing)
 }
 
 fn processes_popover(
     s: &AppState,
     session_id: &str,
     k: &Kit,
-    c: &NakoColors,
     layer: &mut Vec<El>,
 ) -> El {
+    let open = matches!(s.popover, ActivePopover::Processes);
     let running_count = s.processes.iter().filter(|p| p.running).count();
     let label = if running_count > 0 {
         format!("{running_count} running")
@@ -161,31 +129,33 @@ fn processes_popover(
         .px(8.0)
         .py(4.0)
         .radius(999.0)
-        .fill(c.secondary)
-        .border(1.0, c.border)
-        .hover_fill(c.hover)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_base)
+        .hover_fill(k.c.hover)
         .on_press(|s: &mut AppState| {
-            let next = !s.processes_open;
+            let next = !matches!(s.popover, ActivePopover::Processes);
             s.close_popovers();
-            s.processes_open = next;
+            if next {
+                s.popover = ActivePopover::Processes;
+            }
         })
         .child(icon(&icons::TERMINAL, 12.0).color(if running_count > 0 {
-            c.status_working
+            k.c.icon_accent
         } else {
-            c.muted_fg
+            k.c.icon_muted
         }))
-        .child(text(label).font(k.ty.small).color(c.fg));
+        .child(text(label).font(k.ty.small).color(k.c.text_base));
 
     let mut list = col().w_full().max_h(260.0).gap(6.0).scroll(ScrollSpec::default());
     for proc in &s.processes {
         let sid = session_id.to_owned();
         let pid = proc.id.clone();
         let dot_color = if proc.running {
-            c.status_working
+            k.c.bg_accent
         } else if proc.exit_code.unwrap_or(0) == 0 {
-            c.status_online
+            k.c.success.icon
         } else {
-            c.destructive
+            k.c.danger.icon
         };
         list = list.child(
             row()
@@ -195,14 +165,14 @@ fn processes_popover(
                 .px(8.0)
                 .py(6.0)
                 .radius(6.0)
-                .fill(c.secondary)
+                .fill(k.c.layer_02)
                 .child(el().size(7.0, 7.0).radius(3.5).fill(dot_color))
                 .child(
                     col()
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(2.0)
-                        .child(text(&proc.command).font(k.ty.mono).color(c.fg).truncate())
+                        .child(text(&proc.command).font(k.ty.mono).color(k.c.text_base).truncate())
                         .child(
                             text(if proc.running {
                                 "running".to_owned()
@@ -210,7 +180,7 @@ fn processes_popover(
                                 format!("exit {}", proc.exit_code.unwrap_or(0))
                             })
                             .font(k.ty.small)
-                            .color(c.muted_fg),
+                            .color(k.c.text_muted),
                         ),
                 )
                 .child(
@@ -218,7 +188,7 @@ fn processes_popover(
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| {
-                            s.processes_open = false;
+                            s.close_popovers();
                             s.send_cmd(BackendCmd::LoadProcessLog {
                                 session: sid.clone(),
                                 process_id: pid.clone(),
@@ -231,16 +201,16 @@ fn processes_popover(
 
     Popover::new("processes-popover")
         .trigger(trigger)
-        .open(s.processes_open)
+        .open(open)
         .placement(Placement::BottomEnd)
         .width(340.0)
         .padding(10.0)
-        .on_close(|s: &mut AppState| s.processes_open = false)
+        .on_close(|s: &mut AppState| s.close_popovers())
         .child(list)
         .build(k, layer)
 }
 
-pub fn body(s: &AppState, k: &Kit, c: &NakoColors, _layer: &mut Vec<El>) -> El {
+pub fn body(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
     let mut outer = col().grow(1.0).min_h(0.0).w_full();
 
     if let Some(ref err) = s.banner_error {
@@ -252,12 +222,12 @@ pub fn body(s: &AppState, k: &Kit, c: &NakoColors, _layer: &mut Vec<El>) -> El {
                 .gap(8.0)
                 .px(16.0)
                 .py(8.0)
-                .fill(c.destructive.alpha(0.14))
-                .border_sides([0.0, 0.0, 1.0, 0.0], c.destructive.alpha(0.3))
+                .fill(k.c.danger.bg)
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.danger.border)
                 .child(
                     text(err)
                         .font(k.ty.text_small)
-                        .color(c.destructive)
+                        .color(k.c.danger.fg)
                         .grow(1.0)
                         .wrap(),
                 )
@@ -272,11 +242,11 @@ pub fn body(s: &AppState, k: &Kit, c: &NakoColors, _layer: &mut Vec<El>) -> El {
     }
 
     if s.chat_find_open && matches!(s.route, ActiveRoute::Chat(_)) {
-        outer = outer.child(chat_find_bar(s, k, c));
+        outer = outer.child(chat_find_bar(s, k));
     }
 
     match &s.route {
-        ActiveRoute::NewChat => outer.child(empty_new_chat(s, k, c)),
+        ActiveRoute::NewChat => outer.child(empty_new_chat(s, k)),
         ActiveRoute::Chat(_) => {
             if s.loading_session && s.current.is_none() {
                 outer.child(
@@ -289,13 +259,13 @@ pub fn body(s: &AppState, k: &Kit, c: &NakoColors, _layer: &mut Vec<El>) -> El {
                         .child(
                             text("Loading chat...")
                                 .font(k.ty.text_small)
-                                .color(c.muted_fg),
+                                .color(k.c.text_muted),
                         ),
                 )
             } else if let Some(ref cur) = s.current {
-                outer.child(transcript_view(s, cur, k, c))
+                outer.child(transcript_view(s, cur, k))
             } else {
-                outer.child(empty_new_chat(s, k, c))
+                outer.child(empty_new_chat(s, k))
             }
         }
         ActiveRoute::Settings(_) | ActiveRoute::Docs => outer,
@@ -329,84 +299,35 @@ fn count_chat_matches(s: &AppState) -> usize {
         .count()
 }
 
-fn chat_find_bar(s: &AppState, k: &Kit, c: &NakoColors) -> El {
+fn chat_find_bar(s: &AppState, k: &Kit) -> El {
     let total = count_chat_matches(s);
-    let q_nonempty = !s.chat_find_input.text.trim().is_empty();
-    let status = if !q_nonempty {
-        String::new()
-    } else if total == 0 {
-        "0 matches".to_owned()
-    } else {
-        format!("{} / {}", (s.chat_find_idx % total) + 1, total)
-    };
-
-    row()
+    let active = (total > 0).then(|| s.chat_find_idx % total);
+    FindBar::new(&s.chat_find_input)
+        .appearance(FindBarAppearance::Inline)
+        .placeholder("Find in chat...")
+        .label("Find in chat")
+        .input_key("chat-find-input")
+        .matches(active, total)
+        .on_edit(|s: &mut AppState| &mut s.chat_find_input)
+        .on_change(|s: &mut AppState, _| s.chat_find_idx = 0)
+        .on_step(|s: &mut AppState, forward, _| {
+            let count = count_chat_matches(s);
+            if count > 0 {
+                s.chat_find_idx = if forward {
+                    (s.chat_find_idx + 1) % count
+                } else if s.chat_find_idx == 0 {
+                    count - 1
+                } else {
+                    s.chat_find_idx - 1
+                };
+            }
+        })
+        .on_close(|s: &mut AppState, _| s.chat_find_open = false)
+        .build(k)
         .key("chat-find-bar")
-        .w_full()
-        .center_y()
-        .gap(8.0)
-        .px(16.0)
-        .py(8.0)
-        .fill(c.card)
-        .border_sides([0.0, 0.0, 1.0, 0.0], c.border)
-        .child(
-            el().w(260.0).child(
-                TextInput::new(&s.chat_find_input)
-                    .width(None)
-                    .placeholder("Find in chat...")
-                    .label("Find in chat")
-                    .on_edit(|s: &mut AppState| &mut s.chat_find_input)
-                    .on_change(|s: &mut AppState, _| s.chat_find_idx = 0)
-                    .on_submit(move |s: &mut AppState, _| {
-                        let count = count_chat_matches(s);
-                        if count > 0 {
-                            s.chat_find_idx = (s.chat_find_idx + 1) % count;
-                        }
-                    })
-                    .build(k)
-                    .key("chat-find-input"),
-            ),
-        )
-        .child(text(status).font(k.ty.small).color(c.muted_fg))
-        .child(
-            Button::new("Prev")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut AppState| {
-                    let count = count_chat_matches(s);
-                    if count > 0 {
-                        s.chat_find_idx = if s.chat_find_idx == 0 {
-                            count - 1
-                        } else {
-                            s.chat_find_idx - 1
-                        };
-                    }
-                })
-                .build(k),
-        )
-        .child(
-            Button::new("Next")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut AppState| {
-                    let count = count_chat_matches(s);
-                    if count > 0 {
-                        s.chat_find_idx = (s.chat_find_idx + 1) % count;
-                    }
-                })
-                .build(k),
-        )
-        .child(el().grow(1.0))
-        .child(
-            IconButton::new(&icons::CLOSE)
-                .variant(IconButtonVariant::Ghost)
-                .label("Close find")
-                .on_press(|s: &mut AppState| s.chat_find_open = false)
-                .build(k),
-        )
 }
 
-fn empty_new_chat(s: &AppState, k: &Kit, c: &NakoColors) -> El {
+fn empty_new_chat(s: &AppState, k: &Kit) -> El {
     let greeting =
         s.me.as_ref()
             .and_then(|m| m.name.as_deref())
@@ -422,15 +343,10 @@ fn empty_new_chat(s: &AppState, k: &Kit, c: &NakoColors) -> El {
         .gap(12.0)
         .padding(24.0)
         .child(avatar_el(s, 48.0))
-        .child(text(greeting).font(k.ty.body_medium).color(c.fg))
-        .child(
-            text("Connected to your Nako Portal server over native Rune.")
-                .font(k.ty.text_small)
-                .color(c.muted_fg),
-        )
+        .child(text(greeting).font(k.ty.body_medium).color(k.c.text_base))
 }
 
-fn transcript_view(s: &AppState, cur: &crate::model::OpenSession, k: &Kit, c: &NakoColors) -> El {
+fn transcript_view(s: &AppState, cur: &crate::model::OpenSession, k: &Kit) -> El {
     let notes = s
         .command_notes
         .get(&cur.session)
@@ -444,9 +360,8 @@ fn transcript_view(s: &AppState, cur: &crate::model::OpenSession, k: &Kit, c: &N
         None
     };
 
-    let mut stream = col().w_full().max_w(780.0).gap(16.0).px(20.0).py(20.0);
+    let mut stream = col().w_full().max_w(780.0).gap(16.0).px(24.0).py(16.0);
 
-    // Load older turns button when earlier pages exist.
     if cur.start > 0 {
         let sid = cur.session.clone();
         let before = cur.cursor.unwrap_or(cur.start);
@@ -483,12 +398,11 @@ fn transcript_view(s: &AppState, cur: &crate::model::OpenSession, k: &Kit, c: &N
                 .px(12.0)
                 .py(8.0)
                 .radius(10.0)
-                .fill(c.secondary)
-                .border(1.0, c.border)
+                .fill(k.c.layer_02)
                 .child(
                     text("This chat continued in a fresh thread.")
                         .font(k.ty.text_small)
-                        .color(c.muted_fg),
+                        .color(k.c.text_muted),
                 )
                 .child(
                     Button::new("Open thread")
@@ -509,16 +423,13 @@ fn transcript_view(s: &AppState, cur: &crate::model::OpenSession, k: &Kit, c: &N
             block,
             find_q.as_deref(),
             k,
-            c,
         ));
     }
 
-    // Live streaming turn (tools + streaming reply).
     if cur.running || !s.live.tools.is_empty() || !s.live.messages.is_empty() {
-        stream = stream.child(render_live_turn(s, k, c));
+        stream = stream.child(render_live_turn(s, k));
     }
 
-    // Queued messages waiting to steer into the running turn.
     if let Some(ref queued) = cur.queued {
         for q in queued {
             stream = stream.child(
@@ -528,20 +439,18 @@ fn transcript_view(s: &AppState, cur: &crate::model::OpenSession, k: &Kit, c: &N
                         .gap(4.0)
                         .px(14.0)
                         .py(10.0)
-                        .radius(16.0)
-                        .fill(c.user_bubble.alpha(0.75))
-                        .border(1.0, c.border)
-                        .child(text(&q.text).font(k.ty.body).color(c.fg).wrap())
-                        .child(text("Queued").font(k.ty.small).color(c.muted_fg)),
+                        .radius(18.0)
+                        .fill(user_bubble(k).alpha(0.75))
+                        .child(text(&q.text).font(k.ty.body).color(k.c.text_base).wrap())
+                        .child(text("Queued").font(k.ty.small).color(k.c.text_muted)),
                 ),
             );
         }
     }
 
-    // Pending approval / clarify requests (secret requests take over the composer dock).
     for req in &cur.requests {
         if req.method != "secret" {
-            stream = stream.child(render_request(s, req, k, c));
+            stream = stream.child(render_request(s, req, k));
         }
     }
 
@@ -566,7 +475,6 @@ fn render_block(
     block: TranscriptBlock,
     find_q: Option<&str>,
     k: &Kit,
-    c: &NakoColors,
 ) -> El {
     match block {
         TranscriptBlock::Day { key, label } => row()
@@ -575,9 +483,9 @@ fn render_block(
             .center_y()
             .gap(12.0)
             .py(4.0)
-            .child(el().grow(1.0).h(1.0).fill(c.border))
-            .child(text(label).font(k.ty.small_medium).color(c.faint_fg))
-            .child(el().grow(1.0).h(1.0).fill(c.border)),
+            .child(el().grow(1.0).h(1.0).fill(k.c.border_base))
+            .child(text(label).font(k.ty.small).color(k.c.text_faint))
+            .child(el().grow(1.0).h(1.0).fill(k.c.border_base)),
 
         TranscriptBlock::User {
             key,
@@ -593,33 +501,37 @@ fn render_block(
                 .gap(8.0)
                 .px(14.0)
                 .py(10.0)
-                .radius(16.0)
-                .fill(c.user_bubble)
+                .radius(18.0)
+                .fill(user_bubble(k))
                 .border(
-                    if matched { 1.5 } else { 1.0 },
-                    if matched { c.primary } else { c.border },
+                    if matched { 1.5 } else { 0.0 },
+                    if matched {
+                        k.c.bg_accent
+                    } else {
+                        Color::TRANSPARENT
+                    },
                 );
 
             if !body.is_empty() {
                 bubble = bubble.child(
                     text(&body)
                         .font(k.ty.body)
-                        .color(c.fg)
+                        .color(k.c.text_base)
                         .wrap()
                         .selectable(true),
                 );
             }
 
             if !images.is_empty() {
-                bubble = bubble.child(media_strip(s, session_id, row_id, &images, k, c));
+                bubble = bubble.child(media_strip(s, session_id, row_id, &images, k));
             }
 
             let mut meta = row().gap(8.0).justify_end();
             if steered {
-                meta = meta.child(text("steered").font(k.ty.small).color(c.faint_fg));
+                meta = meta.child(text("steered").font(k.ty.small).color(k.c.text_faint));
             }
             if let Some(ts) = at {
-                meta = meta.child(text(format_time(ts)).font(k.ty.small).color(c.faint_fg));
+                meta = meta.child(text(format_time(ts)).font(k.ty.small).color(k.c.text_faint));
             }
 
             col()
@@ -647,7 +559,7 @@ fn render_block(
             if matched {
                 msg = msg
                     .pl(10.0)
-                    .border_sides([0.0, 0.0, 0.0, 2.0], c.primary);
+                    .border_sides([0.0, 0.0, 0.0, 2.0], k.c.bg_accent);
             }
 
             if let Some(title) = sender_title.or(label) {
@@ -659,53 +571,37 @@ fn render_block(
                 );
             }
 
+            // Quiet borderless Reasoning disclosure matching portal/web ai-elements/reasoning.tsx
             if let Some(reason) = reasoning {
                 let rkey = format!("reason-{key}");
                 let open = s.expanded_reasoning.contains(&rkey);
                 let toggle_key = rkey.clone();
-                let mut rbox = col()
-                    .w_full()
-                    .gap(6.0)
-                    .px(10.0)
-                    .py(7.0)
-                    .radius(8.0)
-                    .fill(c.card)
-                    .border(1.0, c.border)
+                let muted = k.c.text_muted;
+                let disclosure = Collapsible::new("Thought for a few seconds", open)
+                    .ghost()
+                    .control_size(ControlSize::Small)
+                    .arrow_always()
+                    .leading(icon(&icons::BRAIN, 14.0).color(k.c.icon_muted))
+                    .title_with(move |font, _| {
+                        text("Thought for a few seconds").font(font).color(muted)
+                    })
+                    .on_toggle(move |s: &mut AppState| {
+                        if !s.expanded_reasoning.remove(&toggle_key) {
+                            s.expanded_reasoning.insert(toggle_key.clone());
+                        }
+                    })
                     .child(
-                        row()
-                            .role("button")
-                            .label("Toggle reasoning")
-                            .focusable(true)
-                            .center_y()
-                            .gap(6.0)
-                            .on_press(move |s: &mut AppState| {
-                                if !s.expanded_reasoning.remove(&toggle_key) {
-                                    s.expanded_reasoning.insert(toggle_key.clone());
-                                }
-                            })
-                            .child(
-                                icon(
-                                    if open {
-                                        &icons::CHEVRON_DOWN
-                                    } else {
-                                        &icons::CHEVRON_RIGHT
-                                    },
-                                    12.0,
-                                )
-                                .color(c.muted_fg),
-                            )
-                            .child(text("Thinking").font(k.ty.small_medium).color(c.muted_fg)),
-                    );
-                if open {
-                    rbox = rbox.child(
-                        text(reason)
-                            .font(k.ty.text_small)
-                            .color(c.muted_fg)
-                            .wrap()
-                            .selectable(true),
-                    );
-                }
-                msg = msg.child(rbox);
+                        el().pt(4.0).pl(20.0).child(
+                            text(reason)
+                                .font(k.ty.text_small)
+                                .color(k.c.text_muted)
+                                .wrap()
+                                .selectable(true),
+                        ),
+                    )
+                    .build(k)
+                    .key(rkey);
+                msg = msg.child(disclosure);
             }
 
             if !body.is_empty() {
@@ -720,21 +616,32 @@ fn render_block(
             }
 
             if !files.is_empty() {
-                msg = msg.child(media_strip(s, session_id, row_id, &files, k, c));
+                msg = msg.child(media_strip(s, session_id, row_id, &files, k));
             }
 
             for secret_name in secrets {
-                msg = msg.child(secret_share_card(s, &secret_name, k, c));
+                msg = msg.child(secret_share_card(s, &secret_name, k));
             }
 
+            // Quiet footer row with timestamp + native CopyButton
+            let mut meta = row().center_y().gap(6.0);
             if let Some(ts) = at {
-                msg = msg.child(text(format_time(ts)).font(k.ty.small).color(c.faint_fg));
+                meta = meta.child(text(format_time(ts)).font(k.ty.small).color(k.c.text_faint));
             }
+            if !body.is_empty() {
+                meta = meta.child(
+                    CopyButton::new(body.clone())
+                        .label("Copy reply")
+                        .control_size(ControlSize::Mini)
+                        .build(k),
+                );
+            }
+            msg = msg.child(meta);
 
             msg
         }
 
-        TranscriptBlock::Tools { key, steps } => render_tools_group(s, key, &steps, k, c),
+        TranscriptBlock::Tools { key, steps } => render_tools_group(s, key, &steps, k),
 
         TranscriptBlock::System {
             key,
@@ -759,14 +666,14 @@ fn render_block(
                 .child(
                     text(first_line)
                         .font(k.ty.small)
-                        .color(c.muted_fg)
+                        .color(k.c.text_muted)
                         .truncate(),
                 );
             if let Some(ts) = at {
                 line = line.child(
                     text(format!("· {}", format_time(ts)))
                         .font(k.ty.small)
-                        .color(c.faint_fg),
+                        .color(k.c.text_faint),
                 );
             }
             box_el = box_el.child(line);
@@ -774,7 +681,7 @@ fn render_block(
                 box_el = box_el.child(
                     text(rest)
                         .font(k.ty.small)
-                        .color(c.muted_fg)
+                        .color(k.c.text_muted)
                         .wrap()
                         .selectable(true),
                 );
@@ -782,41 +689,64 @@ fn render_block(
             box_el
         }
 
-        TranscriptBlock::Handoff { key, note } => col()
-            .key(key)
-            .w_full()
-            .gap(6.0)
-            .px(12.0)
-            .py(8.0)
-            .radius(8.0)
-            .fill(c.card)
-            .border(1.0, c.border)
-            .child(
-                text("Continued from previous thread")
-                    .font(k.ty.small_medium)
-                    .color(c.muted_fg),
-            )
-            .child(text(note).font(k.ty.text_small).color(c.muted_fg).wrap()),
+        TranscriptBlock::Handoff { key, note } => {
+            let open = s.expanded_handoff.contains(&key);
+            let hkey = key.clone();
+            let muted = k.c.text_muted;
+            col()
+                .key(key)
+                .w_full()
+                .gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(12.0)
+                        .child(el().grow(1.0).h(1.0).fill(k.c.border_base))
+                        .child(text("new thread").font(k.ty.small).color(k.c.text_faint))
+                        .child(el().grow(1.0).h(1.0).fill(k.c.border_base)),
+                )
+                .child(
+                    Collapsible::new("handoff note", open)
+                        .ghost()
+                        .control_size(ControlSize::Small)
+                        .arrow_always()
+                        .title_with(move |font, _| text("handoff note").font(font).color(muted))
+                        .on_toggle(move |s: &mut AppState| {
+                            if !s.expanded_handoff.remove(&hkey) {
+                                s.expanded_handoff.insert(hkey.clone());
+                            }
+                        })
+                        .child(
+                            el().pl(12.0)
+                                .border_sides([0.0, 0.0, 0.0, 2.0], k.c.border_base)
+                                .child(
+                                    text(note)
+                                        .font(k.ty.text_small)
+                                        .color(k.c.text_muted)
+                                        .wrap()
+                                        .selectable(true),
+                                ),
+                        )
+                        .build(k),
+                )
+        }
 
         TranscriptBlock::Note { key, text: body } => col()
             .key(key)
             .w_full()
-            .px(12.0)
-            .py(8.0)
-            .radius(8.0)
-            .fill(c.secondary)
-            .border(1.0, c.border)
+            .gap(2.0)
             .child(
                 text(body)
                     .font(k.ty.mono)
-                    .color(c.muted_fg)
+                    .color(k.c.text_muted)
                     .wrap()
                     .selectable(true),
             ),
     }
 }
 
-fn secret_share_card(s: &AppState, name: &str, k: &Kit, c: &NakoColors) -> El {
+fn secret_share_card(s: &AppState, name: &str, k: &Kit) -> El {
     let revealed = s.revealed_secrets.get(name);
     let n_rev = name.to_owned();
     let n_copy = name.to_owned();
@@ -827,35 +757,49 @@ fn secret_share_card(s: &AppState, name: &str, k: &Kit, c: &NakoColors) -> El {
         .max_w(420.0)
         .gap(6.0)
         .px(12.0)
-        .py(9.0)
-        .radius(10.0)
-        .fill(c.card)
-        .border(1.0, c.border_strong)
+        .py(8.0)
+        .radius(14.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
         .child(
             row()
                 .w_full()
                 .center_y()
                 .gap(8.0)
-                .child(icon(&icons::KEY, 14.0).color(c.primary))
-                .child(text(name).font(k.ty.mono).color(c.fg).grow(1.0).truncate())
+                .child(icon(&icons::KEY_ROUND, 14.0).color(k.c.icon_accent))
                 .child(
-                    Button::new(if revealed.is_some() { "Hide" } else { "Reveal" })
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut AppState| {
-                            if s.revealed_secrets.remove(&n_rev).is_none() {
-                                if s.demo_mode {
-                                    s.revealed_secrets
-                                        .insert(n_rev.clone(), "demo-secret-value-****".into());
-                                } else {
-                                    s.send_cmd(BackendCmd::RevealSecret {
-                                        name: n_rev.clone(),
-                                        copy: false,
-                                    });
-                                }
+                    text(name)
+                        .font(k.ty.mono)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .truncate(),
+                )
+                .child(
+                    IconButton::new(if revealed.is_some() {
+                        &icons::EYE_OFF
+                    } else {
+                        &icons::EYE
+                    })
+                    .variant(IconButtonVariant::Ghost)
+                    .label(if revealed.is_some() {
+                        "Hide secret"
+                    } else {
+                        "Reveal secret"
+                    })
+                    .on_press(move |s: &mut AppState| {
+                        if s.revealed_secrets.remove(&n_rev).is_none() {
+                            if s.demo_mode {
+                                s.revealed_secrets
+                                    .insert(n_rev.clone(), "demo-secret-value-****".into());
+                            } else {
+                                s.send_cmd(BackendCmd::RevealSecret {
+                                    name: n_rev.clone(),
+                                    copy: false,
+                                });
                             }
-                        })
-                        .build(k),
+                        }
+                    })
+                    .build(k),
                 )
                 .child(
                     IconButton::new(&icons::COPY)
@@ -876,142 +820,109 @@ fn secret_share_card(s: &AppState, name: &str, k: &Kit, c: &NakoColors) -> El {
             el().w_full()
                 .px(8.0)
                 .py(6.0)
-                .radius(6.0)
-                .fill(c.secondary)
-                .child(text(val).font(k.ty.mono).color(c.fg).wrap().selectable(true)),
+                .radius(8.0)
+                .fill(k.c.layer_02)
+                .child(
+                    text(val)
+                        .font(k.ty.mono)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .selectable(true),
+                ),
         );
     }
 
     card
 }
 
-fn render_tools_group(
-    s: &AppState,
-    key: String,
-    steps: &[ToolStep],
-    k: &Kit,
-    c: &NakoColors,
-) -> El {
+/// Quiet borderless tool call disclosure matching `ChainOfThought` in portal/web.
+fn render_tools_group(s: &AppState, key: String, steps: &[ToolStep], k: &Kit) -> El {
     let open = s.expanded_tools.contains(&key);
     let tkey = key.clone();
     let count = steps.len();
-    let summary = if count == 1 {
-        let step = &steps[0];
-        if step.context.is_empty() {
-            step.name.clone()
-        } else {
-            format!("{} · {}", step.name, step.context)
-        }
+    let label = if count == 1 {
+        "1 tool call".to_owned()
     } else {
-        format!("Used {count} tools")
+        format!("{count} tool calls")
     };
+    let label_title = label.clone();
+    let muted = k.c.text_muted;
 
-    let mut box_el = col()
-        .key(key)
-        .w_full()
-        .gap(6.0)
-        .px(10.0)
-        .py(7.0)
-        .radius(8.0)
-        .fill(c.card)
-        .border(1.0, c.border)
-        .child(
+    let mut inner = col().w_full().gap(6.0).pt(4.0).pl(20.0);
+    for step in steps {
+        let (glyph, color) = match step.state.as_str() {
+            "running" => (&icons::LOADER, k.c.icon_accent),
+            "failed" => (&icons::CLOSE, k.c.danger.icon),
+            _ => (&icons::CHECK, k.c.icon_muted),
+        };
+        inner = inner.child(
             row()
-                .role("button")
-                .label("Toggle tools")
-                .focusable(true)
+                .key(step.key.clone())
                 .center_y()
-                .gap(6.0)
-                .on_press(move |s: &mut AppState| {
-                    if !s.expanded_tools.remove(&tkey) {
-                        s.expanded_tools.insert(tkey.clone());
-                    }
-                })
-                .child(icon(&icons::WRENCH, 12.0).color(c.muted_fg))
+                .gap(8.0)
+                .child(icon(glyph, 13.0).color(color))
+                .child(text(&step.name).font(k.ty.small_medium).color(k.c.text_muted))
                 .child(
-                    text(summary)
-                        .font(k.ty.small_medium)
-                        .color(c.muted_fg)
+                    text(&step.context)
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
                         .grow(1.0)
                         .truncate(),
-                )
-                .child(
-                    icon(
-                        if open {
-                            &icons::CHEVRON_DOWN
-                        } else {
-                            &icons::CHEVRON_RIGHT
-                        },
-                        12.0,
-                    )
-                    .color(c.faint_fg),
                 ),
         );
-
-    if open {
-        let mut inner = col().w_full().gap(4.0).pl(16.0);
-        for step in steps {
-            let dot_color = match step.state.as_str() {
-                "running" => c.status_working,
-                "failed" => c.destructive,
-                _ => c.status_online,
-            };
-            inner = inner.child(
-                row()
-                    .key(step.key.clone())
-                    .center_y()
-                    .gap(6.0)
-                    .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
-                    .child(text(&step.name).font(k.ty.mono).color(c.fg))
-                    .child(
-                        text(&step.context)
-                            .font(k.ty.small)
-                            .color(c.muted_fg)
-                            .grow(1.0)
-                            .truncate(),
-                    ),
-            );
-        }
-        box_el = box_el.child(inner);
     }
 
-    box_el
+    Collapsible::new(label, open)
+        .ghost()
+        .control_size(ControlSize::Small)
+        .arrow_always()
+        .leading(icon(&icons::HAMMER, 14.0).color(k.c.icon_muted))
+        .title_with(move |font, _| text(label_title).font(font).color(muted))
+        .on_toggle(move |s: &mut AppState| {
+            if !s.expanded_tools.remove(&tkey) {
+                s.expanded_tools.insert(tkey.clone());
+            }
+        })
+        .child(inner)
+        .build(k)
+        .key(key)
 }
 
-fn render_live_turn(s: &AppState, k: &Kit, c: &NakoColors) -> El {
+fn render_live_turn(s: &AppState, k: &Kit) -> El {
     let mut live_col = col().key("live-turn").w_full().gap(10.0);
 
     if !s.live.tools.is_empty() {
-        let mut tools_box = col()
-            .w_full()
-            .gap(5.0)
-            .px(10.0)
-            .py(8.0)
-            .radius(8.0)
-            .fill(c.card)
-            .border(1.0, c.border);
+        let mut tools_col = col().w_full().gap(5.0);
         for tool in &s.live.tools {
-            let dot_color = match tool.state.as_str() {
-                "running" => c.status_working,
-                "failed" => c.destructive,
-                _ => c.status_online,
+            let leading = match tool.state.as_str() {
+                "running" => Spinner::new().size(13.0).color(k.c.icon_accent).build(k),
+                "failed" => icon(&icons::CLOSE, 13.0).color(k.c.danger.icon),
+                _ => icon(&icons::CHECK, 13.0).color(k.c.icon_muted),
             };
-            tools_box = tools_box.child(
+            tools_col = tools_col.child(
                 row()
                     .center_y()
-                    .gap(6.0)
-                    .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
-                    .child(text(&tool.name).font(k.ty.mono).color(c.fg))
+                    .gap(8.0)
+                    .child(leading)
+                    .child(
+                        text(&tool.name)
+                            .font(k.ty.small_medium)
+                            .color(if tool.state == "running" {
+                                k.c.text_base
+                            } else {
+                                k.c.text_muted
+                            }),
+                    )
                     .child(
                         text(&tool.context)
                             .font(k.ty.small)
-                            .color(c.muted_fg)
+                            .color(k.c.text_faint)
                             .grow(1.0)
                             .truncate(),
                     ),
             );
         }
-        live_col = live_col.child(tools_box);
+        live_col = live_col.child(tools_col);
     }
 
     for msg in &s.live.messages {
@@ -1034,8 +945,12 @@ fn render_live_turn(s: &AppState, k: &Kit, c: &NakoColors) -> El {
             row()
                 .center_y()
                 .gap(8.0)
-                .child(Spinner::new().build(k))
-                .child(text("Working...").font(k.ty.text_small).color(c.muted_fg)),
+                .child(Spinner::new().size(14.0).build(k))
+                .child(
+                    text("Working...")
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted),
+                ),
         );
     }
 
@@ -1048,7 +963,6 @@ fn media_strip(
     row_id: Option<i64>,
     paths: &[String],
     k: &Kit,
-    c: &NakoColors,
 ) -> El {
     let mut strip = row().w_full().flex_wrap().gap(8.0);
     for path in paths {
@@ -1067,11 +981,11 @@ fn media_strip(
                 .size(220.0, 150.0)
                 .radius(10.0)
                 .clip_rounded(10.0)
-                .fill(c.card)
-                .border(1.0, c.border)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_base)
                 .pixels_fit(img.pixels(), SurfaceFit::Fit)
                 .on_press(move |s: &mut AppState| {
-                    s.lightbox_url = Some(open_key.clone());
+                    s.open_lightbox(open_key.clone());
                 });
             strip = strip.child(thumb);
             continue;
@@ -1088,21 +1002,21 @@ fn media_strip(
                 .px(10.0)
                 .py(6.0)
                 .radius(8.0)
-                .fill(c.card)
-                .border(1.0, c.border)
-                .hover_fill(c.hover)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_base)
+                .hover_fill(k.c.hover)
                 .on_press_tx(move |_: &mut AppState, tx| {
                     let _ = tx.open_url(&chip_url);
                 })
-                .child(icon(&icons::PAPERCLIP, 13.0).color(c.muted_fg))
-                .child(text(filename).font(k.ty.text_small).color(c.fg))
-                .child(icon(&icons::EXTERNAL, 12.0).color(c.faint_fg)),
+                .child(icon(&icons::PAPERCLIP, 13.0).color(k.c.icon_muted))
+                .child(text(filename).font(k.ty.text_small).color(k.c.text_base))
+                .child(icon(&icons::EXTERNAL, 12.0).color(k.c.icon_faint)),
         );
     }
     strip
 }
 
-fn render_request(s: &AppState, req: &PortalRequest, k: &Kit, c: &NakoColors) -> El {
+fn render_request(s: &AppState, req: &PortalRequest, k: &Kit) -> El {
     match req.method.as_str() {
         "approval" => {
             let mut card = col()
@@ -1110,9 +1024,9 @@ fn render_request(s: &AppState, req: &PortalRequest, k: &Kit, c: &NakoColors) ->
                 .w_full()
                 .gap(10.0)
                 .padding(14.0)
-                .radius(12.0)
-                .fill(c.card)
-                .border(1.0, c.status_needs_you.alpha(0.45))
+                .radius(14.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.warning.border)
                 .child(
                     row()
                         .center_y()
@@ -1120,12 +1034,12 @@ fn render_request(s: &AppState, req: &PortalRequest, k: &Kit, c: &NakoColors) ->
                         .child(
                             text("Needs your ok.")
                                 .font(k.ty.ui_medium)
-                                .color(c.status_needs_you),
+                                .color(k.c.warning.fg),
                         )
                         .child(
                             text(req.params.description.as_deref().unwrap_or(""))
                                 .font(k.ty.ui)
-                                .color(c.fg)
+                                .color(k.c.text_base)
                                 .wrap(),
                         ),
                 );
@@ -1134,8 +1048,8 @@ fn render_request(s: &AppState, req: &PortalRequest, k: &Kit, c: &NakoColors) ->
                     el().w_full()
                         .padding(10.0)
                         .radius(8.0)
-                        .fill(c.secondary)
-                        .child(text(cmd).font(k.ty.mono).color(c.fg).wrap()),
+                        .fill(k.c.layer_02)
+                        .child(text(cmd).font(k.ty.mono).color(k.c.text_base).wrap()),
                 );
             }
             let mut actions = row().flex_wrap().gap(8.0);
@@ -1170,9 +1084,9 @@ fn render_request(s: &AppState, req: &PortalRequest, k: &Kit, c: &NakoColors) ->
                 .w_full()
                 .gap(12.0)
                 .padding(14.0)
-                .radius(12.0)
-                .fill(c.card)
-                .border(1.0, c.border_strong);
+                .radius(14.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_strong);
             let questions = req.params.questions.as_deref().unwrap_or(&[]);
             for q in questions {
                 let current_val = s
@@ -1184,7 +1098,7 @@ fn render_request(s: &AppState, req: &PortalRequest, k: &Kit, c: &NakoColors) ->
                 let mut qcol = col()
                     .w_full()
                     .gap(8.0)
-                    .child(text(&q.question).font(k.ty.ui_medium).color(c.fg).wrap());
+                    .child(text(&q.question).font(k.ty.ui_medium).color(k.c.text_base).wrap());
                 if let Some(ref choices) = q.choices {
                     let mut chips = row().flex_wrap().gap(6.0);
                     for choice in choices {
@@ -1253,15 +1167,15 @@ fn render_request(s: &AppState, req: &PortalRequest, k: &Kit, c: &NakoColors) ->
             .w_full()
             .padding(12.0)
             .radius(10.0)
-            .fill(c.card)
-            .border(1.0, c.border)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base)
             .child(
                 text(format!(
                     "{} request: open in browser to answer this one.",
                     req.method
                 ))
                 .font(k.ty.text_small)
-                .color(c.muted_fg),
+                .color(k.c.text_muted),
             ),
     }
 }

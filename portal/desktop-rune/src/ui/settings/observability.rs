@@ -1,28 +1,33 @@
-use super::section_card;
 use crate::backend::BackendCmd;
+use crate::icons;
 use crate::model::{format_datetime, format_duration_ms};
 use crate::state::AppState;
-use crate::theme::NakoColors;
 use rune::{Color, El, col, el, row, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Spinner, Switch, TextInput,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Progress, SegmentedControl,
+    Spinner, Switch, TextInput,
 };
 
-pub fn errors_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
+pub fn errors_page(s: &AppState, k: &Kit) -> El {
     let controls = row()
         .w_full()
         .center_y()
         .justify_between()
+        .pb(4.0)
         .child(
             text("Recent tool and turn failures.")
                 .font(k.ty.small)
-                .color(c.muted_fg),
+                .color(k.c.text_muted),
         )
         .child(
             row()
                 .center_y()
                 .gap(8.0)
-                .child(text("Include shell exits").font(k.ty.small).color(c.muted_fg))
+                .child(
+                    text("Include shell exits")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                )
                 .child(
                     Switch::new(s.settings.errors_shell)
                         .label("Include shell exits")
@@ -40,20 +45,24 @@ pub fn errors_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
                 ),
         );
 
-    let mut list = col().w_full().gap(8.0).child(controls);
+    let mut list = col().w_full().gap(4.0).child(controls);
     if s.settings.errors_loading && s.settings.errors.is_empty() {
         list = list.child(
             row()
                 .center_y()
                 .gap(8.0)
-                .child(Spinner::new().build(k))
-                .child(text("Loading errors...").font(k.ty.text_small).color(c.muted_fg)),
+                .child(Spinner::new().size(14.0).build(k))
+                .child(
+                    text("Loading errors...")
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted),
+                ),
         );
     } else if s.settings.errors.is_empty() {
         list = list.child(
             text("No errors recorded.")
                 .font(k.ty.text_small)
-                .color(c.muted_fg),
+                .color(k.c.text_muted),
         );
     } else {
         for err in &s.settings.errors {
@@ -67,9 +76,8 @@ pub fn errors_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
                 col()
                     .w_full()
                     .gap(4.0)
-                    .padding(10.0)
-                    .radius(8.0)
-                    .fill(c.secondary)
+                    .py(10.0)
+                    .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
                     .child(
                         row()
                             .w_full()
@@ -83,12 +91,12 @@ pub fn errors_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
                             .child(
                                 text(err.tool.as_deref().unwrap_or(&err.source))
                                     .font(k.ty.mono)
-                                    .color(c.fg),
+                                    .color(k.c.text_base),
                             )
                             .child(
                                 text(format_datetime(err.at))
                                     .font(k.ty.small)
-                                    .color(c.faint_fg)
+                                    .color(k.c.text_faint)
                                     .grow(1.0),
                             )
                             .child(
@@ -104,7 +112,7 @@ pub fn errors_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
                     .child(
                         text(&err.detail)
                             .font(k.ty.mono)
-                            .color(c.muted_fg)
+                            .color(k.c.text_muted)
                             .wrap()
                             .selectable(true),
                     ),
@@ -113,120 +121,102 @@ pub fn errors_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
         if let Some(before) = s.settings.errors_before {
             let shell = s.settings.errors_shell;
             list = list.child(
-                Button::new("Load older")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut AppState| {
-                        s.settings.errors_loading = true;
-                        s.send_cmd(BackendCmd::LoadErrors {
-                            before: Some(before),
-                            shell,
-                        });
-                    })
-                    .build(k),
+                row().pt(6.0).child(
+                    Button::new("Load older")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| {
+                            s.settings.errors_loading = true;
+                            s.send_cmd(BackendCmd::LoadErrors {
+                                before: Some(before),
+                                shell,
+                            });
+                        })
+                        .build(k),
+                ),
             );
         }
     }
 
-    section_card("Errors", k, c, list)
+    list
 }
 
-pub fn performance_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
+pub fn performance_page(s: &AppState, k: &Kit) -> El {
     let mut out = col().w_full().gap(14.0);
 
     if let Some(ref tl) = s.settings.timeline {
-        let mut steps = col().w_full().gap(6.0);
+        let mut steps = col().w_full().gap(8.0);
         for st in &tl.steps {
             let label = st
                 .tool
                 .as_deref()
-                .map(|t| format!("{} · {t}", st.phase))
-                .unwrap_or_else(|| st.phase.clone());
-            let pct = if tl.ms > 0.0 {
-                ((st.ms / tl.ms) * 100.0).clamp(2.0, 100.0)
+                .map(|t| format!("r{} · {} · {t}", st.round, st.phase))
+                .unwrap_or_else(|| format!("r{} · {}", st.round, st.phase));
+            let frac = if tl.ms > 0.0 {
+                (st.ms / tl.ms).clamp(0.02, 1.0) as f32
             } else {
-                2.0
+                0.02
             };
             steps = steps.child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(8.0)
-                    .child(text(format!("r{}", st.round)).font(k.ty.mono).color(c.faint_fg))
-                    .child(
-                        text(label)
-                            .font(k.ty.small)
-                            .color(if st.failed.unwrap_or(false) {
-                                c.destructive
-                            } else {
-                                c.fg
-                            })
-                            .w(200.0)
-                            .truncate(),
-                    )
-                    .child(
-                        row()
-                            .grow(1.0)
-                            .h(8.0)
-                            .radius(4.0)
-                            .fill(c.secondary)
-                            .child(
-                                el().grow(pct as f32)
-                                    .h(8.0)
-                                    .radius(4.0)
-                                    .fill(if st.failed.unwrap_or(false) {
-                                        c.destructive
-                                    } else {
-                                        c.primary
-                                    }),
-                            )
-                            .child(el().grow((100.0 - pct as f32).max(0.0))),
-                    )
-                    .child(
-                        text(format_duration_ms(st.ms))
-                            .font(k.ty.mono)
-                            .color(c.muted_fg),
-                    ),
+                Progress::new(Some(frac))
+                    .label(label)
+                    .show_value()
+                    .value_text(format_duration_ms(st.ms))
+                    .build(k),
             );
         }
 
-        out = out.child(section_card(
-            &format!(
-                "Turn #{} · {} ({})",
-                tl.id,
-                format_duration_ms(tl.ms),
-                tl.model.as_deref().unwrap_or("unknown")
-            ),
-            k,
-            c,
+        out = out.child(
             col()
                 .w_full()
-                .gap(8.0)
-                .child(steps)
+                .gap(10.0)
+                .pb(14.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
                 .child(
-                    Button::new("Close timeline")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut AppState| s.settings.timeline = None)
-                        .build(k),
-                ),
-        ));
+                    row()
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .child(
+                            text(format!(
+                                "Turn #{} · {} ({})",
+                                tl.id,
+                                format_duration_ms(tl.ms),
+                                tl.model.as_deref().unwrap_or("unknown")
+                            ))
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base),
+                        )
+                        .child(
+                            Button::new("Close")
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press(|s: &mut AppState| s.settings.timeline = None)
+                                .build(k),
+                        ),
+                )
+                .child(steps),
+        );
     }
 
-    let mut list = col().w_full().gap(6.0);
+    let mut list = col().w_full().gap(2.0);
     if s.settings.timings_loading && s.settings.timings.is_empty() {
         list = list.child(
             row()
                 .center_y()
                 .gap(8.0)
-                .child(Spinner::new().build(k))
-                .child(text("Loading turn timings...").font(k.ty.text_small).color(c.muted_fg)),
+                .child(Spinner::new().size(14.0).build(k))
+                .child(
+                    text("Loading turn timings...")
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted),
+                ),
         );
     } else if s.settings.timings.is_empty() {
         list = list.child(
             text("No turn timings recorded yet.")
                 .font(k.ty.text_small)
-                .color(c.muted_fg),
+                .color(k.c.text_muted),
         );
     } else {
         for turn in &s.settings.timings {
@@ -244,154 +234,225 @@ pub fn performance_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
                     .w_full()
                     .center_y()
                     .gap(8.0)
-                    .px(10.0)
+                    .px(6.0)
                     .py(8.0)
-                    .radius(8.0)
-                    .fill(c.secondary)
-                    .hover_fill(c.hover)
+                    .radius(6.0)
+                    .hover_fill(k.c.hover)
                     .on_press(move |s: &mut AppState| {
                         s.send_cmd(BackendCmd::LoadTurnTimeline { turn_id: tid });
                     })
-                    .child(text(title).font(k.ty.ui).color(c.fg).grow(1.0).truncate())
+                    .child(text(title).font(k.ty.ui).color(k.c.text_base).grow(1.0).truncate())
                     .child(
                         text(turn.model.as_deref().unwrap_or(""))
                             .font(k.ty.small)
-                            .color(c.muted_fg),
+                            .color(k.c.text_muted),
                     )
                     .child(
                         text(format!("{}r", turn.rounds))
                             .font(k.ty.small)
-                            .color(c.faint_fg),
+                            .color(k.c.text_faint),
                     )
                     .child(
                         text(format_duration_ms(turn.ms))
                             .font(k.ty.mono)
-                            .color(c.fg),
+                            .color(k.c.text_base),
                     ),
             );
         }
         if let Some(before) = s.settings.timings_before {
             list = list.child(
-                Button::new("Load older")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut AppState| {
-                        s.settings.timings_loading = true;
-                        s.send_cmd(BackendCmd::LoadTimings {
-                            session: s.last_chat_route.clone(),
-                            before: Some(before),
-                        });
-                    })
-                    .build(k),
+                row().pt(6.0).child(
+                    Button::new("Load older")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| {
+                            s.settings.timings_loading = true;
+                            s.send_cmd(BackendCmd::LoadTimings {
+                                session: s.last_chat_route.clone(),
+                                before: Some(before),
+                            });
+                        })
+                        .build(k),
+                ),
             );
         }
     }
 
-    out.child(section_card("Recent turns", k, c, list))
+    out.child(list)
 }
 
-pub fn usage_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
+fn usage_period_label(raw: &str) -> &str {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.contains("week") || low.contains("7d") || low.contains("7-d") {
+        "Weekly"
+    } else if low.contains("session") || low.contains("5h") || low.contains("5-h") {
+        "5-hour"
+    } else if low.contains("month") {
+        "Monthly"
+    } else {
+        raw
+    }
+}
+
+fn format_reset_time(raw: &str) -> Option<String> {
+    let dt = chrono::DateTime::parse_from_rfc3339(raw).ok()?;
+    let local = dt.with_timezone(&chrono::Local);
+    Some(local.format("%a, %b %-d, %-I:%M %p").to_string())
+}
+
+/// Settings > Usage: flat hairline-separated provider sections with real ProviderMarks & Progress bars.
+pub fn usage_page(s: &AppState, k: &Kit) -> El {
     if s.settings.usage_loading && s.settings.usage.is_none() {
-        return section_card(
-            "Provider usage",
-            k,
-            c,
-            row()
-                .center_y()
-                .gap(8.0)
-                .child(Spinner::new().build(k))
-                .child(text("Loading usage...").font(k.ty.text_small).color(c.muted_fg)),
-        );
+        return row()
+            .center_y()
+            .gap(8.0)
+            .child(Spinner::new().size(14.0).build(k))
+            .child(
+                text("Loading usage...")
+                    .font(k.ty.text_small)
+                    .color(k.c.text_muted),
+            );
     }
     if s.settings.usage_unavailable {
-        return section_card(
-            "Provider usage",
-            k,
-            c,
-            text("Usage tracking is not available on this server.")
-                .font(k.ty.text_small)
-                .color(c.muted_fg),
-        );
+        return text("Unavailable on this portal.")
+            .font(k.ty.text_small)
+            .color(k.c.text_muted);
     }
 
     let Some(ref usage) = s.settings.usage else {
-        return section_card(
-            "Provider usage",
-            k,
-            c,
-            text("No usage data yet.")
-                .font(k.ty.text_small)
-                .color(c.muted_fg),
-        );
+        return text("No usage limits reported.")
+            .font(k.ty.text_small)
+            .color(k.c.text_muted);
     };
 
-    let mut out = col().w_full().gap(14.0);
-    for prov in &usage.providers {
-        let mut pbody = col().w_full().gap(10.0);
-        for acct in &prov.accounts {
-            let mut acol = col()
-                .w_full()
-                .gap(6.0)
-                .padding(10.0)
-                .radius(8.0)
-                .fill(c.secondary)
-                .child(text(&acct.label).font(k.ty.ui_medium).color(c.fg));
+    let active_provider = s
+        .default_model
+        .as_ref()
+        .map(|m| crate::model::model_provider_key(&m.provider));
 
-            for win in &acct.windows {
-                let pct = win.used_percent.clamp(0.0, 100.0);
-                let fill = if pct >= 90.0 {
-                    c.destructive
-                } else if pct >= 70.0 {
-                    c.status_needs_you
-                } else {
-                    c.primary
-                };
+    let mut out = col().w_full().gap(18.0);
+    for (idx, prov) in usage.providers.iter().enumerate() {
+        let is_last = idx + 1 == usage.providers.len();
+        let is_active =
+            active_provider == Some(crate::model::model_provider_key(&prov.provider));
+
+        let mut heading = row().w_full().center_y().gap(8.0);
+        if let Some(mark) = icons::provider_mark(s, &prov.provider, 20.0, k) {
+            heading = heading.child(mark);
+        }
+        heading = heading.child(
+            text(&prov.label)
+                .font(k.ty.body_medium)
+                .color(k.c.text_base),
+        );
+        if is_active {
+            heading = heading.child(
+                text("Profile default")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            );
+        }
+
+        let mut section = col().w_full().gap(12.0).child(heading);
+        if !is_last {
+            section = section
+                .pb(18.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base);
+        }
+
+        for acct in &prov.accounts {
+            let mut acol = col().w_full().gap(10.0);
+            if !acct.label.is_empty() {
+                acol = acol.child(text(&acct.label).font(k.ty.ui_medium).color(k.c.text_base));
+            }
+            if let Some(ref note) = acct.note {
                 acol = acol.child(
-                    col()
-                        .w_full()
-                        .gap(4.0)
-                        .child(
-                            row()
-                                .w_full()
-                                .justify_between()
-                                .child(text(&win.label).font(k.ty.small).color(c.muted_fg))
-                                .child(
-                                    text(format!("{pct:.0}%"))
-                                        .font(k.ty.mono)
-                                        .color(c.fg),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .w_full()
-                                .h(7.0)
-                                .radius(3.5)
-                                .fill(c.card)
-                                .child(el().grow(pct as f32).h(7.0).radius(3.5).fill(fill))
-                                .child(el().grow((100.0 - pct as f32).max(0.0))),
-                        ),
+                    text(note)
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted)
+                        .wrap(),
                 );
             }
 
-            if let Some(ref note) = acct.note {
-                acol = acol.child(text(note).font(k.ty.small).color(c.muted_fg).wrap());
+            for win in &acct.windows {
+                let pct = win.used_percent.clamp(0.0, 100.0);
+                let frac = (pct / 100.0) as f32;
+                let short_lbl = usage_period_label(&win.label);
+                let mut wcol = col().w_full().gap(4.0).child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(12.0)
+                        .child(
+                            text(short_lbl)
+                                .font(k.ty.ui)
+                                .color(k.c.text_base)
+                                .w(56.0),
+                        )
+                        .child(
+                            el().grow(1.0)
+                                .min_w(0.0)
+                                .child(Progress::new(Some(frac)).build(k)),
+                        )
+                        .child(
+                            text(format!("{pct:.0}% used"))
+                                .font(k.ty.text_small)
+                                .color(if pct >= 100.0 {
+                                    k.c.danger.fg
+                                } else {
+                                    k.c.text_base
+                                }),
+                        ),
+                );
+                if short_lbl == "Weekly"
+                    && let Some(ref raw) = win.resets_at
+                    && let Some(formatted) = format_reset_time(raw)
+                {
+                    wcol = wcol.child(
+                        text(format!("Resets {formatted}"))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    );
+                }
+                acol = acol.child(wcol);
             }
 
             if let Some(ref resets) = acct.resets
                 && resets.usable
             {
-                let mut rbar = row().w_full().flex_wrap().gap(6.0).pt(4.0);
+                let mut rbar = row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(8.0)
+                    .pt(2.0);
+                let count_summary = if resets.available > 0.0 {
+                    let count = resets.available.round() as i64;
+                    if count == 1 {
+                        "1 reset available".to_owned()
+                    } else {
+                        format!("{count} resets available")
+                    }
+                } else {
+                    "No resets available".to_owned()
+                };
+                rbar = rbar.child(
+                    text(count_summary)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                );
                 let acct_name = resets
                     .account
                     .clone()
                     .unwrap_or_else(|| acct.label.clone());
+                let mut btns = row().flex_wrap().gap(6.0);
                 if let Some(ref opts) = resets.options {
                     for opt in opts.iter().filter(|o| o.usable) {
                         let p = prov.provider.clone();
                         let a = acct_name.clone();
                         let g = opt.id.clone();
-                        rbar = rbar.child(
-                            Button::new(format!("Reset: {}", opt.label))
+                        btns = btns.child(
+                            Button::new(format!("Use {}", opt.label.to_ascii_lowercase()))
                                 .variant(ButtonVariant::Neutral)
                                 .control_size(ControlSize::Small)
                                 .on_press(move |s: &mut AppState| {
@@ -407,8 +468,8 @@ pub fn usage_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
                 } else {
                     let p = prov.provider.clone();
                     let a = acct_name;
-                    rbar = rbar.child(
-                        Button::new("Redeem usage reset")
+                    btns = btns.child(
+                        Button::new("Use reset")
                             .variant(ButtonVariant::Neutral)
                             .control_size(ControlSize::Small)
                             .on_press(move |s: &mut AppState| {
@@ -421,59 +482,67 @@ pub fn usage_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
                             .build(k),
                     );
                 }
-                acol = acol.child(rbar);
+                acol = acol.child(rbar.child(btns));
             }
 
-            pbody = pbody.child(acol);
+            section = section.child(acol);
         }
-        out = out.child(section_card(&prov.label, k, c, pbody));
+        out = out.child(section);
     }
     out
 }
 
-pub fn logs_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
-    let mut plat_row = row().flex_wrap().gap(6.0);
-    for (val, lbl) in [("", "All"), ("slack", "Slack"), ("discord", "Discord")] {
-        let active = s.settings.log_platform == val;
-        let v = val.to_owned();
-        plat_row = plat_row.child(
-            Button::new(lbl)
-                .variant(if active {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Neutral
-                })
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut AppState| {
-                    s.settings.log_platform = v.clone();
-                    s.trigger_gateway_log_load(None);
-                })
-                .build(k),
-        );
-    }
+/// Settings > Logs: platform segmented control, search, and flat rows with real SourceMarks.
+pub fn logs_page(s: &AppState, k: &Kit) -> El {
+    let plat_idx = match s.settings.log_platform.as_str() {
+        "slack" => 1,
+        "discord" => 2,
+        _ => 0,
+    };
+    let plat_seg = SegmentedControl::new(&["All", "Slack", "Discord"], Some(plat_idx))
+        .label("Platform filter")
+        .fit()
+        .on_pick(|s: &mut AppState, idx, _| {
+            s.settings.log_platform = match idx {
+                1 => "slack".into(),
+                2 => "discord".into(),
+                _ => String::new(),
+            };
+            if !s.demo_mode {
+                s.trigger_gateway_log_load(None);
+            }
+        })
+        .build(k);
 
     let filters = col()
         .w_full()
         .gap(8.0)
+        .pb(6.0)
         .child(
             row()
                 .w_full()
                 .center_y()
                 .justify_between()
                 .gap(8.0)
-                .child(plat_row)
+                .child(plat_seg)
                 .child(
                     row()
                         .center_y()
                         .gap(6.0)
-                        .child(text("Only to Nako").font(k.ty.small).color(c.muted_fg))
+                        .child(
+                            text("Only to Nako")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
+                        )
                         .child(
                             Switch::new(s.settings.log_to_nako)
                                 .label("Only messages to Nako")
                                 .hide_label()
                                 .on_toggle(|s: &mut AppState| {
                                     s.settings.log_to_nako = !s.settings.log_to_nako;
-                                    s.trigger_gateway_log_load(None);
+                                    if !s.demo_mode {
+                                        s.trigger_gateway_log_load(None);
+                                    }
                                 })
                                 .build(k),
                         ),
@@ -490,7 +559,11 @@ pub fn logs_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
                             .placeholder("Filter log text...")
                             .label("Filter gateway log")
                             .on_edit(|s: &mut AppState| &mut s.settings.log_text)
-                            .on_submit(|s: &mut AppState, _| s.trigger_gateway_log_load(None))
+                            .on_submit(|s: &mut AppState, _| {
+                                if !s.demo_mode {
+                                    s.trigger_gateway_log_load(None);
+                                }
+                            })
                             .build(k),
                     ),
                 )
@@ -498,29 +571,45 @@ pub fn logs_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
                     Button::new("Search")
                         .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
-                        .on_press(|s: &mut AppState| s.trigger_gateway_log_load(None))
+                        .on_press(|s: &mut AppState| {
+                            if !s.demo_mode {
+                                s.trigger_gateway_log_load(None);
+                            }
+                        })
                         .build(k),
                 ),
         );
 
-    let mut list = col().w_full().gap(6.0).child(filters);
+    let mut list = col().w_full().gap(2.0).child(filters);
     if s.settings.log_loading && s.settings.log_rows.is_empty() {
         list = list.child(
             row()
                 .center_y()
                 .gap(8.0)
-                .child(Spinner::new().build(k))
-                .child(text("Loading gateway logs...").font(k.ty.text_small).color(c.muted_fg)),
+                .child(Spinner::new().size(14.0).build(k))
+                .child(
+                    text("Loading gateway logs...")
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted),
+                ),
         );
     } else if s.settings.log_rows.is_empty() {
         list = list.child(
             text("No gateway log entries match.")
                 .font(k.ty.text_small)
-                .color(c.muted_fg),
+                .color(k.c.text_muted),
         );
     } else {
+        let q = s.settings.log_text.text.trim().to_ascii_lowercase();
         for row_item in &s.settings.log_rows {
-            let selected = s.settings.log_selected_key.as_deref() == Some(row_item.key.as_str());
+            if !s.settings.log_platform.is_empty() && row_item.platform != s.settings.log_platform {
+                continue;
+            }
+            if !q.is_empty() && !row_item.text.to_ascii_lowercase().contains(&q) {
+                continue;
+            }
+            let selected =
+                s.settings.log_selected_key.as_deref() == Some(row_item.key.as_str());
             let key_toggle = row_item.key.clone();
             let who = row_item
                 .user_name
@@ -531,55 +620,64 @@ pub fn logs_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
                 .channel_name
                 .as_deref()
                 .unwrap_or(&row_item.channel);
+
+            let mut hdr = row()
+                .role("button")
+                .label(format!("{who} in {chan}"))
+                .focusable(true)
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .on_press(move |s: &mut AppState| {
+                    if s.settings.log_selected_key.as_deref() == Some(key_toggle.as_str()) {
+                        s.settings.log_selected_key = None;
+                    } else {
+                        s.settings.log_selected_key = Some(key_toggle.clone());
+                    }
+                });
+
+            if let Some(mark) = icons::source_mark(s, &row_item.platform, 14.0, k) {
+                hdr = hdr.child(mark);
+            } else {
+                hdr = hdr.child(
+                    Badge::new(&row_item.platform)
+                        .variant(BadgeVariant::Subtle)
+                        .build(k),
+                );
+            }
+
+            hdr = hdr
+                .child(text(chan).font(k.ty.small_medium).color(k.c.text_muted))
+                .child(text(who).font(k.ty.small).color(k.c.text_base))
+                .child(
+                    text(format_datetime(row_item.at))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .grow(1.0),
+                )
+                .child(if let Some(ref out) = row_item.outcome {
+                    Badge::new(out).variant(BadgeVariant::Subtle).build(k)
+                } else {
+                    el().fill(Color::TRANSPARENT)
+                });
+
             let mut item_col = col()
                 .w_full()
                 .gap(4.0)
-                .px(10.0)
-                .py(7.0)
-                .radius(7.0)
+                .px(8.0)
+                .py(8.0)
+                .radius(6.0)
                 .fill(if selected {
-                    c.accent_surface
+                    k.c.layer_03
                 } else {
-                    c.secondary
+                    Color::TRANSPARENT
                 })
-                .child(
-                    row()
-                        .role("button")
-                        .label(format!("{who} in {chan}"))
-                        .focusable(true)
-                        .w_full()
-                        .center_y()
-                        .gap(6.0)
-                        .on_press(move |s: &mut AppState| {
-                            if s.settings.log_selected_key.as_deref() == Some(key_toggle.as_str()) {
-                                s.settings.log_selected_key = None;
-                            } else {
-                                s.settings.log_selected_key = Some(key_toggle.clone());
-                            }
-                        })
-                        .child(
-                            Badge::new(&row_item.platform)
-                                .variant(BadgeVariant::Subtle)
-                                .build(k),
-                        )
-                        .child(text(chan).font(k.ty.small_medium).color(c.muted_fg))
-                        .child(text(who).font(k.ty.small).color(c.fg))
-                        .child(
-                            text(format_datetime(row_item.at))
-                                .font(k.ty.small)
-                                .color(c.faint_fg)
-                                .grow(1.0),
-                        )
-                        .child(if let Some(ref out) = row_item.outcome {
-                            Badge::new(out).variant(BadgeVariant::Subtle).build(k)
-                        } else {
-                            el().fill(Color::TRANSPARENT)
-                        }),
-                )
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+                .child(hdr)
                 .child(
                     text(&row_item.text)
                         .font(k.ty.text_small)
-                        .color(c.fg)
+                        .color(k.c.text_base)
                         .wrap(),
                 );
 
@@ -604,14 +702,16 @@ pub fn logs_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
 
         if let Some(before) = s.settings.log_before {
             list = list.child(
-                Button::new("Load older")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut AppState| s.trigger_gateway_log_load(Some(before)))
-                    .build(k),
+                row().pt(6.0).child(
+                    Button::new("Load older")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| s.trigger_gateway_log_load(Some(before)))
+                        .build(k),
+                ),
             );
         }
     }
 
-    section_card("Gateway log", k, c, list)
+    list
 }

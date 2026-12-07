@@ -1,15 +1,18 @@
 use crate::backend::{BackendBridge, BackendCmd, BackendEvent, file_api_url};
 use crate::config::{AppConfig, DEFAULT_ORIGIN, ThemePref, normalize_origin};
+use crate::icons::ANTIGRAVITY_SVG;
 use crate::model::{
     AgentBuild, AgentErrorRow, ArchivedSession, BackgroundProcess, ChatGroup, CommandItem,
     CommandNote, DesktopInfo, DocContentResponse, DocSearchHit, DocsListResponse, EnvironmentsData,
     GatewayLogRow, HistoryMessage, Live, LiveMessage, LiveTool, McpCatalogEntry, McpList,
     McpTestResult, Me, ModelChoice, ModelFavorite, ModelPicks, ModelPreset, ModelPresetPick,
     ModelProvider, ModelSelection, OpenSession, Passkey, PortalRequest, ProfilesState,
-    ProviderInfo, SearchHit, SecretInfo, SessionRow, TurnTimeline, TurnTimingRow, UsageData,
-    VoiceSettings, is_image_path, model_provider_key,
+    ProviderAccount, ProviderInfo, SearchHit, SecretInfo, SessionRow, TurnStep, TurnTimeline,
+    TurnTimingRow, UsageAccount, UsageData, UsageProvider, UsageResetOption, UsageResets,
+    UsageWindow, VoiceSettings, is_image_path, model_provider_key,
 };
-use rune::{Image, ImageCache, TextEdit, Tx};
+use rune::{Image, ImageCache, PointerPress, TextEdit, Tx};
+use rune_kit::{ImageZoom, KitTheme};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -83,6 +86,61 @@ pub struct ModelConfirmState {
     pub message: String,
 }
 
+#[derive(Clone, Debug, Default)]
+pub enum ActiveModal {
+    #[default]
+    None,
+    Search,
+    RenameChat {
+        session_id: String,
+    },
+    GroupPicker {
+        session_id: String,
+    },
+    RenameGroup {
+        group_id: String,
+    },
+    ModelConfirm(ModelConfirmState),
+    EditPreset(ModelPreset),
+    ProviderDetail {
+        slug: String,
+        replacing: bool,
+    },
+    AddProvider,
+    SecretDetail {
+        name: String,
+        replacing: bool,
+    },
+    NewSecret,
+    ProcessLog {
+        pid: String,
+        output: String,
+    },
+    Lightbox {
+        url: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ActivePopover {
+    #[default]
+    None,
+    ChatContext {
+        session_id: String,
+        point: PointerPress,
+    },
+    GroupContext {
+        group_id: String,
+        point: PointerPress,
+    },
+    ModelPicker,
+    EffortPicker,
+    SpeedPicker,
+    Processes,
+    DefaultModelPicker,
+    SlackJudgePicker,
+}
+
 #[derive(Default)]
 pub struct SettingsState {
     pub notice: Option<String>,
@@ -96,11 +154,8 @@ pub struct SettingsState {
     pub profiles: Option<ProfilesState>,
     pub slack_judge: Option<ModelChoice>,
     pub voice: Option<VoiceSettings>,
-    pub default_model_picker_open: bool,
     pub default_model_filter: TextEdit,
-    pub slack_judge_picker_open: bool,
-    // Preset editor modal
-    pub editing_preset: Option<ModelPreset>,
+    // Preset editor inputs
     pub preset_name_input: TextEdit,
     pub preset_icon_input: TextEdit,
     pub preset_model_filter: TextEdit,
@@ -131,19 +186,19 @@ pub struct SettingsState {
     // Providers
     pub providers: Option<Vec<ProviderInfo>>,
     pub providers_unavailable: bool,
-    pub provider_key_slug: Option<String>,
     pub provider_key_input: TextEdit,
+    pub provider_key_revealed: bool,
+    pub add_provider_filter: TextEdit,
     // Secrets
     pub secrets: Option<Vec<SecretInfo>>,
     pub secrets_unavailable: bool,
     pub secrets_filter: TextEdit,
-    pub selected_secret: Option<String>,
-    pub secret_replace_mode: bool,
     pub secret_replace_input: TextEdit,
-    pub new_secret_open: bool,
+    pub secret_replace_revealed: bool,
     pub new_secret_name: TextEdit,
     pub new_secret_note: TextEdit,
     pub new_secret_value: TextEdit,
+    pub new_secret_revealed: bool,
     // MCP
     pub mcp: Option<McpList>,
     pub mcp_unavailable: bool,
@@ -164,7 +219,6 @@ pub struct SettingsState {
     pub environments_loaded: bool,
 }
 
-#[derive(Default)]
 pub struct DocsState {
     pub list: Option<DocsListResponse>,
     pub loading_list: bool,
@@ -175,10 +229,29 @@ pub struct DocsState {
     pub active_doc_id: Option<String>,
     pub content: Option<DocContentResponse>,
     pub loading_doc: bool,
+    pub rail_open: bool,
+}
+
+impl Default for DocsState {
+    fn default() -> Self {
+        Self {
+            list: None,
+            loading_list: false,
+            search_input: TextEdit::default(),
+            search_hits: Vec::new(),
+            searching: false,
+            folded_folders: HashSet::new(),
+            active_doc_id: None,
+            content: None,
+            loading_doc: false,
+            rail_open: true,
+        }
+    }
 }
 
 pub struct AppState {
     pub config: AppConfig,
+    pub kit_theme: KitTheme,
     pub screen: Screen,
     pub route: ActiveRoute,
     pub last_chat_route: Option<String>,
@@ -201,8 +274,6 @@ pub struct AppState {
     pub sessions_loaded: bool,
     pub groups: Vec<ChatGroup>,
     pub folded_groups: HashSet<String>,
-    pub actions_menu_session: Option<String>,
-    pub group_menu_id: Option<String>,
 
     // Open chat state
     pub current: Option<OpenSession>,
@@ -213,11 +284,10 @@ pub struct AppState {
     pub expanded_tools: HashSet<String>,
     pub expanded_reasoning: HashSet<String>,
     pub expanded_system: HashSet<String>,
+    pub expanded_handoff: HashSet<String>,
     pub clarify_answers: HashMap<String, HashMap<String, TextEdit>>,
     pub revealed_secrets: HashMap<String, String>,
     pub processes: Vec<BackgroundProcess>,
-    pub processes_open: bool,
-    pub process_log: Option<(String, String)>,
 
     // In-chat Find (Ctrl/Cmd+F)
     pub chat_find_open: bool,
@@ -235,35 +305,32 @@ pub struct AppState {
     pub session_models: HashMap<String, ModelChoice>,
     pub model_picks: ModelPicks,
     pub new_chat_model: Option<ModelSelection>,
-    pub model_picker_open: bool,
     pub model_filter: TextEdit,
-    pub effort_popover_open: bool,
-    pub speed_popover_open: bool,
-    pub model_confirm: Option<ModelConfirmState>,
     pub secret_dock_input: TextEdit,
     pub secret_dock_revealed: bool,
     pub next_client_id: u64,
 
-    // Dialogs & overlays
-    pub search_open: bool,
+    // Explicit modal & popover state machines
+    pub modal: ActiveModal,
+    pub popover: ActivePopover,
+
+    // Dialog input buffers
     pub search_input: TextEdit,
     pub search_hits: Vec<SearchHit>,
     pub search_loading: bool,
-    pub rename_target: Option<String>,
     pub rename_input: TextEdit,
-    pub group_picker_session: Option<String>,
     pub group_picker_input: TextEdit,
-    pub group_rename_id: Option<String>,
     pub group_rename_input: TextEdit,
-    pub lightbox_url: Option<String>,
+    pub image_zoom: ImageZoom,
 
     // Settings & Docs
     pub settings: SettingsState,
     pub docs: DocsState,
 
-    // Images (bundled avatar + fetched authenticated chat media)
+    // Images (bundled avatar + antigravity SVG + fetched authenticated chat media)
     pub image_cache: ImageCache,
     pub avatar_image: Image,
+    pub antigravity_image: Image,
     pub fetched_images: HashMap<String, Image>,
     pub inflight_images: HashSet<String>,
     pub demo_mode: bool,
@@ -272,6 +339,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(waker: Arc<dyn Fn() + Send + Sync>) -> Self {
         let config = AppConfig::load();
+        let kit_theme = crate::theme::nako_theme(config.theme);
         let initial_origin = config
             .origin
             .clone()
@@ -280,6 +348,7 @@ impl AppState {
 
         let image_cache = ImageCache::new(waker);
         let avatar_image = image_cache.load(Arc::<[u8]>::from(NAKO_AVATAR_PNG));
+        let antigravity_image = image_cache.svg(Arc::<[u8]>::from(ANTIGRAVITY_SVG), 48.0, 2.0);
 
         let screen = if config.origin.is_some() && config.cookie.is_some() {
             Screen::Main
@@ -292,6 +361,7 @@ impl AppState {
         Self {
             sidebar_open: config.sidebar_open,
             config,
+            kit_theme,
             screen,
             route: ActiveRoute::NewChat,
             last_chat_route: None,
@@ -309,8 +379,6 @@ impl AppState {
             sessions_loaded: false,
             groups: Vec::new(),
             folded_groups: HashSet::new(),
-            actions_menu_session: None,
-            group_menu_id: None,
             current: None,
             loading_session: false,
             loading_older: false,
@@ -319,11 +387,10 @@ impl AppState {
             expanded_tools: HashSet::new(),
             expanded_reasoning: HashSet::new(),
             expanded_system: HashSet::new(),
+            expanded_handoff: HashSet::new(),
             clarify_answers: HashMap::new(),
             revealed_secrets: HashMap::new(),
             processes: Vec::new(),
-            processes_open: false,
-            process_log: None,
             chat_find_open: false,
             chat_find_input: TextEdit::default(),
             chat_find_idx: 0,
@@ -337,25 +404,19 @@ impl AppState {
             session_models: HashMap::new(),
             model_picks: ModelPicks::default(),
             new_chat_model: None,
-            model_picker_open: false,
             model_filter: TextEdit::default(),
-            effort_popover_open: false,
-            speed_popover_open: false,
-            model_confirm: None,
             secret_dock_input: TextEdit::default(),
             secret_dock_revealed: false,
             next_client_id: 1,
-            search_open: false,
+            modal: ActiveModal::None,
+            popover: ActivePopover::None,
             search_input: TextEdit::default(),
             search_hits: Vec::new(),
             search_loading: false,
-            rename_target: None,
             rename_input: TextEdit::default(),
-            group_picker_session: None,
             group_picker_input: TextEdit::default(),
-            group_rename_id: None,
             group_rename_input: TextEdit::default(),
-            lightbox_url: None,
+            image_zoom: ImageZoom::new(),
             settings: SettingsState {
                 signoff_on: true,
                 ..SettingsState::default()
@@ -363,6 +424,7 @@ impl AppState {
             docs: DocsState::default(),
             image_cache,
             avatar_image,
+            antigravity_image,
             fetched_images: HashMap::new(),
             inflight_images: HashSet::new(),
             demo_mode: false,
@@ -395,12 +457,9 @@ impl AppState {
             .unwrap_or_else(|| DEFAULT_ORIGIN.to_owned())
     }
 
-    pub fn is_dark(&self, system_dark: bool) -> bool {
-        self.config.theme.is_dark(system_dark)
-    }
-
     pub fn set_theme(&mut self, pref: ThemePref) {
         self.config.theme = pref;
+        self.kit_theme = crate::theme::nako_theme(pref);
         if !self.demo_mode {
             self.config.save();
         }
@@ -482,14 +541,47 @@ impl AppState {
     }
 
     pub fn close_popovers(&mut self) {
-        self.actions_menu_session = None;
-        self.group_menu_id = None;
-        self.model_picker_open = false;
-        self.effort_popover_open = false;
-        self.speed_popover_open = false;
-        self.processes_open = false;
-        self.settings.default_model_picker_open = false;
-        self.settings.slack_judge_picker_open = false;
+        self.popover = ActivePopover::None;
+    }
+
+    pub fn close_modal(&mut self) {
+        self.modal = ActiveModal::None;
+    }
+
+    pub fn open_provider_detail(&mut self, slug: String) {
+        self.settings.provider_key_input = TextEdit::default();
+        self.settings.provider_key_revealed = false;
+        self.modal = ActiveModal::ProviderDetail {
+            slug,
+            replacing: false,
+        };
+    }
+
+    pub fn open_add_provider(&mut self) {
+        self.settings.add_provider_filter = TextEdit::default();
+        self.modal = ActiveModal::AddProvider;
+    }
+
+    pub fn open_secret_detail(&mut self, name: String) {
+        self.settings.secret_replace_input = TextEdit::default();
+        self.settings.secret_replace_revealed = false;
+        self.modal = ActiveModal::SecretDetail {
+            name,
+            replacing: false,
+        };
+    }
+
+    pub fn open_new_secret(&mut self, initial_name: String) {
+        self.settings.new_secret_name = TextEdit::new(initial_name);
+        self.settings.new_secret_note = TextEdit::default();
+        self.settings.new_secret_value = TextEdit::default();
+        self.settings.new_secret_revealed = false;
+        self.modal = ActiveModal::NewSecret;
+    }
+
+    pub fn open_lightbox(&mut self, url: String) {
+        self.image_zoom.reset();
+        self.modal = ActiveModal::Lightbox { url };
     }
 
     pub fn open_new_chat(&mut self, tx: &mut Tx) {
@@ -522,7 +614,9 @@ impl AppState {
         self.live = Live::default();
         self.chat_find_open = false;
         self.processes.clear();
-        self.process_log = None;
+        if matches!(self.modal, ActiveModal::ProcessLog { .. }) {
+            self.modal = ActiveModal::None;
+        }
         self.secret_dock_input = TextEdit::default();
         self.secret_dock_revealed = false;
         self.close_popovers();
@@ -568,14 +662,6 @@ impl AppState {
         if !self.demo_mode && self.docs.list.is_none() && !self.docs.loading_list {
             self.docs.loading_list = true;
             self.send_cmd(BackendCmd::LoadDocsList);
-        }
-    }
-
-    pub fn back_from_page(&mut self, tx: &mut Tx) {
-        if let Some(id) = self.last_chat_route.clone() {
-            self.open_session(id, tx);
-        } else {
-            self.open_new_chat(tx);
         }
     }
 
@@ -766,7 +852,7 @@ impl AppState {
         } else {
             effort
         };
-        self.effort_popover_open = false;
+        self.close_popovers();
         let pick = ModelSelection {
             effort: Some(val),
             ..Default::default()
@@ -780,7 +866,7 @@ impl AppState {
         } else {
             speed
         };
-        self.speed_popover_open = false;
+        self.close_popovers();
         let pick = ModelSelection {
             speed: Some(val),
             ..Default::default()
@@ -789,7 +875,7 @@ impl AppState {
     }
 
     pub fn reset_chat_model(&mut self) {
-        self.model_picker_open = false;
+        self.close_popovers();
         match &self.route {
             ActiveRoute::Chat(id) => {
                 self.send_cmd(BackendCmd::SetSessionModel {
@@ -808,7 +894,7 @@ impl AppState {
     }
 
     fn apply_chat_model_pick(&mut self, pick: ModelSelection) {
-        self.model_picker_open = false;
+        self.close_popovers();
         match &self.route {
             ActiveRoute::Chat(id) => {
                 if self.demo_mode {
@@ -858,7 +944,7 @@ impl AppState {
     }
 
     pub fn confirm_model_switch(&mut self) {
-        if let Some(mut conf) = self.model_confirm.take() {
+        if let ActiveModal::ModelConfirm(mut conf) = std::mem::take(&mut self.modal) {
             conf.pick.confirm = Some(conf.confirmation);
             self.send_cmd(BackendCmd::SetSessionModel {
                 session: conf.session_id,
@@ -1091,7 +1177,8 @@ impl AppState {
     }
 
     pub fn open_search(&mut self) {
-        self.search_open = true;
+        self.close_popovers();
+        self.modal = ActiveModal::Search;
         self.search_hits.clear();
         self.search_loading = false;
         if !self.demo_mode {
@@ -1134,12 +1221,12 @@ impl AppState {
             .map(|s| s.title.clone())
             .unwrap_or_default();
         self.rename_input = TextEdit::new(title);
-        self.rename_target = Some(session_id);
-        self.actions_menu_session = None;
+        self.close_popovers();
+        self.modal = ActiveModal::RenameChat { session_id };
     }
 
     pub fn commit_rename(&mut self) {
-        let Some(session_id) = self.rename_target.take() else {
+        let ActiveModal::RenameChat { session_id } = std::mem::take(&mut self.modal) else {
             return;
         };
         let title = self.rename_input.text.trim().to_owned();
@@ -1161,22 +1248,24 @@ impl AppState {
     }
 
     pub fn open_group_picker(&mut self, session_id: String) {
-        self.group_picker_session = Some(session_id);
+        self.close_popovers();
+        self.modal = ActiveModal::GroupPicker { session_id };
         self.group_picker_input = TextEdit::default();
-        self.actions_menu_session = None;
         if !self.demo_mode {
             self.send_cmd(BackendCmd::LoadGroups);
         }
     }
 
     pub fn start_group_rename(&mut self, group: &ChatGroup) {
-        self.group_rename_id = Some(group.id.clone());
+        self.close_popovers();
+        self.modal = ActiveModal::RenameGroup {
+            group_id: group.id.clone(),
+        };
         self.group_rename_input = TextEdit::new(group.name.clone());
-        self.group_menu_id = None;
     }
 
     pub fn commit_group_rename(&mut self) {
-        let Some(gid) = self.group_rename_id.take() else {
+        let ActiveModal::RenameGroup { group_id: gid } = std::mem::take(&mut self.modal) else {
             return;
         };
         let name = self.group_rename_input.text.trim().to_owned();
@@ -1218,11 +1307,11 @@ impl AppState {
         self.settings.preset_instructions_input =
             TextEdit::new(base.instructions.clone().unwrap_or_default());
         self.settings.preset_model_filter = TextEdit::default();
-        self.settings.editing_preset = Some(base);
+        self.modal = ActiveModal::EditPreset(base);
     }
 
     pub fn save_editing_preset(&mut self) {
-        let Some(mut preset) = self.settings.editing_preset.clone() else {
+        let ActiveModal::EditPreset(mut preset) = self.modal.clone() else {
             return;
         };
         let name = self.settings.preset_name_input.text.trim().to_owned();
@@ -1234,7 +1323,7 @@ impl AppState {
         preset.icon = self.settings.preset_icon_input.text.trim().to_owned();
         let instr = self.settings.preset_instructions_input.text.trim().to_owned();
         preset.instructions = (!instr.is_empty()).then_some(instr);
-        self.settings.editing_preset = None;
+        self.modal = ActiveModal::None;
         if self.demo_mode {
             if let Some(existing) = self
                 .model_picks
@@ -1429,7 +1518,10 @@ impl AppState {
                 }
             }
             BackendEvent::ProcessLogLoaded { process_id, output } => {
-                self.process_log = Some((process_id, output));
+                self.modal = ActiveModal::ProcessLog {
+                    pid: process_id,
+                    output,
+                };
             }
             BackendEvent::SessionModelLoaded { session_id, choice } => {
                 self.session_models.insert(session_id, choice);
@@ -1440,7 +1532,7 @@ impl AppState {
                 confirmation,
                 message,
             } => {
-                self.model_confirm = Some(ModelConfirmState {
+                self.modal = ActiveModal::ModelConfirm(ModelConfirmState {
                     session_id,
                     pick,
                     confirmation,
@@ -1816,6 +1908,7 @@ impl AppState {
         } else {
             ThemePref::Dark
         };
+        self.kit_theme = crate::theme::nako_theme(self.config.theme);
         self.screen = Screen::Main;
         self.connected = true;
         self.linked = true;
@@ -1981,25 +2074,272 @@ impl AppState {
         ]);
         self.settings.providers = Some(vec![
             ProviderInfo {
-                slug: "anthropic".into(),
-                label: "Anthropic".into(),
-                description: "Claude models".into(),
-                kind: "key".into(),
+                slug: "claude-subscription-directsdk-experimental".into(),
+                label: "Claude Subscription".into(),
+                description: "Claude Pro / Max account".into(),
+                kind: "cli".into(),
                 connected: true,
-                source: "vault".into(),
-                env_var: "ANTHROPIC_API_KEY".into(),
+                accounts: Some(vec![ProviderAccount {
+                    id: "claude-1".into(),
+                    label: "Primary".into(),
+                    email: "quill@nako.bot".into(),
+                    plan: "Max".into(),
+                    signed_in: true,
+                    removable: Some(true),
+                }]),
                 ..Default::default()
             },
             ProviderInfo {
-                slug: "openai".into(),
-                label: "OpenAI".into(),
-                description: "GPT and o-series models".into(),
+                slug: "openai-codex".into(),
+                label: "ChatGPT or Codex Subscription".into(),
+                description: "GPT-5 and Codex account".into(),
+                kind: "signin".into(),
+                connected: true,
+                accounts: Some(vec![ProviderAccount {
+                    id: "openai-1".into(),
+                    label: "Work".into(),
+                    email: "quill@tryfragile.com".into(),
+                    plan: "Pro".into(),
+                    signed_in: true,
+                    removable: Some(true),
+                }]),
+                ..Default::default()
+            },
+            ProviderInfo {
+                slug: "antigravity".into(),
+                label: "Google Antigravity".into(),
+                description: "Gemini 4 Neon and Flash".into(),
+                kind: "signin".into(),
+                connected: true,
+                accounts: Some(vec![ProviderAccount {
+                    id: "agy-1".into(),
+                    label: "Personal".into(),
+                    email: "quill@gmail.com".into(),
+                    plan: "Ultra".into(),
+                    signed_in: true,
+                    removable: Some(true),
+                }]),
+                ..Default::default()
+            },
+            ProviderInfo {
+                slug: "openrouter".into(),
+                label: "OpenRouter".into(),
+                description: "Unified API key for open models".into(),
+                kind: "key".into(),
+                connected: true,
+                source: "vault".into(),
+                env_var: "OPENROUTER_API_KEY".into(),
+                signup_url: "https://openrouter.ai/keys".into(),
+                ..Default::default()
+            },
+            ProviderInfo {
+                slug: "elevenlabs".into(),
+                label: "ElevenLabs".into(),
+                description: "Voice synthesis API key".into(),
                 kind: "key".into(),
                 connected: false,
-                env_var: "OPENAI_API_KEY".into(),
+                env_var: "ELEVENLABS_API_KEY".into(),
+                signup_url: "https://elevenlabs.io".into(),
                 ..Default::default()
             },
         ]);
+        let reset_5h = (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339();
+        let reset_wk = (chrono::Utc::now() + chrono::Duration::days(4)).to_rfc3339();
+        self.settings.usage = Some(UsageData {
+            providers: vec![
+                UsageProvider {
+                    provider: "claude-subscription-directsdk-experimental".into(),
+                    label: "Claude".into(),
+                    accounts: vec![UsageAccount {
+                        label: "quill@nako.bot".into(),
+                        note: None,
+                        windows: vec![
+                            UsageWindow {
+                                label: "Current session".into(),
+                                used_percent: 28.0,
+                                resets_at: Some(reset_5h.clone()),
+                                scope: None,
+                            },
+                            UsageWindow {
+                                label: "Current week".into(),
+                                used_percent: 46.0,
+                                resets_at: Some(reset_wk.clone()),
+                                scope: None,
+                            },
+                        ],
+                        resets: Some(UsageResets {
+                            available: 2.0,
+                            usable: true,
+                            account: Some("quill@nako.bot".into()),
+                            options: Some(vec![UsageResetOption {
+                                id: "weekly".into(),
+                                label: "Weekly reset".into(),
+                                available: 2.0,
+                                usable: true,
+                                expires_at: None,
+                            }]),
+                        }),
+                    }],
+                },
+                UsageProvider {
+                    provider: "openai-codex".into(),
+                    label: "ChatGPT / Codex".into(),
+                    accounts: vec![UsageAccount {
+                        label: "quill@tryfragile.com".into(),
+                        note: None,
+                        windows: vec![
+                            UsageWindow {
+                                label: "Current session".into(),
+                                used_percent: 14.0,
+                                resets_at: Some(reset_5h.clone()),
+                                scope: None,
+                            },
+                            UsageWindow {
+                                label: "Current week".into(),
+                                used_percent: 22.0,
+                                resets_at: Some(reset_wk.clone()),
+                                scope: None,
+                            },
+                        ],
+                        resets: None,
+                    }],
+                },
+                UsageProvider {
+                    provider: "antigravity".into(),
+                    label: "Google Antigravity".into(),
+                    accounts: vec![UsageAccount {
+                        label: "quill@gmail.com".into(),
+                        note: None,
+                        windows: vec![
+                            UsageWindow {
+                                label: "Current session".into(),
+                                used_percent: 19.0,
+                                resets_at: Some(reset_5h),
+                                scope: None,
+                            },
+                            UsageWindow {
+                                label: "Current week".into(),
+                                used_percent: 35.0,
+                                resets_at: Some(reset_wk),
+                                scope: None,
+                            },
+                        ],
+                        resets: None,
+                    }],
+                },
+            ],
+        });
+        self.settings.log_rows = vec![
+            GatewayLogRow {
+                key: "log-1".into(),
+                platform: "slack".into(),
+                channel: "C01ENG".into(),
+                channel_name: Some("#engineering".into()),
+                message_id: "1796681000.001".into(),
+                user_name: Some("corey".into()),
+                nako: false,
+                text: "can nako check why wms#785 failed ci?".into(),
+                at: now - 420.0,
+                outcome: Some("answered".into()),
+                session: Some("ses-3".into()),
+                ..Default::default()
+            },
+            GatewayLogRow {
+                key: "log-2".into(),
+                platform: "discord".into(),
+                channel: "D01DM".into(),
+                channel_name: Some("DM · kalen".into()),
+                message_id: "1796680500.002".into(),
+                user_name: Some("kalen".into()),
+                nako: false,
+                text: "desktop rune canary looks way cleaner".into(),
+                at: now - 1100.0,
+                outcome: Some("answered".into()),
+                session: Some("ses-rune-1".into()),
+                ..Default::default()
+            },
+            GatewayLogRow {
+                key: "log-3".into(),
+                platform: "portal".into(),
+                channel: "portal".into(),
+                channel_name: Some("Portal".into()),
+                message_id: "1796679900.003".into(),
+                user_name: Some("Quill".into()),
+                nako: false,
+                text: "port the nako desktop ui onto rune".into(),
+                at: now - 1800.0,
+                outcome: Some("answered".into()),
+                session: Some("ses-rune-1".into()),
+                ..Default::default()
+            },
+        ];
+        self.settings.timings = vec![TurnTimingRow {
+            id: 42,
+            session: "ses-rune-1".into(),
+            title: Some("Rune desktop canary port".into()),
+            source: "portal".into(),
+            at: now - 90.0,
+            ms: 4820.0,
+            model: Some("claude-opus-4-6".into()),
+            rounds: 3,
+            outcome: "ok".into(),
+            phases: HashMap::new(),
+        }];
+        self.settings.timeline = Some(TurnTimeline {
+            id: 42,
+            session: "ses-rune-1".into(),
+            title: Some("Rune desktop canary port".into()),
+            at: now - 90.0,
+            ms: 4820.0,
+            model: Some("claude-opus-4-6".into()),
+            rounds: 3,
+            outcome: "ok".into(),
+            error: None,
+            steps: vec![
+                TurnStep {
+                    round: 1,
+                    phase: "model".into(),
+                    start: 0.0,
+                    ms: 1420.0,
+                    tool: None,
+                    waiting_on: None,
+                    failed: Some(false),
+                    error: None,
+                },
+                TurnStep {
+                    round: 1,
+                    phase: "tool".into(),
+                    start: 1420.0,
+                    ms: 1980.0,
+                    tool: Some("run_command".into()),
+                    waiting_on: None,
+                    failed: Some(false),
+                    error: None,
+                },
+                TurnStep {
+                    round: 2,
+                    phase: "model".into(),
+                    start: 3400.0,
+                    ms: 1420.0,
+                    tool: None,
+                    waiting_on: None,
+                    failed: Some(false),
+                    error: None,
+                },
+            ],
+        });
+        self.settings.errors = vec![AgentErrorRow {
+            id: 7,
+            session: "ses-3".into(),
+            title: Some("Fix WMS kit swap reconciliation".into()),
+            source: "portal".into(),
+            at: now - 3600.0,
+            tool: Some("run_command".into()),
+            kind: "tool_error".into(),
+            detail: "exit status 1: cargo clippy failed on unused import".into(),
+        }];
+        self.settings.desktops_loaded = true;
+        self.settings.environments_loaded = true;
         self.settings.mcp = Some(McpList {
             codex: false,
             servers: vec![crate::model::McpServer {
@@ -2038,7 +2378,11 @@ impl AppState {
                     tool_call_id: Some("tc-2".into()),
                 },
                 HistoryMessage::Assistant {
-                    text: "built the native rust client in `portal/desktop-rune` against the existing portal apis and websocket stream.\n\n| layer | electron shell | rune canary |\n| --- | --- | --- |\n| renderer | chromium + react | native gpu (wgpu / metal / d3d12) |\n| markdown | streamdown | rune-kit streaming markdown |\n| auth | loopback pkce | same loopback pkce |\n\n```rust\nlet (kit, colors) = theme::nako_kit(dark);\nMarkdown::new(&msg.text).selectable(true).build(&kit)\n```".into(),
+                    text: if streaming {
+                        "built the native rust client in `portal/desktop-rune` against the existing portal apis and websocket stream.".into()
+                    } else {
+                        "built the native rust client in `portal/desktop-rune` against the existing portal apis and websocket stream.\n\n| layer | electron shell | rune canary |\n| --- | --- | --- |\n| renderer | chromium + react | native gpu (wgpu / metal / d3d12) |\n| markdown | streamdown | rune-kit streaming markdown |\n| auth | loopback pkce | same loopback pkce |\n\n```rust\nlet kit = theme::nako_kit(dark);\nMarkdown::new(&msg.text).selectable(true).build(&kit)\n```".into()
+                    },
                     timestamp: Some(now - 60.0),
                     reasoning: Some("checked portal api routes, csrf origin rules, and rune-kit streaming markdown.".into()),
                     label: None,
@@ -2123,6 +2467,7 @@ impl AppState {
     pub fn load_demo_connect(&mut self) {
         self.demo_mode = true;
         self.config.theme = ThemePref::Dark;
+        self.kit_theme = crate::theme::nako_theme(ThemePref::Dark);
         self.screen = Screen::Connect;
         self.origin_input = TextEdit::new(DEFAULT_ORIGIN);
     }

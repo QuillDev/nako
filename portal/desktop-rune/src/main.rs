@@ -46,9 +46,14 @@ fn main() {
             }),
             ("settings-general", |s| s.load_demo_settings(SettingsPage::General)),
             ("settings-models", |s| s.load_demo_settings(SettingsPage::Models)),
+            ("settings-providers", |s| s.load_demo_settings(SettingsPage::Providers)),
             ("settings-secrets", |s| s.load_demo_settings(SettingsPage::Secrets)),
+            ("settings-usage", |s| s.load_demo_settings(SettingsPage::Usage)),
+            ("settings-logs", |s| s.load_demo_settings(SettingsPage::Logs)),
+            ("settings-mcp", |s| s.load_demo_settings(SettingsPage::Mcp)),
             ("docs", |s| s.load_demo_docs()),
         ],
+        poll: Some(|s, now, tx| s.image_zoom.gliding() && s.image_zoom.poll(now, tx)),
         ..AppSpec::new("Nako", (1180.0, 780.0), init_state, ui::view)
     };
 

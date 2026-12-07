@@ -1,6 +1,6 @@
 use crate::backend::{BackendBridge, BackendCmd, BackendEvent};
 use crate::model::{PortalRequest, RequestParams};
-use crate::state::{ActiveRoute, AppState, SettingsPage};
+use crate::state::{ActiveModal, ActivePopover, ActiveRoute, AppState, SettingsPage};
 use crate::ui;
 use futures_util::{SinkExt, StreamExt};
 use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit};
@@ -66,15 +66,20 @@ fn interactive_navigation_sidebar_docs_and_all_settings_pages() {
     assert!(!rt.state.folded_groups.contains("grp-rune"));
     assert!(rt.find("sb-row-ses-rune-2").is_some());
 
-    // Open group action menu and confirm it mounts cleanly.
-    rt.click("grp-more-grp-rune");
-    assert_eq!(rt.state.group_menu_id.as_deref(), Some("grp-rune"));
-    assert!(rt.find("grp-act-grp-rune").is_some());
+    // Right-click group header opens native context menu; Escape closes it.
+    let (gx, gy) = rt.find("grp-hdr-grp-rune").expect("group header bounds");
+    rt.secondary_down(gx, gy);
+    rt.secondary_up(gx, gy);
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(
+        rt.state.popover,
+        ActivePopover::GroupContext { ref group_id, .. } if group_id == "grp-rune"
+    ));
 
     // Escape closes open popovers.
     rt.key(escape_key());
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.group_menu_id, None);
+    assert_eq!(rt.state.popover, ActivePopover::None);
 
     // Focus composer (or any descendant) and verify global shortcuts:
     // Ctrl/Cmd+B toggles sidebar; Ctrl/Cmd+N opens new chat; Ctrl/Cmd+, opens native settings.
@@ -119,6 +124,29 @@ fn interactive_navigation_sidebar_docs_and_all_settings_pages() {
         assert!(rt.find("settings-view").is_some());
     }
 
+    // Clicking a Provider row opens ProviderDetail dialog; clicking a Secret row opens SecretDetail dialog.
+    rt.click("snav-Providers");
+    assert!(rt.find("prov-row-claude-subscription-directsdk-experimental").is_some());
+    rt.click("prov-row-claude-subscription-directsdk-experimental");
+    assert!(matches!(
+        rt.state.modal,
+        ActiveModal::ProviderDetail { ref slug, .. } if slug == "claude-subscription-directsdk-experimental"
+    ));
+    rt.key(escape_key());
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(rt.state.modal, ActiveModal::None));
+
+    rt.click("snav-Secrets");
+    assert!(rt.find("sec-row-GITHUB_TOKEN").is_some());
+    rt.click("sec-row-GITHUB_TOKEN");
+    assert!(matches!(
+        rt.state.modal,
+        ActiveModal::SecretDetail { ref name, .. } if name == "GITHUB_TOKEN"
+    ));
+    rt.key(escape_key());
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(rt.state.modal, ActiveModal::None));
+
     // Load Docs demo view and verify folder tree + markdown reader mount.
     rt.update(|s, _| s.load_demo_docs());
     rt.frame(1.0 / 60.0);
@@ -136,30 +164,30 @@ fn interactive_composer_popups_model_picker_and_secret_dock() {
     // 1. Model picker popover opens when trigger is clicked and selects a model.
     assert!(rt.find("model-picker-trigger").is_some());
     rt.click("model-picker-trigger");
-    assert!(rt.state.model_picker_open);
+    assert_eq!(rt.state.popover, ActivePopover::ModelPicker);
     assert!(rt.find("model-filter-input").is_some());
     assert!(rt.find("mp-preset-preset-coding").is_some());
     rt.click("mp-preset-preset-coding");
-    assert!(!rt.state.model_picker_open);
+    assert_eq!(rt.state.popover, ActivePopover::None);
 
-    // 2. Slash command popup appears when typing `/comp` and inserts `/compact ` on click.
+    // 2. Slash command popup (native PopupList) appears when typing `/comp` and inserts `/compact ` on click.
     rt.update(|s, _| s.composer = TextEdit::new("/comp"));
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("composer-popup-menu").is_some());
-    rt.click("cpop-0");
+    assert!(rt.find("composer-popup-option-0").is_some());
+    rt.click("composer-popup-option-0");
     assert_eq!(rt.state.composer.text, "/compact ");
 
     // 3. Skill popup appears for `$writ` and Mention popup appears for `@Rune`.
     rt.update(|s, _| s.composer = TextEdit::new("run $writ"));
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("composer-popup-menu").is_some());
-    rt.click("cpop-0");
+    assert!(rt.find("composer-popup-option-0").is_some());
+    rt.click("composer-popup-option-0");
     assert_eq!(rt.state.composer.text, "run $writing-software ");
 
     rt.update(|s, _| s.composer = TextEdit::new("check @Rune"));
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("composer-popup-menu").is_some());
-    rt.click("cpop-0");
+    assert!(rt.find("composer-popup-option-0").is_some());
+    rt.click("composer-popup-option-0");
     assert_eq!(rt.state.composer.text, "check @group:grp-rune ");
 
     // 4. Pending secret request takes over the composer with SecretDock.
@@ -230,7 +258,7 @@ fn interactive_chat_find_and_search_dialog() {
     rt.click("composer-input");
     rt.key(primary_key('k'));
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.search_open);
+    assert!(matches!(rt.state.modal, ActiveModal::Search));
     rt.update(|s, _| {
         s.search_input = TextEdit::new("WMS");
         s.trigger_search();
@@ -238,7 +266,7 @@ fn interactive_chat_find_and_search_dialog() {
     rt.frame(1.0 / 60.0);
     assert!(rt.find("sr-ses-3").is_some());
     rt.click("sr-ses-3");
-    assert!(!rt.state.search_open);
+    assert!(matches!(rt.state.modal, ActiveModal::None));
     assert_eq!(rt.state.route, ActiveRoute::Chat("ses-3".into()));
 }
 
@@ -688,4 +716,16 @@ fn backend_bridge_streams_live_websocket_events() {
     assert!(saw_title, "expected SessionTitleChanged");
     assert!(saw_done, "expected TurnCompleted");
     let _ = ws_received_watch;
+}
+
+#[test]
+fn embedded_brand_images_decode() {
+    let state = AppState::new(Arc::new(|| {}));
+    let avatar_dims = state.avatar_image.wait().expect("avatar png should decode");
+    assert!(avatar_dims[0] > 0 && avatar_dims[1] > 0);
+    let agy_dims = state
+        .antigravity_image
+        .wait()
+        .expect("antigravity svg should decode");
+    assert!(agy_dims[0] > 0 && agy_dims[1] > 0);
 }

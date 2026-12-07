@@ -1,5 +1,5 @@
 import { ChevronRightIcon, PlusIcon, SearchIcon } from "lucide-react"
-import { Button } from "@/components/ui/button"
+import { Button } from "nakomponents"
 import { Skullet } from "@/components/ui/skeleton"
 
 export function ProviderListHeader({ onAdd }: { onAdd?: () => void }) {

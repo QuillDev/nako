@@ -2,8 +2,8 @@
 import type { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { isDict, PyValueError } from "./pyjson.ts";
-import { httpError, json, portal, portalOrigin, readJson, setCookie, type Handler } from "./reply.ts";
-import { pyStr, pyTruthy } from "./store/python.ts";
+import { httpError, json, jsonObject, portalOrigin, readJson, setCookie, type Handler } from "./reply.ts";
+import { pyGet, pyStr, pyTruthy } from "./store/python.ts";
 import { androidOrigin, b64url, get, unb64url, verifyAssertion } from "./webauthn.ts";
 
 export const CHALLENGE_TTL = 300;
@@ -64,11 +64,9 @@ export function loginRoutes(db: Database, configuredOrigin: string, androidCert?
       });
     },
     "POST /api/login/finish": async (request) => {
-      const body = await readJson(request);
-      // body.get(...) on JSON that isn't an object is an AttributeError in Python: a 500.
-      if (!isDict(body)) throw new TypeError("body is not an object");
-      const entry = ceremonies.take(get(body, "challenge_id"), "login");
-      const given = pyTruthy(get(body, "credential")) ? get(body, "credential") : {};
+      const body = jsonObject(await readJson(request));
+      const entry = ceremonies.take(pyGet(body, "challenge_id"), "login");
+      const given = pyTruthy(pyGet(body, "credential")) ? pyGet(body, "credential") : {};
       if (!isDict(given)) throw new TypeError("credential is not an object");
       const id = unb64url(get(given, "id", ""));
       const stored = credential.get(id);
@@ -89,9 +87,4 @@ export function loginRoutes(db: Database, configuredOrigin: string, androidCert?
       return response;
     },
   };
-}
-
-/** The login routes on their own, behind the portal's guard and replies. */
-export function loginApp(db: Database, configuredOrigin: string, androidCert?: string, clock?: () => number) {
-  return portal(portalOrigin(configuredOrigin), loginRoutes(db, configuredOrigin, androidCert, clock));
 }

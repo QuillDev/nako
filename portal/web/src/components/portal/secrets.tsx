@@ -1,6 +1,6 @@
 import { ArrowUpIcon, CheckIcon, CopyIcon, EyeIcon, EyeOffIcon, KeyRoundIcon, XIcon } from "lucide-react"
 import { memo, type ReactNode, useEffect, useState } from "react"
-import { Button } from "@/components/ui/button"
+import { Button } from "nakomponents"
 import type { Portal } from "@/hooks/use-portal"
 import { cn } from "@/lib/utils"
 import { recheckSecret, revealSecret, useSecrets } from "@/lib/secrets"

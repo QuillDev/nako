@@ -46,8 +46,7 @@ function fakeHub(c: WritesCase, log: unknown[][]) {
     rename: async (s, title) => answer("rename", [s, title]),
     answer: async (id, result) => answer("answer", [id, result]),
   };
-  const prs = c.prs === false ? null : { forSession: async (s: string, o: { refresh: boolean; passive: boolean }) => answer("forSession", [s, o.refresh, o.passive]) };
-  return { hub, prs };
+  return hub;
 }
 
 async function runCase(c: WritesCase, root: string, index: number) {
@@ -56,9 +55,9 @@ async function runCase(c: WritesCase, root: string, index: number) {
   store.addCredential(key, new TextEncoder().encode("key"), 0, "phone");
   const token = store.startLogin(key);
   const log: unknown[][] = [];
-  const { hub, prs } = fakeHub(c, log);
+  const hub = fakeHub(c, log);
   const origin = portalOrigin(ORIGIN);
-  const app = portal(origin, sessionWriteRoutes(store, origin, hub, { prs }));
+  const app = portal(origin, sessionWriteRoutes(store, origin, hub));
   const out: unknown[] = [];
   for (const step of c.requests) {
     const headers: Record<string, string> = { Host: "portal.example.test" };

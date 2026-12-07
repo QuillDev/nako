@@ -1,10 +1,10 @@
-import { ArrowUpIcon, CheckIcon, ChevronRightIcon, CopyIcon, EyeIcon, EyeOffIcon, KeyRoundIcon, PlusIcon, SearchIcon, Trash2Icon, XIcon } from "lucide-react"
+import { ArrowUpIcon, CheckIcon, ChevronRightIcon, CopyIcon, EyeIcon, EyeOffIcon, KeyRoundIcon, PlusIcon, SearchIcon, Trash2Icon } from "lucide-react"
 import { useState } from "react"
 import { Skullet } from "@/components/ui/skeleton"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "nakomponents"
 import { api } from "@/lib/api"
 import { reloadSecrets, type SecretInfo, secretPath, useSecrets } from "@/lib/secrets"
+import { CloseButton } from "./panel"
 import { CHECK_MS, SavedCheck, useCopy, useReveal, Value } from "./secrets"
 
 const dayFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" })
@@ -79,16 +79,6 @@ function useSave(onError: (m: string) => void) {
     }
   }
   return { busy, run }
-}
-
-function CloseButton() {
-  return (
-    <DialogClose asChild>
-      <Button aria-label="Close" className="rounded-full text-muted-foreground" size="icon-sm" variant="ghost">
-        <XIcon />
-      </Button>
-    </DialogClose>
-  )
 }
 
 /** One stored secret: its value (hidden until asked), note, and replace or delete. */

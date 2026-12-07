@@ -139,7 +139,7 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
     // Verify no duplicate assistant messages in stored transcript
     const sess = await runtime.findChat("portal", "chat-wired");
     expect(sess).not.toBeNull();
-    const thread = (await (methods.thread as (id: string) => Promise<{ messages: Array<{ role: string; text?: string }> }>)(sess!.id))!;
+    const thread = (await (methods.thread_page as (id: string, before: null, since: null) => Promise<{ messages: Array<{ role: string; text?: string }> }>)(sess!.id, null, null))!;
     const finalAssistants = thread.messages.filter((m) => m.role === "assistant" && m.text === "all done.");
     expect(finalAssistants.length).toBe(1);
 

@@ -3,9 +3,8 @@
 // the job file and starts this in its own detached process; progress goes back into the same file,
 // in the same format, so either runtime's server reads either runtime's job.
 import { appendFileSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { str } from "../prs/py.ts";
 import { loads, PyValueError } from "../pyjson.ts";
-import { checkUtf8, pyFloat, pyGet, pyItem, pyIter, pyParse, pyTruthy, PyFloat } from "../store/python.ts";
+import { checkUtf8, pyFloat, pyGet, pyItem, pyIter, pyParse, pyStr as str, pyTruthy, PyFloat } from "../store/python.ts";
 import { pySplitlines, pyStrip, S, WORD_CLASS } from "../transcript/py.ts";
 import { readText } from "./machine_load.ts";
 import { isOSError, isTimeout, runProcess, type Runner } from "./process.ts";

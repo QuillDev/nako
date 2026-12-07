@@ -6,7 +6,8 @@
  * doesn't match U+0130 or U+0131 to `i`, its `\b` is ASCII only, its `m` flag also breaks lines at
  * `\r`, U+2028 and U+2029, and its `$` never matches before a trailing newline).
  */
-import { CASED, CASEFOLD, DIGITS, IGNORABLE, IGNORECASE, LOWER, PRINTABLE, SPACE, UPPER, WORD } from "./unicode-tables.ts";
+import { pyLen, pyRepr, pySplit, pySplitlines, squash } from "../store/python.ts";
+import { CASED, CASEFOLD, DIGITS, IGNORABLE, IGNORECASE, LOWER, SPACE, UPPER, WORD } from "./unicode-tables.ts";
 
 type Ranges = readonly (readonly [number, number])[];
 const hex = (c: number) => `\\u{${c.toString(16)}}`;
@@ -126,11 +127,7 @@ export function item(row: unknown, key: string): unknown {
 }
 
 // Code points.
-export const pyLen = (text: string) => {
-  let n = 0;
-  for (const _ of text) n++;
-  return n;
-};
+export { pyLen, pyRepr, pySplit, pySplitlines, squash };
 /** `text[start:end]` counting code points, with Python's negative and out-of-range indexes. */
 export function pySlice(text: string, start?: number, end?: number) {
   const points = Array.from(text);
@@ -155,14 +152,9 @@ export function compareStr(a: string, b: string) {
 }
 
 // Whitespace and lines.
-const SPLIT = new RegExp(`${S}+`, "u");
 const LEAD = new RegExp(`^${S}+`, "u");
 const TRAIL = new RegExp(`${S}+$`, "u");
 export const isSpace = (ch: string) => inRanges(SPACE, ch.codePointAt(0)!);
-/** `str.split()`. */
-export const pySplit = (text: string) => text.split(SPLIT).filter(Boolean);
-/** `" ".join(text.split())`. */
-export const squash = (text: string) => pySplit(text).join(" ");
 /** `str.strip()` / `str.strip(chars)`. */
 export function pyStrip(text: string, chars?: string) {
   if (chars === undefined) return text.replace(LEAD, "").replace(TRAIL, "");
@@ -174,14 +166,6 @@ export function pyStrip(text: string, chars?: string) {
   return points.slice(a, b).join("");
 }
 export const pyRstrip = (text: string) => text.replace(TRAIL, "");
-const LINE_BREAK = /\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]/;
-/** `str.splitlines()`. */
-export function pySplitlines(text: string) {
-  if (!text) return [];
-  const lines = text.split(LINE_BREAK);
-  if (lines.at(-1) === "") lines.pop();
-  return lines;
-}
 
 // Case.
 const lowerMap = new Map<number, string>(LOWER);
@@ -232,21 +216,6 @@ export function pyIntText(text: string): number {
   }
   if (!digits || underscore) throw new PyLibraryValueError(`invalid literal for int() with base 10: ${pyRepr(text)}`);
   return sign * value;
-}
-const escapeRepr = (c: number) => (c < 0x100 ? `\\x${c.toString(16).padStart(2, "0")}` : c < 0x10000 ? `\\u${c.toString(16).padStart(4, "0")}` : `\\U${c.toString(16).padStart(8, "0")}`);
-/** `repr(text)` for a str. */
-export function pyRepr(text: string) {
-  const quote = text.includes("'") && !text.includes('"') ? '"' : "'";
-  let out = quote;
-  for (const ch of text) {
-    const c = ch.codePointAt(0)!;
-    if (ch === quote || ch === "\\") out += `\\${ch}`;
-    else if (ch === "\t") out += "\\t";
-    else if (ch === "\n") out += "\\n";
-    else if (ch === "\r") out += "\\r";
-    else out += inRanges(PRINTABLE, c) && !(c >= 0xd800 && c <= 0xdfff) ? ch : escapeRepr(c);
-  }
-  return out + quote;
 }
 /** `repr(number)`. A whole number reads as an int: decoded JSON can't tell 1 from 1.0, so cases
  * never pass a whole float where its repr would show. */

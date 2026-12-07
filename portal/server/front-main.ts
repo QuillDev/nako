@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { chmodSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
@@ -35,30 +35,21 @@ const config = z.object({
   front: z.unknown().optional(), local_url: z.string().nullish(),
 }).parse(await Bun.file(configPath).json());
 const port = z.coerce.number().int().min(1).max(65534).parse(portArg);
-/** The parity harness moves both servers' clocks by the seconds in this file; nothing else sets it. */
-function parityClock() {
-  const offsetFile = process.env.PORTAL_PARITY_CLOCK_FILE;
-  return offsetFile ? () => Date.now() / 1000 + Number(readFileSync(offsetFile, "utf8") || 0) : undefined;
-}
-const store = new Store(join(config.data, "portal.db"), { clock: parityClock() });
-// The parity harness shortens the agent call timeout on both servers; nothing else sets it.
-const timeout = process.env.PORTAL_PARITY_CALL_TIMEOUT ? Number(process.env.PORTAL_PARITY_CALL_TIMEOUT) * 1000 : undefined;
+const store = new Store(join(config.data, "portal.db"));
 const environments = config.environments_command ? new Environments(config.environments_command, { stopCommand: config.environments_stop_command ?? null }) : null;
 // The flip: Bun owns the agent's link on the loopback `/gateway`, the hub behind it, and the routes that need it (flip.ts).
 const bun = flip({ data: config.data, origin: config.origin, code: config.code ?? "", contact: config.contact ?? "", home: config.home, githubUser: config.github_user, hermes: config.hermes, agent: config.agent }, store, {
-  clock: parityClock(), callTimeoutMs: timeout, onStale: () => process.exit(0), environments,
+  onStale: () => process.exit(0), environments,
 });
 const link = bun.agent;
 const db = new Database(join(config.data, "portal.db"), { readwrite: true, create: false });
 db.run("PRAGMA busy_timeout=5000");
-const clock = parityClock();
 const cert = config.android_cert_sha256 ?? undefined;
-// Sign-in and registration share one table of pending ceremonies, as in Python.
-// The routes keep their own store, as they did beside the flip.
-const routeStore = new Store(join(config.data, "portal.db"), { clock });
-const ceremonies = new Ceremonies(clock ?? (() => Date.now() / 1000));
+// Sign-in and registration share one table of pending ceremonies.
+const routeStore = new Store(join(config.data, "portal.db"));
+const ceremonies = new Ceremonies(() => Date.now() / 1000);
 const native = portal(portalOrigin(config.origin), {
-  ...loginRoutes(db, config.origin, cert, clock, ceremonies),
+  ...loginRoutes(db, config.origin, cert, undefined, ceremonies),
   ...signupRoutes(routeStore, portalOrigin(config.origin), ceremonies, cert),
   ...accountRoutes(routeStore, portalOrigin(config.origin), {
     data: config.data, androidCert: cert, androidReleaseDir: config.android_release_dir || undefined, desktopReleaseDir: config.desktop_release_dir || undefined,

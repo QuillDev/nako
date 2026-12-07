@@ -170,7 +170,7 @@ describe("PortalLink", () => {
     expect(turn[3]!.args[1]).toBe(turn[4]!.args[1]);
     expect(turn[5]!.args).toEqual(["chat-1", "success"]);
 
-    const thread = (await portal.result("thread", session)) as { title: string; messages: Array<{ role: string; text: string }> };
+    const thread = (await portal.result("thread_page", session, null, null)) as { title: string; messages: Array<{ role: string; text: string }> };
     expect(thread.title).toBe("First thread");
     expect(thread.messages.map((m) => m.role)).toEqual(["user", "assistant"]);
     expect(thread.messages[0]!.text).toStartWith("hi there\n[attached: ");
@@ -182,7 +182,7 @@ describe("PortalLink", () => {
     const session = await portal.result("new_thread", "parent-chat", "Parent") as string;
     expect(await link.post(session, "worker update")).toBe("parent-chat");
     expect(await link.post("parent-chat", "scheduled update")).toBe("parent-chat");
-    const thread = await portal.result("thread", session) as { messages: { text: string }[] };
+    const thread = await portal.result("thread_page", session, null, null) as { messages: { text: string }[] };
     expect(thread.messages.map((m) => m.text)).toEqual(["worker update", "scheduled update"]);
     expect(await portal.result("session_of", session)).toBeNull();
   });
@@ -348,8 +348,10 @@ describe("PortalLink mid-turn delivery", () => {
     expect(typeof steered.args[2]).toBe("number");
     await portal.waitFor((c) => c.call === "turn_finished");
 
-    const thread = (await portal.result("thread", session)) as { messages: Array<{ role: string; text: string; display_kind?: string }> };
-    expect(thread.messages.filter((m) => m.role === "user").map((m) => [m.text, m.display_kind ?? null])).toEqual([
+    const thread = (await portal.result("thread_page", session, null, null)) as { messages: Array<{ role: string; text: string }> };
+    expect(thread.messages.filter((m) => m.role === "user").map((m) => m.text)).toEqual(["work on pr", "also check logs"]);
+    const stored = await runtime.store.getMessages(session);
+    expect(stored.filter((m) => m.role === "user").map((m) => [m.content, m.display_kind ?? null])).toEqual([
       ["work on pr", null],
       ["also check logs", "steer"],
     ]);

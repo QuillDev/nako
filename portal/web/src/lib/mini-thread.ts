@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react"
 import type { Note } from "@/components/portal/transcript"
 import type { Attachment } from "@/hooks/use-portal"
 import { api, dataUrlToFile, readSessionPage, sessionPath } from "@/lib/api"
+import { createSignal } from "@/lib/external-store"
 import { mergePage, refreshRow } from "@/lib/portal-state"
 import type { HistoryMessage, Live, PullLink } from "@/lib/types"
 
@@ -24,16 +25,7 @@ const EMPTY_PREVIEW: PreviewTurn[] = []
 const cache = new Map<string, CacheEntry>()
 const previewTurns = new Map<string, PreviewTurn[]>()
 let inflight = new Map<string, Promise<void>>()
-const listeners = new Set<() => void>()
-
-function emit() {
-  for (const listener of listeners) listener()
-}
-
-function subscribe(listener: () => void) {
-  listeners.add(listener)
-  return () => listeners.delete(listener)
-}
+const { emit, subscribe } = createSignal()
 
 // The compact view shows the latest page even after repeated polls.
 function latestMessages(messages: HistoryMessage[]) {

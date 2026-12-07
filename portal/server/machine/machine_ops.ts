@@ -5,12 +5,11 @@
 // Python server writes, so either one reads a job the other started.
 import { mkdirSync, openSync, readFileSync, writeFileSync, closeSync } from "node:fs";
 import { join } from "node:path";
-import { repr, typeName } from "../prs/py.ts";
-import { isDict, pyGet, pyItem, pyTruthy, PyFloat } from "../store/python.ts";
+import { isDict, pyGet, pyItem, pyTruthy, pyTypeName as typeName, PyFloat } from "../store/python.ts";
 import { agentVersion, asPath, jsonIndent, loadJson, writeAtomic, type Version } from "./machine_job.ts";
 import { readText } from "./machine_load.ts";
 import { runProcess, type Runner } from "./process.ts";
-import { capitalize, joinPath, PyError, pyOSError, pyPath } from "./py.ts";
+import { capitalize, joinPath, PyError, pyOSError, pyPath, pyReprAny as repr } from "./py.ts";
 import { ALNUM } from "./unicode.ts";
 
 export const JOB_FILE = "mesh-job.json";

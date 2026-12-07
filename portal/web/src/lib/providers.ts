@@ -1,8 +1,8 @@
 // Providers: the accounts and API keys Hermes can run on, as `hermes model` lists them. The
 // gateway reads and writes them; the portal only shows the list and takes a key. A saved key
 // never comes back, so this file has no way to read one.
-import { useSyncExternalStore } from "react"
 import { api } from "@/lib/api"
+import { createCachedResource } from "@/lib/external-store"
 
 export type Provider = {
   slug: string
@@ -30,33 +30,13 @@ export type SignInStatus = { status: "pending" | "approved" | "denied" | "expire
 
 export const providerPath = (slug: string) => `/api/providers/${encodeURIComponent(slug)}`
 
-let list: Provider[] | false | null = null
-let loading: Promise<void> | null = null
-const listeners = new Set<() => void>()
+// An install that can't list providers (or a gateway that went away): no page, no error.
+const resource = createCachedResource(() => api<Provider[]>("/api/providers"))
 
-export function reloadProviders() {
-  loading = api<Provider[]>("/api/providers").then(
-    rows => {
-      list = rows
-      for (const l of listeners) l()
-    },
-    () => {
-      // An install that can't list providers (or a gateway that went away): no page, no error.
-      list = list || false
-      for (const l of listeners) l()
-    },
-  )
-  return loading
-}
-
-function subscribe(listener: () => void) {
-  listeners.add(listener)
-  if (!loading) void reloadProviders()
-  return () => listeners.delete(listener)
-}
+export const reloadProviders = resource.reload
 
 /** null until the first read; the rows after. */
-export const useProviders = () => useSyncExternalStore(subscribe, () => list)
+export const useProviders = resource.use
 
 export const setProviderKey = (slug: string, value: string) => api(`${providerPath(slug)}/key`, { method: "POST", body: { value } })
 

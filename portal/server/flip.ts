@@ -192,7 +192,7 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
     ...socketRoutes(store, origin, api, sockets),
     ...sessionWriteRoutes(store, origin, api),
     ...messageRoutes(store, origin, api),
-    ...miscRoutes(store, origin, api, { prs: null, machineLoad: load.available ? load : null, voice: new Voice(store, join(config.data, "voice")), setThreadMeta: groups.setThreadMeta }),
+    ...miscRoutes(store, origin, api, { machineLoad: load.available ? load : null, voice: new Voice(store, join(config.data, "voice")), setThreadMeta: groups.setThreadMeta }),
     ...groupRoutes(groups, (request) => requireLogin(store, request, cookie)),
   };
 

@@ -6,7 +6,7 @@ import { CopyIcon, DownloadIcon, EllipsisIcon, Maximize2Icon } from "lucide-reac
 import { useLayoutEffect, useRef, useState, type ComponentProps } from "react"
 import type { defaultComponents } from "streamdown"
 import { createPortal } from "react-dom"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "nakomponents"
 import { loadedMarkdown } from "@/lib/markdown"
 
 const TOOLBAR = '[data-streamdown="table-wrapper"]:not(.h-full) > div:first-child'

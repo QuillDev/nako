@@ -2,9 +2,10 @@
 // A port of portal/dashboard/portal/environments.py; see its docstring for the JSON contract.
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { constants, homedir, userInfo } from "node:os";
+import { checkBracketedNetloc, checkNetloc, partition, rpartition } from "../ip.ts";
 import { loads, PyValueError } from "../pyjson.ts";
 import { isDict, pyGet, pyIter, pyParse, pyStr, pyTruthy, type Dict } from "../store/python.ts";
-import { pyLower, pyRepr, pySlice, pySplitlines, pyStrip, squash, WORD_CLASS } from "../transcript/py.ts";
+import { pyLower, pySlice, pySplitlines, pyStrip, squash, WORD_CLASS } from "../transcript/py.ts";
 import { PyError } from "./py.ts";
 
 export const STATUSES = ["running", "partial", "stopped"] as const;
@@ -32,79 +33,7 @@ function text(value: unknown, limit: number): string {
 // urllib.parse.urlsplit, as far as the scheme, the host and the ValueErrors it raises.
 const C0_OR_SPACE = /^[\x00-\x20]+/;
 const SCHEME_CHARS = /^[A-Za-z0-9+\-.]*$/;
-
-function partition(s: string, sep: string): [string, string, string] {
-  const i = s.indexOf(sep);
-  return i < 0 ? [s, "", ""] : [s.slice(0, i), sep, s.slice(i + sep.length)];
-}
-function rpartition(s: string, sep: string): [string, string, string] {
-  const i = s.lastIndexOf(sep);
-  return i < 0 ? ["", "", s] : [s.slice(0, i), sep, s.slice(i + sep.length)];
-}
-
-function ipv4(s: string): boolean {
-  if (s.includes("/") || !s) return false;
-  const octets = s.split(".");
-  return octets.length === 4 && octets.every(o => /^[0-9]{1,3}$/.test(o) && !(o !== "0" && o[0] === "0") && Number(o) <= 255);
-}
-
-/** Python's str.split(sep, maxsplit). */
-function splitMax(s: string, sep: string, max: number): string[] {
-  const out: string[] = [];
-  let rest = s;
-  while (out.length < max) {
-    const i = rest.indexOf(sep);
-    if (i < 0) break;
-    out.push(rest.slice(0, i));
-    rest = rest.slice(i + 1);
-  }
-  out.push(rest);
-  return out;
-}
-
-function ipv6(address: string): boolean {
-  if (address.includes("/")) return false;
-  const [addr, sep, scope] = partition(address, "%");
-  if (sep && (!scope || scope.includes("%"))) return false;
-  if (!addr || Array.from(addr).length > 45) return false;
-  const parts = splitMax(addr, ":", 9);
-  if (parts.length < 3) return false;
-  if (parts.at(-1)!.includes(".")) {
-    if (!ipv4(parts.pop()!)) return false;
-    parts.push("0", "0");
-  }
-  if (parts.length > 9) return false;
-  let skip: number | null = null;
-  for (let i = 1; i < parts.length - 1; i++) {
-    if (parts[i]) continue;
-    if (skip !== null) return false;
-    skip = i;
-  }
-  let hi: number, lo: number;
-  if (skip !== null) {
-    hi = skip;
-    lo = parts.length - skip - 1;
-    if (!parts[0] && --hi) return false;
-    if (!parts.at(-1) && --lo) return false;
-    if (8 - (hi + lo) < 1) return false;
-  } else {
-    if (parts.length !== 8 || !parts[0] || !parts.at(-1)) return false;
-    hi = parts.length;
-    lo = 0;
-  }
-  const hextets = [...parts.slice(0, hi), ...(lo ? parts.slice(-lo) : [])];
-  return hextets.every(h => /^[0-9a-fA-F]{1,4}$/.test(h));
-}
-
-function checkBracketedHost(hostname: string) {
-  if (hostname.startsWith("v") || hostname.startsWith("V")) {
-    if (!/^[vV][a-fA-F0-9]+\.[^\n]+$/u.test(hostname) || hostname.endsWith("\n")) throw new PyError("ValueError", "IPvFuture address is invalid");
-  } else if (ipv4(hostname)) {
-    throw new PyError("ValueError", "An IPv4 address cannot be in brackets");
-  } else if (!ipv6(hostname)) {
-    throw new PyError("ValueError", `${pyRepr(hostname)} does not appear to be an IPv4 or IPv6 address`);
-  }
-}
+const valueError = (message: string) => new PyError("ValueError", message);
 
 /** urlsplit(url): its scheme and netloc (null when there is none), or the ValueError it raises. */
 export function urlsplit(raw: string): { scheme: string; netloc: string | null } {
@@ -121,26 +50,9 @@ export function urlsplit(raw: string): { scheme: string; netloc: string | null }
     netloc = url.slice(2, end);
     const open = netloc.includes("["), close = netloc.includes("]");
     if (open !== close) throw new PyError("ValueError", "Invalid IPv6 URL");
-    if (open && close) {
-      const hostAndPort = rpartition(netloc, "@")[2];
-      const [before, bracket, bracketed] = partition(hostAndPort, "[");
-      if (bracket) {
-        if (before) throw new PyError("ValueError", "Invalid IPv6 URL");
-        const [host, , port] = partition(bracketed, "]");
-        if (port && !port.startsWith(":")) throw new PyError("ValueError", "Invalid IPv6 URL");
-        checkBracketedHost(host);
-      } else {
-        checkBracketedHost(partition(hostAndPort, ":")[0]);
-      }
-    }
+    if (open && close) checkBracketedNetloc(netloc, valueError);
   }
-  if (netloc && /[^\x00-\x7f]/.test(netloc)) {
-    const n = netloc.replace(/[@:#?]/g, "");
-    const normalized = n.normalize("NFKC");
-    if (n !== normalized && /[/?#@:]/.test(normalized)) {
-      throw new PyError("ValueError", `netloc '${netloc}' contains invalid characters under NFKC normalization`);
-    }
-  }
+  if (netloc) checkNetloc(netloc, valueError);
   return { scheme, netloc };
 }
 

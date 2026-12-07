@@ -5,21 +5,7 @@ import { ArchiveIcon, BellIcon, MessageSquareIcon } from "lucide-react";
 import { LoadingRows } from "./screen-loading";
 import { Dialog as DialogPrimitive } from "radix-ui";
 import { type CSSProperties, memo, useEffect, useMemo, useRef, useState } from "react";
-import {
-  Command,
-  CommandEmpty,
-  CommandGroup,
-  CommandInput,
-  CommandItem,
-  CommandList,
-} from "@/components/ui/command";
-import {
-  Dialog,
-  DialogDescription,
-  DialogOverlay,
-  DialogPortal,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, Dialog, DialogDescription, DialogOverlay, DialogPortal, DialogTitle } from "nakomponents";
 import { navigate, type Portal } from "@/hooks/use-portal";
 import { api } from "@/lib/api";
 import { mergeMessageMatches, type MessageMatch } from "@/lib/chat-search";

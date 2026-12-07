@@ -1,8 +1,7 @@
 import { useRef, useState } from "react";
 import { Popover } from "radix-ui";
 import { ArrowDownToLineIcon, LoaderCircleIcon, MoonIcon, XIcon } from "lucide-react";
-import { Button } from "@/components/ui/button";
-import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { Button, Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "nakomponents";
 import { appVersion, canCheck, checkForUpdate, installDesktopUpdate, useDesktopUpdate } from "@/lib/desktop-update";
 import { type CheckState, useReleaseUpdate } from "@/lib/release-update";
 import type { AgentBuild, SessionRow } from "@/lib/types";

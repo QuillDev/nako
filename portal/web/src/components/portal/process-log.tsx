@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { Skullet } from "@/components/ui/skeleton"
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogTitle } from "nakomponents"
 import { api } from "@/lib/api"
 import type { BackgroundProcess } from "@/lib/types"
 import { since } from "./processes"

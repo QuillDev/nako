@@ -1,7 +1,7 @@
 import { LoaderCircleIcon, MessageSquareIcon, RotateCwIcon, SquareIcon } from "lucide-react"
 import { useState } from "react"
 import { Skullet } from "@/components/ui/skeleton"
-import { Button } from "@/components/ui/button"
+import { Button } from "nakomponents"
 import { type Environment, loadEnvironments, STATUS_DOT, stopEnvironment, useEnvironments } from "@/lib/environments"
 import { gigabytes } from "@/lib/machine-load"
 import { useChatTitle } from "@/lib/session-refs"

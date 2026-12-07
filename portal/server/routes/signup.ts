@@ -9,7 +9,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { verifyRegistration } from "../auth/register.ts";
 import { CHALLENGE_TTL, type Ceremonies } from "../login.ts";
 import { androidOrigin, b64url, unb64url } from "../webauthn.ts";
-import { httpError, json, readJson, cookies, requireLogin, setCookie, type Handler, type Origin } from "../reply.ts";
+import { httpError, json, jsonObject as object, readJson, cookies, requireLogin, setCookie, type Handler, type Origin } from "../reply.ts";
 import { PyValueError } from "../pyjson.ts";
 import { isDict, pyGet, pySlice, pyStr, pyTruthy } from "../store/python.ts";
 import { LOGIN_TTL, type Store } from "../store/store.ts";
@@ -21,12 +21,6 @@ const LABEL_MAX = 60;
 const HANDOFF_TTL = 120;
 // Python's re: $ also matches before a final newline.
 const PKCE_CHALLENGE = /^[A-Za-z0-9_-]{43}\n?$/;
-
-/** `body.get(...)` on JSON that isn't an object is an AttributeError in Python: a 500. */
-function object(body: unknown) {
-  if (!isDict(body)) throw new TypeError("body is not an object");
-  return body;
-}
 
 /** A setup link token as store.py hashes it: anything truthy that isn't a str has no .encode(), a 500. */
 function setupToken(value: unknown) {

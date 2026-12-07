@@ -5,7 +5,7 @@ import { tooltip } from "@tanstack/charts/tooltip"
 import { Chart } from "@tanstack/react-charts"
 import { ChevronLeftIcon } from "lucide-react"
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react"
-import { Button } from "@/components/ui/button"
+import { Button } from "nakomponents"
 import { api } from "@/lib/api"
 
 type Phases = Record<string, number>

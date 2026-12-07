@@ -1,7 +1,6 @@
 "use client";
 
-import { Alert, AlertDescription } from "@/components/ui/alert";
-import { Button } from "@/components/ui/button";
+import { Alert, AlertDescription, Button } from "nakomponents";
 import { cn } from "@/lib/utils";
 import {
   type ComponentProps,
@@ -99,50 +98,6 @@ export const ConfirmationRequest = ({ children }: ConfirmationRequestProps) => {
 
   // Only show when approval is requested
   if (state !== "approval-requested") {
-    return null;
-  }
-
-  return children;
-};
-
-export type ConfirmationAcceptedProps = {
-  children?: ReactNode;
-};
-
-export const ConfirmationAccepted = ({
-  children,
-}: ConfirmationAcceptedProps) => {
-  const { approval, state } = useConfirmation();
-
-  // Only show when approved and in response states
-  if (
-    !approval?.approved ||
-    (state !== "approval-responded" &&
-      state !== "output-denied" &&
-      state !== "output-available")
-  ) {
-    return null;
-  }
-
-  return children;
-};
-
-export type ConfirmationRejectedProps = {
-  children?: ReactNode;
-};
-
-export const ConfirmationRejected = ({
-  children,
-}: ConfirmationRejectedProps) => {
-  const { approval, state } = useConfirmation();
-
-  // Only show when rejected and in response states
-  if (
-    approval?.approved !== false ||
-    (state !== "approval-responded" &&
-      state !== "output-denied" &&
-      state !== "output-available")
-  ) {
     return null;
   }
 

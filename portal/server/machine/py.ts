@@ -2,10 +2,61 @@
 // int() on text, int / int true division, round() of a float, and OSError messages for file reads.
 import { DIGITS } from "../transcript/unicode-tables.ts";
 import { pyLower, pyRepr, pyStrip, pyUpper } from "../transcript/py.ts";
+import { pyStr, pyTypeName } from "../store/python.ts";
 import { TITLE_EXCEPTIONS } from "./unicode.ts";
-import { PyError } from "../prs/py.ts";
 
-export { PyError };
+export class PyError extends Error {
+  constructor(readonly type: string, message: string) {
+    super(message);
+    this.name = type;
+  }
+}
+
+export function decodeUtf8(b: Uint8Array): string {
+  for (let i = 0; i < b.length; ) {
+    const c = b[i]!;
+    if (c < 0x80) { i++; continue; }
+    let need = 0, lo = 0x80, hi = 0xbf;
+    if (c >= 0xc2 && c <= 0xdf) need = 1;
+    else if (c === 0xe0) { need = 2; lo = 0xa0; }
+    else if (c >= 0xe1 && c <= 0xef) { need = 2; if (c === 0xed) hi = 0x9f; }
+    else if (c === 0xf0) { need = 3; lo = 0x90; }
+    else if (c >= 0xf1 && c <= 0xf3) need = 3;
+    else if (c === 0xf4) { need = 3; hi = 0x8f; }
+    else throw decodeErr(b, i, i, "invalid start byte");
+    for (let k = 1; k <= need; k++) {
+      const n = b[i + k];
+      const min = k === 1 ? lo : 0x80, max = k === 1 ? hi : 0xbf;
+      if (n === undefined) throw decodeErr(b, i, i + k - 1, "unexpected end of data");
+      if (n < min || n > max) throw decodeErr(b, i, i + k - 1, "invalid continuation byte");
+    }
+    i += need + 1;
+  }
+  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(b);
+}
+
+function decodeErr(b: Uint8Array, start: number, end: number, reason: string) {
+  const where = start === end ? `byte 0x${b[start]!.toString(16).padStart(2, "0")} in position ${start}` : `bytes in position ${start}-${end}`;
+  return new PyError("UnicodeDecodeError", `'utf-8' codec can't decode ${where}: ${reason}`);
+}
+
+export const pyReprAny = (v: unknown): string => (typeof v === "string" ? pyRepr(v) : pyStr(v));
+
+export function pyToInt(v: unknown): number | bigint {
+  if (typeof v === "boolean") return v ? 1 : 0;
+  if (typeof v === "bigint") return v;
+  if (typeof v === "number") {
+    if (Number.isNaN(v)) throw new PyError("ValueError", "cannot convert float NaN to integer");
+    if (!Number.isFinite(v)) throw new PyError("OverflowError", "cannot convert float infinity to integer");
+    const n = BigInt(Math.trunc(v));
+    return n >= BigInt(Number.MIN_SAFE_INTEGER) && n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n;
+  }
+  if (typeof v === "string") {
+    const n = pyInt(v);
+    return n >= BigInt(Number.MIN_SAFE_INTEGER) && n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n;
+  }
+  throw new PyError("TypeError", `int() argument must be a string, a bytes-like object or a real number, not '${pyTypeName(v)}'`);
+}
 
 const digit = new Map<number, number>(DIGITS);
 const MAX_STR_DIGITS = 4300;

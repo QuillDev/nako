@@ -1,5 +1,5 @@
 import { ChevronDownIcon, SearchIcon } from "lucide-react"
-import { Button } from "@/components/ui/button"
+import { Button } from "nakomponents"
 import { Skeleton } from "@/components/ui/skeleton"
 
 export function GatewayRowSkeletons({ count = 6 }: { count?: number }) {

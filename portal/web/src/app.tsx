@@ -11,7 +11,7 @@ import { PageHeader } from "@/components/portal/header"
 import { SettingsFrame, SettingsPlaceholder } from "@/components/portal/settings-frame"
 import { Sidebar } from "@/components/portal/sidebar"
 import { UpdatingScreen } from "@/components/portal/updating"
-import { TooltipProvider } from "@/components/ui/tooltip"
+import { TooltipProvider } from "nakomponents"
 import { movedOrigin, usePortal } from "@/hooks/use-portal"
 import { loadMarkdown, retryMarkdown } from "@/lib/markdown"
 

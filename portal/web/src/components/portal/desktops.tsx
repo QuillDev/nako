@@ -1,7 +1,6 @@
 import { ExternalLinkIcon, LoaderCircleIcon, MessageSquareIcon, SquareIcon, Trash2Icon, XIcon } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
+import { Button, Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "nakomponents"
 import { api, ApiError } from "@/lib/api"
 import { d, type Infer } from "@/lib/decode"
 import { useChatTitle } from "@/lib/session-refs"

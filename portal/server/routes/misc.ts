@@ -1,19 +1,16 @@
-/** Profile model and sign-off controls, machine and PR reads, and voice requests. */
-import { deflateSync, gzipSync } from "node:zlib";
+/** Profile model and sign-off controls, machine load, and voice requests. */
 import type { Hub } from "../hub/api.ts";
 import type { MachineLoad } from "../machine/machine_load.ts";
 import { PyError } from "../machine/py.ts";
-import type { PRService } from "../prs/io.ts";
 import { PyValueError } from "../pyjson.ts";
 import { httpError, json, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
-import { isDict, pyContains, pyEq, pyGet, pyItem, pyIter, pyJson, pyStr, pyTruthy } from "../store/python.ts";
+import { isDict, pyContains, pyEq, pyGet, pyItem, pyIter, pyStr, pyTruthy } from "../store/python.ts";
 import type { Store } from "../store/store.ts";
 import type { Voice } from "../voice/voice.ts";
 import { connected, type GroupHandlers } from "./groups.ts";
 
 type MiscHub = Pick<Hub, "backend" | "connected" | "models" | "signOffOn" | "signOffModels" | "secret">;
 export type MiscServices = {
-  prs: Pick<PRService, "snapshot"> | null;
   machineLoad: MachineLoad | null;
   voice: Voice;
   setThreadMeta: GroupHandlers["setThreadMeta"];
@@ -25,19 +22,6 @@ function dict(value: unknown) {
 }
 
 const fields = (value: unknown) => new Map<string, unknown>(value instanceof Map ? value : Object.entries(dict(value)));
-
-function compressedJson(request: Request, value: unknown) {
-  const accept = request.headers.get("Accept-Encoding")?.toLowerCase() ?? "";
-  // Python tests for substrings, in this order, without looking at quality values.
-  const encoding = accept.includes("deflate") ? "deflate" : accept.includes("gzip") ? "gzip" : null;
-  if (encoding === null) return json(value);
-  const bytes = (encoding === "deflate" ? deflateSync : gzipSync)(pyJson(value));
-  return new Response(new Uint8Array(bytes), { headers: {
-    "Content-Type": "application/json; charset=utf-8",
-    "Content-Encoding": encoding,
-    "Content-Length": String(bytes.length),
-  } });
-}
 
 export function miscRoutes(store: Store, origin: Origin, hub: MiscHub, services: MiscServices): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
@@ -94,12 +78,6 @@ export function miscRoutes(store: Store, origin: Origin, hub: MiscHub, services:
         await hub.backend("set_sign_off_model", provider, name);
       }
       return signoff();
-    }),
-    "GET /api/prs": auth(async (request) => {
-      if (services.prs === null) throw httpError(404, "PR tracking is not enabled");
-      const query = new URL(request.url).searchParams;
-      const flag = (key: string) => ["1", "true", "yes"].some(value => query.get(key) === value);
-      return compressedJson(request, await services.prs.snapshot({ refresh: flag("refresh"), passive: flag("passive") }));
     }),
     "GET /api/machine-load": auth(() => {
       if (services.machineLoad === null) throw httpError(404, "machine load isn't available here");

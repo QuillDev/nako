@@ -2,9 +2,8 @@
 // A port of portal/dashboard/portal/machine_load.py. On a system without /proc there's nothing to
 // read and the portal shows nothing.
 import { readFileSync, statSync } from "node:fs";
-import { decodeUtf8 } from "../prs/io.ts";
 import { pySplit, pySplitlines } from "../transcript/py.ts";
-import { PyError, joinPath, pyInt, pyOSError, pyPath, pyRound, trueDiv } from "./py.ts";
+import { decodeUtf8, PyError, joinPath, pyInt, pyOSError, pyPath, pyRound, trueDiv } from "./py.ts";
 
 // Above this share (percent) of memory or CPU, the app warns.
 export const WARN_AT = 75;

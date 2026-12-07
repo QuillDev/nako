@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { BadRequestError } from "./errors.ts";
 import { Hub } from "./hub/hub.ts";
 import { portal, portalOrigin } from "./reply.ts";
-import { changesRoutes } from "./routes/changes.ts";
 import { messageRoutes } from "./routes/messages.ts";
+import { secretsRoutes } from "./routes/secrets.ts";
 import { Store } from "./store/store.ts";
 import { mediaPaths } from "./transcript/media.ts";
 import { openedMessages, preview, splitSignOff } from "./transcript/transcript.ts";
@@ -50,7 +50,7 @@ test("portal origin guard, message uploads, and secret redaction on write failur
     });
 
     const app = portal(origin, {
-      ...changesRoutes(store, origin, hub),
+      ...secretsRoutes(store, origin, hub),
       ...messageRoutes(store, origin, hub),
     });
 

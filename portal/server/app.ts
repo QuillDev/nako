@@ -1,61 +1,75 @@
 /**
- * The flip: Bun owns the agent's link. The agent dials this server's loopback `/gateway`
- * (hub/link.ts), the Bun Hub sits behind it, and the routes that need hub state answer here: the
- * chat list and opening a chat, the group routes, and the whole loopback API. What `serve.py` and
- * `Portal.gateway_changed` wire up in Python, for the pieces ported so far.
- *
- * front-main.ts turns this on only when its route table marks the loopback `/gateway` native
- * (`parity/flip.ts` writes such a table), so the default table changes nothing.
+ * Portal server assembly: wires one Store, the Hub, the agent WebSocket link,
+ * all public HTTP/WS routes, and the loopback control API.
  */
-import { resolveDatabaseTarget } from "../../agent/src/config/index.ts";
-import { isPostgresUrl, readOnlyDatabase, type AppDatabase } from "../../agent/src/db/database.ts";
-import { SessionStore } from "../../agent/src/db/sessions.ts";
-import { readThreadPage, readThreadStatus } from "../../agent/src/transports/thread-page.ts";
-import type { SessionRow } from "../../agent/src/db/schemas.ts";
-import { LinkConnectionError } from "../../agent/src/transports/portal-peer.ts";
 import type { Server } from "bun";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { resolveDatabaseTarget } from "../../agent/src/config/index.ts";
+import { isPostgresUrl, readOnlyDatabase, type AppDatabase } from "../../agent/src/db/database.ts";
+import type { SessionRow } from "../../agent/src/db/schemas.ts";
+import { SessionStore } from "../../agent/src/db/sessions.ts";
+import { LinkConnectionError } from "../../agent/src/transports/portal-peer.ts";
+import { readThreadPage, readThreadStatus } from "../../agent/src/transports/thread-page.ts";
 import { Pusher, Vapid } from "./auth/push.ts";
 import { chatRefsForHub, type ChatRefs } from "./chat-refs.ts";
+import { BadRequestError, GatewayTimeoutError } from "./errors.ts";
 import type { Frame, Hub as HubApi } from "./hub/api.ts";
 import { Hub, NEEDS_YOU, WORKING } from "./hub/hub.ts";
 import { GatewayLink, type GatewaySocket } from "./hub/link.ts";
-import { Offline } from "./overview/offline.ts";
-import { GroupInspector, previewHostsFor } from "./overview/overview.ts";
-import { BadRequestError, GatewayTimeoutError } from "./errors.ts";
-import { keepClose, portalOrigin, requireLogin, type Handler } from "./reply.ts";
-import { groupHandlers, groupRoutes } from "./routes/groups.ts";
-import { localApp } from "./routes/local.ts";
-import { messageRoutes } from "./routes/messages.ts";
-import { ShownFiles, fileRoutes, sessionWriteRoutes, sessionsRoutes } from "./routes/sessions.ts";
-import { changesRoutes } from "./routes/changes.ts";
-import { Sockets, loginRoutes, socketRoutes } from "./routes/ws.ts";
-import { miscRoutes } from "./routes/misc.ts";
+import { Ceremonies, loginRoutes as authLoginRoutes } from "./login.ts";
+import { Environments } from "./machine/environments.ts";
 import { MachineLoad } from "./machine/machine_load.ts";
 import { MachineOps } from "./machine/machine_ops.ts";
+import { ReleaseUpdate } from "./machine/release_update.ts";
+import { Offline } from "./overview/offline.ts";
+import { GroupInspector, previewHostsFor } from "./overview/overview.ts";
+import { keepClose, portal, portalOrigin, requireLogin, type Handler } from "./reply.ts";
+import { accountRoutes } from "./routes/account.ts";
+import { agentRoutes } from "./routes/agent.ts";
+import { groupHandlers, groupRoutes } from "./routes/groups.ts";
+import { localApp } from "./routes/local.ts";
+import { mcpRoutes } from "./routes/mcp.ts";
+import { messageRoutes } from "./routes/messages.ts";
+import { miscRoutes } from "./routes/misc.ts";
 import { ownerRoutes, restartPanel } from "./routes/owner.ts";
-import { Voice } from "./voice/voice.ts";
+import { providersRoutes } from "./routes/providers.ts";
+import { secretsRoutes } from "./routes/secrets.ts";
+import { servicesRoutes } from "./routes/services.ts";
+import { ShownFiles, fileRoutes, sessionWriteRoutes, sessionsRoutes } from "./routes/sessions.ts";
+import { signupRoutes } from "./routes/signup.ts";
+import { staticRoutes } from "./routes/static.ts";
+import { voiceRoutes } from "./routes/voice.ts";
+import { Sockets, loginRoutes as wsLoginRoutes, socketRoutes } from "./routes/ws.ts";
 import type { Store } from "./store/store.ts";
+import { Voice } from "./voice/voice.ts";
 
-export type FlipConfig = {
-  data: string; origin: string; code: string; contact: string; home?: string | null; githubUser?: string | null;
-  /** The command that runs the agent here (`hermes`), and what it calls itself (`agent`), as serve.py reads them. */
-  hermes?: unknown[] | null; agent?: string | null;
-};
-export type FlipOptions = {
-  clock?: () => number; callTimeoutMs?: number; onStale?: () => void;
-  /** The environments panel front-main builds, if the config names one (/api/me only says whether it's there). */
-  environments?: unknown;
+export type PortalConfig = {
+  data: string;
+  origin: string;
+  contact?: string;
+  home?: string | null;
+  webRoot?: string | null;
+  androidCert?: string | null;
+  androidReleaseDir?: string | null;
+  desktopReleaseDir?: string | null;
+  environmentsCommand?: string | null;
+  environmentsStopCommand?: string | null;
+  hermes?: unknown[] | null;
+  agent?: string | null;
 };
 
-/** Python's `Portal.gateway_changed` and `_reset_backend_readers`. */
+export type PortalOptions = {
+  clock?: () => number;
+  callTimeoutMs?: number;
+};
+
 function gatewayChanged(hub: Hub, store: Store, inspector: GroupInspector, ops: MachineOps, shown: ShownFiles, chatRefs: ChatRefs) {
   return async (connected: boolean) => {
     shown.clear();
     chatRefs.clear();
     inspector.reset();
-    // The machine panel rereads the agent's version when one dials in (`ops.gateway_changed`).
     void ops.gatewayChanged(connected)?.catch((error) => console.warn("portal: reading the agent version failed:", error));
     if (connected) {
       const saved = store.meta("profile", null);
@@ -103,21 +117,29 @@ function gatewayChanged(hub: Hub, store: Store, inspector: GroupInspector, ops: 
   };
 }
 
-export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}) {
+export function createPortal(config: PortalConfig, store: Store, options: PortalOptions = {}) {
   const origin = portalOrigin(config.origin);
   const home = config.home || dirname(config.data);
-  const pusher = new Pusher(undefined, store, new Vapid(join(config.data, "vapid.pem"), config.contact));
+  const clock = options.clock ?? (() => Date.now() / 1000);
+  const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
+  const cert = config.androidCert ?? undefined;
+
+  const pusher = new Pusher(undefined, store, new Vapid(join(config.data, "vapid.pem"), config.contact ?? ""));
   const hub = new Hub(async () => null, {
     alert: (session, title, text) => void pusher.notify(title, text, session).catch((error) => console.warn("portal: background push task failed:", error)),
   });
   hub.signOffOn = store.meta("signoff", "on") !== "off";
-  // A call the agent never answers: aiohttp's empty 504, as the tap answers it.
-  const link = new GatewayLink(config.code, { store, defaultHome: home, callTimeoutMs: options.callTimeoutMs, onStale: options.onStale, timedOut: (method) => new GatewayTimeoutError(`${method} timed out`) });
+
+  const link = new GatewayLink({
+    defaultHome: home,
+    callTimeoutMs: options.callTimeoutMs,
+    timedOut: (method) => new GatewayTimeoutError(`${method} timed out`),
+  });
   link.serve(hub);
+
   const activeHome = () => link.activeHome ?? home;
   const offline = new Offline(activeHome);
-  // The Bun gateway stores its profiles together in state.db. Use the same projection
-  // with a read-only connection, and keep the offline reader's portal-only restriction.
+
   async function offlineRead(session: string, read: (db: SessionStore, row: SessionRow) => Promise<unknown>) {
     let db: AppDatabase | undefined;
     try {
@@ -136,6 +158,7 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
       await db?.close();
     }
   }
+
   link.offline = {
     thread_page: (session, before, since) => offlineRead(String(session), async (db, row) => {
       const live = await db.liveSession(row);
@@ -154,57 +177,94 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
     sessions_of: (chats) => offline.sessionsOf(chats, String(store.meta("profile", "default"))),
     search_sessions: (text) => offline.searchSessions(text),
   };
-  const inspector = new GroupInspector(activeHome, { previewHosts: previewHostsFor(config.origin), ownHosts: [origin.hostname], clock: options.clock });
+
+  const environments = config.environmentsCommand
+    ? new Environments(config.environmentsCommand, { stopCommand: config.environmentsStopCommand ?? null })
+    : null;
+  const inspector = new GroupInspector(activeHome, { previewHosts: previewHostsFor(config.origin), ownHosts: [origin.hostname], clock });
   const load = new MachineLoad();
-  const clock = options.clock ?? (() => Date.now() / 1000);
-  const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
-  // hub.ts keeps titles as whatever the backend gave (api.ts says string); the routes only read them.
   const api = hub as unknown as HubApi;
   const chatRefs = chatRefsForHub(api);
   const groups = groupHandlers({ store, hub: api, inspector, chatRefs, readOnly: false, clock });
-  // The files each chat's transcript shows (`Portal.shown`), shared by opening a chat and /api/file.
   const shown = new ShownFiles(clock);
   const sockets = new Sockets(api);
-  // This machine's agent, looked after from here: its version, gateway restarts, updates (serve.py MachineOps).
   const ops = new MachineOps(config.data, home, config.hermes ?? null, api, { agentName: config.agent ?? null });
   void ops.refresh().catch((error) => console.warn("portal: reading the agent version failed:", error));
   const panel = restartPanel(store, api, ops);
-  // The restart watchdog runs for the server's life (Python's cleanup_ctx).
   panel.lifecycle();
   link.onChange = gatewayChanged(hub, store, inspector, ops, shown, chatRefs);
 
-  /** The calls the pass-through routes make, now over the link instead of the tap. */
   const agent = {
     call: (method: string, ...args: unknown[]) => link.call(method, ...args),
     get online() {
       return link.connected;
     },
   };
+  const ceremonies = new Ceremonies(clock);
 
-  /** The public routes that need hub state. */
   const routes: Record<string, Handler> = {
+    ...authLoginRoutes(store.db, config.origin, cert, clock, ceremonies),
+    ...signupRoutes(store, origin, ceremonies, cert),
+    ...accountRoutes(store, origin, {
+      data: config.data,
+      androidCert: cert,
+      androidReleaseDir: config.androidReleaseDir || undefined,
+      desktopReleaseDir: config.desktopReleaseDir || undefined,
+    }),
+    ...secretsRoutes(store, origin, api),
+    ...voiceRoutes(store, origin, config.data, agent),
+    ...agentRoutes(store, origin, agent.call),
+    ...mcpRoutes(store, origin, api),
+    ...providersRoutes(store, origin, api),
+    ...servicesRoutes(store, origin, {
+      environments,
+      releaseUpdate: new ReleaseUpdate(),
+      call: agent.call,
+      offline,
+    }),
     ...sessionsRoutes(store, origin, hub, shown, { inspector, chatRefs }),
     ...fileRoutes(store, origin, hub, shown),
-    ...changesRoutes(store, origin, api),
-    // Signing out and removing a passkey close the sockets of the logins they end; /ws fills the list.
-    ...loginRoutes(store, origin, sockets),
-    ...ownerRoutes(store, origin, { hub: api, backends: link, panel, shown, chatRefs, inspector, environments: options.environments ?? null, machineLoad: load.available ? load : null }),
+    ...wsLoginRoutes(store, origin, sockets),
+    ...ownerRoutes(store, origin, {
+      hub: api,
+      panel,
+      shown,
+      chatRefs,
+      inspector,
+      environments,
+      machineLoad: load.available ? load : null,
+    }),
     ...socketRoutes(store, origin, api, sockets),
     ...sessionWriteRoutes(store, origin, api),
     ...messageRoutes(store, origin, api),
-    ...miscRoutes(store, origin, api, { machineLoad: load.available ? load : null, voice: new Voice(store, join(config.data, "voice")), setThreadMeta: groups.setThreadMeta }),
+    ...miscRoutes(store, origin, api, {
+      machineLoad: load.available ? load : null,
+      voice: new Voice(store, join(config.data, "voice")),
+      setThreadMeta: groups.setThreadMeta,
+    }),
     ...groupRoutes(groups, (request) => requireLogin(store, request, cookie)),
+    ...staticRoutes(store, origin, {
+      webRoot: config.webRoot ?? fileURLToPath(new URL("../web-dist", import.meta.url)),
+      androidReleaseDir: config.androidReleaseDir || undefined,
+      desktopReleaseDir: config.desktopReleaseDir || undefined,
+    }),
   };
 
-  /** The loopback listener: the whole loopback API, `/gateway` included. */
+  const handler = portal(origin, routes);
+
   function serveLocal(port: number) {
     const token = readFileSync(join(config.data, "local-token"), "utf8").trim();
     let server: Server<GatewaySocket> | undefined;
     const gateway: Handler = (request) => link.handle(request, server!) as Response;
     const app = localApp(token, { store, hub: api, groups, chatRefs, gateway });
-    server = Bun.serve<GatewaySocket>({ hostname: "127.0.0.1", port, fetch: async (request) => keepClose(request, await app(request)), websocket: link.websocket });
+    server = Bun.serve<GatewaySocket>({
+      hostname: "127.0.0.1",
+      port,
+      fetch: async (request) => keepClose(request, await app(request)),
+      websocket: link.websocket,
+    });
     return server;
   }
 
-  return { hub, link, agent, routes, serveLocal, shown, sockets };
+  return { hub, link, agent, routes, handler, serveLocal, shown, sockets };
 }

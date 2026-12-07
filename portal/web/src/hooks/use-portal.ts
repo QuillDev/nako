@@ -13,7 +13,7 @@ import { reloadSecrets } from "@/lib/secrets"
 import { clearMiniThreads } from "@/lib/mini-thread"
 import { cachedLive, caughtUp, isCurrentRequest, type OutboxItem, pruneOutbox, reconcileSession, removeQueued, upsertQueued } from "@/lib/portal-state"
 import { rememberGroups, rememberTitles } from "@/lib/session-refs"
-import { type Backends, ChatGroup, type Command, type CommandNote, type Frame, type GroupColor, type Live, type Me, type OpenSession, type SessionRow, type Status } from "@/lib/types"
+import { ChatGroup, type Command, type CommandNote, type Frame, type GroupColor, type Live, type Me, type OpenSession, type SessionRow, type Status } from "@/lib/types"
 
 /** Whether this page is on screen and focused, i.e. you'd see a reply land without an alert. */
 const looking = () => document.visibilityState === "visible" && document.hasFocus()
@@ -121,10 +121,6 @@ export function usePortal() {
   const generation = useRef({ request: 0, turn: 0 })
   const [connected, setConnected] = useState(true)
   const [agent, setAgent] = useState<import("@/lib/types").AgentBuild | null>(null)
-  // Which agent the portal talks to (Python, Bun) and which are connected.
-  const [backend, setBackend] = useState<Backends | null>(null)
-  const backendRef = useRef(backend)
-  backendRef.current = backend
   // Whether this page's socket to the portal is up; while it's down nothing live arrives.
   const [linked, setLinked] = useState(true)
   const [error, setError] = useState("")
@@ -151,24 +147,6 @@ export function usePortal() {
   const inflightRef = useRef(new Map<string, Promise<OpenSession>>())
   const sessionsSeqRef = useRef({ next: 0, applied: 0 })
   const liveStatusRef = useRef(new Map<string, { seq: number; status: Status | null; finished: boolean }>())
-
-  const applyBackend = useCallback((next: Backends) => {
-    const moved = backendRef.current !== null && backendRef.current.active !== next.active
-    backendRef.current = next
-    setBackend(next)
-    if (!moved) return
-    // Another agent's chats, models and tools: the server follows with sessions.changed.
-    if (currentRef.current) navigate("#/")
-    cacheRef.current = new Map()
-    inflightRef.current = new Map()
-    sessionsSeqRef.current.applied = ++sessionsSeqRef.current.next
-    liveStatusRef.current.clear()
-    clearMiniThreads()
-    void reloadMcp()
-    void reloadProviders()
-    void reloadSecrets()
-    api<Command[]>("/api/commands").then(setCommands, () => {})
-  }, [])
 
   // Hover, focus and click share the same request for a particular saved tail.
   const read = useCallback((session: string, since?: number) => {
@@ -347,9 +325,6 @@ export function usePortal() {
           void reloadMcp()
           void reloadVoice()
           return
-        case "backend.changed":
-          applyBackend({ active: frame.active, backends: frame.backends })
-          return
         case "session.moved": {
           // Same chat, new thread: keep what's on screen, listen to the new thread, and swap the address quietly.
           const open = currentRef.current
@@ -458,7 +433,7 @@ export function usePortal() {
           break
       }
     },
-    [applyBackend, loadSessions, refresh, setLive, updateOutbox],
+    [loadSessions, refresh, setLive, updateOutbox],
   )
 
   const onFrameRef = useRef(onFrame)
@@ -506,7 +481,6 @@ export function usePortal() {
     try { if (who.signed_in) sessionStorage.setItem("portal-seen-session", "1"); else sessionStorage.removeItem("portal-seen-session") } catch { /* Storage can be unavailable. */ }
     setMe(who)
     if (!who.signed_in) return
-    if (who.backend) setBackend(who.backend)
     connect()
     await loadSessions()
     api<Command[]>("/api/commands").then(setCommands, () => {})
@@ -832,7 +806,7 @@ export function usePortal() {
     }
   }, [current, live])
 
-  return { me, setName, boot, refresh, sessions, sessionsState, route, current, live, outbox, connected, agent, backend, linked, error, setError, send, resend, stop, answer, rename, pin, archive, unarchive, archiveGroup, setGroup, createGroup, updateGroup, deleteGroup, loadOlder, prefetch, commands, command, notes }
+  return { me, setName, boot, refresh, sessions, sessionsState, route, current, live, outbox, connected, agent, linked, error, setError, send, resend, stop, answer, rename, pin, archive, unarchive, archiveGroup, setGroup, createGroup, updateGroup, deleteGroup, loadOlder, prefetch, commands, command, notes }
 }
 
 export type Portal = ReturnType<typeof usePortal>

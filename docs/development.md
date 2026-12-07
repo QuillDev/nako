@@ -6,7 +6,7 @@ Generated from [nakokit](https://github.com/QuillDev/nakokit/tree/06a3417) with 
 
 ## Development
 
-From the repository root on Linux or macOS, install Bun 1.4.2 and Node 26/npm. Run `bun run setup`, then `bun run check`. The root check runs agent checks, runs the portal server checks, and checks the built Portal bundle against the committed assets. Set `NAKO_TEST_POSTGRES_URL` to a disposable test database to include Postgres integration tests. CI runs no tests; whoever changes the code runs the checks that cover it before merging.
+From the repository root on Linux or macOS, install Bun 1.4.2 and Node 26/npm. Run `bun run setup`, then `bun run check`. The root check runs agent checks, runs the portal server checks, and builds the Portal web bundle. Set `NAKO_TEST_POSTGRES_URL` to a disposable test database to include Postgres integration tests. CI runs no tests; whoever changes the code runs the checks that cover it before merging.
 
 ## Branches
 
@@ -32,19 +32,3 @@ On Linux with a configured Portal, the first update from 0.3.12 uses the old lau
 
 
 The first update from a release that still runs gateway workers restarts the agent once, since that release can't hand over in place. Its running turns pause and continue after the restart. Later updates hand over in place. The Portal server has its own service lifecycle.
-
-## Migration boundaries
-
-The original release repositories still own their published installers, signing keys and update feeds. Do not run their release scripts from this checkout until those scripts have been adapted to the new layout and rehearsed. No release or production migration is part of the source import.
-
-Before switching installs: prove passkey and session continuity, send/stream/reconnect without duplicates, offline transcript reads and isolation for every profile. Rehearse on copies of both stores, including **all** archived agent sessions, Portal credentials, logins, groups, subscriptions and files. Check native updates on existing installs and rehearse rollback before retiring any old service.
-
-### Rehearsing existing-passkey sign-in
-
-`bun portal/server/main.ts <sandbox-server.json> <free-port>` starts the Bun login service on loopback, against an already initialized **sandbox** Portal database. Behind a sandbox proxy, send only `POST /api/login/options` and `POST /api/login/finish` to this process, keeping the same external origin. Everything else (registration, app handoff, logout, chat and sockets) still goes to the existing Portal server. No deployment changes are automatic. To switch back, route both login endpoints back together; a pending sign-in needs to be retried, but issued cookies remain valid.
-
-### Native text chat (sandbox only)
-
-`bun portal/server/chat-main.ts <sandbox-server.json> <free-port> <new-link-directory>` serves existing-passkey login and authenticated text chat together. Start the sandbox Bun agent with `--portal-dir <new-link-directory>`; the agent link is a separate private listener, not a public proxy target. No Python process participates in this path. Use a disposable initialized Portal DB, and don't repoint a live agent.
-
-This is not a replacement for the full public Portal yet. It supports listing, opening, creating and sending text chats, live reply edits, and reconnecting mid-turn. Files, interactive requests, notifications, full sidebar state, settings, offline reads and native update delivery are not served here. The normal start and release commands still use the existing server.

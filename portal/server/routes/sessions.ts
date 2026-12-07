@@ -1,12 +1,13 @@
 /** Public chat routes: session list, paged transcripts, chat edits, and transcript-shown files. */
 import { statSync } from "node:fs";
+import type { PortalStateStore } from "../../../agent/src/db/portal-state.ts";
 import { LinkConnectionError } from "../../../shared/portal-peer.ts";
 import { ChatRefs } from "../chat-refs.ts";
 import { BadRequestError } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
-import { SqliteError } from "../overview/db.ts";
 import { STATUS_IDLE, STATUS_NEEDS_YOU, STATUS_WORKING, type GroupInspector, type Thread } from "../overview/overview.ts";
 import { httpError, json, jsonObject as object, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
+import type { StateDbPool } from "../state-db.ts";
 import type { Store } from "../store/store.ts";
 import { shownFiles } from "../../../shared/media.ts";
 import { SESSION_ID } from "../../../shared/transcript.ts";
@@ -19,7 +20,7 @@ export type SessionsHub = Pick<Hub, "connected" | "inboxes" | "requests" | "stat
   openPage(session: string, before: number | null, since: number | null): Promise<Record<string, unknown>>;
 };
 export type Inspector = Pick<GroupInspector, "available" | "inspectChats" | "sessionPullLinks">;
-export type SessionsOptions = { inspector?: Inspector | null; chatRefs?: ChatRefs | null; clock?: () => number };
+export type SessionsOptions = { stateDb: StateDbPool; inspector?: Inspector | null; chatRefs?: ChatRefs | null; clock?: () => number };
 
 export const SHOWN_FILES_TTL = 30;
 
@@ -71,7 +72,7 @@ export class ShownFiles {
   }
 }
 
-export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, shown: ShownFiles, { inspector = null, chatRefs = null }: SessionsOptions = {}): Record<string, Handler> {
+export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, shown: ShownFiles, { stateDb, inspector = null, chatRefs = null }: SessionsOptions): Record<string, Handler> {
   const refs = chatRefs ?? new ChatRefs({
     call: (m, ...a) => (hub.backend ? hub.backend(m, ...a) : Promise.resolve(null)),
     isConnected: () => Boolean(hub.backend && hub.connected),
@@ -93,13 +94,12 @@ export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, s
     return STATUS_IDLE;
   }
 
-  function inspect(chats: Set<string>) {
+  async function inspect(chats: Set<string>, portalState: PortalStateStore) {
     if (!chats.size || inspector === null || !inspector.available) return new Map<string, Thread>();
     try {
-      return inspector.inspectChats([...chats], { statusOnly: true, hub_status: new Map(hub.status), request_sessions: [...requestSessions()], thread_meta: store.threadMetaMap() });
-    } catch (error) {
-      if (error instanceof SqliteError) return new Map<string, Thread>();
-      throw error;
+      return await inspector.inspectChats([...chats], { statusOnly: true, hub_status: new Map(hub.status), request_sessions: [...requestSessions()], thread_meta: await portalState.threadMetaMap() });
+    } catch {
+      return new Map<string, Thread>();
     }
   }
 
@@ -108,12 +108,13 @@ export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, s
       signedIn(request);
       const live = online();
       if (new URL(request.url).searchParams.get("archived") === "only") return json(await live.archived());
+      const portalState = await stateDb.portalState();
       const rows = await live.sessions();
       const known = refs.observe(rows);
-      const member = await refs.resolveChatGroups(store.chatGroups(), known);
+      const member = await refs.resolveChatGroups(await portalState.chatGroups(), known);
       const grouped = new Set(rows.map((row) => row.chat).filter((chat): chat is string => typeof chat === "string" && member.has(chat)));
-      const inspected = grouped.size ? inspect(grouped) : new Map<string, Thread>();
-      const threadMeta = grouped.size ? store.threadMetaMap() : new Map();
+      const inspected = grouped.size ? await inspect(grouped, portalState) : new Map<string, Thread>();
+      const threadMeta = grouped.size ? await portalState.threadMetaMap() : new Map();
       for (const row of rows) {
         const chat = row.chat as string;
         delete row.chat;
@@ -139,11 +140,12 @@ export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, s
         const listed = (await hub.sessions()).find((row) => row.id === liveSession);
         if (listed && listed.notifications) store.setMeta(`seen:${liveSession}`, listed.message_count);
       }
-      const prs = (await refs.prsForSession(store, liveSession)).map(({ repo, number, url }) => ({ key: `${repo}#${number}`, url }));
+      const portalState = await stateDb.portalState();
+      const prs = (await refs.prsForSession(portalState, liveSession)).map(({ repo, number, url }) => ({ key: `${repo}#${number}`, url }));
       try {
-        if (inspector) prs.push(...inspector.sessionPullLinks(liveSession));
-      } catch (error) {
-        if (!(error instanceof SqliteError)) throw error;
+        if (inspector) prs.push(...await inspector.sessionPullLinks(liveSession));
+      } catch {
+        // Ignore inspector fallback errors so the thread still opens.
       }
       return json(prs.length ? { ...opened, prs: [...new Map(prs.map((pr) => [pr.key, pr])).values()] } : opened);
     },

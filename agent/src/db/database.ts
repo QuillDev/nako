@@ -67,7 +67,7 @@ class BunSqliteDriver implements Driver {
   constructor(path: string, readonly = false) {
     if (readonly) {
       this.#db = new BunSqlite(path, { readonly: true });
-      this.#db.run("PRAGMA busy_timeout = 5000");
+      this.#db.run("PRAGMA busy_timeout = 10000");
       this.#connection = new BunSqliteConnection(this.#db);
       return;
     }
@@ -80,7 +80,7 @@ class BunSqliteDriver implements Driver {
     }
     this.#db.run("PRAGMA journal_mode = WAL");
     this.#db.run("PRAGMA synchronous = NORMAL");
-    this.#db.run("PRAGMA busy_timeout = 5000");
+    this.#db.run("PRAGMA busy_timeout = 10000");
     this.#db.run("PRAGMA foreign_keys = ON");
     this.#connection = new BunSqliteConnection(this.#db);
   }
@@ -138,8 +138,46 @@ const PORTAL_CACHE_SCHEMA = [
   `CREATE INDEX IF NOT EXISTS idx_portal_cache_expiry ON portal_cache_usage(recorded_at)`,
 ];
 
+// Agent-owned chat groups, thread metadata, and PR links shared with Portal (SQLite + Postgres).
+const PORTAL_STATE_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS chat_groups (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    color TEXT NOT NULL,
+    goal TEXT NOT NULL DEFAULT '',
+    lead_session TEXT,
+    created_at DOUBLE PRECISION NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS chat_group_members (
+    chat TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS chat_thread_meta (
+    chat TEXT PRIMARY KEY,
+    task_state TEXT,
+    summary TEXT NOT NULL DEFAULT '',
+    links_json TEXT NOT NULL DEFAULT '[]',
+    updated_at DOUBLE PRECISION NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS session_prs (
+    session TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    url TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    branch TEXT NOT NULL DEFAULT '',
+    base TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'open',
+    linked_at DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (session, repo, number)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_chat_group_members_group ON chat_group_members(group_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_session_prs_pr ON session_prs(repo, number)`,
+];
+
 const SQLITE_SCHEMA_STATEMENTS = [
   ...PORTAL_CACHE_SCHEMA,
+  ...PORTAL_STATE_SCHEMA,
   `CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     source TEXT NOT NULL,
@@ -312,6 +350,7 @@ const SQLITE_SCHEMA_STATEMENTS = [
 
 const POSTGRES_SCHEMA_STATEMENTS = [
   ...PORTAL_CACHE_SCHEMA,
+  ...PORTAL_STATE_SCHEMA,
   `CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     source TEXT NOT NULL,

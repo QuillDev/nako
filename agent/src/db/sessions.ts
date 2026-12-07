@@ -887,4 +887,42 @@ export class SessionStore {
       .onConflict((oc) => oc.column("key").doUpdateSet({ value }))
       .execute();
   }
+
+  /** Full-text search over portal chats, collapsing handed-off lineage hits onto each chat's live session. */
+  async searchPortalSessions(
+    query: string,
+    profileName?: string,
+    limit = 20,
+  ): Promise<Array<{ id: string; title: string; snippet: string; archived: boolean; at: number }>> {
+    const trimmed = String(query ?? "").trim();
+    if (Array.from(trimmed).length < 2) return [];
+    const hits = await this.searchMessages(trimmed, { limit: 100 });
+    const portal = hits.filter((h) => h.source === "portal");
+    const ids = [...new Set(portal.map((h) => h.sessionId))];
+    if (ids.length === 0) return [];
+    const resolved = await this.liveSessionsOf(ids, {
+      source: "portal",
+      ...(profileName ? { profileName } : {}),
+    });
+    if (resolved.size === 0) return [];
+    const liveIds = [...new Set(resolved.values())];
+    const liveRows = await this.#appDb.db
+      .selectFrom("sessions")
+      .select(["id", "title", "archived"])
+      .where("id", "in", liveIds)
+      .execute();
+    const liveById = new Map(liveRows.map((r) => [r.id, r]));
+    const seen = new Set<string>();
+    const out: Array<{ id: string; title: string; snippet: string; archived: boolean; at: number }> = [];
+    for (const hit of portal) {
+      const liveId = resolved.get(hit.sessionId);
+      if (!liveId || seen.has(liveId)) continue;
+      const live = liveById.get(liveId);
+      if (!live) continue;
+      seen.add(liveId);
+      out.push({ id: liveId, title: live.title || hit.title || "untitled", snippet: hit.snippet, archived: live.archived !== 0, at: hit.timestamp });
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
 }

@@ -9,10 +9,10 @@
  * cached across requests: list/overview routes pass the fresh `(id, chat)` rows they already read,
  * and only unlisted refs (such as an archived lead) ask the gateway in one batched call.
  */
+import type { Group, PortalStateStore, SessionPr } from "../../agent/src/db/portal-state.ts";
 import { LinkConnectionError } from "../../shared/portal-peer.ts";
 import type { BackendMethod } from "./hub/api.ts";
 import { BadRequestError } from "./errors.ts";
-import type { Group, SessionPr, Store } from "./store/store.ts";
 
 export type ChatRefMethod = Extract<BackendMethod, "chat_of" | "chats_of" | "session_of" | "sessions_of">;
 
@@ -250,23 +250,23 @@ export class ChatRefs {
   }
 
   /** Explicit PR links attached to a chat, accepting either a live or handed-off session id. */
-  async prsForSession(store: Store, session: string, known?: ReadonlyMap<string, string>): Promise<SessionPr[]> {
-    if (!store.hasSessionPrs()) return [];
+  async prsForSession(portalState: PortalStateStore, session: string, known?: ReadonlyMap<string, string>): Promise<SessionPr[]> {
+    if (!(await portalState.hasSessionPrs())) return [];
     const chat = await this.toChat(session);
     const keys = chat && chat !== session ? [chat, session] : [session];
-    const rows = store.sessionPrsForKeys(keys);
+    const rows = await portalState.sessionPrsForKeys(keys);
     if (rows.length === 0) return [];
     const live = chat ? ((await this.toSession(chat, known)) ?? session) : session;
     return rows.map((row) => (row.session === live ? row : { ...row, session: live }));
   }
 
   /** Idempotently rewrite legacy session-id rows in `chat_groups` and `session_prs` to stable `chat_id`s. */
-  async migrate(store: Store): Promise<{ groups: number; prs: number }> {
-    const refs = store.storedChatRefs();
+  async migrate(portalState: PortalStateStore): Promise<{ groups: number; prs: number }> {
+    const refs = await portalState.storedChatRefs();
     if (refs.length === 0) return { groups: 0, prs: 0 };
     const mapped = await this.toChats(refs);
     if (mapped.size === 0) return { groups: 0, prs: 0 };
-    return store.migrateChatRefs(mapped);
+    return portalState.migrateChatRefs(mapped);
   }
 }
 

@@ -13,6 +13,7 @@ import { portal, portalOrigin, requireLogin } from "./reply.ts";
 import { groupHandlers, groupRoutes } from "./routes/groups.ts";
 import { localApp } from "./routes/local.ts";
 import { ShownFiles, sessionsRoutes } from "./routes/sessions.ts";
+import { StateDbPool } from "./state-db.ts";
 import { Store } from "./store/store.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -46,15 +47,17 @@ async function harness() {
   hub.connected = true;
   const api = hub as unknown as HubApi;
   const chatRefs = chatRefsForHub(api);
-  const inspector = new GroupInspector(root);
+  const stateDb = StateDbPool.forDatabase(db, { clock });
+  const portalState = await stateDb.portalState();
+  const inspector = new GroupInspector(stateDb);
   const origin = portalOrigin("https://portal.example.test");
-  const groups = groupHandlers({ store, hub: api, inspector, chatRefs, readOnly: false, clock });
+  const groups = groupHandlers({ store, stateDb, hub: api, inspector, chatRefs, readOnly: false, clock });
   const shown = new ShownFiles(clock);
   const pubApp = portal(origin, {
-    ...sessionsRoutes(store, origin, hub, shown, { inspector, chatRefs }),
+    ...sessionsRoutes(store, origin, hub, shown, { stateDb, inspector, chatRefs }),
     ...groupRoutes(groups, (req) => requireLogin(store, req, "__Host-portal")),
   });
-  const locApp = localApp("tok", { store, hub: api, groups, chatRefs });
+  const locApp = localApp("tok", { store, stateDb, hub: api, groups, chatRefs });
 
   const pub = async (method: string, path: string, body?: unknown) => {
     const res = await pubApp(new Request(`http://127.0.0.1${path}`, {
@@ -81,11 +84,11 @@ async function harness() {
     return { status: res.status, data: await res.json() as unknown };
   };
 
-  return { root, statePath, runtime, store, chatRefs, pub, loc };
+  return { root, statePath, runtime, store, portalState, chatRefs, pub, loc };
 }
 
 test("group lead, overview, archive-idle and PR links stay intact after thread handoffs", async () => {
-  const { runtime, store, pub, loc } = await harness();
+  const { runtime, portalState, pub, loc } = await harness();
 
   const lead1 = await runtime.ensureChat("portal", "leadchat00000001", { title: "WMS Lead" });
   await runtime.store.appendMessage({ sessionId: lead1.id, role: "user", content: "tracking https://github.com/QuillDev/nako/pull/101" });
@@ -100,7 +103,7 @@ test("group lead, overview, archive-idle and PR links stay intact after thread h
   expect(created.data.lead_session).toBe(lead1.id);
   const groupId = created.data.id as string;
   // Persisted under the stable chat id, not the volatile session id.
-  expect(store.group(groupId).lead_session).toBe("leadchat00000001");
+  expect((await portalState.group(groupId)).lead_session).toBe("leadchat00000001");
 
   await pub("POST", `/api/sessions/${child.id}/group`, { group: groupId });
   const attached = await loc("POST", `/sessions/${lead1.id}/prs`, { pr: "QuillDev/nako#202", title: "Fix handoff" });
@@ -152,11 +155,11 @@ test("group lead, overview, archive-idle and PR links stay intact after thread h
 
   // Moving the live lead out of the group clears lead_session cleanly.
   await pub("POST", `/api/sessions/${lead3.id}/group`, { group: null });
-  expect(store.group(groupId).lead_session).toBeNull();
+  expect((await portalState.group(groupId)).lead_session).toBeNull();
 });
 
 test("migrating legacy session ids to chat ids is idempotent, merges duplicate PRs, and resolves archived leads", async () => {
-  const { runtime, store, chatRefs, pub } = await harness();
+  const { runtime, portalState, chatRefs, pub } = await harness();
 
   const lead1 = await runtime.ensureChat("portal", "activelead000001", { title: "Active Lead" });
   const lead2 = await runtime.store.handOff(lead1.id);
@@ -166,21 +169,21 @@ test("migrating legacy session ids to chat ids is idempotent, merges duplicate P
   await runtime.store.setArchived(arch2.id, true);
 
   // Seed legacy rows stored under session ids (including duplicate PR rows across a handoff).
-  const activeGroup = store.createGroup("Active Group", "blue", "", lead1.id);
-  store.setChatGroup("activelead000001", activeGroup.id);
-  const archivedGroup = store.createGroup("Archived Group", "green", "", arch1.id);
-  store.setChatGroup("archivedlead0001", archivedGroup.id);
+  const activeGroup = await portalState.createGroup("Active Group", "blue", "", lead1.id);
+  await portalState.setChatGroup("activelead000001", activeGroup.id);
+  const archivedGroup = await portalState.createGroup("Archived Group", "green", "", arch1.id);
+  await portalState.setChatGroup("archivedlead0001", archivedGroup.id);
 
-  store.attachSessionPr(lead1.id, { repo: "QuillDev/nako", number: 50, url: "https://github.com/QuillDev/nako/pull/50", title: "Old title", state: "open" });
-  store.attachSessionPr(lead2.id, { repo: "QuillDev/nako", number: 50, url: "https://github.com/QuillDev/nako/pull/50", title: "New title", state: "merged" });
-  store.attachSessionPr(lead1.id, { repo: "QuillDev/nako", number: 51, url: "https://github.com/QuillDev/nako/pull/51", title: "Earlier PR", state: "open" });
+  await portalState.attachSessionPr(lead1.id, { repo: "QuillDev/nako", number: 50, url: "https://github.com/QuillDev/nako/pull/50", title: "Old title", state: "open" });
+  await portalState.attachSessionPr(lead2.id, { repo: "QuillDev/nako", number: 50, url: "https://github.com/QuillDev/nako/pull/50", title: "New title", state: "merged" });
+  await portalState.attachSessionPr(lead1.id, { repo: "QuillDev/nako", number: 51, url: "https://github.com/QuillDev/nako/pull/51", title: "Earlier PR", state: "open" });
 
   // First migration converts both groups and all PR rows; repeating it is a no-op.
-  expect(await chatRefs.migrate(store)).toEqual({ groups: 2, prs: 3 });
-  expect(await chatRefs.migrate(store)).toEqual({ groups: 0, prs: 0 });
-  expect(store.group(activeGroup.id).lead_session).toBe("activelead000001");
-  expect(store.group(archivedGroup.id).lead_session).toBe("archivedlead0001");
-  expect(store.sessionPrs("activelead000001").map((p) => ({ number: p.number, state: p.state, title: p.title }))).toEqual([
+  expect(await chatRefs.migrate(portalState)).toEqual({ groups: 2, prs: 3 });
+  expect(await chatRefs.migrate(portalState)).toEqual({ groups: 0, prs: 0 });
+  expect((await portalState.group(activeGroup.id)).lead_session).toBe("activelead000001");
+  expect((await portalState.group(archivedGroup.id)).lead_session).toBe("archivedlead0001");
+  expect((await portalState.sessionPrs("activelead000001")).map((p) => ({ number: p.number, state: p.state, title: p.title }))).toEqual([
     { number: 51, state: "open", title: "Earlier PR" },
     { number: 50, state: "merged", title: "New title" },
   ]);

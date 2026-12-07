@@ -1,33 +1,16 @@
 /** Shared error types and small runtime guards for the portal server. */
+import { BadRequestError, isRecord, squash, trimLines, type JsonObject } from "../../shared/errors.ts";
 
-/** Invalid user or request input; mapped to HTTP 400 `{ error }`. */
-export class BadRequestError extends Error {
-  override name = "BadRequestError";
-}
+export { BadRequestError, isRecord, squash, trimLines, type JsonObject };
 
 /** An agent RPC exceeded its timeout; mapped to HTTP 504. */
 export class GatewayTimeoutError extends Error {
   override name = "GatewayTimeoutError";
 }
 
-export type JsonObject = Record<string, unknown>;
-
-export function isRecord(value: unknown): value is JsonObject {
-  return typeof value === "object" && value !== null && !Array.isArray(value) && !(value instanceof Uint8Array);
-}
-
 export function asRecord(value: unknown, message = "body is not an object"): JsonObject {
   if (!isRecord(value)) throw new BadRequestError(message);
   return value;
-}
-
-export function squash(text: string): string {
-  return text.trim().replace(/\s+/g, " ");
-}
-
-export function trimLines(text: string): string[] {
-  if (!text) return [];
-  return text.replace(/\r\n?/g, "\n").replace(/\n$/, "").split("\n");
 }
 
 const B64_STD = /^[A-Za-z0-9+/]*={0,2}$/;

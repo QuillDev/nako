@@ -17,7 +17,7 @@ import type { AgentRuntimeFacade, CommandInfo, NakoRuntime, SlackJudgeInput, Sla
 import { SkillsStore } from "../skills/store.ts";
 import { isPostgresUrl } from "../db/database.ts";
 import type { CronJob } from "../tools/cron.ts";
-import { makePortalCaller, type PortalApiCall } from "../tools/groups.ts";
+import type { PortalApiCall } from "../tools/groups.ts";
 import { type BuiltinToolDeps, type BuiltinTools, createBuiltinTools, ToolRegistry } from "../tools/index.ts";
 import type { SendMessageFn, SlackActions } from "../tools/messaging.ts";
 import { COMPACTION_THRESHOLD, compactIfNeeded, estimateTokens, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
@@ -521,8 +521,10 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   async #presets(profile: string) {
-    const call = this.#options.portalApiCall ?? makePortalCaller(this.#options.portalDir ?? join(this.#runtime.profileHome("default"), "nako-portal"));
-    return PresetsSchema.parse(await call("GET", `/profiles/${encodeURIComponent(profile)}/presets`));
+    if (this.#options.portalApiCall) {
+      return PresetsSchema.parse(await this.#options.portalApiCall("GET", `/profiles/${encodeURIComponent(profile)}/presets`));
+    }
+    return PresetsSchema.parse((await this.#runtime.portalState.modelPicks(profile)).presets);
   }
 
   async #presetSelection(profile: string, body: unknown) {

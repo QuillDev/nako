@@ -4,6 +4,7 @@ import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { BadRequestError, isRecord, squash } from "../errors.ts";
 import { httpError, json, jsonObject as object, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
+import type { StateDbPool } from "../state-db.ts";
 import type { Store } from "../store/store.ts";
 import { b64url } from "../webauthn.ts";
 
@@ -65,11 +66,12 @@ function vapidPublicKey(data: string) {
   return b64url(Buffer.concat([Buffer.from([4]), Buffer.from(jwk.x!, "base64url"), Buffer.from(jwk.y!, "base64url")]));
 }
 
-export type AccountConfig = { data: string; androidCert?: string; androidReleaseDir?: string; desktopReleaseDir?: string };
+export type AccountConfig = { data: string; stateDb: StateDbPool; androidCert?: string; androidReleaseDir?: string; desktopReleaseDir?: string };
 
-export function accountRoutes(store: Store, origin: Origin, { data, androidCert, androidReleaseDir, desktopReleaseDir }: AccountConfig): Record<string, Handler> {
+export function accountRoutes(store: Store, origin: Origin, { data, stateDb, androidCert, androidReleaseDir, desktopReleaseDir }: AccountConfig): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const signedIn = (request: Request) => requireLogin(store, request, cookie);
+  const activeProfile = () => String(store.meta("profile", "default") || "default");
   let vapid: string | undefined;
 
   return {
@@ -86,21 +88,21 @@ export function accountRoutes(store: Store, origin: Origin, { data, androidCert,
       store.setMeta("name", name);
       return json({ name });
     },
-    "GET /api/model-picks": (request) => {
+    "GET /api/model-picks": async (request) => {
       signedIn(request);
-      return json(store.modelPicks());
+      return json(await (await stateDb.portalState()).modelPicks(activeProfile()));
     },
     "POST /api/model-picks/presets": async (request) => {
       signedIn(request);
-      return json(store.putModelPreset(await readJson(request)));
+      return json(await (await stateDb.portalState()).putModelPreset(await readJson(request), activeProfile()));
     },
-    "POST /api/model-picks/presets/{id}/remove": (request, params) => {
+    "POST /api/model-picks/presets/{id}/remove": async (request, params) => {
       signedIn(request);
-      return json(store.removeModelPreset(params.id));
+      return json(await (await stateDb.portalState()).removeModelPreset(params.id, activeProfile()));
     },
     "POST /api/model-picks/favorites": async (request) => {
       signedIn(request);
-      return json(store.toggleModelFavorite(await readJson(request)));
+      return json(await (await stateDb.portalState()).toggleModelFavorite(await readJson(request), activeProfile()));
     },
     "GET /api/inbox": (request) => {
       signedIn(request);

@@ -53,6 +53,7 @@ export type ChangedFrame =
   | { kind: "hub.disconnected" }
   | { kind: "status.synced" }
   | { kind: "agent.build"; hermes: Json }
+  | { kind: "location.request" }
   | ({ kind: "stack" } & JsonObject);
 
 export type Frame = StatusFrame | StickerFrame | AlertFrame | EventFrame | RequestFrame | RequestClosedFrame | ChangedFrame;

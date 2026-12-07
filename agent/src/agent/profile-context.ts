@@ -120,6 +120,7 @@ export const TOOLSET_BY_TOOL: Record<string, string> = {
   group_delete: "groups",
   group_add: "groups",
   group_remove: "groups",
+  user_location: "location",
 };
 
 export function filterToolsForToolsets(

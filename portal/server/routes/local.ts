@@ -3,6 +3,7 @@ import { LinkConnectionError, ValueError } from "../../../shared/portal-peer.ts"
 import { ChatRefs, chatRefsForHub } from "../chat-refs.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
+import type { LocationTracker } from "../location.ts";
 import { parsePrRef } from "../pr-ref.ts";
 import { HttpError, compile, find, json, jsonObject as object, readJson, serverError, unquotePath, unrouted, type Handler } from "../reply.ts";
 import type { StateDbPool } from "../state-db.ts";
@@ -11,7 +12,7 @@ import { connected, sessionParam, type GroupHandlers } from "./groups.ts";
 
 const TOOL_RESULT_CHARS = 600;
 
-export type LocalDeps = { store: Store; stateDb: StateDbPool; hub: Hub; groups: GroupHandlers; chatRefs?: ChatRefs; gateway?: Handler };
+export type LocalDeps = { store: Store; stateDb: StateDbPool; hub: Hub; groups: GroupHandlers; chatRefs?: ChatRefs; gateway?: Handler; location?: LocationTracker };
 
 async function brief(request: Request) {
   const body = object(await readJson(request));
@@ -32,7 +33,7 @@ function cut(value: unknown, n: number) {
   return "";
 }
 
-function sessionRoutes({ store, stateDb, hub, groups, chatRefs }: LocalDeps): Record<string, Handler> {
+function sessionRoutes({ store, stateDb, hub, groups, chatRefs, location }: LocalDeps): Record<string, Handler> {
   const refs = chatRefs ?? chatRefsForHub(hub);
   const activeProfile = () => String(store.meta("profile", "default") || "default");
   return {
@@ -137,6 +138,14 @@ function sessionRoutes({ store, stateDb, hub, groups, chatRefs }: LocalDeps): Re
     "POST /groups/{group}/archive-idle": groups.groupArchiveIdle,
     "POST /groups/{group}": groups.updateGroup,
     "POST /groups/{group}/remove": groups.deleteGroup,
+    "GET /location": async (request) => {
+      if (!location) return json({ location: null, age_seconds: null, refreshed: false });
+      const query = new URL(request.url).searchParams;
+      const wantRefresh = query.get("refresh") !== "0" && query.get("refresh") !== "false";
+      if (!wantRefresh) return json({ ...location.read(), refreshed: false });
+      const timeoutMs = query.has("timeout_ms") ? bounded(query.get("timeout_ms"), 4000, 100, 10000) : undefined;
+      return json(await location.refresh(timeoutMs));
+    },
   };
 }
 

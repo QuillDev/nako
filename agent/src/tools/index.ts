@@ -16,6 +16,7 @@ import { createContextTools } from "./context.ts";
 import { CodeWorkerPool, createExecuteCodeTools } from "./execute_code.ts";
 import { createFileTools } from "./files.ts";
 import { createGroupTools, type PortalApiCall } from "./groups.ts";
+import { createLocationTools } from "./location.ts";
 import { createImageGenTools } from "./image_gen.ts";
 import { createMessageLogTools } from "./message-log.ts";
 import { createMcpSignInTools, type McpSignInHost } from "./mcp-signin.ts";
@@ -55,6 +56,7 @@ const DEFERRED = new Set([
   "group_delete",
   "group_add",
   "group_remove",
+  "user_location",
 ]);
 
 export type BuiltinToolDeps = {
@@ -99,7 +101,7 @@ function optionalTools(deps: BuiltinToolDeps): RegisteredTool[] {
   if (deps.mcpSignIn) out.push(...createMcpSignInTools(deps.mcpSignIn));
   if (deps.portalDir || deps.portalApiCall) {
     const portalDeps = { portalDir: deps.portalDir ?? "", call: deps.portalApiCall, sessions: deps.sessions };
-    out.push(...createGroupTools(portalDeps));
+    out.push(...createGroupTools(portalDeps), ...createLocationTools(portalDeps));
   }
   return out;
 }

@@ -23,5 +23,11 @@ fun parseAlert(frame: String): Alert? {
     return Alert(title.take(120), body.take(400), obj["session"]?.jsonPrimitive?.contentOrNull)
 }
 
+/** True when the portal asks the phone for an immediate location fix over the live socket. */
+fun isLocationRequest(frame: String): Boolean {
+    val obj = runCatching { json.parseToJsonElement(frame) as? JsonObject }.getOrNull() ?: return false
+    return obj["kind"]?.jsonPrimitive?.contentOrNull == "location.request"
+}
+
 /** Seconds to wait before reconnect attempt [attempt] (0-based): 2, 4, 8 … capped at 5 minutes. */
 fun backoffSeconds(attempt: Int): Long = minOf(300L, 2L shl minOf(attempt, 8))

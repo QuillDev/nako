@@ -150,7 +150,7 @@ export class ProvidersService {
   }
 
   async useReset(profile: string, provider: string, account: string, force: boolean, grant: string) {
-    const key = JSON.stringify([profile, provider, account]);
+    const key = JSON.stringify([provider, account]);
     if (this.#pendingResets.has(key)) throw new Error("A reset request is already in progress for this account");
     this.#pendingResets.add(key);
     try {
@@ -189,7 +189,7 @@ export class ProvidersService {
           env_var: meta?.envVar ?? "",
           env_vars: meta?.envVars ?? [],
           signup_url: meta?.signupUrl ?? "",
-        }, accountSettings(ctx.profileHome, s.id));
+        }, accountSettings(this.#runtime.rootHome, s.id));
       }),
       { ...ELEVENLABS, connected: voice, source: voice ? ELEVENLABS.env_var : "" },
     ];
@@ -209,8 +209,8 @@ export class ProvidersService {
       throw new Error(`Provider "${slug}" does not take an API key`);
     }
     if (!value.trim()) throw new Error("API key cannot be empty");
-    updateDotEnv(join(this.#runtime.profileHome(profile), ".env"), meta.envVar, value.trim());
-    await this.#access.reloadProfile(profile);
+    updateDotEnv(join(this.#runtime.rootHome, ".env"), meta.envVar, value.trim());
+    this.#access.reloadAuth();
     this.#runtime.emit("providers_changed");
   }
 
@@ -226,9 +226,9 @@ export class ProvidersService {
     if (!meta || meta.envVars.length === 0) {
       throw new Error(`Provider "${slug}" does not store an API key`);
     }
-    const envPath = join(this.#runtime.profileHome(profile), ".env");
+    const envPath = join(this.#runtime.rootHome, ".env");
     for (const envVar of meta.envVars) updateDotEnv(envPath, envVar, null);
-    await this.#access.reloadProfile(profile);
+    this.#access.reloadAuth();
     this.#runtime.emit("providers_changed");
   }
 }

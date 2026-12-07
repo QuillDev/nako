@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { createAgentFacade } from "../src/agent/facade.ts";
-import { ensureProfileDirs } from "../src/config/index.ts";
+import { ensureProfileDirs, getProfileHome } from "../src/config/index.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { NakoRuntime } from "../src/runtime.ts";
 import { PortalLink } from "../src/transports/portal-link.ts";
@@ -420,4 +420,77 @@ for await (const line of createInterface({ input: process.stdin })) {
   closed = true;
   await runtime.close();
   expect(() => process.kill(warmPid, 0)).toThrow();
+});
+
+test("shares model auth across profiles while keeping prompts, settings, and vault secrets per profile", async () => {
+  const prevAnthropicKey = process.env.ANTHROPIC_API_KEY;
+  delete process.env.ANTHROPIC_API_KEY;
+  cleanups.push(() => {
+    if (prevAnthropicKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = prevAnthropicKey;
+  });
+  const root = makeTempDir("nako-shared-auth-");
+  const workHome = getProfileHome("work", root);
+  ensureProfileDirs(root);
+  ensureProfileDirs(workHome);
+  writeFileSync(join(root, "SOUL.md"), "You are Default Nako.\n", { mode: 0o600 });
+  writeFileSync(join(workHome, "SOUL.md"), "You are Work Nako.\n", { mode: 0o600 });
+  // A stale key in a profile's own .env must not override or linger after the shared key is removed.
+  writeFileSync(join(workHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-stale-work\n", { mode: 0o600 });
+
+  const claudeDir = join(root, "claude-logins", "shared-acct");
+  mkdirSync(claudeDir, { recursive: true });
+  writeFileSync(join(claudeDir, ".claude.json"), JSON.stringify({ oauthAccount: { emailAddress: "shared@example.test", accountUuid: "u-shared" } }));
+  writeFileSync(join(claudeDir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "tok-shared", refreshToken: "ref-shared" } }));
+
+  const seenRequests: Array<{ key: string | null; system: string }> = [];
+  const mockFetch = async (_url: string, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { system?: Array<{ text?: string }> };
+    seenRequests.push({
+      key: new Headers(init?.headers).get("x-api-key"),
+      system: (body.system ?? []).map((s) => s.text ?? "").join("\n"),
+    });
+    return sse([
+      { event: "message_start", data: { type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 1 } } } },
+      { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } },
+      { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } } },
+      { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+      { event: "message_delta", data: { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } } },
+      { event: "message_stop", data: { type: "message_stop" } },
+    ]);
+  };
+
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), profile: "default" });
+  await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
+  await runtime.config.set("work", { model: { provider: "anthropic", default: "claude-haiku-5-5" } });
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: null });
+  cleanups.push(() => runtime.close());
+
+  const bySlug = async (profile: string, slug: string) =>
+    ((await runtime.facade.providers(profile)) as Array<Record<string, unknown>>).find((p) => p.slug === slug);
+
+  // Shared Claude account is visible from both profiles; stale profile-local Anthropic key is ignored.
+  expect(await bySlug("work", "claude-subscription")).toMatchObject({ connected: true, accounts: [{ email: "shared@example.test" }] });
+  expect(await bySlug("work", "anthropic")).toMatchObject({ connected: false });
+
+  // Saving an API key from "work" makes it available to both "default" and "work", while each keeps its own SOUL.md.
+  await runtime.facade.setProviderKey!("work", "anthropic", "sk-ant-shared-key");
+  expect(await bySlug("default", "anthropic")).toMatchObject({ connected: true });
+  expect(await bySlug("work", "anthropic")).toMatchObject({ connected: true });
+
+  await runtime.handleInbound({ platform: "portal", chatId: "c-def", text: "hi", profile: "default" });
+  await runtime.handleInbound({ platform: "portal", chatId: "c-work", text: "hi", profile: "work" });
+  expect(seenRequests.map((r) => r.key)).toEqual(["sk-ant-shared-key", "sk-ant-shared-key"]);
+  expect(seenRequests[0]!.system).toContain("You are Default Nako.");
+  expect(seenRequests[1]!.system).toContain("You are Work Nako.");
+
+  // ElevenLabs stays in each profile's vault.
+  await runtime.facade.setProviderKey!("work", "elevenlabs", "el-work-only");
+  expect(await bySlug("work", "elevenlabs")).toMatchObject({ connected: true });
+  expect(await bySlug("default", "elevenlabs")).toMatchObject({ connected: false });
+
+  // Removing the shared model key from "default" disconnects "work" too.
+  await runtime.facade.removeProviderKey!("default", "anthropic");
+  expect(await bySlug("default", "anthropic")).toMatchObject({ connected: false });
+  expect(await bySlug("work", "anthropic")).toMatchObject({ connected: false });
 });

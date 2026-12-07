@@ -718,20 +718,20 @@ export class PortalLink {
         }),
       start_provider_signin: (slug: string) => refusing(async () => {
         if (slug !== "openai-codex") throw new ValueError("Open the provider's account panel to sign in");
-        const prompt = await signIns().start(rt.profileHome(rt.profile), slug);
+        const prompt = await signIns().start(rt.rootHome, slug);
         if (prompt.mode !== "code") throw new ValueError("This provider requires an account sign-in");
         return { session_id: prompt.attempt, verification_url: prompt.verification_url, user_code: prompt.user_code,
           poll_interval: prompt.poll_interval, expires_in: 900 };
       }),
       provider_signin: (slug: string, attempt: string) => refusing(() => {
-        const state = signIns().poll(rt.profileHome(rt.profile), slug, attempt);
+        const state = signIns().poll(rt.rootHome, slug, attempt);
         return { status: state.status === "done" ? "approved" : state.status, error: state.status === "error" ? state.error : null };
       }),
-      start_account_signin: (slug: string) => refusing(() => signIns().start(rt.profileHome(rt.profile), slug)),
+      start_account_signin: (slug: string) => refusing(() => signIns().start(rt.rootHome, slug)),
       finish_account_signin: (slug: string, attempt: string, code: string) =>
-        refusing(() => signIns().finish(rt.profileHome(rt.profile), slug, attempt, String(code ?? ""))),
-      account_signin: (slug: string, attempt: string) => refusing(() => signIns().poll(rt.profileHome(rt.profile), slug, attempt)),
-      cancel_account_signin: (slug: string, attempt: string) => refusing(() => signIns().cancel(rt.profileHome(rt.profile), slug, attempt)),
+        refusing(() => signIns().finish(rt.rootHome, slug, attempt, String(code ?? ""))),
+      account_signin: (slug: string, attempt: string) => refusing(() => signIns().poll(rt.rootHome, slug, attempt)),
+      cancel_account_signin: (slug: string, attempt: string) => refusing(() => signIns().cancel(rt.rootHome, slug, attempt)),
       remove_account: unsupported("Removing accounts"),
       mcp_servers: () => rt.facade.mcpServers(rt.profile),
       mcp_catalog: () => [],

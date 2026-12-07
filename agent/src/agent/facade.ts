@@ -7,6 +7,7 @@ import { McpManager } from "../mcp/manager.ts";
 import type { McpSignInSnapshot } from "../mcp/signin.ts";
 import { AuthLoader } from "../providers/auth.ts";
 import { MACHINE_SOURCES } from "../providers/claude-cache-warmer.ts";
+import type { ClaudePool } from "../providers/claude-pool.ts";
 import { ClaudeResets } from "../providers/claude-resets.ts";
 import { contextWindowFor, ProviderRegistry, streamWithFallback } from "../providers/registry.ts";
 import { ProviderSignIns } from "../providers/signin.ts";
@@ -69,35 +70,56 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   readonly #options: AgentFacadeOptions;
   readonly #contexts = new Map<string, ProfileContext>();
   readonly #activeAsks = new Map<string, TurnCallbacks["ask"]>();
+  #auth: AuthLoader | null = null;
+  #claudePool: ClaudePool | null = null;
+  readonly #claudeResets: ClaudeResets;
   readonly #providers: ProvidersService;
   readonly #models: ModelService;
   readonly #mcp: McpService;
 
-  readonly signIns = new ProviderSignIns((home) => {
-    for (const ctx of this.#contexts.values()) {
-      if (ctx.profileHome === home) {
-        ctx.modelsCache = null;
-        ctx.registry.claude.pool.invalidate();
-      }
-    }
+  readonly signIns = new ProviderSignIns(() => {
+    this.#reloadAuth();
     this.#runtime.emit("providers_changed");
   });
 
   constructor(runtime: NakoRuntime, options: AgentFacadeOptions = {}) {
     this.#runtime = runtime;
     this.#options = options;
+    this.#claudeResets = new ClaudeResets(options.fetch ?? fetch);
     const access = {
       getContext: (profile: string) => this.#getContext(profile),
       reloadProfile: (profile: string) => this.#reloadProfile(profile),
+      reloadAuth: () => this.#reloadAuth(),
     };
     this.#providers = new ProvidersService(runtime, options, access);
     this.#models = new ModelService(runtime, options, access);
     this.#mcp = new McpService(runtime, options, access);
   }
 
+  async #getAuth(): Promise<AuthLoader> {
+    const defaultConfig = await this.#runtime.config.get("default");
+    if (this.#auth) {
+      this.#auth.useConfig(defaultConfig);
+      return this.#auth;
+    }
+    this.#auth = new AuthLoader({
+      config: defaultConfig,
+      profileHome: this.#runtime.rootHome,
+      fetch: this.#options.fetch,
+      agyCommand: this.#options.agyCommand,
+    });
+    return this.#auth;
+  }
+
+  #reloadAuth(): void {
+    this.#auth?.reload();
+    this.#claudePool?.invalidate();
+    for (const ctx of this.#contexts.values()) ctx.modelsCache = null;
+  }
+
   async #getContext(profile: string): Promise<ProfileContext> {
     // Config edits in the database reach the next turn without a restart.
-    const config = await this.#runtime.config.get(profile);
+    const [config, auth] = await Promise.all([this.#runtime.config.get(profile), this.#getAuth()]);
     let ctx = this.#contexts.get(profile);
     if (ctx) {
       if (config !== ctx.config) {
@@ -109,19 +131,15 @@ class WiredAgentFacade implements AgentRuntimeFacade {
 
     const profileHome = this.#runtime.profileHome(profile);
     const env: Record<string, string | undefined> = { ...process.env, ...loadProfileEnv(profileHome) };
-    const auth = new AuthLoader({
-      config, profileHome,
-      env,
-      fetch: this.#options.fetch,
-      agyCommand: this.#options.agyCommand,
-    });
     const registry = new ProviderRegistry({
       auth,
       claudeAccountStore: this.#runtime.store,
+      claudePool: this.#claudePool ?? undefined,
       config,
       fetch: this.#options.fetch,
       baseUrls: this.#options.baseUrls,
     });
+    this.#claudePool ??= registry.claude.pool;
     registry.claude.warmer.onEdge = (sessionId) => void this.#runtime.whenIdle(sessionId, () => this.#compactAtCacheEdge(profile, sessionId));
     foldMemoryIntoSoul(profileHome);
     const skills = new SkillsStore(profileHome);
@@ -132,6 +150,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       config,
       liveConfig: () => this.#runtime.config.get(profile),
       env,
+      providerKey: (name) => auth.env(name),
       skills,
       sessions: this.#runtime.store,
       access: this.#runtime.access,
@@ -181,7 +200,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       fetch: this.#options.fetch,
     });
 
-    ctx = { profile, profileHome, config, env, auth, registry, claudeResets: new ClaudeResets(this.#options.fetch ?? fetch), skills, tools, mcp, modelsCache: null };
+    ctx = { profile, profileHome, config, env, auth, registry, claudeResets: this.#claudeResets, skills, tools, mcp, modelsCache: null };
     this.#contexts.set(profile, ctx);
 
     if ((this.#options.connectMcp ?? true) && Object.keys(config.mcp_servers ?? {}).length > 0) {
@@ -411,7 +430,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const routes = this.#models.resolveRoutes(ctx, pick.provider, pick.model);
     if (routes.length === 0) {
       return {
-        text: "no model provider is configured for this profile yet. check .env, auth.json, or claude-logins.",
+        text: "no model provider is configured yet. check .env, auth.json, or claude-logins.",
         outcome: "failure",
       };
     }
@@ -636,6 +655,8 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       await ctx.mcp.shutdown().catch(() => undefined);
     }
     this.#contexts.clear();
+    this.#auth = null;
+    this.#claudePool = null;
   }
 }
 

@@ -1,5 +1,5 @@
 /**
- * Credential loading for every provider, read from a profile home laid out like Nako's:
+ * Credential loading for every provider, read from the shared Nako home:
  * `.env`, `auth.json` (openai-codex tokens + credential_pool), and `claude-logins/<id>/.credentials.json`.
  *
  * Secrets never leave this module except as request headers; status() reports sources, not values.
@@ -110,10 +110,11 @@ function nonEmpty(value: unknown): string | undefined {
 
 export class AuthLoader {
   readonly profileHome: string;
-  readonly #config: AppConfig;
+  #config: AppConfig;
   readonly #fetch: FetchLike;
   readonly #now: () => number;
-  readonly #env: Record<string, string | undefined>;
+  readonly #baseEnv: Record<string, string | undefined>;
+  #env: Record<string, string | undefined>;
   readonly #anthropicTokenUrl: string;
   readonly #codexTokenUrl: string;
   readonly #agyOverride: string | null | undefined;
@@ -124,10 +125,19 @@ export class AuthLoader {
     this.#config = options.config ?? {};
     this.#fetch = options.fetch ?? fetch;
     this.#now = options.now ?? Date.now;
-    this.#env = { ...(options.env ?? process.env), ...loadProfileEnv(options.profileHome) };
+    this.#baseEnv = options.env ?? process.env;
+    this.#env = { ...this.#baseEnv, ...loadProfileEnv(options.profileHome) };
     this.#anthropicTokenUrl = options.anthropicTokenUrl ?? ANTHROPIC_OAUTH_TOKEN_URL;
     this.#codexTokenUrl = options.codexTokenUrl ?? CODEX_OAUTH_TOKEN_URL;
     this.#agyOverride = options.agyCommand;
+  }
+
+  useConfig(config: AppConfig): void {
+    this.#config = config;
+  }
+
+  reload(): void {
+    this.#env = { ...this.#baseEnv, ...loadProfileEnv(this.profileHome) };
   }
 
   env(name: string): string | undefined {

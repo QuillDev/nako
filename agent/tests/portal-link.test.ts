@@ -227,10 +227,10 @@ describe("PortalLink", () => {
     expect(await portal.result("secrets")).toEqual([]);
   });
 
-  test("links and refreshes profile accounts through the portal and keeps cancelled logins isolated", async () => {
+  test("links and refreshes shared accounts across profiles through the portal and keeps cancelled logins isolated", async () => {
     const facade = echoFacade();
     const { portal, runtime } = await setup(facade);
-    const home = runtime.profileHome("default");
+    const home = runtime.rootHome;
     const claude = join(home, "mock-claude");
     writeFileSync(claude, `#!/bin/sh
 echo 'https://claude.ai/oauth/authorize?state=test'
@@ -255,19 +255,22 @@ echo '{"tokens":{"access_token":"test-openai","refresh_token":"refresh"}}' > "$C
       await portal.result("start_account_signin", provider, null) as { attempt: string; mode: string };
     const provider = "claude-subscription";
     const cancelled = await start(provider);
-    await portal.result("use_profile", "personal");
-    expect(await portal.call("finish_account_signin", provider, cancelled.attempt, "approved")).toMatchObject({ type: "value" });
-    await portal.result("use_profile", "default");
     await portal.result("cancel_account_signin", provider, cancelled.attempt);
+    expect(await portal.call("finish_account_signin", provider, cancelled.attempt, "approved")).toMatchObject({ type: "value" });
     expect(auth.peek(provider)).toBeNull();
+
+    // Signing in from a non-default profile writes to the shared store and stays valid across profile switches.
+    await portal.result("use_profile", "personal");
     for (const outcome of ["added", "refreshed"]) {
       const prompt = await start(provider);
       expect(prompt.mode).toBe("paste");
+      await portal.result("use_profile", outcome === "added" ? "default" : "personal");
       expect(await portal.result("finish_account_signin", provider, prompt.attempt, "approved")).toMatchObject({ outcome, email: "claude@example.test" });
     }
     expect(accountSettings(home, provider).accounts).toHaveLength(1);
     expect(auth.peek(provider)).toMatchObject({ accessToken: "test-claude" });
 
+    await portal.result("use_profile", "personal");
     const prompt = await start("openai-codex");
     expect(prompt).toMatchObject({ mode: "code", user_code: "TEST-ABCDE" });
     let state;

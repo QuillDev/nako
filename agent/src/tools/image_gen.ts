@@ -12,6 +12,7 @@ type Reference = { mimeType: string; bytes: Uint8Array };
 export type ImageGenDeps = {
   profileHome: string;
   env?: Record<string, string | undefined>;
+  providerKey?: (name: string) => string | undefined;
   config?: Record<string, unknown>;
   fetch?: Fetch;
 };
@@ -100,11 +101,12 @@ type Pick = { provider: Provider; key: string; model: string; insteadOf?: Provid
 /** The asked-for provider when it has a key here, otherwise one that does. */
 function pickProvider(deps: ImageGenDeps, args: { provider?: Provider; model?: string }): Pick | null {
   const env = deps.env ?? process.env;
+  const get = (name: string) => (deps.providerKey ? deps.providerKey(name) : env[name]);
   const cfg = deps.config ?? {};
   const keys: Record<Provider, string | undefined> = {
-    openai: env.OPENAI_API_KEY,
-    gemini: env.GEMINI_API_KEY ?? env.GOOGLE_API_KEY,
-    openrouter: env.OPENROUTER_API_KEY,
+    openai: get("OPENAI_API_KEY"),
+    gemini: get("GEMINI_API_KEY") ?? get("GOOGLE_API_KEY"),
+    openrouter: get("OPENROUTER_API_KEY"),
   };
   // A configured name this tool doesn't know (a chat provider, say) is no preference at all.
   const configured = known(cfg.provider) ? cfg.provider : undefined;

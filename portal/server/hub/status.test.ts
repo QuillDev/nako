@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Peer } from "../../../agent/src/transports/portal-peer.ts";
-import { flip } from "../flip.ts";
+import { createPortal } from "../app.ts";
 import { Store } from "../store/store.ts";
 import type { Frame } from "./api.ts";
 import { DONE, Hub, NEEDS_YOU, WORKING } from "./hub.ts";
@@ -129,7 +129,7 @@ test("portal pulls active_turns on connect even when the agent does not push syn
   const store = new Store(join(dir, "portal.db"));
   cleanups.push(() => store.close());
 
-  const app = flip({ data: dir, origin: "http://127.0.0.1:8797", code: "c", contact: "mailto:test@example.test", home: dir }, store);
+  const app = createPortal({ data: dir, origin: "http://127.0.0.1:8797", contact: "mailto:test@example.test", home: dir, webRoot: dir }, store);
   const local = app.serveLocal(0);
   cleanups.push(() => local.stop(true));
 

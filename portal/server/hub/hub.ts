@@ -90,8 +90,8 @@ export class Hub {
   readonly #uuid: () => string;
   readonly #mirrorSettle: number;
   readonly lastText = new Map<string, unknown>();
-  readonly #modelsCache = new Map<string, unknown>();
-  readonly #modelsLocks = new Map<string, Slots>();
+  #modelsCache: unknown = undefined;
+  readonly #modelsLock = new Slots(1);
   #modelsGen = 0;
   #turnEpoch = 0;
   readonly #turnTouched = new Map<string, number>();
@@ -488,30 +488,18 @@ export class Hub {
 
   invalidateModels() {
     this.#modelsGen += 1;
-    this.#modelsCache.clear();
-  }
-
-  async cachedModels(key: string, method: "models" | "sign_off_models") {
-    const cached = this.#modelsCache.get(key);
-    if (cached !== undefined && cached !== null) return cached;
-    let lock = this.#modelsLocks.get(key);
-    if (!lock) this.#modelsLocks.set(key, (lock = new Slots(1)));
-    return lock.run(async () => {
-      const again = this.#modelsCache.get(key);
-      if (again !== undefined && again !== null) return again;
-      const gen = this.#modelsGen;
-      const rows = await this.backend(method);
-      if (this.#modelsGen === gen) this.#modelsCache.set(key, rows);
-      return rows;
-    });
+    this.#modelsCache = undefined;
   }
 
   async models() {
-    return this.cachedModels("models", "models");
-  }
-
-  async signOffModels() {
-    return this.cachedModels("sign_off_models", "sign_off_models");
+    if (this.#modelsCache !== undefined && this.#modelsCache !== null) return this.#modelsCache;
+    return this.#modelsLock.run(async () => {
+      if (this.#modelsCache !== undefined && this.#modelsCache !== null) return this.#modelsCache;
+      const gen = this.#modelsGen;
+      const rows = await this.backend("models");
+      if (this.#modelsGen === gen) this.#modelsCache = rows;
+      return rows;
+    });
   }
 
   async sessionModel(session: string) {

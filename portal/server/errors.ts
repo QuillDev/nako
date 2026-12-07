@@ -47,3 +47,34 @@ export function decodeBase64Url(text: unknown, message = "malformed base64url"):
   if (!B64_STD.test(padded)) throw new BadRequestError(message);
   return new Uint8Array(Buffer.from(padded, "base64"));
 }
+
+/** Scrub sensitive values before a backend error reaches HTTP responses or logs. */
+export function scrubSecretMessage(message: string, values: unknown[]): string {
+  const needles = new Set<string>();
+  function collect(value: unknown) {
+    if (value == null) return;
+    if (Array.isArray(value)) value.forEach(collect);
+    else if (isRecord(value)) Object.values(value).forEach(collect);
+    else {
+      const text = String(value);
+      if (text) needles.add(text);
+      if (typeof value === "string" && text) {
+        if (text.trim()) needles.add(text.trim());
+        needles.add(JSON.stringify(text).slice(1, -1));
+      }
+    }
+  }
+  values.forEach(collect);
+  if (!needles.size) return message;
+  const pattern = [...needles].sort((a, b) => b.length - a.length).map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  return message.replace(new RegExp(pattern, "g"), "[redacted]");
+}
+
+export async function privateWrite<T>(work: () => Promise<T>, ...values: unknown[]): Promise<T> {
+  try {
+    return await work();
+  } catch (error) {
+    if (error instanceof BadRequestError) throw new BadRequestError(scrubSecretMessage(error.message, values));
+    throw error;
+  }
+}

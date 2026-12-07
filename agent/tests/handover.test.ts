@@ -254,7 +254,7 @@ test("a release that fails after taking over gives ingress back to the one still
 class TestHub {
   readonly hub = new Hub(async () => null);
   connections = 0;
-  readonly link = new GatewayLink(null, { onChange: up => {
+  readonly link = new GatewayLink({ onChange: up => {
     this.hub.connected = up;
     if (up) this.connections++;
   } }).serve(this.hub);
@@ -271,7 +271,7 @@ test("the portal keeps streaming and accepting messages through failed and succe
   const { hub, link } = portal;
   hub.signOffOn = false;
   serve(release("1.0"));
-  await until(() => link.builds.get("bun")?.version === "1.0" && existsSync(join(root, "home", "gateway-control.json")));
+  await until(() => link.build?.version === "1.0" && existsSync(join(root, "home", "gateway-control.json")));
   const origin = await listener;
   const status = new URL("/api/status", origin);
   expect((await fetch(status)).status).toBe(401);
@@ -313,7 +313,7 @@ test("the portal keeps streaming and accepting messages through failed and succe
       await Bun.sleep(5);
     } while (!isFinished());
     expect((await promotion).code).toBe(0);
-    expect(link.builds.get("bun")?.version).toBe(version);
+    expect(link.build?.version).toBe(version);
     expect(await link.call("added_later")).toBe(`answered by ${version}`);
     expect(portal.connections).toBe(1);
   }
@@ -346,7 +346,7 @@ test("retiring and serving turns both stay working after the portal restarts", a
   const { root, portal, serve, release, handoff } = await setup(() => new TestHub(), true);
   portal.hub.signOffOn = false;
   serve(release("1.0"));
-  await until(() => portal.link.builds.get("bun")?.version === "1.0" && existsSync(join(root, "home", "gateway-control.json")));
+  await until(() => portal.link.build?.version === "1.0" && existsSync(join(root, "home", "gateway-control.json")));
 
   const retiringSession = String(await portal.link.call("new_thread", "retiring"));
   await portal.hub.send(retiringSession, "gate retiring");
@@ -439,7 +439,7 @@ while True:
   const port = String(reserve.port); await reserve.stop(true);
   const first = Bun.spawn([process.execPath, join(old, "bin/nako-bun.ts"), "serve", "--portal-dir", join(root, "portal"), "--port", port, "--no-mcp"], {env, stdout: "ignore", stderr: "inherit"});
   cleanups.push(() => { first.kill(); });
-  await until(() => portal.link.builds.get("bun")?.version === "0.3.12");
+  await until(() => portal.link.build?.version === "0.3.12");
   const session = String(await portal.link.call("new_thread", "survivor"));
   await portal.hub.send(session, "gate migration"); await until(() => existsSync(join(root, "migration.started")));
   const offer = (version: string) => {
@@ -474,7 +474,7 @@ while True:
   const connections = portal.connections, previous = newest();
   offer("next"); expect(await update()).toBe(0);
   expect(newest()).not.toBe(previous); expect(alive(router)).toBe(true);
-  expect(portal.connections).toBe(connections); expect(portal.link.builds.get("bun")?.version).toBe("next");
+  expect(portal.connections).toBe(connections); expect(portal.link.build?.version).toBe("next");
   expect((await fetch(`http://127.0.0.1:${port}/api/health`)).status).toBe(200);
   // On a subsequent service boot the unchanged `serve` entry starts a new
   // router. There is no previous agent and no inherited handover socket.
@@ -482,7 +482,7 @@ while True:
   await until(() => !alive(lastWorker) && !alive(router));
   const reboot = Bun.spawn([process.execPath, join(data, "current/agent/bin/nako-bun.ts"), "serve", "--portal-dir", join(root, "portal"), "--port", port, "--no-mcp"], { env, stdout:"ignore", stderr:"inherit" });
   cleanups.push(async () => { reboot.kill(); await reboot.exited; });
-  await until(() => existsSync(join(home, "gateway-control.json")) && portal.link.builds.get("bun")?.version === "next");
+  await until(() => existsSync(join(home, "gateway-control.json")) && portal.link.build?.version === "next");
   expect(newest()).not.toBe(reboot.pid);
   expect(JSON.stringify((await portal.hub.openPage(session)).messages)).toContain(`migration-done-on-${first.pid}`);
 }, 30_000);

@@ -1,38 +1,88 @@
-/** Settings > Providers read & account sign-in initiation routes. */
+/** Settings > Providers: list, API keys, OAuth/account sign-in, and removal routes. */
 import { LinkConnectionError } from "../../../agent/src/transports/portal-peer.ts";
-import type { AgentCall } from "../agent-link.ts";
-import { BadRequestError, isRecord } from "../errors.ts";
-import { json, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { BadRequestError, isRecord, privateWrite, scrubSecretMessage } from "../errors.ts";
+import type { Hub } from "../hub/api.ts";
+import { json, jsonObject, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
+
+type ProvidersHub = Pick<Hub, "connected" | "backend" | "setProviderKey" | "removeProviderKey"
+  | "startProviderSignin" | "providerSignin" | "finishAccountSignin" | "accountSignin" | "removeAccount">;
 
 const hasBody = (request: Request) => request.headers.has("transfer-encoding") || Number(request.headers.get("content-length") ?? 0) > 0;
 
-export function providersRoutes(store: Store, origin: Origin, call: AgentCall): Record<string, Handler> {
+async function poll(work: () => Promise<unknown>) {
+  try {
+    return json(await work());
+  } catch (error) {
+    if (error instanceof BadRequestError) return json({ error: error.message }, 404);
+    throw error;
+  }
+}
+
+async function signin(work: () => Promise<unknown>, logAction: string, fallback: string, values: unknown[] = []) {
+  try {
+    return json(await privateWrite(work, ...values));
+  } catch (error) {
+    if (error instanceof BadRequestError || error instanceof LinkConnectionError) throw error;
+    const message = scrubSecretMessage(error instanceof Error ? error.message : String(error), values);
+    console.warn(`portal: ${logAction}: ${message}`);
+    return json({ error: message || fallback }, 502);
+  }
+}
+
+export function providersRoutes(store: Store, origin: Origin, hub: ProvidersHub): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
-  const signedIn = (request: Request) => requireLogin(store, request, cookie);
+  const auth = (handler: Handler): Handler => (request, params) => {
+    requireLogin(store, request, cookie);
+    return handler(request, params);
+  };
+  const online = () => {
+    if (!hub.connected) throw new LinkConnectionError("offline");
+    return hub;
+  };
 
   return {
-    "GET /api/providers": async (request) => {
-      signedIn(request);
-      return json(await call("providers"));
-    },
-    "POST /api/providers/{slug}/accounts/signin": async (request, params) => {
-      signedIn(request);
-      const body = hasBody(request) ? await readJson(request) : null;
-      try {
-        const target = isRecord(body) ? (body.target ?? null) : null;
-        return json(await call("start_account_signin", params.slug!, target));
-      } catch (error) {
-        if (error instanceof BadRequestError || error instanceof LinkConnectionError) throw error;
-        const message = error instanceof Error ? error.message : String(error);
-        console.warn(`portal: account sign-in failed to start: ${message}`);
-        return json({ error: message || "That sign-in didn't start" }, 502);
-      }
-    },
-    "POST /api/providers/{slug}/accounts/signin/{attempt}/cancel": async (request, params) => {
-      signedIn(request);
-      await call("cancel_account_signin", params.slug!, params.attempt!);
+    "GET /api/providers": auth(async () => json(await hub.backend("providers"))),
+    "POST /api/providers/{slug}/key": auth(async (request, { slug }) => {
+      const active = online();
+      const value = jsonObject(await readJson(request)).value;
+      await privateWrite(() => active.setProviderKey(slug, value), value);
       return json({ ok: true });
-    },
+    }),
+    "POST /api/providers/{slug}/remove": auth(async (_request, { slug }) => {
+      await online().removeProviderKey(slug);
+      return json({ ok: true });
+    }),
+    "POST /api/providers/{slug}/signin": auth((_request, { slug }) => {
+      const active = online();
+      return signin(() => active.startProviderSignin(slug), "provider sign-in failed", "That sign-in didn't start");
+    }),
+    "GET /api/providers/{slug}/signin/{session}": auth((_request, { slug, session }) => {
+      const active = online();
+      return poll(() => active.providerSignin(slug, session));
+    }),
+    "POST /api/providers/{slug}/accounts/signin": auth(async (request, { slug }) => {
+      const body = hasBody(request) ? await readJson(request) : null;
+      const target = isRecord(body) ? (body.target ?? null) : null;
+      return signin(() => hub.backend("start_account_signin", slug!, target), "account sign-in failed to start", "That sign-in didn't start");
+    }),
+    "GET /api/providers/{slug}/accounts/signin/{attempt}": auth((_request, { slug, attempt }) => {
+      const active = online();
+      return poll(() => active.accountSignin(slug, attempt));
+    }),
+    "POST /api/providers/{slug}/accounts/signin/{attempt}/code": auth(async (request, { slug, attempt }) => {
+      const active = online();
+      const body = jsonObject(await readJson(request));
+      const code = body.code ?? null;
+      return signin(() => active.finishAccountSignin(slug, attempt, code), "account sign-in failed", "That sign-in failed", [code]);
+    }),
+    "POST /api/providers/{slug}/accounts/signin/{attempt}/cancel": auth(async (_request, { slug, attempt }) => {
+      await hub.backend("cancel_account_signin", slug!, attempt!);
+      return json({ ok: true });
+    }),
+    "POST /api/providers/{slug}/accounts/{account}/remove": auth(async (_request, { slug, account }) => {
+      await online().removeAccount(slug, account);
+      return json({ ok: true });
+    }),
   };
 }

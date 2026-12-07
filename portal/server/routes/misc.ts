@@ -7,7 +7,7 @@ import type { Store } from "../store/store.ts";
 import type { Voice } from "../voice/voice.ts";
 import { connected, type GroupHandlers } from "./groups.ts";
 
-type MiscHub = Pick<Hub, "backend" | "connected" | "models" | "signOffOn" | "signOffModels" | "secret">;
+type MiscHub = Pick<Hub, "backend" | "connected" | "models" | "signOffOn" | "secret">;
 export type MiscServices = {
   machineLoad: MachineLoad | null;
   voice: Voice;
@@ -32,10 +32,6 @@ export function miscRoutes(store: Store, origin: Origin, hub: MiscHub, services:
     if (!isRecord(current)) throw httpError(404, "The Slack judge isn't available here");
     return json({ ...current, provider: "", model: "", providers });
   };
-  const signoff = async () => {
-    const [current, providers] = await Promise.all([hub.backend("sign_off_model"), hub.signOffModels()]);
-    return json({ on: hub.signOffOn, ...(isRecord(current) ? current : {}), providers });
-  };
 
   return {
     "GET /api/model": auth(model),
@@ -49,24 +45,14 @@ export function miscRoutes(store: Store, origin: Origin, hub: MiscHub, services:
       await hub.backend("set_slack_judge", await readJson(request));
       return judge();
     }),
-    "GET /api/signoff": auth(signoff),
+    "GET /api/signoff": auth(() => json({ on: hub.signOffOn })),
     "POST /api/signoff": auth(async (request) => {
       const body = jsonObject(await readJson(request));
       if (Object.hasOwn(body, "on")) {
         hub.signOffOn = Boolean(body.on);
         store.setMeta("signoff", hub.signOffOn ? "on" : "off");
       }
-      if (body.model) {
-        const provider = typeof body.provider === "string" ? body.provider : "";
-        const name = String(body.model);
-        const offered = await hub.signOffModels();
-        const valid = Array.isArray(offered) && offered.some(
-          (p) => isRecord(p) && p.provider === provider && Array.isArray(p.models) && p.models.includes(name),
-        );
-        if (!valid) throw httpError(400, "That model isn't available");
-        await hub.backend("set_sign_off_model", provider, name);
-      }
-      return signoff();
+      return json({ on: hub.signOffOn });
     }),
     "GET /api/machine-load": auth(() => {
       if (services.machineLoad === null) throw httpError(404, "machine load isn't available here");

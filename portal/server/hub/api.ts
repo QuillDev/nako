@@ -8,8 +8,7 @@ export type AgentCall = (method: BackendMethod, ...args: unknown[]) => Promise<u
 export type BackendMethod =
   | "agent_errors" | "turn_timings" | "turn_timeline" | "search_sessions" | "sessions" | "archived_sessions"
   | "thread_page" | "thread_status" | "last_reply" | "chat_of" | "chats_of" | "title_of" | "session_of" | "sessions_of" | "set_title" | "set_archived" | "is_archived" | "set_pinned"
-  | "set_yolo" | "commands" | "processes" | "process_log" | "sign_off" | "sign_off_models" | "sign_off_model"
-  | "set_sign_off_model" | "profiles" | "use_profile" | "models" | "model" | "usage" | "use_reset" | "secrets"
+  | "set_yolo" | "commands" | "processes" | "process_log" | "sign_off" | "profiles" | "use_profile" | "models" | "model" | "usage" | "use_reset" | "secrets"
   | "secret" | "set_secret" | "remove_secret" | "providers" | "set_provider_key" | "remove_provider_key"
   | "start_provider_signin" | "provider_signin" | "start_account_signin" | "finish_account_signin"
   | "account_signin" | "cancel_account_signin" | "remove_account" | "mcp_servers" | "mcp_catalog" | "mcp_install"
@@ -67,7 +66,6 @@ export type ChangedFrame =
   | { kind: "hub.disconnected" }
   | { kind: "status.synced" }
   | { kind: "agent.build"; hermes: Json }
-  | ({ kind: "backend.changed" } & JsonObject)
   | ({ kind: "stack" } & JsonObject);
 
 export type Frame = StatusFrame | StickerFrame | AlertFrame | EventFrame | RequestFrame | RequestClosedFrame | ChangedFrame;
@@ -184,7 +182,6 @@ export interface Hub {
   providersChanged(): Promise<void>;
   invalidateModels(): void;
   models(): Promise<unknown>;
-  signOffModels(): Promise<unknown>;
 
   mcpServers(): Promise<unknown>;
   mcpCatalog(): Promise<unknown>;

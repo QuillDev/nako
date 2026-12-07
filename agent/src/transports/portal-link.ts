@@ -473,32 +473,7 @@ export class PortalLink {
         return { id: Number(turn.id), session: turn.session_id, title: session?.title ?? null, at: Number(turn.started_at), ms: Number(turn.duration_ms),
           model: turn.model, rounds: Number(turn.rounds), outcome: turn.outcome, error: turn.error, steps: turnSteps(await store.traceSpans([Number(turn.id)])) };
       },
-      search_sessions: async (query: string) => {
-        const hits = await store.searchMessages(String(query ?? ""), { limit: 100 });
-        const portal = hits.filter((h) => h.source === "portal");
-        const ids = [...new Set(portal.map((h) => h.sessionId))];
-        if (ids.length === 0) return [];
-        const resolved = await store.liveSessionsOf(ids, { source: "portal", profileName: rt.profile });
-        if (resolved.size === 0) return [];
-        const liveIds = [...new Set(resolved.values())];
-        const liveRows = await db
-          .selectFrom("sessions")
-          .select(["id", "title", "archived"])
-          .where("id", "in", liveIds)
-          .execute();
-        const liveById = new Map(liveRows.map((r) => [r.id, r]));
-        const seen = new Set<string>();
-        const out: Record<string, unknown>[] = [];
-        for (const hit of portal) {
-          const liveId = resolved.get(hit.sessionId);
-          if (!liveId || seen.has(liveId)) continue;
-          const live = liveById.get(liveId);
-          if (!live) continue;
-          seen.add(liveId);
-          out.push({ id: liveId, title: live.title || hit.title || "untitled", snippet: hit.snippet, archived: live.archived !== 0, at: hit.timestamp });
-        }
-        return out.slice(0, 20);
-      },
+      search_sessions: async (query: string) => store.searchPortalSessions(String(query ?? ""), rt.profile),
       sessions: async () =>
         this.#listRows(await store.listSessions({ source: "portal", profileName: rt.profile, limit: 300 })),
       archived_sessions: async () =>

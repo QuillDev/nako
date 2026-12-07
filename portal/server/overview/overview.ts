@@ -1,9 +1,11 @@
-/** Live thread status, summaries, PR links, and preview artifacts for grouped chats. */
-import type { Database } from "bun:sqlite";
-import { isRecord, squash, trimLines } from "../errors.ts";
+/** Live thread status, summaries, PR links, and preview artifacts for grouped chats (SQLite + Postgres). */
+import { readFileSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { PortalStateStore } from "../../../agent/src/db/portal-state.ts";
 import { withoutSignOffForOverview } from "../../../shared/signoff.ts";
 import { CRON_DELIVERY, FROM_THREAD } from "../../../shared/transcript.ts";
-import { FileError, SqliteError, connectRo, isDir, isFile, joinPath, parentPath, readText, rows } from "./db.ts";
+import { isRecord, squash, trimLines } from "../errors.ts";
+import type { StateDbPool } from "../state-db.ts";
 
 const WORKING = "working", NEEDS_YOU = "needs you", INBOX = "inbox";
 
@@ -58,6 +60,22 @@ function mapLookup(source: unknown, key: unknown): unknown {
   if (source instanceof Map) return source.get(key);
   if (isRecord(source) && typeof key === "string") return source[key];
   return undefined;
+}
+
+const statOf = (path: string) => {
+  try {
+    return statSync(path);
+  } catch {
+    return null;
+  }
+};
+
+function readTextSafe(path: string): string | null {
+  try {
+    return readFileSync(path, "utf8").replace(/\r\n?/g, "\n");
+  } catch {
+    return null;
+  }
 }
 
 export function previewHostsFor(origin: string): string[] {
@@ -136,25 +154,21 @@ export function checkoutBranch(path: string, home: string = process.env.HOME ?? 
   let here = path;
   for (let i = 0; i < HOME_DEPTH; i++) {
     if (here === home) return null;
-    const dot = joinPath(here, ".git");
-    try {
-      let head: string | null = null;
-      if (isFile(dot)) {
-        const line = readText(dot).trim();
-        const gitdir = line.startsWith("gitdir:") ? line.slice(line.indexOf(":") + 1).trim() : null;
-        head = joinPath(gitdir && gitdir.startsWith("/") ? gitdir : joinPath(here, gitdir ?? ""), "HEAD");
-      } else if (isDir(dot)) {
-        head = joinPath(dot, "HEAD");
-      }
-      if (head !== null) {
-        const ref = readText(head).trim();
-        return ref.startsWith("ref: refs/heads/") ? ref.slice("ref: refs/heads/".length) : null;
-      }
-    } catch (error) {
-      if (error instanceof FileError) return null;
-      throw error;
+    const dot = join(here, ".git");
+    const st = statOf(dot);
+    let head: string | null = null;
+    if (st?.isFile()) {
+      const line = readTextSafe(dot)?.trim() ?? "";
+      const gitdir = line.startsWith("gitdir:") ? line.slice(line.indexOf(":") + 1).trim() : null;
+      head = join(gitdir && gitdir.startsWith("/") ? gitdir : join(here, gitdir ?? ""), "HEAD");
+    } else if (st?.isDirectory()) {
+      head = join(dot, "HEAD");
     }
-    const up = parentPath(here);
+    if (head !== null) {
+      const ref = readTextSafe(head)?.trim() ?? "";
+      return ref.startsWith("ref: refs/heads/") ? ref.slice("ref: refs/heads/".length) : null;
+    }
+    const up = dirname(here);
     if (up === here) return null;
     here = up;
   }
@@ -268,18 +282,17 @@ class Scan {
 }
 
 export type Thread = Record<string, unknown>;
-type Home = string | (() => string);
 export type InspectOptions = { statusOnly?: boolean; hub_status?: unknown; request_sessions?: unknown[] | null; thread_meta?: unknown };
 
 export class GroupInspector {
   readonly previewHosts: string[];
   readonly ownHosts: string[];
-  private lastState: string | null = null;
+  private lastTarget: string | null = null;
   private scans = new Map<string, Scan>();
   private readonly clock: () => number;
 
   constructor(
-    private readonly home: Home,
+    private readonly stateDb: StateDbPool,
     { previewHosts = [], ownHosts = [], clock = () => Date.now() / 1000 }: { previewHosts?: string[]; ownHosts?: string[]; clock?: () => number } = {},
   ) {
     this.previewHosts = previewHosts.filter(Boolean).map((h) => h.toLowerCase().replace(/^\.+/, ""));
@@ -287,44 +300,36 @@ export class GroupInspector {
     this.clock = clock;
   }
 
-  get state(): string {
-    const raw = typeof this.home === "function" ? this.home() : this.home;
-    return raw ? joinPath(raw, "state.db") : ".";
-  }
-
   reset() {
     this.scans.clear();
-    this.lastState = null;
+    this.lastTarget = null;
   }
 
   get available(): boolean {
-    return isFile(this.state);
+    return true;
   }
 
-  private scanMessages(db: Database, sid: string): Scan {
+  private async scanMessages(portalState: PortalStateStore, sid: string): Promise<Scan> {
     let scan = this.scans.get(sid);
     if (!scan) this.scans.set(sid, (scan = new Scan()));
-    const found = rows(
-      db,
-      "SELECT id, role, content, tool_calls, timestamp FROM messages WHERE session_id = ? AND id > ? " +
-        "AND role IN ('user', 'assistant') AND active = 1 AND COALESCE(observed, 0) = 0 ORDER BY id LIMIT ?",
-      [sid, scan.lastId, SCAN_LIMIT],
-    );
-    for (const [rowId, role, content, toolCalls, at] of found) {
-      scan.lastId = Number(rowId);
-      const body = asStr(content);
-      if (role === "user" && scan.firstUser === null) {
+    const found = await portalState.scanSessionMessages(sid, scan.lastId, SCAN_LIMIT);
+    for (const row of found) {
+      const rowId = Number(row.id);
+      scan.lastId = rowId;
+      const body = asStr(row.content);
+      if (row.role === "user" && scan.firstUser === null) {
         scan.firstUser = rowId;
         const match = FROM_THREAD.exec(body);
         if (match) scan.parent = { id: match[2]!, title: match[1]! };
       }
-      for (const pr of pullRequests(body)) scan.prs.set(pr.key, { ...pr, at: typeof at === "number" ? at : 0 });
+      const at = Number(row.timestamp ?? 0);
+      for (const pr of pullRequests(body)) scan.prs.set(pr.key, { ...pr, at });
       for (const link of previewLinks(body, this.previewHosts, this.ownHosts)) {
         scan.previews.delete(link.label);
         scan.previews.set(link.label, link);
       }
-      if (role === "assistant" && toolCalls) {
-        const [paths, branches] = toolPlaces(toolCalls);
+      if (row.role === "assistant" && row.tool_calls) {
+        const [paths, branches] = toolPlaces(row.tool_calls);
         for (const path of paths) {
           const i = scan.paths.indexOf(path);
           if (i >= 0) scan.paths.splice(i, 1);
@@ -349,36 +354,12 @@ export class GroupInspector {
     return typeof gitBranch === "string" && gitBranch ? gitBranch : scan.branches.at(-1) ?? null;
   }
 
-  private sessionColumns(db: Database): Set<string> {
-    return new Set(rows(db, "PRAGMA table_info(sessions)").map((r) => String(r[1] ?? "")));
-  }
-
-  private handoffChain(db: Database, sid: string, parentHint: unknown, cols: Set<string>): string[] {
-    if (!cols.has("parent_session_id") || !cols.has("end_reason") || parentHint === null) return [sid];
-    const chain = [sid];
-    const seen = new Set([sid]);
-    let parent: unknown = parentHint;
-    if (parent === undefined) {
-      const first = rows(db, "SELECT parent_session_id FROM sessions WHERE id = ?", [sid]);
-      parent = first.length ? first[0]![0] : null;
-    }
-    for (let hops = 0; typeof parent === "string" && parent && hops < 100; hops++) {
-      if (seen.has(parent)) break;
-      const found = rows(db, "SELECT parent_session_id, end_reason FROM sessions WHERE id = ?", [parent]);
-      if (!found.length || found[0]![1] !== "handoff") break;
-      seen.add(parent);
-      chain.push(parent);
-      parent = found[0]![0];
-    }
-    return chain.reverse();
-  }
-
-  private scanChain(db: Database, sid: string, parentHint: unknown, cols: Set<string>): Scan {
-    const chain = this.handoffChain(db, sid, parentHint, cols);
-    if (chain.length === 1) return this.scanMessages(db, sid);
+  private async scanChain(portalState: PortalStateStore, sid: string, parentHint: string | null | undefined): Promise<Scan> {
+    const chain = await portalState.handoffChain(sid, parentHint);
+    if (chain.length === 1) return this.scanMessages(portalState, sid);
     const merged = new Scan();
     for (const part of chain) {
-      const scan = this.scanMessages(db, part);
+      const scan = await this.scanMessages(portalState, part);
       if (!merged.parent && scan.parent) merged.parent = scan.parent;
       for (const [k, pr] of scan.prs) merged.prs.set(k, pr);
       for (const [label, link] of scan.previews) {
@@ -400,82 +381,53 @@ export class GroupInspector {
     return merged;
   }
 
-  sessionPullLinks(session: string) {
-    const statePath = this.state;
-    if (!isFile(statePath)) return [];
-    if (this.lastState !== statePath) this.reset();
-    this.lastState = statePath;
-    const db = connectRo(statePath);
-    try {
-      const cols = this.sessionColumns(db);
-      return [...this.scanChain(db, session, undefined, cols).prs.values()].map(({ key, url }) => ({ key, url }));
-    } finally {
-      db.close();
-    }
+  async sessionPullLinks(session: string): Promise<Array<{ key: string; url: string }>> {
+    const handle = await this.stateDb.get();
+    if (this.lastTarget !== handle.target) this.reset();
+    this.lastTarget = handle.target;
+    const scan = await this.scanChain(handle.portalState, session, undefined);
+    return [...scan.prs.values()].map(({ key, url }) => ({ key, url }));
   }
 
-  inspectChats(chats: string[], { hub_status = null, request_sessions = null, thread_meta = null, statusOnly = false }: InspectOptions = {}): Map<string, Thread> {
+  async inspectChats(
+    chats: string[],
+    { hub_status = null, request_sessions = null, thread_meta = null, statusOnly = false }: InspectOptions = {},
+  ): Promise<Map<string, Thread>> {
     const unique = [...new Set(chats.filter(Boolean))];
+    if (!unique.length) return new Map();
     const requests = new Set((request_sessions ?? []).filter((s): s is string => typeof s === "string"));
-    const statePath = this.state;
-    if (!unique.length || !isFile(statePath)) return new Map();
     const now = this.clock();
-    if (this.lastState !== statePath) {
+    const handle = await this.stateDb.get();
+    if (this.lastTarget !== handle.target) {
       this.scans.clear();
-      this.lastState = statePath;
+      this.lastTarget = handle.target;
     }
-    const db = connectRo(statePath);
-    try {
-      return this.inspect(db, unique, now, hub_status ?? new Map(), requests, thread_meta ?? new Map(), statusOnly);
-    } finally {
-      db.close();
-    }
-  }
-
-  private inspect(db: Database, chats: string[], now: number, hubStatus: unknown, requests: Set<string>, threadMeta: unknown, statusOnly: boolean) {
-    const cols = this.sessionColumns(db);
-    const liveOnly = cols.has("ended_at") ? " AND ended_at IS NULL" : "";
-    const parentCol = cols.has("parent_session_id") ? ", parent_session_id" : ", NULL";
-    const sessions = rows(
-      db,
-      "SELECT id, chat_id, title, archived, auto_archived, pinned, message_count, " +
-        `COALESCE(last_activity_at, started_at), last_activity_description, started_at, git_branch, cwd${parentCol} ` +
-        `FROM sessions WHERE chat_id IN (${chats.map(() => "?").join(",")}) AND source = 'portal'` +
-        `${liveOnly} AND COALESCE(hidden, 0) = 0 ORDER BY COALESCE(last_activity_at, started_at) DESC`,
-      chats,
-    );
-    const leases = new Map<unknown, unknown>();
-    const admissions = new Map<unknown, Set<unknown>>();
-    optional(() => {
-      for (const [id, acquired] of rows(db, "SELECT conversation_id, acquired_at FROM session_turn_leases WHERE expires_at > ?", [now])) leases.set(id, acquired);
-    }, () => leases.clear());
-    optional(() => {
-      for (const [target, st] of rows(db, "SELECT target_session_id, status FROM session_admissions WHERE status IN ('queued', 'started', 'unknown')")) {
-        if (!admissions.has(target)) admissions.set(target, new Set());
-        admissions.get(target)!.add(st);
-      }
-    }, () => {});
+    const { portalState } = handle;
+    const sessions = await portalState.portalSessionsForChats(unique);
 
     const out = new Map<string, Thread>();
-    for (const [sidRaw, chatId, title, archivedRaw, autoArchived, pinnedRaw, count, active, activityDesc, started, gitBranch, cwd, parentSessionId] of sessions) {
-      const sid = String(sidRaw);
-      const archived = Boolean(archivedRaw) || Boolean(autoArchived);
-      const scan = statusOnly ? null : this.scanChain(db, sid, parentSessionId, cols);
-      const tail = rows(
-        db,
-        `SELECT role, substr(content, 1, ${TAIL_CHARS}), tool_calls, tool_call_id, timestamp FROM messages ` +
-          `WHERE session_id = ? AND active = 1 AND COALESCE(observed, 0) = 0 ORDER BY id DESC LIMIT ${TAIL_ROWS}`,
-        [sid],
-      ) as Tail[];
-      const statusSet = admissions.get(sid) ?? new Set();
-      const busy = leases.has(sid) || statusSet.has("started");
+    for (const row of sessions) {
+      const sid = row.id;
+      const chatId = row.chat_id ?? "";
+      const archived = Boolean(row.archived) || Boolean(row.auto_archived);
+      const active = Number(row.last_activity_at ?? row.started_at ?? 0);
+      const started = Number(row.started_at ?? 0);
+      const scan = statusOnly ? null : await this.scanChain(portalState, sid, row.parent_session_id);
+      const tailRows = await portalState.sessionTailMessages(sid, TAIL_ROWS);
+      const tail: Tail[] = tailRows.map((m) => [
+        m.role,
+        typeof m.content === "string" ? m.content.slice(0, TAIL_CHARS) : m.content,
+        m.tool_calls,
+        m.tool_call_id,
+        Number(m.timestamp ?? 0),
+      ]);
       const [lastRole, lastAt, lastText, lastAssistant, openTool] = tailInfo(tail);
-      const meta = mapLookup(threadMeta, chatId);
+      const meta = mapLookup(thread_meta, chatId);
       const explicitState = isRecord(meta) ? (meta.task_state ?? null) : null;
       const [status, reason] = classifyThread({
-        archived, busy, queued: statusSet.has("queued"), paused: statusSet.has("unknown"), activity_at: active, now,
-        last_role: lastRole, last_at: lastAt, last_text: lastText, open_tool: openTool, hub_status: mapLookup(hubStatus, sid),
-        has_request: requests.has(sid), explicit_state: explicitState,
+        archived, busy: false, queued: false, paused: false, activity_at: active, now,
+        last_role: lastRole, last_at: lastAt, last_text: lastText, open_tool: openTool,
+        hub_status: mapLookup(hub_status, sid), has_request: requests.has(sid), explicit_state: explicitState,
       });
       if (!scan) {
         out.set(sid, { status });
@@ -483,29 +435,20 @@ export class GroupInspector {
       }
       const metaSummary = isRecord(meta) && typeof meta.summary === "string" && meta.summary ? meta.summary : null;
       const summary = metaSummary ?? cleanSnippet(lastAssistant);
-      const activity = busy || status === STATUS_WORKING ? asStr(activityDesc).trim() : "";
+      const activity = status === STATUS_WORKING ? asStr(row.last_activity_description).trim() : "";
       const prs = [...scan.prs.values()].sort((a, b) => b.at - a.at).slice(0, SHOWN_PRS).map((p) => ({ key: p.key, url: p.url }));
       const previews = [...scan.previews.values()].slice(-SHOWN_PREVIEWS).reverse();
-      const branch = this.branch(scan, gitBranch, cwd);
+      const branch = this.branch(scan, row.git_branch, row.cwd);
       const links = isRecord(meta) && Array.isArray(meta.links) ? meta.links : [];
       out.set(sid, {
-        id: sid, chat: chatId, title: title || "untitled", status, task_state: explicitState, reason, activity, summary,
+        id: sid, chat: chatId, title: row.title || "untitled", status, task_state: explicitState, reason, activity, summary,
         last_active: active || started || 0, started_at: started || 0,
-        message_count: count || 0, pinned: Boolean(pinnedRaw), archived,
-        background: isBackgroundThread({ archived, title: title || "", parent: scan.parent, chat_id: chatId }),
+        message_count: Number(row.message_count ?? 0), pinned: Boolean(row.pinned), archived,
+        background: isBackgroundThread({ archived, title: row.title || "", parent: scan.parent, chat_id: chatId }),
         prs, previews, branch, links, parent: scan.parent,
       });
     }
     return out;
-  }
-}
-
-function optional(run: () => void, fallback: () => void) {
-  try {
-    run();
-  } catch (error) {
-    if (!(error instanceof SqliteError) || error.type !== "OperationalError") throw error;
-    fallback();
   }
 }
 

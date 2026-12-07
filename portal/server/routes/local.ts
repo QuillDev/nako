@@ -5,12 +5,13 @@ import { BadRequestError, isRecord } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
 import { parsePrRef } from "../pr-ref.ts";
 import { HttpError, compile, find, json, jsonObject as object, readJson, serverError, unquotePath, unrouted, type Handler } from "../reply.ts";
+import type { StateDbPool } from "../state-db.ts";
 import type { Store } from "../store/store.ts";
 import { connected, sessionParam, type GroupHandlers } from "./groups.ts";
 
 const TOOL_RESULT_CHARS = 600;
 
-export type LocalDeps = { store: Store; hub: Hub; groups: GroupHandlers; chatRefs?: ChatRefs; gateway?: Handler };
+export type LocalDeps = { store: Store; stateDb: StateDbPool; hub: Hub; groups: GroupHandlers; chatRefs?: ChatRefs; gateway?: Handler };
 
 async function brief(request: Request) {
   const body = object(await readJson(request));
@@ -31,32 +32,35 @@ function cut(value: unknown, n: number) {
   return "";
 }
 
-function sessionRoutes({ store, hub, groups, chatRefs }: LocalDeps): Record<string, Handler> {
+function sessionRoutes({ store, stateDb, hub, groups, chatRefs }: LocalDeps): Record<string, Handler> {
   const refs = chatRefs ?? chatRefsForHub(hub);
+  const activeProfile = () => String(store.meta("profile", "default") || "default");
   return {
-    "GET /profiles/{profile}/presets": (_request, params) => json(store.modelPicks(params.profile).presets),
+    "GET /profiles/{profile}/presets": async (_request, params) => json((await (await stateDb.portalState()).modelPicks(params.profile)).presets),
     "POST /profiles/{profile}/presets": async (request, { profile }) => {
+      const portalState = await stateDb.portalState();
       const body = object(await readJson(request));
       const action = body.action;
       let value: Record<string, unknown>;
-      if (action === "create") value = { id: store.newPresetId(), name: body.name, pick: body.pick };
+      if (action === "create") value = { id: portalState.newPresetId(), name: body.name, pick: body.pick };
       else if (action === "edit" || action === "remove") {
-        const preset = store.findPreset(body.preset, profile);
-        if (action === "remove") return json(store.removeModelPreset(preset.id, profile).presets);
+        const preset = await portalState.findPreset(body.preset, profile);
+        if (action === "remove") return json((await portalState.removeModelPreset(preset.id, profile)).presets);
         value = { ...preset };
         if (Object.hasOwn(body, "pick") && isRecord(body.pick)) value.pick = { ...preset.pick, ...body.pick };
       } else {
         throw new BadRequestError("Choose create, edit or remove");
       }
       for (const key of ["name", "icon", "instructions"]) if (Object.hasOwn(body, key)) value[key] = body[key];
-      return json(store.putModelPreset(value, profile).presets);
+      return json((await portalState.putModelPreset(value, profile)).presets);
     },
     "POST /sessions": async (request) => {
+      const portalState = await stateDb.portalState();
       const { body, text } = await brief(request);
       const live = connected(hub);
       return json(await live.create(
         text, [], (body.title as string | null) || null, (body.cwd as string | null) || null,
-        Boolean(body.yolo), Boolean(body.archived), body.from || null, store.spawnPick(body),
+        Boolean(body.yolo), Boolean(body.archived), body.from || null, await portalState.spawnPick(body, activeProfile()),
       ));
     },
     "GET /sessions/{session}": async (request, params) => {
@@ -97,15 +101,16 @@ function sessionRoutes({ store, hub, groups, chatRefs }: LocalDeps): Record<stri
     },
     "POST /sessions/{session}/group": groups.setGroup,
     "POST /sessions/{session}/meta": groups.setThreadMeta,
-    "GET /sessions/{session}/prs": async (_request, params) => json(await refs.prsForSession(store, sessionParam(params))),
+    "GET /sessions/{session}/prs": async (_request, params) => json(await refs.prsForSession(await stateDb.portalState(), sessionParam(params))),
     "POST /sessions/{session}/prs": async (request, params) => {
+      const portalState = await stateDb.portalState();
       const session = sessionParam(params);
       const raw = await readJson(request);
       const [repo, number, url] = parsePrRef(raw);
       const body = object(raw);
       const clean = (key: string, fallback = "") => (typeof body[key] === "string" ? body[key] : fallback).trim();
       const chat = await refs.toChat(session);
-      const attached = store.attachSessionPr(chat ?? session, {
+      const attached = await portalState.attachSessionPr(chat ?? session, {
         repo, number, url, title: clean("title"), branch: clean("branch"), base: clean("base"), state: clean("state", "open").toLowerCase(),
       });
       await hub.broadcast({ kind: "prs.changed" });
@@ -113,11 +118,12 @@ function sessionRoutes({ store, hub, groups, chatRefs }: LocalDeps): Record<stri
       return json(attached.session === live ? attached : { ...attached, session: live });
     },
     "DELETE /sessions/{session}/prs/{owner}/{repo}/{number}": async (_request, params) => {
+      const portalState = await stateDb.portalState();
       const session = sessionParam(params);
       const [repo, number] = parsePrRef({ repo: `${params.owner}/${params.repo}`, number: params.number });
       const chat = await refs.toChat(session);
-      const removedChat = chat ? store.detachSessionPr(chat, repo, number) : false;
-      const removedLegacy = !chat || chat !== session ? store.detachSessionPr(session, repo, number) : false;
+      const removedChat = chat ? await portalState.detachSessionPr(chat, repo, number) : false;
+      const removedLegacy = !chat || chat !== session ? await portalState.detachSessionPr(session, repo, number) : false;
       const removed = removedChat || removedLegacy;
       if (removed) await hub.broadcast({ kind: "prs.changed" });
       return json({ removed, session, pr: `${repo}#${number}` });

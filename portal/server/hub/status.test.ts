@@ -130,6 +130,7 @@ test("portal pulls active_turns on connect even when the agent does not push syn
   cleanups.push(() => store.close());
 
   const app = createPortal({ data: dir, origin: "http://127.0.0.1:8797", contact: "mailto:test@example.test", home: dir, webRoot: dir }, store);
+  cleanups.push(() => app.close());
   const local = app.serveLocal(0);
   cleanups.push(() => local.stop(true));
 

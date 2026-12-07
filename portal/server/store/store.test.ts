@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BadRequestError } from "../errors.ts";
 import { Store } from "./store.ts";
 
 function makeStore(now = 1_700_000_000) {
@@ -43,49 +42,6 @@ test("passkeys, logins, setup links, and revocation work end to end", () => {
     const token2 = store.startLogin(credId);
     store.removeCredential(credId);
     expect(store.login(token2)).toBeNull();
-  } finally {
-    ctx.cleanup();
-  }
-});
-
-test("chat groups, membership, thread metadata, and model picks persist and validate", () => {
-  const ctx = makeStore();
-  try {
-    const { store } = ctx;
-    const g = store.createGroup("Infra", null, "Keep deploys green");
-    expect(g.name).toBe("Infra");
-    expect(() => store.createGroup("infra")).toThrow(BadRequestError);
-
-    store.setChatGroup("chat-1", g.id);
-    expect(store.groupChats(g.id)).toEqual(["chat-1"]);
-    expect(store.chatGroups().get("chat-1")?.id).toBe(g.id);
-
-    const meta = store.setThreadMeta("chat-1", {
-      task_state: "working",
-      summary: "Deploying staging",
-      links: [{ label: "PR #1", url: "https://github.com/org/repo/pull/1", kind: "pr" }],
-    });
-    expect(meta.task_state).toBe("working");
-    expect(store.threadMetaMap().get("chat-1")?.summary).toBe("Deploying staging");
-    expect(() => store.setThreadMeta("chat-1", { task_state: "bogus" })).toThrow(BadRequestError);
-
-    const picks = store.putModelPreset({
-      id: "fast",
-      name: "Fast",
-      icon: "zap",
-      pick: { provider: "openai", model: "gpt-4o-mini", effort: "low", speed: "fast" },
-    });
-    expect(picks.presets).toHaveLength(1);
-    expect(store.findPreset("fast").name).toBe("Fast");
-    expect(store.findPreset("FAST").id).toBe("fast");
-
-    const starred = store.toggleModelFavorite({ provider: "openai", model: "gpt-4o-mini" });
-    expect(starred.favorites).toHaveLength(1);
-    expect(store.toggleModelFavorite({ provider: "openai", model: "gpt-4o-mini" }).favorites).toHaveLength(0);
-
-    store.deleteGroup(g.id);
-    expect(store.groups()).toHaveLength(0);
-    expect(store.chatGroups().size).toBe(0);
   } finally {
     ctx.cleanup();
   }

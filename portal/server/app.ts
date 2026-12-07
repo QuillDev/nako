@@ -6,10 +6,8 @@ import type { Server } from "bun";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveDatabaseTarget } from "../../agent/src/config/index.ts";
-import { isPostgresUrl, readOnlyDatabase, type AppDatabase } from "../../agent/src/db/database.ts";
 import type { SessionRow } from "../../agent/src/db/schemas.ts";
-import { SessionStore } from "../../agent/src/db/sessions.ts";
+import type { SessionStore } from "../../agent/src/db/sessions.ts";
 import { LinkConnectionError } from "../../shared/portal-peer.ts";
 import { readThreadPage, readThreadStatus } from "../../agent/src/transports/thread-page.ts";
 import { Pusher, Vapid } from "./auth/push.ts";
@@ -42,6 +40,7 @@ import { signupRoutes } from "./routes/signup.ts";
 import { staticRoutes } from "./routes/static.ts";
 import { voiceRoutes } from "./routes/voice.ts";
 import { Sockets, loginRoutes as wsLoginRoutes, socketRoutes } from "./routes/ws.ts";
+import { StateDbPool } from "./state-db.ts";
 import type { Store } from "./store/store.ts";
 import { Voice } from "./voice/voice.ts";
 
@@ -65,7 +64,7 @@ export type PortalOptions = {
   callTimeoutMs?: number;
 };
 
-function gatewayChanged(hub: Hub, store: Store, inspector: GroupInspector, ops: MachineOps, shown: ShownFiles, chatRefs: ChatRefs) {
+function gatewayChanged(hub: Hub, store: Store, stateDb: StateDbPool, inspector: GroupInspector, ops: MachineOps, shown: ShownFiles, chatRefs: ChatRefs) {
   return async (connected: boolean) => {
     shown.clear();
     chatRefs.clear();
@@ -83,7 +82,7 @@ function gatewayChanged(hub: Hub, store: Store, inspector: GroupInspector, ops: 
       hub.invalidateModels();
       hub.connected = true;
       try {
-        await chatRefs.migrate(store);
+        await chatRefs.migrate(await stateDb.portalState());
       } catch (error) {
         console.warn("portal: migrating stored chat refs failed:", error);
       }
@@ -138,24 +137,18 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
   link.serve(hub);
 
   const activeHome = () => link.activeHome ?? home;
-  const offline = new Offline(activeHome);
+  const stateDb = new StateDbPool(activeHome, { clock, portalDb: store.db });
+  const offline = new Offline(stateDb);
 
   async function offlineRead(session: string, read: (db: SessionStore, row: SessionRow) => Promise<unknown>) {
-    let db: AppDatabase | undefined;
     try {
-      const root = activeHome();
-      const path = resolveDatabaseTarget(root);
-      if (isPostgresUrl(path)) throw new LinkConnectionError("Offline paging requires a local SQLite store");
-      db = readOnlyDatabase(path);
-      const sessions = new SessionStore(db);
+      const sessions = await stateDb.sessions();
       const row = await sessions.getSession(session);
       if (!row || row.source !== "portal" || (row.profile_name ?? "default") !== store.meta("profile", "default")) return null;
       return await read(sessions, row);
     } catch (error) {
       if (error instanceof LinkConnectionError) throw error;
       throw new LinkConnectionError("Paged offline history is unavailable for this store");
-    } finally {
-      await db?.close();
     }
   }
 
@@ -175,24 +168,24 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
     title_of: (session) => offline.titleOf(session),
     session_of: (chat) => offline.sessionOf(chat, String(store.meta("profile", "default"))),
     sessions_of: (chats) => offline.sessionsOf(chats, String(store.meta("profile", "default"))),
-    search_sessions: (text) => offline.searchSessions(text),
+    search_sessions: (text) => offline.searchSessions(text, String(store.meta("profile", "default"))),
   };
 
   const environments = config.environmentsCommand
     ? new Environments(config.environmentsCommand, { stopCommand: config.environmentsStopCommand ?? null })
     : null;
-  const inspector = new GroupInspector(activeHome, { previewHosts: previewHostsFor(config.origin), ownHosts: [origin.hostname], clock });
+  const inspector = new GroupInspector(stateDb, { previewHosts: previewHostsFor(config.origin), ownHosts: [origin.hostname], clock });
   const load = new MachineLoad();
   const api = hub as unknown as HubApi;
   const chatRefs = chatRefsForHub(api);
-  const groups = groupHandlers({ store, hub: api, inspector, chatRefs, readOnly: false, clock });
+  const groups = groupHandlers({ store, stateDb, hub: api, inspector, chatRefs, readOnly: false, clock });
   const shown = new ShownFiles(clock);
   const sockets = new Sockets(api);
   const ops = new MachineOps(config.data, home, config.hermes ?? null, api, { agentName: config.agent ?? null });
   void ops.refresh().catch((error) => console.warn("portal: reading the agent version failed:", error));
   const panel = restartPanel(store, api, ops);
   panel.lifecycle();
-  link.onChange = gatewayChanged(hub, store, inspector, ops, shown, chatRefs);
+  link.onChange = gatewayChanged(hub, store, stateDb, inspector, ops, shown, chatRefs);
 
   const agent = {
     call: (method: string, ...args: unknown[]) => link.call(method, ...args),
@@ -207,6 +200,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
     ...signupRoutes(store, origin, ceremonies, cert),
     ...accountRoutes(store, origin, {
       data: config.data,
+      stateDb,
       androidCert: cert,
       androidReleaseDir: config.androidReleaseDir || undefined,
       desktopReleaseDir: config.desktopReleaseDir || undefined,
@@ -222,7 +216,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
       call: agent.call,
       offline,
     }),
-    ...sessionsRoutes(store, origin, hub, shown, { inspector, chatRefs }),
+    ...sessionsRoutes(store, origin, hub, shown, { stateDb, inspector, chatRefs }),
     ...fileRoutes(store, origin, hub, shown),
     ...wsLoginRoutes(store, origin, sockets),
     ...ownerRoutes(store, origin, {
@@ -256,7 +250,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
     const token = readFileSync(join(config.data, "local-token"), "utf8").trim();
     let server: Server<GatewaySocket> | undefined;
     const gateway: Handler = (request) => link.handle(request, server!) as Response;
-    const app = localApp(token, { store, hub: api, groups, chatRefs, gateway });
+    const app = localApp(token, { store, stateDb, hub: api, groups, chatRefs, gateway });
     server = Bun.serve<GatewaySocket>({
       hostname: "127.0.0.1",
       port,
@@ -266,5 +260,5 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
     return server;
   }
 
-  return { hub, link, agent, routes, handler, serveLocal, shown, sockets };
+  return { hub, link, agent, routes, handler, serveLocal, shown, sockets, stateDb, close: () => stateDb.close() };
 }

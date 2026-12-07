@@ -10,6 +10,7 @@ import { fitImageForModelSync, sniffImageType } from "./tools/vision.ts";
 import { type MessageSender, SessionStore } from "./db/sessions.ts";
 import { GatewayView } from "./db/gateway-view.ts";
 import { PlatformLog } from "./db/platform-log.ts";
+import { PortalStateStore } from "./db/portal-state.ts";
 import { VoteStore } from "./db/votes.ts";
 import { AccessStore } from "./db/access.ts";
 import { ConfigStore } from "./db/config.ts";
@@ -286,6 +287,7 @@ export class NakoRuntime {
   readonly config: ConfigStore;
   readonly platformLog: PlatformLog;
   readonly gatewayView: GatewayView;
+  readonly portalState: PortalStateStore;
   facade: AgentRuntimeFacade;
   #profile: string;
   readonly #vaults = new Map<string, SecretsVault>();
@@ -303,6 +305,7 @@ export class NakoRuntime {
     this.votes = new VoteStore(this.store);
     this.access = new AccessStore(this.store);
     this.config = new ConfigStore(this.store);
+    this.portalState = new PortalStateStore(options.database);
     this.platformLog = new PlatformLog(this.store);
     this.gatewayView = new GatewayView(this.store);
     this.facade = options.facade ?? createStubFacade();

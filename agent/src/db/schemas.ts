@@ -141,6 +141,40 @@ export const ReplyVoteRowSchema = z.object({
 
 export type ReplyVoteRow = z.infer<typeof ReplyVoteRowSchema>;
 
+export interface ChatGroupRow {
+  id: string;
+  name: string;
+  color: string;
+  goal: string;
+  lead_session: string | null;
+  created_at: number;
+}
+
+export interface ChatGroupMemberRow {
+  chat: string;
+  group_id: string;
+}
+
+export interface ChatThreadMetaRow {
+  chat: string;
+  task_state: string | null;
+  summary: string;
+  links_json: string;
+  updated_at: number;
+}
+
+export interface SessionPrRow {
+  session: string;
+  repo: string;
+  number: number;
+  url: string;
+  title: string;
+  branch: string;
+  base: string;
+  state: string;
+  linked_at: number;
+}
+
 export interface Database {
   sessions: SessionRow;
   messages: Omit<MessageRow, "id"> & { id: Generated<number> };
@@ -158,4 +192,8 @@ export interface Database {
     /** 1 when the row was rebuilt from platform history rather than logged as it happened. */
     backfilled: Generated<number>;
   };
+  chat_groups: ChatGroupRow;
+  chat_group_members: ChatGroupMemberRow;
+  chat_thread_meta: ChatThreadMetaRow;
+  session_prs: SessionPrRow;
 }

@@ -9,7 +9,7 @@ use crate::ui::{avatar_el, needs_custom_window_controls, window_controls};
 use rune::{Cx, El, ScrollSpec, SurfaceFit, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
-    Markdown, Spinner, TextInput, scroll_bar,
+    Markdown, Placement, Popover, Spinner, TextInput, scroll_bar,
 };
 
 const APPROVAL_LABELS: &[(&str, &str)] = &[
@@ -19,7 +19,13 @@ const APPROVAL_LABELS: &[(&str, &str)] = &[
     ("deny", "Deny"),
 ];
 
-pub fn header(s: &AppState, k: &Kit, c: &NakoColors, cx: &mut Cx<AppState>) -> El {
+pub fn header(
+    s: &AppState,
+    k: &Kit,
+    c: &NakoColors,
+    cx: &mut Cx<AppState>,
+    layer: &mut Vec<El>,
+) -> El {
     let insets = cx.chrome_insets();
     let title = match &s.route {
         ActiveRoute::NewChat => "New chat".to_owned(),
@@ -35,11 +41,15 @@ pub fn header(s: &AppState, k: &Kit, c: &NakoColors, cx: &mut Cx<AppState>) -> E
                     .map(|r| r.title.clone())
             })
             .unwrap_or_else(|| "Chat".to_owned()),
+        ActiveRoute::Settings(page) => format!("Settings · {}", page.label()),
+        ActiveRoute::Docs => "Docs".to_owned(),
     };
 
     let open_in_browser_url = match &s.route {
         ActiveRoute::Chat(id) => format!("{}/#/c/{id}", s.origin_str()),
         ActiveRoute::NewChat => format!("{}/#/new", s.origin_str()),
+        ActiveRoute::Settings(_) => format!("{}/#/settings", s.origin_str()),
+        ActiveRoute::Docs => format!("{}/#/docs", s.origin_str()),
     };
 
     let mut bar = row()
@@ -75,6 +85,24 @@ pub fn header(s: &AppState, k: &Kit, c: &NakoColors, cx: &mut Cx<AppState>) -> E
     );
 
     if let ActiveRoute::Chat(ref id) = s.route {
+        // Background processes popover when active or present
+        if !s.processes.is_empty() {
+            bar = bar.child(processes_popover(s, id, k, c, layer));
+        }
+
+        // In-chat Find toggle
+        bar = bar.child(
+            IconButton::new(&icons::SEARCH)
+                .variant(IconButtonVariant::Ghost)
+                .pressed(s.chat_find_open)
+                .label("Find in chat")
+                .on_press(|s: &mut AppState| {
+                    s.chat_find_open = !s.chat_find_open;
+                    s.chat_find_idx = 0;
+                })
+                .build(k),
+        );
+
         let rid = id.clone();
         bar = bar.child(
             IconButton::new(&icons::REFRESH)
@@ -84,6 +112,9 @@ pub fn header(s: &AppState, k: &Kit, c: &NakoColors, cx: &mut Cx<AppState>) -> E
                     s.send_cmd(BackendCmd::LoadSession {
                         id: rid.clone(),
                         refresh: true,
+                    });
+                    s.send_cmd(BackendCmd::LoadProcesses {
+                        session: rid.clone(),
                     });
                 })
                 .build(k),
@@ -105,6 +136,108 @@ pub fn header(s: &AppState, k: &Kit, c: &NakoColors, cx: &mut Cx<AppState>) -> E
     }
 
     bar
+}
+
+fn processes_popover(
+    s: &AppState,
+    session_id: &str,
+    k: &Kit,
+    c: &NakoColors,
+    layer: &mut Vec<El>,
+) -> El {
+    let running_count = s.processes.iter().filter(|p| p.running).count();
+    let label = if running_count > 0 {
+        format!("{running_count} running")
+    } else {
+        format!("{} jobs", s.processes.len())
+    };
+    let trigger = row()
+        .key("processes-trigger")
+        .role("button")
+        .label("Background processes")
+        .focusable(true)
+        .center_y()
+        .gap(5.0)
+        .px(8.0)
+        .py(4.0)
+        .radius(999.0)
+        .fill(c.secondary)
+        .border(1.0, c.border)
+        .hover_fill(c.hover)
+        .on_press(|s: &mut AppState| {
+            let next = !s.processes_open;
+            s.close_popovers();
+            s.processes_open = next;
+        })
+        .child(icon(&icons::TERMINAL, 12.0).color(if running_count > 0 {
+            c.status_working
+        } else {
+            c.muted_fg
+        }))
+        .child(text(label).font(k.ty.small).color(c.fg));
+
+    let mut list = col().w_full().max_h(260.0).gap(6.0).scroll(ScrollSpec::default());
+    for proc in &s.processes {
+        let sid = session_id.to_owned();
+        let pid = proc.id.clone();
+        let dot_color = if proc.running {
+            c.status_working
+        } else if proc.exit_code.unwrap_or(0) == 0 {
+            c.status_online
+        } else {
+            c.destructive
+        };
+        list = list.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(c.secondary)
+                .child(el().size(7.0, 7.0).radius(3.5).fill(dot_color))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text(&proc.command).font(k.ty.mono).color(c.fg).truncate())
+                        .child(
+                            text(if proc.running {
+                                "running".to_owned()
+                            } else {
+                                format!("exit {}", proc.exit_code.unwrap_or(0))
+                            })
+                            .font(k.ty.small)
+                            .color(c.muted_fg),
+                        ),
+                )
+                .child(
+                    Button::new("Log")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| {
+                            s.processes_open = false;
+                            s.send_cmd(BackendCmd::LoadProcessLog {
+                                session: sid.clone(),
+                                process_id: pid.clone(),
+                            });
+                        })
+                        .build(k),
+                ),
+        );
+    }
+
+    Popover::new("processes-popover")
+        .trigger(trigger)
+        .open(s.processes_open)
+        .placement(Placement::BottomEnd)
+        .width(340.0)
+        .padding(10.0)
+        .on_close(|s: &mut AppState| s.processes_open = false)
+        .child(list)
+        .build(k, layer)
 }
 
 pub fn body(s: &AppState, k: &Kit, c: &NakoColors, _layer: &mut Vec<El>) -> El {
@@ -138,6 +271,10 @@ pub fn body(s: &AppState, k: &Kit, c: &NakoColors, _layer: &mut Vec<El>) -> El {
         );
     }
 
+    if s.chat_find_open && matches!(s.route, ActiveRoute::Chat(_)) {
+        outer = outer.child(chat_find_bar(s, k, c));
+    }
+
     match &s.route {
         ActiveRoute::NewChat => outer.child(empty_new_chat(s, k, c)),
         ActiveRoute::Chat(_) => {
@@ -161,7 +298,112 @@ pub fn body(s: &AppState, k: &Kit, c: &NakoColors, _layer: &mut Vec<El>) -> El {
                 outer.child(empty_new_chat(s, k, c))
             }
         }
+        ActiveRoute::Settings(_) | ActiveRoute::Docs => outer,
     }
+}
+
+fn count_chat_matches(s: &AppState) -> usize {
+    let q = s.chat_find_input.text.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return 0;
+    }
+    let Some(ref cur) = s.current else {
+        return 0;
+    };
+    cur.messages
+        .iter()
+        .filter(|m| match m {
+            crate::model::HistoryMessage::User { text, .. }
+            | crate::model::HistoryMessage::Assistant { text, .. } => {
+                text.to_ascii_lowercase().contains(&q)
+            }
+            crate::model::HistoryMessage::Tool { name, context, .. } => {
+                name.to_ascii_lowercase().contains(&q)
+                    || context
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains(&q)
+            }
+        })
+        .count()
+}
+
+fn chat_find_bar(s: &AppState, k: &Kit, c: &NakoColors) -> El {
+    let total = count_chat_matches(s);
+    let q_nonempty = !s.chat_find_input.text.trim().is_empty();
+    let status = if !q_nonempty {
+        String::new()
+    } else if total == 0 {
+        "0 matches".to_owned()
+    } else {
+        format!("{} / {}", (s.chat_find_idx % total) + 1, total)
+    };
+
+    row()
+        .key("chat-find-bar")
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .px(16.0)
+        .py(8.0)
+        .fill(c.card)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border)
+        .child(
+            el().w(260.0).child(
+                TextInput::new(&s.chat_find_input)
+                    .width(None)
+                    .placeholder("Find in chat...")
+                    .label("Find in chat")
+                    .on_edit(|s: &mut AppState| &mut s.chat_find_input)
+                    .on_change(|s: &mut AppState, _| s.chat_find_idx = 0)
+                    .on_submit(move |s: &mut AppState, _| {
+                        let count = count_chat_matches(s);
+                        if count > 0 {
+                            s.chat_find_idx = (s.chat_find_idx + 1) % count;
+                        }
+                    })
+                    .build(k)
+                    .key("chat-find-input"),
+            ),
+        )
+        .child(text(status).font(k.ty.small).color(c.muted_fg))
+        .child(
+            Button::new("Prev")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| {
+                    let count = count_chat_matches(s);
+                    if count > 0 {
+                        s.chat_find_idx = if s.chat_find_idx == 0 {
+                            count - 1
+                        } else {
+                            s.chat_find_idx - 1
+                        };
+                    }
+                })
+                .build(k),
+        )
+        .child(
+            Button::new("Next")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| {
+                    let count = count_chat_matches(s);
+                    if count > 0 {
+                        s.chat_find_idx = (s.chat_find_idx + 1) % count;
+                    }
+                })
+                .build(k),
+        )
+        .child(el().grow(1.0))
+        .child(
+            IconButton::new(&icons::CLOSE)
+                .variant(IconButtonVariant::Ghost)
+                .label("Close find")
+                .on_press(|s: &mut AppState| s.chat_find_open = false)
+                .build(k),
+        )
 }
 
 fn empty_new_chat(s: &AppState, k: &Kit, c: &NakoColors) -> El {
@@ -195,6 +437,12 @@ fn transcript_view(s: &AppState, cur: &crate::model::OpenSession, k: &Kit, c: &N
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let blocks = build_transcript_blocks(&cur.messages, notes);
+    let find_q = if s.chat_find_open {
+        let q = s.chat_find_input.text.trim().to_ascii_lowercase();
+        (!q.is_empty()).then_some(q)
+    } else {
+        None
+    };
 
     let mut stream = col().w_full().max_w(780.0).gap(16.0).px(20.0).py(20.0);
 
@@ -255,7 +503,14 @@ fn transcript_view(s: &AppState, cur: &crate::model::OpenSession, k: &Kit, c: &N
     }
 
     for block in blocks {
-        stream = stream.child(render_block(s, &cur.session, block, k, c));
+        stream = stream.child(render_block(
+            s,
+            &cur.session,
+            block,
+            find_q.as_deref(),
+            k,
+            c,
+        ));
     }
 
     // Live streaming turn (tools + streaming reply).
@@ -283,7 +538,7 @@ fn transcript_view(s: &AppState, cur: &crate::model::OpenSession, k: &Kit, c: &N
         }
     }
 
-    // Pending approval / clarify requests.
+    // Pending approval / clarify requests (secret requests take over the composer dock).
     for req in &cur.requests {
         if req.method != "secret" {
             stream = stream.child(render_request(s, req, k, c));
@@ -309,6 +564,7 @@ fn render_block(
     s: &AppState,
     session_id: &str,
     block: TranscriptBlock,
+    find_q: Option<&str>,
     k: &Kit,
     c: &NakoColors,
 ) -> El {
@@ -331,6 +587,7 @@ fn render_block(
             images,
             steered,
         } => {
+            let matched = find_q.is_some_and(|q| body.to_ascii_lowercase().contains(q));
             let mut bubble = col()
                 .max_w(580.0)
                 .gap(8.0)
@@ -338,7 +595,10 @@ fn render_block(
                 .py(10.0)
                 .radius(16.0)
                 .fill(c.user_bubble)
-                .border(1.0, c.border);
+                .border(
+                    if matched { 1.5 } else { 1.0 },
+                    if matched { c.primary } else { c.border },
+                );
 
             if !body.is_empty() {
                 bubble = bubble.child(
@@ -376,12 +636,19 @@ fn render_block(
             row_id,
             text: body,
             files,
+            secrets,
             at,
             reasoning,
             label,
             sender_title,
         } => {
+            let matched = find_q.is_some_and(|q| body.to_ascii_lowercase().contains(q));
             let mut msg = col().key(key.clone()).w_full().gap(8.0);
+            if matched {
+                msg = msg
+                    .pl(10.0)
+                    .border_sides([0.0, 0.0, 0.0, 2.0], c.primary);
+            }
 
             if let Some(title) = sender_title.or(label) {
                 msg = msg.child(
@@ -454,6 +721,10 @@ fn render_block(
 
             if !files.is_empty() {
                 msg = msg.child(media_strip(s, session_id, row_id, &files, k, c));
+            }
+
+            for secret_name in secrets {
+                msg = msg.child(secret_share_card(s, &secret_name, k, c));
             }
 
             if let Some(ts) = at {
@@ -543,6 +814,75 @@ fn render_block(
                     .selectable(true),
             ),
     }
+}
+
+fn secret_share_card(s: &AppState, name: &str, k: &Kit, c: &NakoColors) -> El {
+    let revealed = s.revealed_secrets.get(name);
+    let n_rev = name.to_owned();
+    let n_copy = name.to_owned();
+
+    let mut card = col()
+        .key(format!("secret-card-{name}"))
+        .w_full()
+        .max_w(420.0)
+        .gap(6.0)
+        .px(12.0)
+        .py(9.0)
+        .radius(10.0)
+        .fill(c.card)
+        .border(1.0, c.border_strong)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(icon(&icons::KEY, 14.0).color(c.primary))
+                .child(text(name).font(k.ty.mono).color(c.fg).grow(1.0).truncate())
+                .child(
+                    Button::new(if revealed.is_some() { "Hide" } else { "Reveal" })
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| {
+                            if s.revealed_secrets.remove(&n_rev).is_none() {
+                                if s.demo_mode {
+                                    s.revealed_secrets
+                                        .insert(n_rev.clone(), "demo-secret-value-****".into());
+                                } else {
+                                    s.send_cmd(BackendCmd::RevealSecret {
+                                        name: n_rev.clone(),
+                                        copy: false,
+                                    });
+                                }
+                            }
+                        })
+                        .build(k),
+                )
+                .child(
+                    IconButton::new(&icons::COPY)
+                        .variant(IconButtonVariant::Ghost)
+                        .label(format!("Copy {name}"))
+                        .on_press(move |s: &mut AppState| {
+                            s.send_cmd(BackendCmd::RevealSecret {
+                                name: n_copy.clone(),
+                                copy: true,
+                            });
+                        })
+                        .build(k),
+                ),
+        );
+
+    if let Some(val) = revealed {
+        card = card.child(
+            el().w_full()
+                .px(8.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(c.secondary)
+                .child(text(val).font(k.ty.mono).color(c.fg).wrap().selectable(true)),
+        );
+    }
+
+    card
 }
 
 fn render_tools_group(
@@ -833,7 +1173,14 @@ fn render_request(s: &AppState, req: &PortalRequest, k: &Kit, c: &NakoColors) ->
                 .radius(12.0)
                 .fill(c.card)
                 .border(1.0, c.border_strong);
-            for q in req.params.questions.iter().flatten() {
+            let questions = req.params.questions.as_deref().unwrap_or(&[]);
+            for q in questions {
+                let current_val = s
+                    .clarify_answers
+                    .get(&req.id)
+                    .and_then(|m| m.get(&q.qid))
+                    .map(|e| e.text.clone())
+                    .unwrap_or_default();
                 let mut qcol = col()
                     .w_full()
                     .gap(8.0)
@@ -844,12 +1191,17 @@ fn render_request(s: &AppState, req: &PortalRequest, k: &Kit, c: &NakoColors) ->
                         let rid = req.id.clone();
                         let qid = q.qid.clone();
                         let val = choice.clone();
+                        let active = current_val == *choice;
                         chips = chips.child(
                             Button::new(choice)
-                                .variant(ButtonVariant::Neutral)
+                                .variant(if active {
+                                    ButtonVariant::Submit
+                                } else {
+                                    ButtonVariant::Neutral
+                                })
                                 .control_size(ControlSize::Small)
                                 .on_press(move |s: &mut AppState| {
-                                    s.answer_clarify(rid.clone(), qid.clone(), val.clone());
+                                    s.set_clarify_choice(&rid, &qid, val.clone());
                                 })
                                 .build(k),
                         );
@@ -865,11 +1217,10 @@ fn render_request(s: &AppState, req: &PortalRequest, k: &Kit, c: &NakoColors) ->
                 let rid_e = req.id.clone();
                 let qid_e = q.qid.clone();
                 let rid_s = req.id.clone();
-                let qid_s = q.qid.clone();
                 qcol = qcol.child(
                     TextInput::new(&edit)
                         .width(None)
-                        .placeholder("Type your answer and press Enter")
+                        .placeholder("Type your answer...")
                         .label(&q.question)
                         .on_edit(move |s: &mut AppState| {
                             s.clarify_answers
@@ -879,20 +1230,22 @@ fn render_request(s: &AppState, req: &PortalRequest, k: &Kit, c: &NakoColors) ->
                                 .or_default()
                         })
                         .on_submit(move |s: &mut AppState, _| {
-                            let val = s
-                                .clarify_answers
-                                .get(&rid_s)
-                                .and_then(|m| m.get(&qid_s))
-                                .map(|e| e.text.trim().to_owned())
-                                .unwrap_or_default();
-                            if !val.is_empty() {
-                                s.answer_clarify(rid_s.clone(), qid_s.clone(), val);
-                            }
+                            s.submit_clarify(rid_s.clone());
                         })
                         .build(k),
                 );
                 card = card.child(qcol);
             }
+            let rid_submit = req.id.clone();
+            card = card.child(
+                row().w_full().justify_end().child(
+                    Button::new("Send answers")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| s.submit_clarify(rid_submit.clone()))
+                        .build(k),
+                ),
+            );
             card
         }
         _ => el()

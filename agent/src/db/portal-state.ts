@@ -601,7 +601,7 @@ export class PortalStateStore {
       chain.push(parent);
       parent = found.parent_session_id;
     }
-    return chain.reverse();
+    return chain.toReversed();
   }
 
   async portalSessionsForChats(chats: readonly string[]) {
@@ -642,6 +642,107 @@ export type PortalStateMigrationResult = {
   picks: number;
 };
 
+async function migrateChatGroups(portalDb: BunSqlite, trx: Kysely<Database>): Promise<number> {
+  const cols = new Set((portalDb.query("PRAGMA table_info(chat_groups)").values() as unknown[][]).map((r) => String(r[1] ?? "")));
+  const goalCol = cols.has("goal") ? "goal" : "''";
+  const leadCol = cols.has("lead_session") ? "lead_session" : "NULL";
+  const rows = portalDb.query(`SELECT id, name, color, ${goalCol}, ${leadCol}, created_at FROM chat_groups`).values() as unknown[][];
+  let count = 0;
+  for (const r of rows) {
+    const res = await trx
+      .insertInto("chat_groups")
+      .values({
+        id: String(r[0]),
+        name: String(r[1]),
+        color: String(r[2]),
+        goal: r[3] ? String(r[3]) : "",
+        lead_session: typeof r[4] === "string" && r[4] ? r[4] : null,
+        created_at: Number(r[5] ?? 0),
+      })
+      .onConflict((oc) => oc.column("id").doNothing())
+      .executeTakeFirst();
+    count += Number(res.numInsertedOrUpdatedRows ?? 0);
+  }
+  return count;
+}
+
+async function migrateChatGroupMembers(portalDb: BunSqlite, trx: Kysely<Database>): Promise<number> {
+  const rows = portalDb.query("SELECT chat, group_id FROM chat_group_members").values() as unknown[][];
+  let count = 0;
+  for (const r of rows) {
+    const res = await trx
+      .insertInto("chat_group_members")
+      .values({ chat: String(r[0]), group_id: String(r[1]) })
+      .onConflict((oc) => oc.column("chat").doNothing())
+      .executeTakeFirst();
+    count += Number(res.numInsertedOrUpdatedRows ?? 0);
+  }
+  return count;
+}
+
+async function migrateChatThreadMeta(portalDb: BunSqlite, trx: Kysely<Database>): Promise<number> {
+  const rows = portalDb.query("SELECT chat, task_state, summary, links_json, updated_at FROM chat_thread_meta").values() as unknown[][];
+  let count = 0;
+  for (const r of rows) {
+    const res = await trx
+      .insertInto("chat_thread_meta")
+      .values({
+        chat: String(r[0]),
+        task_state: typeof r[1] === "string" ? r[1] : null,
+        summary: r[2] ? String(r[2]) : "",
+        links_json: r[3] ? String(r[3]) : "[]",
+        updated_at: Number(r[4] ?? 0),
+      })
+      .onConflict((oc) => oc.column("chat").doNothing())
+      .executeTakeFirst();
+    count += Number(res.numInsertedOrUpdatedRows ?? 0);
+  }
+  return count;
+}
+
+async function migrateSessionPrs(portalDb: BunSqlite, trx: Kysely<Database>): Promise<number> {
+  const rows = portalDb.query("SELECT session, repo, number, url, title, branch, base, state, linked_at FROM session_prs").values() as unknown[][];
+  let count = 0;
+  for (const r of rows) {
+    const res = await trx
+      .insertInto("session_prs")
+      .values({
+        session: String(r[0]),
+        repo: String(r[1]),
+        number: Number(r[2]),
+        url: String(r[3]),
+        title: r[4] ? String(r[4]) : "",
+        branch: r[5] ? String(r[5]) : "",
+        base: r[6] ? String(r[6]) : "",
+        state: r[7] ? String(r[7]) : "open",
+        linked_at: Number(r[8] ?? 0),
+      })
+      .onConflict((oc) => oc.columns(["session", "repo", "number"]).doNothing())
+      .executeTakeFirst();
+    count += Number(res.numInsertedOrUpdatedRows ?? 0);
+  }
+  return count;
+}
+
+async function migrateLegacyPicks(portalDb: BunSqlite, trx: Kysely<Database>): Promise<number> {
+  const rows = portalDb.query(
+    "SELECT key, value FROM meta WHERE key = 'model_presets' OR key LIKE 'model_presets:%' OR key = 'model_favorites'",
+  ).values() as unknown[][];
+  let count = 0;
+  for (const r of rows) {
+    const legacyKey = String(r[0]);
+    const value = String(r[1]);
+    const nextKey = legacyKey === "model_favorites" ? FAVORITES_KEY : `portal:${legacyKey}`;
+    const res = await trx
+      .insertInto("kv")
+      .values({ key: nextKey, value })
+      .onConflict((oc) => oc.column("key").doNothing())
+      .executeTakeFirst();
+    count += Number(res.numInsertedOrUpdatedRows ?? 0);
+  }
+  return count;
+}
+
 /**
  * Idempotently copies legacy chat groups, thread metadata, PR links, and model presets/favorites
  * from an existing portal.db SQLite handle into the unified AppDatabase (SQLite or Postgres).
@@ -664,96 +765,11 @@ export async function migratePortalStateFromSqlite(
     const check = await trx.selectFrom("kv").select("value").where("key", "=", MIGRATION_KEY).executeTakeFirst();
     if (check) return;
 
-    if (tables.has("chat_groups")) {
-      const cols = new Set((portalDb.query("PRAGMA table_info(chat_groups)").values() as unknown[][]).map((r) => String(r[1] ?? "")));
-      const goalCol = cols.has("goal") ? "goal" : "''";
-      const leadCol = cols.has("lead_session") ? "lead_session" : "NULL";
-      const rows = portalDb.query(`SELECT id, name, color, ${goalCol}, ${leadCol}, created_at FROM chat_groups`).values() as unknown[][];
-      for (const r of rows) {
-        const res = await trx
-          .insertInto("chat_groups")
-          .values({
-            id: String(r[0]),
-            name: String(r[1]),
-            color: String(r[2]),
-            goal: r[3] ? String(r[3]) : "",
-            lead_session: typeof r[4] === "string" && r[4] ? r[4] : null,
-            created_at: Number(r[5] ?? 0),
-          })
-          .onConflict((oc) => oc.column("id").doNothing())
-          .executeTakeFirst();
-        groups += Number(res.numInsertedOrUpdatedRows ?? 0);
-      }
-    }
-
-    if (tables.has("chat_group_members")) {
-      const rows = portalDb.query("SELECT chat, group_id FROM chat_group_members").values() as unknown[][];
-      for (const r of rows) {
-        const res = await trx
-          .insertInto("chat_group_members")
-          .values({ chat: String(r[0]), group_id: String(r[1]) })
-          .onConflict((oc) => oc.column("chat").doNothing())
-          .executeTakeFirst();
-        members += Number(res.numInsertedOrUpdatedRows ?? 0);
-      }
-    }
-
-    if (tables.has("chat_thread_meta")) {
-      const rows = portalDb.query("SELECT chat, task_state, summary, links_json, updated_at FROM chat_thread_meta").values() as unknown[][];
-      for (const r of rows) {
-        const res = await trx
-          .insertInto("chat_thread_meta")
-          .values({
-            chat: String(r[0]),
-            task_state: typeof r[1] === "string" ? r[1] : null,
-            summary: r[2] ? String(r[2]) : "",
-            links_json: r[3] ? String(r[3]) : "[]",
-            updated_at: Number(r[4] ?? 0),
-          })
-          .onConflict((oc) => oc.column("chat").doNothing())
-          .executeTakeFirst();
-        meta += Number(res.numInsertedOrUpdatedRows ?? 0);
-      }
-    }
-
-    if (tables.has("session_prs")) {
-      const rows = portalDb.query("SELECT session, repo, number, url, title, branch, base, state, linked_at FROM session_prs").values() as unknown[][];
-      for (const r of rows) {
-        const res = await trx
-          .insertInto("session_prs")
-          .values({
-            session: String(r[0]),
-            repo: String(r[1]),
-            number: Number(r[2]),
-            url: String(r[3]),
-            title: r[4] ? String(r[4]) : "",
-            branch: r[5] ? String(r[5]) : "",
-            base: r[6] ? String(r[6]) : "",
-            state: r[7] ? String(r[7]) : "open",
-            linked_at: Number(r[8] ?? 0),
-          })
-          .onConflict((oc) => oc.columns(["session", "repo", "number"]).doNothing())
-          .executeTakeFirst();
-        prs += Number(res.numInsertedOrUpdatedRows ?? 0);
-      }
-    }
-
-    if (tables.has("meta")) {
-      const rows = portalDb.query(
-        "SELECT key, value FROM meta WHERE key = 'model_presets' OR key LIKE 'model_presets:%' OR key = 'model_favorites'",
-      ).values() as unknown[][];
-      for (const r of rows) {
-        const legacyKey = String(r[0]);
-        const value = String(r[1]);
-        const nextKey = legacyKey === "model_favorites" ? FAVORITES_KEY : `portal:${legacyKey}`;
-        const res = await trx
-          .insertInto("kv")
-          .values({ key: nextKey, value })
-          .onConflict((oc) => oc.column("key").doNothing())
-          .executeTakeFirst();
-        picks += Number(res.numInsertedOrUpdatedRows ?? 0);
-      }
-    }
+    if (tables.has("chat_groups")) groups = await migrateChatGroups(portalDb, trx);
+    if (tables.has("chat_group_members")) members = await migrateChatGroupMembers(portalDb, trx);
+    if (tables.has("chat_thread_meta")) meta = await migrateChatThreadMeta(portalDb, trx);
+    if (tables.has("session_prs")) prs = await migrateSessionPrs(portalDb, trx);
+    if (tables.has("meta")) picks = await migrateLegacyPicks(portalDb, trx);
 
     await trx
       .insertInto("kv")

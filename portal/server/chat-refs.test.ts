@@ -112,7 +112,9 @@ test("group lead, overview, archive-idle and PR links stay intact after thread h
 
   // Hand off the lead chat twice.
   const lead2 = await runtime.store.handOff(lead1.id);
+  if (!lead2) throw new Error("expected first lead handoff");
   const lead3 = await runtime.store.handOff(lead2.id);
+  if (!lead3) throw new Error("expected second lead handoff");
   await runtime.store.appendMessage({ sessionId: lead3.id, role: "user", content: "keep going" });
   await runtime.store.appendMessage({ sessionId: lead3.id, role: "assistant", content: "continuing" });
 
@@ -163,9 +165,11 @@ test("migrating legacy session ids to chat ids is idempotent, merges duplicate P
 
   const lead1 = await runtime.ensureChat("portal", "activelead000001", { title: "Active Lead" });
   const lead2 = await runtime.store.handOff(lead1.id);
+  if (!lead2) throw new Error("expected active lead handoff");
 
   const arch1 = await runtime.ensureChat("portal", "archivedlead0001", { title: "Archived Lead" });
   const arch2 = await runtime.store.handOff(arch1.id);
+  if (!arch2) throw new Error("expected archived lead handoff");
   await runtime.store.setArchived(arch2.id, true);
 
   // Seed legacy rows stored under session ids (including duplicate PR rows across a handoff).

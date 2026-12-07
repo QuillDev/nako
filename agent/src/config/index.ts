@@ -23,102 +23,144 @@ export const McpServerConfigSchema = z
 
 export type McpServerConfig = z.infer<typeof McpServerConfigSchema>;
 
-export const AppConfigSchema = z
-  .object({
-    model: z
-      .object({
-        default: z.string().optional(),
-        provider: z.string().optional(),
-        base_url: z.string().optional(),
-        api_key: z.string().optional(),
-        api_mode: z.string().optional(),
-      })
-      .passthrough()
-      .optional(),
-    fallback_model: z
-      .object({
-        provider: z.string().optional(),
-        model: z.string().optional(),
-        base_url: z.string().optional(),
-      })
-      .passthrough()
-      .optional(),
-    database: z
-      .object({
-        url: z.string().optional(),
-      })
-      .passthrough()
-      .optional(),
-    terminal: z
-      .object({
-        cwd: z.string().optional(),
-        timeout: z.number().optional(),
-      })
-      .passthrough()
-      .optional(),
-    mcp_servers: z.record(z.string(), McpServerConfigSchema).optional(),
-    platforms: z.record(z.string(), z.unknown()).optional(),
-    slack: z.looseObject({
-      channel_prompts: z.record(z.string(), z.string()).optional(),
-      channel_models: z.record(z.string(), z.object({
-        provider: z.string(),
-        model: z.string(),
-        effort: z.string().optional(),
-        speed: z.string().optional(),
-      })).optional(),
-      free_response_channels: z.union([z.string(), z.array(z.string())]).optional(),
-    }).optional(),
-    platform_hints: z.record(z.string(), z.looseObject({ append: z.string().optional() })).optional(),
-    cron: z.record(z.string(), z.unknown()).optional(),
-    docs: z
-      .looseObject({
-        sync_enabled: z.boolean().optional(),
-        sync_interval_seconds: z.number().positive().optional(),
-        alert_target: z.string().optional(),
-        erp_server: z.string().optional(),
-        erp_api_url: z.string().optional(),
-      })
-      .optional(),
-    browser: z.record(z.string(), z.unknown()).optional(),
-    desktops: z
-      .looseObject({
-        root: z.string().optional(),
-        unit_dir: z.string().optional(),
-        unit_prefix: z.string().optional(),
-        viewer_url: z.string().optional(),
-        expose_command: z.string().optional(),
-        unexpose_command: z.string().optional(),
-        idle_minutes: z.number().min(0).optional(),
-        display_base: z.number().int().positive().optional(),
-        port_base: z.number().int().positive().optional(),
-        max_slots: z.number().int().positive().optional(),
-        geometry: z.string().optional(),
-        chrome: z.string().optional(),
-        session_command: z.string().optional(),
-        novnc_dir: z.string().optional(),
-      })
-      .optional(),
-    image_gen: z.record(z.string(), z.unknown()).optional(),
-    prompt_caching: z.record(z.string(), z.unknown()).optional(),
-    compression: z.record(z.string(), z.unknown()).optional(),
-    agent: z
-      .object({
-        max_turns: z.number().optional(),
-      })
-      .passthrough()
-      .optional(),
-  })
-  .passthrough();
+const ModelSchema = z.object({
+  default: z.string().optional(),
+  provider: z.string().optional(),
+  base_url: z.string().optional(),
+  api_key: z.string().optional(),
+  api_mode: z.string().optional(),
+  reasoning_effort: z.string().optional(),
+  service_tier: z.string().optional(),
+});
 
-export type AppConfig = z.infer<typeof AppConfigSchema>;
+const FallbackModelSchema = z.object({
+  provider: z.string().optional(),
+  model: z.string().optional(),
+  base_url: z.string().optional(),
+});
 
-const SlackExtraSchema = z.looseObject({
+const TerminalSchema = z.object({
+  cwd: z.string().optional(),
+  timeout: z.number().optional(),
+});
+
+const SlackSchema = z.object({
+  channel_prompts: z.record(z.string(), z.string()).optional(),
+  channel_models: z.record(z.string(), z.object({
+    provider: z.string(),
+    model: z.string(),
+    effort: z.string().optional(),
+    speed: z.string().optional(),
+  })).optional(),
+  free_response_channels: z.union([z.string(), z.array(z.string())]).optional(),
+});
+
+const DocsSchema = z.object({
+  sync_enabled: z.boolean().optional(),
+  sync_interval_seconds: z.number().positive().optional(),
+  alert_target: z.string().optional(),
+  erp_server: z.string().optional(),
+  erp_api_url: z.string().optional(),
+});
+
+const DesktopsSchema = z.object({
+  root: z.string().optional(),
+  unit_dir: z.string().optional(),
+  unit_prefix: z.string().optional(),
+  viewer_url: z.string().optional(),
+  expose_command: z.string().optional(),
+  unexpose_command: z.string().optional(),
+  idle_minutes: z.number().min(0).optional(),
+  display_base: z.number().int().positive().optional(),
+  port_base: z.number().int().positive().optional(),
+  max_slots: z.number().int().positive().optional(),
+  geometry: z.string().optional(),
+  chrome: z.string().optional(),
+  session_command: z.string().optional(),
+  novnc_dir: z.string().optional(),
+});
+
+const AgentSchema = z.object({
+  max_turns: z.number().optional(),
+});
+
+const SlackExtraSchema = z.object({
   free_response_channels: z.union([z.string(), z.array(z.string())]).optional(),
   allow_bots: z.union([z.string(), z.boolean()]).optional(),
   allow_admin_from: z.union([z.string(), z.array(z.string())]).optional(),
   no_access_note: z.string().optional(),
   notify_access_requests: z.union([z.string(), z.boolean()]).optional(),
 });
+
+export const AppConfigSchema = z
+  .object({
+    model: ModelSchema.passthrough().optional(),
+    fallback_model: FallbackModelSchema.passthrough().optional(),
+    database: z.object({ url: z.string().optional() }).passthrough().optional(),
+    terminal: TerminalSchema.passthrough().optional(),
+    mcp_servers: z.record(z.string(), McpServerConfigSchema).optional(),
+    platforms: z.record(z.string(), z.unknown()).optional(),
+    slack: SlackSchema.passthrough().optional(),
+    platform_hints: z.record(z.string(), z.looseObject({ append: z.string().optional() })).optional(),
+    cron: z.record(z.string(), z.unknown()).optional(),
+    docs: DocsSchema.passthrough().optional(),
+    browser: z.record(z.string(), z.unknown()).optional(),
+    desktops: DesktopsSchema.passthrough().optional(),
+    image_gen: z.record(z.string(), z.unknown()).optional(),
+    prompt_caching: z.record(z.string(), z.unknown()).optional(),
+    compression: z.record(z.string(), z.unknown()).optional(),
+    agent: AgentSchema.passthrough().optional(),
+    plugins: z.record(z.string(), z.unknown()).optional(),
+  })
+  .passthrough();
+
+export type AppConfig = z.infer<typeof AppConfigSchema>;
+
+const ActiveConfigSchema = z.object({
+  model: ModelSchema.optional(),
+  fallback_model: FallbackModelSchema.optional(),
+  database: z.object({ url: z.string().optional() }).optional(),
+  terminal: TerminalSchema.optional(),
+  mcp_servers: z.record(z.string(), McpServerConfigSchema).optional(),
+  platforms: z.object({
+    slack: z.object({ extra: SlackExtraSchema.optional() }).optional(),
+  }).optional(),
+  slack: SlackSchema.optional(),
+  platform_hints: z.record(z.string(), z.object({ append: z.string().optional() })).optional(),
+  docs: DocsSchema.optional(),
+  browser: z.object({ cdp_url: z.string().optional(), chrome_path: z.string().optional() }).optional(),
+  desktops: DesktopsSchema.optional(),
+  image_gen: z.record(z.string(), z.unknown()).optional(),
+  compression: z.object({ handoff: z.boolean().optional() }).optional(),
+  agent: AgentSchema.optional(),
+  plugins: z.object({
+    entries: z.object({
+      "claude-subscription-directsdk-experimental": z.object({
+        settings: z.record(z.string(), z.unknown()).optional(),
+      }).optional(),
+    }).optional(),
+  }).optional(),
+});
+
+function pruneEmpty(value: unknown): unknown {
+  if (Array.isArray(value)) return value;
+  if (!value || typeof value !== "object") return value;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) {
+    const cleaned = pruneEmpty(v);
+    if (cleaned === undefined) continue;
+    if (cleaned && typeof cleaned === "object" && !Array.isArray(cleaned) && Object.keys(cleaned).length === 0) continue;
+    out[k] = cleaned;
+  }
+  return out;
+}
+
+/** Keeps only the settings Nako actually reads, dropping dead legacy keys from old config.yaml files. */
+export function pickActiveConfig(raw: unknown): AppConfig {
+  if (!raw || typeof raw !== "object") return {};
+  const parsed = ActiveConfigSchema.parse(raw);
+  return AppConfigSchema.parse(pruneEmpty(parsed));
+}
 
 /** A config list given either as "a,b" or as a YAML list. */
 function idList(value: string | string[]): string[] {
@@ -252,6 +294,18 @@ export function loadProfileEnv(profileHome: string): Record<string, string> {
   const envPath = join(profileHome, ".env");
   if (!existsSync(envPath)) return {};
   return parseEnvFile(readFileSync(envPath, "utf8"));
+}
+
+/** Database location: NAKO_DATABASE_URL (process or root .env), else config.yaml database.url, else `<root>/state.db`. */
+export function resolveDatabaseTarget(
+  rootHome: string,
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const fromEnv = env.NAKO_DATABASE_URL?.trim();
+  if (fromEnv) return fromEnv;
+  const fromRootEnv = loadProfileEnv(rootHome).NAKO_DATABASE_URL?.trim();
+  if (fromRootEnv) return fromRootEnv;
+  return loadProfileConfig(rootHome).database?.url ?? join(rootHome, "state.db");
 }
 
 export function loadProfileConfig(profileHome: string): AppConfig {

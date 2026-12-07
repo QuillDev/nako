@@ -17,7 +17,6 @@ import type { SessionRow } from "../db/schemas.ts";
 import type { MessageSender } from "../db/sessions.ts";
 import type { GatewayState } from "../gateway/handover.ts";
 import type { ActiveTurnSnapshot, InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
-import { liveProfileConfig } from "../config/index.ts";
 import type { DesktopManager } from "../desktops/manager.ts";
 import { desktopManager } from "../desktops/reaper.ts";
 import { DocNotFoundError, listCachedDocs, readCachedDocContent, resolveCachedDocAsset, searchCachedDocs } from "../docs-view.ts";
@@ -682,7 +681,7 @@ export class PortalLink {
         }
       },
       desktops: async () => {
-        const rows = await this.#desktops().statuses();
+        const rows = await (await this.#desktops()).statuses();
         // The owner's chat as the portal links it: the live session after handoffs, when it's a portal chat.
         const ownerChat = async (owner: string | null) => {
           const live = owner ? await this.#livePortalSession(owner) : null;
@@ -715,12 +714,12 @@ export class PortalLink {
     };
   }
 
-  #desktops() {
-    return desktopManager(liveProfileConfig(this.runtime.profileHome(this.runtime.profile)), this.runtime.rootHome);
+  async #desktops() {
+    return desktopManager(await this.runtime.config.get(this.runtime.profile), this.runtime.rootHome);
   }
 
   async #desktopAction(name: string, act: (manager: DesktopManager) => Promise<void>) {
-    const manager = this.#desktops();
+    const manager = await this.#desktops();
     if (!manager.read(String(name))) throw new ValueError("No desktop with that name");
     try {
       await act(manager);

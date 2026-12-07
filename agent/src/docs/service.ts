@@ -1,4 +1,4 @@
-import { liveProfileConfig, loadProfileEnv } from "../config/index.ts";
+import { type AppConfig, liveProfileConfig, loadProfileEnv } from "../config/index.ts";
 import { hasDocSyncConfigured, runDocSyncCycle, type DocSyncCycleOptions, type DocSyncCycleResult } from "./sync.ts";
 
 export const DEFAULT_DOC_SYNC_INTERVAL_MS = 120_000;
@@ -7,6 +7,7 @@ const MIN_DOC_SYNC_INTERVAL_MS = 15_000;
 export type DocSyncServiceOptions = {
   profile: string;
   profileHome: string;
+  config?: () => Promise<AppConfig> | AppConfig;
   env?: Record<string, string | undefined>;
   intervalMs?: number;
   initialDelayMs?: number;
@@ -17,6 +18,7 @@ export type DocSyncServiceOptions = {
 export class DocSyncService {
   readonly profile: string;
   readonly profileHome: string;
+  readonly #getConfig: (() => Promise<AppConfig> | AppConfig) | undefined;
   readonly #env: Record<string, string | undefined> | undefined;
   readonly #intervalMsOverride: number | undefined;
   readonly #initialDelayMs: number;
@@ -29,6 +31,7 @@ export class DocSyncService {
   constructor(options: DocSyncServiceOptions) {
     this.profile = options.profile;
     this.profileHome = options.profileHome;
+    this.#getConfig = options.config;
     this.#env = options.env;
     this.#intervalMsOverride = options.intervalMs;
     this.#initialDelayMs = options.initialDelayMs ?? 10_000;
@@ -40,23 +43,23 @@ export class DocSyncService {
     return this.#env ?? { ...loadProfileEnv(this.profileHome), ...process.env };
   }
 
-  #docsConfig() {
-    return liveProfileConfig(this.profileHome).docs;
+  async #docsConfig() {
+    const config = this.#getConfig ? await this.#getConfig() : liveProfileConfig(this.profileHome);
+    return config.docs;
   }
 
-  #enabled(): boolean {
+  #enabled(cfg: AppConfig["docs"]): boolean {
     const env = this.#effectiveEnv();
     if (env.NAKO_DOC_SYNC === "0" || env.NAKO_DOC_SYNC === "false") return false;
-    const cfg = this.#docsConfig();
     return cfg?.sync_enabled !== false;
   }
 
-  #intervalMs(): number {
+  #intervalMs(cfg: AppConfig["docs"]): number {
     if (this.#intervalMsOverride !== undefined) return Math.max(10, this.#intervalMsOverride);
     const env = this.#effectiveEnv();
     const envSec = env.NAKO_DOC_SYNC_INTERVAL_S ? Number(env.NAKO_DOC_SYNC_INTERVAL_S) : Number.NaN;
     if (Number.isFinite(envSec) && envSec > 0) return Math.max(MIN_DOC_SYNC_INTERVAL_MS, envSec * 1000);
-    const cfgSec = this.#docsConfig()?.sync_interval_seconds;
+    const cfgSec = cfg?.sync_interval_seconds;
     if (typeof cfgSec === "number" && Number.isFinite(cfgSec) && cfgSec > 0) {
       return Math.max(MIN_DOC_SYNC_INTERVAL_MS, cfgSec * 1000);
     }
@@ -86,16 +89,19 @@ export class DocSyncService {
     if (this.#timer) clearTimeout(this.#timer);
     this.#timer = setTimeout(() => {
       this.#timer = null;
-      void this.tick().finally(() => this.#schedule(this.#intervalMs()));
+      void this.tick().finally(async () => {
+        const cfg = await this.#docsConfig().catch(() => undefined);
+        this.#schedule(this.#intervalMs(cfg));
+      });
     }, delayMs);
     this.#timer.unref?.();
   }
 
   async tick(options: { force?: boolean; bootstrap?: boolean } = {}): Promise<DocSyncCycleResult | null> {
     if (this.#inflight) return this.#inflight;
-    if (!options.force && !this.#enabled()) return null;
+    const cfg = await this.#docsConfig();
+    if (!options.force && !this.#enabled(cfg)) return null;
     const env = this.#effectiveEnv();
-    const cfg = this.#docsConfig();
     if (!options.force && !hasDocSyncConfigured(this.profileHome, { env, erpServerName: cfg?.erp_server })) {
       return null;
     }

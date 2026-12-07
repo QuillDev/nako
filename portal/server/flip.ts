@@ -7,7 +7,7 @@
  * front-main.ts turns this on only when its route table marks the loopback `/gateway` native
  * (`parity/flip.ts` writes such a table), so the default table changes nothing.
  */
-import { loadProfileConfig } from "../../agent/src/config/index.ts";
+import { resolveDatabaseTarget } from "../../agent/src/config/index.ts";
 import { isPostgresUrl, readOnlyDatabase, type AppDatabase } from "../../agent/src/db/database.ts";
 import { SessionStore } from "../../agent/src/db/sessions.ts";
 import { readThreadPage, readThreadStatus } from "../../agent/src/transports/thread-page.ts";
@@ -122,7 +122,7 @@ export function flip(config: FlipConfig, store: Store, options: FlipOptions = {}
     let db: AppDatabase | undefined;
     try {
       const root = activeHome();
-      const path = loadProfileConfig(root).database?.url ?? join(root, "state.db");
+      const path = resolveDatabaseTarget(root);
       if (isPostgresUrl(path)) throw new LinkConnectionError("Offline paging requires a local SQLite store");
       db = readOnlyDatabase(path);
       const sessions = new SessionStore(db);

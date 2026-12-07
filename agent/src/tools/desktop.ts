@@ -18,8 +18,8 @@ const shown = (s: DesktopStatus) => ({
   since: s.since,
 });
 
-export function createDesktopTools(deps: { profileHome: string; rootHome: string; config: () => AppConfig | undefined }): RegisteredTool[] {
-  const manager = () => new DesktopManager(desktopsConfig(deps.config()), deps.rootHome);
+export function createDesktopTools(deps: { profileHome: string; rootHome: string; config: () => AppConfig | undefined | Promise<AppConfig | undefined> }): RegisteredTool[] {
+  const manager = async () => new DesktopManager(desktopsConfig(await deps.config()), deps.rootHome);
   return [
     defineTool({
       name: "desktop",
@@ -30,7 +30,7 @@ export function createDesktopTools(deps: { profileHome: string; rootHome: string
         name: z.string().optional(),
       }),
       execute: async ({ action, name }, ctx): Promise<unknown> => {
-        const m = manager();
+        const m = await manager();
         if (action === "list") return { desktops: (await m.statuses()).map(shown) };
         if (!name) return { error: `${action} needs a desktop name` };
         const existing = m.read(name);

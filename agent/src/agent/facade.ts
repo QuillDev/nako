@@ -1,8 +1,7 @@
 import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import YAML from "yaml";
 import { z } from "zod";
-import { type AppConfig, type McpServerConfig, foldMemoryIntoSoul, liveProfileConfig, loadProfileConfig, loadProfileEnv, OWNER_ONLY_MARK, slackSettings } from "../config/index.ts";
+import { type AppConfig, type McpServerConfig, foldMemoryIntoSoul, loadProfileEnv, OWNER_ONLY_MARK, resolveDatabaseTarget, slackSettings } from "../config/index.ts";
 import { McpManager, type McpServerStatus } from "../mcp/manager.ts";
 import { McpTokenStore } from "../mcp/oauth.ts";
 import { type McpSignInSnapshot, McpSignIns } from "../mcp/signin.ts";
@@ -305,33 +304,6 @@ function updateDotEnv(envPath: string, key: string, value: string | null): void 
   renameSync(tmp, envPath);
 }
 
-function updateConfigModel(profileHome: string, provider: string, model: string, effort?: string, speed?: string): void {
-  const cfgPath = join(profileHome, "config.yaml");
-  const doc = existsSync(cfgPath) ? YAML.parseDocument(readFileSync(cfgPath, "utf8")) : new YAML.Document({});
-  doc.setIn(["model", "provider"], provider);
-  doc.setIn(["model", "default"], model);
-  if (effort !== undefined) {
-    if (effort) doc.setIn(["model", "reasoning_effort"], effort);
-    else doc.deleteIn(["model", "reasoning_effort"]);
-  }
-  if (speed !== undefined) {
-    if (speed) doc.setIn(["model", "service_tier"], speed === "fast" ? "priority" : speed);
-    else doc.deleteIn(["model", "service_tier"]);
-  }
-  const tmp = `${cfgPath}.tmp.${process.pid}.${Date.now()}`;
-  writeFileSync(tmp, doc.toString(), "utf8");
-  renameSync(tmp, cfgPath);
-}
-
-function editProfileConfig(profileHome: string, mutate: (doc: YAML.Document) => void): void {
-  const cfgPath = join(profileHome, "config.yaml");
-  const doc = existsSync(cfgPath) ? YAML.parseDocument(readFileSync(cfgPath, "utf8")) : new YAML.Document({});
-  mutate(doc);
-  const tmp = `${cfgPath}.tmp.${process.pid}.${Date.now()}`;
-  writeFileSync(tmp, doc.toString(), "utf8");
-  renameSync(tmp, cfgPath);
-}
-
 function mapMcpStatus(state: string): "connected" | "connecting" | "failed" | "disabled" | "lazy" | "configured" | "installing" {
   switch (state) {
     case "connected":
@@ -408,11 +380,11 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     this.#options = options;
   }
 
-  #getContext(profile: string): ProfileContext {
+  async #getContext(profile: string): Promise<ProfileContext> {
+    // Config edits (in DB or fallback config.yaml) reach the next turn without a restart.
+    const config = await this.#runtime.config.get(profile);
     let ctx = this.#contexts.get(profile);
     if (ctx) {
-      // Edits to config.yaml reach the next turn without a restart.
-      const config = liveProfileConfig(ctx.profileHome);
       if (config !== ctx.config) {
         ctx.config = config;
         ctx.registry.useConfig(config);
@@ -421,7 +393,6 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     }
 
     const profileHome = this.#runtime.profileHome(profile);
-    const config = liveProfileConfig(profileHome);
     const env: Record<string, string | undefined> = { ...process.env, ...loadProfileEnv(profileHome) };
     const auth = new AuthLoader({
       config, profileHome,
@@ -444,6 +415,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const tools = createBuiltinTools({
       profileHome,
       config,
+      liveConfig: () => this.#runtime.config.get(profile),
       env,
       skills,
       sessions: this.#runtime.store,
@@ -484,6 +456,12 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       registry: tools.registry,
       profileHome,
       servers: config.mcp_servers,
+      onSaveEnabled: async (name, enabled) => {
+        await this.#runtime.config.update(profile, (draft) => {
+          draft.mcp_servers ??= {};
+          draft.mcp_servers[name] = { ...draft.mcp_servers[name], enabled };
+        });
+      },
       env,
       fetch: this.#options.fetch,
     });
@@ -674,7 +652,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
 
   /** The SQLite file this Nako keeps chats in; none on Postgres or in memory. */
   #historyPath(): string | undefined {
-    const target = loadProfileConfig(this.#runtime.rootHome).database?.url ?? join(this.#runtime.rootHome, "state.db");
+    const target = resolveDatabaseTarget(this.#runtime.rootHome);
     return isPostgresUrl(target) || !existsSync(target) ? undefined : target;
   }
 
@@ -720,7 +698,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
    * in context, as Hermes does at its cache edge.
    */
   async #compactAtCacheEdge(profile: string, sessionId: string): Promise<void> {
-    const ctx = this.#getContext(profile);
+    const ctx = await this.#getContext(profile);
     const session = await this.#runtime.store.getSession(sessionId);
     // A chat that hands off keeps its full history until then.
     if (!session || MACHINE_SOURCES.has(session.source) || this.#handoffSettings(ctx, session.source, false)) return;
@@ -803,7 +781,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   async runTurn(turn: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
-    const ctx = this.#getContext(turn.profile);
+    const ctx = await this.#getContext(turn.profile);
     const guest = await this.#guest(turn);
     const request = this.#scoped(turn, guest);
     const slash = await this.#handleSlashCommand(request, ctx);
@@ -903,7 +881,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   async usage(profile: string) {
-    const ctx = this.#getContext(profile);
+    const ctx = await this.#getContext(profile);
     const claude = Promise.all(ctx.auth.claudeCredentials().map(async credential => {
       // A model-scoped cap (Fable's own week) never says whether the account itself is out.
       const windows = (await ctx.registry.claude.pool.windows(credential)).filter(window => !window.scope)
@@ -935,11 +913,11 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   async useReset(profile: string, provider: string, account: string, force: boolean, grant: string) {
-    const ctx = this.#getContext(profile);
     const key = JSON.stringify([profile, provider, account]);
     if (this.#pendingResets.has(key)) throw new Error("A reset request is already in progress for this account");
     this.#pendingResets.add(key);
     try {
+      const ctx = await this.#getContext(profile);
       if (provider === "openai-codex") {
         const credential = await ctx.auth.resolve(provider);
         if (credential.kind !== "oauth" || codexResetAccount(credential) !== account || grant) throw new Error("Refresh usage and select the current ChatGPT account");
@@ -957,10 +935,10 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     }
   }
 
-  providers(profile: string): Promise<unknown[]> {
-    const ctx = this.#getContext(profile);
+  async providers(profile: string): Promise<unknown[]> {
+    const ctx = await this.#getContext(profile);
     const voice = this.#runtime.vault(profile).about(ELEVENLABS.env_var) !== null;
-    return Promise.resolve([
+    return [
       ...ctx.registry.status().map((s) => {
         const meta = PROVIDER_META[s.id];
         return Object.assign({
@@ -977,7 +955,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         }, accountSettings(ctx.profileHome, s.id));
       }),
       { ...ELEVENLABS, connected: voice, source: voice ? ELEVENLABS.env_var : "" },
-    ]);
+    ];
   }
 
   async setProviderKey(profile: string, slug: string, value: string): Promise<void> {
@@ -1018,7 +996,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   async models(profile: string): Promise<Array<{ provider: string; label: string; models: string[] }>> {
-    const ctx = this.#getContext(profile);
+    const ctx = await this.#getContext(profile);
     if (ctx.modelsCache && Date.now() - ctx.modelsCache.at < MODELS_TTL_MS) {
       return ctx.modelsCache.rows;
     }
@@ -1058,7 +1036,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   async model(profile: string): Promise<unknown> {
-    const ctx = this.#getContext(profile);
+    const ctx = await this.#getContext(profile);
     const cur = this.#defaultModelOf(ctx);
     const effort = typeof ctx.config.model?.reasoning_effort === "string" ? ctx.config.model.reasoning_effort : "";
     return { ...cur, presetId: await this.#runtime.store.getKv(`profile_preset:${profile}`) || undefined, ...(effort ? { effort } : {}), speed: this.#profileSpeed(ctx), ...optionsFor(cur.provider, cur.model),
@@ -1071,19 +1049,30 @@ class WiredAgentFacade implements AgentRuntimeFacade {
 
   async setModelOptions(profile: string, body: unknown): Promise<void> {
     const parsed = await this.#presetSelection(profile, body);
-    const ctx = this.#getContext(profile);
+    const ctx = await this.#getContext(profile);
     const cur = this.#defaultModelOf(ctx);
     const provider = canonicalProviderId(parsed.provider ?? cur.provider);
     const model = parsed.model ?? cur.model;
     if (!provider || !model) throw new Error("Pick a provider and model");
-    updateConfigModel(ctx.profileHome, provider, model, parsed.effort, parsed.speed);
+    await this.#runtime.config.update(profile, (draft) => {
+      const next = { ...draft.model, provider, default: model };
+      if (parsed.effort !== undefined) {
+        if (parsed.effort) next.reasoning_effort = parsed.effort;
+        else delete next.reasoning_effort;
+      }
+      if (parsed.speed !== undefined) {
+        if (parsed.speed) next.service_tier = parsed.speed === "fast" ? "priority" : parsed.speed;
+        else delete next.service_tier;
+      }
+      draft.model = next;
+    });
     await this.#runtime.store.setKv(`profile_preset:${profile}`, parsed.presetId ?? "");
     await this.#reloadProfile(profile);
     this.#runtime.emit("providers_changed");
   }
 
   async sessionModel(profile: string, sessionId: string) {
-    const ctx = this.#getContext(profile);
+    const ctx = await this.#getContext(profile);
     const raw = await this.#runtime.store.getSession(sessionId);
     const session = raw ? await this.#runtime.store.liveSession(raw) : null;
     if (!session || (session.profile_name ?? "default") !== profile) throw new Error("No chat with that id");
@@ -1118,7 +1107,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const session = raw ? await this.#runtime.store.liveSession(raw) : null;
     if (!session || (session.profile_name ?? "default") !== profile) throw new Error("No chat with that id");
     const id = session.id;
-    const ctx = this.#getContext(profile);
+    const ctx = await this.#getContext(profile);
     const def = this.#defaultModelOf(ctx);
     const before = this.#chatModel(ctx, session);
     if (parsed.reset) {
@@ -1156,13 +1145,13 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     else await this.#runtime.store.setKv(key, JSON.stringify(from));
   }
 
-  mcpServers(profile: string): Promise<unknown> {
-    const ctx = this.#getContext(profile);
+  async mcpServers(profile: string): Promise<unknown> {
+    const ctx = await this.#getContext(profile);
     const statuses = new Map(ctx.mcp.status().map((s) => [s.name, s]));
     const servers = ctx.mcp
       .list()
       .map((item) => formatMcpServer(item, statuses.get(item.name), ctx.config.mcp_servers?.[item.name], ctx.profileHome));
-    return Promise.resolve({ servers, codex: false });
+    return { servers, codex: false };
   }
 
   async mcpAdd(profile: string, body: unknown): Promise<{ name: string }> {
@@ -1172,15 +1161,15 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       throw new Error("MCP server names may only use letters, digits, dots, hyphens, and underscores");
     }
     if (!parsed.url && !parsed.command) throw new Error("Provide either a URL or a command for the MCP server");
-    const entry: Record<string, unknown> = { enabled: true };
+    const entry: McpServerConfig = { enabled: true };
     if (parsed.url) entry.url = parsed.url.trim();
     if (parsed.command) entry.command = parsed.command.trim();
     if (parsed.args && parsed.args.length > 0) entry.args = parsed.args;
     if (parsed.env && Object.keys(parsed.env).length > 0) entry.env = parsed.env;
     if (parsed.auth) entry.auth = parsed.auth;
     if (parsed.token) entry.headers = { Authorization: `Bearer ${parsed.token}` };
-    editProfileConfig(this.#runtime.profileHome(profile), (doc) => {
-      doc.setIn(["mcp_servers", name], entry);
+    await this.#runtime.config.update(profile, (draft) => {
+      draft.mcp_servers = { ...draft.mcp_servers, [name]: entry };
     });
     await this.#reloadProfile(profile);
     this.#runtime.emit("mcp_changed");
@@ -1188,24 +1177,24 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   async mcpSetEnabled(profile: string, name: string, enabled: boolean): Promise<void> {
-    const ctx = this.#getContext(profile);
+    const ctx = await this.#getContext(profile);
     if (enabled) await ctx.mcp.enable(name);
     else await ctx.mcp.disable(name);
     this.#runtime.emit("mcp_changed");
   }
 
   async mcpRemove(profile: string, name: string): Promise<void> {
-    const ctx = this.#getContext(profile);
+    const ctx = await this.#getContext(profile);
     if (!ctx.config.mcp_servers?.[name]) throw new Error(`No MCP server named "${name}"`);
-    editProfileConfig(ctx.profileHome, (doc) => {
-      doc.deleteIn(["mcp_servers", name]);
+    await this.#runtime.config.update(profile, (draft) => {
+      if (draft.mcp_servers) delete draft.mcp_servers[name];
     });
     await this.#reloadProfile(profile);
     this.#runtime.emit("mcp_changed");
   }
 
   async mcpTest(profile: string, name: string): Promise<unknown> {
-    const ctx = this.#getContext(profile);
+    const ctx = await this.#getContext(profile);
     const res = await ctx.mcp.test(name);
     const disabled = new Set(ctx.config.mcp_servers?.[name]?.disabled_tools ?? []);
     return {
@@ -1216,20 +1205,22 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   async mcpSetTools(profile: string, name: string, tools: string[], on: string[]): Promise<void> {
-    const ctx = this.#getContext(profile);
+    const ctx = await this.#getContext(profile);
     if (!ctx.config.mcp_servers?.[name]) throw new Error(`No MCP server named "${name}"`);
     const onSet = new Set(on);
     const disabled = tools.filter((t) => !onSet.has(t));
-    editProfileConfig(ctx.profileHome, (doc) => {
-      if (disabled.length > 0) doc.setIn(["mcp_servers", name, "disabled_tools"], disabled);
-      else doc.deleteIn(["mcp_servers", name, "disabled_tools"]);
+    await this.#runtime.config.update(profile, (draft) => {
+      const server = draft.mcp_servers?.[name];
+      if (!server) return;
+      if (disabled.length > 0) server.disabled_tools = disabled;
+      else delete server.disabled_tools;
     });
     await this.#reloadProfile(profile);
     this.#runtime.emit("mcp_changed");
   }
 
   async mcpStartSignin(profile: string, name: string, redirectUri: string): Promise<unknown> {
-    const ctx = this.#getContext(profile);
+    const ctx = await this.#getContext(profile);
     const cfg = ctx.config.mcp_servers?.[name];
     if (!cfg) throw new Error(`No MCP server named "${name}"`);
     if (!cfg.url) throw new Error("Servers run by a command sign in with keys, not a browser");
@@ -1249,14 +1240,14 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const { outcome, flow } = await this.#signInsMcp.callback(name, { code, state, error, iss });
     if (flow) {
       // The new tokens are on disk: reconnect so its tools come back without a restart.
-      await this.#getContext(flow.profile).mcp.start(flow.name).catch(() => undefined);
+      await (await this.#getContext(flow.profile)).mcp.start(flow.name).catch(() => undefined);
       this.#runtime.emit("mcp_changed");
     }
     return outcome;
   }
 
   async judgeSlack(profile: string, input: SlackJudgeInput): Promise<SlackVerdict | null> {
-    const ctx = this.#getContext(profile);
+    const ctx = await this.#getContext(profile);
     const slack = slackSettings(ctx.config);
     const pick = await this.#judgePick(profile, ctx, input.sessionId);
     const routes = this.#resolveRoutes(ctx, pick.provider, pick.model);
@@ -1316,44 +1307,42 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     await this.#runtime.store.setKv(`slack_judge_preset:${profile}`, parsed.reset ? "" : parsed.presetId!);
   }
 
-  commands(profile: string): Promise<CommandInfo[]> {
-    const ctx = this.#getContext(profile);
+  async commands(profile: string): Promise<CommandInfo[]> {
+    const ctx = await this.#getContext(profile);
     const skillCommands: CommandInfo[] = ctx.skills.list().map((s) => ({
       name: s.name,
       description: s.description,
       skill: true,
     }));
-    return Promise.resolve([...BUILTIN_COMMANDS, ...skillCommands]);
+    return [...BUILTIN_COMMANDS, ...skillCommands];
   }
 
-  processes(profile: string, sessionId: string): Promise<unknown[]> {
-    const ctx = this.#getContext(profile);
-    return Promise.resolve(
-      ctx.tools.terminal
-        .list()
-        .filter((p) => p.sessionId === sessionId)
-        .map((p) => ({
-          id: p.id,
-          command: p.command,
-          label: p.command.slice(0, 60),
-          cwd: p.cwd,
-          running: p.exitCode === null,
-          ended: p.exitCode === null ? null : "exited",
-          started_at: Math.floor(p.startedAt / 1000),
-          exited_at: p.exitCode === null ? null : Math.floor(Date.now() / 1000),
-          exit_code: p.exitCode,
-          notify: false,
-        })),
-    );
+  async processes(profile: string, sessionId: string): Promise<unknown[]> {
+    const ctx = await this.#getContext(profile);
+    return ctx.tools.terminal
+      .list()
+      .filter((p) => p.sessionId === sessionId)
+      .map((p) => ({
+        id: p.id,
+        command: p.command,
+        label: p.command.slice(0, 60),
+        cwd: p.cwd,
+        running: p.exitCode === null,
+        ended: p.exitCode === null ? null : "exited",
+        started_at: Math.floor(p.startedAt / 1000),
+        exited_at: p.exitCode === null ? null : Math.floor(Date.now() / 1000),
+        exit_code: p.exitCode,
+        notify: false,
+      }));
   }
 
-  processLog(profile: string, sessionId: string, procId: string, lines = 200): Promise<unknown> {
-    const ctx = this.#getContext(profile);
+  async processLog(profile: string, sessionId: string, procId: string, lines = 200): Promise<unknown> {
+    const ctx = await this.#getContext(profile);
     const proc = ctx.tools.terminal.get(procId);
-    if (!proc || proc.sessionId !== sessionId) return Promise.resolve(null);
+    if (!proc || proc.sessionId !== sessionId) return null;
     const redacted = ctx.tools.terminal.redact(proc.output);
     const tail = redacted.split("\n").slice(-Math.max(1, lines)).join("\n");
-    return Promise.resolve({ lines: tail, total_chars: redacted.length });
+    return { lines: tail, total_chars: redacted.length };
   }
 
   async shutdown(): Promise<void> {

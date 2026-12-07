@@ -62,6 +62,7 @@ export type BuiltinToolDeps = {
   /** The Nako root desktops live under; defaults to $NAKO_BUN_HOME. */
   rootHome?: string;
   config?: AppConfig;
+  liveConfig?: () => Promise<AppConfig> | AppConfig;
   env?: Record<string, string | undefined>;
   skills?: SkillsStore;
   sessions?: SessionStore;
@@ -110,15 +111,15 @@ export function createBuiltinTools(deps: BuiltinToolDeps): BuiltinTools {
   const browserSessions = new BrowserSessions();
   const browserCfg = deps.config?.browser ?? {};
   const rootHome = deps.rootHome ?? getRootHome();
-  const desktopConfig = () => {
+  const desktopConfig = async () => {
     try {
-      return liveProfileConfig(deps.profileHome);
+      return deps.liveConfig ? await deps.liveConfig() : liveProfileConfig(deps.profileHome);
     } catch {
       return deps.config;
     }
   };
-  const desktopEndpoint = (name: string) => {
-    const manager = new DesktopManager(desktopsConfig(desktopConfig()), rootHome);
+  const desktopEndpoint = async (name: string) => {
+    const manager = new DesktopManager(desktopsConfig(await desktopConfig()), rootHome);
     const desk = manager.read(name);
     if (!desk) return null;
     manager.touch(name);

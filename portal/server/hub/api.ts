@@ -1,25 +1,12 @@
 /** Shared types for the portal Hub, browser WebSocket frames, and backend RPC methods. */
+import type { BackendMethod, HubEventCall, McpWrite } from "../../../shared/rpc.ts";
+export type { BackendMethod, McpWrite } from "../../../shared/rpc.ts";
+export type HubCall = HubEventCall;
 
 export type Json = unknown;
 export type JsonObject = Record<string, unknown>;
 
 export type AgentCall = (method: BackendMethod, ...args: unknown[]) => Promise<unknown>;
-
-export type BackendMethod =
-  | "agent_errors" | "turn_timings" | "turn_timeline" | "search_sessions" | "sessions" | "archived_sessions"
-  | "thread_page" | "thread_status" | "last_reply" | "chat_of" | "chats_of" | "title_of" | "session_of" | "sessions_of" | "set_title" | "set_archived" | "is_archived" | "set_pinned"
-  | "set_yolo" | "commands" | "processes" | "process_log" | "sign_off" | "profiles" | "use_profile" | "models" | "model" | "usage" | "use_reset" | "secrets"
-  | "secret" | "set_secret" | "remove_secret" | "providers" | "set_provider_key" | "remove_provider_key"
-  | "start_provider_signin" | "provider_signin" | "start_account_signin" | "finish_account_signin"
-  | "account_signin" | "cancel_account_signin" | "remove_account" | "mcp_servers" | "mcp_catalog" | "mcp_install"
-  | "mcp_add" | "mcp_set_enabled" | "mcp_remove" | "mcp_test" | "mcp_set_tools" | "mcp_start_signin" | "mcp_signin"
-  | "mcp_cancel_signin" | "mcp_oauth_callback" | "model_options" | "set_model_options" | "session_model"
-  | "chat_votes" | "set_vote" | "slack_judge" | "set_slack_judge" | "gateway_log" | "gateway_filters"
-  | "gateway_message" | "gateway_context" | "active_turns"
-  | "docs_list" | "docs_read" | "docs_search" | "docs_asset" | "desktops" | "desktop_stop" | "desktop_purge"
-  | "restart_work" | "restart_thread" | "gateway_handoff" | "new_thread" | "adopt" | "inbound" | "resolve" | "set_session_model";
-
-export type McpWrite = "mcp_install" | "mcp_add" | "mcp_set_enabled" | "mcp_remove" | "mcp_set_tools" | "mcp_start_signin" | "mcp_cancel_signin";
 
 export interface HubClient {
   sendText(raw: string): Promise<void>;
@@ -200,5 +187,3 @@ export interface Hub {
   ask(chat: string, request: { id: string; method: string; params: JsonObject } & JsonObject): Promise<void>;
   settle(requestId: string): Promise<void>;
 }
-
-export type HubCall = "turn_started" | "turn_finished" | "outgoing" | "ask" | "tool" | "message_steered" | "sync_turns" | "sessions_changed" | "secrets_changed" | "providers_changed" | "mcp_changed";

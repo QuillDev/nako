@@ -1,0 +1,66 @@
+/**
+ * Single source of truth for the WebSocket RPC contract between the Nako agent
+ * and the Portal server. Both sides import method lists and argument tuples
+ * from here so neither end can drift silently.
+ */
+
+export const BACKEND_SYNC = [
+  "agent_errors", "turn_timings", "turn_timeline", "search_sessions", "sessions", "archived_sessions",
+  "thread_page", "thread_status", "last_reply", "chat_of", "chats_of", "title_of", "session_of", "sessions_of",
+  "set_title", "set_archived", "is_archived", "set_pinned", "set_yolo", "commands", "processes", "process_log",
+  "sign_off", "profiles", "use_profile", "models", "model", "usage", "use_reset",
+  "secrets", "secret", "set_secret", "remove_secret",
+  "providers", "set_provider_key", "remove_provider_key", "start_provider_signin", "provider_signin",
+  "start_account_signin", "finish_account_signin", "account_signin", "cancel_account_signin", "remove_account",
+  "mcp_servers", "mcp_catalog", "mcp_install", "mcp_add", "mcp_set_enabled", "mcp_remove", "mcp_test",
+  "mcp_set_tools", "mcp_start_signin", "mcp_signin", "mcp_cancel_signin", "mcp_oauth_callback",
+  "model_options", "set_model_options", "session_model",
+  "slack_judge", "set_slack_judge",
+  "chat_votes", "set_vote",
+  "gateway_log", "gateway_filters", "gateway_message", "gateway_context", "active_turns",
+  "docs_list", "docs_read", "docs_search", "docs_asset",
+  "desktops", "desktop_stop", "desktop_purge",
+] as const;
+
+export const BACKEND_ASYNC = [
+  "restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "resolve", "set_session_model",
+] as const;
+
+export const BACKEND_METHODS = [...BACKEND_SYNC, ...BACKEND_ASYNC] as const;
+export type BackendMethod = (typeof BACKEND_METHODS)[number];
+
+export const MCP_WRITES = [
+  "mcp_install", "mcp_add", "mcp_set_enabled", "mcp_remove", "mcp_set_tools", "mcp_start_signin", "mcp_cancel_signin",
+] as const satisfies readonly BackendMethod[];
+export type McpWrite = (typeof MCP_WRITES)[number];
+
+export const OFFLINE_READS = [
+  "thread", "thread_page", "thread_status", "chat_of", "chats_of", "title_of", "session_of", "sessions_of", "search_sessions",
+] as const;
+export type OfflineReadMethod = (typeof OFFLINE_READS)[number];
+
+/** Events the agent pushes to the Portal Hub (excluding release_queued, handled on GatewayLink itself). */
+export const HUB_EVENT_CALLS = [
+  "turn_started", "turn_finished", "outgoing", "ask", "tool", "message_steered", "sync_turns",
+  "sessions_changed", "secrets_changed", "providers_changed", "mcp_changed",
+] as const;
+export type HubEventCall = (typeof HUB_EVENT_CALLS)[number];
+
+/** Every RPC method the agent can invoke on the Portal server. */
+export const HUB_CALLS = [...HUB_EVENT_CALLS, "release_queued"] as const;
+export type HubCall = (typeof HUB_CALLS)[number];
+
+export type HubCallArgs = {
+  turn_started: [chat: string];
+  turn_finished: [chat: string, outcome: string];
+  outgoing: [chat: string, messageId: string, text: string];
+  ask: [chat: string, request: Record<string, unknown>];
+  tool: [session: string, callId: string, name: string, context: string, state: string];
+  message_steered: [chat: string, messageId: string, rowId: number | null];
+  sync_turns: [turns: unknown[]];
+  sessions_changed: [];
+  secrets_changed: [];
+  providers_changed: [];
+  mcp_changed: [];
+  release_queued: [versionOrState: unknown];
+};

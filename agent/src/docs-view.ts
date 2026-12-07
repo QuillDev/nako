@@ -1,7 +1,16 @@
-import { Database } from "bun:sqlite";
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
-import { escapeDocFtsQuery } from "./tools/docs.ts";
+import {
+  readActiveDoc,
+  readActiveDocs,
+  readRemoteRefsByDoc,
+  resolveDocStoreRoot,
+  searchDocIndex,
+  withDocIndex,
+  type IndexedDocRow,
+  type RemoteRefRow,
+} from "./docs/index-reader.ts";
+export { resolveDocStoreRoot } from "./docs/index-reader.ts";
 
 export class DocNotFoundError extends Error {}
 
@@ -87,27 +96,6 @@ export type DocsSearchResult = {
   results: DocSearchHit[];
 };
 
-type DocRow = {
-  doc_id: string;
-  source: string;
-  account: string;
-  remote_id: string;
-  name: string;
-  doc_type: string;
-  folder_path: string;
-  modified_time: string;
-  web_view_link: string;
-  local_path: string;
-  last_synced_at: string;
-  meta_json: string;
-};
-
-type RemoteRefRow = {
-  doc_id: string;
-  remote_name: string;
-  remote_id: string;
-};
-
 type SyncHealth = {
   consecutive_failures?: number;
   alerting?: boolean;
@@ -119,16 +107,6 @@ type SheetTabMeta = {
   title?: string;
   csv_file?: string;
   formulas_file?: string;
-};
-
-type SearchHitRow = {
-  doc_id: string;
-  location: string;
-  name: string;
-  doc_type: string;
-  folder_path: string;
-  bm25_score: number;
-  snippet: string;
 };
 
 const MAX_SHEET_ROWS = 5000;
@@ -214,12 +192,6 @@ function readSlidesPreview(storeRoot: string, docId: string): ValidSlidePreview 
   };
 }
 
-export function resolveDocStoreRoot(profileHome: string, env?: Record<string, string | undefined>): string {
-  const source = env ?? process.env;
-  const override = source.NAKO_DOC_STORE;
-  return override?.trim() ? override.trim() : join(profileHome, "doc-store");
-}
-
 function safeJsonParse<T>(raw: string): T | null {
   try {
     return JSON.parse(raw) as T;
@@ -261,7 +233,7 @@ function safeWebUrl(raw: unknown): string {
   return /^https?:\/\//i.test(trimmed) ? trimmed : "";
 }
 
-function remotesForDoc(row: DocRow, refs: RemoteRefRow[]): DocRemote[] {
+function remotesForDoc(row: IndexedDocRow, refs: RemoteRefRow[]): DocRemote[] {
   const meta = safeJsonParse<{ remotes?: Record<string, Record<string, unknown>> }>(row.meta_json);
   const metaRemotes = meta?.remotes ?? {};
   const names = new Set<string>();
@@ -284,7 +256,7 @@ function remotesForDoc(row: DocRow, refs: RemoteRefRow[]): DocRemote[] {
   return remotes;
 }
 
-function toDocSummary(row: DocRow, refs: RemoteRefRow[]): DocSummary {
+function toDocSummary(row: IndexedDocRow, refs: RemoteRefRow[]): DocSummary {
   return {
     doc_id: row.doc_id,
     name: row.name,
@@ -296,46 +268,11 @@ function toDocSummary(row: DocRow, refs: RemoteRefRow[]): DocSummary {
   };
 }
 
-function readRemoteRefsByDoc(db: Database): Map<string, RemoteRefRow[]> {
-  const byDoc = new Map<string, RemoteRefRow[]>();
-  const hasTable = db
-    .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'remote_refs'")
-    .get();
-  if (!hasTable) return byDoc;
-  const rows = db.query<RemoteRefRow, []>("SELECT doc_id, remote_name, remote_id FROM remote_refs").all();
-  for (const row of rows) {
-    const existing = byDoc.get(row.doc_id);
-    if (existing) existing.push(row);
-    else byDoc.set(row.doc_id, [row]);
-  }
-  return byDoc;
-}
-
-function openIndex(storeRoot: string): Database | null {
-  const indexPath = join(storeRoot, "index.sqlite");
-  if (!existsSync(indexPath)) return null;
-  const db = new Database(indexPath, { readonly: true });
-  db.run("PRAGMA busy_timeout=5000");
-  return db;
-}
-
 export function listCachedDocs(profileHome: string, env?: Record<string, string | undefined>): DocsListResult {
   const storeRoot = resolveDocStoreRoot(profileHome, env);
   const { healthy, sync_error } = readSyncHealth(storeRoot);
-  const db = openIndex(storeRoot);
-  if (!db) {
-    return { initialized: false, docs: [], synced_at: null, healthy, sync_error };
-  }
-  try {
-    const rows = db
-      .query<DocRow, []>(
-        `SELECT doc_id, source, account, remote_id, name, doc_type, folder_path,
-                modified_time, web_view_link, local_path, last_synced_at, meta_json
-         FROM docs
-         WHERE trashed = 0
-         ORDER BY folder_path ASC, name ASC`,
-      )
-      .all();
+  const loaded = withDocIndex(storeRoot, (db) => {
+    const rows = readActiveDocs(db);
     const refsByDoc = readRemoteRefsByDoc(db);
     const docs = rows.map((row) => toDocSummary(row, refsByDoc.get(row.doc_id) ?? []));
     let syncedAt: string | null = null;
@@ -344,10 +281,12 @@ export function listCachedDocs(profileHome: string, env?: Record<string, string 
         syncedAt = row.last_synced_at;
       }
     }
-    return { initialized: true, docs, synced_at: syncedAt, healthy, sync_error };
-  } finally {
-    db.close();
+    return { docs, syncedAt };
+  });
+  if (!loaded) {
+    return { initialized: false, docs: [], synced_at: null, healthy, sync_error };
   }
+  return { initialized: true, docs: loaded.docs, synced_at: loaded.syncedAt, healthy, sync_error };
 }
 
 export function parseCsvRows(text: string, maxRows = MAX_SHEET_ROWS): { rows: string[][]; truncated: boolean } {
@@ -453,17 +392,8 @@ export function readCachedDocContent(
   env?: Record<string, string | undefined>,
 ): DocReadResult {
   const storeRoot = resolveDocStoreRoot(profileHome, env);
-  const db = openIndex(storeRoot);
-  if (!db) throw new DocNotFoundError("Local document cache is not initialized");
-  try {
-    const row = db
-      .query<DocRow, [string]>(
-        `SELECT doc_id, source, account, remote_id, name, doc_type, folder_path,
-                modified_time, web_view_link, local_path, last_synced_at, meta_json
-         FROM docs
-         WHERE doc_id = ? AND trashed = 0`,
-      )
-      .get(docId);
+  const result = withDocIndex(storeRoot, (db): DocReadResult => {
+    const row = readActiveDoc(db, docId);
     if (!row) throw new DocNotFoundError("No cached document with that id");
 
     const refsByDoc = readRemoteRefsByDoc(db);
@@ -511,9 +441,9 @@ export function readCachedDocContent(
       return { kind: "sheet", doc, tabs: [{ title: doc.name, gid: "0" }], active_tab: doc.name, rows, formulas: {}, truncated };
     }
     return { kind: "unsupported", doc };
-  } finally {
-    db.close();
-  }
+  });
+  if (!result) throw new DocNotFoundError("Local document cache is not initialized");
+  return result;
 }
 
 export function resolveCachedDocAsset(
@@ -526,14 +456,8 @@ export function resolveCachedDocAsset(
     throw new DocNotFoundError("No cached document asset with that name");
   }
   const storeRoot = resolveDocStoreRoot(profileHome, env);
-  const db = openIndex(storeRoot);
-  if (!db) throw new DocNotFoundError("Local document cache is not initialized");
-  try {
-    const row = db
-      .query<{ doc_id: string; name: string; doc_type: string }, [string]>(
-        `SELECT doc_id, name, doc_type FROM docs WHERE doc_id = ? AND trashed = 0`,
-      )
-      .get(docId);
+  const result = withDocIndex(storeRoot, (db): DocAssetRef => {
+    const row = readActiveDoc(db, docId);
     if (!row || row.doc_type !== "slides") {
       throw new DocNotFoundError("No cached document asset with that id");
     }
@@ -558,9 +482,9 @@ export function resolveCachedDocAsset(
       content_type: "image/png",
       filename: slide.asset,
     };
-  } finally {
-    db.close();
-  }
+  });
+  if (!result) throw new DocNotFoundError("Local document cache is not initialized");
+  return result;
 }
 
 function unescapeLocationText(raw: string): string {
@@ -616,82 +540,43 @@ export function searchCachedDocs(
   if (!trimmed) return { query: "", results: [] };
 
   const storeRoot = resolveDocStoreRoot(profileHome, env);
-  const db = openIndex(storeRoot);
-  if (!db) return { query: trimmed, results: [] };
-
   const bounded = Math.max(1, Math.min(50, Math.floor(limit || 30)));
-  try {
-    const results: DocSearchHit[] = [];
-    const matchedDocs = new Set<string>();
-    const ftsQuery = escapeDocFtsQuery(trimmed);
+  const hits = withDocIndex(storeRoot, (db) => searchDocIndex(db, trimmed, bounded));
+  if (!hits) return { query: trimmed, results: [] };
 
-    if (ftsQuery) {
-      const rows = db
-        .query<SearchHitRow, [string, number]>(
-          `SELECT
-             c.doc_id, c.location,
-             d.name, d.doc_type, d.folder_path,
-             bm25(chunks_fts, 4.0, 2.0, 3.0, 1.0) AS bm25_score,
-             snippet(chunks_fts, 3, '<<', '>>', '...', 24) AS snippet
-           FROM chunks_fts
-           JOIN chunks c ON c.id = chunks_fts.rowid
-           JOIN docs d ON d.doc_id = c.doc_id
-           WHERE chunks_fts MATCH ? AND d.trashed = 0
-           ORDER BY bm25_score ASC
-           LIMIT ?`,
-        )
-        .all(ftsQuery, bounded);
-
-      for (const row of rows) {
-        matchedDocs.add(row.doc_id);
-        const loc = parseChunkLocation(row.location);
-        results.push({
-          doc_id: row.doc_id,
-          name: row.name,
-          doc_type: row.doc_type,
-          folder_path: row.folder_path,
-          location: loc.location,
-          heading: loc.heading,
-          tab: loc.tab,
-          row_start: loc.row_start,
-          row_end: loc.row_end,
-          snippet: cleanSnippet(row.snippet),
-        });
-      }
-    }
-
-    if (results.length < bounded) {
-      const escaped = trimmed.toLowerCase().replace(/[\\%_]/g, "\\$&");
-      const like = `%${escaped}%`;
-      const titleRows = db
-        .query<Pick<DocRow, "doc_id" | "name" | "doc_type" | "folder_path">, [string, number]>(
-          `SELECT doc_id, name, doc_type, folder_path
-           FROM docs
-           WHERE trashed = 0 AND lower(name) LIKE ? ESCAPE '\\'
-           ORDER BY name ASC
-           LIMIT ?`,
-        )
-        .all(like, bounded);
-      for (const row of titleRows) {
-        if (matchedDocs.has(row.doc_id) || results.length >= bounded) continue;
-        matchedDocs.add(row.doc_id);
-        results.push({
-          doc_id: row.doc_id,
-          name: row.name,
-          doc_type: row.doc_type,
-          folder_path: row.folder_path,
-          location: "",
-          heading: "",
-          tab: "",
-          row_start: null,
-          row_end: null,
-          snippet: "",
-        });
-      }
-    }
-
-    return { query: trimmed, results };
-  } finally {
-    db.close();
+  const results: DocSearchHit[] = [];
+  const matchedDocs = new Set<string>();
+  for (const row of hits.ftsHits) {
+    matchedDocs.add(row.doc_id);
+    const loc = parseChunkLocation(row.location);
+    results.push({
+      doc_id: row.doc_id,
+      name: row.name,
+      doc_type: row.doc_type,
+      folder_path: row.folder_path,
+      location: loc.location,
+      heading: loc.heading,
+      tab: loc.tab,
+      row_start: loc.row_start,
+      row_end: loc.row_end,
+      snippet: cleanSnippet(row.snippet),
+    });
   }
+  for (const row of hits.titleHits) {
+    if (matchedDocs.has(row.doc_id) || results.length >= bounded) continue;
+    matchedDocs.add(row.doc_id);
+    results.push({
+      doc_id: row.doc_id,
+      name: row.name,
+      doc_type: row.doc_type,
+      folder_path: row.folder_path,
+      location: "",
+      heading: "",
+      tab: "",
+      row_start: null,
+      row_end: null,
+      snippet: "",
+    });
+  }
+  return { query: trimmed, results };
 }

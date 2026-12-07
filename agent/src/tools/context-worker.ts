@@ -1,7 +1,7 @@
 /** Runs one search_context read off the gateway's thread, so a slow scan can't stall chats. */
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import type { ContextChannel } from "./context.ts";
-import { escapeDocFtsQuery } from "./docs.ts";
+import { escapeDocFtsQuery } from "../docs/index-reader.ts";
 
 declare const self: Worker;
 

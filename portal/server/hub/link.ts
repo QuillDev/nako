@@ -5,16 +5,17 @@
 import type { Server, ServerWebSocket } from "bun";
 import { timingSafeEqual } from "node:crypto";
 import { LinkConnectionError, Peer, ValueError, type ErrorKind } from "../../../shared/portal-peer.ts";
+import { HUB_EVENT_CALLS, OFFLINE_READS, type OfflineReadMethod } from "../../../shared/rpc.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 import { json } from "../reply.ts";
 import type { Hub, HubCall, Json } from "./api.ts";
 
+export { OFFLINE_READS } from "../../../shared/rpc.ts";
+export const HUB_CALLS = HUB_EVENT_CALLS;
 export const GATEWAY_PATH = "/gateway";
 export const MAX_FRAME = 80 * 1024 * 1024;
 export const CALL_TIMEOUT_MS = 180_000;
 export const IDLE_TIMEOUT_S = 30;
-export const OFFLINE_READS = ["thread", "thread_page", "thread_status", "chat_of", "chats_of", "title_of", "session_of", "sessions_of", "search_sessions"] as const;
-export const HUB_CALLS = ["turn_started", "turn_finished", "outgoing", "ask", "tool", "message_steered", "sync_turns", "sessions_changed", "secrets_changed", "providers_changed", "mcp_changed"] as const;
 
 type Fn = (...args: unknown[]) => unknown;
 export type Build = Record<string, unknown>;
@@ -38,7 +39,7 @@ const HUB_METHODS = {
   mcp_changed: "mcpChanged",
 } as const satisfies Record<Exclude<HubCall, "sessions_changed">, keyof LinkHub>;
 
-export type OfflineReader = Partial<Record<(typeof OFFLINE_READS)[number], Fn>>;
+export type OfflineReader = Partial<Record<OfflineReadMethod, Fn>>;
 
 export class LinkTimeoutError extends Error {
   override name = "TimeoutError";

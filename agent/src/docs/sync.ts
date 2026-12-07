@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { resolveDocStoreRoot } from "../docs-view.ts";
+import { resolveDocStoreRoot } from "./index-reader.ts";
 import { buildErpBackend, DEFAULT_ERP_SERVER_NAME, type ErpContextBackend } from "./erp.ts";
 import { extractPdfPages, extractPdfSlides, extractPptxSlides, renderPdfToPngs, type SlideMeta } from "./extract.ts";
 import {

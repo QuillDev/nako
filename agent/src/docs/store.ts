@@ -2,7 +2,8 @@ import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
-import { parseCsvRows, resolveDocStoreRoot } from "../docs-view.ts";
+import { parseCsvRows } from "../docs-view.ts";
+import { resolveDocStoreRoot } from "./index-reader.ts";
 
 export const DEFAULT_WORK_FOLDER_ID = "1OFzanD-HGP-1lnUY1w75iyAi4H61p7JG";
 export const DEFAULT_WORK_FOLDER_NAME = "Finance x Nako";

@@ -539,21 +539,24 @@ for await (const line of createInterface({input:process.stdin})) {
     expect(textOf(events, "text-delta")).toBe("magenta");
   });
 
-  test("bounds silent ACP sessions and reports a missing final reply", async () => {
+  test("waits out a quiet agy and reports a missing final reply", async () => {
     const dir = tempDir("nako-agy-watchdog-");
     const fake = join(dir, "agy");
     writeFileSync(fake, `#!/usr/bin/env bun
 import {createInterface} from "node:readline";
 for await (const line of createInterface({input:process.stdin})) {
   const {id, method, params} = JSON.parse(line);
-  if(method==="session/prompt" && params.prompt.some(p=>p.text?.includes("hang"))) continue;
   const result = method==="session/new" ? {sessionId:"s",models:{currentModelId:"test"}} : method==="session/prompt" ? {stopReason:"end_turn"} : {};
+  if(method==="session/prompt" && params.prompt.some(p=>p.text?.includes("think"))) {
+    await Bun.sleep(1500);
+    console.log(JSON.stringify({method:"session/update",params:{update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:"thought it over"}}}}));
+  }
   console.log(JSON.stringify({id, result}));
 }`);
     chmodSync(fake, 0o755);
     const client = new AntigravityClient({ command: fake, timeoutMs: 500 });
     const run = (content: string) => collect(client.stream({ model: "test", messages: [{ role: "user", content }] }));
-    await expect(run("hang")).rejects.toThrow("response exceeded");
+    expect((await run("think")).at(-1)).toEqual({ type: "done", finishReason: "stop" });
     await expect(run("empty")).rejects.toThrow("no final answer");
   });
 

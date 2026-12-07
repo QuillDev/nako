@@ -319,7 +319,7 @@ export class AntigravityClient implements ProviderClient {
     let answer = "";
     let finished = false;
     try {
-      for await (const event of warm.session.prompt(prompt, host, signal, this.#timeoutMs)) {
+      for await (const event of warm.session.prompt(prompt, host, signal)) {
         if (event.type === "provider-tool-start") { ownCalls.add(event.call.id); answer = ""; }
         if (event.type === "text-delta") answer += event.text;
         if (event.type === "done") finished = true;
@@ -344,7 +344,7 @@ export class AntigravityClient implements ProviderClient {
     const scratch = options.cwd ? undefined : mkdtempSync(join(tmpdir(), "nako-agy-"));
     const session = await span("agy open session", () => AgySession.open({ ...options, cwd: options.cwd ?? scratch! }));
     try {
-      yield* session.prompt(prompt, host, options.signal, options.timeoutMs);
+      yield* session.prompt(prompt, host, options.signal);
     } finally {
       await session.close();
       if (scratch) rmSync(scratch, { recursive: true, force: true });

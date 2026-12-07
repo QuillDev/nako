@@ -1,0 +1,49 @@
+/** Shared error types and small runtime guards for the portal server. */
+
+/** Invalid user or request input; mapped to HTTP 400 `{ error }`. */
+export class BadRequestError extends Error {
+  override name = "BadRequestError";
+}
+
+/** An agent RPC exceeded its timeout; mapped to HTTP 504. */
+export class GatewayTimeoutError extends Error {
+  override name = "GatewayTimeoutError";
+}
+
+export type JsonObject = Record<string, unknown>;
+
+export function isRecord(value: unknown): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value) && !(value instanceof Uint8Array);
+}
+
+export function asRecord(value: unknown, message = "body is not an object"): JsonObject {
+  if (!isRecord(value)) throw new BadRequestError(message);
+  return value;
+}
+
+export function squash(text: string): string {
+  return text.trim().replace(/\s+/g, " ");
+}
+
+export function trimLines(text: string): string[] {
+  if (!text) return [];
+  return text.replace(/\r\n?/g, "\n").replace(/\n$/, "").split("\n");
+}
+
+const B64_STD = /^[A-Za-z0-9+/]*={0,2}$/;
+
+export function decodeBase64(text: unknown, message = "malformed base64"): Uint8Array {
+  if (typeof text !== "string") throw new BadRequestError(message);
+  const compact = text.replace(/\s+/g, "");
+  if (compact.length % 4 !== 0 || !B64_STD.test(compact)) throw new BadRequestError(message);
+  return new Uint8Array(Buffer.from(compact, "base64"));
+}
+
+export function decodeBase64Url(text: unknown, message = "malformed base64url"): Uint8Array {
+  if (typeof text !== "string") throw new BadRequestError(message);
+  const compact = text.replace(/\s+/g, "").replaceAll("-", "+").replaceAll("_", "/");
+  if (compact.length % 4 === 1) throw new BadRequestError(message);
+  const padded = compact + "=".repeat((4 - (compact.length % 4)) % 4);
+  if (!B64_STD.test(padded)) throw new BadRequestError(message);
+  return new Uint8Array(Buffer.from(padded, "base64"));
+}

@@ -204,7 +204,7 @@ export class SessionStore {
       const created = await store.createSession({
         source: from.source, chatId: from.chat_id, chatType: from.chat_type, userId: from.user_id, displayName: from.display_name,
         title: from.title, model: from.model, provider: from.provider, cwd: from.cwd, profileName: from.profile_name ?? "default",
-        parentSessionId: fromId,
+        parentSessionId: fromId, archived: from.archived !== 0,
       });
       await trx.updateTable("sessions").set({ pinned: from.pinned }).where("id", "=", created.id).execute();
       for (const key of ["session_effort", "session_speed", "session_preset", "task_origin"]) {

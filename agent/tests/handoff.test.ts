@@ -210,3 +210,47 @@ test("stale session ids keep resolving to the live thread across handoffs", asyn
   expect(postedPath).toBe(`/sessions/${encodeURIComponent(live.id)}/messages`);
   expect(await readTaskOrigin(runtime.store, live.id)).toEqual({ replyTo: "slack:C1:1.0", rules: "updated rule" });
 });
+
+test("archived threads stay archived across handoffs and spawn archived sub-threads by default", async () => {
+  const { createGroupTools } = await import("../src/tools/groups.ts");
+  const { writeTaskOrigin } = await import("../src/agent/task-origin.ts");
+  const { runtime, first } = await setup();
+  await runtime.store.setArchived(first.id, true);
+
+  const next = (await runtime.store.handOff(first.id))!;
+  expect((await runtime.store.listSessions({ source: "portal" })).map((s) => s.id)).not.toContain(next.id);
+  expect((await runtime.store.listSessions({ source: "portal", archived: true })).map((s) => s.id)).toContain(next.id);
+
+  const spawned: Array<{ title?: unknown; archived?: unknown }> = [];
+  const spawn = createGroupTools({
+    portalDir: runtime.rootHome,
+    sessions: runtime.store,
+    call: async (_method, _path, body) => {
+      const payload = body as { title?: unknown; archived?: unknown };
+      spawned.push({ title: payload.title, archived: payload.archived });
+      return { session: `child-${spawned.length}` };
+    },
+  }).find((t) => t.name === "spawn_thread")!;
+  const baseCtx = { profileName: "default", profileHome: runtime.rootHome, cwd: runtime.rootHome, platform: "portal" };
+
+  // Sub-thread from an archived thread starts archived unless explicitly opted out.
+  await spawn.execute({ brief: "format sheet", preset: "Good Code", title: "from-archived" }, { ...baseCtx, sessionId: next.id });
+  await spawn.execute({ brief: "keep visible", preset: "Good Code", title: "explicit-unarchived", archived: false }, { ...baseCtx, sessionId: next.id });
+
+  // Sub-thread from an unarchived Slack-backed thread or targeting Slack starts archived; a normal Portal thread does not.
+  const slackBacked = await runtime.ensureChat("portal", "chat-slack-backed", { title: "slack backed" });
+  await writeTaskOrigin(runtime.store, slackBacked.id, { replyTo: "slack:C1:1.0" });
+  await spawn.execute({ brief: "helper", preset: "Good Code", title: "from-slack-origin" }, { ...baseCtx, sessionId: slackBacked.id });
+
+  const normal = await runtime.ensureChat("portal", "chat-normal", { title: "normal" });
+  await spawn.execute({ brief: "for slack", preset: "Good Code", title: "slack-reply-to", reply_to: "slack:C1:2.0" }, { ...baseCtx, sessionId: normal.id });
+  await spawn.execute({ brief: "for portal", preset: "Good Code", title: "normal-portal" }, { ...baseCtx, sessionId: normal.id });
+
+  expect(spawned).toEqual([
+    { title: "from-archived", archived: true },
+    { title: "explicit-unarchived", archived: false },
+    { title: "from-slack-origin", archived: true },
+    { title: "slack-reply-to", archived: true },
+    { title: "normal-portal", archived: false },
+  ]);
+});

@@ -1,9 +1,9 @@
-import { useEffect, useSyncExternalStore } from "react"
-import { d, type Infer } from "@/lib/decode"
+import { useSyncExternalStore } from "react"
 import { api } from "@/lib/api"
+import { d, type Infer } from "@/lib/decode"
+import { createSignal, useVisiblePolling } from "@/lib/external-store"
 
-// What the owner's environments command reports (dashboard/portal/environments.py), shared by the
-// sidebar row and the page.
+// What the owner's environments command reports, shared by the sidebar row and the page.
 const Link = d.object({ label: d.string(), url: d.string() })
 const Environment = d.object({
   name: d.string(),
@@ -36,13 +36,13 @@ type State = {
 }
 
 let current: State = { data: null, error: "", stopping: new Set(), stopErrors: {} }
-const listeners = new Set<() => void>()
+const signal = createSignal()
 let loading: Promise<void> | null = null
 let fetchSeq = 0
 
 function set(next: State) {
   current = next
-  for (const listener of listeners) listener()
+  signal.emit()
 }
 
 export function loadEnvironments(fresh = false): Promise<void> {
@@ -92,20 +92,7 @@ export async function stopEnvironment(name: string): Promise<void> {
 
 /** The last read, refreshed on mount and every `every` ms while something shows it. */
 export function useEnvironments(enabled: boolean, every = 30_000): State {
-  const state = useSyncExternalStore(
-    listener => {
-      listeners.add(listener)
-      return () => listeners.delete(listener)
-    },
-    () => current,
-  )
-  useEffect(() => {
-    if (!enabled) return
-    void loadEnvironments()
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") void loadEnvironments()
-    }, every)
-    return () => clearInterval(timer)
-  }, [enabled, every])
+  const state = useSyncExternalStore(signal.subscribe, () => current)
+  useVisiblePolling(enabled, every, () => void loadEnvironments(), { onVisible: false })
   return state
 }

@@ -1,8 +1,9 @@
-import { useEffect, useSyncExternalStore } from "react"
-import { d, type Infer } from "@/lib/decode"
+import { useSyncExternalStore } from "react"
 import { api } from "@/lib/api"
+import { d, type Infer } from "@/lib/decode"
+import { createSignal, useVisiblePolling } from "@/lib/external-store"
 
-// Memory and CPU use of the machine the portal runs on (dashboard/portal/machine_load.py).
+// Memory and CPU use of the machine the portal runs on.
 export const MachineLoad = d.object({
   memory: d.object({ used: d.number(), total: d.number(), percent: d.number() }),
   cpu: d.object({ percent: d.number().nullable() }),
@@ -14,7 +15,7 @@ export type MachineLoad = Infer<typeof MachineLoad>
 export const CRITICAL_AT = 90
 
 let current: MachineLoad | null = null
-const listeners = new Set<() => void>()
+const signal = createSignal()
 let loading: Promise<void> | null = null
 
 function load(): Promise<void> {
@@ -22,7 +23,7 @@ function load(): Promise<void> {
     .then(
       raw => {
         current = MachineLoad.parse(raw)
-        for (const listener of listeners) listener()
+        signal.emit()
       },
       () => {},
     )
@@ -34,26 +35,8 @@ function load(): Promise<void> {
 
 /** The latest reading, refreshed every `every` ms while the page is visible. */
 export function useMachineLoad(enabled: boolean, every = 15_000): MachineLoad | null {
-  const state = useSyncExternalStore(
-    listener => {
-      listeners.add(listener)
-      return () => listeners.delete(listener)
-    },
-    () => current,
-  )
-  useEffect(() => {
-    if (!enabled) return
-    void load()
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") void load()
-    }, every)
-    const visible = () => document.visibilityState === "visible" && void load()
-    document.addEventListener("visibilitychange", visible)
-    return () => {
-      clearInterval(timer)
-      document.removeEventListener("visibilitychange", visible)
-    }
-  }, [enabled, every])
+  const state = useSyncExternalStore(signal.subscribe, () => current)
+  useVisiblePolling(enabled, every, () => void load())
   return enabled ? state : null
 }
 

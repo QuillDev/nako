@@ -1,5 +1,5 @@
 /** Chat group handlers, shared by the public `/api` routes and loopback API. */
-import { LinkConnectionError } from "../../../agent/src/transports/portal-peer.ts";
+import { LinkConnectionError } from "../../../shared/portal-peer.ts";
 import { ChatRefs, chatRefsForHub } from "../chat-refs.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
@@ -7,7 +7,7 @@ import { SqliteError as DbError } from "../overview/db.ts";
 import { STATUS_DONE, STATUS_IDLE, STATUS_NEEDS_YOU, STATUS_WAITING, STATUS_WORKING, cleanSnippet, isBackgroundThread, sortThreads, summarizeCounts, type GroupInspector } from "../overview/overview.ts";
 import { json, jsonObject as object, readJson, type Handler } from "../reply.ts";
 import type { Group, Store } from "../store/store.ts";
-import { SESSION_ID } from "../transcript/transcript.ts";
+import { SESSION_ID } from "../../../shared/transcript.ts";
 
 const HUB_WORKING = "working", HUB_NEEDS_YOU = "needs you";
 

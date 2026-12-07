@@ -10,7 +10,7 @@ import { resolveDatabaseTarget } from "../../agent/src/config/index.ts";
 import { isPostgresUrl, readOnlyDatabase, type AppDatabase } from "../../agent/src/db/database.ts";
 import type { SessionRow } from "../../agent/src/db/schemas.ts";
 import { SessionStore } from "../../agent/src/db/sessions.ts";
-import { LinkConnectionError } from "../../agent/src/transports/portal-peer.ts";
+import { LinkConnectionError } from "../../shared/portal-peer.ts";
 import { readThreadPage, readThreadStatus } from "../../agent/src/transports/thread-page.ts";
 import { Pusher, Vapid } from "./auth/push.ts";
 import { chatRefsForHub, type ChatRefs } from "./chat-refs.ts";

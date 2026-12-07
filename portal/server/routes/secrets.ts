@@ -1,5 +1,5 @@
 /** Settings > Secrets: list, reveal, set, and remove routes. */
-import { LinkConnectionError } from "../../../agent/src/transports/portal-peer.ts";
+import { LinkConnectionError } from "../../../shared/portal-peer.ts";
 import { privateWrite } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
 import { httpError, json, jsonObject, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";

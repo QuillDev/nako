@@ -9,7 +9,7 @@
  * cached across requests: list/overview routes pass the fresh `(id, chat)` rows they already read,
  * and only unlisted refs (such as an archived lead) ask the gateway in one batched call.
  */
-import { LinkConnectionError } from "../../agent/src/transports/portal-peer.ts";
+import { LinkConnectionError } from "../../shared/portal-peer.ts";
 import type { BackendMethod } from "./hub/api.ts";
 import { BadRequestError } from "./errors.ts";
 import type { Group, SessionPr, Store } from "./store/store.ts";

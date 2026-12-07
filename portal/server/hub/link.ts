@@ -4,7 +4,7 @@
  */
 import type { Server, ServerWebSocket } from "bun";
 import { timingSafeEqual } from "node:crypto";
-import { LinkConnectionError, Peer, ValueError, type ErrorKind } from "../../../agent/src/transports/portal-peer.ts";
+import { LinkConnectionError, Peer, ValueError, type ErrorKind } from "../../../shared/portal-peer.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 import { json } from "../reply.ts";
 import type { Hub, HubCall, Json } from "./api.ts";

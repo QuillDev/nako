@@ -4,7 +4,7 @@ import type { Hub, HubClient } from "../hub/api.ts";
 import { handshakeRefusal } from "../hub/link.ts";
 import { SocketUpgrade, cookies, json, requireLogin, type Handler, type Origin, type SocketPeer } from "../reply.ts";
 import type { Store } from "../store/store.ts";
-import { SESSION_ID } from "../transcript/transcript.ts";
+import { SESSION_ID } from "../../../shared/transcript.ts";
 import { equal, unb64url } from "../webauthn.ts";
 
 export type SocketClient = HubClient & {

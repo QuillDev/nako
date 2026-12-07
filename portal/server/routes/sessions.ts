@@ -1,6 +1,6 @@
 /** Public chat routes: session list, paged transcripts, chat edits, and transcript-shown files. */
 import { statSync } from "node:fs";
-import { LinkConnectionError } from "../../../agent/src/transports/portal-peer.ts";
+import { LinkConnectionError } from "../../../shared/portal-peer.ts";
 import { ChatRefs } from "../chat-refs.ts";
 import { BadRequestError } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
@@ -8,8 +8,8 @@ import { SqliteError } from "../overview/db.ts";
 import { STATUS_IDLE, STATUS_NEEDS_YOU, STATUS_WORKING, type GroupInspector, type Thread } from "../overview/overview.ts";
 import { httpError, json, jsonObject as object, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
-import { shownFiles } from "../transcript/media.ts";
-import { SESSION_ID } from "../transcript/transcript.ts";
+import { shownFiles } from "../../../shared/media.ts";
+import { SESSION_ID } from "../../../shared/transcript.ts";
 import { fileResponse, guessType } from "./static.ts";
 
 export type SessionsHub = Pick<Hub, "connected" | "inboxes" | "requests" | "status" | "running"> & {

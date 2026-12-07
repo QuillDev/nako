@@ -1,5 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { z } from "zod";
+/**
+ * Bidirectional JSON RPC peer used over the loopback WebSocket link between agent and portal server.
+ */
 
 export const CALL_TIMEOUT_MS = 180_000;
 type Method = (...args: never[]) => unknown;
@@ -14,17 +15,6 @@ export class LinkConnectionError extends Error {
   override name = "ConnectionError";
 }
 
-const FrameSchema = z.looseObject({
-  id: z.unknown().optional(),
-  call: z.string().optional(),
-  args: z.array(z.unknown()).nullish(),
-  result: z.unknown().optional(),
-  error: z.unknown().optional(),
-  type: z.string().optional(),
-});
-
-/** A frame as the peer acts on it: a call to answer, the answer to one of its own calls, or one
- * the reader choked on, which ends the link. */
 export type ReadFrame =
   | { kind: "call"; id: unknown; call: string; args: unknown }
   | { kind: "answer"; id: unknown; result: unknown; error?: { message: string; type: unknown } }
@@ -32,23 +22,14 @@ export type ReadFrame =
 
 export type ErrorKind = "value" | "connection" | "other";
 
-/** How one end reads, runs and writes frames. The agent's end takes the defaults; the portal
- * server's end (`portal/server/hub/link.ts`) passes the Python server's, so the frames it writes,
- * drops and refuses are the ones Python did. */
 export type PeerOptions = {
   encode?: (frame: Record<string, unknown>) => string;
-  /** The frame this text holds, or null to drop it. */
   read?: (text: string) => ReadFrame | null;
-  /** Runs one of this end's methods with the `args` the frame carried. */
   invoke?: (method: Method, name: string, args: unknown) => unknown;
-  /** Which kind of failure an error from one of this end's methods is sent back as. */
   errorKind?: (error: unknown) => ErrorKind;
   newId?: () => string;
-  /** What a call that ran out of time fails with. */
   timedOut?: (method: string) => Error;
-  /** The reader choked on a frame: the link is over, and the owner drops the socket. */
   onBroken?: () => void;
-  /** Answers a call this end has no method for, instead of refusing it. */
   forward?: (call: string, args: unknown[]) => unknown;
 };
 
@@ -59,12 +40,17 @@ function readJson(text: string): ReadFrame | null {
   } catch {
     return null;
   }
-  const frame = FrameSchema.safeParse(parsed);
-  if (!frame.success) return null;
-  if (frame.data.call !== undefined) return { kind: "call", id: frame.data.id, call: frame.data.call, args: frame.data.args ?? [] };
-  if (!("error" in frame.data)) return { kind: "answer", id: frame.data.id, result: frame.data.result ?? null };
-  const message = String(frame.data.error ?? "") || "the other side failed";
-  return { kind: "answer", id: frame.data.id, result: null, error: { message, type: frame.data.type } };
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const data = parsed as Record<string, unknown>;
+  if (data.call !== undefined) {
+    if (typeof data.call !== "string") return null;
+    if (data.args !== undefined && data.args !== null && !Array.isArray(data.args)) return null;
+    return { kind: "call", id: data.id, call: data.call, args: data.args ?? [] };
+  }
+  if (!("error" in data)) return { kind: "answer", id: data.id, result: data.result ?? null };
+  const message = String(data.error ?? "") || "the other side failed";
+  const type = typeof data.type === "string" ? data.type : undefined;
+  return { kind: "answer", id: data.id, result: null, error: { message, type } };
 }
 
 const errorKind = (error: unknown): ErrorKind => (error instanceof ValueError ? "value" : error instanceof LinkConnectionError ? "connection" : "other");
@@ -72,9 +58,6 @@ const invoke = (method: Method, _name: string, args: unknown) => (method as (...
 
 type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> | undefined };
 
-/** One open link: calls the other side's methods and answers its calls, until it closes. A call is
- * `{id, call, args}`, its answer `{id, result}` or `{id, error, type}` where `type` is "value",
- * "connection" or "other". The agent dialling in and the portal server it dials both use this. */
 export class Peer {
   readonly #send: (frame: string) => void;
   readonly #methods: Record<string, Method>;
@@ -96,7 +79,7 @@ export class Peer {
 
   call(method: string, ...args: unknown[]): Promise<unknown> {
     if (this.#closed) return Promise.reject(new LinkConnectionError("the link closed"));
-    const id = this.#options.newId ? this.#options.newId() : randomUUID().replaceAll("-", "").slice(0, 16);
+    const id = this.#options.newId ? this.#options.newId() : crypto.randomUUID().replaceAll("-", "").slice(0, 16);
     return new Promise((resolvePromise, reject) => {
       const timer = this.#timeoutMs === null ? undefined : setTimeout(() => {
         this.#pending.delete(id);

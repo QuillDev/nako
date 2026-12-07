@@ -23,8 +23,8 @@ import { DocNotFoundError, listCachedDocs, readCachedDocContent, resolveCachedDo
 import { startTally } from "../trace.ts";
 import { groupBy, phasesOf, timedTurns, turnSteps } from "../trace-report.ts";
 
-import { LinkConnectionError, Peer, ValueError } from "./portal-peer.ts";
-export { CALL_TIMEOUT_MS, LinkConnectionError, Peer, ValueError } from "./portal-peer.ts";
+import { LinkConnectionError, Peer, ValueError } from "../../../shared/portal-peer.ts";
+export { CALL_TIMEOUT_MS, LinkConnectionError, Peer, ValueError } from "../../../shared/portal-peer.ts";
 export const HOME_CHANNEL = "inbox";
 export const NEW_THREAD = "new";
 export const CHANNELS: Record<string, string> = { inbox: "Notifications" };

@@ -1,11 +1,15 @@
-/** Pure transcript projections: how stored chat rows become what the app renders. */
-import { isRecord, squash, trimLines } from "../errors.ts";
+/** Pure transcript projections shared by the agent thread pager and portal server. */
 import { MEDIA } from "./media.ts";
 import { splitSignOff } from "./signoff.ts";
 
 export { splitSignOff };
 
 export type Row = Record<string, unknown>;
+
+const isRecord = (value: unknown): value is Row =>
+  typeof value === "object" && value !== null && !Array.isArray(value) && !(value instanceof Uint8Array);
+const squash = (text: string) => text.trim().replace(/\s+/g, " ");
+const trimLines = (text: string) => (text ? text.replace(/\r\n?/g, "\n").replace(/\n$/, "").split("\n") : []);
 
 export const PUBLISHED_KINDS = new Set<string | null | undefined>([null, undefined, "steer", "failed_turn"]);
 export const SILENCE_MARKERS = new Set(["[SILENT]", "SILENT", "NO_REPLY", "NO REPLY"]);
@@ -37,7 +41,7 @@ export function processLabel(command: unknown): string {
   const text = typeof command === "string" ? command : String(command ?? "");
   const steps = text.split(/;|&&|\n/).map((s) => s.trim()).filter(Boolean);
   const doing = steps.filter((s) => !SETUP_STEP.test(s));
-  return squash((doing[0] ?? steps[0] ?? text));
+  return squash(doing[0] ?? steps[0] ?? text);
 }
 
 export function page(

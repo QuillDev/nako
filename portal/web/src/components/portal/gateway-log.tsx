@@ -1,5 +1,6 @@
 import { SearchIcon, XIcon } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
+import { withoutSignOffForOverview } from "../../../../../shared/signoff.ts"
 import { Conversation, ConversationContent } from "@/components/ai-elements/conversation"
 import { Button, Dialog, DialogContent, DialogDescription, DialogTitle, MultiSelect, SearchableDropdown } from "nakomponents"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -96,7 +97,7 @@ function asTranscript(detail: Detail, names: Names): HistoryMessage[] {
   return out
 }
 
-const oneLine = (text: string) => text.replace(/<signoff>[^<]*<\/signoff>/gi, "").replace(/[*_`#>]+/g, "").replace(/\s+/g, " ").trim()
+const oneLine = (text: string) => withoutSignOffForOverview(text).replace(/[*_`#>]+/g, "").replace(/\s+/g, " ").trim()
 const where = (row: { platform: string; channel: string; channel_name: string | null }) =>
   row.channel_name ?? (row.platform === "portal" ? "Portal chat" : row.channel)
 

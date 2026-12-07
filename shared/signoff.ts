@@ -1,9 +1,10 @@
-/** Nako's sign-off tag (`<signoff>line</signoff>`). */
-import { squash } from "../errors.ts";
+/** Nako's sign-off tag (`<signoff>line</signoff>`), shared across server and web. */
 
 export const SIGN_OFF_TAG = /\s*<signoff>((?:(?!<\/?signoff>)[\s\S])*?)<\/signoff>\s*/gi;
 export const SIGN_OFF_OPEN = /(?:^|\n)\s*(?:<signoff>[^<\n]*|<s(?:i(?:g(?:n(?:o(?:f(?:f)?)?)?)?)?)?)\n?$/i;
 const ANY_TAG = /<signoff>[\s\S]*?<\/signoff>/gi;
+
+const squash = (text: string) => text.trim().replace(/\s+/g, " ");
 
 /** A reply without its sign-off tag (or the start of one still streaming), plus the sign-off line. */
 export function splitSignOff(text: unknown): [string, string | null] {

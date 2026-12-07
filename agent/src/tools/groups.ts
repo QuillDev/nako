@@ -115,7 +115,8 @@ export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall
     }),
     defineTool({
       name: "group_thread_update",
-      description: "Update a portal thread's explicit task_state, short summary, or attached artifact links shown in its group overview.",
+      description:
+        "Update a portal thread's explicit task_state, short summary, or attached artifact links shown in its group overview. 'working' is transient and only shows while a turn is live; use 'waiting' for background waits like CI and 'needs_you', 'done', or 'idle' for handoff states.",
       deferred: true,
       parameters: z.object({
         session: z.string().optional(),

@@ -5,7 +5,7 @@ import { LinkConnectionError } from "../../../shared/portal-peer.ts";
 import { ChatRefs } from "../chat-refs.ts";
 import { BadRequestError } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
-import { STATUS_IDLE, STATUS_NEEDS_YOU, STATUS_WORKING, type GroupInspector, type Thread } from "../overview/overview.ts";
+import { fallbackThreadStatus, type GroupInspector, type Thread } from "../overview/overview.ts";
 import { httpError, json, jsonObject as object, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { StateDbPool } from "../state-db.ts";
 import type { Store } from "../store/store.ts";
@@ -88,10 +88,12 @@ export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, s
   const requestSessions = () => new Set([...hub.requests.values()].map((r) => r.session).filter(Boolean));
 
   function fallbackStatus(id: string, explicit: unknown) {
-    if (requestSessions().has(id) || hub.status.get(id) === "needs you") return STATUS_NEEDS_YOU;
-    if (hub.running.has(id) || hub.status.get(id) === "working") return STATUS_WORKING;
-    if (explicit) return explicit;
-    return STATUS_IDLE;
+    return fallbackThreadStatus({
+      hasRequest: requestSessions().has(id),
+      running: hub.running.has(id),
+      hubStatus: hub.status.get(id),
+      explicitState: explicit,
+    });
   }
 
   async function inspect(chats: Set<string>, portalState: PortalStateStore) {

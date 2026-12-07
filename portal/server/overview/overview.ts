@@ -196,6 +196,32 @@ export type Classify = {
   hub_status?: unknown; has_request?: unknown; explicit_state?: unknown;
 };
 
+export function stickyExplicitState(explicit: unknown): string | null {
+  return typeof explicit === "string" && explicit !== STATUS_WORKING && VALID_TASK_STATES.includes(explicit)
+    ? explicit
+    : null;
+}
+
+export function fallbackThreadStatus({
+  hasRequest = false,
+  running = false,
+  hubStatus,
+  explicitState = null,
+  archived = false,
+}: {
+  hasRequest?: boolean;
+  running?: boolean;
+  hubStatus?: unknown;
+  explicitState?: unknown;
+  archived?: boolean;
+}): string {
+  if (hasRequest || hubStatus === NEEDS_YOU) return STATUS_NEEDS_YOU;
+  if (running || hubStatus === WORKING) return STATUS_WORKING;
+  const explicit = stickyExplicitState(explicitState);
+  if (explicit) return explicit;
+  return archived ? STATUS_DONE : STATUS_IDLE;
+}
+
 export function classifyThread(k: Classify): [string, string] {
   if (k.has_request) return [STATUS_NEEDS_YOU, "Needs approval"];
   if (k.paused) return [STATUS_NEEDS_YOU, "Paused after restart"];
@@ -208,7 +234,8 @@ export function classifyThread(k: Classify): [string, string] {
     return [STATUS_WORKING, ""];
   }
   if (k.queued) return [STATUS_WORKING, "Queued"];
-  if (typeof k.explicit_state === "string" && VALID_TASK_STATES.includes(k.explicit_state)) return [k.explicit_state, ""];
+  const explicit = stickyExplicitState(k.explicit_state);
+  if (explicit) return [explicit, ""];
   if (k.archived) return [STATUS_DONE, "Archived"];
   if (k.last_role === "user" && typeof k.last_at === "number" && k.last_at) {
     const age = k.now - k.last_at;

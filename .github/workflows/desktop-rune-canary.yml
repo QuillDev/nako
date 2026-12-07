@@ -1,0 +1,41 @@
+name: Desktop Rune Canary
+
+# Manual build only so PR velocity stays fast.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: macos-arm64
+            bin: nako-desktop-rune
+          - os: windows-latest
+            target: windows-x64
+            bin: nako-desktop-rune.exe
+          - os: ubuntu-latest
+            target: linux-x64
+            bin: nako-desktop-rune
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: Install Linux runtime libs
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon0 libwayland-client0 libxkbcommon-x11-0
+      - name: Build canary binary
+        working-directory: portal/desktop-rune
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nako-desktop-rune-${{ matrix.target }}
+          path: portal/desktop-rune/target/release/${{ matrix.bin }}

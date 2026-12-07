@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react"
 import type { Note } from "@/components/portal/transcript"
 import type { Attachment } from "@/hooks/use-portal"
 import { api, dataUrlToFile, readSessionPage, sessionPath } from "@/lib/api"
-import { createSignal } from "@/lib/external-store"
+import { createSignal, useVisiblePolling } from "@/lib/external-store"
 import { mergePage, refreshRow } from "@/lib/portal-state"
 import type { HistoryMessage, Live, PullLink } from "@/lib/types"
 
@@ -140,20 +140,9 @@ export function useMiniThread(
   }, [sessionId, syncKey])
 
   const polling = Boolean(sessionId && (active || entry.running))
-  useEffect(() => {
-    if (!sessionId || !polling) return
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") void loadMiniThread(sessionId)
-    }, MINI_POLL_MS)
-    const onVisible = () => {
-      if (document.visibilityState === "visible") void loadMiniThread(sessionId)
-    }
-    document.addEventListener("visibilitychange", onVisible)
-    return () => {
-      clearInterval(timer)
-      document.removeEventListener("visibilitychange", onVisible)
-    }
-  }, [sessionId, polling])
+  useVisiblePolling(polling, MINI_POLL_MS, () => {
+    if (sessionId) void loadMiniThread(sessionId)
+  }, { immediate: false })
 
   const messages = useMemo(
     () => (local.length > 0 ? [...entry.messages, ...local.map(t => t.message)] : entry.messages),

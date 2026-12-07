@@ -10,8 +10,7 @@
           "src/components/portal/presence.tsx",
           "src/components/portal/settings.tsx",
           "src/components/portal/sidebar.tsx",
-          "src/components/portal/transcript.tsx",
-          "src/hooks/use-portal.ts"
+          "src/components/portal/transcript.tsx"
         ],
         "rules": [
           "eslint/complexity"
@@ -21,8 +20,7 @@
         "files": [
           "src/components/portal/drawer.tsx",
           "src/components/portal/settings.tsx",
-          "src/components/portal/sidebar.tsx",
-          "src/hooks/use-portal.ts"
+          "src/components/portal/sidebar.tsx"
         ],
         "rules": [
           "eslint/max-lines-per-function"
@@ -48,8 +46,7 @@
       },
       {
         "files": [
-          "src/components/portal/process-log.tsx",
-          "src/hooks/use-portal.ts"
+          "src/components/portal/process-log.tsx"
         ],
         "rules": [
           "react-doctor/effect-needs-cleanup"
@@ -207,8 +204,7 @@
           "src/components/portal/image-viewer.tsx",
           "src/components/portal/providers.tsx",
           "src/components/portal/session-actions.tsx",
-          "src/components/portal/transcript.tsx",
-          "src/hooks/use-portal.ts"
+          "src/components/portal/transcript.tsx"
         ],
         "rules": [
           "react-doctor/no-ref-current-in-render"

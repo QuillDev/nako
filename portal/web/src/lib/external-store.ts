@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react"
+import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react"
 
 /** Minimal pub/sub signal for `useSyncExternalStore`. */
 export function createSignal() {
@@ -12,6 +12,37 @@ export function createSignal() {
       return () => { listeners.delete(listener) }
     },
   }
+}
+
+/** Runs `poll` on an interval while the page is visible, optionally immediately and on visibility return. */
+export function useVisiblePolling(
+  enabled: boolean,
+  everyMs: number,
+  poll: () => void,
+  options: { immediate?: boolean; onVisible?: boolean } = {},
+) {
+  const { immediate = true, onVisible = true } = options
+  const pollRef = useRef(poll)
+  useLayoutEffect(() => {
+    pollRef.current = poll
+  }, [poll])
+
+  useEffect(() => {
+    if (!enabled) return
+    if (immediate) pollRef.current()
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") pollRef.current()
+    }, everyMs)
+    if (!onVisible) return () => clearInterval(timer)
+    const visible = () => {
+      if (document.visibilityState === "visible") pollRef.current()
+    }
+    document.addEventListener("visibilitychange", visible)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener("visibilitychange", visible)
+    }
+  }, [enabled, everyMs, immediate, onVisible])
 }
 
 /** Shared API-backed cache that loads on first subscriber and publishes updates to all consumers. */

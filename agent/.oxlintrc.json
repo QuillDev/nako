@@ -1,11 +1,24 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "extends": ["./node_modules/nakomponents/oxlint.json"],
+  "plugins": ["typescript", "unicorn", "import", "promise", "oxc"],
+  "categories": {
+    "correctness": "error",
+    "suspicious": "error",
+    "perf": "error"
+  },
+  "env": {
+    "es2024": true,
+    "node": true
+  },
   "ignorePatterns": ["node_modules/**", "dist/**"],
   "rules": {
     "eslint/no-await-in-loop": "off",
-    "react/react-in-jsx-scope": "off",
-    "react-hooks/rules-of-hooks": "off"
+    "eslint/complexity": ["error", { "max": 20 }],
+    "eslint/max-lines-per-function": [
+      "error",
+      { "max": 180, "skipBlankLines": true, "skipComments": true }
+    ],
+    "import/no-unassigned-import": "error"
   },
   "overrides": [
     {

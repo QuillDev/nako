@@ -16,6 +16,7 @@ import { BadRequestError, GatewayTimeoutError } from "./errors.ts";
 import type { Frame, Hub as HubApi } from "./hub/api.ts";
 import { Hub, NEEDS_YOU, WORKING } from "./hub/hub.ts";
 import { GatewayLink, type GatewaySocket } from "./hub/link.ts";
+import { LocationTracker, locationRoutes } from "./location.ts";
 import { Ceremonies, loginRoutes as authLoginRoutes } from "./login.ts";
 import { Environments } from "./machine/environments.ts";
 import { MachineLoad } from "./machine/machine_load.ts";
@@ -181,6 +182,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
   const groups = groupHandlers({ store, stateDb, hub: api, inspector, chatRefs, readOnly: false, clock });
   const shown = new ShownFiles(clock);
   const sockets = new Sockets(api);
+  const location = new LocationTracker(store, api, clock);
   const ops = new MachineOps(config.data, home, config.hermes ?? null, api, { agentName: config.agent ?? null });
   void ops.refresh().catch((error) => console.warn("portal: reading the agent version failed:", error));
   const panel = restartPanel(store, api, ops);
@@ -219,6 +221,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
     ...sessionsRoutes(store, origin, hub, shown, { stateDb, inspector, chatRefs }),
     ...fileRoutes(store, origin, hub, shown),
     ...wsLoginRoutes(store, origin, sockets),
+    ...locationRoutes(store, origin, location),
     ...ownerRoutes(store, origin, {
       hub: api,
       panel,
@@ -250,7 +253,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
     const token = readFileSync(join(config.data, "local-token"), "utf8").trim();
     let server: Server<GatewaySocket> | undefined;
     const gateway: Handler = (request) => link.handle(request, server!) as Response;
-    const app = localApp(token, { store, stateDb, hub: api, groups, chatRefs, gateway });
+    const app = localApp(token, { store, stateDb, hub: api, groups, chatRefs, gateway, location });
     server = Bun.serve<GatewaySocket>({
       hostname: "127.0.0.1",
       port,

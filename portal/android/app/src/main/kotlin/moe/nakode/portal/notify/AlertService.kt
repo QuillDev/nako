@@ -21,6 +21,7 @@ import androidx.core.content.ContextCompat
 import moe.nakode.portal.R
 import moe.nakode.portal.bubble.Bubble
 import moe.nakode.portal.bubble.Sticker
+import moe.nakode.portal.location.LocationReporter
 import moe.nakode.portal.shell.MainActivity
 import moe.nakode.portal.shell.ServerOrigin
 import okhttp3.OkHttpClient
@@ -45,6 +46,8 @@ class AlertService : Service() {
     @Volatile private var sticker = Sticker.IDLE
     private var bubble: Bubble? = null
     private var bubbleOrigin: String? = null
+    private var locationReporter: LocationReporter? = null
+    private var foregroundTypes = 0
     private var serverOrigin: String? = null
     private var generation = 0L
     private var night = 0
@@ -61,19 +64,61 @@ class AlertService : Service() {
     override fun onCreate() {
         super.onCreate()
         channels(this)
+        startForegroundWithTypes()
+        getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(network)
+        running = this
+        night = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        refreshBubble()
+        refreshLocation()
+    }
+
+    private fun ongoingNotification(): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val ongoing = NotificationCompat.Builder(this, QUIET)
+        return NotificationCompat.Builder(this, QUIET)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("Listening for Nako")
             .setContentIntent(open)
             .setOngoing(true)
             .setSilent(true)
             .build()
-        ServiceCompat.startForeground(this, 1, ongoing, ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING)
-        getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(network)
-        running = this
-        night = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
-        refreshBubble()
+    }
+
+    private fun startForegroundWithTypes() {
+        val wantLocation = LocationReporter.enabled(this) && (MainActivity.visible || LocationReporter.hasBackgroundPermission(this))
+        val desired = if (wantLocation) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+        } else {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+        }
+        if (foregroundTypes == desired) return
+        val notification = ongoingNotification()
+        if (wantLocation) {
+            val applied = runCatching {
+                ServiceCompat.startForeground(this, 1, notification, desired)
+                desired
+            }.getOrElse { error ->
+                Log.w(TAG, "Starting location foreground service failed; keeping remote messaging only", error)
+                ServiceCompat.startForeground(this, 1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING)
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+            }
+            foregroundTypes = applied
+        } else {
+            ServiceCompat.startForeground(this, 1, notification, desired)
+            foregroundTypes = desired
+        }
+    }
+
+    /** Starts or stops background phone location reporting based on user setting and permission. */
+    fun refreshLocation(clearWhenOff: Boolean = false) {
+        startForegroundWithTypes()
+        val server = origin(this)
+        if (server != null && LocationReporter.enabled(this)) {
+            val reporter = locationReporter ?: LocationReporter(this, client).also { locationReporter = it }
+            reporter.start(server)
+        } else {
+            locationReporter?.stop()
+            if (clearWhenOff && server != null) LocationReporter.clearRemote(server, client)
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -109,7 +154,10 @@ class AlertService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (serverOrigin != origin(this)?.value) serverChanged()
-        else if (socket == null) connect(reset = true)
+        else {
+            refreshLocation()
+            if (socket == null) connect(reset = true)
+        }
         return START_STICKY
     }
 
@@ -125,6 +173,7 @@ class AlertService : Service() {
         bubble?.destroy()
         bubble = null
         refreshBubble()
+        refreshLocation()
         connect(reset = true)
     }
 
@@ -133,6 +182,8 @@ class AlertService : Service() {
         generation++
         handler.removeCallbacksAndMessages(null)
         if (running === this) running = null
+        locationReporter?.stop()
+        locationReporter = null
         bubble?.destroy()
         bubble = null
         runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(network) }
@@ -177,6 +228,10 @@ class AlertService : Service() {
         override fun onMessage(webSocket: WebSocket, text: String) {
             handler.post {
                 if (!current(webSocket)) return@post
+                if (isLocationRequest(text)) {
+                    locationReporter?.requestFresh(origin)
+                    return@post
+                }
                 Sticker.parse(text)?.let { shown ->
                     sticker = shown
                     bubble?.status(shown.mood, shown.counts)

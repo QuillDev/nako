@@ -7,6 +7,8 @@ type AppBridge = {
   openNotificationSettings(): void
   bubble?(): "on" | "off"
   setBubble?(on: boolean): void
+  location?(): "on" | "off"
+  setLocation?(on: boolean): void
 }
 const appBridge = (): AppBridge | undefined => (window as unknown as { NakoApp?: AppBridge }).NakoApp
 
@@ -38,6 +40,15 @@ export function setAppBubble(on: boolean) {
     return
   }
   appBridge()?.setBubble?.(on)
+}
+
+/** Background phone location sharing, in an Android app new enough to support it. Else null. */
+export function appLocation(): "on" | "off" | null {
+  return appBridge()?.location?.() ?? null
+}
+
+export function setAppLocation(on: boolean) {
+  appBridge()?.setLocation?.(on)
 }
 
 export function pushState(): "unsupported" | "on" | "blocked" | "off" {

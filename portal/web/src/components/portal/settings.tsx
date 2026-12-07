@@ -5,7 +5,7 @@ import { Skullet } from "@/components/ui/skeleton"
 import { type Portal } from "@/hooks/use-portal"
 import { api, ApiError } from "@/lib/api"
 import { cancelled, register } from "@/lib/passkeys"
-import { appAlerts, appBubble, enablePush, openAppNotificationSettings, pushState, setAppBubble } from "@/lib/push"
+import { appAlerts, appBubble, appLocation, enablePush, openAppNotificationSettings, pushState, setAppBubble, setAppLocation } from "@/lib/push"
 import { setTheme, type Theme, useTheme } from "@/lib/theme"
 import { useEnvironments } from "@/lib/environments"
 import { useMcp } from "@/lib/mcp"
@@ -137,20 +137,25 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
   const [push, setPush] = useState(pushState())
   const [app, setApp] = useState(appAlerts())
   const [bubble, setBubble] = useState(appBubble())
-  // Coming back from the phone's notification or overlay settings shows what was picked there.
+  const [locationSharing, setLocationSharing] = useState(appLocation())
+  // Coming back from the phone's notification, overlay, or location settings shows what was picked there.
   useEffect(() => {
     const reread = () => {
       if (document.visibilityState !== "visible") return
       setApp(appAlerts())
       setBubble(appBubble())
+      setLocationSharing(appLocation())
     }
     // The desktop app says when its floating Nako is turned on or off from its tray menu.
     const floating = () => setBubble(appBubble())
+    const syncLocation = () => setLocationSharing(appLocation())
     document.addEventListener("visibilitychange", reread)
     window.addEventListener("nako-floating", floating)
+    window.addEventListener("nako-location", syncLocation)
     return () => {
       document.removeEventListener("visibilitychange", reread)
       window.removeEventListener("nako-floating", floating)
+      window.removeEventListener("nako-location", syncLocation)
     }
   }, [])
   const [error, setError] = useState("")
@@ -230,6 +235,18 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
               onCheckedChange={on => {
                 setAppBubble(on)
                 setBubble(appBubble())
+              }}
+            />
+          </Row>
+        )}
+        {locationSharing && (
+          <Row label="Share location">
+            <Switch
+              checked={locationSharing === "on"}
+              label="Share location"
+              onCheckedChange={on => {
+                setAppLocation(on)
+                setLocationSharing(appLocation())
               }}
             />
           </Row>

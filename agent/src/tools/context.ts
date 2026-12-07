@@ -1,12 +1,12 @@
 /** search_context: one search over everything Nako keeps locally (chats, Slack, Discord, cached docs), read through one row shape. */
 import { existsSync } from "node:fs";
-import { join } from "node:path";
 import { z } from "zod";
 import type { AccessStore } from "../db/access.ts";
 import type { SessionStore } from "../db/sessions.ts";
 import type { ToolContext } from "../providers/types.ts";
 import type { ContextJob, ContextReply } from "./context-worker.ts";
-import { logDocOutcome, readDoc, resolveStoreRoot } from "./docs.ts";
+import { docIndexPath, resolveDocStoreRoot } from "../docs/index-reader.ts";
+import { logDocOutcome, readDoc } from "./docs.ts";
 import { defineTool, type RegisteredTool } from "./registry.ts";
 
 const TIMEOUT_MS = 30_000;
@@ -105,7 +105,7 @@ export function createContextTools(deps: ContextDeps): RegisteredTool[] {
         const before = seconds(args.before);
         if (after === null || before === null) return { error: "after and before take ISO dates, like 2026-11-01" };
 
-        const docsPath = join(resolveStoreRoot(deps), "index.sqlite");
+        const docsPath = docIndexPath(resolveDocStoreRoot(deps.profileHome, deps.env));
         const reply = await run({
           path: deps.path,
           docsPath: reader.all && existsSync(docsPath) ? docsPath : undefined,

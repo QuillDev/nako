@@ -1,35 +1,13 @@
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { docIndexPath, readDocWithChunks, resolveDocStoreRoot, withDocIndex } from "../docs/index-reader.ts";
+export { escapeDocFtsQuery } from "../docs/index-reader.ts";
 
 export type DocSearchDeps = {
   profileHome: string;
   env?: Record<string, string | undefined>;
 };
-
-const FTS_OPERATORS = new Set(["OR", "AND", "NOT"]);
-
-/** Turn user text into a safe SQLite FTS5 MATCH expression (only uppercase AND/OR/NOT act as operators). */
-export function escapeDocFtsQuery(query: string): string {
-  const parts = query.trim().match(/"[^"]+"|\S+/g) ?? [];
-  const tokens: string[] = [];
-  for (let idx = 0; idx < parts.length; idx++) {
-    const part = parts[idx]!;
-    const quoted = part.startsWith('"') && part.endsWith('"') && part.length >= 2;
-    const raw = (quoted ? part.slice(1, -1) : part.replace(/^"+|"+$/g, "")).trim();
-    if (!raw) continue;
-    if (!quoted && FTS_OPERATORS.has(raw)) {
-      if (tokens.length > 0 && idx + 1 < parts.length && !FTS_OPERATORS.has(tokens.at(-1)!)) {
-        tokens.push(raw);
-      }
-      continue;
-    }
-    tokens.push(`"${raw.replaceAll('"', '""')}"`);
-  }
-  while (tokens.length > 0 && FTS_OPERATORS.has(tokens[0]!)) tokens.shift();
-  while (tokens.length > 0 && FTS_OPERATORS.has(tokens.at(-1)!)) tokens.pop();
-  return tokens.join(" ");
-}
 
 function readGitHeadCommit(repoDir: string): string {
   try {
@@ -91,8 +69,7 @@ function openSearchLog(storeRoot: string): Database {
 }
 
 export function resolveStoreRoot(deps: DocSearchDeps): string {
-  const override = deps.env?.NAKO_DOC_STORE ?? process.env.NAKO_DOC_STORE;
-  return override?.trim() ? override.trim() : join(deps.profileHome, "doc-store");
+  return resolveDocStoreRoot(deps.profileHome, deps.env);
 }
 
 /** Records whether a doc search found the right doc, stamped with the store's commit so the search can be replayed. */
@@ -119,27 +96,12 @@ export function logDocOutcome(
 /** One cached doc with its metadata and first `limit` chunks. */
 export function readDoc(deps: DocSearchDeps, docId: string, limit: number) {
   const storeRoot = resolveStoreRoot(deps);
-  const indexPath = join(storeRoot, "index.sqlite");
-  if (!existsSync(indexPath)) return { error: `Local document cache index not initialized at ${indexPath}. Run nako docs sync first.` };
-  const db = new Database(indexPath, { readonly: true });
-  db.run("PRAGMA busy_timeout=5000");
-  try {
-    return readCachedDoc(db, join(storeRoot, "repo"), docId, limit);
-  } finally {
-    db.close();
+  const loaded = withDocIndex(storeRoot, (db) => ({ found: readDocWithChunks(db, docId, limit) }));
+  if (!loaded) {
+    return { error: `Local document cache index not initialized at ${docIndexPath(storeRoot)}. Run nako docs sync first.` };
   }
-}
-
-function readCachedDoc(db: Database, repoDir: string, docId: string, limit: number) {
-  const doc = db.query<Record<string, unknown>, [string]>("SELECT * FROM docs WHERE doc_id = ?").get(docId);
-  if (!doc) return { error: `No cached document ${docId}` };
-  const totalRow = db.query<{ total: number }, [string]>("SELECT COUNT(*) AS total FROM chunks WHERE doc_id = ?").get(docId);
-  const totalChunks = Number(totalRow?.total ?? 0);
-  const chunks = db
-    .query<{ chunk_index: number; location: string; deep_link: string; content: string }, [string, number]>(
-      "SELECT chunk_index, location, deep_link, content FROM chunks WHERE doc_id = ? ORDER BY chunk_index ASC LIMIT ?",
-    )
-    .all(docId, limit);
+  if (!loaded.found) return { error: `No cached document ${docId}` };
+  const { doc, chunks, totalChunks } = loaded.found;
   return {
     doc: {
       doc_id: doc.doc_id,
@@ -154,7 +116,7 @@ function readCachedDoc(db: Database, repoDir: string, docId: string, limit: numb
       head_revision_id: doc.head_revision_id,
       base_commit: doc.base_commit,
       web_view_link: doc.web_view_link,
-      local_path: join(repoDir, String(doc.local_path ?? "")),
+      local_path: join(storeRoot, "repo", String(doc.local_path ?? "")),
       trashed: Boolean(doc.trashed),
       last_synced_at: doc.last_synced_at,
     },

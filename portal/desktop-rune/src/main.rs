@@ -8,9 +8,11 @@ mod model;
 mod state;
 mod theme;
 mod ui;
+#[cfg(test)]
+mod tests;
 
 use crate::backend::BackendBridge;
-use crate::state::{AppState, NAKO_AVATAR_PNG};
+use crate::state::{AppState, NAKO_AVATAR_PNG, SettingsPage};
 use rune::{
     App, AppHandle, AppSpec, TextEdit, Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec,
 };
@@ -42,12 +44,17 @@ fn main() {
                 s.search_input = TextEdit::new("Rune");
                 s.trigger_search();
             }),
+            ("settings-general", |s| s.load_demo_settings(SettingsPage::General)),
+            ("settings-models", |s| s.load_demo_settings(SettingsPage::Models)),
+            ("settings-secrets", |s| s.load_demo_settings(SettingsPage::Secrets)),
+            ("docs", |s| s.load_demo_docs()),
         ],
         ..AppSpec::new("Nako", (1180.0, 780.0), init_state, ui::view)
     };
 
     let app = App::new(spec)
         .titlebar(Titlebar::new(46.0).controls(cfg!(target_os = "macos")))
+        .on_key_capture(ui::handle_global_keys)
         .keep_running();
 
     let handle = app.handle();

@@ -1,6 +1,11 @@
+use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub const GROUP_COLORS: &[&str] = &[
+    "blue", "green", "yellow", "orange", "red", "teal", "purple", "grey",
+];
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -12,24 +17,6 @@ pub struct Me {
     pub name: Option<String>,
     pub environments: Option<bool>,
     pub machine_load: Option<bool>,
-    pub backend: Option<Backends>,
-    pub prs: Option<bool>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct Backends {
-    pub active: String,
-    pub backends: Vec<BackendInfo>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct BackendInfo {
-    pub id: String,
-    pub connected: bool,
-    pub version: Option<String>,
-    pub build: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -74,6 +61,14 @@ impl SessionRow {
     pub fn is_notifications(&self) -> bool {
         self.notifications.unwrap_or(false)
     }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ArchivedSession {
+    pub id: String,
+    pub title: String,
+    pub started_at: f64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -174,6 +169,13 @@ pub struct ClarifyQuestion {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
+pub struct PullLink {
+    pub key: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct QueuedMessage {
     pub id: String,
     pub text: String,
@@ -208,6 +210,7 @@ pub struct Live {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct OpenSession {
+    pub prs: Option<Vec<PullLink>>,
     pub session: String,
     pub source: Option<String>,
     pub title: String,
@@ -221,6 +224,29 @@ pub struct OpenSession {
     pub live: Option<Live>,
     pub queued: Option<Vec<QueuedMessage>>,
     pub moved_to: Option<String>,
+}
+
+impl OpenSession {
+    pub fn is_read_only(&self) -> bool {
+        self.source
+            .as_deref()
+            .is_some_and(|s| !s.is_empty() && s != "portal")
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct BackgroundProcess {
+    pub id: String,
+    pub command: String,
+    pub label: String,
+    pub cwd: Option<String>,
+    pub running: bool,
+    pub ended: Option<String>,
+    pub started_at: f64,
+    pub exited_at: Option<f64>,
+    pub exit_code: Option<i32>,
+    pub notify: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -260,6 +286,80 @@ pub struct ModelSelection {
     pub speed: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelPresetPick {
+    pub provider: String,
+    pub model: String,
+    pub effort: String,
+    pub speed: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelPreset {
+    pub id: String,
+    pub name: String,
+    pub icon: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    pub pick: ModelPresetPick,
+}
+
+impl ModelPreset {
+    pub fn details(&self) -> String {
+        let mut parts = vec![self.pick.model.clone()];
+        if !self.pick.effort.is_empty() {
+            parts.push(self.pick.effort.clone());
+        }
+        if !self.pick.speed.is_empty() {
+            parts.push(self.pick.speed.clone());
+        }
+        parts.join(" · ")
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelFavorite {
+    pub provider: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed: Option<String>,
+}
+
+impl ModelFavorite {
+    pub fn key(&self) -> String {
+        format!(
+            "{}:{}:{}:{}",
+            model_provider_key(&self.provider),
+            self.model,
+            self.effort.as_deref().unwrap_or(""),
+            self.speed.as_deref().unwrap_or("")
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ModelPicks {
+    pub presets: Vec<ModelPreset>,
+    pub favorites: Vec<ModelFavorite>,
+}
+
+pub fn model_provider_key(provider: &str) -> &str {
+    match provider {
+        "claude-subscription-directsdk-experimental" | "claude-code" => "claude-subscription",
+        "antigravity-oauth" | "google-antigravity" | "agy-oauth" => "antigravity",
+        "codex" => "openai-codex",
+        other => other,
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -271,6 +371,429 @@ pub struct SearchHit {
     pub archived: bool,
     pub at: f64,
 }
+
+// ── Settings data models ─────────────────────────────────────────────────────
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ProfilesState {
+    pub profile: String,
+    pub profiles: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Passkey {
+    pub id: String,
+    pub label: String,
+    pub current: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SecretInfo {
+    pub name: String,
+    pub note: String,
+    pub origin: String,
+    pub created_at: f64,
+    pub updated_at: f64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct AgentErrorRow {
+    pub id: i64,
+    pub session: String,
+    pub title: Option<String>,
+    pub source: String,
+    pub at: f64,
+    pub tool: Option<String>,
+    pub kind: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ErrorPage {
+    pub errors: Vec<AgentErrorRow>,
+    pub before: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct TurnTimingRow {
+    pub id: i64,
+    pub session: String,
+    pub title: Option<String>,
+    pub source: String,
+    pub at: f64,
+    pub ms: f64,
+    pub model: Option<String>,
+    pub rounds: i64,
+    pub outcome: String,
+    pub phases: HashMap<String, f64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct TimingsPage {
+    pub turns: Vec<TurnTimingRow>,
+    pub before: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct TurnStep {
+    pub round: i64,
+    pub phase: String,
+    pub start: f64,
+    pub ms: f64,
+    pub tool: Option<String>,
+    #[serde(rename = "waitingOn")]
+    pub waiting_on: Option<String>,
+    pub failed: Option<bool>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct TurnTimeline {
+    pub id: i64,
+    pub session: String,
+    pub title: Option<String>,
+    pub at: f64,
+    pub ms: f64,
+    pub model: Option<String>,
+    pub rounds: i64,
+    pub outcome: String,
+    pub error: Option<String>,
+    pub steps: Vec<TurnStep>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct UsageResetOption {
+    pub id: String,
+    pub label: String,
+    pub available: f64,
+    pub usable: bool,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct UsageResets {
+    pub available: f64,
+    pub usable: bool,
+    pub account: Option<String>,
+    pub options: Option<Vec<UsageResetOption>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct UsageWindow {
+    pub label: String,
+    pub used_percent: f64,
+    pub resets_at: Option<String>,
+    pub scope: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct UsageAccount {
+    pub label: String,
+    pub windows: Vec<UsageWindow>,
+    pub note: Option<String>,
+    pub resets: Option<UsageResets>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct UsageProvider {
+    pub provider: String,
+    pub label: String,
+    pub accounts: Vec<UsageAccount>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct UsageData {
+    pub providers: Vec<UsageProvider>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct GatewayLogRow {
+    pub key: String,
+    pub platform: String,
+    pub channel: String,
+    pub channel_name: Option<String>,
+    pub message_id: String,
+    pub user_id: Option<String>,
+    pub user_name: Option<String>,
+    pub nako: bool,
+    pub text: String,
+    pub at: f64,
+    pub outcome: Option<String>,
+    pub reactions: Vec<String>,
+    pub edited: bool,
+    pub deleted: bool,
+    pub session: Option<String>,
+    pub backfilled: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct GatewayLogPage {
+    pub rows: Vec<GatewayLogRow>,
+    pub before: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ProviderAccount {
+    pub id: String,
+    pub label: String,
+    pub email: String,
+    pub plan: String,
+    pub signed_in: bool,
+    pub removable: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ProviderInfo {
+    pub slug: String,
+    pub label: String,
+    pub description: String,
+    pub kind: String,
+    pub command: String,
+    pub connected: bool,
+    pub source: String,
+    pub env_var: String,
+    pub env_vars: Vec<String>,
+    pub signup_url: String,
+    pub accounts: Option<Vec<ProviderAccount>>,
+    pub login: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct McpServer {
+    pub name: String,
+    pub url: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: Vec<String>,
+    pub auth: String,
+    pub enabled: bool,
+    pub plugin: String,
+    pub status: String,
+    pub error: String,
+    pub signed_in: bool,
+    pub picked: bool,
+    pub codex: String,
+    pub installing: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct McpList {
+    pub servers: Vec<McpServer>,
+    pub codex: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct McpCatalogEnv {
+    pub name: String,
+    pub prompt: String,
+    pub required: bool,
+    pub secret: bool,
+    pub saved: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct McpCatalogEntry {
+    pub name: String,
+    pub description: String,
+    pub transport: String,
+    pub url: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub auth: String,
+    pub env: Vec<McpCatalogEnv>,
+    pub source: String,
+    pub post_install: String,
+    pub installed: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct McpTool {
+    pub name: String,
+    pub description: String,
+    pub on: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct McpTestResult {
+    pub ok: bool,
+    pub error: String,
+    pub tools: Vec<McpTool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DesktopInfo {
+    pub name: String,
+    pub state: String,
+    pub since: Option<f64>,
+    pub viewer: String,
+    pub pinned: bool,
+    pub owner_chat: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct EnvLink {
+    pub label: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct EnvironmentItem {
+    pub name: String,
+    pub status: String,
+    pub detail: Option<String>,
+    pub session: Option<String>,
+    pub memory: Option<f64>,
+    pub links: Vec<EnvLink>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct EnvironmentsData {
+    pub title: String,
+    pub environments: Vec<EnvironmentItem>,
+    pub links: Vec<EnvLink>,
+    pub can_stop: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct VoiceKindInfo {
+    pub kind: String,
+    pub label: String,
+    pub has_key: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct VoiceProviderInfo {
+    pub id: String,
+    pub kind: String,
+    pub model: String,
+    pub voice: String,
+    pub voice_name: String,
+    pub has_key: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct VoiceSettings {
+    pub active: Option<String>,
+    pub speed: f64,
+    pub kinds: Vec<VoiceKindInfo>,
+    pub providers: Vec<VoiceProviderInfo>,
+}
+
+// ── Docs models ──────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DocRemote {
+    pub kind: String,
+    pub label: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DocSummary {
+    pub doc_id: String,
+    pub name: String,
+    pub doc_type: String,
+    pub folder_path: String,
+    pub modified_time: String,
+    pub last_synced_at: String,
+    pub remotes: Vec<DocRemote>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DocsListResponse {
+    pub initialized: bool,
+    pub docs: Vec<DocSummary>,
+    pub synced_at: Option<String>,
+    pub healthy: bool,
+    pub sync_error: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DocSheetTab {
+    pub title: String,
+    pub gid: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DocSlide {
+    pub index: usize,
+    pub title: String,
+    pub asset: String,
+    pub notes: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DocContentResponse {
+    pub kind: String,
+    pub doc: DocSummary,
+    pub markdown: Option<String>,
+    pub text: Option<String>,
+    pub tabs: Option<Vec<DocSheetTab>>,
+    pub active_tab: Option<String>,
+    pub rows: Option<Vec<Vec<String>>>,
+    pub truncated: Option<bool>,
+    pub slides: Option<Vec<DocSlide>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DocSearchHit {
+    pub doc_id: String,
+    pub name: String,
+    pub doc_type: String,
+    pub folder_path: String,
+    pub location: String,
+    pub heading: String,
+    pub tab: String,
+    pub snippet: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DocsSearchResponse {
+    pub query: String,
+    pub results: Vec<DocSearchHit>,
+}
+
+// ── Transcript rendering models ──────────────────────────────────────────────
 
 #[derive(Clone, Debug)]
 pub struct CommandNote {
@@ -306,6 +829,7 @@ pub enum TranscriptBlock {
         row_id: Option<i64>,
         text: String,
         files: Vec<String>,
+        secrets: Vec<String>,
         at: Option<f64>,
         reasoning: Option<String>,
         label: Option<String>,
@@ -346,6 +870,17 @@ pub fn format_time(unix_secs: f64) -> String {
         .unwrap_or_default()
 }
 
+pub fn format_datetime(unix_secs: f64) -> String {
+    let secs = unix_secs as i64;
+    chrono::DateTime::from_timestamp(secs, 0)
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%b %-d, %-I:%M %p")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
 pub fn format_day(unix_secs: f64) -> String {
     let secs = unix_secs as i64;
     let Some(dt) = chrono::DateTime::from_timestamp(secs, 0) else {
@@ -362,14 +897,62 @@ pub fn format_day(unix_secs: f64) -> String {
     }
 }
 
+pub fn format_age_bucket(unix_secs: f64) -> &'static str {
+    let Some(dt) = chrono::DateTime::from_timestamp(unix_secs as i64, 0) else {
+        return "older";
+    };
+    let local = dt.with_timezone(&chrono::Local).date_naive();
+    let today = chrono::Local::now().date_naive();
+    let delta = (today - local).num_days();
+    if delta <= 0 {
+        "today"
+    } else if delta == 1 {
+        "yesterday"
+    } else if delta < 7 {
+        "this week"
+    } else if delta < 30 {
+        "this month"
+    } else {
+        "older"
+    }
+}
+
+pub fn format_duration_ms(ms: f64) -> String {
+    if ms >= 60_000.0 {
+        let mins = (ms / 60_000.0).floor() as i64;
+        let secs = ((ms % 60_000.0) / 1000.0).round() as i64;
+        format!("{mins}m {secs}s")
+    } else if ms < 10_000.0 {
+        format!("{:.1}s", ms / 1000.0)
+    } else {
+        format!("{:.0}s", ms / 1000.0)
+    }
+}
+
+pub fn format_uptime(since_secs: f64) -> String {
+    let now = chrono::Utc::now().timestamp() as f64;
+    let secs = (now - since_secs).max(0.0);
+    let m = (secs / 60.0).floor() as i64;
+    if m < 1 {
+        "<1m".to_owned()
+    } else if m < 60 {
+        format!("{m}m")
+    } else {
+        let h = m / 60;
+        if h < 48 {
+            format!("{h}h {}m", m % 60)
+        } else {
+            format!("{}d", h / 24)
+        }
+    }
+}
+
 fn day_bucket(unix_secs: f64) -> Option<i32> {
     chrono::DateTime::from_timestamp(unix_secs as i64, 0).map(|dt| {
         let d = dt.with_timezone(&chrono::Local).date_naive();
         d.num_days_from_ce()
     })
 }
-
-use chrono::Datelike;
 
 pub fn is_image_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
@@ -378,11 +961,13 @@ pub fn is_image_path(path: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
-/// Extracts `MEDIA:` file paths from an assistant reply while respecting fenced code blocks.
-pub fn split_reply_media(text: &str) -> (String, Vec<String>) {
+/// Extracts `MEDIA:` file paths and `SECRET:` names from an assistant reply while respecting fences.
+pub fn split_reply_media_and_secrets(text: &str) -> (String, Vec<String>, Vec<String>) {
     let mut out_lines = Vec::new();
     let mut files = Vec::new();
-    let mut seen = HashSet::new();
+    let mut secrets = Vec::new();
+    let mut seen_files = HashSet::new();
+    let mut seen_secrets = HashSet::new();
     let mut in_fence = false;
 
     for line in text.lines() {
@@ -401,10 +986,22 @@ pub fn split_reply_media(text: &str) -> (String, Vec<String>) {
                     .trim()
                     .trim_matches(|c| c == '`' || c == '"' || c == '\'')
                     .to_owned();
-                if !path.is_empty() && seen.insert(path.clone()) {
+                if !path.is_empty() && seen_files.insert(path.clone()) {
                     files.push(path);
                 }
                 continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("SECRET:") {
+                let name = rest.trim();
+                if !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                    && seen_secrets.insert(name.to_owned())
+                {
+                    secrets.push(name.to_owned());
+                    continue;
+                }
             }
             if trimmed.starts_with("<signoff>") && trimmed.ends_with("</signoff>") {
                 continue;
@@ -414,6 +1011,11 @@ pub fn split_reply_media(text: &str) -> (String, Vec<String>) {
     }
 
     let body = out_lines.join("\n").trim().to_owned();
+    (body, files, secrets)
+}
+
+pub fn split_reply_media(text: &str) -> (String, Vec<String>) {
+    let (body, files, _) = split_reply_media_and_secrets(text);
     (body, files)
 }
 
@@ -540,12 +1142,13 @@ pub fn build_transcript_blocks(
                         label: format_day(at),
                     });
                 }
-                let (body, files) = split_reply_media(text);
+                let (body, files, secrets) = split_reply_media_and_secrets(text);
                 out.push(TranscriptBlock::Assistant {
                     key,
                     row_id: row_id_i64(row_id),
                     text: body,
                     files,
+                    secrets,
                     at: *timestamp,
                     reasoning: reasoning.clone().filter(|r| !r.trim().is_empty()),
                     label: label.clone(),
@@ -596,12 +1199,13 @@ pub fn build_transcript_blocks(
                     continue;
                 }
                 if origin_kind == "cron" && sender.is_none() {
-                    let (body, files) = split_reply_media(text);
+                    let (body, files, secrets) = split_reply_media_and_secrets(text);
                     out.push(TranscriptBlock::Assistant {
                         key,
                         row_id: row_id_i64(row_id),
                         text: body,
                         files,
+                        secrets,
                         at: *timestamp,
                         reasoning: None,
                         label: origin
@@ -613,12 +1217,13 @@ pub fn build_transcript_blocks(
                     continue;
                 }
                 if let Some(sender) = sender {
-                    let (body, files) = split_reply_media(text);
+                    let (body, files, secrets) = split_reply_media_and_secrets(text);
                     out.push(TranscriptBlock::Assistant {
                         key,
                         row_id: row_id_i64(row_id),
                         text: body,
                         files,
+                        secrets,
                         at: *timestamp,
                         reasoning: None,
                         label: None,
@@ -649,62 +1254,74 @@ pub fn build_transcript_blocks(
     out
 }
 
-pub struct SidebarSections<'a> {
-    pub inbox: Option<&'a SessionRow>,
-    pub pinned: Vec<&'a SessionRow>,
-    pub groups: Vec<(ChatGroup, Vec<&'a SessionRow>)>,
-    pub ungrouped: Vec<&'a SessionRow>,
+pub enum SidebarEntry<'a> {
+    Chat(&'a SessionRow),
+    Group(ChatGroup, Vec<&'a SessionRow>),
 }
 
-pub fn partition_sidebar<'a>(sessions: &'a [SessionRow], filter: &str) -> SidebarSections<'a> {
-    let q = filter.trim().to_ascii_lowercase();
-    let matches = |row: &SessionRow| {
-        q.is_empty()
-            || row.title.to_ascii_lowercase().contains(&q)
-            || row
-                .group
-                .as_ref()
-                .is_some_and(|g| g.name.to_ascii_lowercase().contains(&q))
-    };
+pub struct SidebarBuckets<'a> {
+    pub inbox: Option<&'a SessionRow>,
+    pub sections: Vec<(&'static str, Vec<SidebarEntry<'a>>)>,
+}
 
-    let inbox = sessions.iter().find(|s| s.is_notifications() && matches(s));
-    let mut pinned = Vec::new();
-    let mut group_order: Vec<String> = Vec::new();
-    let mut group_meta: BTreeMap<String, ChatGroup> = BTreeMap::new();
-    let mut group_rows: BTreeMap<String, Vec<&SessionRow>> = BTreeMap::new();
-    let mut ungrouped = Vec::new();
+/// Organizes sidebar rows like Portal web (`sidebar-utils.ts`): pinned first, then age buckets
+/// with each chat group placed at its newest member's bucket.
+pub fn partition_sidebar_buckets<'a>(sessions: &'a [SessionRow]) -> SidebarBuckets<'a> {
+    let inbox = sessions.iter().find(|s| s.is_notifications());
+    let mut sections: Vec<(&'static str, Vec<SidebarEntry<'a>>)> = Vec::new();
 
+    let pinned: Vec<_> = sessions
+        .iter()
+        .filter(|r| !r.is_notifications() && r.is_pinned())
+        .map(SidebarEntry::Chat)
+        .collect();
+    if !pinned.is_empty() {
+        sections.push(("pinned", pinned));
+    }
+
+    let mut group_pos: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     for row in sessions
         .iter()
-        .filter(|s| !s.is_notifications() && matches(s))
+        .filter(|r| !r.is_notifications() && !r.is_pinned())
     {
-        if row.is_pinned() && row.group.is_none() {
-            pinned.push(row);
-        } else if let Some(group) = &row.group {
-            if !group_meta.contains_key(&group.id) {
-                group_order.push(group.id.clone());
-                group_meta.insert(group.id.clone(), group.clone());
+        if let Some(ref grp) = row.group
+            && let Some(&(sec_idx, entry_idx)) = group_pos.get(&grp.id)
+        {
+            if let SidebarEntry::Group(_, ref mut rows) = sections[sec_idx].1[entry_idx] {
+                rows.push(row);
             }
-            group_rows.entry(group.id.clone()).or_default().push(row);
+            continue;
+        }
+        let label = format_age_bucket(row.started_at);
+        let sec_idx = match sections.iter().position(|(l, _)| *l == label) {
+            Some(i) => i,
+            None => {
+                sections.push((label, Vec::new()));
+                sections.len() - 1
+            }
+        };
+        if let Some(ref grp) = row.group {
+            let entry_idx = sections[sec_idx].1.len();
+            sections[sec_idx]
+                .1
+                .push(SidebarEntry::Group(grp.clone(), vec![row]));
+            group_pos.insert(grp.id.clone(), (sec_idx, entry_idx));
         } else {
-            ungrouped.push(row);
+            sections[sec_idx].1.push(SidebarEntry::Chat(row));
         }
     }
 
-    let groups = group_order
-        .into_iter()
-        .filter_map(|id| {
-            let meta = group_meta.remove(&id)?;
-            let rows = group_rows.remove(&id).unwrap_or_default();
-            Some((meta, rows))
-        })
-        .collect();
+    SidebarBuckets { inbox, sections }
+}
 
-    SidebarSections {
-        inbox,
-        pinned,
-        groups,
-        ungrouped,
+pub fn source_display_name(source: &str) -> &str {
+    match source {
+        "slack" => "Slack",
+        "discord" => "Discord",
+        "cron" => "Cron",
+        "cli" => "CLI",
+        "telegram" => "Telegram",
+        other => other,
     }
 }
 
@@ -713,12 +1330,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn splits_media_and_signoff_out_of_replies() {
-        let raw =
-            "here is the chart\n\nMEDIA:/tmp/chart.png\n\n<signoff>checked the chart</signoff>";
-        let (body, files) = split_reply_media(raw);
+    fn splits_media_secrets_and_signoff_out_of_replies() {
+        let raw = "here is the chart\n\nMEDIA:/tmp/chart.png\nSECRET:STRIPE_KEY\n\n<signoff>checked the chart</signoff>";
+        let (body, files, secrets) = split_reply_media_and_secrets(raw);
         assert_eq!(body, "here is the chart");
         assert_eq!(files, vec!["/tmp/chart.png"]);
+        assert_eq!(secrets, vec!["STRIPE_KEY"]);
     }
 
     #[test]

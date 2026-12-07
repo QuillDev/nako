@@ -298,8 +298,11 @@ export class AgySession {
     throw new Error("Antigravity session closed without a response");
   }
 
-  /** One turn. A turn that doesn't finish cleanly closes the session: agy may still be working on it. */
-  async *prompt(prompt: AcpPromptPart[], host: AgentToolHost | undefined, parent: AbortSignal | undefined, timeoutMs: number): AsyncGenerator<StreamEvent> {
+  /**
+   * One turn. A turn that doesn't finish cleanly closes the session: agy may still be working on it.
+   * A quiet agy is left to think; only a tool that never finishes ends the turn.
+   */
+  async *prompt(prompt: AcpPromptPart[], host: AgentToolHost | undefined, parent: AbortSignal | undefined): AsyncGenerator<StreamEvent> {
     parent?.throwIfAborted();
     if (!this.alive) throw new Error("Antigravity session closed without a response");
     if (prompt.some(part => part.type === "image") && !this.#imageInput) throw new Error("Antigravity CLI lacks image support");
@@ -311,9 +314,8 @@ export class AgySession {
     let awaitingApproval = 0;
     const resetTimer = () => {
       clearTimeout(timer);
-      if (awaitingApproval) return;
-      const limit = quietLimit(transcript.running.size > 0, timeoutMs);
-      timer = setTimeout(() => idle.abort(new Error(limit.message)), limit.ms);
+      if (awaitingApproval || !transcript.running.size) return;
+      timer = setTimeout(() => idle.abort(new Error(`Antigravity tool call ran longer than ${TOOL_RUN_LIMIT_MS / 60_000} minutes`)), TOOL_RUN_LIMIT_MS);
     };
     const transcript = new AcpTranscript(host);
     const id = this.#nextId++;
@@ -367,13 +369,6 @@ export class AgySession {
     await this.#proc.exited;
     this.#geminiDir.remove();
   }
-}
-
-/** A running tool is quiet on purpose; only a tool that never finishes should end the turn. */
-function quietLimit(toolRunning: boolean, timeoutMs: number): { ms: number; message: string } {
-  return toolRunning
-    ? { ms: TOOL_RUN_LIMIT_MS, message: `Antigravity tool call ran longer than ${TOOL_RUN_LIMIT_MS / 60_000} minutes` }
-    : { ms: timeoutMs, message: `Antigravity response exceeded ${timeoutMs / 1000} seconds of inactivity` };
 }
 
 /**

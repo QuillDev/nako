@@ -4,13 +4,11 @@ import { LinkConnectionError } from "../../../shared/portal-peer.ts";
 import { ChatRefs, chatRefsForHub } from "../chat-refs.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
-import { STATUS_DONE, STATUS_IDLE, STATUS_NEEDS_YOU, STATUS_WAITING, STATUS_WORKING, cleanSnippet, isBackgroundThread, sortThreads, summarizeCounts, type GroupInspector } from "../overview/overview.ts";
+import { STATUS_DONE, STATUS_IDLE, STATUS_NEEDS_YOU, STATUS_WAITING, STATUS_WORKING, cleanSnippet, fallbackThreadStatus, isBackgroundThread, sortThreads, summarizeCounts, type GroupInspector } from "../overview/overview.ts";
 import { json, jsonObject as object, readJson, type Handler } from "../reply.ts";
 import type { StateDbPool } from "../state-db.ts";
 import type { Store } from "../store/store.ts";
 import { SESSION_ID } from "../../../shared/transcript.ts";
-
-const HUB_WORKING = "working", HUB_NEEDS_YOU = "needs you";
 
 export type GroupDeps = {
   store: Store;
@@ -42,10 +40,13 @@ export function groupHandlers({ store, stateDb, hub, inspector, chatRefs, readOn
 
   function fallbackStatus(row: Record<string, unknown>, explicit: unknown = null, archived = false) {
     const sid = String(row.id ?? "");
-    if (requestSessions().has(sid) || hub.status.get(sid) === HUB_NEEDS_YOU) return STATUS_NEEDS_YOU;
-    if (hub.running.has(sid) || hub.status.get(sid) === HUB_WORKING) return STATUS_WORKING;
-    if (explicit) return explicit;
-    return archived ? STATUS_DONE : STATUS_IDLE;
+    return fallbackThreadStatus({
+      hasRequest: requestSessions().has(sid),
+      running: hub.running.has(sid),
+      hubStatus: hub.status.get(sid),
+      explicitState: explicit,
+      archived,
+    });
   }
 
   async function inspectChats(chats: Set<string>, portalState: PortalStateStore): Promise<Map<string, Thread>> {

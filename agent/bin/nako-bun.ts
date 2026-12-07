@@ -13,12 +13,12 @@ import {
   getProfileHome,
   getRootHome,
   listProfiles,
-  liveProfileConfig,
-  loadProfileConfig,
   loadProfileEnv,
+  resolveDatabaseTarget,
   slackSettings,
   validateProfileName,
 } from "../src/config/index.ts";
+import { getConfigPath, setConfigPath, unsetConfigPath } from "../src/db/config.ts";
 import { callEndpoint, type Endpoint, handoffCommand, lockSupervisor, serveControl } from "../src/gateway/control.ts";
 import { startRouter } from "../src/gateway/router.ts";
 import { type GatewayState, Handover } from "../src/gateway/handover.ts";
@@ -62,6 +62,7 @@ const HELP = `nako-bun: the Nako Bun runtime
   slack edit <channel> <ts> [--blocks <json file>] < message | delete <channel> <ts> | download <file id or url> [--dir <dir>]   [--profile <name>]
   desktop setup [--install] [--no-test] | list | open <name> | stop <name> | purge <name> | pin <name> | unpin <name>   [--profile <name>]   virtual desktops with a real Chrome
   access [list] | add <list> <id>... | remove <list> <id>...   [--profile <name>]   who may talk to Nako: ${Object.keys(ACCESS_LISTS).join(", ")}
+  config show | get <path> | set <path> [<value>] [--string] | unset <path> | migrate [--all] [--force]   [--profile <name>]   read, edit, or migrate profile settings in the database
   slack backfill [--channel <id>]... [--dry-run] [--pace <seconds>] [--profile <name>]   rebuild the gateway log from Slack history for chats the bot posted in; safe to rerun; one call every 3s unless --pace says otherwise
   profile list | create <name>
   status
@@ -75,9 +76,9 @@ function fail(message: string): never {
   throw new UsageError(message);
 }
 
-/** The runtime database: the default profile's `database.url`, else `<home>/state.db`. */
+/** The runtime database: NAKO_DATABASE_URL, else the default profile's `database.url`, else `<home>/state.db`. */
 function databaseTarget(root: string): string {
-  return loadProfileConfig(root).database?.url ?? join(root, "state.db");
+  return resolveDatabaseTarget(root);
 }
 
 async function withRuntime<T>(profile: string | undefined, work: (runtime: NakoRuntime) => Promise<T>): Promise<T> {
@@ -207,7 +208,6 @@ type TransportOptions = {
   values: { "no-portal"?: boolean; "no-discord"?: boolean; "no-slack"?: boolean };
   env: Record<string, string | undefined>;
   profile: string;
-  profileHome: string;
   portalDir: string;
   deliverers: Record<string, Deliverer>;
   gatewayState: () => GatewayState;
@@ -217,7 +217,7 @@ type TransportOptions = {
 
 /** Builds the configured transports without connecting them; only the newest Nako connects. */
 function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
-  const { values, env, profile, profileHome, portalDir, deliverers } = options;
+  const { values, env, profile, portalDir, deliverers } = options;
   let portal: PortalLink | null = null;
   if (!values["no-portal"]) {
     const link = new PortalLink(runtime, { portalDir, localUrl: env.NAKO_ROUTER_URL, token: env.NAKO_ROUTER_KEY, gatewayState: options.gatewayState, activeTurns: options.activeTurns, handoff: options.handoff });
@@ -251,7 +251,7 @@ function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
       homeChannel: env.SLACK_HOME_CHANNEL ?? null,
       homeThread: env.SLACK_HOME_CHANNEL_THREAD_ID ?? null,
       profile,
-      live: () => slackSettings(liveProfileConfig(profileHome)),
+      live: async () => slackSettings(await runtime.config.get(profile)),
     });
     slack = transport;
     deliverers.slack = (to, text) => transport.deliver(to.chatId, text, to.threadId);
@@ -309,6 +309,7 @@ function makeDocSyncServices(
       new DocSyncService({
         profile: prof,
         profileHome: runtime.profileHome(prof),
+        config: () => runtime.config.get(prof),
         onAlert: async (message, target) => {
           try {
             await sendMessage({ target, message });
@@ -357,7 +358,7 @@ async function serve(argv: string[]) {
 
   const sendMessage = messageSender(deliverers, () => portal, () => slack);
   const docSyncServices = makeDocSyncServices(runtime, Boolean(values["no-doc-sync"]), sendMessage);
-  const desktopReaper = new DesktopReaper({ profileHome, rootHome: root, store: runtime.store });
+  const desktopReaper = new DesktopReaper({ profileHome, rootHome: root, store: runtime.store, config: () => runtime.config.get(profile) });
 
   const makeScheduler = (prof: string): CronScheduler => {
     const home = runtime.profileHome(prof);
@@ -463,7 +464,7 @@ async function serve(argv: string[]) {
     stop: (code) => void shutdown(code),
   });
   const { portal, discord, slack } = makeTransports(runtime, {
-    values, env, profile, profileHome, portalDir, deliverers,
+    values, env, profile, portalDir, deliverers,
     gatewayState: () => handover.state(), activeTurns: () => handover.activePortalTurns(), handoff: () => handover.handoff(directory, true),
   });
 
@@ -771,13 +772,80 @@ async function slackBackfill(runtime: NakoRuntime, botToken: string, values: { p
   console.log(JSON.stringify({ ok: true, dry_run: dryRun, ...counts }));
 }
 
-/** The first start after access moved into the database copies the old .env and config.yaml lists in. */
-function seedAccess(runtime: NakoRuntime, profile: string, env: Record<string, string | undefined>): Promise<void> {
+/** The first start after access moved into the database copies the old .env and config lists in. */
+async function seedAccess(runtime: NakoRuntime, profile: string, env: Record<string, string | undefined>): Promise<void> {
   return runtime.access.seed(profile, {
     "slack-users": envList(env.SLACK_ALLOWED_USERS),
-    "slack-admins": slackSettings(loadProfileConfig(runtime.profileHome(profile))).adminUsers,
+    "slack-admins": slackSettings(await runtime.config.get(profile)).adminUsers,
     "discord-users": envList(env.DISCORD_ALLOWED_USERS),
     "discord-owners": envList(env.DISCORD_OWNER_USERS),
+  });
+}
+
+function parseConfigValue(raw: string, forceString: boolean): unknown {
+  if (forceString) return raw;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/** Reads, edits, or migrates profile settings stored in the runtime database. */
+async function configCommand(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      profile: { type: "string" },
+      all: { type: "boolean" },
+      force: { type: "boolean" },
+      string: { type: "boolean" },
+    },
+  });
+  const [sub = "show", path, ...rest] = positionals;
+  const profile = validateProfileName(values.profile ?? "default");
+  await withRuntime(profile, async (runtime) => {
+    if (sub === "show") {
+      console.log(JSON.stringify(await runtime.config.get(profile), null, 2));
+      return;
+    }
+    if (sub === "get") {
+      if (!path) fail("config get <path>");
+      const value = getConfigPath(await runtime.config.get(profile), path);
+      if (value === undefined) fail(`Config path "${path}" is not set`);
+      console.log(typeof value === "string" ? value : JSON.stringify(value, null, 2));
+      return;
+    }
+    if (sub === "set") {
+      if (!path) fail("config set <path> [<value>]");
+      const raw = rest.length > 0 ? rest.join(" ") : !process.stdin.isTTY ? await pipedText() : fail("config set <path> <value>");
+      const value = parseConfigValue(raw, Boolean(values.string));
+      await runtime.config.update(profile, (draft) => setConfigPath(draft, path, value));
+      console.log(JSON.stringify({ ok: true, profile, path, value }));
+      return;
+    }
+    if (sub === "unset") {
+      if (!path) fail("config unset <path>");
+      let removed = false;
+      await runtime.config.update(profile, (draft) => {
+        const res = unsetConfigPath(draft, path);
+        removed = res.removed;
+        return res.config;
+      });
+      console.log(JSON.stringify({ ok: true, profile, path, removed }));
+      return;
+    }
+    if (sub === "migrate") {
+      const targets = values.all ? runtime.profiles() : [profile];
+      const results = [];
+      for (const target of targets) {
+        results.push(await runtime.config.migrateFromYaml(target, { force: Boolean(values.force) }));
+      }
+      console.log(JSON.stringify({ ok: true, results }, null, 2));
+      return;
+    }
+    fail(`Unknown config command "${sub}". Use show, get, set, unset, or migrate.`);
   });
 }
 
@@ -802,8 +870,10 @@ async function accessCommand(argv: string[]): Promise<void> {
 async function desktopCommand(argv: string[]): Promise<void> {
   const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: { profile: { type: "string" }, install: { type: "boolean" }, "no-test": { type: "boolean" } } });
   const [sub = "list", name] = positionals;
+  const profile = validateProfileName(values.profile ?? "default");
   const root = getRootHome();
-  const manager = desktopManager(loadProfileConfig(getProfileHome(validateProfileName(values.profile ?? "default"), root)), root);
+  const cfg = await withRuntime(profile, (runtime) => runtime.config.get(profile));
+  const manager = desktopManager(cfg, root);
   if (sub === "setup") {
     const report = await runSetup(manager, { install: Boolean(values.install), test: !values["no-test"], log: (line) => console.log(line) });
     if (report.checks.some((c) => !c.ok) || report.test?.ok === false) process.exitCode = 1;
@@ -1049,7 +1119,7 @@ async function docsCommand(argv: string[]): Promise<void> {
   const profile = validateProfileName(values.profile ?? "default");
   const home = getProfileHome(profile, root);
   const env: Record<string, string | undefined> = { ...loadProfileEnv(home), ...process.env };
-  const cfg = loadProfileConfig(home).docs;
+  const cfg = (await withRuntime(profile, (runtime) => runtime.config.get(profile))).docs;
 
   if (sub === "status") {
     const storeRoot = resolveDocStoreRoot(home, env);
@@ -1082,7 +1152,7 @@ async function docsCommand(argv: string[]): Promise<void> {
   fail(`Unknown docs command "${sub}". Use "docs sync" or "docs status".`);
 }
 
-const SUBCOMMANDS = { migrate: migrateCommand, cron: cronCommand, docs: docsCommand, sessions: sessionsCommand, secret: secretCommand, desktop: desktopCommand, slack: slackCommand, access: accessCommand };
+const SUBCOMMANDS = { migrate: migrateCommand, cron: cronCommand, docs: docsCommand, sessions: sessionsCommand, secret: secretCommand, desktop: desktopCommand, slack: slackCommand, access: accessCommand, config: configCommand };
 
 /** Runs a command; `serve` keeps running and returns null. */
 export async function main(argv: string[]): Promise<number | null> {

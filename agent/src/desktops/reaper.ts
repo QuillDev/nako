@@ -26,7 +26,7 @@ export class DesktopReaper {
   #timer: ReturnType<typeof setInterval> | null = null;
   #running = false;
 
-  constructor(private readonly options: { profileHome: string; rootHome: string; store: SessionStore; everyMs?: number }) {}
+  constructor(private readonly options: { profileHome: string; rootHome: string; store: SessionStore; config?: () => Promise<AppConfig> | AppConfig; everyMs?: number }) {}
 
   start() {
     if (this.#timer) return;
@@ -42,7 +42,8 @@ export class DesktopReaper {
     if (this.#running) return;
     this.#running = true;
     try {
-      const manager = desktopManager(liveProfileConfig(this.options.profileHome), this.options.rootHome);
+      const config = this.options.config ? await this.options.config() : liveProfileConfig(this.options.profileHome);
+      const manager = desktopManager(config, this.options.rootHome);
       if (manager.list().length === 0) return;
       const { stopped, purged } = await reapDesktops(manager, chatLiveness(this.options.store));
       if (stopped.length) console.log(`desktops: stopped idle ${stopped.join(", ")}`);

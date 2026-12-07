@@ -12,6 +12,7 @@ import { GatewayView } from "./db/gateway-view.ts";
 import { PlatformLog } from "./db/platform-log.ts";
 import { VoteStore } from "./db/votes.ts";
 import { AccessStore } from "./db/access.ts";
+import { ConfigStore } from "./db/config.ts";
 import { readBuildInfo } from "./build-info.ts";
 import { runTraced, span, TurnTrace } from "./trace.ts";
 import { SecretsVault } from "./vault/vault.ts";
@@ -282,6 +283,7 @@ export class NakoRuntime {
   readonly store: SessionStore;
   readonly votes: VoteStore;
   readonly access: AccessStore;
+  readonly config: ConfigStore;
   readonly platformLog: PlatformLog;
   readonly gatewayView: GatewayView;
   facade: AgentRuntimeFacade;
@@ -300,6 +302,7 @@ export class NakoRuntime {
     this.store = new SessionStore(options.database);
     this.votes = new VoteStore(this.store);
     this.access = new AccessStore(this.store);
+    this.config = new ConfigStore(this.store, this.rootHome);
     this.platformLog = new PlatformLog(this.store);
     this.gatewayView = new GatewayView(this.store);
     this.facade = options.facade ?? createStubFacade();

@@ -224,7 +224,7 @@ export type BrowserDeps = {
   endpoint?: string;
   chromePath?: string;
   /** The CDP url of a Nako desktop by name (and marks it used), or null when there is none. */
-  desktopEndpoint?: (name: string) => string | null;
+  desktopEndpoint?: (name: string) => string | null | Promise<string | null>;
 };
 
 /** Live browser connections and their code workers, so the host can close them on exit. */
@@ -268,7 +268,7 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
     execute: async ({ code, language, session: named, desktop, timeout_s }) => {
       let endpoint: string | undefined;
       if (desktop) {
-        const found = deps.desktopEndpoint?.(desktop);
+        const found = await deps.desktopEndpoint?.(desktop);
         if (!found) return { error: `no desktop ${desktop}; open it with the desktop tool first` };
         endpoint = found;
       }

@@ -57,6 +57,7 @@ export class McpManager {
   readonly #registry: ToolRegistry;
   readonly #profileHome: string;
   readonly #configPath: string;
+  readonly #onSaveEnabled: ((name: string, enabled: boolean) => Promise<void> | void) | undefined;
   readonly #env: Record<string, string | undefined> | undefined;
   readonly #fetch: FetchLike | undefined;
   readonly #servers = new Map<string, ServerEntry>();
@@ -67,12 +68,14 @@ export class McpManager {
     profileHome: string;
     servers?: Record<string, McpServerConfig>;
     configPath?: string;
+    onSaveEnabled?: (name: string, enabled: boolean) => Promise<void> | void;
     env?: Record<string, string | undefined>;
     fetch?: FetchLike;
   }) {
     this.#registry = options.registry;
     this.#profileHome = options.profileHome;
     this.#configPath = options.configPath ?? join(options.profileHome, "config.yaml");
+    this.#onSaveEnabled = options.onSaveEnabled;
     this.#env = options.env;
     this.#fetch = options.fetch;
     for (const [name, config] of Object.entries(options.servers ?? {})) {
@@ -254,18 +257,22 @@ export class McpManager {
   async enable(name: string): Promise<McpServerStatus> {
     const entry = this.#entry(name);
     entry.config = { ...entry.config, enabled: true };
-    this.#persistEnabled(name, true);
+    await this.#persistEnabled(name, true);
     return this.start(name);
   }
 
   async disable(name: string): Promise<McpServerStatus> {
     const entry = this.#entry(name);
     entry.config = { ...entry.config, enabled: false };
-    this.#persistEnabled(name, false);
+    await this.#persistEnabled(name, false);
     return this.stop(name);
   }
 
-  #persistEnabled(name: string, enabled: boolean): void {
+  async #persistEnabled(name: string, enabled: boolean): Promise<void> {
+    if (this.#onSaveEnabled) {
+      await this.#onSaveEnabled(name, enabled);
+      return;
+    }
     const doc = existsSync(this.#configPath) ? YAML.parseDocument(readFileSync(this.#configPath, "utf8")) : new YAML.Document({});
     doc.setIn(["mcp_servers", name, "enabled"], enabled);
     const tmp = `${this.#configPath}.tmp.${process.pid}`;

@@ -162,7 +162,7 @@ pub enum BackendCmd {
     },
     LoadTimings {
         session: Option<String>,
-        before: Option<i64>,
+        before: Option<f64>,
     },
     LoadTurnTimeline {
         turn_id: i64,
@@ -178,7 +178,7 @@ pub enum BackendCmd {
         kind: Option<String>,
         text: Option<String>,
         to_nako: bool,
-        before: Option<i64>,
+        before: Option<f64>,
     },
 
     // Settings: Providers, Secrets, MCP, Desktops, Environments

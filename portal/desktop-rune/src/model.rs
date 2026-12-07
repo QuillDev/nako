@@ -438,7 +438,7 @@ pub struct TurnTimingRow {
 #[serde(default)]
 pub struct TimingsPage {
     pub turns: Vec<TurnTimingRow>,
-    pub before: Option<i64>,
+    pub before: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -546,7 +546,7 @@ pub struct GatewayLogRow {
 #[serde(default)]
 pub struct GatewayLogPage {
     pub rows: Vec<GatewayLogRow>,
-    pub before: Option<i64>,
+    pub before: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

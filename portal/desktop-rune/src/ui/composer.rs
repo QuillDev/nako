@@ -342,6 +342,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .max_height(180.0)
         .scroll_bar(true)
         .on_edit(|s: &mut AppState| &mut s.composer)
+        .on_input_paste(|s: &mut AppState, content, _| s.handle_clipboard_paste(content))
         .on_change(|s: &mut AppState, _| {
             s.composer_menu_idx = 0;
         })

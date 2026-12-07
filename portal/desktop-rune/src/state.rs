@@ -11,12 +11,13 @@ use crate::model::{
     TurnTimingRow, UsageAccount, UsageData, UsageProvider, UsageResetOption, UsageResets,
     UsageWindow, VoiceSettings, is_image_path, model_provider_key,
 };
-use rune::{Image, ImageCache, PointerPress, TextEdit, Tx};
+use rune::{ClipboardContent, Image, ImageCache, PointerPress, TextEdit, Tx};
 use rune_kit::{ImageZoom, KitTheme};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const NAKO_AVATAR_PNG: &[u8] = include_bytes!("../assets/nako.png");
 
@@ -167,7 +168,7 @@ pub struct SettingsState {
     pub errors_loading: bool,
     // Performance
     pub timings: Vec<TurnTimingRow>,
-    pub timings_before: Option<i64>,
+    pub timings_before: Option<f64>,
     pub timings_loading: bool,
     pub timeline: Option<TurnTimeline>,
     // Usage
@@ -176,7 +177,7 @@ pub struct SettingsState {
     pub usage_loading: bool,
     // Gateway Logs
     pub log_rows: Vec<GatewayLogRow>,
-    pub log_before: Option<i64>,
+    pub log_before: Option<f64>,
     pub log_loading: bool,
     pub log_platform: String,
     pub log_kind: String,
@@ -730,7 +731,7 @@ impl AppState {
         }
     }
 
-    pub fn trigger_gateway_log_load(&mut self, before: Option<i64>) {
+    pub fn trigger_gateway_log_load(&mut self, before: Option<f64>) {
         self.settings.log_loading = true;
         self.send_cmd(BackendCmd::LoadGatewayLog {
             platform: (!self.settings.log_platform.is_empty())
@@ -1121,6 +1122,39 @@ impl AppState {
         if index < self.attachments.len() {
             self.attachments.remove(index);
         }
+    }
+
+    pub fn can_paste_attachment(&self) -> bool {
+        if self.screen != Screen::Main || !matches!(self.modal, ActiveModal::None) {
+            return false;
+        }
+        if !matches!(self.route, ActiveRoute::Chat(_) | ActiveRoute::NewChat) {
+            return false;
+        }
+        let secret_active = self
+            .current
+            .as_ref()
+            .is_some_and(|cur| cur.requests.iter().any(|r| r.method == "secret"));
+        !secret_active
+    }
+
+    pub fn handle_clipboard_paste(&mut self, content: &ClipboardContent) -> bool {
+        let mut attached = false;
+        if !content.files().is_empty() {
+            self.add_attachments(content.files());
+            attached = true;
+        } else if let Some(img) = content.image() {
+            match save_pasted_png(img.png()) {
+                Ok(path) => {
+                    self.add_attachments(&[path]);
+                    attached = true;
+                }
+                Err(err) => {
+                    self.banner_error = Some(format!("Could not attach pasted image: {err}"));
+                }
+            }
+        }
+        attached && content.text().is_empty()
     }
 
     pub fn answer_approval(&mut self, request_id: String, choice: String) {
@@ -2475,4 +2509,18 @@ impl AppState {
 
 pub fn short_model_name(raw: &str) -> String {
     raw.rsplit('/').next().unwrap_or(raw).to_owned()
+}
+
+fn save_pasted_png(png: &[u8]) -> std::io::Result<PathBuf> {
+    static NEXT_PASTE_ID: AtomicU64 = AtomicU64::new(1);
+    let dir = std::env::temp_dir().join("nako-desktop-rune-paste");
+    std::fs::create_dir_all(&dir)?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = NEXT_PASTE_ID.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("pasted-image-{ts}-{seq}.png"));
+    std::fs::write(&path, png)?;
+    Ok(path)
 }

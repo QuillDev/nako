@@ -32,7 +32,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .on_key_preview(handle_global_keys)
             .child(body);
 
-        rune_kit::root(root, layer)
+        rune_kit::root(root, layer).on_paste_content(|s: &mut AppState, content, _| {
+            if s.can_paste_attachment() {
+                s.handle_clipboard_paste(content);
+            }
+        })
     })
 }
 

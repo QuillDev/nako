@@ -729,3 +729,63 @@ fn embedded_brand_images_decode() {
         .expect("antigravity svg should decode");
     assert!(agy_dims[0] > 0 && agy_dims[1] > 0);
 }
+
+#[test]
+fn timings_and_gateway_log_decode_float_before_cursors() {
+    let timings: crate::model::TimingsPage = serde_json::from_str(
+        r#"{"turns":[{"id":8761,"session":"s1","title":"Chat","source":"portal","at":1796687253.524,"ms":3219.7,"model":"m","rounds":1,"outcome":"success","phases":{"model":1200.5}}],"before":1796687175.796}"#,
+    )
+    .expect("TimingsPage should decode float before cursor");
+    assert_eq!(timings.turns.len(), 1);
+    assert_eq!(timings.before, Some(1796687175.796));
+
+    let logs: crate::model::GatewayLogPage = serde_json::from_str(
+        r#"{"rows":[],"before":1796687175.796}"#,
+    )
+    .expect("GatewayLogPage should decode float before cursor");
+    assert_eq!(logs.before, Some(1796687175.796));
+}
+
+#[test]
+fn clipboard_image_paste_attaches_png_focused_and_unfocused() {
+    use rune::clipboard::{self, ClipboardContent, ClipboardImage};
+
+    let board = clipboard::memory();
+    let img = ClipboardImage::from_png(crate::state::NAKO_AVATAR_PNG)
+        .expect("bundled avatar png should be valid clipboard image");
+
+    let mut state = AppState::new(Arc::new(|| {}));
+    state.load_demo_chat(false, false);
+    let mut rt = Runtime::new(state, crate::ui::view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.use_clipboard(&board);
+    rt.frame(0.0);
+
+    // 1. Unfocused chat window paste attaches the clipboard image.
+    board.set_content(ClipboardContent::new("").with_image(img.clone()));
+    rt.update(|_, tx| tx.request_paste());
+    rt.frame(0.0);
+    assert_eq!(rt.state.attachments.len(), 1, "unfocused paste should attach image");
+    let first_path = rt.state.attachments[0].path.clone();
+    assert_eq!(std::fs::read(&first_path).unwrap(), img.png());
+
+    // 2. Focused composer paste attaches another clipboard image and keeps text empty.
+    rt.update(|s, _| s.composer.focused = true);
+    rt.frame(0.0);
+    board.set_content(ClipboardContent::new("").with_image(img.clone()));
+    rt.update(|_, tx| tx.request_paste());
+    rt.frame(0.0);
+    assert_eq!(rt.state.attachments.len(), 2, "focused composer paste should attach image");
+    assert!(rt.state.composer.text.is_empty());
+    let second_path = rt.state.attachments[1].path.clone();
+    assert_eq!(std::fs::read(&second_path).unwrap(), img.png());
+
+    // 3. Plain text paste into the focused composer still inserts text normally.
+    board.set_content(ClipboardContent::new("hello clipboard"));
+    rt.update(|_, tx| tx.request_paste());
+    rt.frame(0.0);
+    assert_eq!(rt.state.composer.text, "hello clipboard");
+    assert_eq!(rt.state.attachments.len(), 2);
+
+    let _ = std::fs::remove_file(first_path);
+    let _ = std::fs::remove_file(second_path);
+}

@@ -1,6 +1,6 @@
 import { BellIcon, ChevronLeftIcon, LibraryIcon, PinIcon, PlusIcon, SearchIcon, SettingsIcon } from "lucide-react";
 import { type DragEvent, memo, useMemo, useRef, useState } from "react";
-import { Button } from "@/components/ui/button";
+import { Button } from "nakomponents";
 import { openChatSearch, SEARCH_KEYS } from "@/components/portal/chat-search";
 import type { Portal } from "@/hooks/use-portal";
 import { inBubble } from "@/lib/bubble";

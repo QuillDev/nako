@@ -6,6 +6,7 @@
  * and salt can be injected so a test can compare every byte with what Python sends. */
 import { closeSync, existsSync, openSync, readFileSync, writeSync } from "node:fs";
 import { createCipheriv, createECDH, createPrivateKey, ECDH, generateKeyPairSync, hkdfSync, randomBytes, sign, type KeyObject } from "node:crypto";
+import { checkBracketedNetloc, checkNetloc } from "../ip.ts";
 import { PyTypeError, urlsafeB64decode, ValueErrorNamed as PyValueError } from "../pybase64.ts";
 import { pyItem, pyJson, pyRepr, pyTypeName } from "../store/python.ts";
 import { pyLen } from "../transcript/py.ts";
@@ -83,90 +84,7 @@ export function encrypt(payload: Uint8Array, p256dh: unknown, auth: unknown, opt
 // urllib.parse.urlsplit's scheme and netloc, with the checks that make it raise ValueError.
 const C0_OR_SPACE = /^[\x00-\x20]+/u;
 const SCHEME_CHARS = /^[A-Za-z0-9+\-.]+$/u;
-
-function ipv4(text: string): boolean {
-  if (!text) return false;
-  const octets = text.split(".");
-  return octets.length === 4 && octets.every((o) => /^[0-9]{1,3}$/u.test(o) && !(o !== "0" && o[0] === "0") && Number(o) <= 255);
-}
-
-/** `text.split(sep, maxsplit)` */
-function splitMax(text: string, sep: string, max: number): string[] {
-  const parts = text.split(sep);
-  return parts.length <= max + 1 ? parts : [...parts.slice(0, max), parts.slice(max).join(sep)];
-}
-
-/** Whether ipaddress.IPv6Address accepts the text. */
-function ipv6(text: string): boolean {
-  const percent = text.indexOf("%");
-  let address = text;
-  if (percent >= 0) {
-    const scope = text.slice(percent + 1);
-    if (!scope || scope.includes("%")) return false;
-    address = text.slice(0, percent);
-  }
-  if (!address || pyLen(address) > 45) return false;
-  const parts = splitMax(address, ":", 9);
-  if (parts.length < 3) return false;
-  if (parts.at(-1)!.includes(".")) {
-    if (!ipv4(parts.pop()!)) return false;
-    parts.push("0", "0");
-  }
-  if (parts.length > 9) return false;
-  let skip = -1;
-  for (let i = 1; i < parts.length - 1; i++) {
-    if (parts[i]) continue;
-    if (skip >= 0) return false;
-    skip = i;
-  }
-  let high: number, low: number;
-  if (skip >= 0) {
-    high = skip;
-    low = parts.length - skip - 1;
-    if (!parts[0] && --high) return false;
-    if (!parts.at(-1) && --low) return false;
-    if (8 - (high + low) < 1) return false;
-  } else {
-    if (parts.length !== 8 || !parts[0] || !parts.at(-1)) return false;
-    high = parts.length;
-    low = 0;
-  }
-  const hextet = (h: string) => /^[0-9a-fA-F]{1,4}$/u.test(h);
-  return parts.slice(0, high).every(hextet) && parts.slice(parts.length - low).every(hextet);
-}
-
-function checkBracketed(netloc: string) {
-  const hostAndPort = netloc.slice(netloc.lastIndexOf("@") + 1);
-  const open = hostAndPort.indexOf("[");
-  let host: string;
-  if (open >= 0) {
-    if (open > 0) throw new PyValueError("Invalid IPv6 URL");
-    const inside = hostAndPort.slice(open + 1), close = inside.indexOf("]");
-    host = close >= 0 ? inside.slice(0, close) : inside;
-    const port = close >= 0 ? inside.slice(close + 1) : "";
-    if (port && !port.startsWith(":")) throw new PyValueError("Invalid IPv6 URL");
-  } else {
-    const colon = hostAndPort.indexOf(":");
-    host = colon >= 0 ? hostAndPort.slice(0, colon) : hostAndPort;
-  }
-  if (host.startsWith("v") || host.startsWith("V")) {
-    if (!/^[vV][a-fA-F0-9]+\.[^\n]+$/u.test(host)) throw new PyValueError("IPvFuture address is invalid");
-  } else if (ipv4(host) && !host.includes("/")) {
-    throw new PyValueError("An IPv4 address cannot be in brackets");
-  } else if (host.includes("/") || !ipv6(host)) {
-    throw new PyValueError(`${pyRepr(host)} does not appear to be an IPv4 or IPv6 address`);
-  }
-}
-
-function checkNetloc(netloc: string) {
-  if (!netloc || /^[\x00-\x7f]*$/u.test(netloc)) return;
-  const n = netloc.replace(/[@:#?]/gu, "");
-  const normalized = n.normalize("NFKC");
-  if (n === normalized) return;
-  for (const ch of "/?#@:") {
-    if (normalized.includes(ch)) throw new PyValueError(`netloc '${netloc}' contains invalid characters under NFKC normalization`);
-  }
-}
+const valueError = (message: string) => new PyValueError(message);
 
 /** `urlparse(url)`'s scheme and netloc. */
 export function schemeAndNetloc(url: string): [string, string] {
@@ -182,9 +100,9 @@ export function schemeAndNetloc(url: string): [string, string] {
     netloc = end < 0 ? rest.slice(2) : rest.slice(2, 2 + end);
     const open = netloc.includes("["), close = netloc.includes("]");
     if (open !== close) throw new PyValueError("Invalid IPv6 URL");
-    if (open && close) checkBracketed(netloc);
+    if (open && close) checkBracketedNetloc(netloc, valueError);
   }
-  checkNetloc(netloc);
+  checkNetloc(netloc, valueError);
   return [scheme, netloc];
 }
 

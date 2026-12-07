@@ -1,10 +1,21 @@
 import { useState } from "react"
-import { ArrowRightIcon } from "lucide-react"
+import { ArrowRightIcon, XIcon } from "lucide-react"
+import { Button, DialogClose } from "nakomponents"
 import { cn } from "@/lib/utils"
 
 // A bottom sheet on phones, a centered panel on wider screens.
 export const PANEL = "gap-4 rounded-[22px] bg-card p-4 sm:max-w-[400px]"
 export const SHEET = "gap-4 top-auto bottom-0 max-w-full translate-y-0 rounded-[22px] rounded-b-none bg-card p-4 pb-[max(1.75rem,env(safe-area-inset-bottom))] data-[state=open]:zoom-in-100 data-[state=closed]:zoom-out-100 data-[state=open]:slide-in-from-bottom data-[state=closed]:slide-out-to-bottom"
+
+export function CloseButton() {
+  return (
+    <DialogClose asChild>
+      <Button aria-label="Close" className="rounded-full text-muted-foreground" size="icon-sm" variant="ghost">
+        <XIcon />
+      </Button>
+    </DialogClose>
+  )
+}
 
 // Drag the knob to the end of the track to confirm; letting go early springs it back.
 export function SlideToConfirm({ label, disabled, onConfirm }: { label: string; disabled: boolean; onConfirm: () => void }) {

@@ -1,10 +1,10 @@
-import { ArrowUpIcon, CheckIcon, ChevronRightIcon, CopyIcon, ExternalLinkIcon, EyeIcon, EyeOffIcon, KeyRoundIcon, PlusIcon, UserRoundIcon, SearchIcon, TerminalIcon, Trash2Icon, XIcon } from "lucide-react"
+import { ArrowUpIcon, CheckIcon, ChevronRightIcon, CopyIcon, ExternalLinkIcon, EyeIcon, EyeOffIcon, KeyRoundIcon, PlusIcon, UserRoundIcon, SearchIcon, TerminalIcon, Trash2Icon } from "lucide-react"
 import { memo, useEffect, useRef, useState } from "react"
+import { CloseButton } from "./panel"
 import { ProviderListHeader } from "./settings-loading"
 import { Skullet } from "@/components/ui/skeleton"
 import { ProviderMark } from "./provider-mark"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "nakomponents"
 import { cn } from "@/lib/utils"
 import {
   type Account,
@@ -37,16 +37,6 @@ const words = (text: string) => text.toLowerCase().replace(/[_\-./]+/g, " ").tri
 /** A check that draws itself in, for something that just saved. */
 function SavedCheck({ className }: { className?: string }) {
   return <CheckIcon className={cn("secret-check", className)} />
-}
-
-function CloseButton() {
-  return (
-    <DialogClose asChild>
-      <Button aria-label="Close" className="rounded-full text-muted-foreground" size="icon-sm" variant="ghost">
-        <XIcon />
-      </Button>
-    </DialogClose>
-  )
 }
 
 function CopyButton({ value, label }: { value: string; label: string }) {

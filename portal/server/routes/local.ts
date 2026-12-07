@@ -8,11 +8,11 @@
 import { LinkConnectionError } from "../../../agent/src/transports/portal-peer.ts";
 import { ChatRefs, chatRefsForHub } from "../chat-refs.ts";
 import type { Hub } from "../hub/api.ts";
-import { PyError, get as prGet, isDict as prIsDict, toInt } from "../prs/py.ts";
-import { parsePrRef } from "../prs/logic.ts";
+import { PyError, pyToInt as toInt } from "../machine/py.ts";
+import { parsePrRef } from "../pr-ref.ts";
 import { PyValueError } from "../pyjson.ts";
-import { HttpError, compile, find, json, readJson, serverError, unquotePath, unrouted, type Handler } from "../reply.ts";
-import { StoreError, pySlice, pyStr, pyStrip, pyTruthy } from "../store/python.ts";
+import { HttpError, compile, find, json, jsonObject as object, readJson, serverError, unquotePath, unrouted, type Handler } from "../reply.ts";
+import { StoreError, pyGet, pySlice, pyStr, pyStrip, pyTruthy, type Dict } from "../store/python.ts";
 import type { Store } from "../store/store.ts";
 import { PyValueError as TranscriptValueError, pyLower } from "../transcript/py.ts";
 import { connected, sessionParam, type GroupHandlers } from "./groups.ts";
@@ -22,12 +22,7 @@ const TOOL_RESULT_CHARS = 600;
 
 export type LocalDeps = { store: Store; hub: Hub; groups: GroupHandlers; chatRefs?: ChatRefs; gateway?: Handler };
 
-/** `body.get(...)` on JSON that isn't an object is an AttributeError in Python: a 500. */
-function object(body: unknown) {
-  if (!prIsDict(body)) throw new TypeError("body is not an object");
-  return body as Record<string, unknown>;
-}
-const get = (body: Record<string, unknown>, key: string) => prGet(body, key);
+const get = (body: Dict, key: string) => pyGet(body, key);
 const or = (value: unknown, fallback: unknown) => (pyTruthy(value) ? value : fallback);
 
 /** `brief`: the body and its text, refused when there's nothing to say. */

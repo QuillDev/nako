@@ -4,9 +4,8 @@
 // sets up (a user service) runs that script to install it and hand over.
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { pyItem, pyTruthy, isDict, pyGet } from "../store/python.ts";
+import { pyItem, pyTruthy, pyTypeName as typeName, isDict, pyGet } from "../store/python.ts";
 import { BOL, pySplitlines, pyStrip, SPACE_CLASS } from "../transcript/py.ts";
-import { typeName } from "../prs/py.ts";
 import { readText } from "./machine_load.ts";
 import { isOSError, isTimeout, runProcess, type Runner } from "./process.ts";
 import { joinPath, PyError, pyPath } from "./py.ts";

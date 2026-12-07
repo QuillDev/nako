@@ -6,7 +6,7 @@
  * the hub what happens in portal threads. Frames are JSON: a call is `{id, call, args}`, its
  * answer `{id, result}` or `{id, error, type}` where `type` is "value", "connection" or "other".
  */
-import { lastThreadReply, projectThread, readThreadPage, readThreadStatus } from "./thread-page.ts";
+import { lastThreadReply, readThreadPage, readThreadStatus } from "./thread-page.ts";
 export { projectThread } from "./thread-page.ts";
 import { randomUUID } from "node:crypto";
 import { readBuildInfo } from "../build-info.ts";
@@ -38,7 +38,7 @@ const strs = (v: unknown) => (Array.isArray(v) ? v : [v]).map(str).filter((x): x
 const TIMINGS_PAGE = 50;
 
 export const BACKEND_SYNC = [
-  "agent_errors", "turn_timings", "turn_timeline", "search_sessions", "sessions", "archived_sessions", "thread", "thread_page", "thread_status", "last_reply", "chat_of", "chats_of", "title_of",
+  "agent_errors", "turn_timings", "turn_timeline", "search_sessions", "sessions", "archived_sessions", "thread_page", "thread_status", "last_reply", "chat_of", "chats_of", "title_of",
   "session_of", "sessions_of", "set_title", "set_archived", "is_archived", "set_pinned", "set_yolo", "commands", "processes",
   "process_log", "sign_off", "sign_off_models", "sign_off_model", "set_sign_off_model", "profiles", "use_profile",
   "models", "model", "usage", "use_reset", "secrets", "secret", "set_secret", "remove_secret", "providers",
@@ -522,12 +522,6 @@ export class PortalLink {
         this.#listRows(await store.listSessions({ source: "portal", profileName: rt.profile, limit: 300 })),
       archived_sessions: async () =>
         this.#listRows(await store.listSessions({ source: "portal", archived: true, profileName: rt.profile, limit: 300 })),
-      thread: async (session: string) => {
-        const row = await this.#portalSession(String(session));
-        if (!row || row.source === "tool") return null;
-        const messages = projectThread(await store.getMessages(row.id));
-        return { title: row.title ?? "", messages, source: row.source };
-      },
       thread_page: async (session: string, before: number | null, since: number | null) => {
         const row = await this.#portalSession(String(session));
         if (!row || row.source === "tool") return null;

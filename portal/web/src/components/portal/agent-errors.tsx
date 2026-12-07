@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { Button } from "@/components/ui/button"
+import { Button } from "nakomponents"
 import { api } from "@/lib/api"
 
 type AgentError = { id: number; session: string; title: string | null; source: string; at: number; tool: string | null; kind: string; detail: string }

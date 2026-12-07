@@ -7,10 +7,10 @@ import { LinkConnectionError } from "../../../agent/src/transports/portal-peer.t
 import { SqliteError } from "../overview/db.ts";
 import { STATUS_IDLE, STATUS_NEEDS_YOU, STATUS_WORKING, type GroupInspector, type Thread } from "../overview/overview.ts";
 import { PyValueError } from "../pyjson.ts";
-import { httpError, json, readJson, requireLogin, urlsplit, type Handler, type Origin } from "../reply.ts";
+import { httpError, json, jsonObject as object, readJson, requireLogin, urlsplit, type Handler, type Origin } from "../reply.ts";
 import { fileResponse, splitext } from "./static.ts";
 import mimetypes from "./mimetypes.json";
-import { PyFloat, isDict, pyEq, pyGet, pySlice, pyStr, pyStrip, pyTruthy, type Dict } from "../store/python.ts";
+import { PyFloat, pyEq, pyGet, pySlice, pyStr, pyStrip, pyTruthy } from "../store/python.ts";
 import type { Store } from "../store/store.ts";
 import { shownFiles } from "../transcript/media.ts";
 import { PyLibraryValueError, WORD_CLASS, pyIntText, pySplit } from "../transcript/py.ts";
@@ -204,27 +204,18 @@ export type WritesHub = Pick<Hub, "connected" | "running" | "backend"> & {
   rename(session: string, title: string): Promise<unknown>;
   answer(requestId: string, result: unknown): Promise<unknown>;
 };
-/** `prs.PRService` as the chat routes use it, or null when PR tracking is off (no `gh`). */
-export type SessionPrs = { forSession(session: string, opts: { refresh: boolean; passive: boolean }): Promise<unknown> };
 
 const PROCESS_ID = /^proc_[0-9a-f]{1,32}$/;
 const TITLE_MAX = 200;
-const truthyFlag = (raw: string | null) => raw === "1" || raw === "true" || raw === "yes";
-
-/** `body.get(...)` on JSON that isn't an object is an AttributeError in Python: a 500. */
-function object(body: unknown): Dict {
-  if (!isDict(body)) throw new TypeError("body is not an object");
-  return body;
-}
 
 /** `isinstance(row, int) and not isinstance(row, bool)` */
 const isInt = (value: unknown) => typeof value === "bigint" || (typeof value === "number" && Number.isInteger(value));
 
 /**
  * The chat edits and per-chat reads, as server.py answers them: model, stop, /command, background
- * processes, archive, pin, title, votes, PRs, and answering a request Nako asked.
+ * processes, archive, pin, title, votes, and answering a request Nako asked.
  */
-export function sessionWriteRoutes(store: Store, origin: Origin, hub: WritesHub, { prs = null }: { prs?: SessionPrs | null } = {}): Record<string, Handler> {
+export function sessionWriteRoutes(store: Store, origin: Origin, hub: WritesHub): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const signedIn = (request: Request) => requireLogin(store, request, cookie);
   /** `_target(_session(request))`: the id checked first, then the gateway. */
@@ -325,14 +316,6 @@ export function sessionWriteRoutes(store: Store, origin: Origin, hub: WritesHub,
       if (!isInt(row) || ![1, -1, 0].some((allowed) => pyEq(vote, allowed))) throw new PyValueError("Give a reply and a vote");
       await votes("set_vote", session, row, vote);
       return json({ ok: true });
-    },
-    "GET /api/sessions/{session}/prs": async (request, params) => {
-      signedIn(request);
-      if (prs === null) throw httpError(404, "PR tracking is not enabled");
-      const session = params.session!;
-      if (!SESSION_ID.test(session)) throw new PyValueError("bad session id");
-      const refresh = truthyFlag(new URL(request.url).searchParams.get("refresh"));
-      return json({ session, prs: await prs.forSession(session, { refresh, passive: !refresh }) });
     },
     "POST /api/requests/{request}": async (request, params) => {
       signedIn(request);

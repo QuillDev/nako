@@ -4,7 +4,6 @@ export type WritesCase = {
   name: string;
   connected?: boolean;
   running?: string[];
-  prs?: boolean;
   answers?: Record<string, Answer>;
   requests: { method: string; path: string; body?: string; signed_in?: boolean; origin?: string | null }[];
 };
@@ -64,12 +63,6 @@ export const writesCases: WritesCase[] = [
       post(at("/votes"), '{"row_id": 123456789012345678901234567890, "vote": 1}'), post(at("/votes"), "[]"), get("/api/sessions/bad%20id/votes")],
   },
   { name: "votes: an agent that keeps none refuses", answers: { chat_votes: { raise: "value", message: "no such call: chat_votes" } }, requests: [get(at("/votes"))] },
-  {
-    name: "a chat's PRs",
-    answers: { forSession: [{ key: "o/r#1", title: "x" }] },
-    requests: [get(at("/prs")), get(at("/prs?refresh=1")), get(at("/prs?refresh=true")), get(at("/prs?refresh=yes")), get(at("/prs?refresh=TRUE")), get("/api/sessions/bad%20id/prs"), { ...get(at("/prs")), signed_in: false }],
-  },
-  { name: "PR tracking off is a 404 before the id check", prs: false, requests: [get(at("/prs")), get("/api/sessions/bad%20id/prs")] },
   {
     name: "answering a request",
     answers: { answer: { ok: true } },

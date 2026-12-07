@@ -7,7 +7,7 @@ import { isIPv4, isIPv6 } from "node:net";
 import { constants, gunzipSync, inflateRawSync, inflateSync, zstdDecompressSync } from "node:zlib";
 import { LinkConnectionError } from "../../agent/src/transports/portal-peer.ts";
 import { loadsBody, PyValueError, type PyValue } from "./pyjson.ts";
-import { pyJson, StoreError } from "./store/python.ts";
+import { isDict, pyJson, StoreError, type Dict } from "./store/python.ts";
 
 /** aiohttp's client_max_size for the public app. */
 export const MAX_BODY = 60 * 1024 * 1024;
@@ -228,6 +228,12 @@ export async function readJson(request: Request, store = false): Promise<PyValue
   if (kind && body.length) body = inflate(body, kind);
   if (body.length > MAX_BODY) throw new HttpError(new Response(`Maximum request body size ${MAX_BODY} exceeded.`, { status: 413, headers: { "Content-Type": TEXT_TYPE } }));
   return loadsBody(body, request.headers.get("Content-Type"), store);
+}
+
+/** `body.get(...)` on JSON that isn't an object is an AttributeError in Python: a 500. */
+export function jsonObject(body: unknown): Dict {
+  if (!isDict(body)) throw new TypeError("body is not an object");
+  return body;
 }
 
 // aiohttp's Cookie header parser (_cookie_helpers.parse_cookie_header), under re.ASCII.

@@ -8,8 +8,8 @@ import type { Frame, Hub } from "../hub/api.ts";
 import { RestartPanel, type PanelClock, type PanelPortal } from "../machine/restart_panel.ts";
 import { PyError } from "../machine/py.ts";
 import { PyValueError } from "../pyjson.ts";
-import { cookies, httpError, json, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
-import { isDict, pyGet, pyItem, pyStr, pyTruthy } from "../store/python.ts";
+import { cookies, httpError, json, jsonObject as object, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { pyGet, pyItem, pyStr, pyTruthy } from "../store/python.ts";
 import type { Store } from "../store/store.ts";
 
 /** The hub as these routes use it. */
@@ -59,12 +59,6 @@ export function restartPanel(store: Store, hub: Pick<OwnerHub, "connected" | "ba
     ops,
   };
   return new RestartPanel(portal, clock);
-}
-
-/** `body.get(...)`: JSON that isn't an object is an AttributeError in Python, a 500. */
-function object(body: unknown) {
-  if (!isDict(body)) throw new TypeError("body is not an object");
-  return body;
 }
 
 /** `str(value or "")` */

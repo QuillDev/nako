@@ -1,6 +1,6 @@
 import { ChevronDownIcon, ChevronUpIcon, XIcon } from "lucide-react"
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react"
-import { Button } from "@/components/ui/button"
+import { Button } from "nakomponents"
 import { chatFindRanges, nextMatch } from "@/lib/chat-find"
 
 export function ChatFind({ root, session }: { root: RefObject<HTMLDivElement | null>; session: string }) {

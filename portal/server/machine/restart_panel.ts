@@ -1,8 +1,7 @@
 // Owner-initiated local restart: what the restart screen shows while the agent hands over. The portal,
 // not a chat turn, owns the durable plan. A port of portal/dashboard/portal/restart_panel.py; the
 // lifecycle hook is here (start/stop of the watchdog) but no route uses it yet.
-import { typeName } from "../prs/py.ts";
-import { isDict, pyEq, pyGet, pyItem, pyIter, pyTruthy, PyFloat, StoreError } from "../store/python.ts";
+import { isDict, pyEq, pyGet, pyItem, pyIter, pyTruthy, pyTypeName as typeName, PyFloat, StoreError } from "../store/python.ts";
 import { PyError } from "./py.ts";
 
 export const PLAN_KEY = "gateway_restart_plan";

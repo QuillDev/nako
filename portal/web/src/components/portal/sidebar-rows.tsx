@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef } from "react";
 import { ArchiveIcon, ArrowUpIcon, FolderMinusIcon, MessageSquareIcon, PencilIcon, type LucideIcon } from "lucide-react";
-import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "nakomponents";
 import { type ChatGroup, GROUP_COLORS, type GroupColor, type SessionRow, type Status } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { GROUP_HEX, GroupSwatch } from "./groups";

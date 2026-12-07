@@ -8,7 +8,6 @@ import { gunzipSync, inflateSync } from "node:zlib";
 import type { AgentCall, Hub as HubApi } from "../../hub/api.ts";
 import { Hub } from "../../hub/hub.ts";
 import { MachineLoad } from "../../machine/machine_load.ts";
-import { PRService } from "../../prs/io.ts";
 import { PyValueError } from "../../pyjson.ts";
 import { portal, portalOrigin } from "../../reply.ts";
 import { pyGet, pyJson, type Dict } from "../../store/python.ts";
@@ -66,14 +65,9 @@ async function runCase(c: Case, root: string, base: string) {
     const hub = new Hub(fakeAgent(c, calls)) as unknown as HubApi;
     hub.connected = !c.offline;
     hub.broadcast = async (frame) => { frames.push(frame); };
-    let collects = 0;
-    const prs = new PRService({ session_prs: () => store.sessionPrs(), set_session_pr_state: () => { throw new Error("unexpected PR state change"); }, chat_groups: () => store.chatGroups() }, null, {
-      collector: viewer => ({ viewer: viewer || "example", taken_at: 1700000000 + ++collects, prs: [], merged: [] }),
-      clock: () => 0, onUpdate: () => hub.broadcast({ kind: "prs.changed" }),
-    });
     const groups = groupHandlers({ store, hub, inspector: null, readOnly: false, clock: () => 0 });
     const app = portal(origin, miscRoutes(store, origin, hub, {
-      prs: c.disabled ? null : prs, machineLoad: c.disabled ? null : new MachineLoad(dir, { clock: () => 0 }),
+      machineLoad: c.disabled ? null : new MachineLoad(dir, { clock: () => 0 }),
       voice: new Voice(store, join(root, "voice"), { base }), setThreadMeta: groups.setThreadMeta,
     }));
     const out: unknown[][] = [];

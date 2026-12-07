@@ -1,7 +1,6 @@
 import { BoxesIcon } from "lucide-react"
 import { Fragment } from "react"
-import { Button } from "@/components/ui/button"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { Button, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "nakomponents"
 import { navigate } from "@/hooks/use-portal"
 import { STATUS_DOT, useEnvironments } from "@/lib/environments"
 import { cn } from "@/lib/utils"

@@ -9,7 +9,7 @@ import {
   XIcon,
 } from "lucide-react"
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { Button } from "@/components/ui/button"
+import { Button } from "nakomponents"
 import { navigate } from "@/hooks/use-portal"
 import {
   type DocContentResponse,

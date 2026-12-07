@@ -10,7 +10,7 @@ import { STATUS_DONE, STATUS_IDLE, STATUS_NEEDS_YOU, STATUS_WAITING, STATUS_WORK
 import { SqliteError as DbError } from "../overview/db.ts";
 import { LinkConnectionError } from "../../../agent/src/transports/portal-peer.ts";
 import { PyValueError } from "../pyjson.ts";
-import { json, readJson, type Handler } from "../reply.ts";
+import { json, jsonObject as object, readJson, type Handler } from "../reply.ts";
 import { PyFloat, isDict, pyGet, pyIter, pySlice, pyStr, pyStrip, pyTruthy, type Dict } from "../store/python.ts";
 import type { Group, Store } from "../store/store.ts";
 import { PyFloat as TranscriptFloat } from "../transcript/py.ts";
@@ -53,11 +53,6 @@ const or = (value: unknown, fallback: unknown) => (pyTruthy(value) ? value : fal
 /** `{**d}`: a row's fields in order, whether the hub hands it over as an object or a Map. */
 const fields = (d: unknown): Record<string, unknown> => (d instanceof Map ? Object.fromEntries(d) : { ...(d as Record<string, unknown>) });
 
-/** `body.get(...)` on JSON that isn't an object is an AttributeError in Python: a 500. */
-function object(body: unknown): Dict {
-  if (!isDict(body)) throw new TypeError("body is not an object");
-  return body as Dict;
-}
 const has = (body: Dict, key: string) => (body instanceof Map ? body.has(key) : Object.hasOwn(body, key));
 
 /** `Portal._session`: the route's session id, or a 400. */

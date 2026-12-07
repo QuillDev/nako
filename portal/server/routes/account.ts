@@ -7,7 +7,7 @@ import { createPrivateKey } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { isDict, loads, PyValueError } from "../pyjson.ts";
-import { httpError, json, readJson, requireLogin, urlsplit, type Handler, type Origin } from "../reply.ts";
+import { httpError, json, jsonObject as object, readJson, requireLogin, urlsplit, type Handler, type Origin } from "../reply.ts";
 import { PyFloat, pyGet, pySlice, pyStr, pyTruthy, squash } from "../store/python.ts";
 import type { Store } from "../store/store.ts";
 import { b64url } from "../webauthn.ts";
@@ -22,12 +22,6 @@ const NAME_MAX = 40;
 
 /** A REAL column as Python reads it: always a float, so 1700000000.0 keeps its ".0". */
 const real = (value: number | null) => (value !== null && Number.isInteger(value) ? new PyFloat(value) : value);
-
-/** `body.get(...)` on JSON that isn't an object is an AttributeError in Python: a 500. */
-function object(body: unknown) {
-  if (!isDict(body)) throw new TypeError("body is not an object");
-  return body;
-}
 
 /** isinstance(value, int), where a bool is an int too. */
 const isInt = (value: unknown) => typeof value === "boolean" || typeof value === "bigint" || (typeof value === "number" && Number.isInteger(value));

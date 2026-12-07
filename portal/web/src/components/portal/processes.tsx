@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react"
-import { Button } from "@/components/ui/button"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { Button, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "nakomponents"
 import { api } from "@/lib/api"
 import type { BackgroundProcess } from "@/lib/types"
 import { ProcessLog } from "./process-log"

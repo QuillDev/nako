@@ -2,9 +2,7 @@
 import { CheckIcon, ListIcon } from "lucide-react"
 import { Dialog as DialogPrimitive } from "radix-ui"
 import { useState } from "react"
-import { Button } from "@/components/ui/button"
-import { Command, CommandEmpty, CommandInput, CommandItem, CommandList } from "@/components/ui/command"
-import { Dialog, DialogDescription, DialogOverlay, DialogPortal, DialogTitle } from "@/components/ui/dialog"
+import { Button, Command, CommandEmpty, CommandInput, CommandItem, CommandList, Dialog, DialogDescription, DialogOverlay, DialogPortal, DialogTitle } from "nakomponents"
 import type { DocHeading } from "@/lib/docs"
 
 export function SectionJump({

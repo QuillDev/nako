@@ -1,10 +1,9 @@
-import { ArrowLeftIcon, ArrowUpIcon, CheckIcon, ChevronRightIcon, ExternalLinkIcon, EyeIcon, EyeOffIcon, PlusIcon, SearchIcon, XIcon } from "lucide-react"
+import { ArrowLeftIcon, ArrowUpIcon, CheckIcon, ChevronRightIcon, ExternalLinkIcon, EyeIcon, EyeOffIcon, PlusIcon, SearchIcon } from "lucide-react"
 import { useCallback, useEffect, useState } from "react"
+import { CloseButton } from "./panel"
 import { LoadingRows } from "./screen-loading"
 import { Skullet } from "@/components/ui/skeleton"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Switch } from "@/components/ui/switch"
+import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Switch } from "nakomponents"
 import {
   addMcp,
   cancelMcpSignIn,
@@ -55,16 +54,6 @@ function parseEnv(text: string) {
     env[line.slice(0, at).trim()] = line.slice(at + 1).trim()
   }
   return env
-}
-
-function CloseButton() {
-  return (
-    <DialogClose asChild>
-      <Button aria-label="Close" className="rounded-full text-muted-foreground" size="icon-sm" variant="ghost">
-        <XIcon />
-      </Button>
-    </DialogClose>
-  )
 }
 
 /** What a row says under the name: trouble first, then what it is. */

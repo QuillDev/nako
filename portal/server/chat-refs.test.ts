@@ -9,8 +9,6 @@ import { chatRefsForHub } from "./chat-refs.ts";
 import type { Hub as HubApi } from "./hub/api.ts";
 import { Hub } from "./hub/hub.ts";
 import { GroupInspector } from "./overview/overview.ts";
-import { sessionMeta } from "./prs/io.ts";
-import { assembleView } from "./prs/logic.ts";
 import { portal, portalOrigin, requireLogin } from "./reply.ts";
 import { groupHandlers, groupRoutes } from "./routes/groups.ts";
 import { localApp } from "./routes/local.ts";
@@ -158,7 +156,7 @@ test("group lead, overview, archive-idle and PR links stay intact after thread h
 });
 
 test("migrating legacy session ids to chat ids is idempotent, merges duplicate PRs, and resolves archived leads", async () => {
-  const { statePath, runtime, store, chatRefs, pub } = await harness();
+  const { runtime, store, chatRefs, pub } = await harness();
 
   const lead1 = await runtime.ensureChat("portal", "activelead000001", { title: "Active Lead" });
   const lead2 = await runtime.store.handOff(lead1.id);
@@ -191,16 +189,4 @@ test("migrating legacy session ids to chat ids is idempotent, merges duplicate P
   const groups = (await pub("GET", "/api/groups")).data as unknown as Array<{ id: string; lead_session: string }>;
   expect(groups.find((g) => g.id === activeGroup.id)?.lead_session).toBe(lead2.id);
   expect(groups.find((g) => g.id === archivedGroup.id)?.lead_session).toBe(arch2.id);
-
-  // PR view resolves chat-id-keyed explicit links and group leads to live sessions.
-  const view = assembleView({ viewer: "QuillDev", prs: [], merged: [] }, {
-    explicit_links: store.sessionPrs(),
-    chat_groups: Object.fromEntries(store.chatGroups()),
-    session_titles: sessionMeta(statePath),
-  });
-  const bySession = view.by_session as Record<string, string[]>;
-  expect(bySession[lead2.id]?.sort()).toEqual(["QuillDev/nako#50", "QuillDev/nako#51"]);
-  const pr50 = (view.prs as Array<{ key: string; owner: { session: string; lead_session: string } }>).find((p) => p.key === "QuillDev/nako#50")!;
-  expect(pr50.owner.session).toBe(lead2.id);
-  expect(pr50.owner.lead_session).toBe(lead2.id);
 });

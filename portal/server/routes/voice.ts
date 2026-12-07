@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { AgentLink } from "../agent-link.ts";
 import { fileReply } from "../file-reply.ts";
 import { isDict } from "../pyjson.ts";
-import { httpError, json, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { httpError, json, jsonObject, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
 import { pyGet, pyItem, pyIter, pyStr, pyTruthy } from "../store/python.ts";
 import type { Store } from "../store/store.ts";
 import { ClipMissing, kinds, Voice } from "../voice/voice.ts";
@@ -25,11 +25,7 @@ export function voiceRoutes(store: Store, origin: Origin, data: string, link: Pi
     };
     return json({ ...saved, providers: saved.providers.map(withPresence), kinds: kinds().map(withPresence) });
   };
-  const body = async (request: Request) => {
-    const value = await readJson(request, true);
-    if (!isDict(value)) throw new TypeError("body is not an object");
-    return value;
-  };
+  const body = async (request: Request) => jsonObject(await readJson(request, true));
   return {
     "GET /api/voice": settings,
     "POST /api/voice/providers": async (request, params) => {

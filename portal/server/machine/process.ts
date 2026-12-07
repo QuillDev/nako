@@ -2,9 +2,8 @@
 // return codes and text decoding, so a port that runs a command fails where Python fails.
 import { closeSync, openSync, statSync } from "node:fs";
 import { constants } from "node:os";
-import { decodeUtf8 } from "../prs/io.ts";
-import { repr, str, typeName } from "../prs/py.ts";
-import { PyError, pyOSError } from "./py.ts";
+import { pyStr as str, pyTypeName as typeName } from "../store/python.ts";
+import { decodeUtf8, PyError, pyOSError, pyReprAny as repr } from "./py.ts";
 
 /** How a command's output is taken: appended to a log file, captured as text, or captured and dropped. */
 export type RunMode = { log: string } | { capture: "text" | "bytes" };

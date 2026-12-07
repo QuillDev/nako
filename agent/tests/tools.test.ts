@@ -264,7 +264,7 @@ describe("skills, sessions, todo, cron", () => {
     expect((await call("skill_view", { name: "deploy", file_path: "references/steps.md" })).content).toBe("step 1");
   });
 
-  test("session_search finds past messages and reads a session", async () => {
+  test("session_search finds past messages and reads a session within the active profile", async () => {
     const home = tempDir();
     const appDb = await openDatabase(":memory:");
     cleanups.push(() => appDb.close());
@@ -272,14 +272,29 @@ describe("skills, sessions, todo, cron", () => {
     const s = await sessions.createSession({ source: "portal", title: "Kysely talk" });
     await sessions.appendMessage({ sessionId: s.id, role: "user", content: "How do I migrate to Kysely?" });
     await sessions.appendMessage({ sessionId: s.id, role: "assistant", content: "Start with the schema." });
+    const other = await sessions.createSession({ source: "portal", title: "Work Kysely", profileName: "work" });
+    await sessions.appendMessage({ sessionId: other.id, role: "user", content: "Work note on how to migrate to Kysely." });
     const { registry } = createBuiltinTools({ profileHome: home, sessions });
-    const c = { sessionId: "now", profileName: "default", profileHome: home, cwd: home };
+    const defCtx = { sessionId: "now", profileName: "default", profileHome: home, cwd: home };
+    const workCtx = { sessionId: "work-now", profileName: "work", profileHome: home, cwd: home };
 
-    const hits = (await registry.call("session_search", { query: "migrate kysely" }, c)) as Any;
+    const hits = (await registry.call("session_search", { query: "migrate kysely" }, defCtx)) as Any;
     expect(hits.results).toHaveLength(1);
     expect(hits.results[0]).toMatchObject({ session_id: s.id, title: "Kysely talk", role: "user" });
-    const read = (await registry.call("session_search", { session_id: s.id, limit: 1, offset: 1 }, c)) as Any;
+    const read = (await registry.call("session_search", { session_id: s.id, limit: 1, offset: 1 }, defCtx)) as Any;
     expect(read.messages.map((m: Any) => m.content)).toEqual(["Start with the schema."]);
+    expect(await registry.call("session_search", { session_id: other.id }, defCtx)).toEqual({ error: `No session ${other.id}` });
+
+    const workHits = (await registry.call("session_search", { query: "migrate kysely" }, workCtx)) as Any;
+    expect(workHits.results.map((r: Any) => r.session_id)).toEqual([other.id]);
+    expect(await registry.call("session_search", { session_id: s.id }, workCtx)).toEqual({ error: `No session ${s.id}` });
+
+    // Portal search filters by profile before applying its internal hit cap.
+    for (let i = 0; i < 105; i++) {
+      await sessions.appendMessage({ sessionId: s.id, role: "user", content: `crowded token kysely ${i}` });
+    }
+    const workPortal = await sessions.searchPortalSessions("kysely", "work");
+    expect(workPortal.map((r) => r.id)).toEqual([other.id]);
   });
 
   test("todo_list replaces and merges per session", async () => {

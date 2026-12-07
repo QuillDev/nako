@@ -751,11 +751,13 @@ export class SessionStore {
     return rows.map((r) => SessionUsageRowSchema.parse(r));
   }
 
-  async searchMessages(query: string, options?: { limit?: number; includeArchived?: boolean }): Promise<SearchHit[]> {
+  async searchMessages(query: string, options?: { limit?: number; includeArchived?: boolean; profileName?: string; source?: string }): Promise<SearchHit[]> {
     const trimmed = query.trim();
     if (!trimmed) return [];
     const limit = Math.min(Math.max(options?.limit ?? 20, 1), 100);
     const includeArchived = options?.includeArchived ?? true;
+    const profileFilter = options?.profileName ? sql`AND COALESCE(s.profile_name, 'default') = ${options.profileName}` : sql``;
+    const sourceFilter = options?.source ? sql`AND s.source = ${options.source}` : sql``;
 
     let rows: z.infer<typeof SearchHitRowSchema>[];
     if (this.#appDb.kind === "sqlite") {
@@ -775,6 +777,8 @@ export class SessionStore {
           WHERE messages_fts MATCH ${ftsQuery}
             AND s.hidden = 0
             AND (${includeArchived ? 1 : 0} = 1 OR s.archived = 0)
+            ${profileFilter}
+            ${sourceFilter}
           ORDER BY m.timestamp DESC
           LIMIT ${limit}
         `,
@@ -790,6 +794,8 @@ export class SessionStore {
           WHERE to_tsvector('english', COALESCE(m.content, '')) @@ websearch_to_tsquery('english', ${trimmed})
             AND s.hidden = 0
             AND (${includeArchived ? 1 : 0} = 1 OR s.archived = 0)
+            ${profileFilter}
+            ${sourceFilter}
           ORDER BY m.timestamp DESC
           LIMIT ${limit}
         `,
@@ -896,8 +902,7 @@ export class SessionStore {
   ): Promise<Array<{ id: string; title: string; snippet: string; archived: boolean; at: number }>> {
     const trimmed = String(query ?? "").trim();
     if (Array.from(trimmed).length < 2) return [];
-    const hits = await this.searchMessages(trimmed, { limit: 100 });
-    const portal = hits.filter((h) => h.source === "portal");
+    const portal = await this.searchMessages(trimmed, { limit: 100, profileName, source: "portal" });
     const ids = [...new Set(portal.map((h) => h.sessionId))];
     if (ids.length === 0) return [];
     const resolved = await this.liveSessionsOf(ids, {

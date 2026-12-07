@@ -222,11 +222,11 @@ export class PortalStateStore {
     return modelPreset(matches[0]);
   }
 
+  /** The profile a spawn names (the shown one when it names none) and the preset it picks there. */
   async spawnPick(body: Record<string, unknown>, activeProfile = "default") {
-    const requested = Object.hasOwn(body, "profile") ? body.profile : activeProfile;
-    if (requested !== activeProfile) throw new BadRequestError("Switch Portal to the spawning profile first");
-    const preset = await this.findPreset(body.preset, activeProfile);
-    return { ...preset.pick, presetId: preset.id };
+    const profile = typeof body.profile === "string" && body.profile ? body.profile : activeProfile;
+    const preset = await this.findPreset(body.preset, profile);
+    return { profile, pick: { ...preset.pick, presetId: preset.id } };
   }
 
   newPresetId(): string {

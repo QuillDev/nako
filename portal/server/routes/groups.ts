@@ -257,8 +257,8 @@ export function groupHandlers({ store, stateDb, hub, inspector, chatRefs, readOn
     const composed = inheritGoal && raw.goal ? `[Group goal: ${raw.name}]\n${raw.goal}\n\n${text}` : text;
     if (dryRun) return json({ dry_run: true, read_only: readOnly, group: await refs.resolveGroup(raw), title, composed_text: composed });
     const live = connected(hub);
-    const pick = !new URL(request.url).pathname.startsWith("/api/") || body.preset ? await portalState.spawnPick(body, activeProfile()) : null;
-    const created = await live.create(composed, [], title, null, false, false, body.from || null, pick);
+    const spawn = !new URL(request.url).pathname.startsWith("/api/") || body.preset ? await portalState.spawnPick(body, activeProfile()) : null;
+    const created = await live.create(composed, [], title, null, false, false, body.from || null, spawn?.pick ?? null, spawn?.profile ?? null);
     const chat = await live.backend("chat_of", created.session);
     if (typeof chat === "string" && chat) await portalState.setChatGroup(chat, raw.id);
     await changed();

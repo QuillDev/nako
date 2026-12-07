@@ -303,9 +303,10 @@ export class Hub {
     await this.broadcast({ kind: "session.moved", from, to });
   }
 
-  async create(text: unknown, files: Upload[] = [], title: unknown = null, cwd: unknown = null, yolo: unknown = false, archived: unknown = false, sender: unknown = null, model: unknown = null) {
+  async create(text: unknown, files: Upload[] = [], title: unknown = null, cwd: unknown = null, yolo: unknown = false, archived: unknown = false, sender: unknown = null, model: unknown = null, profile: string | null = null) {
     const chat = this.#uuid().slice(0, 16);
-    const session = (cwd ? await this.backend("new_thread", chat, title, cwd) : await this.backend("new_thread", chat, title)) as string;
+    const session = (profile ? await this.backend("new_thread", chat, title, cwd, profile)
+      : cwd ? await this.backend("new_thread", chat, title, cwd) : await this.backend("new_thread", chat, title)) as string;
     if (model) {
       const selected = await this.setSessionModel(session, model);
       if (selected.confirmation) return { session, ...selected };

@@ -22,9 +22,12 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { Transaction } from "kysely";
-import { ensureProfileDirs, getProfileHome, validateProfileName } from "../config/index.ts";
+import YAML from "yaml";
+import { ensureProfileDirs, getProfileHome, pickActiveConfig, validateProfileName } from "../config/index.ts";
+import { ConfigStore } from "../db/config.ts";
 import { type AppDatabase, openDatabase } from "../db/database.ts";
 import type { Database, SessionRow, SessionUsageRow } from "../db/schemas.ts";
+import { SessionStore } from "../db/sessions.ts";
 import { Fernet } from "../vault/fernet.ts";
 import { SecretsVault } from "../vault/vault.ts";
 
@@ -39,7 +42,6 @@ const PROFILE_FILES: Array<{ path: string; secret?: boolean }> = [
   { path: "memories/USER.md" },
   { path: "cron/jobs.json", secret: true },
   { path: "auth.json", secret: true },
-  { path: "config.yaml", secret: true },
   { path: ".env", secret: true },
 ];
 const PROFILE_DIRS: Array<{ path: string; secret?: boolean }> = [
@@ -436,6 +438,7 @@ export async function migrate(options: MigrateOptions): Promise<MigrateReport> {
 
   mkdirSync(to, { recursive: true, mode: 0o700 });
   const target = await openDatabase(dbTarget);
+  const configStore = new ConfigStore(new SessionStore(target));
   const reports: ProfileReport[] = [];
   try {
     for (const { name, home } of discoverProfiles(from)) {
@@ -450,6 +453,11 @@ export async function migrate(options: MigrateOptions): Promise<MigrateReport> {
           copyFile(src, join(dstHome, file.path), file.secret ?? false);
           report.files.push(file.path);
         }
+      }
+      const cfgPath = join(home, "config.yaml");
+      if (existsSync(cfgPath) && statSync(cfgPath).isFile()) {
+        const parsed = YAML.parse(readFileSync(cfgPath, "utf8")) as unknown;
+        await configStore.set(profile, pickActiveConfig(parsed));
       }
       for (const dir of PROFILE_DIRS) {
         const src = join(home, dir.path);

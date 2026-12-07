@@ -7,7 +7,7 @@
 import { chmodSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { claudeDirectories } from "./claude-logins.ts";
-import { type AppConfig, loadProfileConfig, loadProfileEnv } from "../config/index.ts";
+import { type AppConfig, loadProfileEnv } from "../config/index.ts";
 import type { FetchLike } from "./http.ts";
 import { ProviderHttpError } from "./http.ts";
 
@@ -121,7 +121,7 @@ export class AuthLoader {
 
   constructor(options: AuthLoaderOptions) {
     this.profileHome = options.profileHome;
-    this.#config = options.config ?? loadProfileConfig(options.profileHome);
+    this.#config = options.config ?? {};
     this.#fetch = options.fetch ?? fetch;
     this.#now = options.now ?? Date.now;
     this.#env = { ...(options.env ?? process.env), ...loadProfileEnv(options.profileHome) };

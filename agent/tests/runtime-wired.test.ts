@@ -40,7 +40,6 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
     const workdir = makeTempDir("nako-work-");
     ensureProfileDirs(root);
     writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
-    writeFileSync(join(root, "config.yaml"), "model:\n  provider: anthropic\n  default: claude-sonnet-5-5\n", "utf8");
     writeFileSync(join(root, "SOUL.md"), "You are Nako.", "utf8");
 
     const targetFile = join(workdir, "hello.txt");
@@ -84,6 +83,7 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
 
     const db = await openDatabase(":memory:");
     const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
+    await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
     const preset = { id: "coding", name: "Daily coding", instructions: "Run the copper check.", pick: { provider: "anthropic", model: "claude-sonnet-5-5", effort: "high", speed: "" } };
     runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: null, portalApiCall: async () => [preset] });
     cleanups.push(() => runtime.close());
@@ -171,7 +171,6 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
     const root = makeTempDir("nako-secret-");
     ensureProfileDirs(root);
     writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
-    writeFileSync(join(root, "config.yaml"), "model:\n  provider: anthropic\n  default: claude-sonnet-5-5\n", "utf8");
 
     let callNum = 0;
     const mockFetch = async () => {
@@ -211,6 +210,7 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
 
     const db = await openDatabase(":memory:");
     const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
+    await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
     runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: null });
     cleanups.push(() => runtime.close());
 
@@ -239,7 +239,6 @@ describe("Skills named in a message", () => {
     const root = makeTempDir("nako-skill-ref-");
     ensureProfileDirs(root);
     writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
-    writeFileSync(join(root, "config.yaml"), "model:\n  provider: anthropic\n  default: claude-sonnet-5-5\n", "utf8");
     mkdirSync(join(root, "skills", "tea-brewing"), { recursive: true });
     writeFileSync(join(root, "skills", "tea-brewing", "SKILL.md"), "---\nname: tea-brewing\ndescription: Brew tea.\n---\n\nSteep oolong at 90C.\n", "utf8");
 
@@ -257,6 +256,7 @@ describe("Skills named in a message", () => {
     };
     const db = await openDatabase(":memory:");
     const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
+    await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
     runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: null });
     cleanups.push(() => runtime.close());
 
@@ -357,7 +357,6 @@ test("reuses one warm Antigravity session across turns in a chat and closes it o
   const root = makeTempDir("nako-agy-reuse-");
   const workdir = makeTempDir("nako-agy-work-");
   ensureProfileDirs(root);
-  writeFileSync(join(root, "config.yaml"), "model:\n  provider: antigravity\n  default: gemini-test\n", "utf8");
 
   const log = join(root, "agy.jsonl");
   const agy = join(root, "agy");
@@ -392,6 +391,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 
   const db = await openDatabase(":memory:");
   const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
+  await runtime.config.set("default", { model: { provider: "antigravity", default: "gemini-test" } });
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: agy });
   let closed = false;
   cleanups.push(async () => {

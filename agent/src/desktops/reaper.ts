@@ -1,4 +1,4 @@
-import { getRootHome, liveProfileConfig, type AppConfig } from "../config/index.ts";
+import { getRootHome, type AppConfig } from "../config/index.ts";
 import type { SessionStore } from "../db/sessions.ts";
 import { type ChatLiveness, DesktopManager, type DesktopsConfig, reapDesktops } from "./manager.ts";
 
@@ -42,7 +42,7 @@ export class DesktopReaper {
     if (this.#running) return;
     this.#running = true;
     try {
-      const config = this.options.config ? await this.options.config() : liveProfileConfig(this.options.profileHome);
+      const config = this.options.config ? await this.options.config() : {};
       const manager = desktopManager(config, this.options.rootHome);
       if (manager.list().length === 0) return;
       const { stopped, purged } = await reapDesktops(manager, chatLiveness(this.options.store));

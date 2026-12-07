@@ -33,7 +33,6 @@ test("a Discord guest gets their own chat with only web search, no owner-only in
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   ensureProfileDirs(root);
   writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
-  writeFileSync(join(root, "config.yaml"), "model:\n  provider: anthropic\n  default: claude-sonnet-5-5\n");
   writeFileSync(join(root, "SOUL.md"), "You are Nako.\n\n<!-- owner only below -->\n\nowner lives at 12 secret lane");
   const secretFile = join(root, "private.txt");
   writeFileSync(secretFile, "the-private-bytes");
@@ -48,6 +47,7 @@ test("a Discord guest gets their own chat with only web search, no owner-only in
   }) as never;
 
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), profile: "default" });
+  await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: modelFetch, agyCommand: null });
   cleanups.push(() => runtime.close());
   await runtime.access.add("default", "discord-owners", ["OWNER"]);

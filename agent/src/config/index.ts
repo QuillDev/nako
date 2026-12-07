@@ -1,7 +1,6 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import YAML from "yaml";
 import { z } from "zod";
 
 export const McpServerConfigSchema = z
@@ -119,7 +118,6 @@ export type AppConfig = z.infer<typeof AppConfigSchema>;
 const ActiveConfigSchema = z.object({
   model: ModelSchema.optional(),
   fallback_model: FallbackModelSchema.optional(),
-  database: z.object({ url: z.string().optional() }).optional(),
   terminal: TerminalSchema.optional(),
   mcp_servers: z.record(z.string(), McpServerConfigSchema).optional(),
   platforms: z.object({
@@ -155,19 +153,19 @@ function pruneEmpty(value: unknown): unknown {
   return out;
 }
 
-/** Keeps only the settings Nako actually reads, dropping dead legacy keys from old config.yaml files. */
+/** Keeps only the settings Nako actually reads, dropping dead legacy keys from old config files. */
 export function pickActiveConfig(raw: unknown): AppConfig {
   if (!raw || typeof raw !== "object") return {};
   const parsed = ActiveConfigSchema.parse(raw);
   return AppConfigSchema.parse(pruneEmpty(parsed));
 }
 
-/** A config list given either as "a,b" or as a YAML list. */
+/** A config list given either as "a,b" or as a string array. */
 function idList(value: string | string[]): string[] {
   return (typeof value === "string" ? value.split(",") : value).map((c) => c.trim()).filter(Boolean);
 }
 
-/** Slack settings in config.yaml; `platforms.slack.extra` wins over the top-level `slack` block. */
+/** Slack settings from profile config; `platforms.slack.extra` wins over the top-level `slack` block. */
 export function slackSettings(config: AppConfig) {
   const slack = z.looseObject({ extra: SlackExtraSchema.optional() }).safeParse(config.platforms?.slack);
   const extra = slack.success ? slack.data.extra ?? {} : {};
@@ -296,7 +294,7 @@ export function loadProfileEnv(profileHome: string): Record<string, string> {
   return parseEnvFile(readFileSync(envPath, "utf8"));
 }
 
-/** Database location: NAKO_DATABASE_URL (process or root .env), else config.yaml database.url, else `<root>/state.db`. */
+/** Database location: NAKO_DATABASE_URL (process or root .env), else `<root>/state.db`. */
 export function resolveDatabaseTarget(
   rootHome: string,
   env: Record<string, string | undefined> = process.env,
@@ -305,35 +303,7 @@ export function resolveDatabaseTarget(
   if (fromEnv) return fromEnv;
   const fromRootEnv = loadProfileEnv(rootHome).NAKO_DATABASE_URL?.trim();
   if (fromRootEnv) return fromRootEnv;
-  return loadProfileConfig(rootHome).database?.url ?? join(rootHome, "state.db");
-}
-
-export function loadProfileConfig(profileHome: string): AppConfig {
-  const cfgPath = join(profileHome, "config.yaml");
-  if (!existsSync(cfgPath)) return {};
-  const parsed = YAML.parse(readFileSync(cfgPath, "utf8")) as unknown;
-  if (!parsed || typeof parsed !== "object") return {};
-  return AppConfigSchema.parse(parsed);
-}
-
-const liveConfigs = new Map<string, { stamp: string; config: AppConfig }>();
-
-/** The profile's config.yaml as it is now, read again only when the file changed; a broken edit keeps the last good copy. */
-export function liveProfileConfig(profileHome: string): AppConfig {
-  const stat = statSync(join(profileHome, "config.yaml"), { throwIfNoEntry: false });
-  const stamp = stat ? `${stat.mtimeMs}:${stat.size}` : "missing";
-  const cached = liveConfigs.get(profileHome);
-  if (cached?.stamp === stamp) return cached.config;
-  let config: AppConfig;
-  try {
-    config = loadProfileConfig(profileHome);
-  } catch (error) {
-    if (!cached) throw error;
-    console.error(`config: ${profileHome}/config.yaml doesn't parse, keeping the last good copy`, error);
-    config = cached.config;
-  }
-  liveConfigs.set(profileHome, { stamp, config });
-  return config;
+  return join(rootHome, "state.db");
 }
 
 export function loadSoulPrompt(profileHome: string): string {

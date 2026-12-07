@@ -1,4 +1,4 @@
-import { type AppConfig, liveProfileConfig, loadProfileEnv } from "../config/index.ts";
+import { type AppConfig, loadProfileEnv } from "../config/index.ts";
 import { hasDocSyncConfigured, runDocSyncCycle, type DocSyncCycleOptions, type DocSyncCycleResult } from "./sync.ts";
 
 export const DEFAULT_DOC_SYNC_INTERVAL_MS = 120_000;
@@ -44,7 +44,7 @@ export class DocSyncService {
   }
 
   async #docsConfig() {
-    const config = this.#getConfig ? await this.#getConfig() : liveProfileConfig(this.profileHome);
+    const config = this.#getConfig ? await this.#getConfig() : {};
     return config.docs;
   }
 

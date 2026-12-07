@@ -1,53 +1,20 @@
 /**
- * Browser socket hub, live turn/request state, and backend call orchestration.
+ * Browser socket hub, session/model/settings orchestration, and delegation to ClientRegistry and TurnTracker.
  */
+import { FROM_THREAD_PREVIEW, SESSION_ID, fromThreadLine, processLabel, progressView, requestView } from "../../../shared/transcript.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
-import { FROM_THREAD_PREVIEW, SESSION_ID, fromThreadLine, preview, processLabel, progressView, requestView, splitSignOff } from "../../../shared/transcript.ts";
-import type { AgentCall, Alert, ChatStatus, Frame, HubClient, HubRequest, Json, LiveMessage, LiveTool, McpWrite, QueuedMessage, StatusFrame, StickerFrame, Upload } from "./api.ts";
+import type { AgentCall, Alert, ChatStatus, Frame, HubClient, Json, McpWrite, QueuedMessage, StatusFrame, StickerFrame, Upload } from "./api.ts";
+import { ClientRegistry, SEND_CONCURRENCY, SEND_TIMEOUT, Slots } from "./clients.ts";
+import { DONE, FAILED, MIRROR_SETTLE, NEEDS_YOU, TURN_SESSION_TTL, TurnTracker, WORKING } from "./turns.ts";
 
-export const WORKING = "working";
-export const NEEDS_YOU = "needs you";
-export const DONE = "done";
-export const FAILED = "failed";
-export const SEND_TIMEOUT = 5;
-export const SEND_CONCURRENCY = 32;
+export { DONE, FAILED, MIRROR_SETTLE, NEEDS_YOU, SEND_CONCURRENCY, SEND_TIMEOUT, TURN_SESSION_TTL, WORKING };
+
 export const INBOX = "inbox";
 export const CHANNELS = new Set([INBOX]);
 export const MAX_FILE = 25 * 1024 * 1024;
-export const TURN_SESSION_TTL = 2.0;
-export const MIRROR_SETTLE = 1.0;
 
 const field = (row: unknown, key: string): unknown => (isRecord(row) ? row[key] : undefined);
 const strOr = (value: unknown, fallback = "") => (value === null || value === undefined ? fallback : String(value));
-
-class Slots {
-  #free: number;
-  readonly #waiting: (() => void)[] = [];
-  constructor(size: number) {
-    this.#free = size;
-  }
-  async run<T>(work: () => Promise<T>): Promise<T> {
-    if (this.#free > 0) this.#free--;
-    else await new Promise<void>((resolve) => this.#waiting.push(resolve));
-    try {
-      return await work();
-    } finally {
-      const next = this.#waiting.shift();
-      if (next) next();
-      else this.#free++;
-    }
-  }
-}
-
-class SendTimeout extends Error {}
-
-function within<T>(work: Promise<T>, seconds: number) {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new SendTimeout()), seconds * 1000);
-  });
-  return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
-}
 
 export type HubOptions = {
   now?: () => number;
@@ -62,58 +29,67 @@ export type HubOptions = {
 export class Hub {
   backend: AgentCall;
   alert: Alert;
-  readonly clients = new Set<HubClient>();
-  readonly subscribers = new Map<string, Set<HubClient>>();
-  readonly viewing = new Map<HubClient, string>();
-  readonly looking = new Set<HubClient>();
+  readonly #clients: ClientRegistry;
+  readonly #turns: TurnTracker;
   readonly status = new Map<string, ChatStatus>();
   readonly unread = new Set<string>();
-  readonly requests = new Map<string, HubRequest>();
-  readonly running = new Set<string>();
   readonly titles = new Map<string, unknown>();
   inboxes: Set<string> | null = null;
-  readonly progress = new Map<string, { messages: Map<string, LiveMessage>; tools: Map<string, LiveTool> }>();
-  readonly queued = new Map<string, QueuedMessage[]>();
   connected = true;
   hermesBuild: Json = null;
   signOffOn = true;
-  readonly turnSessions = new Map<string, [string, number]>();
-  readonly commandTurns = new Set<string>();
-  readonly startedIn = new Map<string, string>();
   shownSticker: StickerFrame | null = null;
   readonly tasks = new Set<Promise<void>>();
-  readonly #slots = new Slots(SEND_CONCURRENCY);
-  readonly #sendTimeout: number;
   readonly #warn: (message: string, error: unknown) => void;
   readonly #now: () => number;
-  readonly #monotonic: () => number;
   readonly #uuid: () => string;
-  readonly #mirrorSettle: number;
-  readonly lastText = new Map<string, unknown>();
   #modelsCache: unknown = undefined;
   readonly #modelsLock = new Slots(1);
   #modelsGen = 0;
-  #turnEpoch = 0;
-  readonly #turnTouched = new Map<string, number>();
-
-  get turnEpoch() {
-    return this.#turnEpoch;
-  }
-
-  #touchTurn(session: string) {
-    this.#turnTouched.set(session, ++this.#turnEpoch);
-  }
 
   constructor(backend: AgentCall, options: HubOptions = {}) {
     this.backend = backend;
     this.alert = options.alert ?? (() => {});
-    this.#sendTimeout = options.sendTimeout ?? SEND_TIMEOUT;
     this.#warn = options.warn ?? ((message, error) => console.warn(message, error));
     this.#now = options.now ?? (() => Date.now() / 1000);
-    this.#monotonic = options.monotonic ?? (() => performance.now() / 1000);
     this.#uuid = options.uuid ?? (() => crypto.randomUUID().replaceAll("-", ""));
-    this.#mirrorSettle = options.mirrorSettle ?? MIRROR_SETTLE;
+    this.#clients = new ClientRegistry(options.sendTimeout ?? SEND_TIMEOUT, (session) => this.read(session));
+    const self = this;
+    this.#turns = new TurnTracker(
+      {
+        get backend() { return self.backend; },
+        status: this.status,
+        titles: this.titles,
+        get signOffOn() { return self.signOffOn; },
+        setStatus: (session, status, archived) => this.setStatus(session, status, archived),
+        broadcast: (message) => this.broadcast(message),
+        publish: (session, message) => this.publish(session, message),
+        event: (session, type, payload) => this.event(session, type, payload),
+        moveViewers: (from, to) => this.moveViewers(from, to),
+        notify: (session, title, text) => this.notify(session, title, text),
+        spawn: (work) => this.spawn(work),
+      },
+      {
+        now: this.#now,
+        monotonic: options.monotonic ?? (() => performance.now() / 1000),
+        mirrorSettle: options.mirrorSettle ?? MIRROR_SETTLE,
+      },
+    );
   }
+
+  get clients() { return this.#clients.clients; }
+  get subscribers() { return this.#clients.subscribers; }
+  get viewing() { return this.#clients.viewing; }
+  get looking() { return this.#clients.looking; }
+  get requests() { return this.#turns.requests; }
+  get running() { return this.#turns.running; }
+  get progress() { return this.#turns.progress; }
+  get queued() { return this.#turns.queued; }
+  get turnSessions() { return this.#turns.turnSessions; }
+  get commandTurns() { return this.#turns.commandTurns; }
+  get startedIn() { return this.#turns.startedIn; }
+  get lastText() { return this.#turns.lastText; }
+  get turnEpoch() { return this.#turns.turnEpoch; }
 
   spawn(work: () => Promise<void>) {
     const task = new Promise<void>((resolve) => setImmediate(resolve)).then(work).catch((error) => this.#warn("portal: background task failed:", error));
@@ -129,65 +105,15 @@ export class Hub {
 
   // Clients (browser tabs)
 
-  join(client: HubClient) {
-    this.clients.add(client);
-  }
-
-  leave(client: HubClient) {
-    this.clients.delete(client);
-    this.viewing.delete(client);
-    this.looking.delete(client);
-    for (const [session, watchers] of [...this.subscribers]) {
-      watchers.delete(client);
-      if (!watchers.size) this.subscribers.delete(session);
-    }
-  }
-
-  watch(client: HubClient, session: string | null) {
-    const shown = this.viewing.get(client);
-    this.viewing.delete(client);
-    if (shown !== undefined) {
-      const watchers = this.subscribers.get(shown);
-      watchers?.delete(client);
-      if (!watchers?.size) this.subscribers.delete(shown);
-    }
-    if (session === null) return;
-    let watchers = this.subscribers.get(session);
-    if (!watchers) this.subscribers.set(session, (watchers = new Set()));
-    watchers.add(client);
-    this.viewing.set(client, session);
-    this.read(session);
-  }
-
-  look(client: HubClient, looking: boolean) {
-    if (looking) {
-      this.looking.add(client);
-      this.read(this.viewing.get(client));
-    } else {
-      this.looking.delete(client);
-    }
-  }
-
-  seen(session: string | null | undefined) {
-    for (const client of this.looking) if (this.viewing.get(client) === session) return true;
-    return false;
-  }
-
-  async sendFrames(clients: Iterable<HubClient>, message: Frame) {
-    const targets = [...clients];
-    if (!targets.length) return;
-    const raw = JSON.stringify(message);
-    await Promise.all(targets.map((client) => this.#slots.run(async () => {
-      try {
-        await within(client.sendText(raw), this.#sendTimeout);
-      } catch {
-        this.leave(client);
-      }
-    })));
-  }
+  join(client: HubClient) { this.#clients.join(client); }
+  leave(client: HubClient) { this.#clients.leave(client); }
+  watch(client: HubClient, session: string | null) { this.#clients.watch(client, session); }
+  look(client: HubClient, looking: boolean) { this.#clients.look(client, looking); }
+  seen(session: string | null | undefined) { return this.#clients.seen(session); }
+  sendFrames(clients: Iterable<HubClient>, message: Frame) { return this.#clients.sendFrames(clients, message); }
 
   async broadcast(message: Frame) {
-    await this.sendFrames(this.clients, message);
+    await this.#clients.sendFrames(this.clients, message);
     if (message.kind === "status") {
       const sticker = this.sticker();
       const shown = this.shownSticker;
@@ -365,11 +291,16 @@ export class Hub {
   }
 
   async publish(session: string, message: Record<string, unknown>) {
-    await this.sendFrames(this.subscribers.get(session) ?? [], { session, ...message } as Frame);
+    await this.#clients.sendFrames(this.subscribers.get(session) ?? [], { session, ...message } as Frame);
   }
 
   async event(session: string, type: string, payload: unknown = null) {
     await this.publish(session, { kind: "event", type, payload: payload ?? {} });
+  }
+
+  private async moveViewers(from: string, to: string) {
+    for (const viewer of [...(this.subscribers.get(from) ?? [])]) this.watch(viewer, to);
+    await this.broadcast({ kind: "session.moved", from, to });
   }
 
   async create(text: unknown, files: Upload[] = [], title: unknown = null, cwd: unknown = null, yolo: unknown = false, archived: unknown = false, sender: unknown = null, model: unknown = null) {
@@ -437,7 +368,7 @@ export class Hub {
         text: strOr(ackRec.text || body),
         timestamp: Number(ackRec.timestamp ?? this.#now()),
       };
-      this.#touchTurn(session);
+      this.#turns.touchTurn(session);
       this.running.add(session);
       if (!this.progress.has(session)) this.progress.set(session, { messages: new Map(), tools: new Map() });
       let pending = this.queued.get(session);
@@ -449,7 +380,7 @@ export class Hub {
     }
     if (delivery === "started") {
       const ackRec = ack as Record<string, unknown>;
-      this.#touchTurn(session);
+      this.#turns.touchTurn(session);
       this.running.add(session);
       if (!this.progress.has(session)) this.progress.set(session, { messages: new Map(), tools: new Map() });
       await this.setStatus(session, WORKING);
@@ -459,7 +390,7 @@ export class Hub {
       return result;
     }
     if (delivery === "stopped") return { status: "stopped" };
-    this.#touchTurn(session);
+    this.#turns.touchTurn(session);
     await this.setStatus(session, WORKING);
     return { status: "sent" };
   }
@@ -469,9 +400,7 @@ export class Hub {
     return { ok: true as const };
   }
 
-  async commands() {
-    return this.backend("commands");
-  }
+  async commands() { return this.backend("commands"); }
 
   async processes(session: string) {
     const raw = await this.backend("processes", session);
@@ -522,310 +451,25 @@ export class Hub {
     return { output: null, sent: result.status !== "stopped" };
   }
 
-  // Gateway events (called over the link)
+  // Gateway turn/request events (delegated to TurnTracker)
 
-  async sessionOf(chat: string) {
-    return (await this.backend("session_of", chat)) as string | null;
-  }
+  sessionOf(chat: string) { return this.#turns.sessionOf(chat); }
+  rotateTurn(chat: string, prev: string | null, session: string | null) { return this.#turns.rotateTurn(chat, prev, session); }
+  streamingSession(chat: string) { return this.#turns.streamingSession(chat); }
+  turnStarted(chat: string) { return this.#turns.turnStarted(chat); }
+  turnFinished(chat: string, outcome: unknown) { return this.#turns.turnFinished(chat, outcome); }
+  signOff(session: string, sent: unknown) { return this.#turns.signOff(session, sent); }
+  lastReply(session: string) { return this.#turns.lastReply(session); }
+  tool(session: string, callId: unknown, name: unknown, context: unknown, state: unknown) { return this.#turns.tool(session, callId, name, context, state); }
+  messageSteered(chat: string, messageId: unknown, rowId: unknown = null) { return this.#turns.messageSteered(chat, messageId, rowId); }
+  syncTurns(turns: unknown) { return this.#turns.syncTurns(turns); }
+  reconcileTurns(turns: unknown, beforeEpoch?: number) { return this.#turns.reconcileTurns(turns, beforeEpoch); }
+  outgoing(chat: string, messageId: string, text: unknown) { return this.#turns.outgoing(chat, messageId, text); }
+  ask(chat: string, request: unknown) { return this.#turns.ask(chat, request); }
+  settle(requestId: string) { return this.#turns.settle(requestId); }
+  answer(requestId: unknown, result: unknown) { return this.#turns.answer(requestId, result); }
 
-  rotateTurn(chat: string, prev: string | null, session: string | null) {
-    if (prev === null || session === null || prev === session) return;
-    if (this.running.has(prev)) {
-      this.running.delete(prev);
-      this.running.add(session);
-      const progress = this.progress.get(prev) ?? { messages: new Map(), tools: new Map() };
-      this.progress.delete(prev);
-      this.progress.set(session, progress);
-    }
-    if (this.queued.has(prev)) {
-      const items = this.queued.get(prev)!;
-      this.queued.delete(prev);
-      this.queued.set(session, items);
-    }
-    if (!this.commandTurns.has(chat) && this.running.has(session)) this.turnSessions.set(chat, [session, this.#monotonic() + TURN_SESSION_TTL]);
-  }
-
-  async streamingSession(chat: string) {
-    const cached = this.turnSessions.get(chat);
-    const now = this.#monotonic();
-    if (cached !== undefined && cached[1] > now && this.running.has(cached[0])) return cached[0];
-    const session = await this.sessionOf(chat);
-    if (cached !== undefined) this.rotateTurn(chat, cached[0], session);
-    if (session !== null && this.running.has(session) && !this.commandTurns.has(chat)) this.turnSessions.set(chat, [session, now + TURN_SESSION_TTL]);
-    return session;
-  }
-
-  private async moveViewers(from: string, to: string) {
-    for (const viewer of [...(this.subscribers.get(from) ?? [])]) this.watch(viewer, to);
-    await this.broadcast({ kind: "session.moved", from, to });
-  }
-
-  async turnStarted(chat: string) {
-    const session = await this.sessionOf(chat);
-    if (session === null) return;
-    this.#touchTurn(session);
-    const prev = this.startedIn.get(chat);
-    this.startedIn.set(chat, session);
-    if (prev !== undefined && prev !== session && this.running.has(prev)) {
-      this.running.delete(prev);
-      this.progress.delete(prev);
-      this.queued.delete(prev);
-      this.status.delete(prev);
-      await this.moveViewers(prev, session);
-    }
-    if (this.commandTurns.has(chat)) {
-      this.commandTurns.delete(chat);
-      this.turnSessions.delete(chat);
-    } else {
-      this.turnSessions.set(chat, [session, this.#monotonic() + TURN_SESSION_TTL]);
-    }
-    this.running.add(session);
-    this.progress.set(session, { messages: new Map(), tools: new Map() });
-    await this.setStatus(session, WORKING);
-    await this.event(session, "message.start");
-  }
-
-  async turnFinished(chat: string, outcome: unknown) {
-    const startedIn = this.startedIn.get(chat);
-    this.startedIn.delete(chat);
-    const started = this.turnSessions.get(chat);
-    this.turnSessions.delete(chat);
-    const session = await this.sessionOf(chat);
-    for (const prev of new Set([started?.[0], startedIn])) {
-      if (prev && prev !== session) {
-        this.running.delete(prev);
-        this.progress.delete(prev);
-        this.queued.delete(prev);
-        if (this.status.get(prev) === WORKING) {
-          this.status.delete(prev);
-          await this.broadcast({ kind: "status", session: prev, status: null, unread: false } as unknown as Frame);
-        }
-      }
-    }
-    if (session === null) return;
-    const quiet = Boolean(await this.backend("is_archived", session));
-    this.running.delete(session);
-    this.progress.delete(session);
-    this.queued.delete(session);
-    const failed = outcome === "failure";
-    if (![...this.requests.values()].some((r) => r.session === session)) await this.setStatus(session, failed ? FAILED : DONE, quiet);
-    await this.event(session, "message.complete", { status: failed ? "error" : "complete" });
-    const title = String(this.titles.get(session) || "Nako");
-    const reply = this.lastText.get(session) ?? "";
-    this.lastText.delete(session);
-    if (failed && !quiet) {
-      this.notify(session, title, "hit an error");
-    } else if (outcome === "success") {
-      if (!quiet) this.notify(session, title, preview(reply) || "done");
-      if (this.signOffOn) this.spawn(() => this.signOff(session, reply));
-    }
-  }
-
-  async signOff(session: string, sent: unknown) {
-    let line: unknown;
-    try {
-      const reply = (await this.lastReply(session)) || sent;
-      const [clean, own] = splitSignOff(reply);
-      line = own;
-      if (!line && clean.trim()) line = await this.backend("sign_off", clean);
-    } catch {
-      return;
-    }
-    if (line && !this.running.has(session)) await this.event(session, "signoff", { text: line });
-  }
-
-  async lastReply(session: string) {
-    try {
-      return await this.backend("last_reply", session);
-    } catch (error) {
-      if (error instanceof BadRequestError && error.message === "no such call: last_reply") return "";
-      throw error;
-    }
-  }
-
-  async tool(session: string, callId: unknown, name: unknown, context: unknown, state: unknown) {
-    if (!this.running.has(session)) return;
-    const tool = { id: callId, name, context, state } as LiveTool;
-    const progress = this.progress.get(session);
-    if (progress) progress.tools.set(callId ? String(callId) : `#${progress.tools.size}`, tool);
-    await this.event(session, "tool", tool);
-  }
-
-  async messageSteered(chat: string, messageId: unknown, rowId: unknown = null) {
-    const session = (await this.streamingSession(chat)) || (await this.sessionOf(chat));
-    if (session === null) return;
-    const mid = messageId ? String(messageId) : "";
-    if (this.queued.has(session) && mid) {
-      const remaining = this.queued.get(session)!.filter((entry) => entry.id !== mid);
-      if (remaining.length) this.queued.set(session, remaining);
-      else this.queued.delete(session);
-    }
-    const payload: Record<string, unknown> = { id: mid };
-    if (rowId !== null) payload.row_id = rowId;
-    await this.event(session, "message.steered", payload);
-  }
-
-  async syncTurns(turns: unknown) {
-    for (const turn of Array.isArray(turns) ? turns : []) {
-      if (!isRecord(turn)) continue;
-      const session = strOr(turn.session);
-      if (!session) continue;
-      if (turn.chat) {
-        const chatId = strOr(turn.chat);
-        this.turnSessions.set(chatId, [session, this.#monotonic() + TURN_SESSION_TTL]);
-        this.startedIn.set(chatId, session);
-      }
-      this.running.add(session);
-      let progress = this.progress.get(session);
-      if (!progress) this.progress.set(session, (progress = { messages: new Map(), tools: new Map() }));
-      const tools = progress.tools;
-      for (const entry of Array.isArray(turn.tools) ? turn.tools : []) {
-        if (!isRecord(entry)) continue;
-        const callId = strOr(entry.callId || entry.id);
-        tools.set(callId || `#${tools.size}`, {
-          id: callId,
-          name: strOr(entry.name, "tool"),
-          context: strOr(entry.context),
-          state: strOr(entry.state, "running"),
-        });
-      }
-      const queued = (Array.isArray(turn.queued) ? turn.queued : [])
-        .filter((q): q is Record<string, unknown> => isRecord(q) && Boolean(q.id))
-        .map((q) => ({ id: strOr(q.id), text: strOr(q.text), timestamp: Number(q.timestamp ?? this.#now()) }));
-      if (queued.length) this.queued.set(session, queued);
-      else this.queued.delete(session);
-      let restoredRequest = false;
-      for (const req of Array.isArray(turn.requests) ? turn.requests : []) {
-        if (!isRecord(req)) continue;
-        const id = strOr(req.id);
-        if (!id || this.requests.has(id)) continue;
-        const entry = { ...req, session } as HubRequest;
-        this.requests.set(id, entry);
-        restoredRequest = true;
-        await this.publish(session, { kind: "request", request: requestView(entry) });
-      }
-      if (restoredRequest) await this.setStatus(session, NEEDS_YOU);
-      else if (![...this.requests.values()].some((r) => r.session === session)) await this.setStatus(session, WORKING);
-      await this.event(session, "turn.synced", { running: true, live: progressView(progress), queued: [...(this.queued.get(session) ?? [])] });
-    }
-  }
-
-  async reconcileTurns(turns: unknown, beforeEpoch = this.#turnEpoch) {
-    const items = Array.isArray(turns) ? turns.filter(isRecord) : [];
-    const active = new Set<string>();
-    const activeRequests = new Set<string>();
-    for (const turn of items) {
-      const session = strOr(turn.session);
-      if (!session) continue;
-      active.add(session);
-      for (const req of Array.isArray(turn.requests) ? turn.requests : []) {
-        if (isRecord(req) && req.id) activeRequests.add(strOr(req.id));
-      }
-    }
-    const stale = new Set<string>();
-    for (const session of this.running) if (!active.has(session)) stale.add(session);
-    for (const [session, status] of this.status) {
-      if ((status === WORKING || status === NEEDS_YOU) && !active.has(session)) stale.add(session);
-    }
-    for (const [id, req] of [...this.requests]) {
-      if (activeRequests.has(id)) continue;
-      if ((this.#turnTouched.get(req.session) ?? 0) > beforeEpoch) continue;
-      this.requests.delete(id);
-      await this.publish(req.session, { kind: "request.closed", id });
-      if (this.status.get(req.session) === NEEDS_YOU && active.has(req.session) && ![...this.requests.values()].some((r) => r.session === req.session)) {
-        await this.setStatus(req.session, WORKING);
-      }
-    }
-    for (const session of stale) {
-      if ((this.#turnTouched.get(session) ?? 0) > beforeEpoch) continue;
-      this.running.delete(session);
-      this.progress.delete(session);
-      this.queued.delete(session);
-      this.lastText.delete(session);
-      for (const [chat, [sid]] of [...this.turnSessions]) if (sid === session) this.turnSessions.delete(chat);
-      for (const [chat, sid] of [...this.startedIn]) if (sid === session) this.startedIn.delete(chat);
-      if (this.status.get(session) === WORKING || this.status.get(session) === NEEDS_YOU) {
-        this.status.delete(session);
-        await this.broadcast({ kind: "status", session, status: null, unread: false } as unknown as Frame);
-      }
-      await this.event(session, "message.complete", { status: "complete" });
-    }
-    await this.syncTurns(items);
-  }
-
-  async outgoing(chat: string, messageId: string, text: unknown) {
-    const session = await this.streamingSession(chat);
-    if (session === null) return;
-    this.lastText.set(session, text);
-    const shown = splitSignOff(text)[0];
-    const quiet = !this.running.has(session) && Boolean(await this.backend("is_archived", session));
-    const progress = this.progress.get(session);
-    if (this.running.has(session) && progress) {
-      const was = progress.messages.get(messageId);
-      const after = was && was.text === shown ? was.after : progress.tools.size;
-      progress.messages.set(messageId, { id: messageId, text: shown, after });
-    }
-    await this.event(session, "gateway.message", { id: messageId, text: shown });
-    if (this.running.has(session)) return;
-    if (!quiet) this.notify(session, String(this.titles.get(session) || "Nako"), preview(text) || "new message");
-    await new Promise((resolve) => setTimeout(resolve, this.#mirrorSettle * 1000));
-    await this.event(session, "message.complete", { status: "complete" });
-    await this.broadcast({ kind: "sessions.changed" });
-  }
-
-  async ask(chat: string, request: unknown) {
-    const cached = this.turnSessions.get(chat);
-    const session = await this.sessionOf(chat);
-    if (cached !== undefined) this.rotateTurn(chat, cached[0], session);
-    if (session === null || !isRecord(request)) return;
-    this.#touchTurn(session);
-    const entry = { ...request, session } as HubRequest;
-    this.requests.set(String(entry.id), entry);
-    await this.setStatus(session, NEEDS_YOU);
-    await this.publish(session, { kind: "request", request: requestView(entry) });
-    const method = entry.method;
-    let what = method === "approval" ? "needs your ok" : method === "clarify" ? "has a question" : "needs you";
-    if (method === "secret") what = `needs ${strOr(field(entry.params, "name"), "a secret")}`;
-    this.notify(session, String(this.titles.get(session) || "Nako"), what);
-  }
-
-  async settle(requestId: string) {
-    const request = this.requests.get(requestId);
-    if (request === undefined) return;
-    this.requests.delete(requestId);
-    const session = request.session;
-    await this.publish(session, { kind: "request.closed", id: requestId });
-    if (![...this.requests.values()].some((r) => r.session === session) && this.status.get(session) === NEEDS_YOU) {
-      await this.setStatus(session, WORKING);
-    }
-  }
-
-  async answer(requestId: unknown, result: unknown) {
-    const id = strOr(requestId);
-    const request = this.requests.get(id);
-    if (request === undefined) throw new BadRequestError("That request is no longer open");
-    const body = isRecord(result) ? result : {};
-    let answer: Record<string, unknown>;
-    if (request.method === "secret") {
-      if (body.declined) answer = { declined: true };
-      else if (typeof body.value === "string" && body.value) answer = { value: body.value };
-      else throw new BadRequestError("Type the secret first");
-    } else if (request.method === "approval") {
-      const choice = body.choice;
-      const choices = Array.isArray(request.params?.choices) ? request.params.choices : [];
-      if (!choices.includes(choice)) throw new BadRequestError("Pick one of the offered options");
-      answer = { choice };
-    } else {
-      const answers = body.answers;
-      if (!isRecord(answers)) throw new BadRequestError("Answer the questions first");
-      answer = { answers: Object.fromEntries(Object.entries(answers).map(([k, v]) => [k, v === null ? null : String(v)])) };
-    }
-    await this.backend("resolve", request, answer);
-    await this.settle(id);
-    return { ok: true as const };
-  }
-
-  // Secrets
+  // Secrets, providers, and MCP passthroughs
 
   async secrets() { return this.backend("secrets"); }
   async secret(name: unknown) { return this.backend("secret", strOr(name)); }
@@ -839,8 +483,6 @@ export class Hub {
     return removed;
   }
   async secretsChanged() { await this.broadcast({ kind: "secrets.changed" }); }
-
-  // Providers
 
   async providers() { return this.backend("providers"); }
   async setProviderKey(slug: unknown, value: unknown) {
@@ -885,8 +527,6 @@ export class Hub {
     this.invalidateModels();
     await this.broadcast({ kind: "providers.changed" });
   }
-
-  // MCP servers
 
   async mcpServers() { return this.backend("mcp_servers"); }
   async mcpCatalog() { return this.backend("mcp_catalog"); }

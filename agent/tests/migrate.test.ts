@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database as BunSqlite } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
+import { ConfigStore } from "../src/db/config.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { SessionStore } from "../src/db/sessions.ts";
 import { migrate } from "../src/migrate/migrator.ts";
@@ -152,7 +153,7 @@ for (const target of targets) {
         cleanups.push(async () => {
           const pg = await openDatabase(target.url()!);
           await pg.db.deleteFrom("sessions").where("id", "in", ids).execute();
-          await pg.db.deleteFrom("kv").where("key", "in", ids.map((id) => `migrate:messages:${id}`)).execute();
+          await pg.db.deleteFrom("kv").where("key", "in", [...ids.map((id) => `migrate:messages:${id}`), "config:default"]).execute();
           await pg.close();
         });
       }
@@ -170,7 +171,8 @@ for (const target of targets) {
       expect(readFileSync(join(to, "skills", "devops", "deploy", "references", "notes.md"), "utf8")).toBe("pitfalls\n");
       expect(JSON.parse(readFileSync(join(to, "cron", "jobs.json"), "utf8")).jobs[0].id).toBe("j1");
       expect(readFileSync(join(to, "claude-logins", "work", ".credentials.json"), "utf8")).toBe('{"token":"t"}\n');
-      for (const secret of [".env", "auth.json", "config.yaml", "mcp-tokens/github.json", "agent-secrets/vault.db", "agent-secrets/vault.key"]) {
+      expect(existsSync(join(to, "config.yaml"))).toBe(false);
+      for (const secret of [".env", "auth.json", "mcp-tokens/github.json", "agent-secrets/vault.db", "agent-secrets/vault.key"]) {
         expect([secret, mode(join(to, secret))]).toEqual([secret, "600"]);
       }
       expect(readdirSync(to)).not.toContain("logs");
@@ -190,6 +192,7 @@ for (const target of targets) {
         const appDb = await openDatabase(db);
         try {
           const store = new SessionStore(appDb);
+          const config = await new ConfigStore(store).get("default");
           const sessions = await appDb.db.selectFrom("sessions").selectAll().where("id", "in", ids).orderBy("id").execute();
           const messages = await appDb.db
             .selectFrom("messages")
@@ -199,13 +202,14 @@ for (const target of targets) {
             .execute();
           const usage = await appDb.db.selectFrom("session_model_usage").selectAll().where("session_id", "in", ids).execute();
           const hits = await store.searchMessages("recommend show");
-          return { sessions, messages, usage, hits: hits.filter((h) => ids.includes(h.sessionId)).length };
+          return { config, sessions, messages, usage, hits: hits.filter((h) => ids.includes(h.sessionId)).length };
         } finally {
           await appDb.close();
         }
       };
 
       const once = await readTarget();
+      expect(once.config).toEqual({ model: { default: "claude-opus-4-6" } });
       expect(once.sessions.map((s) => [s.id.slice(9), s.profile_name, s.title, Number(s.archived), s.provider])).toEqual([
         ["open", "default", "Open thread", 0, "anthropic"],
         ["personal", "personal", "Watchlist", 0, "anthropic"],

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAgentFacade } from "../src/agent/facade.ts";
-import { ensureProfileDirs } from "../src/config/index.ts";
+import { type AppConfig, ensureProfileDirs } from "../src/config/index.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { readThreadPage } from "../src/transports/thread-page.ts";
 import { NakoRuntime } from "../src/runtime.ts";
@@ -25,12 +25,11 @@ function reply(text: string, inputTokens = 10): Response {
   return new Response(events.map((e) => `event: ${e.event}\ndata: ${JSON.stringify(e.data)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
 }
 
-async function setup(config: string, fill = "", answers = ["NOTE: finish the importer, next step is the CSV parser", "picking up the CSV parser"], promptSizes: number[] = []) {
+async function setup(config: AppConfig = {}, fill = "", answers = ["NOTE: finish the importer, next step is the CSV parser", "picking up the CSV parser"], promptSizes: number[] = []) {
   const root = mkdtempSync(join(tmpdir(), "nako-handoff-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   ensureProfileDirs(root);
   writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
-  writeFileSync(join(root, "config.yaml"), `model:\n  provider: anthropic\n  default: claude-sonnet-5-5\n${config}`, "utf8");
   const wires: string[] = [];
   const fetch = async (_url: unknown, options?: { body?: string }) => {
     wires.push(options?.body ?? "");
@@ -38,6 +37,7 @@ async function setup(config: string, fill = "", answers = ["NOTE: finish the imp
   };
   const db = await openDatabase(":memory:");
   const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
+  await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" }, ...config });
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: fetch as never, agyCommand: null });
   cleanups.push(() => runtime.close());
   const first = await runtime.ensureChat("portal", "chat-1", { title: "importer" });
@@ -51,7 +51,7 @@ async function setup(config: string, fill = "", answers = ["NOTE: finish the imp
 const FULL = " x".repeat(850_000);
 
 test("a full chat hands off to a linked thread that starts from Nako's note and answers the new message", async () => {
-  const { runtime, first, wires } = await setup("", FULL);
+  const { runtime, first, wires } = await setup({}, FULL);
 
   const out = await runtime.handleInbound({ platform: "portal", chatId: "chat-1", text: "now do the CSV parser" });
 
@@ -82,16 +82,16 @@ test("a full chat hands off to a linked thread that starts from Nako's note and 
 });
 
 test("a chat below the line stays put; /handoff, with or without a goal, hands off right away; handoff: false keeps the chat", async () => {
-  const below = await setup("");
+  const below = await setup();
   await below.runtime.handleInbound({ platform: "portal", chatId: "chat-1", text: "now do the CSV parser" });
   expect((await below.runtime.findChat("portal", "chat-1"))?.id).toBe(below.first.id);
 
-  const goal = await setup("");
+  const goal = await setup();
   await goal.runtime.handleInbound({ platform: "portal", chatId: "chat-1", text: "/handoff move on to the parser" });
   expect((await goal.runtime.store.getSession(goal.first.id))?.end_reason).toBe("handoff");
   expect(goal.wires[0]).toContain("move on to the parser");
 
-  const bare = await setup("");
+  const bare = await setup();
   await bare.runtime.handleInbound({ platform: "portal", chatId: "chat-1", text: "/handoff" });
   expect((await bare.runtime.store.getSession(bare.first.id))?.end_reason).toBe("handoff");
   const next = await bare.runtime.findChat("portal", "chat-1");
@@ -99,13 +99,13 @@ test("a chat below the line stays put; /handoff, with or without a goal, hands o
   expect(seeded[0]).toContain("NOTE: finish the importer");
   expect(seeded).not.toContain("/handoff");
 
-  const off = await setup("compression:\n  handoff: false\n", FULL);
+  const off = await setup({ compression: { handoff: false } }, FULL);
   await off.runtime.handleInbound({ platform: "portal", chatId: "chat-1", text: "now do the CSV parser" });
   expect((await off.runtime.findChat("portal", "chat-1"))?.id).toBe(off.first.id);
 });
 
 test("switching models hands off on the next turn, with the note written by the model the chat left", async () => {
-  const { runtime, first, wires } = await setup("");
+  const { runtime, first, wires } = await setup();
   await runtime.facade.setSessionModel("default", first.id, { provider: "anthropic", model: "claude-haiku-4-5" });
 
   const out = await runtime.handleInbound({ platform: "portal", chatId: "chat-1", text: "keep going" });
@@ -123,7 +123,7 @@ test("switching models hands off on the next turn, with the note written by the 
 });
 
 test("switching away and back before the next message keeps the chat where it is", async () => {
-  const { runtime, first } = await setup("");
+  const { runtime, first } = await setup();
   await runtime.facade.setSessionModel("default", first.id, { provider: "anthropic", model: "claude-haiku-4-5" });
   await runtime.facade.setSessionModel("default", first.id, { provider: "anthropic", model: "claude-sonnet-5-5" });
   await runtime.handleInbound({ platform: "portal", chatId: "chat-1", text: "keep going" });
@@ -133,7 +133,7 @@ test("switching away and back before the next message keeps the chat where it is
 test("a turn the provider measured near the line hands off on the next message's first check, though the stored text is short", async () => {
   // The line is 400k (the cap, under 80% of this 1M window). The first turn came back measured at 390k:
   // under the line by itself, but with room for the reply the next request would pass it.
-  const { runtime, first, wires } = await setup("", "", ["sure", "NOTE: finish the importer, next step is the CSV parser", "picking up the CSV parser"], [390_000]);
+  const { runtime, first, wires } = await setup({}, "", ["sure", "NOTE: finish the importer, next step is the CSV parser", "picking up the CSV parser"], [390_000]);
   await runtime.handleInbound({ platform: "portal", chatId: "chat-1", text: "short question" });
   expect((await runtime.findChat("portal", "chat-1"))?.id).toBe(first.id);
 
@@ -145,7 +145,7 @@ test("a turn the provider measured near the line hands off on the next message's
 });
 
 test("a thread that was already handed off is not continued a second time", async () => {
-  const { runtime, first } = await setup("");
+  const { runtime, first } = await setup();
   const next = (await runtime.store.handOff(first.id))!;
 
   expect(await runtime.store.handOff(first.id)).toBeNull();
@@ -159,7 +159,7 @@ test("stale session ids keep resolving to the live thread across handoffs", asyn
   const { PortalLink } = await import("../src/transports/portal-link.ts");
   const { createGroupTools } = await import("../src/tools/groups.ts");
   const { readTaskOrigin, writeTaskOrigin } = await import("../src/agent/task-origin.ts");
-  const { runtime, first } = await setup("");
+  const { runtime, first } = await setup();
   await runtime.store.appendMessage({ sessionId: first.id, role: "user", content: "findable_pre_handoff_marker" });
   await writeTaskOrigin(runtime.store, first.id, { replyTo: "slack:C1:1.0", rules: "keep it short" });
 

@@ -381,7 +381,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   async #getContext(profile: string): Promise<ProfileContext> {
-    // Config edits (in DB or fallback config.yaml) reach the next turn without a restart.
+    // Config edits in the database reach the next turn without a restart.
     const config = await this.#runtime.config.get(profile);
     let ctx = this.#contexts.get(profile);
     if (ctx) {

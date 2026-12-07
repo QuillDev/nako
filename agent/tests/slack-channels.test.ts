@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 import type { ServerWebSocket } from "bun";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAgentFacade } from "../src/agent/facade.ts";
-import { liveProfileConfig, loadProfileConfig, slackSettings } from "../src/config/index.ts";
+import { type AppConfig, slackSettings } from "../src/config/index.ts";
 import { openDatabase } from "../src/db/database.ts";
 import type { FetchLike } from "../src/providers/http.ts";
 import { NakoRuntime } from "../src/runtime.ts";
@@ -19,24 +19,28 @@ type ModelCall = { instructions: string; said: string; history: string; model: s
 type SlackEvent = { user?: string; bot_id?: string; subtype?: string; channel: string; text: string; thread_ts?: string; parent_user_id?: string };
 
 /** The real transport and agent wired as nako-bun does, against a fake Slack and a fake model that says NO_REPLY to lunch talk. */
-async function slackWorld(extra: string, slackExtra = "") {
+async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Partial<NonNullable<AppConfig["slack"]>> = {}) {
   const root = mkdtempSync(join(tmpdir(), "nako-slack-channels-"));
   writeFileSync(join(root, ".env"), "OPENAI_API_KEY=sk-test\n");
   writeFileSync(join(root, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens: { access_token: "x.e30.y", refresh_token: "r" } } } }));
-  writeFileSync(join(root, "config.yaml"), [
-    "model: { provider: openai, default: gpt-5.4 }",
-    "slack:",
-    "  free_response_channels: CWORK",
-    "  channel_prompts: { CFREE: FREE-CHANNEL-RULES, CWORK: WORK-CHANNEL-RULES }",
-    slackExtra,
-    "platform_hints: { slack: { append: GLOBAL-SLACK-RULES } }",
-    "platforms:",
-    "  slack:",
-    "    extra:",
-    "      free_response_channels: CFREE",
-    "      reply_in_thread: false",
-    extra,
-  ].join("\n"));
+  const initialConfig: AppConfig = {
+    model: { provider: "openai", default: "gpt-5.4" },
+    slack: {
+      free_response_channels: "CWORK",
+      channel_prompts: { CFREE: "FREE-CHANNEL-RULES", CWORK: "WORK-CHANNEL-RULES" },
+      ...slackExtra,
+    },
+    platform_hints: { slack: { append: "GLOBAL-SLACK-RULES" } },
+    platforms: {
+      slack: {
+        extra: {
+          free_response_channels: "CFREE",
+          reply_in_thread: false,
+          ...extra,
+        },
+      },
+    },
+  };
   const calls: ModelCall[] = [];
   const judged: string[] = [];
   const judgePrompts: string[] = [];
@@ -63,6 +67,7 @@ async function slackWorld(extra: string, slackExtra = "") {
     ].join("\n\n") + "\n\n", { headers: { "content-type": "text/event-stream" } });
   };
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
+  await runtime.config.set("default", initialConfig);
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch, portalApiCall: async () => [
     { id: "work", name: "Daily work", instructions: "CHECK-RESULT", pick: { provider: "openai", model: "gpt-5.4", effort: "", speed: "" } },
     { id: "quick", name: "Quick judge", pick: { provider: "openai", model: "gpt-5.4-mini", effort: "low", speed: "" } },
@@ -88,9 +93,9 @@ async function slackWorld(extra: string, slackExtra = "") {
   });
   const slack = new SlackTransport(runtime, {
     botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}`,
-    live: () => slackSettings(liveProfileConfig(root)),
+    live: async () => slackSettings(await runtime.config.get("default")),
   });
-  await runtime.access.seed("default", { "slack-users": ["UQUILL"], "slack-admins": slackSettings(loadProfileConfig(root)).adminUsers, "discord-users": [], "discord-owners": [] });
+  await runtime.access.seed("default", { "slack-users": ["UQUILL"], "slack-admins": slackSettings(await runtime.config.get("default")).adminUsers, "discord-users": [], "discord-owners": [] });
   await slack.start(); await until(() => sockets.length === 1);
   let n = 0;
   return {
@@ -106,7 +111,7 @@ async function slackWorld(extra: string, slackExtra = "") {
 }
 
 test("in a free-response channel the judge picks which untagged messages get a turn and eyes; skipped ones stay in the chat's history", async () => {
-  const world = await slackWorld("");
+  const world = await slackWorld();
   try {
     world.send({ user: "UQUILL", channel: "CFREE", text: "is the deploy green?" });
     await until(() => world.posts.length === 1);
@@ -137,7 +142,7 @@ test("in a free-response channel the judge picks which untagged messages get a t
 });
 
 test("a tag skips the judge and gets eyes, and a judge that can't answer lets the message through", async () => {
-  const world = await slackWorld("");
+  const world = await slackWorld();
   try {
     world.send({ user: "UQUILL", channel: "CFREE", text: "<@UBOT> lunch plans?" });
     await until(() => world.posts.length === 1);
@@ -151,7 +156,7 @@ test("a tag skips the judge and gets eyes, and a judge that can't answer lets th
 });
 
 test("outside free-response channels an untagged message is ignored and a mention gets only that channel's instructions", async () => {
-  const world = await slackWorld("");
+  const world = await slackWorld();
   try {
     world.send({ user: "UQUILL", channel: "COTHER", text: "is the deploy green?" });
     world.send({ user: "UQUILL", channel: "CWORK", text: "is the deploy green?" });
@@ -167,8 +172,13 @@ test("outside free-response channels an untagged message is ignored and a mentio
 });
 
 test("other bots are heard unless allow_bots is off, and the bot's own messages never are", async () => {
-  for (const [setting, heard] of [["", true], ["      allow_bots: all", true], ["      allow_bots: none", false], ["      allow_bots: false", false]] as const) {
-    const world = await slackWorld(setting);
+  for (const [label, extra, heard] of [
+    ["default", {}, true],
+    ["allow_bots: all", { allow_bots: "all" }, true],
+    ["allow_bots: none", { allow_bots: "none" }, false],
+    ["allow_bots: false", { allow_bots: false }, false],
+  ] as const) {
+    const world = await slackWorld(extra);
     try {
       world.send({ user: "UBOT", bot_id: "BSELF", channel: "CFREE", text: "my own post" });
       world.send({ bot_id: "BSELF", subtype: "bot_message", channel: "CFREE", text: "my own webhook post" });
@@ -176,14 +186,14 @@ test("other bots are heard unless allow_bots is off, and the bot's own messages 
       world.send({ user: "UOTHERBOT", bot_id: "BOTHER2", channel: "CFREE", text: "<@UBOT> can you look?" });
       await Bun.sleep(300);
       // The untagged alert waits on the judge, so the tagged message can reach the agent first.
-      expect([setting, world.calls.map(c => c.said.split("\n").at(-1)).toSorted()]).toEqual([setting, heard ? ["alert: deploy failed", "can you look?"] : []]);
+      expect([label, world.calls.map(c => c.said.split("\n").at(-1)).toSorted()]).toEqual([label, heard ? ["alert: deploy failed", "can you look?"] : []]);
       if (heard) expect(world.calls.find(c => c.said.endsWith("can you look?"))!.said).toContain("from <@UOTHERBOT>");
     } finally { await world.stop(); }
   }
 });
 
 test("a channel with a pinned model runs its chats on that model, effort and speed unless the chat picks its own", async () => {
-  const world = await slackWorld("      allow_admin_from: UQUILL", "  channel_models: { CFREE: { provider: openai-codex, model: gpt-6.2-astra, effort: medium, speed: ultrafast } }");
+  const world = await slackWorld({ allow_admin_from: "UQUILL" }, { channel_models: { CFREE: { provider: "openai-codex", model: "gpt-6.2-astra", effort: "medium", speed: "ultrafast" } } });
   try {
     world.send({ user: "UQUILL", channel: "CFREE", text: "is the deploy green?" });
     await until(() => world.calls.length === 1);
@@ -203,14 +213,14 @@ test("a channel with a pinned model runs its chats on that model, effort and spe
 });
 
 test("the judge runs on the chat's own model unless a judge preset is picked", async () => {
-  const unset = await slackWorld("", "  channel_models: { CFREE: { provider: openai, model: gpt-6.2-astra } }");
+  const unset = await slackWorld({}, { channel_models: { CFREE: { provider: "openai", model: "gpt-6.2-astra" } } });
   try {
     unset.send({ user: "UQUILL", channel: "CFREE", text: "is the deploy green?" });
     await until(() => unset.posts.length === 1);
     expect(unset.judgeModels).toEqual(["gpt-6.2-astra"]);
   } finally { await unset.stop(); }
 
-  const set = await slackWorld("", "  channel_models: { CFREE: { provider: openai, model: gpt-6.2-astra } }");
+  const set = await slackWorld({}, { channel_models: { CFREE: { provider: "openai", model: "gpt-6.2-astra" } } });
   try {
     await set.runtime.facade.setSlackJudge!("default", { presetId: "quick" });
     expect(await set.runtime.facade.slackJudge!("default")).toEqual({ presetId: "quick" });
@@ -222,7 +232,7 @@ test("the judge runs on the chat's own model unless a judge preset is picked", a
 });
 
 test("a config edit reaches the running gateway: a newly free-response channel answers untagged, with its new rules", async () => {
-  const world = await slackWorld("");
+  const world = await slackWorld();
   try {
     world.send({ user: "UQUILL", channel: "CWORK", text: "<@UBOT> is the deploy green?" });
     world.send({ user: "UQUILL", channel: "CNEW", text: "is the deploy green?" });
@@ -230,17 +240,19 @@ test("a config edit reaches the running gateway: a newly free-response channel a
     await Bun.sleep(150);
     expect(world.posts).toEqual([{ channel: "CWORK", text: "heard 1" }]);
 
-    const path = join(world.root, "config.yaml");
-    writeFileSync(path, readFileSync(path, "utf8")
-      .replace("free_response_channels: CFREE", "free_response_channels: CFREE,CNEW")
-      .replace("CWORK: WORK-CHANNEL-RULES", "CWORK: WORK-CHANNEL-RULES, CNEW: NEW-CHANNEL-RULES"));
+    await world.runtime.config.update("default", (draft) => {
+      const slackPlatform = (draft.platforms?.slack as { extra?: Record<string, unknown> } | undefined) ?? {};
+      slackPlatform.extra = { ...slackPlatform.extra, free_response_channels: "CFREE,CNEW" };
+      draft.platforms = { ...draft.platforms, slack: slackPlatform };
+      draft.slack = { ...draft.slack, channel_prompts: { ...draft.slack?.channel_prompts, CNEW: "NEW-CHANNEL-RULES" } };
+    });
     world.send({ user: "UQUILL", channel: "CNEW", text: "is staging green?" });
     await until(() => world.posts.length === 2);
     expect(world.posts[1]).toEqual({ channel: "CNEW", text: "heard 2" });
     expect(world.calls[1]!.instructions).toContain("NEW-CHANNEL-RULES");
 
     // A broken edit keeps the last good settings.
-    writeFileSync(path, "slack: [unclosed");
+    await world.runtime.store.setKv("config:default", "{broken");
     world.send({ user: "UQUILL", channel: "CNEW", text: "and prod?" });
     await until(() => world.posts.length === 3);
   } finally { await world.stop(); }

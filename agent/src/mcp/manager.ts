@@ -1,6 +1,4 @@
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import YAML from "yaml";
 import { z } from "zod";
 import { loadProfileEnv, type McpServerConfig } from "../config/index.ts";
 import { defineTool, type ToolRegistry } from "../tools/registry.ts";
@@ -49,14 +47,13 @@ function toolAllowed(cfg: McpServerConfig, tool: string): boolean {
 }
 
 /**
- * Connects the MCP servers from config.yaml `mcp_servers`, registers their tools into the
+ * Connects the MCP servers from profile config `mcp_servers`, registers their tools into the
  * ToolRegistry (deferred by default, named mcp__<server>__<tool>), and serves the Portal's
  * status / list / test / enable / disable / tools actions.
  */
 export class McpManager {
   readonly #registry: ToolRegistry;
   readonly #profileHome: string;
-  readonly #configPath: string;
   readonly #onSaveEnabled: ((name: string, enabled: boolean) => Promise<void> | void) | undefined;
   readonly #env: Record<string, string | undefined> | undefined;
   readonly #fetch: FetchLike | undefined;
@@ -67,14 +64,12 @@ export class McpManager {
     registry: ToolRegistry;
     profileHome: string;
     servers?: Record<string, McpServerConfig>;
-    configPath?: string;
     onSaveEnabled?: (name: string, enabled: boolean) => Promise<void> | void;
     env?: Record<string, string | undefined>;
     fetch?: FetchLike;
   }) {
     this.#registry = options.registry;
     this.#profileHome = options.profileHome;
-    this.#configPath = options.configPath ?? join(options.profileHome, "config.yaml");
     this.#onSaveEnabled = options.onSaveEnabled;
     this.#env = options.env;
     this.#fetch = options.fetch;
@@ -269,15 +264,7 @@ export class McpManager {
   }
 
   async #persistEnabled(name: string, enabled: boolean): Promise<void> {
-    if (this.#onSaveEnabled) {
-      await this.#onSaveEnabled(name, enabled);
-      return;
-    }
-    const doc = existsSync(this.#configPath) ? YAML.parseDocument(readFileSync(this.#configPath, "utf8")) : new YAML.Document({});
-    doc.setIn(["mcp_servers", name, "enabled"], enabled);
-    const tmp = `${this.#configPath}.tmp.${process.pid}`;
-    writeFileSync(tmp, doc.toString(), "utf8");
-    renameSync(tmp, this.#configPath);
+    await this.#onSaveEnabled?.(name, enabled);
   }
 
   async shutdown(): Promise<void> {

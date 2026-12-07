@@ -302,7 +302,7 @@ export class NakoRuntime {
     this.store = new SessionStore(options.database);
     this.votes = new VoteStore(this.store);
     this.access = new AccessStore(this.store);
-    this.config = new ConfigStore(this.store, this.rootHome);
+    this.config = new ConfigStore(this.store);
     this.platformLog = new PlatformLog(this.store);
     this.gatewayView = new GatewayView(this.store);
     this.facade = options.facade ?? createStubFacade();

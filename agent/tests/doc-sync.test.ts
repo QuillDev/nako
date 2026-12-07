@@ -849,7 +849,6 @@ describe("native doc sync: health and service", () => {
     const store = DocStore.forProfile(home, {});
     store.ensureInitialized();
     store.saveConfig({ accounts: {} });
-    writeFileSync(join(home, "config.yaml"), "docs:\n  alert_target: slack:D123\n", "utf8");
 
     let failErp = true;
     const flakyErp: ErpContextBackend = {
@@ -898,6 +897,7 @@ describe("native doc sync: health and service", () => {
     const svc = new DocSyncService({
       profile: "default",
       profileHome: home,
+      config: () => ({ docs: { alert_target: "slack:D123" } }),
       env: {},
       onAlert: (message, target) => {
         delivered.push({ message, target });

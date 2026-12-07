@@ -10,7 +10,7 @@ import { createComputerUseTools } from "./computer_use.ts";
 import { createDesktopTools } from "./desktop.ts";
 import { DesktopManager } from "../desktops/manager.ts";
 import { desktopsConfig } from "../desktops/reaper.ts";
-import { getRootHome, liveProfileConfig } from "../config/index.ts";
+import { getRootHome } from "../config/index.ts";
 import { type CronJob, createCronTools } from "./cron.ts";
 import { createContextTools } from "./context.ts";
 import { CodeWorkerPool, createExecuteCodeTools } from "./execute_code.ts";
@@ -113,7 +113,7 @@ export function createBuiltinTools(deps: BuiltinToolDeps): BuiltinTools {
   const rootHome = deps.rootHome ?? getRootHome();
   const desktopConfig = async () => {
     try {
-      return deps.liveConfig ? await deps.liveConfig() : liveProfileConfig(deps.profileHome);
+      return deps.liveConfig ? await deps.liveConfig() : deps.config;
     } catch {
       return deps.config;
     }

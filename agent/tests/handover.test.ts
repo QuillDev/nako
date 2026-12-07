@@ -7,6 +7,9 @@ import { Hub } from "../../portal/server/hub/hub.ts";
 import { GatewayLink, type GatewaySocket, localTokenOk } from "../../portal/server/hub/link.ts";
 import type { ServerWebSocket } from "bun";
 import { Database } from "bun:sqlite";
+import { ConfigStore } from "../src/db/config.ts";
+import { openDatabase } from "../src/db/database.ts";
+import { SessionStore } from "../src/db/sessions.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -115,7 +118,7 @@ function alive(pid: number): boolean {
   catch { return false; }
 }
 
-function setup<P extends FakePortal | TestHub>(makePortal: () => P, routed = false) {
+async function setup<P extends FakePortal | TestHub>(makePortal: () => P, routed = false) {
   const root = mkdtempSync(join(tmpdir(), "nako-handover-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const home = join(root, "home");
@@ -126,7 +129,11 @@ function setup<P extends FakePortal | TestHub>(makePortal: () => P, routed = fal
   const portal = makePortal();
   cleanups.push(() => { model.stop(true); portal.server.stop(true); });
   writeFileSync(join(home, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
-  writeFileSync(join(home, "config.yaml"), `model:\n  provider: anthropic\n  default: claude-sonnet-5-5\n  base_url: ${model.url.origin}\n`);
+  const initDb = await openDatabase(join(home, "state.db"));
+  await new ConfigStore(new SessionStore(initDb)).set("default", {
+    model: { provider: "anthropic", default: "claude-sonnet-5-5", base_url: model.url.origin },
+  });
+  await initDb.close();
   writeFileSync(join(portalDir, "local-url"), `http://127.0.0.1:${portal.server.port}\n`);
   writeFileSync(join(portalDir, "local-token"), "token\n");
   const source = resolvePath(import.meta.dir, "..");
@@ -168,11 +175,11 @@ function setup<P extends FakePortal | TestHub>(makePortal: () => P, routed = fal
     const pid = newest();
     if (alive(pid)) process.kill(pid, "SIGKILL");
   });
-  return { root, home, portal, release, serve, handoff, newest, listener: listener.promise };
+  return { root, home, portal, release, serve, handoff, newest, listener: listener.promise, modelOrigin: model.url.origin };
 }
 
 test("a handover keeps a running turn on the old release, relays its steering there, and new chats run on the new one", async () => {
-  const { root, home, portal, release, serve, handoff, newest } = setup(() => new FakePortal());
+  const { root, home, portal, release, serve, handoff, newest } = await setup(() => new FakePortal());
   const first = serve(release("1.0"));
   await until(() => portal.hub.some((c) => c.call === "release_queued"));
   await portal.call("inbound", "chat-long", "gate long", [], "m1");
@@ -206,7 +213,7 @@ test("a handover keeps a running turn on the old release, relays its steering th
 }, 60_000);
 
 test("a background job an older release started reports its exit to the newest release", async () => {
-  const { root, home, portal, release, serve, handoff } = setup(() => new FakePortal());
+  const { root, home, portal, release, serve, handoff } = await setup(() => new FakePortal());
   const first = serve(release("1.0"));
   await until(() => portal.hub.some((c) => c.call === "release_queued"));
   await portal.call("inbound", "chat-job", "bg job", [], "m1");
@@ -227,7 +234,7 @@ test("a background job an older release started reports its exit to the newest r
 }, 60_000);
 
 test("a release that fails after taking over gives ingress back to the one still serving", async () => {
-  const { portal, release, serve, handoff, newest } = setup(() => new FakePortal());
+  const { portal, release, serve, handoff, newest } = await setup(() => new FakePortal());
   const first = serve(release("1.0"));
   await until(() => portal.hub.some((c) => c.call === "release_queued"));
   const broken = release("bad");
@@ -260,7 +267,7 @@ class TestHub {
 }
 
 test("the portal keeps streaming and accepting messages through failed and successive cutovers", async () => {
-  const { root, portal, serve, release, handoff, newest, listener } = setup(() => new TestHub(), true);
+  const { root, portal, serve, release, handoff, newest, listener } = await setup(() => new TestHub(), true);
   const { hub, link } = portal;
   hub.signOffOn = false;
   serve(release("1.0"));
@@ -336,7 +343,7 @@ test("the portal keeps streaming and accepting messages through failed and succe
 }, 30_000);
 
 test("retiring and serving turns both stay working after the portal restarts", async () => {
-  const { root, portal, serve, release, handoff } = setup(() => new TestHub(), true);
+  const { root, portal, serve, release, handoff } = await setup(() => new TestHub(), true);
   portal.hub.signOffOn = false;
   serve(release("1.0"));
   await until(() => portal.link.builds.get("bun")?.version === "1.0" && existsSync(join(root, "home", "gateway-control.json")));
@@ -391,7 +398,8 @@ test("retiring and serving turns both stay working after the portal restarts", a
 // The sandbox mounts an unmodified v0.3.12 checkout at /legacy; no download or host unit.
 test.skipIf(!process.env.NAKO_LEGACY_FIXTURE)("the 0.3.12 updater starts the router, rolls back a refusal and preserves a running chat", async () => {
   const fixture = process.env.NAKO_LEGACY_FIXTURE!;
-  const { root, home, portal, release, newest } = setup(() => new TestHub());
+  const { root, home, portal, release, newest, modelOrigin } = await setup(() => new TestHub());
+  writeFileSync(join(home, "config.yaml"), `model:\n  provider: anthropic\n  default: claude-sonnet-5-5\n  base_url: ${modelOrigin}\n`);
   const data = join(root, ".local/share/nako"), bin = join(root, "bin");
   mkdirSync(data, { recursive: true }); mkdirSync(bin);
   symlinkSync(join(root, "releases"), join(data, "releases"));

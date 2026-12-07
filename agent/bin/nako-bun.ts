@@ -62,7 +62,7 @@ const HELP = `nako-bun: the Nako Bun runtime
   slack edit <channel> <ts> [--blocks <json file>] < message | delete <channel> <ts> | download <file id or url> [--dir <dir>]   [--profile <name>]
   desktop setup [--install] [--no-test] | list | open <name> | stop <name> | purge <name> | pin <name> | unpin <name>   [--profile <name>]   virtual desktops with a real Chrome
   access [list] | add <list> <id>... | remove <list> <id>...   [--profile <name>]   who may talk to Nako: ${Object.keys(ACCESS_LISTS).join(", ")}
-  config show | get <path> | set <path> [<value>] [--string] | unset <path> | migrate [--all] [--force]   [--profile <name>]   read, edit, or migrate profile settings in the database
+  config show | get <path> | set <path> [<value>] [--string] | unset <path>   [--profile <name>]   read or edit profile settings in the database
   slack backfill [--channel <id>]... [--dry-run] [--pace <seconds>] [--profile <name>]   rebuild the gateway log from Slack history for chats the bot posted in; safe to rerun; one call every 3s unless --pace says otherwise
   profile list | create <name>
   status
@@ -76,7 +76,7 @@ function fail(message: string): never {
   throw new UsageError(message);
 }
 
-/** The runtime database: NAKO_DATABASE_URL, else the default profile's `database.url`, else `<home>/state.db`. */
+/** The runtime database: NAKO_DATABASE_URL, else `<home>/state.db`. */
 function databaseTarget(root: string): string {
   return resolveDatabaseTarget(root);
 }
@@ -791,15 +791,13 @@ function parseConfigValue(raw: string, forceString: boolean): unknown {
   }
 }
 
-/** Reads, edits, or migrates profile settings stored in the runtime database. */
+/** Reads or edits profile settings stored in the runtime database. */
 async function configCommand(argv: string[]): Promise<void> {
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,
     options: {
       profile: { type: "string" },
-      all: { type: "boolean" },
-      force: { type: "boolean" },
       string: { type: "boolean" },
     },
   });
@@ -836,16 +834,7 @@ async function configCommand(argv: string[]): Promise<void> {
       console.log(JSON.stringify({ ok: true, profile, path, removed }));
       return;
     }
-    if (sub === "migrate") {
-      const targets = values.all ? runtime.profiles() : [profile];
-      const results = [];
-      for (const target of targets) {
-        results.push(await runtime.config.migrateFromYaml(target, { force: Boolean(values.force) }));
-      }
-      console.log(JSON.stringify({ ok: true, results }, null, 2));
-      return;
-    }
-    fail(`Unknown config command "${sub}". Use show, get, set, unset, or migrate.`);
+    fail(`Unknown config command "${sub}". Use show, get, set, or unset.`);
   });
 }
 

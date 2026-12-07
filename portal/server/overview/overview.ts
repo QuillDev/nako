@@ -1,8 +1,8 @@
 /** Live thread status, summaries, PR links, and preview artifacts for grouped chats. */
 import type { Database } from "bun:sqlite";
 import { isRecord, squash, trimLines } from "../errors.ts";
-import { withoutSignOffForOverview } from "../transcript/signoff.ts";
-import { CRON_DELIVERY, FROM_THREAD } from "../transcript/transcript.ts";
+import { withoutSignOffForOverview } from "../../../shared/signoff.ts";
+import { CRON_DELIVERY, FROM_THREAD } from "../../../shared/transcript.ts";
 import { FileError, SqliteError, connectRo, isDir, isFile, joinPath, parentPath, readText, rows } from "./db.ts";
 
 const WORKING = "working", NEEDS_YOU = "needs you", INBOX = "inbox";

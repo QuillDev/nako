@@ -4,6 +4,7 @@
  */
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename } from "node:path";
+import { unquoteMediaPath } from "../../../shared/media.ts";
 import { z } from "zod";
 import type { PlatformEvent } from "../db/platform-log.ts";
 import { voteOf } from "../db/votes.ts";
@@ -33,7 +34,7 @@ export function extractMediaLines(text: string): { text: string; media: string[]
   for (const line of text.split("\n")) {
     const match = MEDIA_LINE_RE.exec(line);
     if (match) {
-      const raw = match[1]!.replace(/^["'`]|["'`]$/g, "").trim();
+      const raw = unquoteMediaPath(match[1]!);
       if (raw && existsSync(raw) && statSync(raw).isFile()) {
         media.push(raw);
         continue;

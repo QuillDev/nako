@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { BunWebSocket, portalTarget } from "../transports/portal-link.ts";
-import { LinkConnectionError, Peer } from "../transports/portal-peer.ts";
+import { LinkConnectionError, Peer } from "../../../shared/portal-peer.ts";
 import { readBuildInfo } from "../build-info.ts";
 import { callEndpoint, lockSupervisor, readEndpoint } from "./control.ts";
 

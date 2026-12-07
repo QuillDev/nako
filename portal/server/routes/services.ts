@@ -1,5 +1,5 @@
 /** Routes for local machine services: chat search, environments command, and release updates. */
-import { LinkConnectionError } from "../../../agent/src/transports/portal-peer.ts";
+import { LinkConnectionError } from "../../../shared/portal-peer.ts";
 import type { AgentCall } from "../agent-link.ts";
 import { BadRequestError } from "../errors.ts";
 import { EnvironmentNotFoundError, EnvironmentsError, type Environments } from "../machine/environments.ts";

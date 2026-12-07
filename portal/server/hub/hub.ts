@@ -2,7 +2,7 @@
  * Browser socket hub, live turn/request state, and backend call orchestration.
  */
 import { BadRequestError, isRecord } from "../errors.ts";
-import { FROM_THREAD_PREVIEW, SESSION_ID, fromThreadLine, preview, processLabel, progressView, requestView, splitSignOff } from "../transcript/transcript.ts";
+import { FROM_THREAD_PREVIEW, SESSION_ID, fromThreadLine, preview, processLabel, progressView, requestView, splitSignOff } from "../../../shared/transcript.ts";
 import type { AgentCall, Alert, ChatStatus, Frame, HubClient, HubRequest, Json, LiveMessage, LiveTool, McpWrite, QueuedMessage, StatusFrame, StickerFrame, Upload } from "./api.ts";
 
 export const WORKING = "working";

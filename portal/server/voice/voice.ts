@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { join } from "node:path";
 import { BadRequestError, decodeBase64, isRecord, squash } from "../errors.ts";
 import type { Store } from "../store/store.ts";
-import { withoutSignOffForSpeech } from "../transcript/signoff.ts";
+import { withoutSignOffForSpeech } from "../../../shared/signoff.ts";
 
 export const PIECE_CHARS = 4500;
 export const MAX_CHARS = 20000;

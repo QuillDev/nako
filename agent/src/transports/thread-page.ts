@@ -2,7 +2,7 @@ import type { SessionStore, TranscriptRow } from "../db/sessions.ts";
 import type { SessionRow } from "../db/schemas.ts";
 import { storedToolCalls } from "../db/tool-calls.ts";
 import { HANDOFF_KIND } from "../agent/loop.ts";
-import { PAGE_MESSAGES, PUBLISHED_KINDS, RESTATED, asNotification, forApp, fromThread, isSilenceMarker, markPosts, openedMessages, page, withoutSteerOrigin } from "../../../portal/server/transcript/transcript.ts";
+import { PAGE_MESSAGES, PUBLISHED_KINDS, RESTATED, asNotification, forApp, fromThread, isSilenceMarker, markPosts, openedMessages, page, withoutSteerOrigin } from "../../../shared/transcript.ts";
 
 const RESULT_CHARS = 2000;
 const CONTEXT_CHARS = 80;

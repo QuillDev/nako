@@ -142,6 +142,7 @@ async function setup<P extends FakePortal | TestHub>(makePortal: () => P, routed
     mkdirSync(agent, { recursive: true });
     for (const dir of ["src", "bin"]) cpSync(join(source, dir), join(agent, dir), { recursive: true });
     symlinkSync(resolvePath(source, "../portal"), join(agent, "..", "portal"), "dir");
+    symlinkSync(resolvePath(source, "../shared"), join(agent, "..", "shared"), "dir");
     cpSync(join(source, "package.json"), join(agent, "package.json"));
     symlinkSync(join(source, "node_modules"), join(agent, "node_modules"), "dir");
     writeFileSync(join(root, "releases", version, "VERSION"), version);

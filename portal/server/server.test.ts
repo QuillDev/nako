@@ -8,8 +8,8 @@ import { portal, portalOrigin } from "./reply.ts";
 import { messageRoutes } from "./routes/messages.ts";
 import { secretsRoutes } from "./routes/secrets.ts";
 import { Store } from "./store/store.ts";
-import { mediaPaths } from "./transcript/media.ts";
-import { openedMessages, preview, splitSignOff } from "./transcript/transcript.ts";
+import { mediaPaths } from "../../shared/media.ts";
+import { openedMessages, preview, splitSignOff } from "../../shared/transcript.ts";
 
 test("transcript projections strip signoff, quiet replies, and fenced code media examples", () => {
   expect(splitSignOff("All done.\n\n<signoff>shipped it</signoff>")).toEqual(["All done.", "shipped it"]);

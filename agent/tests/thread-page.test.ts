@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { openDatabase } from "../src/db/database.ts";
 import { SessionStore } from "../src/db/sessions.ts";
 import { lastThreadReply, projectThread, readThreadPage, readThreadStatus } from "../src/transports/thread-page.ts";
-import { forApp, openedMessages } from "../../portal/server/transcript/transcript.ts";
+import { forApp, openedMessages } from "../../shared/transcript.ts";
 
 test("bounded raw pages reconstruct a Notifications transcript across sparse ids and a tool-heavy turn", async () => {
   const db = await openDatabase(":memory:");

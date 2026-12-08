@@ -59,9 +59,10 @@ function sessionRoutes({ store, stateDb, hub, groups, chatRefs, location }: Loca
       const portalState = await stateDb.portalState();
       const { body, text } = await brief(request);
       const live = connected(hub);
+      const { profile, pick } = await portalState.spawnPick(body, activeProfile());
       return json(await live.create(
         text, [], (body.title as string | null) || null, (body.cwd as string | null) || null,
-        Boolean(body.yolo), Boolean(body.archived), body.from || null, await portalState.spawnPick(body, activeProfile()),
+        Boolean(body.yolo), Boolean(body.archived), body.from || null, pick, profile,
       ));
     },
     "GET /sessions/{session}": async (request, params) => {

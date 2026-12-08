@@ -43,9 +43,12 @@ function forceStop(runtime: NakoRuntime): void {
   runtime.forceDrain();
 }
 
+/** A deliverer that also knows which profile is sending; the portal opens `inbox` and `new` in it. */
+type ProfileDeliverer = (...args: [...Parameters<Deliverer>, profile?: string]) => Promise<void>;
+
 /** Sends a message to a platform's chat, as the send_message tool asks. */
-function messageSender(deliverers: Record<string, Deliverer>, portalLink: () => PortalLink | null, slackLink: () => SlackTransport | null) {
-  return async (args: { target: string; message: string; blocks?: Array<Record<string, unknown>>; platform?: string; chatId?: string }) => {
+function messageSender(deliverers: Record<string, ProfileDeliverer>, portalLink: () => PortalLink | null, slackLink: () => SlackTransport | null) {
+  return async (args: { target: string; message: string; blocks?: Array<Record<string, unknown>>; platform?: string; chatId?: string; profile?: string }) => {
     const raw = args.target.trim();
     const resolved = raw === "origin" && args.platform ? `${args.platform}${args.chatId ? `:${args.chatId}` : ""}` : raw;
     const colon = resolved.indexOf(":");
@@ -54,7 +57,7 @@ function messageSender(deliverers: Record<string, Deliverer>, portalLink: () => 
     const portal = portalLink();
     if (platform === "portal") {
       if (!portal) throw new Error("Portal isn't connected");
-      const chat = await portal.post(rest ?? "inbox", args.message);
+      const chat = await portal.post(rest ?? "inbox", args.message, args.profile);
       return { ok: true, platform: "portal", chat_id: chat };
     }
     const deliver = deliverers[platform];
@@ -105,7 +108,7 @@ type TransportOptions = {
   env: Record<string, string | undefined>;
   profile: string;
   portalDir: string;
-  deliverers: Record<string, Deliverer>;
+  deliverers: Record<string, ProfileDeliverer>;
   gatewayState: () => GatewayState;
   activeTurns: () => Promise<ActiveTurnSnapshot[]>;
   handoff: () => Promise<GatewayState>;
@@ -119,8 +122,8 @@ function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
     const link = new PortalLink(runtime, { portalDir, localUrl: env.NAKO_ROUTER_URL, token: env.NAKO_ROUTER_KEY, gatewayState: options.gatewayState, activeTurns: options.activeTurns, handoff: options.handoff });
     if (link.target()) {
       portal = link;
-      deliverers.portal = async (to, text) => {
-        await link.post(to.chatId ?? "inbox", text);
+      deliverers.portal = async (to, text, _job, sender) => {
+        await link.post(to.chatId ?? "inbox", text, sender);
       };
     } else {
       console.log("portal: the portal dir has no local-url or local-token; not connecting");
@@ -208,7 +211,7 @@ function makeDocSyncServices(
         config: () => runtime.config.get(prof),
         onAlert: async (message, target) => {
           try {
-            await sendMessage({ target, message });
+            await sendMessage({ target, message, profile: prof });
           } catch {
             console.warn(`docs: ${message}`);
           }
@@ -246,7 +249,7 @@ async function serve(argv: string[], agentDir: string) {
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(databaseTarget(root)), profile });
   const profileHome = runtime.profileHome(profile);
   const env: Record<string, string | undefined> = { ...loadProfileEnv(profileHome), ...process.env };
-  const deliverers: Record<string, Deliverer> = {};
+  const deliverers: Record<string, ProfileDeliverer> = {};
   await seedAccess(runtime, profile, env);
   const schedulers = new Map<string, CronScheduler>();
   const directory = agentDir;
@@ -261,7 +264,8 @@ async function serve(argv: string[], agentDir: string) {
     const skills = new SkillsStore(home);
     return new CronScheduler({
       profileHome: home,
-      deliverers,
+      // A job's output goes out as its own profile, whichever one Portal shows.
+      deliverers: Object.fromEntries(Object.entries(deliverers).map(([name, deliver]): [string, Deliverer] => [name, (to, text, job) => deliver(to, text, job, prof)])),
       loadSkill: (name) => skills.view(name)?.content ?? null,
       onAttachToSession: async (target, text) => {
         // Portal already saved the message when it delivered it.

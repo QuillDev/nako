@@ -136,7 +136,7 @@ export interface Hub {
   archived(): Promise<{ id: string; title: Json; started_at: Json }[]>;
   threadStatus(session: string, last: number, tools: number): Promise<Opened>;
   openPage(session: string, before: number | null, since: number | null): Promise<Opened & { start: number; cursor: number; next?: number }>;
-  create(text: unknown, files?: Upload[], title?: string | null, cwd?: string | null, yolo?: boolean, archived?: boolean, sender?: unknown, model?: unknown): Promise<{ session: string } & JsonObject>;
+  create(text: unknown, files?: Upload[], title?: string | null, cwd?: string | null, yolo?: boolean, archived?: boolean, sender?: unknown, model?: unknown, profile?: string | null): Promise<{ session: string } & JsonObject>;
   adopt(session: string): Promise<{ session: unknown }>;
   send(session: string, text: unknown, files?: Upload[], sender?: unknown, clientId?: string | null): Promise<Sent>;
   interrupt(session: string): Promise<{ ok: true }>;

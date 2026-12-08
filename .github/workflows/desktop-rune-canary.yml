@@ -9,6 +9,7 @@ on:
       - "portal/desktop-rune/**"
       - "scripts/release/publish-desktop-rune.sh"
       - "scripts/release/package-desktop-rune-android.sh"
+      - "scripts/release/package-desktop-rune-macos.sh"
       - ".github/workflows/desktop-rune-canary.yml"
   workflow_dispatch:
     inputs:
@@ -182,12 +183,12 @@ jobs:
         env:
           NAKO_DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
         run: cargo build --release --locked --bin nako-desktop-rune
-      - name: Ad-hoc sign and package zip
-        working-directory: portal/desktop-rune/target/release
-        run: |
-          codesign --force --sign - nako-desktop-rune
-          mkdir -p dist
-          zip -j "dist/nako-desktop-rune-${{ needs.prepare.outputs.version }}-macos-arm64.zip" nako-desktop-rune
+      - name: Package and ad-hoc sign macOS app bundle
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BIN_PATH: portal/desktop-rune/target/release/nako-desktop-rune
+          OUT_ZIP: portal/desktop-rune/target/release/dist/nako-desktop-rune-${{ needs.prepare.outputs.version }}-macos-arm64.zip
+        run: bash scripts/release/package-desktop-rune-macos.sh
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-rune-macos-arm64

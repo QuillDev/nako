@@ -1476,3 +1476,105 @@ fn group_dock_and_readonly_composer_stay_stable_while_switching_chats() {
         "stale read-only banner from previous chat must not linger when opening another chat"
     );
 }
+
+#[test]
+fn live_tools_render_collapsed_by_default_and_preserve_toggle_across_updates() {
+    use crate::model::{Live, LiveTool, OpenSession};
+
+    let mut state = test_state();
+    state.screen = crate::state::Screen::Main;
+    state.connected = true;
+    state.linked = true;
+    state.sessions_loaded = true;
+    state.route = ActiveRoute::Chat("ses-live".into());
+    state.current = Some(OpenSession {
+        session: "ses-live".into(),
+        title: "Live".into(),
+        running: true,
+        ..Default::default()
+    });
+    state.live = Live {
+        tools: vec![
+            LiveTool {
+                id: "lt-1".into(),
+                name: "skill_view".into(),
+                context: "writing-software".into(),
+                state: "done".into(),
+            },
+            LiveTool {
+                id: "lt-2".into(),
+                name: "agy_execute".into(),
+                context: "git status".into(),
+                state: "running".into(),
+            },
+        ],
+        messages: Vec::new(),
+    };
+
+    let mut rt = new_runtime(state);
+
+    // Live tool calls must be collapsed behind a single disclosure by default,
+    // matching portal/web (<Steps defaultOpen={false}>).
+    assert!(
+        rt.find("live-tools-ses-live-0").is_some(),
+        "expected collapsed live tools disclosure"
+    );
+    assert!(
+        rt.find("lt-1").is_none() && rt.find("live-tool-lt-1").is_none(),
+        "individual live tool rows must stay hidden while collapsed"
+    );
+
+    // Clicking the disclosure expands it to show the tool rows.
+    rt.click("live-tools-ses-live-0");
+    assert!(rt.find("lt-1").is_some(), "expected first live tool after expand");
+    assert!(rt.find("lt-2").is_some(), "expected second live tool after expand");
+
+    // Appending another live tool keeps the disclosure open with its stable key.
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::LiveToolUpdate {
+                session: "ses-live".into(),
+                tool: LiveTool {
+                    id: "lt-3".into(),
+                    name: "search_context".into(),
+                    context: "desktop-rune".into(),
+                    state: "done".into(),
+                },
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find("lt-3").is_some(),
+        "expected newly streamed live tool to remain visible while disclosure is open"
+    );
+
+    // Starting a new turn in the same session resets live tool expansion to collapsed.
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::TurnStarted {
+                session: "ses-live".into(),
+            },
+            tx,
+        );
+        s.apply_event(
+            BackendEvent::LiveToolUpdate {
+                session: "ses-live".into(),
+                tool: LiveTool {
+                    id: "lt-4".into(),
+                    name: "read_file".into(),
+                    context: "chat.rs".into(),
+                    state: "running".into(),
+                },
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("live-tools-ses-live-0").is_some());
+    assert!(
+        rt.find("lt-4").is_none(),
+        "new turn live tools must start collapsed again"
+    );
+}

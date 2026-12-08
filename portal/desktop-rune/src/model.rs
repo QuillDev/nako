@@ -1506,7 +1506,10 @@ pub fn first_anchor_block_key(messages: &[HistoryMessage], notes: &[CommandNote]
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LiveTailItem {
-    Tools(Vec<ToolStep>),
+    Tools {
+        start_idx: usize,
+        steps: Vec<ToolStep>,
+    },
     Message {
         id: String,
         text: String,
@@ -1518,6 +1521,7 @@ pub enum LiveTailItem {
 pub struct LiveTail {
     pub items: Vec<LiveTailItem>,
     pub show_working: bool,
+    pub handoff_running: bool,
 }
 
 impl LiveTail {
@@ -1595,7 +1599,10 @@ pub fn build_live_tail(messages: &[HistoryMessage], live: &Live, running: bool) 
         let up_to = shown_tools.max(msg.after.unwrap_or(0).min(tools.len()));
         let steps = steps_between(shown_tools, up_to);
         if !steps.is_empty() {
-            items.push(LiveTailItem::Tools(steps));
+            items.push(LiveTailItem::Tools {
+                start_idx: shown_tools,
+                steps,
+            });
         }
         shown_tools = up_to;
         items.push(LiveTailItem::Message {
@@ -1607,13 +1614,20 @@ pub fn build_live_tail(messages: &[HistoryMessage], live: &Live, running: bool) 
 
     let rest = steps_between(shown_tools, tools.len());
     if !rest.is_empty() {
-        items.push(LiveTailItem::Tools(rest));
+        items.push(LiveTailItem::Tools {
+            start_idx: shown_tools,
+            steps: rest,
+        });
     }
 
     let show_working = running && (pending.is_empty() || shown_tools < tools.len());
+    let handoff_running = tools
+        .iter()
+        .any(|t| t.id == "handoff" && t.state == "running");
     LiveTail {
         items,
         show_working,
+        handoff_running,
     }
 }
 
@@ -1951,7 +1965,8 @@ mod tests {
         let tail = build_live_tail(&msgs, &live, true);
         assert_eq!(tail.items.len(), 2);
         match &tail.items[0] {
-            LiveTailItem::Tools(steps) => {
+            LiveTailItem::Tools { start_idx, steps } => {
+                assert_eq!(*start_idx, 0);
                 assert_eq!(steps.len(), 1);
                 assert_eq!(steps[0].key, "tc-new");
                 assert_eq!(steps[0].context, "logging.ts");

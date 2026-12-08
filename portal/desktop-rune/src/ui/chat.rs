@@ -165,7 +165,7 @@ pub(super) fn render_mini_transcript(
     if let Some(live) = live {
         let live_tail = build_live_tail(messages, live, running);
         if !live_tail.is_empty() {
-            stream = stream.child(render_live_turn(&live_tail, k));
+            stream = stream.child(render_live_turn(s, session_id, &live_tail, k));
         }
     }
     let viewport = col()
@@ -501,7 +501,7 @@ fn transcript_view(s: &AppState, cur: &crate::model::OpenSession, k: &Kit, phone
 
     let live_tail = build_live_tail(&cur.messages, &s.live, cur.running);
     if !live_tail.is_empty() {
-        stream = stream.child(render_live_turn(&live_tail, k));
+        stream = stream.child(render_live_turn(s, &cur.session, &live_tail, k));
     }
 
     if let Some(ref queued) = cur.queued {
@@ -971,31 +971,7 @@ fn render_tools_group(s: &AppState, key: String, steps: &[ToolStep], k: &Kit) ->
     let label_title = label.clone();
     let muted = k.c.text_muted;
 
-    let mut inner = col().w_full().gap(6.0).pt(4.0).pl(20.0);
-    for step in steps {
-        let (glyph, color) = match step.state.as_str() {
-            "running" => (&icons::LOADER, k.c.icon_accent),
-            "failed" => (&icons::CLOSE, k.c.danger.icon),
-            _ => (&icons::CHECK, k.c.icon_muted),
-        };
-        inner = inner.child(
-            row()
-                .key(step.key.clone())
-                .center_y()
-                .gap(8.0)
-                .child(icon(glyph, 13.0).color(color))
-                .child(text(&step.name).font(k.ty.small_medium).color(k.c.text_muted))
-                .child(
-                    text(&step.context)
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .grow(1.0)
-                        .truncate(),
-                ),
-        );
-    }
-
-    Collapsible::new(label, open)
+    let mut collapsible = Collapsible::new(label, open)
         .ghost()
         .control_size(ControlSize::Regular)
         .arrow_always()
@@ -1005,50 +981,54 @@ fn render_tools_group(s: &AppState, key: String, steps: &[ToolStep], k: &Kit) ->
             if !s.expanded_tools.remove(&tkey) {
                 s.expanded_tools.insert(tkey.clone());
             }
-        })
-        .child(inner)
-        .build(k)
-        .key(key)
+        });
+
+    if open {
+        let mut inner = col().w_full().gap(6.0).pt(4.0).pl(20.0);
+        for step in steps {
+            let leading = match step.state.as_str() {
+                "running" => Spinner::new().size(13.0).color(k.c.icon_accent).build(k),
+                "failed" => icon(&icons::CLOSE, 13.0).color(k.c.danger.icon),
+                _ => icon(&icons::CHECK, 13.0).color(k.c.icon_muted),
+            };
+            inner = inner.child(
+                row()
+                    .key(step.key.clone())
+                    .center_y()
+                    .gap(8.0)
+                    .child(leading)
+                    .child(
+                        text(&step.name)
+                            .font(k.ty.small_medium)
+                            .color(if step.state == "running" {
+                                k.c.text_base
+                            } else {
+                                k.c.text_muted
+                            }),
+                    )
+                    .child(
+                        text(&step.context)
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .grow(1.0)
+                            .truncate(),
+                    ),
+            );
+        }
+        collapsible = collapsible.child(inner);
+    }
+
+    collapsible.build(k).key(key)
 }
 
-fn render_live_turn(tail: &LiveTail, k: &Kit) -> El {
+fn render_live_turn(s: &AppState, session_id: &str, tail: &LiveTail, k: &Kit) -> El {
     let mut live_col = col().key("live-turn").w_full().gap(10.0);
 
     for item in &tail.items {
         match item {
-            LiveTailItem::Tools(steps) => {
-                let mut tools_col = col().w_full().gap(5.0);
-                for tool in steps {
-                    let leading = match tool.state.as_str() {
-                        "running" => Spinner::new().size(13.0).color(k.c.icon_accent).build(k),
-                        "failed" => icon(&icons::CLOSE, 13.0).color(k.c.danger.icon),
-                        _ => icon(&icons::CHECK, 13.0).color(k.c.icon_muted),
-                    };
-                    tools_col = tools_col.child(
-                        row()
-                            .key(format!("live-tool-{}", tool.key))
-                            .center_y()
-                            .gap(8.0)
-                            .child(leading)
-                            .child(
-                                text(&tool.name)
-                                    .font(k.ty.small_medium)
-                                    .color(if tool.state == "running" {
-                                        k.c.text_base
-                                    } else {
-                                        k.c.text_muted
-                                    }),
-                            )
-                            .child(
-                                text(&tool.context)
-                                    .font(k.ty.small)
-                                    .color(k.c.text_faint)
-                                    .grow(1.0)
-                                    .truncate(),
-                            ),
-                    );
-                }
-                live_col = live_col.child(tools_col);
+            LiveTailItem::Tools { start_idx, steps } => {
+                let key = format!("live-tools-{session_id}-{start_idx}");
+                live_col = live_col.child(render_tools_group(s, key, steps, k));
             }
             LiveTailItem::Message {
                 id,
@@ -1070,16 +1050,17 @@ fn render_live_turn(tail: &LiveTail, k: &Kit) -> El {
     }
 
     if tail.show_working {
+        let status = if tail.handoff_running {
+            "Starting a new thread..."
+        } else {
+            "Working..."
+        };
         live_col = live_col.child(
             row()
                 .center_y()
                 .gap(8.0)
                 .child(Spinner::new().size(14.0).build(k))
-                .child(
-                    text("Working...")
-                        .font(k.ty.text_small)
-                        .color(k.c.text_muted),
-                ),
+                .child(text(status).font(k.ty.text_small).color(k.c.text_muted)),
         );
     }
 

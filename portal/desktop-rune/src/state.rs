@@ -696,6 +696,11 @@ impl AppState {
         self.modal = ActiveModal::Lightbox { url };
     }
 
+    fn clear_live_tool_expansions(&mut self, session: &str) {
+        let prefix = format!("live-tools-{session}-");
+        self.expanded_tools.retain(|key| !key.starts_with(&prefix));
+    }
+
     pub fn open_new_chat(&mut self, tx: &mut Tx) {
         self.save_current_draft();
         if let Some(prev) = self.current.take() {
@@ -2031,9 +2036,11 @@ impl AppState {
                         self.live = live;
                     } else {
                         self.live = Live::default();
+                        self.clear_live_tool_expansions(&session.session);
                     }
                 } else if !session.running {
                     self.live = Live::default();
+                    self.clear_live_tool_expansions(&session.session);
                 }
                 tx.set_title(format!("{} - Nako", session.title));
                 if let Some(from) = since
@@ -2229,6 +2236,7 @@ impl AppState {
                 {
                     cur.running = true;
                     self.live = Live::default();
+                    self.clear_live_tool_expansions(&session);
                     self.send_cmd(BackendCmd::LoadProcesses {
                         session: session.clone(),
                     });

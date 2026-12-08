@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { BaseWindow, Menu, Notification, Tray, WebContentsView, app, ipcMain, nativeImage, session, shell } from "electron"
+import { BaseWindow, Menu, Notification, Tray, WebContentsView, app, ipcMain, nativeImage, session, shell, systemPreferences } from "electron"
 
 import { browserAgent as agentFrom } from "./agent.js"
 import { listen } from "./alerts.js"
@@ -457,6 +457,21 @@ app.on("window-all-closed", () => {})
 
 app.whenReady().then(() => {
   app.setAppUserModelId(IDENTIFIER)
+  // Allow microphone capture for dictation on the portal origin only.
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    const url = details.requestingUrl || webContents.getURL()
+    if (!onPortal(url)) return callback(false)
+    if (permission === "media") {
+      const types = details.mediaTypes ?? []
+      if (types.length > 0 && !types.every((type) => type === "audio")) return callback(false)
+      if (MAC && systemPreferences.getMediaAccessStatus("microphone") !== "granted") {
+        void systemPreferences.askForMediaAccess("microphone").then(callback, () => callback(false))
+        return
+      }
+      return callback(true)
+    }
+    callback(true)
+  })
   // Downloads from the portal go to the Downloads folder.
   session.defaultSession.on("will-download", (_event, item) => {
     item.setSavePath(join(app.getPath("downloads"), item.getFilename()))

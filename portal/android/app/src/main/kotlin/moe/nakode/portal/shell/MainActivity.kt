@@ -18,6 +18,7 @@ import android.provider.Settings
 import android.view.inputmethod.EditorInfo
 import android.webkit.JavascriptInterface
 import android.webkit.CookieManager
+import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -66,10 +67,20 @@ class MainActivity : ComponentActivity() {
     private lateinit var root: FrameLayout
     private var webView: WebView? = null
     private var pendingFiles: ValueCallback<Array<Uri>>? = null
+    private var pendingAudioPermission: PermissionRequest? = null
 
     private val pickFiles = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         pendingFiles?.onReceiveValue(uris.toTypedArray())
         pendingFiles = null
+    }
+
+    private val askMicrophone = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val request = pendingAudioPermission
+        pendingAudioPermission = null
+        if (request != null) {
+            if (granted) request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+            else request.deny()
+        }
     }
 
     private val askNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -303,7 +314,7 @@ class MainActivity : ComponentActivity() {
             }
             addJavascriptInterface(AppBridge(), "NakoApp")
             webViewClient = ShellWebViewClient(server)
-            webChromeClient = ShellChromeClient()
+            webChromeClient = ShellChromeClient(server)
             FileDownloads.attach(this, server, ::openExternally)
         }
         CookieManager.getInstance().setAcceptCookie(true)
@@ -352,7 +363,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private inner class ShellChromeClient : WebChromeClient() {
+    private inner class ShellChromeClient(private val server: ServerOrigin) : WebChromeClient() {
         override fun onShowFileChooser(
             view: WebView,
             callback: ValueCallback<Array<Uri>>,
@@ -364,9 +375,31 @@ class MainActivity : ComponentActivity() {
             pickFiles.launch(types.toTypedArray())
             return true
         }
+
+        override fun onPermissionRequest(request: PermissionRequest) {
+            val wantsAudio = request.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+            val pageOrigin = request.origin?.toString()
+            if (!wantsAudio || pageOrigin == null || !server.opensInApp(pageOrigin)) {
+                request.deny()
+                return
+            }
+            if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                return
+            }
+            pendingAudioPermission?.deny()
+            pendingAudioPermission = request
+            askMicrophone.launch(Manifest.permission.RECORD_AUDIO)
+        }
+
+        override fun onPermissionRequestCanceled(request: PermissionRequest) {
+            if (pendingAudioPermission === request) pendingAudioPermission = null
+        }
     }
 
     private fun destroyWebApp() {
+        pendingAudioPermission?.deny()
+        pendingAudioPermission = null
         val old = webView
         webView = null
         old?.let {

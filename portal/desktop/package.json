@@ -65,7 +65,10 @@
       "icon": "icons/icon.icns",
       "category": "public.app-category.productivity",
       "identity": null,
-      "minimumSystemVersion": "11.0"
+      "minimumSystemVersion": "11.0",
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "Nako uses the microphone for voice dictation."
+      }
     },
     "toolsets": {
       "appimage": "1.0.3"

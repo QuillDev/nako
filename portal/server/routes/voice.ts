@@ -1,14 +1,24 @@
-/** Voice settings and cached clip routes. */
+/** Voice settings, cached clip routes, and local Hex dictation routes. */
 import { join } from "node:path";
 import type { AgentLink } from "../agent-link.ts";
-import { isRecord } from "../errors.ts";
+import { BadRequestError, isRecord } from "../errors.ts";
 import { fileReply } from "../file-reply.ts";
 import { httpError, json, jsonObject, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
+import { Dictation, MAX_AUDIO_BYTES } from "../voice/dictation.ts";
 import { ClipMissing, kinds, Voice } from "../voice/voice.ts";
 
-export function voiceRoutes(store: Store, origin: Origin, data: string, link: Pick<AgentLink, "call" | "online">): Record<string, Handler> {
+const WAV_TYPES = new Set(["audio/wav", "audio/wave", "audio/x-wav"]);
+
+export function voiceRoutes(
+  store: Store,
+  origin: Origin,
+  data: string,
+  link: Pick<AgentLink, "call" | "online">,
+  dictation?: Dictation,
+): Record<string, Handler> {
   const voice = new Voice(store, join(data, "voice"));
+  const stt = dictation ?? new Dictation(store);
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const signedIn = (request: Request) => requireLogin(store, request, cookie);
   const settings: Handler = async (request) => {
@@ -59,6 +69,26 @@ export function voiceRoutes(store: Store, origin: Origin, data: string, link: Pi
         throw error;
       }
       return fileReply(request, path, new Headers({ "Content-Type": "audio/mpeg", "Cache-Control": "private, max-age=31536000, immutable" }));
+    },
+    "GET /api/dictation": async (request) => {
+      signedIn(request);
+      const url = new URL(request.url);
+      const includeModels = url.searchParams.get("models") === "1";
+      return json(await stt.state({ includeModels }));
+    },
+    "POST /api/dictation": async (request) => {
+      signedIn(request);
+      return json(await stt.update(await body(request)));
+    },
+    "POST /api/dictation/transcribe": async (request) => {
+      signedIn(request);
+      const mediaType = (request.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+      if (!WAV_TYPES.has(mediaType)) throw new BadRequestError("Expected audio/wav body");
+      const lengthHeader = request.headers.get("content-length");
+      if (lengthHeader && Number(lengthHeader) > MAX_AUDIO_BYTES) throw httpError(413, "Recording is too large");
+      const bytes = new Uint8Array(await request.arrayBuffer());
+      if (bytes.byteLength > MAX_AUDIO_BYTES) throw httpError(413, "Recording is too large");
+      return json(await stt.transcribe(bytes));
     },
   };
 }

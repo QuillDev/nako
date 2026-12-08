@@ -1,12 +1,16 @@
 use crate::backend::BackendCmd;
 use crate::icons;
-use crate::model::{ChatGroup, GROUP_COLORS, SessionRow, SidebarEntry, partition_sidebar_buckets};
+use crate::model::{
+    AgentBuild, ChatGroup, GROUP_COLORS, SessionRow, SidebarEntry, build_kind,
+    partition_sidebar_buckets, version_label,
+};
 use crate::state::{ActivePopover, ActiveRoute, AppState, SettingsPage};
 use crate::theme::group_color;
 use crate::ui::avatar_el;
 use rune::{Color, Cx, El, col, el, icon, row, text};
 use rune_kit::{
-    IconButton, IconButtonVariant, Kit, MenuItem, Sidebar, SidebarRow, context_menu,
+    IconButton, IconButtonVariant, Kit, MenuItem, Placement, Popover, Sidebar, SidebarRow,
+    context_menu,
 };
 use serde_json::json;
 
@@ -146,7 +150,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
     }
 
     // Footer: connection dot + version on left, Settings gear on right (no theme toggle).
-    sb = sb.footer(footer(s, k));
+    sb = sb.footer(footer(s, k, layer));
 
     col()
         .key("sidebar-frame")
@@ -477,7 +481,7 @@ fn dot(color: Color) -> El {
     el().size(7.0, 7.0).radius(3.5).fill(color)
 }
 
-fn footer(s: &AppState, k: &Kit) -> El {
+fn footer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let conn_color = if !s.connected && !s.demo_mode {
         k.c.danger.icon
     } else if !s.linked && !s.demo_mode {
@@ -486,39 +490,191 @@ fn footer(s: &AppState, k: &Kit) -> El {
         k.c.success.icon
     };
 
-    let version_str = if !s.connected && !s.demo_mode {
-        "nako is offline".to_owned()
-    } else {
-        s.agent
-            .as_ref()
-            .map(|a| format!("v{}", a.version))
-            .unwrap_or_else(|| "rune".to_owned())
-    };
-
     let settings_active = matches!(s.route, ActiveRoute::Settings(_));
 
-    row()
+    let mut bar = row()
         .key("sidebar-footer-bar")
         .w_full()
         .center_y()
-        .gap(8.0)
+        .gap(6.0)
         .pt(6.0)
         .px(4.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
-        .child(dot(conn_color))
-        .child(
-            text(version_str)
+        .child(el().pl(4.0).child(dot(conn_color)));
+
+    if !s.connected && !s.demo_mode {
+        bar = bar.child(
+            text("nako is offline")
                 .font(k.ty.small)
                 .color(k.c.text_muted)
-                .grow(1.0)
+                .px(4.0)
                 .truncate(),
+        );
+    } else if (s.linked || s.demo_mode)
+        && let Some(ref agent) = s.agent
+    {
+        bar = bar.child(agent_version(s, agent, k, layer));
+    }
+
+    bar.child(el().grow(1.0)).child(
+        IconButton::new(&icons::SETTINGS)
+            .variant(IconButtonVariant::Ghost)
+            .pressed(settings_active)
+            .label("Settings")
+            .on_press_tx(|s: &mut AppState, tx| s.open_settings(SettingsPage::General, tx))
+            .build(k),
+    )
+}
+
+fn agent_version(s: &AppState, agent: &AgentBuild, k: &Kit, layer: &mut Vec<El>) -> El {
+    let label = version_label(&agent.version);
+    let kind = build_kind(&agent.version);
+    let pinned = matches!(s.popover, ActivePopover::VersionDetails);
+    let open = pinned || s.version_trigger_hovered || s.version_popover_hovered;
+
+    let mut trigger = row()
+        .key("agent-version-btn")
+        .role("button")
+        .label(
+            agent
+                .queued
+                .as_deref()
+                .map(|q| format!("Restart queued: {q}"))
+                .unwrap_or_else(|| format!("Nako Agent {} build details", agent.version)),
+        )
+        .focusable(true)
+        .center_y()
+        .gap(4.0)
+        .h(28.0)
+        .px(8.0)
+        .radius(6.0)
+        .fill(if open {
+            k.c.hover
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(k.c.hover)
+        .on_hover_change(|s: &mut AppState, over, _| {
+            s.version_trigger_hovered = over;
+        })
+        .on_press(|s: &mut AppState| {
+            let next = !matches!(s.popover, ActivePopover::VersionDetails);
+            s.close_popovers();
+            if next {
+                s.popover = ActivePopover::VersionDetails;
+            }
+        })
+        .child(
+            text(label)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .max_w(96.0)
+                .truncate(),
+        );
+
+    if kind.is_some() {
+        trigger = trigger.child(icon(&icons::MOON, 12.0).color(k.c.text_muted));
+    }
+
+    let mut body = col()
+        .w_full()
+        .gap(2.0)
+        .on_hover_change(|s: &mut AppState, over, _| {
+            s.version_popover_hovered = over;
+        })
+        .child(
+            text(kind.unwrap_or("Nako Agent"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_base),
         )
         .child(
-            IconButton::new(&icons::SETTINGS)
-                .variant(IconButtonVariant::Ghost)
-                .pressed(settings_active)
-                .label("Settings")
-                .on_press_tx(|s: &mut AppState, tx| s.open_settings(SettingsPage::General, tx))
-                .build(k),
-        )
+            text(&agent.version)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+
+    if !agent.build.is_empty() && agent.build != agent.version {
+        body = body.child(
+            text(&agent.build)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+    }
+
+    if let Some(ref queued) = agent.queued {
+        body = body.child(
+            text(format!("Restart queued for {queued}"))
+                .font(k.ty.small)
+                .color(k.c.text_base)
+                .pt(6.0)
+                .wrap(),
+        );
+    }
+
+    for slot in &agent.retiring {
+        let mut sec = col()
+            .w_full()
+            .gap(4.0)
+            .pt(6.0)
+            .mt(4.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
+            .child(
+                text(format!(
+                    "Finishing on {} · PID {}",
+                    version_label(&slot.version),
+                    slot.instance
+                ))
+                .font(k.ty.small_medium)
+                .color(k.c.text_base),
+            );
+        if slot.threads.is_empty() {
+            sec = sec.child(
+                text("Finishing a gateway request")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            );
+        } else {
+            for thread in &slot.threads {
+                let title = s
+                    .sessions
+                    .iter()
+                    .find(|row| row.id == thread.id)
+                    .map(|row| row.title.as_str())
+                    .unwrap_or(thread.title.as_str());
+                let mut meta = format!("{} · {} profile", thread.platform, thread.profile);
+                if !thread.tools.is_empty() {
+                    meta.push_str(" · Running ");
+                    meta.push_str(&thread.tools.join(", "));
+                }
+                sec = sec.child(
+                    col()
+                        .w_full()
+                        .gap(1.0)
+                        .child(
+                            text(title)
+                                .font(k.ty.small)
+                                .color(k.c.text_base)
+                                .truncate(),
+                        )
+                        .child(text(meta).font(k.ty.small).color(k.c.text_muted).wrap()),
+                );
+            }
+        }
+        body = body.child(sec);
+    }
+
+    Popover::new("agent-version")
+        .trigger(trigger)
+        .open(open)
+        .placement(Placement::TopStart)
+        .gutter(6.0)
+        .min_width(220.0)
+        .max_width(300.0)
+        .padding(10.0)
+        .non_blocking_dismiss(true)
+        .on_close(|s: &mut AppState| s.close_popovers())
+        .child(body)
+        .build(k, layer)
 }

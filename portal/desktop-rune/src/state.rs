@@ -141,6 +141,7 @@ pub enum ActivePopover {
     Processes,
     DefaultModelPicker,
     SlackJudgePicker,
+    VersionDetails,
 }
 
 #[derive(Default)]
@@ -315,6 +316,8 @@ pub struct AppState {
     // Explicit modal & popover state machines
     pub modal: ActiveModal,
     pub popover: ActivePopover,
+    pub version_trigger_hovered: bool,
+    pub version_popover_hovered: bool,
 
     // Dialog input buffers
     pub search_input: TextEdit,
@@ -414,6 +417,8 @@ impl AppState {
             next_client_id: 1,
             modal: ActiveModal::None,
             popover: ActivePopover::None,
+            version_trigger_hovered: false,
+            version_popover_hovered: false,
             search_input: TextEdit::default(),
             search_hits: Vec::new(),
             search_loading: false,
@@ -556,6 +561,8 @@ impl AppState {
 
     pub fn close_popovers(&mut self) {
         self.popover = ActivePopover::None;
+        self.version_trigger_hovered = false;
+        self.version_popover_hovered = false;
     }
 
     pub fn close_modal(&mut self) {
@@ -2001,6 +2008,7 @@ impl AppState {
             version: "0.4.12".into(),
             build: "0.4.12+345d3b3".into(),
             queued: None,
+            retiring: Vec::new(),
         });
         let now = chrono::Utc::now().timestamp() as f64;
         let grp = ChatGroup {

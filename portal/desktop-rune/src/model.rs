@@ -21,10 +21,78 @@ pub struct Me {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
+pub struct RetiringThread {
+    pub id: String,
+    pub title: String,
+    pub platform: String,
+    pub profile: String,
+    pub tools: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct RetiringSlot {
+    pub instance: String,
+    pub version: String,
+    pub threads: Vec<RetiringThread>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct AgentBuild {
     pub version: String,
     pub build: String,
     pub queued: Option<String>,
+    pub retiring: Vec<RetiringSlot>,
+}
+
+fn is_semver_core(s: &str) -> bool {
+    let mut parts = s.split('.');
+    let ok = (0..3).all(|_| {
+        parts
+            .next()
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    });
+    ok && parts.next().is_none()
+}
+
+/// Short `X.Y.Z` version label matching `portal/web` `sidebar-footer.tsx`.
+pub fn version_label(version: &str) -> &str {
+    let rest = version
+        .strip_prefix('v')
+        .or_else(|| version.strip_prefix('V'))
+        .unwrap_or(version);
+    let core = rest.split(['-', '+']).next().unwrap_or(rest);
+    if is_semver_core(core) { core } else { version }
+}
+
+/// Build channel label (`Nightly build`, `Local build`, `Prerelease build`) matching `portal/web`.
+pub fn build_kind(version: &str) -> Option<&'static str> {
+    if version
+        .split(['-', '+', '.'])
+        .any(|seg| seg.eq_ignore_ascii_case("nightly"))
+    {
+        return Some("Nightly build");
+    }
+    if let Some((_, plus)) = version.split_once('+') {
+        let low = plus.to_ascii_lowercase();
+        let hex = low.strip_suffix("-dirty").unwrap_or(&low);
+        if low.starts_with("handoff.")
+            || ((7..=40).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Some("Local build");
+        }
+    }
+    let rest = version
+        .strip_prefix('v')
+        .or_else(|| version.strip_prefix('V'))
+        .unwrap_or(version);
+    if let Some((core, _)) = rest.split_once('-')
+        && is_semver_core(core)
+    {
+        return Some("Prerelease build");
+    }
+    None
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

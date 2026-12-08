@@ -291,14 +291,27 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .build(k, layer);
     }
 
-    // Attachments strip above the input.
-    let mut attach_row = None;
-    if !s.attachments.is_empty() {
-        let mut strip = row().w_full().flex_wrap().gap(6.0).px(10.0).pt(6.0);
+    // Always-mounted keyed attachment slot above the input so the composer pill grows smoothly
+    // upward while clipping the entering/exiting chips away from the text editor.
+    let mut attach_slot = col()
+        .key("composer-attachments")
+        .w_full()
+        .clip_soft(0.0);
+    if s.attachments.is_empty() {
+        attach_slot = attach_slot.h(0.0);
+    } else {
+        let mut strip = row()
+            .key("composer-attachments-strip")
+            .w_full()
+            .flex_wrap()
+            .gap(6.0)
+            .px(10.0)
+            .pt(6.0)
+            .pb(2.0);
         for (idx, item) in s.attachments.iter().enumerate() {
             strip = strip.child(
                 row()
-                    .key(format!("att-{idx}"))
+                    .key(format!("att-{}", item.path.to_string_lossy()))
                     .center_y()
                     .gap(6.0)
                     .px(8.0)
@@ -320,7 +333,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     ),
             );
         }
-        attach_row = Some(strip);
+        attach_slot = attach_slot.child(strip);
     }
 
     let placeholder = if offline {
@@ -450,6 +463,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     right_btns = right_btns.child(send_btn);
 
     let controls_row = row()
+        .key("composer-controls")
         .w_full()
         .center_y()
         .gap(6.0)
@@ -459,21 +473,22 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(el().grow(1.0))
         .child(right_btns);
 
-    let mut pill = col()
+    let pill = col()
         .key("composer-pill")
         .w_full()
         .max_w(780.0)
-        .gap(2.0)
         .padding(6.0)
         .radius(22.0)
         .fill(k.c.layer_01)
-        .border(1.0, k.c.border_strong);
-
-    if let Some(strip) = attach_row {
-        pill = pill.child(strip);
-    }
-    pill = pill
-        .child(el().key("composer-editor-wrap").w_full().px(4.0).child(editor))
+        .border(1.0, k.c.border_strong)
+        .child(attach_slot)
+        .child(
+            el().key("composer-editor-wrap")
+                .w_full()
+                .px(4.0)
+                .pb(2.0)
+                .child(editor),
+        )
         .child(controls_row);
 
     col()

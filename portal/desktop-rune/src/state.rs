@@ -295,6 +295,7 @@ pub struct AppState {
     pub me: Option<Me>,
     pub connected: bool,
     pub linked: bool,
+    pub connection_settled: bool,
     pub agent: Option<AgentBuild>,
     pub signing_in: bool,
     pub auth_error: Option<String>,
@@ -315,6 +316,8 @@ pub struct AppState {
 
     // Open chat state
     pub current: Option<OpenSession>,
+    pub session_cache: HashMap<String, OpenSession>,
+    pub session_cache_order: Vec<String>,
     pub loading_session: bool,
     pub loading_older: bool,
     pub chat_at_bottom: bool,
@@ -374,6 +377,7 @@ pub struct AppState {
     pub antigravity_image: Image,
     pub fetched_images: HashMap<String, Image>,
     pub inflight_images: HashSet<String>,
+    pub failed_images: HashSet<String>,
     pub demo_mode: bool,
 }
 
@@ -415,6 +419,7 @@ impl AppState {
             me: None,
             connected: false,
             linked: false,
+            connection_settled: false,
             agent: None,
             signing_in: false,
             auth_error: None,
@@ -428,6 +433,8 @@ impl AppState {
             mini_threads: HashMap::new(),
             group_dock: GroupDockState::default(),
             current: None,
+            session_cache: HashMap::new(),
+            session_cache_order: Vec::new(),
             loading_session: false,
             loading_older: false,
             chat_at_bottom: true,
@@ -478,6 +485,7 @@ impl AppState {
             antigravity_image,
             fetched_images: HashMap::new(),
             inflight_images: HashSet::new(),
+            failed_images: HashSet::new(),
             demo_mode: false,
         }
     }
@@ -533,12 +541,36 @@ impl AppState {
         }
     }
 
-    pub fn toggle_sidebar(&mut self) {
+    pub fn toggle_sidebar(&mut self, tx: &mut Tx) {
         self.sidebar_open = !self.sidebar_open;
         self.config.sidebar_open = self.sidebar_open;
         if !self.demo_mode {
             self.config.save();
         }
+        tx.instant();
+        if self.chat_at_bottom && matches!(self.route, ActiveRoute::Chat(_)) {
+            tx.scroll_to_bottom_instant("chat-scroll");
+        }
+    }
+
+    pub fn cache_session(&mut self, session: OpenSession) {
+        if self.demo_mode || session.session.is_empty() {
+            return;
+        }
+        const MAX_CACHED_SESSIONS: usize = 20;
+        let id = session.session.clone();
+        self.session_cache.insert(id.clone(), session);
+        self.session_cache_order.retain(|x| x != &id);
+        self.session_cache_order.push(id);
+        while self.session_cache_order.len() > MAX_CACHED_SESSIONS {
+            let oldest = self.session_cache_order.remove(0);
+            self.session_cache.remove(&oldest);
+        }
+    }
+
+    pub fn invalidate_cached_session(&mut self, session_id: &str) {
+        self.session_cache.remove(session_id);
+        self.session_cache_order.retain(|x| x != session_id);
     }
 
     pub fn open_mobile_drawer(&mut self) {
@@ -607,9 +639,13 @@ impl AppState {
         self.mobile_drawer_open = false;
         self.sessions.clear();
         self.current = None;
+        self.session_cache.clear();
+        self.session_cache_order.clear();
+        self.failed_images.clear();
         self.me = None;
         self.linked = false;
         self.connected = false;
+        self.connection_settled = false;
         self.screen = Screen::SignIn;
         self.send_cmd(BackendCmd::SignOut);
     }
@@ -662,9 +698,11 @@ impl AppState {
 
     pub fn open_new_chat(&mut self, tx: &mut Tx) {
         self.save_current_draft();
+        if let Some(prev) = self.current.take() {
+            self.cache_session(prev);
+        }
         self.mobile_drawer_open = false;
         self.route = ActiveRoute::NewChat;
-        self.current = None;
         self.live = Live::default();
         self.loading_session = false;
         self.loading_older = false;
@@ -678,19 +716,26 @@ impl AppState {
             session: None,
             looking: true,
         });
+        tx.settle();
         tx.set_title("Nako");
         tx.focus_when_shown("composer-input", false);
     }
 
     pub fn open_session(&mut self, id: String, tx: &mut Tx) {
         self.mobile_drawer_open = false;
-        if matches!(&self.route, ActiveRoute::Chat(cur) if cur == &id) && self.current.is_some() {
+        if matches!(&self.route, ActiveRoute::Chat(cur) if cur == &id)
+            && self.current.as_ref().is_some_and(|c| c.session == id)
+        {
             return;
         }
         self.save_current_draft();
+        if !self.demo_mode
+            && let Some(prev) = self.current.take()
+        {
+            self.cache_session(prev);
+        }
         self.route = ActiveRoute::Chat(id.clone());
         self.last_chat_route = Some(id.clone());
-        self.loading_session = !self.demo_mode;
         self.loading_older = false;
         self.chat_at_bottom = true;
         self.live = Live::default();
@@ -704,6 +749,7 @@ impl AppState {
         self.group_dock = GroupDockState::default();
         self.close_popovers();
         self.restore_draft(&id);
+        tx.settle();
 
         let mut switched_title = None;
         if let Some(row) = self.sessions.iter_mut().find(|r| r.id == id) {
@@ -714,13 +760,42 @@ impl AppState {
         }
 
         if self.demo_mode {
+            self.loading_session = false;
             if let Some(ref mut cur) = self.current {
                 cur.session = id.clone();
                 if let Some(title) = switched_title {
                     cur.title = title;
                 }
             }
+        } else if let Some(mut cached) = self.session_cache.get(&id).cloned() {
+            if cached.title.is_empty()
+                && let Some(title) = switched_title
+            {
+                cached.title = title;
+            }
+            let since = cached.effective_refresh_from();
+            if cached.running
+                && let Some(live) = cached.live.clone()
+            {
+                self.live = live;
+            }
+            self.current = Some(cached);
+            self.loading_session = false;
+            self.ensure_chat_images();
+            tx.scroll_to_bottom_instant("chat-scroll");
+            self.send_cmd(BackendCmd::Watch {
+                session: Some(id.clone()),
+                looking: true,
+            });
+            self.send_cmd(BackendCmd::LoadSession {
+                id,
+                refresh: true,
+                since,
+            });
+            self.ensure_group_overview(false);
         } else {
+            self.current = None;
+            self.loading_session = true;
             self.send_cmd(BackendCmd::Watch {
                 session: Some(id.clone()),
                 looking: true,
@@ -789,6 +864,7 @@ impl AppState {
         self.route = ActiveRoute::Settings(page);
         self.settings.notice = None;
         self.close_popovers();
+        tx.settle();
         tx.set_title(format!("Settings · {} - Nako", page.label()));
         if !self.demo_mode {
             self.load_settings_page(page);
@@ -803,6 +879,7 @@ impl AppState {
         self.mobile_drawer_open = false;
         self.route = ActiveRoute::Docs;
         self.close_popovers();
+        tx.settle();
         tx.set_title("Docs - Nako");
         if !self.demo_mode && self.docs.list.is_none() && !self.docs.loading_list {
             self.docs.loading_list = true;
@@ -981,22 +1058,24 @@ impl AppState {
         }
     }
 
-    pub fn toggle_group_dock_list(&mut self) {
+    pub fn toggle_group_dock_list(&mut self, tx: &mut Tx) {
         self.group_dock.stage = if self.group_dock.stage == GroupDockStage::List {
             GroupDockStage::Addon
         } else {
             GroupDockStage::List
         };
+        tx.follow_edge();
         if self.group_dock.stage == GroupDockStage::List {
             self.ensure_group_overview(true);
         }
     }
 
-    pub fn open_mini_thread(&mut self, session_id: String) {
+    pub fn open_mini_thread(&mut self, session_id: String, tx: &mut Tx) {
         self.save_current_draft();
         self.group_dock.mini_id = Some(session_id.clone());
         self.group_dock.stage = GroupDockStage::Chat;
         self.restore_draft(&session_id);
+        tx.follow_edge();
         if !self.demo_mode {
             let since = self
                 .mini_threads
@@ -1009,32 +1088,34 @@ impl AppState {
         }
     }
 
-    pub fn close_mini_to_list(&mut self) {
+    pub fn close_mini_to_list(&mut self, tx: &mut Tx) {
         self.save_current_draft();
         self.group_dock.stage = GroupDockStage::List;
         self.group_dock.mini_id = None;
         if let Some(key) = self.current_draft_key() {
             self.restore_draft(&key);
         }
+        tx.follow_edge();
     }
 
-    pub fn collapse_group_dock(&mut self) {
+    pub fn collapse_group_dock(&mut self, tx: &mut Tx) {
         self.save_current_draft();
         self.group_dock.stage = GroupDockStage::Addon;
         self.group_dock.mini_id = None;
         if let Some(key) = self.current_draft_key() {
             self.restore_draft(&key);
         }
+        tx.follow_edge();
     }
 
-    pub fn step_back_group_dock(&mut self) -> bool {
+    pub fn step_back_group_dock(&mut self, tx: &mut Tx) -> bool {
         match self.group_dock.stage {
             GroupDockStage::Chat => {
-                self.close_mini_to_list();
+                self.close_mini_to_list(tx);
                 true
             }
             GroupDockStage::List => {
-                self.collapse_group_dock();
+                self.collapse_group_dock(tx);
                 true
             }
             GroupDockStage::Addon => false,
@@ -1829,7 +1910,10 @@ impl AppState {
             }
         }
         for url in urls {
-            if !self.fetched_images.contains_key(&url) && self.inflight_images.insert(url.clone()) {
+            if !self.fetched_images.contains_key(&url)
+                && !self.failed_images.contains(&url)
+                && self.inflight_images.insert(url.clone())
+            {
                 self.send_cmd(BackendCmd::FetchFile { url });
             }
         }
@@ -1895,6 +1979,7 @@ impl AppState {
             }
             BackendEvent::HubConnected(build) => {
                 self.connected = true;
+                self.connection_settled = true;
                 if build.is_some() {
                     self.agent = build;
                 }
@@ -1906,6 +1991,7 @@ impl AppState {
             }
             BackendEvent::HubDisconnected => {
                 self.connected = false;
+                self.connection_settled = true;
                 self.agent = None;
             }
             BackendEvent::AgentBuild(build) => {
@@ -1914,6 +2000,7 @@ impl AppState {
             BackendEvent::SessionsLoaded(rows) => {
                 self.sessions = rows;
                 self.sessions_loaded = true;
+                self.connection_settled = true;
                 self.ensure_group_overview(false);
             }
             BackendEvent::ArchivedSessionsLoaded(rows) => {
@@ -1968,13 +2055,18 @@ impl AppState {
                     cur.queued = session.queued;
                     cur.prs = session.prs;
                     cur.moved_to = session.moved_to;
+                    let snapshot = cur.clone();
+                    self.cache_session(snapshot);
                 } else {
                     if session.refresh_from.is_none() {
                         session.refresh_from = crate::model::last_row_id(&session.messages);
                     }
+                    let snapshot = session.clone();
                     self.current = Some(session);
+                    self.cache_session(snapshot);
                     if !refresh {
                         self.chat_at_bottom = true;
+                        tx.settle();
                         tx.scroll_to_bottom_instant("chat-scroll");
                     }
                 }
@@ -2024,6 +2116,8 @@ impl AppState {
                     if cur.refresh_from.is_none() {
                         cur.refresh_from = crate::model::last_row_id(&cur.messages);
                     }
+                    let snapshot = cur.clone();
+                    self.cache_session(snapshot);
                     self.ensure_chat_images();
                 }
             }
@@ -2092,9 +2186,6 @@ impl AppState {
                     && !cur.requests.iter().any(|r| r.id == request.id)
                 {
                     cur.requests.push(request);
-                    if self.chat_at_bottom {
-                        tx.scroll_to_bottom("chat-scroll");
-                    }
                 }
             }
             BackendEvent::RequestClosed { session, id } => {
@@ -2126,6 +2217,7 @@ impl AppState {
                 let _ = (session, title, body);
             }
             BackendEvent::SessionMoved { from, to } => {
+                self.invalidate_cached_session(&from);
                 if matches!(&self.route, ActiveRoute::Chat(id) if id == &from) {
                     self.open_session(to, tx);
                 }
@@ -2140,9 +2232,6 @@ impl AppState {
                     self.send_cmd(BackendCmd::LoadProcesses {
                         session: session.clone(),
                     });
-                    if self.chat_at_bottom {
-                        tx.scroll_to_bottom("chat-scroll");
-                    }
                 }
             }
             BackendEvent::LiveMessageUpdate { session, message } => {
@@ -2162,9 +2251,6 @@ impl AppState {
                             after: Some(after),
                         });
                     }
-                    if self.chat_at_bottom {
-                        tx.scroll_to_bottom("chat-scroll");
-                    }
                 }
             }
             BackendEvent::LiveToolUpdate { session, tool } => {
@@ -2178,9 +2264,6 @@ impl AppState {
                         }
                     } else {
                         self.live.tools.push(tool);
-                    }
-                    if self.chat_at_bottom {
-                        tx.scroll_to_bottom("chat-scroll");
                     }
                 }
             }
@@ -2226,7 +2309,8 @@ impl AppState {
                 {
                     cur.running = false;
                     cur.queued = Some(Vec::new());
-                    self.live = Live::default();
+                    // Keep `self.live` visible until `SessionLoaded` returns the persisted
+                    // assistant reply (matching portal/web) so the reply never flashes away.
                     self.refresh_session(session.clone());
                     self.send_cmd(BackendCmd::LoadProcesses {
                         session: session.clone(),
@@ -2283,8 +2367,13 @@ impl AppState {
             }
             BackendEvent::FileFetched { url, bytes } => {
                 self.inflight_images.remove(&url);
+                self.failed_images.remove(&url);
                 let img = self.image_cache.load(Arc::<[u8]>::from(bytes));
                 self.fetched_images.insert(url, img);
+            }
+            BackendEvent::FileFailed { url } => {
+                self.inflight_images.remove(&url);
+                self.failed_images.insert(url);
             }
             BackendEvent::GroupsLoaded(groups) => {
                 self.groups = groups;

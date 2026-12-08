@@ -6,6 +6,7 @@ mod docs;
 mod group_dock;
 mod settings;
 mod sidebar;
+mod skeleton;
 
 use crate::icons;
 use crate::state::{ActiveModal, ActivePopover, ActiveRoute, AppState, Screen, SettingsPage};
@@ -155,7 +156,7 @@ pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
                 return true;
             }
             'b' if s.screen == Screen::Main => {
-                s.toggle_sidebar();
+                s.toggle_sidebar(tx);
                 return true;
             }
             'n' if s.screen == Screen::Main => {
@@ -194,7 +195,7 @@ pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             s.close_popovers();
             return true;
         }
-        if s.step_back_group_dock() {
+        if s.step_back_group_dock(tx) {
             return true;
         }
         if s.mobile_drawer_open {
@@ -567,7 +568,7 @@ pub fn page_header_with_back(
             IconButton::new(&icons::CHEVRON_RIGHT)
                 .variant(IconButtonVariant::Ghost)
                 .label("Show chats")
-                .on_press(|s: &mut AppState| s.toggle_sidebar())
+                .on_press_tx(|s: &mut AppState, tx| s.toggle_sidebar(tx))
                 .build(k),
         );
     }

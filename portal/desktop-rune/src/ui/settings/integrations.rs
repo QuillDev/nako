@@ -2,6 +2,7 @@ use crate::backend::BackendCmd;
 use crate::icons;
 use crate::model::{format_datetime, format_uptime};
 use crate::state::AppState;
+use crate::ui::skeleton;
 use rune::{El, TextEdit, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
@@ -42,11 +43,7 @@ pub fn providers_page(s: &AppState, k: &Kit) -> El {
             .w_full()
             .gap(8.0)
             .child(header)
-            .child(
-                text("Loading providers...")
-                    .font(k.ty.text_small)
-                    .color(k.c.text_muted),
-            );
+            .child(skeleton::list_rows(4, true, k));
     };
 
     let connected: Vec<_> = list
@@ -172,11 +169,7 @@ pub fn secrets_page(s: &AppState, k: &Kit) -> El {
 
     let mut body = col().w_full().gap(4.0).child(toolbar);
     let Some(ref secrets) = s.settings.secrets else {
-        return body.child(
-            text("Loading secrets...")
-                .font(k.ty.text_small)
-                .color(k.c.text_muted),
-        );
+        return body.child(skeleton::list_rows(5, true, k));
     };
 
     let q = s
@@ -283,9 +276,7 @@ pub fn mcp_page(s: &AppState, k: &Kit) -> El {
 
 fn mcp_installed(s: &AppState, k: &Kit) -> El {
     let Some(ref mcp) = s.settings.mcp else {
-        return text("Loading MCP servers...")
-            .font(k.ty.text_small)
-            .color(k.c.text_muted);
+        return skeleton::list_rows(4, true, k);
     };
     if mcp.servers.is_empty() {
         return text("No MCP servers installed.")
@@ -598,11 +589,7 @@ fn mcp_custom_form(s: &AppState, k: &Kit) -> El {
 pub fn desktops_page(s: &AppState, k: &Kit) -> El {
     let mut list = col().w_full().gap(2.0);
     if !s.settings.desktops_loaded && !s.demo_mode {
-        list = list.child(
-            text("Loading desktops...")
-                .font(k.ty.text_small)
-                .color(k.c.text_muted),
-        );
+        list = list.child(skeleton::list_rows(3, true, k));
     } else if s.settings.desktops.is_empty() {
         list = list.child(
             text("No virtual desktops running.")
@@ -697,11 +684,7 @@ pub fn desktops_page(s: &AppState, k: &Kit) -> El {
 pub fn environments_page(s: &AppState, k: &Kit) -> El {
     let mut body = col().w_full().gap(2.0);
     if !s.settings.environments_loaded && !s.demo_mode {
-        body = body.child(
-            text("Loading environments...")
-                .font(k.ty.text_small)
-                .color(k.c.text_muted),
-        );
+        body = body.child(skeleton::list_rows(3, true, k));
     } else if let Some(ref data) = s.settings.environments {
         if data.environments.is_empty() {
             body = body.child(

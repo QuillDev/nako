@@ -3,10 +3,11 @@ use crate::icons;
 use crate::model::{ProviderInfo, SecretInfo, format_datetime};
 use crate::state::{ActiveModal, AppState, ModelConfirmState, short_model_name};
 use crate::theme::{accent_soft, group_color};
+use crate::ui::skeleton;
 use rune::{Color, Cx, El, ScrollSpec, TextEdit, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant,
-    Kit, Preview, SegmentedControl, Spinner, TextArea, TextInput,
+    Kit, Preview, SegmentedControl, TextArea, TextInput,
 };
 
 pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
@@ -23,18 +24,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
 
             let q = s.search_input.text.trim();
             if s.search_loading {
-                results = results.child(
-                    row()
-                        .center_y()
-                        .gap(8.0)
-                        .padding(10.0)
-                        .child(Spinner::new().size(14.0).build(k))
-                        .child(
-                            text("Searching...")
-                                .font(k.ty.text_small)
-                                .color(k.c.text_muted),
-                        ),
-                );
+                results = results.child(skeleton::list_rows(4, true, k));
             } else if q.len() >= 2 {
                 if s.search_hits.is_empty() {
                     results = results.child(

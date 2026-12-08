@@ -5,8 +5,9 @@ use crate::model::{
 };
 use crate::state::{ActiveRoute, AppState, GroupDockStage};
 use crate::theme::group_color;
+use crate::ui::skeleton;
 use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner, scroll_bar};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, scroll_bar};
 
 /// Returns the active Stage-3 mini-thread target if the composer is currently fused to one.
 pub(super) fn active_mini_thread(s: &AppState) -> Option<(&ChatGroup, &GroupThread)> {
@@ -33,7 +34,9 @@ pub(super) fn top_section(s: &AppState, k: &Kit) -> Option<El> {
     let ActiveRoute::Chat(ref session_id) = s.route else {
         return None;
     };
-    if s.loading_session || s.current.is_none() {
+    if let Some(cur) = s.current.as_ref().filter(|c| &c.session == session_id)
+        && (cur.is_read_only() || cur.requests.iter().any(|r| r.method == "secret"))
+    {
         return None;
     }
     let group = s.current_session_group()?;
@@ -175,7 +178,7 @@ fn addon_header(
         .h(34.0)
         .center_y()
         .gap(8.0)
-        .on_press(|s: &mut AppState| s.toggle_group_dock_list())
+        .on_press_tx(|s: &mut AppState, tx| s.toggle_group_dock_list(tx))
         .child(
             el().size(10.0, 10.0)
                 .radius(3.0)
@@ -271,7 +274,7 @@ fn addon_header(
             .radius(6.0)
             .center()
             .hover_fill(k.c.hover)
-            .on_press(|s: &mut AppState| s.toggle_group_dock_list())
+            .on_press_tx(|s: &mut AppState, tx| s.toggle_group_dock_list(tx))
             .child(
                 icon(
                     if expanded {
@@ -354,7 +357,7 @@ fn thread_row(thread: &GroupThread, now: f64, k: &Kit) -> El {
         .grow(1.0)
         .min_w(0.0)
         .gap(10.0)
-        .on_press(move |s: &mut AppState| s.open_mini_thread(tid_mini.clone()))
+        .on_press_tx(move |s: &mut AppState, tx| s.open_mini_thread(tid_mini.clone(), tx))
         .child(
             el().pt(5.0).child(
                 el().size(6.0, 6.0)
@@ -470,7 +473,7 @@ fn stage_mini_chat(s: &AppState, thread: &GroupThread, k: &Kit) -> El {
                 .radius(6.0)
                 .center()
                 .hover_fill(k.c.hover)
-                .on_press(|s: &mut AppState| s.close_mini_to_list())
+                .on_press_tx(|s: &mut AppState, tx| s.close_mini_to_list(tx))
                 .child(icon(&icons::ARROW_LEFT, 14.0).color(k.c.icon_muted)),
         )
         .child(
@@ -506,21 +509,27 @@ fn stage_mini_chat(s: &AppState, thread: &GroupThread, k: &Kit) -> El {
                 .radius(6.0)
                 .center()
                 .hover_fill(k.c.hover)
-                .on_press(|s: &mut AppState| s.collapse_group_dock())
+                .on_press_tx(|s: &mut AppState, tx| s.collapse_group_dock(tx))
                 .child(icon(&icons::CHEVRON_DOWN, 14.0).color(k.c.icon_muted)),
         );
 
     let body = match s.mini_threads.get(&thread.id) {
         None => col()
+            .key("group-mini-skeleton")
             .w_full()
             .h(260.0)
-            .center()
-            .child(Spinner::new().build(k)),
+            .px(14.0)
+            .py(12.0)
+            .clip_soft(0.0)
+            .child(skeleton::turn_skeletons(2, k)),
         Some(cache) if !cache.loaded => col()
+            .key("group-mini-skeleton")
             .w_full()
             .h(260.0)
-            .center()
-            .child(Spinner::new().build(k)),
+            .px(14.0)
+            .py(12.0)
+            .clip_soft(0.0)
+            .child(skeleton::turn_skeletons(2, k)),
         Some(cache) if cache.error.is_some() => col().w_full().h(260.0).px(14.0).py(12.0).child(
             text(cache.error.as_deref().unwrap_or("Failed to load thread"))
                 .font(k.ty.small)

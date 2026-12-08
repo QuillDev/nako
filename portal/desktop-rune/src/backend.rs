@@ -428,6 +428,9 @@ pub enum BackendEvent {
         url: String,
         bytes: Vec<u8>,
     },
+    FileFailed {
+        url: String,
+    },
     GroupsLoaded(Vec<ChatGroup>),
     GroupOverviewLoaded {
         group: String,
@@ -1271,6 +1274,8 @@ async fn run_worker(
                                 url,
                                 bytes: bytes.to_vec(),
                             });
+                        } else {
+                            emit(BackendEvent::FileFailed { url });
                         }
                     });
                 }

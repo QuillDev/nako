@@ -6,7 +6,7 @@ use crate::model::{
 };
 use crate::state::{ActivePopover, ActiveRoute, AppState, SettingsPage};
 use crate::theme::group_color;
-use crate::ui::avatar_el;
+use crate::ui::{avatar_el, skeleton};
 use rune::{Color, Cx, El, TextStyle, col, el, icon, row, text};
 use rune_kit::{
     IconButton, IconButtonVariant, Kit, MenuItem, Placement, Popover, Sidebar, SidebarRow,
@@ -60,7 +60,7 @@ pub fn view(
             IconButton::new(&icons::CHEVRON_LEFT)
                 .variant(IconButtonVariant::Ghost)
                 .label("Hide chats")
-                .on_press(|s: &mut AppState| s.toggle_sidebar())
+                .on_press_tx(|s: &mut AppState, tx| s.toggle_sidebar(tx))
                 .build(k),
         );
     }
@@ -131,13 +131,7 @@ pub fn view(
     );
 
     if !s.sessions_loaded && !s.demo_mode {
-        sb = sb.child(
-            el().px(8.0).py(10.0).child(
-                text("Loading chats...")
-                    .font(k.ty.small)
-                    .color(k.c.text_muted),
-            ),
-        );
+        sb = sb.child(skeleton::sidebar_rows(6, k));
     } else if s.sessions.is_empty() {
         sb = sb.child(
             el().px(8.0).py(10.0).child(
@@ -178,6 +172,7 @@ pub fn view(
 
 fn section_label(label: &str, k: &Kit) -> El {
     let mut r = row()
+        .key(format!("sb-sec-{label}"))
         .w_full()
         .center_y()
         .gap(5.0)
@@ -377,6 +372,9 @@ fn group_block(
             .danger(true)
             .on_select(move |s: &mut AppState| {
                 s.close_popovers();
+                for sid in &member_ids {
+                    s.invalidate_cached_session(sid);
+                }
                 s.send_cmd(BackendCmd::ArchiveGroup {
                     group: gid_arc.clone(),
                     sessions: member_ids.clone(),
@@ -482,6 +480,7 @@ fn chat_row(
                 .on_select(move |s: &mut AppState| {
                     s.close_popovers();
                     s.sessions.retain(|x| x.id != id_arc);
+                    s.invalidate_cached_session(&id_arc);
                     s.send_cmd(BackendCmd::ArchiveSession {
                         session: id_arc.clone(),
                         archived: true,
@@ -520,9 +519,9 @@ fn small_dot(color: Color) -> El {
 }
 
 fn footer(s: &AppState, k: &Kit, layer: &mut Vec<El>, phone: bool, safe_bottom: f32) -> El {
-    let conn_color = if !s.connected && !s.demo_mode {
+    let conn_color = if !s.connected && s.connection_settled && !s.demo_mode {
         k.c.danger.icon
-    } else if !s.linked && !s.demo_mode {
+    } else if (!s.connected || !s.linked) && !s.demo_mode {
         k.c.warning.icon
     } else {
         k.c.success.icon
@@ -541,7 +540,7 @@ fn footer(s: &AppState, k: &Kit, layer: &mut Vec<El>, phone: bool, safe_bottom: 
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
         .child(el().pl(4.0).child(dot(conn_color)));
 
-    if !s.connected && !s.demo_mode {
+    if !s.connected && s.connection_settled && !s.demo_mode {
         bar = bar.child(
             text("nako is offline")
                 .font(k.ty.small)

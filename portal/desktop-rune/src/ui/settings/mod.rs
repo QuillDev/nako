@@ -7,7 +7,7 @@ use crate::config::ThemePref;
 use crate::icons;
 use crate::state::{AppState, SettingsPage};
 use crate::theme::accent_soft;
-use crate::ui::{is_phone, page_header, page_header_with_back};
+use crate::ui::{is_phone, page_header, page_header_with_back, skeleton};
 use rune::{Color, Cx, El, Icon, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
@@ -514,11 +514,7 @@ fn account_page(s: &AppState, k: &Kit) -> El {
 
     let mut list = col().w_full().gap(4.0);
     if !s.settings.passkeys_loaded && !s.demo_mode {
-        list = list.child(
-            text("Loading passkeys...")
-                .font(k.ty.text_small)
-                .color(k.c.text_muted),
-        );
+        list = list.child(skeleton::list_rows(2, false, k));
     } else if s.settings.passkeys.is_empty() {
         list = list.child(
             text("No passkeys registered.")

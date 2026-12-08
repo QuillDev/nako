@@ -2,11 +2,11 @@ use crate::backend::BackendCmd;
 use crate::icons;
 use crate::model::{DocContentResponse, DocSummary};
 use crate::state::AppState;
-use crate::ui::{is_phone, page_header, page_header_with_back};
+use crate::ui::{is_phone, page_header, page_header_with_back, skeleton};
 use rune::{Color, Cx, El, Icon, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Collapsible, ControlSize, IconButton,
-    IconButtonVariant, Kit, Markdown, SegmentedControl, Spinner, TextInput, scroll_bar,
+    IconButtonVariant, Kit, Markdown, SegmentedControl, TextInput, scroll_bar,
 };
 use std::collections::BTreeMap;
 
@@ -174,14 +174,7 @@ fn docs_rail(s: &AppState, k: &Kit, phone: bool, safe_bottom: f32) -> El {
     let q = s.docs.search_input.text.trim();
 
     if s.docs.searching {
-        list = list.child(
-            row()
-                .center_y()
-                .gap(8.0)
-                .padding(8.0)
-                .child(Spinner::new().size(14.0).build(k))
-                .child(text("Searching...").font(k.ty.small).color(k.c.text_muted)),
-        );
+        list = list.child(skeleton::list_rows(4, true, k));
     } else if q.len() >= 2 && !s.demo_mode {
         if s.docs.search_hits.is_empty() {
             list = list.child(
@@ -213,9 +206,10 @@ fn docs_rail(s: &AppState, k: &Kit, phone: bool, safe_bottom: f32) -> El {
                             Color::TRANSPARENT
                         })
                         .hover_fill(k.c.hover)
-                        .on_press(move |s: &mut AppState| {
+                        .on_press_tx(move |s: &mut AppState, tx| {
                             s.docs.active_doc_id = Some(doc_id.clone());
                             s.docs.loading_doc = true;
+                            tx.settle();
                             s.send_cmd(BackendCmd::LoadDocItem {
                                 id: doc_id.clone(),
                                 tab: tab.clone(),
@@ -237,14 +231,7 @@ fn docs_rail(s: &AppState, k: &Kit, phone: bool, safe_bottom: f32) -> El {
             }
         }
     } else if s.docs.loading_list && s.docs.list.is_none() {
-        list = list.child(
-            row()
-                .center_y()
-                .gap(8.0)
-                .padding(8.0)
-                .child(Spinner::new().size(14.0).build(k))
-                .child(text("Loading docs...").font(k.ty.small).color(k.c.text_muted)),
-        );
+        list = list.child(skeleton::list_rows(6, false, k));
     } else if let Some(ref resp) = s.docs.list {
         if !resp.sync_error.is_empty() {
             list = list.child(
@@ -314,8 +301,9 @@ fn docs_rail(s: &AppState, k: &Kit, phone: bool, safe_bottom: f32) -> El {
                                 Color::TRANSPARENT
                             })
                             .hover_fill(k.c.hover)
-                            .on_press(move |s: &mut AppState| {
+                            .on_press_tx(move |s: &mut AppState, tx| {
                                 s.docs.active_doc_id = Some(id.clone());
+                                tx.settle();
                                 if !s.demo_mode {
                                     s.docs.loading_doc = true;
                                     s.send_cmd(BackendCmd::LoadDocItem {
@@ -403,17 +391,7 @@ fn docs_reader(
         .pb(16.0 + safe_bottom);
 
     if s.docs.loading_doc {
-        inner = inner.child(
-            row()
-                .center_y()
-                .gap(8.0)
-                .child(Spinner::new().size(14.0).build(k))
-                .child(
-                    text("Loading document...")
-                        .font(k.ty.text_small)
-                        .color(k.c.text_muted),
-                ),
-        );
+        inner = inner.child(skeleton::doc_reader(k));
     } else if let Some(ref content) = s.docs.content {
         inner = render_doc_content(inner, content, k);
     } else {

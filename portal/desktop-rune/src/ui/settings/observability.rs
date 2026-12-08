@@ -2,10 +2,11 @@ use crate::backend::BackendCmd;
 use crate::icons;
 use crate::model::{format_datetime, format_duration_ms};
 use crate::state::AppState;
+use crate::ui::skeleton;
 use rune::{Color, El, col, el, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Progress, SegmentedControl,
-    Spinner, Switch, TextInput,
+    Switch, TextInput,
 };
 
 pub fn errors_page(s: &AppState, k: &Kit) -> El {
@@ -47,17 +48,7 @@ pub fn errors_page(s: &AppState, k: &Kit) -> El {
 
     let mut list = col().w_full().gap(4.0).child(controls);
     if s.settings.errors_loading && s.settings.errors.is_empty() {
-        list = list.child(
-            row()
-                .center_y()
-                .gap(8.0)
-                .child(Spinner::new().size(14.0).build(k))
-                .child(
-                    text("Loading errors...")
-                        .font(k.ty.text_small)
-                        .color(k.c.text_muted),
-                ),
-        );
+        list = list.child(skeleton::list_rows(5, true, k));
     } else if s.settings.errors.is_empty() {
         list = list.child(
             text("No errors recorded.")
@@ -201,17 +192,7 @@ pub fn performance_page(s: &AppState, k: &Kit) -> El {
 
     let mut list = col().w_full().gap(2.0);
     if s.settings.timings_loading && s.settings.timings.is_empty() {
-        list = list.child(
-            row()
-                .center_y()
-                .gap(8.0)
-                .child(Spinner::new().size(14.0).build(k))
-                .child(
-                    text("Loading turn timings...")
-                        .font(k.ty.text_small)
-                        .color(k.c.text_muted),
-                ),
-        );
+        list = list.child(skeleton::list_rows(6, false, k));
     } else if s.settings.timings.is_empty() {
         list = list.child(
             text("No turn timings recorded yet.")
@@ -303,15 +284,7 @@ fn format_reset_time(raw: &str) -> Option<String> {
 /// Settings > Usage: flat hairline-separated provider sections with real ProviderMarks & Progress bars.
 pub fn usage_page(s: &AppState, k: &Kit) -> El {
     if s.settings.usage_loading && s.settings.usage.is_none() {
-        return row()
-            .center_y()
-            .gap(8.0)
-            .child(Spinner::new().size(14.0).build(k))
-            .child(
-                text("Loading usage...")
-                    .font(k.ty.text_small)
-                    .color(k.c.text_muted),
-            );
+        return skeleton::usage_page(k);
     }
     if s.settings.usage_unavailable {
         return text("Unavailable on this portal.")
@@ -582,17 +555,7 @@ pub fn logs_page(s: &AppState, k: &Kit) -> El {
 
     let mut list = col().w_full().gap(2.0).child(filters);
     if s.settings.log_loading && s.settings.log_rows.is_empty() {
-        list = list.child(
-            row()
-                .center_y()
-                .gap(8.0)
-                .child(Spinner::new().size(14.0).build(k))
-                .child(
-                    text("Loading gateway logs...")
-                        .font(k.ty.text_small)
-                        .color(k.c.text_muted),
-                ),
-        );
+        list = list.child(skeleton::gateway_log_rows(6, k));
     } else if s.settings.log_rows.is_empty() {
         list = list.child(
             text("No gateway log entries match.")

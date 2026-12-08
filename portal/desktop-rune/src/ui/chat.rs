@@ -6,12 +6,12 @@ use crate::model::{
 };
 use crate::state::{ActivePopover, ActiveRoute, AppState};
 use crate::theme::{group_color, user_bubble};
-use crate::ui::{avatar_el, page_header};
+use crate::ui::{avatar_el, page_header, skeleton};
 use rune::{Color, Cx, El, ScrollSpec, SurfaceFit, TextStyle, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Collapsible, ControlSize, CopyButton, FindBar,
     FindBarAppearance, IconButton, IconButtonVariant, Kit, Markdown, MarkdownStyle, Placement,
-    Popover, Spinner, TextInput, scroll_bar,
+    Popover, Skeleton, Spinner, TextInput, scroll_bar,
 };
 
 const APPROVAL_LABELS: &[(&str, &str)] = &[
@@ -323,23 +323,28 @@ pub fn body(s: &AppState, k: &Kit, cx: &Cx<AppState>, _layer: &mut Vec<El>) -> E
 
     match &s.route {
         ActiveRoute::NewChat => outer.child(empty_new_chat(s, k)),
-        ActiveRoute::Chat(_) => {
-            if s.loading_session && s.current.is_none() {
+        ActiveRoute::Chat(id) => {
+            if let Some(cur) = s.current.as_ref().filter(|cur| &cur.session == id) {
+                outer.child(transcript_view(s, cur, k, phone))
+            } else if s.loading_session {
+                let pad_x = if phone { 12.0 } else { 24.0 };
                 outer.child(
                     col()
+                        .key("chat-loading-skeleton")
                         .grow(1.0)
+                        .min_h(0.0)
                         .w_full()
-                        .center()
-                        .gap(10.0)
-                        .child(Spinner::new().build(k))
+                        .items_center()
+                        .clip_soft(0.0)
                         .child(
-                            text("Loading chat...")
-                                .font(k.ty.text_small)
-                                .color(k.c.text_muted),
+                            col()
+                                .w_full()
+                                .max_w(780.0)
+                                .px(pad_x)
+                                .py(16.0)
+                                .child(skeleton::turn_skeletons(3, k)),
                         ),
                 )
-            } else if let Some(ref cur) = s.current {
-                outer.child(transcript_view(s, cur, k, phone))
             } else {
                 outer.child(empty_new_chat(s, k))
             }
@@ -442,27 +447,17 @@ fn transcript_view(s: &AppState, cur: &crate::model::OpenSession, k: &Kit, phone
     if let Some(before) = cur.older_cursor() {
         let sentinel_key = format!("older-sentinel-{}-{before}", cur.session);
         stream = stream.child(
-            row()
+            col()
                 .key(sentinel_key)
                 .no_scroll_anchor()
                 .w_full()
-                .justify_center()
                 .on_visible(|s: &mut AppState, visible, _| {
                     if visible {
                         s.load_older();
                     }
                 })
-                .child(
-                    Button::new(if s.loading_older {
-                        "Loading earlier messages..."
-                    } else {
-                        "Load earlier messages"
-                    })
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut AppState| s.load_older())
-                    .build(k),
-                ),
+                .on_press(|s: &mut AppState| s.load_older())
+                .child(skeleton::turn_skeletons(2, k)),
         );
     }
 
@@ -1104,24 +1099,52 @@ fn media_strip(
         let full_url = format!("{}{}", s.origin_str(), api_url);
         let filename = path.rsplit(['/', '\\']).next().unwrap_or(path);
 
-        if is_image_path(path)
-            && let Some(img) = s.fetched_images.get(&api_url)
-        {
-            let open_key = api_url.clone();
-            let thumb = el()
-                .key(format!("img-{api_url}"))
-                .role("button")
-                .label(format!("View {filename}"))
-                .size(220.0, 150.0)
-                .radius(10.0)
-                .clip_rounded(10.0)
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_base)
-                .pixels_fit(img.pixels(), SurfaceFit::Fit)
-                .on_press(move |s: &mut AppState| {
-                    s.open_lightbox(open_key.clone());
-                });
-            strip = strip.child(thumb);
+        if is_image_path(path) {
+            if let Some(img) = s.fetched_images.get(&api_url) {
+                let open_key = api_url.clone();
+                let thumb = el()
+                    .key(format!("img-{api_url}"))
+                    .role("button")
+                    .label(format!("View {filename}"))
+                    .size(220.0, 150.0)
+                    .radius(10.0)
+                    .clip_rounded(10.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_base)
+                    .pixels_fit(img.pixels(), SurfaceFit::Fit)
+                    .on_press(move |s: &mut AppState| {
+                        s.open_lightbox(open_key.clone());
+                    });
+                strip = strip.child(thumb);
+            } else if s.failed_images.contains(&api_url) {
+                strip = strip.child(
+                    col()
+                        .key(format!("img-{api_url}"))
+                        .size(220.0, 150.0)
+                        .radius(10.0)
+                        .center()
+                        .gap(6.0)
+                        .px(12.0)
+                        .fill(k.c.layer_01)
+                        .border(1.0, k.c.border_base)
+                        .child(icon(&icons::PAPERCLIP, 16.0).color(k.c.icon_faint))
+                        .child(
+                            text(filename)
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .truncate(),
+                        ),
+                );
+            } else {
+                strip = strip.child(
+                    Skeleton::new()
+                        .size(220.0, 150.0)
+                        .radius(10.0)
+                        .color(k.c.layer_02)
+                        .build(k)
+                        .key(format!("img-{api_url}")),
+                );
+            }
             continue;
         }
 

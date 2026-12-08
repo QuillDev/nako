@@ -1110,3 +1110,369 @@ fn session_paging_loads_earlier_pages_when_cursor_is_nonzero_and_preserves_histo
         "switching to a tall session should open at the bottom without spuriously loading older pages"
     );
 }
+
+#[test]
+fn switching_chats_uses_skeletons_for_uncached_and_cache_for_visited() {
+    use crate::model::{HistoryMessage, OpenSession, SessionRow};
+
+    let mut state = test_state();
+    state.screen = crate::state::Screen::Main;
+    state.connected = true;
+    state.linked = true;
+    state.sessions_loaded = true;
+    state.sessions = vec![
+        SessionRow {
+            id: "ses-a".into(),
+            title: "Alpha".into(),
+            started_at: 1_796_697_000.0,
+            ..Default::default()
+        },
+        SessionRow {
+            id: "ses-b".into(),
+            title: "Beta".into(),
+            started_at: 1_796_697_100.0,
+            ..Default::default()
+        },
+    ];
+    state.route = ActiveRoute::Chat("ses-a".into());
+
+    let mut rt = new_runtime(state);
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::SessionLoaded {
+                session: OpenSession {
+                    session: "ses-a".into(),
+                    title: "Alpha".into(),
+                    messages: vec![HistoryMessage::User {
+                        text: "hello from alpha".into(),
+                        row_id: Some(Value::from(100)),
+                        timestamp: Some(1_796_697_000.0),
+                        images: None,
+                        steered: None,
+                        sender: None,
+                        origin: None,
+                    }],
+                    refresh_from: Some(100),
+                    ..Default::default()
+                },
+                refresh: false,
+                since: None,
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("u-100").is_some());
+
+    // Switching to uncached ses-b should immediately clear the stale ses-a transcript and show turn skeletons.
+    rt.update(|s, tx| s.open_session("ses-b".into(), tx));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find("u-100").is_none(),
+        "stale transcript from previous session should not remain visible while loading another chat"
+    );
+    assert!(
+        rt.find("chat-loading-skeleton").is_some(),
+        "loading an uncached chat should render turn skeletons"
+    );
+
+    // Deliver ses-b.
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::SessionLoaded {
+                session: OpenSession {
+                    session: "ses-b".into(),
+                    title: "Beta".into(),
+                    messages: vec![HistoryMessage::User {
+                        text: "hello from beta".into(),
+                        row_id: Some(Value::from(200)),
+                        timestamp: Some(1_796_697_100.0),
+                        images: None,
+                        steered: None,
+                        sender: None,
+                        origin: None,
+                    }],
+                    refresh_from: Some(200),
+                    ..Default::default()
+                },
+                refresh: false,
+                since: None,
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("u-200").is_some());
+
+    // Switching back to already-visited ses-a restores from LRU cache immediately without flashing skeletons.
+    rt.update(|s, tx| s.open_session("ses-a".into(), tx));
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.loading_session);
+    assert!(
+        rt.find("chat-loading-skeleton").is_none(),
+        "returning to a cached chat should not flash loading skeletons"
+    );
+    assert!(
+        rt.find("u-100").is_some(),
+        "returning to a cached chat should render its messages immediately"
+    );
+}
+
+#[test]
+fn turn_completed_keeps_live_reply_until_saved_session_arrives() {
+    use crate::model::{HistoryMessage, LiveMessage, OpenSession};
+
+    let mut state = test_state();
+    state.screen = crate::state::Screen::Main;
+    state.connected = true;
+    state.linked = true;
+    state.sessions_loaded = true;
+    state.route = ActiveRoute::Chat("ses-live".into());
+    state.current = Some(OpenSession {
+        session: "ses-live".into(),
+        title: "Live".into(),
+        messages: vec![HistoryMessage::User {
+            text: "ping".into(),
+            row_id: Some(Value::from(500)),
+            timestamp: Some(1_796_697_000.0),
+            images: None,
+            steered: None,
+            sender: None,
+            origin: None,
+        }],
+        running: true,
+        refresh_from: Some(500),
+        ..Default::default()
+    });
+
+    let mut rt = new_runtime(state);
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::LiveMessageUpdate {
+                session: "ses-live".into(),
+                message: LiveMessage {
+                    id: "m1".into(),
+                    text: "pong from live stream".into(),
+                    after: None,
+                },
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("live-md-m1").is_some());
+
+    // TurnCompleted arrives before the refreshed session page comes back from HTTP.
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::TurnCompleted {
+                session: "ses-live".into(),
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find("live-md-m1").is_some(),
+        "streamed reply must stay visible after TurnCompleted until SessionLoaded returns the persisted reply"
+    );
+
+    // Once SessionLoaded delivers the saved assistant reply, live tail clears cleanly.
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::SessionLoaded {
+                session: OpenSession {
+                    session: "ses-live".into(),
+                    title: "Live".into(),
+                    messages: vec![HistoryMessage::Assistant {
+                        text: "pong from live stream".into(),
+                        timestamp: Some(1_796_697_005.0),
+                        reasoning: None,
+                        label: None,
+                        row_id: Some(Value::from(501)),
+                    }],
+                    running: false,
+                    refresh_from: Some(501),
+                    ..Default::default()
+                },
+                refresh: true,
+                since: Some(500),
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("a-501").is_some());
+    assert!(rt.find("live-md-m1").is_none());
+}
+
+#[test]
+fn unloaded_inline_image_reserves_thumbnail_height_without_layout_jump() {
+    use crate::backend::file_api_url;
+    use crate::model::{HistoryMessage, OpenSession};
+
+    let mut state = test_state();
+    state.screen = crate::state::Screen::Main;
+    state.connected = true;
+    state.linked = true;
+    state.sessions_loaded = true;
+    state.route = ActiveRoute::Chat("ses-img".into());
+    state.current = Some(OpenSession {
+        session: "ses-img".into(),
+        title: "Images".into(),
+        messages: vec![HistoryMessage::Assistant {
+            text: "Here is the screenshot:\nMEDIA:/tmp/shot.png".into(),
+            timestamp: Some(1_796_697_000.0),
+            reasoning: None,
+            label: None,
+            row_id: Some(Value::from(600)),
+        }],
+        ..Default::default()
+    });
+
+    let api_url = file_api_url("ses-img", "/tmp/shot.png", Some(600));
+    let img_key = format!("img-{api_url}");
+
+    let mut rt = new_runtime(state);
+    let before = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(img_key.as_str()))
+        .expect("unloaded inline image should render a keyed placeholder box matching its final thumbnail");
+    assert!(
+        (before.rect[3] - 150.0).abs() < 2.0,
+        "expected unloaded image placeholder height ~150pt, got {}",
+        before.rect[3]
+    );
+
+    // Deliver the fetched image bytes; height should remain identical (zero layout jump).
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::FileFetched {
+                url: api_url.clone(),
+                bytes: crate::state::NAKO_AVATAR_PNG.to_vec(),
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    let after = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(img_key.as_str()))
+        .expect("loaded inline image should keep the same element key");
+    assert!(
+        (after.rect[3] - before.rect[3]).abs() < 1.0,
+        "image load caused vertical layout shift: before={}, after={}",
+        before.rect[3],
+        after.rect[3]
+    );
+}
+
+#[test]
+fn group_dock_and_readonly_composer_stay_stable_while_switching_chats() {
+    use crate::model::{ChatGroup, GroupOverviewData, GroupThread, OpenSession, SessionRow};
+
+    let grp = ChatGroup {
+        id: "grp-1".into(),
+        name: "Work".into(),
+        color: "blue".into(),
+        lead_session: Some("ses-g1".into()),
+        goal: None,
+    };
+
+    let mut state = test_state();
+    state.screen = crate::state::Screen::Main;
+    state.connected = true;
+    state.linked = true;
+    state.sessions_loaded = true;
+    state.sessions = vec![
+        SessionRow {
+            id: "ses-g1".into(),
+            title: "Lead".into(),
+            started_at: 1_796_697_000.0,
+            group: Some(grp.clone()),
+            ..Default::default()
+        },
+        SessionRow {
+            id: "ses-g2".into(),
+            title: "Child".into(),
+            started_at: 1_796_697_010.0,
+            group: Some(grp.clone()),
+            ..Default::default()
+        },
+        SessionRow {
+            id: "ses-normal".into(),
+            title: "Normal".into(),
+            started_at: 1_796_697_020.0,
+            ..Default::default()
+        },
+    ];
+    state.group_overviews.insert(
+        "grp-1".into(),
+        GroupOverviewData {
+            group: grp.clone(),
+            lead_session: Some("ses-g1".into()),
+            lead: Some(GroupThread {
+                id: "ses-g1".into(),
+                title: "Lead".into(),
+                status: "idle".into(),
+                is_lead: Some(true),
+                ..Default::default()
+            }),
+            children: vec![GroupThread {
+                id: "ses-g2".into(),
+                title: "Child".into(),
+                status: "done".into(),
+                ..Default::default()
+            }],
+            now: 1_796_697_100.0,
+            ..Default::default()
+        },
+    );
+    state.route = ActiveRoute::Chat("ses-g1".into());
+    state.current = Some(OpenSession {
+        session: "ses-g1".into(),
+        title: "Lead".into(),
+        ..Default::default()
+    });
+
+    let mut rt = new_runtime(state);
+    assert!(rt.find("group-dock-top").is_some());
+    assert!(rt.find("composer-body").is_some());
+
+    // Switch to uncached sibling in the same group: group dock should NOT disappear during load.
+    rt.update(|s, tx| s.open_session("ses-g2".into(), tx));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.loading_session);
+    assert!(
+        rt.find("group-dock-top").is_some(),
+        "group dock should remain visible while switching between chats in the same group"
+    );
+    assert!(rt.find("composer-body").is_some());
+
+    // Switching from a read-only chat to an uncached normal chat must not linger the read-only banner.
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::SessionLoaded {
+                session: OpenSession {
+                    session: "ses-g2".into(),
+                    title: "Slack".into(),
+                    source: Some("slack".into()),
+                    ..Default::default()
+                },
+                refresh: false,
+                since: None,
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("composer-readonly").is_some());
+    rt.update(|s, tx| s.open_session("ses-normal".into(), tx));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find("composer-readonly").is_none(),
+        "stale read-only banner from previous chat must not linger when opening another chat"
+    );
+}

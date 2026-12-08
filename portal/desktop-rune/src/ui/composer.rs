@@ -208,8 +208,13 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
     let pad_x = if phone { 10.0 } else { 16.0 };
     let pad_b = 12.0 + safe[2].max(cx.keyboard_inset());
 
+    let matching_current = match &s.route {
+        ActiveRoute::Chat(id) => s.current.as_ref().filter(|cur| &cur.session == id),
+        _ => None,
+    };
+
     // 1. Read-only chats (Slack, Discord, Cron, etc.) show a read-only banner instead of a composer.
-    if let Some(ref cur) = s.current
+    if let Some(cur) = matching_current
         && cur.is_read_only()
     {
         super::clear_composer_rect();
@@ -245,7 +250,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
     }
 
     // 2. Pending secret request takes over the composer (matching Portal web SecretDock).
-    if let Some(ref cur) = s.current
+    if let Some(cur) = matching_current
         && let Some(req) = cur.requests.iter().find(|r| r.method == "secret")
     {
         return secret_dock_view(s, req, k, pad_x, safe, pad_b);
@@ -255,7 +260,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
     let running = if let Some((_, mt)) = mini_target {
         mt.status == "working" || s.mini_threads.get(&mt.id).is_some_and(|c| c.running)
     } else {
-        s.current.as_ref().is_some_and(|cur| cur.running)
+        matching_current.is_some_and(|cur| cur.running)
     };
     let has_text = !s.composer.text.trim().is_empty() || !s.attachments.is_empty();
     let offline = !s.connected && !s.demo_mode;
@@ -499,47 +504,26 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
 
     let set_composer_rect = super::composer_rect_writer();
     let group_top = super::group_dock::top_section(s, k);
-    let pill = if let Some(top) = group_top {
+    let mut pill = col()
+        .key("composer-pill")
+        .w_full()
+        .max_w(780.0)
+        .radius(22.0)
+        .clip_rounded(22.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_strong)
+        .on_layout_any(move |rect, tx| {
+            set_composer_rect(rect);
+            tx.live_only();
+        });
+    if let Some(top) = group_top {
+        pill = pill.child(top);
+    }
+    pill = pill.child(
         col()
-            .key("composer-pill")
+            .key("composer-body")
             .w_full()
-            .max_w(780.0)
-            .radius(22.0)
-            .clip_rounded(22.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_strong)
-            .on_layout_any(move |rect, tx| {
-                set_composer_rect(rect);
-                tx.live_only();
-            })
-            .child(top)
-            .child(
-                col()
-                    .w_full()
-                    .padding(6.0)
-                    .child(attach_slot)
-                    .child(
-                        el().key("composer-editor-wrap")
-                            .w_full()
-                            .px(4.0)
-                            .pb(2.0)
-                            .child(editor),
-                    )
-                    .child(controls_row),
-            )
-    } else {
-        col()
-            .key("composer-pill")
-            .w_full()
-            .max_w(780.0)
             .padding(6.0)
-            .radius(22.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_strong)
-            .on_layout_any(move |rect, tx| {
-                set_composer_rect(rect);
-                tx.live_only();
-            })
             .child(attach_slot)
             .child(
                 el().key("composer-editor-wrap")
@@ -548,8 +532,8 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
                     .pb(2.0)
                     .child(editor),
             )
-            .child(controls_row)
-    };
+            .child(controls_row),
+    );
 
     col()
         .key("composer-dock")

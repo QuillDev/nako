@@ -42,7 +42,8 @@ jobs:
             [[ $status == identical || $status == behind ]] || { echo "$tag is not on main" >&2; exit 1; }
           else
             tag=nightly
-            stable=$(gh release list --exclude-pre-releases --exclude-drafts -L 1 --json tagName -q '.[0].tagName')
+            stable=$(gh release list --exclude-pre-releases --exclude-drafts -L 50 --json tagName -q '[.[].tagName | select(test("^v[0-9]"))][0]')
+            [[ -n $stable ]] || { echo "no stable v* release to name the nightly after" >&2; exit 1; }
             version=${stable#v}-nightly.$(date -u +%Y%m%d%H%M%S).${GITHUB_SHA::7}
           fi
           out=$(mktemp -d)

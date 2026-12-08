@@ -503,7 +503,8 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         .child(right_btns);
 
     let set_composer_rect = super::composer_rect_writer();
-    let group_top = super::group_dock::top_section(s, k);
+    let group_top =
+        super::group_dock::top_section(s, cx.is_reduced_motion() || cx.system_reduced_motion(), k);
     let mut pill = col()
         .key("composer-pill")
         .w_full()

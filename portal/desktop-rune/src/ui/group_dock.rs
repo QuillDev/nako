@@ -30,7 +30,7 @@ pub(super) fn active_mini_thread(s: &AppState) -> Option<(&ChatGroup, &GroupThre
 
 /// Renders the group top-addon / thread list drawer / mini-chat section fused onto the top of
 /// the composer pill, matching `portal/web/src/components/portal/group-dock.tsx`.
-pub(super) fn top_section(s: &AppState, k: &Kit) -> Option<El> {
+pub(super) fn top_section(s: &AppState, reduced_motion: bool, k: &Kit) -> Option<El> {
     let ActiveRoute::Chat(ref session_id) = s.route else {
         return None;
     };
@@ -60,7 +60,7 @@ pub(super) fn top_section(s: &AppState, k: &Kit) -> Option<El> {
             .copied()
             .find(|t| t.id == mini_id)
     {
-        return Some(stage_mini_chat(s, thread, k));
+        return Some(stage_mini_chat(s, thread, reduced_motion, k));
     }
 
     let expanded = s.group_dock.stage == GroupDockStage::List;
@@ -453,7 +453,7 @@ fn archive_preview_strip(
     strip
 }
 
-fn stage_mini_chat(s: &AppState, thread: &GroupThread, k: &Kit) -> El {
+fn stage_mini_chat(s: &AppState, thread: &GroupThread, reduced_motion: bool, k: &Kit) -> El {
     let tid_open = thread.id.clone();
 
     let header = row()
@@ -547,6 +547,7 @@ fn stage_mini_chat(s: &AppState, thread: &GroupThread, k: &Kit) -> El {
             &cache.messages,
             cache.live.as_ref(),
             cache.running || thread.status == "working",
+            reduced_motion,
             k,
         ),
     };

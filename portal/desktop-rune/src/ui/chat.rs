@@ -7,7 +7,7 @@ use crate::model::{
 use crate::state::{ActivePopover, ActiveRoute, AppState};
 use crate::theme::{group_color, user_bubble};
 use crate::ui::{avatar_el, page_header, skeleton};
-use rune::{Color, Cx, El, ScrollSpec, SurfaceFit, TextStyle, col, el, icon, row, text};
+use rune::{Color, Cx, Easing, El, LoopSpec, ScrollSpec, SurfaceFit, TextStyle, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Collapsible, ControlSize, CopyButton, FindBar,
     FindBarAppearance, IconButton, IconButtonVariant, Kit, Markdown, MarkdownStyle, Placement,
@@ -155,6 +155,7 @@ pub(super) fn render_mini_transcript(
     messages: &[HistoryMessage],
     live: Option<&Live>,
     running: bool,
+    reduced_motion: bool,
     k: &Kit,
 ) -> El {
     let blocks = build_transcript_blocks(messages, &[]);
@@ -165,7 +166,14 @@ pub(super) fn render_mini_transcript(
     if let Some(live) = live {
         let live_tail = build_live_tail(messages, live, running);
         if !live_tail.is_empty() {
-            stream = stream.child(render_live_turn(s, session_id, &live_tail, k));
+            stream = stream.child(render_live_turn(
+                s,
+                session_id,
+                &live_tail,
+                k.c.layer_01,
+                reduced_motion,
+                k,
+            ));
         }
     }
     let viewport = col()
@@ -325,7 +333,13 @@ pub fn body(s: &AppState, k: &Kit, cx: &Cx<AppState>, _layer: &mut Vec<El>) -> E
         ActiveRoute::NewChat => outer.child(empty_new_chat(s, k)),
         ActiveRoute::Chat(id) => {
             if let Some(cur) = s.current.as_ref().filter(|cur| &cur.session == id) {
-                outer.child(transcript_view(s, cur, k, phone))
+                outer.child(transcript_view(
+                    s,
+                    cur,
+                    k,
+                    phone,
+                    cx.is_reduced_motion() || cx.system_reduced_motion(),
+                ))
             } else if s.loading_session {
                 let pad_x = if phone { 12.0 } else { 24.0 };
                 outer.child(
@@ -427,7 +441,13 @@ fn empty_new_chat(s: &AppState, k: &Kit) -> El {
         .child(text(greeting).font(k.ty.body_medium).color(k.c.text_base))
 }
 
-fn transcript_view(s: &AppState, cur: &crate::model::OpenSession, k: &Kit, phone: bool) -> El {
+fn transcript_view(
+    s: &AppState,
+    cur: &crate::model::OpenSession,
+    k: &Kit,
+    phone: bool,
+    reduced_motion: bool,
+) -> El {
     let notes = s
         .command_notes
         .get(&cur.session)
@@ -501,7 +521,14 @@ fn transcript_view(s: &AppState, cur: &crate::model::OpenSession, k: &Kit, phone
 
     let live_tail = build_live_tail(&cur.messages, &s.live, cur.running);
     if !live_tail.is_empty() {
-        stream = stream.child(render_live_turn(s, &cur.session, &live_tail, k));
+        stream = stream.child(render_live_turn(
+            s,
+            &cur.session,
+            &live_tail,
+            k.c.bg_base,
+            reduced_motion,
+            k,
+        ));
     }
 
     if let Some(ref queued) = cur.queued {
@@ -1021,7 +1048,50 @@ fn render_tools_group(s: &AppState, key: String, steps: &[ToolStep], k: &Kit) ->
     collapsible.build(k).key(key)
 }
 
-fn render_live_turn(s: &AppState, session_id: &str, tail: &LiveTail, k: &Kit) -> El {
+fn working_shimmer(status: &str, surface_bg: Color, reduced_motion: bool, k: &Kit) -> El {
+    let mut wrapper = row()
+        .key("working-shimmer")
+        .self_start()
+        .w_fit()
+        .clip_soft(0.0)
+        .child(text(status).font(k.ty.body).color(k.c.text_muted));
+
+    if !reduced_motion {
+        // Matches portal/web <Shimmer>: 250%-wide strip sweeping left-to-right over 2s
+        // (CSS background-position 100% -> 0%, i.e. -0.6..=0.0 of strip width), with a
+        // linear background-colored band centered at 50% ± ~10.5% over muted text.
+        let clear = surface_bg.alpha(0.0);
+        let sweep = el()
+            .key("working-shimmer-sweep")
+            .absolute(0.0, 0.0)
+            .w_frac(2.5)
+            .h_full()
+            .linear_gradient(
+                std::f32::consts::FRAC_PI_2,
+                [
+                    (0.0, clear),
+                    (0.39, clear),
+                    (0.5, surface_bg),
+                    (0.61, clear),
+                    (1.0, clear),
+                ],
+            )
+            .looping(LoopSpec::slide(2.0, [-0.6, 0.0], [0.0, 0.0]).easing(Easing::LINEAR))
+            .a11y_hidden();
+        wrapper = wrapper.child(sweep);
+    }
+
+    wrapper
+}
+
+fn render_live_turn(
+    s: &AppState,
+    session_id: &str,
+    tail: &LiveTail,
+    surface_bg: Color,
+    reduced_motion: bool,
+    k: &Kit,
+) -> El {
     let mut live_col = col().key("live-turn").w_full().gap(10.0);
 
     for item in &tail.items {
@@ -1051,17 +1121,11 @@ fn render_live_turn(s: &AppState, session_id: &str, tail: &LiveTail, k: &Kit) ->
 
     if tail.show_working {
         let status = if tail.handoff_running {
-            "Starting a new thread..."
+            "starting a new thread\u{2026}"
         } else {
-            "Working..."
+            "working\u{2026}"
         };
-        live_col = live_col.child(
-            row()
-                .center_y()
-                .gap(8.0)
-                .child(Spinner::new().size(14.0).build(k))
-                .child(text(status).font(k.ty.text_small).color(k.c.text_muted)),
-        );
+        live_col = live_col.child(working_shimmer(status, surface_bg, reduced_motion, k));
     }
 
     live_col

@@ -3,7 +3,8 @@ use crate::auth;
 use crate::model::{
     AgentBuild, ArchivedSession, BackgroundProcess, ChatGroup, CommandItem, DesktopInfo,
     DocContentResponse, DocsListResponse, DocsSearchResponse, EnvironmentsData, ErrorPage,
-    GatewayLogPage, Live, LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me,
+    GatewayLogPage, GroupArchiveIdleResult, GroupOverviewData, Live, LiveMessage, LiveTool,
+    McpCatalogEntry, McpList, McpTestResult, Me,
     ModelChoice, ModelFavorite, ModelPicks, ModelPreset, ModelSelection, OpenSession, Passkey,
     PortalRequest, ProfilesState, ProviderInfo, QueuedMessage, SearchHit, SecretInfo, SessionRow,
     TimingsPage, TurnTimeline, UsageData, VoiceSettings,
@@ -138,6 +139,23 @@ pub enum BackendCmd {
 
     // Groups
     LoadGroups,
+    LoadGroupOverview {
+        group: String,
+    },
+    ArchiveIdleInGroup {
+        group: String,
+        dry_run: bool,
+    },
+    LoadMiniThread {
+        session: String,
+        since: Option<i64>,
+    },
+    SendMiniMessage {
+        session: String,
+        group: String,
+        text: String,
+        files: Vec<UploadFile>,
+    },
     CreateGroup {
         name: String,
         assign_session: Option<String>,
@@ -411,6 +429,27 @@ pub enum BackendEvent {
         bytes: Vec<u8>,
     },
     GroupsLoaded(Vec<ChatGroup>),
+    GroupOverviewLoaded {
+        group: String,
+        data: Box<GroupOverviewData>,
+    },
+    GroupOverviewFailed {
+        group: String,
+        error: String,
+    },
+    GroupArchiveIdleResult {
+        group: String,
+        result: GroupArchiveIdleResult,
+    },
+    MiniThreadLoaded {
+        session: String,
+        opened: Box<OpenSession>,
+        since: Option<i64>,
+    },
+    MiniThreadFailed {
+        session: String,
+        error: String,
+    },
     RemoteInvalidated(&'static str),
 
     // Settings events
@@ -786,52 +825,12 @@ async fn run_worker(
                     let emit = emit.clone();
                     spawn_task(async move {
                         let since = since.filter(|&s| s > 0);
-                        let path = match since {
-                            Some(from) => format!(
-                                "/api/sessions/{}?paging=row&since={from}",
-                                encode_seg(&id)
-                            ),
-                            None => format!("/api/sessions/{}?paging=row", encode_seg(&id)),
-                        };
-                        match c.get_json::<OpenSession>(&path).await {
-                            Ok(mut session) => {
-                                let mut from_cursor = since.unwrap_or(0);
-                                let mut next = session.next.filter(|&n| n > from_cursor);
-                                while let Some(from) = next {
-                                    from_cursor = from;
-                                    let p = format!(
-                                        "/api/sessions/{}?paging=row&since={from}",
-                                        encode_seg(&id)
-                                    );
-                                    match c.get_json::<OpenSession>(&p).await {
-                                        Ok(page) => {
-                                            session.messages.extend(page.messages);
-                                            session.title = page.title;
-                                            session.running = page.running;
-                                            session.status = page.status;
-                                            session.requests = page.requests;
-                                            session.live = page.live;
-                                            session.queued = page.queued;
-                                            session.prs = page.prs;
-                                            session.moved_to = page.moved_to;
-                                            if page.refresh_from.is_some() {
-                                                session.refresh_from = page.refresh_from;
-                                            }
-                                            next = page.next.filter(|&n| n > from_cursor);
-                                        }
-                                        Err(_) => break,
-                                    }
-                                }
-                                if session.refresh_from.is_none() {
-                                    session.refresh_from =
-                                        crate::model::last_row_id(&session.messages).or(since);
-                                }
-                                emit(BackendEvent::SessionLoaded {
-                                    session,
-                                    refresh,
-                                    since,
-                                });
-                            }
+                        match fetch_session_page(&c, &id, since).await {
+                            Ok(session) => emit(BackendEvent::SessionLoaded {
+                                session,
+                                refresh,
+                                since,
+                            }),
                             Err(e) if e == "401" => emit(BackendEvent::SignedOut),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
@@ -1301,6 +1300,171 @@ async fn run_worker(
                 }
             }
 
+            BackendCmd::LoadGroupOverview { group } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        let path = format!("/api/groups/{}", encode_seg(&group));
+                        match c.get_json::<GroupOverviewData>(&path).await {
+                            Ok(data) => emit(BackendEvent::GroupOverviewLoaded {
+                                group,
+                                data: Box::new(data),
+                            }),
+                            Err(e) if e == "401" => emit(BackendEvent::SignedOut),
+                            Err(error) => emit(BackendEvent::GroupOverviewFailed { group, error }),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::ArchiveIdleInGroup { group, dry_run } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        let path = format!("/api/groups/{}/archive-idle", encode_seg(&group));
+                        match c
+                            .post_json::<GroupArchiveIdleResult>(&path, json!({ "dry_run": dry_run }))
+                            .await
+                        {
+                            Ok(result) => {
+                                emit(BackendEvent::GroupArchiveIdleResult {
+                                    group: group.clone(),
+                                    result,
+                                });
+                                if !dry_run {
+                                    let ov_path = format!("/api/groups/{}", encode_seg(&group));
+                                    if let Ok(data) =
+                                        c.get_json::<GroupOverviewData>(&ov_path).await
+                                    {
+                                        emit(BackendEvent::GroupOverviewLoaded {
+                                            group,
+                                            data: Box::new(data),
+                                        });
+                                    }
+                                    if let Ok(rows) =
+                                        c.get_json::<Vec<SessionRow>>("/api/sessions").await
+                                    {
+                                        emit(BackendEvent::SessionsLoaded(rows));
+                                    }
+                                }
+                            }
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadMiniThread { session, since } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        let since = since.filter(|&s| s > 0);
+                        match fetch_session_page(&c, &session, since).await {
+                            Ok(opened) => emit(BackendEvent::MiniThreadLoaded {
+                                session,
+                                opened: Box::new(opened),
+                                since,
+                            }),
+                            Err(e) if e == "401" => emit(BackendEvent::SignedOut),
+                            Err(error) => emit(BackendEvent::MiniThreadFailed { session, error }),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::SendMiniMessage {
+                session,
+                group,
+                text,
+                files,
+            } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        let mut form = reqwest::multipart::Form::new().text("text", text);
+                        for file in files {
+                            match file {
+                                UploadFile::Bytes { name, bytes } => {
+                                    let part =
+                                        reqwest::multipart::Part::bytes(bytes).file_name(name);
+                                    form = form.part("file", part);
+                                }
+                                UploadFile::Handle(handle) => match handle.read().await {
+                                    Ok(bytes) => {
+                                        let name = if handle.name().is_empty() {
+                                            "attachment".to_owned()
+                                        } else {
+                                            handle.name().to_owned()
+                                        };
+                                        let part = reqwest::multipart::Part::bytes(bytes)
+                                            .file_name(name);
+                                        form = form.part("file", part);
+                                    }
+                                    Err(e) => {
+                                        emit(BackendEvent::Error(format!(
+                                            "Could not read attachment {}: {e}",
+                                            handle.name()
+                                        )));
+                                        return;
+                                    }
+                                },
+                                UploadFile::Path(path) => {
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    if let Ok(bytes) = tokio::fs::read(&path).await {
+                                        let name = path
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("attachment")
+                                            .to_owned();
+                                        let part =
+                                            reqwest::multipart::Part::bytes(bytes).file_name(name);
+                                        form = form.part("file", part);
+                                    }
+                                    #[cfg(target_arch = "wasm32")]
+                                    let _ = path;
+                                }
+                            }
+                        }
+                        let endpoint =
+                            format!("/api/sessions/{}/messages", encode_seg(&session));
+                        match c.post(&endpoint).multipart(form).send().await {
+                            Ok(r) => {
+                                let status = r.status();
+                                let body = r.text().await.unwrap_or_default();
+                                if status.as_u16() == 401 {
+                                    emit(BackendEvent::SignedOut);
+                                } else if !status.is_success() {
+                                    emit(BackendEvent::Error(extract_error(
+                                        &body,
+                                        status.as_u16(),
+                                    )));
+                                } else {
+                                    if let Ok(opened) =
+                                        fetch_session_page(&c, &session, None).await
+                                    {
+                                        emit(BackendEvent::MiniThreadLoaded {
+                                            session,
+                                            opened: Box::new(opened),
+                                            since: None,
+                                        });
+                                    }
+                                    let ov_path = format!("/api/groups/{}", encode_seg(&group));
+                                    if let Ok(data) =
+                                        c.get_json::<GroupOverviewData>(&ov_path).await
+                                    {
+                                        emit(BackendEvent::GroupOverviewLoaded {
+                                            group,
+                                            data: Box::new(data),
+                                        });
+                                    }
+                                }
+                            }
+                            Err(e) => emit(BackendEvent::Error(format!("Send failed: {e}"))),
+                        }
+                    });
+                }
+            }
+
             BackendCmd::CreateGroup {
                 name,
                 assign_session,
@@ -1364,10 +1528,16 @@ async fn run_worker(
                         let path = format!("/api/groups/{}", encode_seg(&group));
                         if let Err(e) = c.post_json::<Value>(&path, body).await {
                             emit(BackendEvent::Error(e));
-                        } else if let Ok(rows) =
-                            c.get_json::<Vec<SessionRow>>("/api/sessions").await
-                        {
-                            emit(BackendEvent::SessionsLoaded(rows));
+                        } else {
+                            if let Ok(rows) = c.get_json::<Vec<SessionRow>>("/api/sessions").await {
+                                emit(BackendEvent::SessionsLoaded(rows));
+                            }
+                            if let Ok(data) = c.get_json::<GroupOverviewData>(&path).await {
+                                emit(BackendEvent::GroupOverviewLoaded {
+                                    group,
+                                    data: Box::new(data),
+                                });
+                            }
                         }
                     });
                 }
@@ -2713,6 +2883,46 @@ fn handle_ws_frame(raw: &str, emit: &std::sync::Arc<dyn Fn(BackendEvent) + Send 
         }
         _ => {}
     }
+}
+
+async fn fetch_session_page(
+    c: &SessionCreds,
+    id: &str,
+    since: Option<i64>,
+) -> Result<OpenSession, String> {
+    let path = match since {
+        Some(from) => format!("/api/sessions/{}?paging=row&since={from}", encode_seg(id)),
+        None => format!("/api/sessions/{}?paging=row", encode_seg(id)),
+    };
+    let mut session = c.get_json::<OpenSession>(&path).await?;
+    let mut from_cursor = since.unwrap_or(0);
+    let mut next = session.next.filter(|&n| n > from_cursor);
+    while let Some(from) = next {
+        from_cursor = from;
+        let p = format!("/api/sessions/{}?paging=row&since={from}", encode_seg(id));
+        match c.get_json::<OpenSession>(&p).await {
+            Ok(page) => {
+                session.messages.extend(page.messages);
+                session.title = page.title;
+                session.running = page.running;
+                session.status = page.status;
+                session.requests = page.requests;
+                session.live = page.live;
+                session.queued = page.queued;
+                session.prs = page.prs;
+                session.moved_to = page.moved_to;
+                if page.refresh_from.is_some() {
+                    session.refresh_from = page.refresh_from;
+                }
+                next = page.next.filter(|&n| n > from_cursor);
+            }
+            Err(_) => break,
+        }
+    }
+    if session.refresh_from.is_none() {
+        session.refresh_from = crate::model::last_row_id(&session.messages).or(since);
+    }
+    Ok(session)
 }
 
 pub fn encode_seg(raw: &str) -> String {

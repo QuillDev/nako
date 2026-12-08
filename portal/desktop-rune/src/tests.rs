@@ -57,14 +57,26 @@ fn interactive_navigation_sidebar_docs_and_all_settings_pages() {
     rt.click("sb-row-ses-pin-1");
     assert_eq!(rt.state.route, ActiveRoute::Chat("ses-pin-1".into()));
 
-    // Folding and unfolding a sidebar group hides/shows its member rows.
-    assert!(rt.find("sb-row-ses-rune-2").is_some());
-    rt.click("grp-hdr-grp-rune");
-    assert!(rt.state.folded_groups.contains("grp-rune"));
+    // Sidebar groups stay collapsed to a single row (no inline child rows); clicking opens the group's main chat.
+    assert!(rt.find("sb-row-ses-rune-1").is_none());
     assert!(rt.find("sb-row-ses-rune-2").is_none());
     rt.click("grp-hdr-grp-rune");
-    assert!(!rt.state.folded_groups.contains("grp-rune"));
-    assert!(rt.find("sb-row-ses-rune-2").is_some());
+    assert_eq!(rt.state.route, ActiveRoute::Chat("ses-rune-1".into()));
+
+    // Inside a grouped chat with peer threads, the composer top-addon dock exposes child threads and mini-chat.
+    assert!(rt.find("group-dock-toggle").is_some());
+    rt.click("group-dock-toggle");
+    assert!(rt.find("group-dock-thread-ses-rune-2").is_some());
+    rt.click("group-dock-thread-ses-rune-2");
+    assert!(rt.find("group-mini-back").is_some());
+    rt.key(escape_key());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("group-dock-thread-ses-rune-2").is_some());
+    rt.click("group-dock-open-ses-rune-2");
+    assert_eq!(rt.state.route, ActiveRoute::Chat("ses-rune-2".into()));
+    assert!(rt.find("group-back-chip").is_some());
+    rt.click("group-back-chip");
+    assert_eq!(rt.state.route, ActiveRoute::Chat("ses-rune-1".into()));
 
     // Right-click group header opens native context menu; Escape closes it.
     let (gx, gy) = rt.find("grp-hdr-grp-rune").expect("group header bounds");

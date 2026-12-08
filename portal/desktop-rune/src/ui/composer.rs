@@ -251,7 +251,12 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         return secret_dock_view(s, req, k, pad_x, safe, pad_b);
     }
 
-    let running = s.current.as_ref().is_some_and(|cur| cur.running);
+    let mini_target = super::group_dock::active_mini_thread(s);
+    let running = if let Some((_, mt)) = mini_target {
+        mt.status == "working" || s.mini_threads.get(&mt.id).is_some_and(|c| c.running)
+    } else {
+        s.current.as_ref().is_some_and(|cur| cur.running)
+    };
     let has_text = !s.composer.text.trim().is_empty() || !s.attachments.is_empty();
     let offline = !s.connected && !s.demo_mode;
 
@@ -348,13 +353,15 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
     }
 
     let placeholder = if offline {
-        "Nako is offline..."
+        "Nako is offline...".to_owned()
+    } else if let Some((_, mt)) = mini_target {
+        format!("Message {}…", mt.title)
     } else if running {
-        "Steer or queue a message"
+        "Steer or queue a message".to_owned()
     } else if matches!(s.route, ActiveRoute::NewChat) {
-        "what are we working on?"
+        "what are we working on?".to_owned()
     } else {
-        "Message"
+        "Message".to_owned()
     };
 
     let editor = TextArea::new(&s.composer)
@@ -491,27 +498,58 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         .child(right_btns);
 
     let set_composer_rect = super::composer_rect_writer();
-    let pill = col()
-        .key("composer-pill")
-        .w_full()
-        .max_w(780.0)
-        .padding(6.0)
-        .radius(22.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_strong)
-        .on_layout_any(move |rect, tx| {
-            set_composer_rect(rect);
-            tx.live_only();
-        })
-        .child(attach_slot)
-        .child(
-            el().key("composer-editor-wrap")
-                .w_full()
-                .px(4.0)
-                .pb(2.0)
-                .child(editor),
-        )
-        .child(controls_row);
+    let group_top = super::group_dock::top_section(s, k);
+    let pill = if let Some(top) = group_top {
+        col()
+            .key("composer-pill")
+            .w_full()
+            .max_w(780.0)
+            .radius(22.0)
+            .clip_rounded(22.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_strong)
+            .on_layout_any(move |rect, tx| {
+                set_composer_rect(rect);
+                tx.live_only();
+            })
+            .child(top)
+            .child(
+                col()
+                    .w_full()
+                    .padding(6.0)
+                    .child(attach_slot)
+                    .child(
+                        el().key("composer-editor-wrap")
+                            .w_full()
+                            .px(4.0)
+                            .pb(2.0)
+                            .child(editor),
+                    )
+                    .child(controls_row),
+            )
+    } else {
+        col()
+            .key("composer-pill")
+            .w_full()
+            .max_w(780.0)
+            .padding(6.0)
+            .radius(22.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_strong)
+            .on_layout_any(move |rect, tx| {
+                set_composer_rect(rect);
+                tx.live_only();
+            })
+            .child(attach_slot)
+            .child(
+                el().key("composer-editor-wrap")
+                    .w_full()
+                    .px(4.0)
+                    .pb(2.0)
+                    .child(editor),
+            )
+            .child(controls_row)
+    };
 
     col()
         .key("composer-dock")

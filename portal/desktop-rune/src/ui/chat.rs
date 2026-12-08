@@ -1,11 +1,11 @@
 use crate::backend::{BackendCmd, file_api_url};
 use crate::icons;
 use crate::model::{
-    LiveTail, LiveTailItem, PortalRequest, ToolStep, TranscriptBlock, build_live_tail,
-    build_transcript_blocks, format_time, is_image_path,
+    ChatGroup, HistoryMessage, Live, LiveTail, LiveTailItem, PortalRequest, ToolStep,
+    TranscriptBlock, build_live_tail, build_transcript_blocks, format_time, is_image_path,
 };
 use crate::state::{ActivePopover, ActiveRoute, AppState};
-use crate::theme::user_bubble;
+use crate::theme::{group_color, user_bubble};
 use crate::ui::{avatar_el, page_header};
 use rune::{Color, Cx, El, ScrollSpec, SurfaceFit, TextStyle, col, el, icon, row, text};
 use rune_kit::{
@@ -54,6 +54,19 @@ pub fn header(
 
     let mut trailing = Vec::new();
     if let ActiveRoute::Chat(ref id) = s.route {
+        if let Some(group) = s.current_session_group() {
+            let lead = s
+                .group_overviews
+                .get(&group.id)
+                .and_then(|ov| ov.lead_session.as_deref())
+                .or(group.lead_session.as_deref())
+                .filter(|l| !l.is_empty());
+            if let Some(lead_id) = lead
+                && lead_id != id.as_str()
+            {
+                trailing.push(group_back_chip(group, lead_id, k));
+            }
+        }
         if !s.processes.is_empty() {
             trailing.push(processes_popover(s, id, k, cx, layer));
         }
@@ -81,6 +94,7 @@ pub fn header(
                 .label("Refresh chat")
                 .on_press(move |s: &mut AppState| {
                     s.refresh_session(rid.clone());
+                    s.ensure_group_overview(true);
                     s.send_cmd(BackendCmd::LoadProcesses {
                         session: rid.clone(),
                     });
@@ -102,6 +116,67 @@ pub fn header(
     );
 
     page_header("chat-header", title, s, k, cx, trailing)
+}
+
+/// Quiet one-click header back-link shown only inside child/worker threads of a group.
+fn group_back_chip(group: &ChatGroup, lead_session: &str, k: &Kit) -> El {
+    let target = lead_session.to_owned();
+    row()
+        .key("group-back-chip")
+        .role("button")
+        .label(format!("Back to {} main chat", group.name))
+        .focusable(true)
+        .h(28.0)
+        .max_w(220.0)
+        .center_y()
+        .gap(6.0)
+        .px(8.0)
+        .radius(6.0)
+        .hover_fill(k.c.hover)
+        .on_press_tx(move |s: &mut AppState, tx| s.open_session(target.clone(), tx))
+        .child(icon(&icons::ARROW_UP, 12.0).color(k.c.icon_muted))
+        .child(
+            el().size(6.0, 6.0)
+                .radius(3.0)
+                .fill(group_color(&group.color)),
+        )
+        .child(
+            text(&group.name)
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted)
+                .truncate(),
+        )
+}
+
+/// Compact scrollable transcript used inside Stage 3 of the composer group dock.
+pub(super) fn render_mini_transcript(
+    s: &AppState,
+    session_id: &str,
+    messages: &[HistoryMessage],
+    live: Option<&Live>,
+    running: bool,
+    k: &Kit,
+) -> El {
+    let blocks = build_transcript_blocks(messages, &[]);
+    let mut stream = col().w_full().gap(12.0).px(14.0).py(10.0);
+    for block in blocks {
+        stream = stream.child(render_block(s, session_id, block, None, k));
+    }
+    if let Some(live) = live {
+        let live_tail = build_live_tail(messages, live, running);
+        if !live_tail.is_empty() {
+            stream = stream.child(render_live_turn(&live_tail, k));
+        }
+    }
+    let viewport = col()
+        .key("group-mini-scroll")
+        .w_full()
+        .h(260.0)
+        .scroll(ScrollSpec::stick_bottom())
+        .child(stream);
+    scroll_bar(k, "group-mini-scroll-area", "group-mini-scroll", viewport)
+        .w_full()
+        .h(260.0)
 }
 
 fn processes_popover(

@@ -40,6 +40,30 @@ pub static ARROW_UP: Icon = Icon {
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></g>"#,
 };
 
+pub static ARROW_DOWN: Icon = Icon {
+    name: "lucide-arrow-down",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></g>"#,
+};
+
+pub static ARROW_LEFT: Icon = Icon {
+    name: "lucide-arrow-left",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></g>"#,
+};
+
+pub static ARROW_UP_RIGHT: Icon = Icon {
+    name: "lucide-arrow-up-right",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></g>"#,
+};
+
+pub static MESSAGE_SQUARE: Icon = Icon {
+    name: "lucide-message-square",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></g>"#,
+};
+
 pub static STOP_SQUARE: Icon = Icon {
     name: "lucide-stop-square",
     view: 24.0,

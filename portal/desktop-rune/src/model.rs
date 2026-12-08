@@ -95,15 +95,104 @@ pub fn build_kind(version: &str) -> Option<&'static str> {
     None
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
 pub struct ChatGroup {
     pub id: String,
     pub name: String,
     pub color: String,
-    #[serde(default)]
     pub goal: Option<String>,
-    #[serde(default)]
     pub lead_session: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct PreviewLink {
+    pub label: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct AttachedLink {
+    pub label: String,
+    pub url: String,
+    pub kind: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ThreadParent {
+    pub id: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct GroupThread {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub task_state: Option<String>,
+    pub reason: String,
+    pub activity: String,
+    pub summary: String,
+    pub last_active: f64,
+    pub started_at: f64,
+    pub message_count: usize,
+    pub pinned: bool,
+    pub archived: bool,
+    pub background: bool,
+    pub is_lead: Option<bool>,
+    pub prs: Vec<PullLink>,
+    pub previews: Vec<PreviewLink>,
+    pub branch: Option<String>,
+    pub links: Vec<AttachedLink>,
+    pub parent: Option<ThreadParent>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct GroupCounts {
+    pub total: usize,
+    pub active: usize,
+    pub background: usize,
+    pub needs_you: usize,
+    pub working: usize,
+    pub waiting: usize,
+    pub idle: usize,
+    pub done: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct GroupOverviewData {
+    pub group: ChatGroup,
+    pub lead_session: Option<String>,
+    pub lead: Option<GroupThread>,
+    pub children: Vec<GroupThread>,
+    pub now: f64,
+    pub read_only: bool,
+    pub counts: GroupCounts,
+    pub child_counts: GroupCounts,
+    pub threads: Vec<GroupThread>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct GroupArchiveTarget {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct GroupArchiveIdleResult {
+    pub dry_run: bool,
+    pub read_only: bool,
+    pub targets: Vec<GroupArchiveTarget>,
+    pub archived: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1596,6 +1685,123 @@ pub fn source_display_name(source: &str) -> &str {
         "cli" => "CLI",
         "telegram" => "Telegram",
         other => other,
+    }
+}
+
+/// Computes the target session to open on click and the trailing child count for a collapsed
+/// sidebar group row, matching `portal/web/src/components/portal/sidebar-rows.tsx`.
+pub fn group_target_and_child_count<'a>(
+    group: &'a ChatGroup,
+    rows: &[&'a SessionRow],
+) -> (Option<&'a str>, usize) {
+    let lead_id = group.lead_session.as_deref().filter(|id| !id.is_empty());
+    let target = lead_id.or_else(|| rows.first().map(|r| r.id.as_str()));
+    let child_count = match lead_id {
+        Some(lead) => rows.iter().filter(|r| r.id != lead).count(),
+        None => rows.len(),
+    };
+    (target, child_count)
+}
+
+/// Partitions a group's peer threads (everything except `session`) into active and archived/background,
+/// plus the count of idle/done non-lead unpinned threads eligible for "Archive idle".
+pub fn collect_peer_threads<'a>(
+    data: &'a GroupOverviewData,
+    session: &str,
+) -> (Vec<&'a GroupThread>, Vec<&'a GroupThread>, usize) {
+    let mut ordered = Vec::new();
+    if let Some(ref lead) = data.lead
+        && lead.id != session
+    {
+        ordered.push(lead);
+    }
+    for child in &data.children {
+        if child.id != session {
+            ordered.push(child);
+        }
+    }
+    let mut active = Vec::new();
+    let mut archived = Vec::new();
+    for t in ordered {
+        if t.archived || t.background {
+            archived.push(t);
+        } else {
+            active.push(t);
+        }
+    }
+    let archivable = active
+        .iter()
+        .filter(|t| {
+            !t.is_lead.unwrap_or(false)
+                && !t.pinned
+                && matches!(t.status.as_str(), "idle" | "done")
+        })
+        .count();
+    (active, archived, archivable)
+}
+
+pub fn summarize_group_active_hint(active: &[&GroupThread], archived_count: usize) -> String {
+    if active.is_empty() {
+        return if archived_count > 0 {
+            format!("{archived_count} archived")
+        } else {
+            String::new()
+        };
+    }
+    let needs_you = active.iter().filter(|t| t.status == "needs_you").count();
+    let working = active.iter().filter(|t| t.status == "working").count();
+    let waiting = active.iter().filter(|t| t.status == "waiting").count();
+    if needs_you > 0 && working > 0 {
+        format!("{needs_you} needs you · {working} working")
+    } else if needs_you > 0 {
+        format!("{needs_you} needs you")
+    } else if working > 0 {
+        format!("{working} working")
+    } else if waiting > 0 {
+        format!("{waiting} waiting")
+    } else {
+        String::new()
+    }
+}
+
+pub fn format_group_span(seconds: f64) -> String {
+    let s = seconds.max(0.0).floor() as u64;
+    if s < 60 {
+        "now".to_owned()
+    } else if s < 3600 {
+        format!("{}m", s / 60)
+    } else if s < 86_400 {
+        format!("{}h", s / 3600)
+    } else {
+        format!("{}d", s / 86_400)
+    }
+}
+
+pub fn group_status_label(status: &str) -> &'static str {
+    match status {
+        "needs_you" => "Needs you",
+        "working" => "Working",
+        "waiting" => "Waiting",
+        "done" => "Done",
+        _ => "Idle",
+    }
+}
+
+/// Keeps the tail window of a mini-thread (up to 30 non-tool messages and 96 total rows),
+/// matching `portal/web/src/lib/mini-thread.ts`.
+pub fn latest_mini_messages(messages: Vec<HistoryMessage>) -> Vec<HistoryMessage> {
+    let mut start = messages.len();
+    let mut spoken = 0usize;
+    while start > 0 && spoken < 30 && messages.len() - start < 96 {
+        start -= 1;
+        if !matches!(messages[start], HistoryMessage::Tool { .. }) {
+            spoken += 1;
+        }
+    }
+    if start > 0 {
+        messages[start..].to_vec()
+    } else {
+        messages
     }
 }
 

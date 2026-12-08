@@ -2,12 +2,12 @@ use crate::backend::BackendCmd;
 use crate::icons;
 use crate::model::{
     AgentBuild, ChatGroup, GROUP_COLORS, SessionRow, SidebarEntry, build_kind,
-    partition_sidebar_buckets, version_label,
+    group_target_and_child_count, partition_sidebar_buckets, version_label,
 };
 use crate::state::{ActivePopover, ActiveRoute, AppState, SettingsPage};
 use crate::theme::group_color;
 use crate::ui::avatar_el;
-use rune::{Color, Cx, El, col, el, icon, row, text};
+use rune::{Color, Cx, El, TextStyle, col, el, icon, row, text};
 use rune_kit::{
     IconButton, IconButtonVariant, Kit, MenuItem, Placement, Popover, Sidebar, SidebarRow,
     context_menu,
@@ -204,6 +204,8 @@ fn inbox_row(r: &SessionRow, selected: bool, k: &Kit) -> El {
     item.build(k).key(format!("sb-{}", r.id))
 }
 
+/// A chat group: always shown as a single collapsed sidebar row that opens the group's main
+/// (or latest) chat; child threads are accessed from the composer group dock inside the group.
 fn group_block(
     s: &AppState,
     group: &ChatGroup,
@@ -212,15 +214,18 @@ fn group_block(
     k: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
-    let folded = s.folded_groups.contains(&group.id);
     let swatch = group_color(&group.color);
-    let gid = group.id.clone();
     let gid_ctx = group.id.clone();
 
     let ctx_point = match &s.popover {
         ActivePopover::GroupContext { group_id, point } if group_id == &group.id => Some(*point),
         _ => None,
     };
+
+    let lead_id = group.lead_session.as_deref().filter(|id| !id.is_empty());
+    let (target_id, child_count) = group_target_and_child_count(group, rows);
+    let holds_open =
+        lead_id.is_some_and(|l| open_id == Some(l)) || rows.iter().any(|r| open_id == Some(r.id.as_str()));
 
     let needs_attention = rows.iter().any(|r| {
         matches!(r.status.as_deref(), Some("needs you") | Some("failed"))
@@ -233,63 +238,54 @@ fn group_block(
         .iter()
         .any(|r| r.finished.unwrap_or(false) && open_id != Some(r.id.as_str()));
 
-    let mut header = row()
+    let mut rollup = row().center_y().gap(6.0);
+    let mut has_rollup = false;
+    if needs_attention {
+        rollup = rollup.child(small_dot(k.c.warning.icon));
+        has_rollup = true;
+    }
+    if working {
+        rollup = rollup.child(small_dot(k.c.bg_accent));
+        has_rollup = true;
+    }
+    if !needs_attention && !working && unread {
+        rollup = rollup.child(small_dot(k.c.success.icon));
+        has_rollup = true;
+    }
+    if child_count > 0 {
+        rollup = rollup.child(
+            text(child_count.to_string())
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+        has_rollup = true;
+    }
+
+    let mut item = SidebarRow::new(&group.name)
+        .avatar(el().size(10.0, 10.0).radius(3.0).fill(swatch))
+        .title_style(TextStyle {
+            weight: 500.0,
+            ..k.ty.ui
+        })
+        .selected(holds_open || ctx_point.is_some())
+        .height(32.0);
+    if has_rollup {
+        item = item.trailing(rollup.key(format!("grp-rollup-{}", group.id)));
+    }
+    if let Some(tid) = target_id {
+        let open_target = tid.to_owned();
+        item = item.on_select(move |s: &mut AppState, tx| s.open_session(open_target.clone(), tx));
+    }
+
+    let header = item
+        .build(k)
         .key(format!("grp-hdr-{}", group.id))
-        .role("button")
-        .label(format!("Group {}", group.name))
-        .focusable(true)
-        .w_full()
-        .h(28.0)
-        .center_y()
-        .gap(6.0)
-        .px(6.0)
-        .radius(6.0)
-        .fill(if ctx_point.is_some() {
-            k.c.layer_03
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover_fill(k.c.hover)
-        .on_press(move |s: &mut AppState| {
-            if !s.folded_groups.remove(&gid) {
-                s.folded_groups.insert(gid.clone());
-            }
-        })
         .on_secondary_press(move |s: &mut AppState, press, _| {
             s.popover = ActivePopover::GroupContext {
                 group_id: gid_ctx.clone(),
                 point: press,
             };
-        })
-        .child(
-            icon(
-                if folded {
-                    &icons::CHEVRON_RIGHT
-                } else {
-                    &icons::CHEVRON_DOWN
-                },
-                12.0,
-            )
-            .color(k.c.icon_faint),
-        )
-        .child(el().size(8.0, 8.0).radius(4.0).fill(swatch))
-        .child(
-            text(&group.name)
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted)
-                .grow(1.0)
-                .truncate(),
-        );
-
-    if folded {
-        if needs_attention {
-            header = header.child(dot(k.c.warning.icon).key(format!("grp-dot-{}", group.id)));
-        } else if working {
-            header = header.child(dot(k.c.bg_accent).key(format!("grp-dot-{}", group.id)));
-        } else if unread {
-            header = header.child(dot(k.c.success.icon).key(format!("grp-dot-{}", group.id)));
-        }
-    }
+        });
 
     // Color swatches inside right-click context menu for group
     let mut swatches = row().w_full().center_y().gap(6.0).px(8.0).py(4.0);
@@ -301,8 +297,8 @@ fn group_block(
             el().role("button")
                 .label(format!("Group color {color_name}"))
                 .focusable(true)
-                .size(16.0, 16.0)
-                .radius(8.0)
+                .size(18.0, 18.0)
+                .radius(5.0)
                 .fill(group_color(color_name))
                 .border(if active { 2.0 } else { 0.0 }, k.c.text_base)
                 .on_press(move |s: &mut AppState| {
@@ -327,62 +323,68 @@ fn group_block(
     let gid_del = group.id.clone();
     let member_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
 
-    let header_with_menu = context_menu(format!("grp-ctx-{}", group.id), header, ctx_point)
-        .custom(swatches)
-        .separator()
-        .item(
-            MenuItem::new("Rename")
-                .icon(&icons::PENCIL)
-                .on_select(move |s: &mut AppState| s.start_group_rename(&g_rename)),
-        )
-        .item(
-            MenuItem::new("Archive group")
-                .icon(&icons::ARCHIVE)
-                .on_select(move |s: &mut AppState| {
-                    s.close_popovers();
-                    s.send_cmd(BackendCmd::ArchiveGroup {
-                        group: gid_arc.clone(),
-                        sessions: member_ids.clone(),
-                    });
-                }),
-        )
-        .item(
-            MenuItem::new("Ungroup")
-                .icon(&icons::FOLDER_MINUS)
-                .danger(true)
-                .on_select(move |s: &mut AppState| {
-                    s.close_popovers();
-                    for row in &mut s.sessions {
-                        if row.group.as_ref().is_some_and(|g| g.id == gid_del) {
-                            row.group = None;
-                        }
-                    }
-                    s.send_cmd(BackendCmd::DeleteGroup {
-                        group: gid_del.clone(),
-                    });
-                }),
-        )
-        .on_close(|s: &mut AppState| s.close_popovers())
-        .build(k, layer);
-
-    let mut block = col()
-        .key(format!("grp-{}", group.id))
-        .w_full()
-        .gap(2.0)
-        .child(header_with_menu);
-
-    if !folded {
-        let mut inner = col()
-            .w_full()
-            .gap(2.0)
-            .pl(10.0)
-            .border_sides([0.0, 0.0, 0.0, 2.0], swatch.alpha(0.35));
-        for r in rows {
-            inner = inner.child(chat_row(s, r, open_id == Some(r.id.as_str()), k, layer));
-        }
-        block = block.child(inner);
+    let mut menu = context_menu(format!("grp-ctx-{}", group.id), header, ctx_point);
+    if let Some(tid) = target_id {
+        let open_target = tid.to_owned();
+        menu = menu.item(
+            MenuItem::new(if lead_id.is_some() {
+                "Open main chat"
+            } else {
+                "Open latest chat"
+            })
+            .icon(&icons::MESSAGE_SQUARE)
+            .on_select_tx(move |s: &mut AppState, tx| s.open_session(open_target.clone(), tx)),
+        );
     }
-    block
+    if lead_id.is_none()
+        && let Some(first_id) = rows.first().map(|r| r.id.clone())
+    {
+        let gid_lead = group.id.clone();
+        menu = menu.item(
+            MenuItem::new("Set latest as main chat")
+                .icon(&icons::ARROW_UP)
+                .on_select(move |s: &mut AppState| {
+                    s.set_group_lead(gid_lead.clone(), Some(first_id.clone()));
+                }),
+        );
+    }
+
+    menu.item(
+        MenuItem::new("Rename group")
+            .icon(&icons::PENCIL)
+            .on_select(move |s: &mut AppState| s.start_group_rename(&g_rename)),
+    )
+    .custom(swatches)
+    .separator()
+    .item(
+        MenuItem::new("Ungroup")
+            .icon(&icons::FOLDER_MINUS)
+            .on_select(move |s: &mut AppState| {
+                s.close_popovers();
+                for row in &mut s.sessions {
+                    if row.group.as_ref().is_some_and(|g| g.id == gid_del) {
+                        row.group = None;
+                    }
+                }
+                s.send_cmd(BackendCmd::DeleteGroup {
+                    group: gid_del.clone(),
+                });
+            }),
+    )
+    .item(
+        MenuItem::new("Archive group")
+            .icon(&icons::ARCHIVE)
+            .danger(true)
+            .on_select(move |s: &mut AppState| {
+                s.close_popovers();
+                s.send_cmd(BackendCmd::ArchiveGroup {
+                    group: gid_arc.clone(),
+                    sessions: member_ids.clone(),
+                });
+            }),
+    )
+    .on_close(|s: &mut AppState| s.close_popovers())
+    .build(k, layer)
 }
 
 fn chat_row(
@@ -430,7 +432,7 @@ fn chat_row(
     let id_grp = r.id.clone();
     let id_arc = r.id.clone();
 
-    context_menu(format!("sb-ctx-{}", r.id), built, ctx_point)
+    let mut menu = context_menu(format!("sb-ctx-{}", r.id), built, ctx_point)
         .item(
             MenuItem::new(if pinned { "Unpin" } else { "Pin" })
                 .icon(&icons::PIN)
@@ -451,11 +453,29 @@ fn chat_row(
                 .on_select(move |s: &mut AppState| s.start_rename(id_ren.clone())),
         )
         .item(
-            MenuItem::new("Group")
+            MenuItem::new("Move to group…")
                 .icon(&icons::FOLDER)
                 .on_select(move |s: &mut AppState| s.open_group_picker(id_grp.clone())),
-        )
-        .separator()
+        );
+    if let Some(ref grp) = r.group {
+        let gid = grp.id.clone();
+        let is_lead = grp.lead_session.as_deref() == Some(r.id.as_str());
+        let next_lead = (!is_lead).then(|| r.id.clone());
+        menu = menu.item(
+            MenuItem::new(if is_lead {
+                "Clear main chat"
+            } else {
+                "Set as main chat"
+            })
+            .icon(if is_lead {
+                &icons::ARROW_DOWN
+            } else {
+                &icons::ARROW_UP
+            })
+            .on_select(move |s: &mut AppState| s.set_group_lead(gid.clone(), next_lead.clone())),
+        );
+    }
+    menu.separator()
         .item(
             MenuItem::new("Archive")
                 .icon(&icons::ARCHIVE)
@@ -493,6 +513,10 @@ fn status_dot(r: &SessionRow, selected: bool, k: &Kit) -> Option<El> {
 
 fn dot(color: Color) -> El {
     el().size(7.0, 7.0).radius(3.5).fill(color)
+}
+
+fn small_dot(color: Color) -> El {
+    el().size(6.0, 6.0).radius(3.0).fill(color)
 }
 
 fn footer(s: &AppState, k: &Kit, layer: &mut Vec<El>, phone: bool, safe_bottom: f32) -> El {

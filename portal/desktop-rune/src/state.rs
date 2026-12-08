@@ -4,12 +4,13 @@ use crate::icons::ANTIGRAVITY_SVG;
 use crate::model::{
     AgentBuild, AgentErrorRow, ArchivedSession, BackgroundProcess, ChatGroup, CommandItem,
     CommandNote, DesktopInfo, DocContentResponse, DocSearchHit, DocsListResponse, EnvironmentsData,
-    GatewayLogRow, HistoryMessage, Live, LiveMessage, LiveTool, McpCatalogEntry, McpList,
-    McpTestResult, Me, ModelChoice, ModelFavorite, ModelPicks, ModelPreset, ModelPresetPick,
-    ModelProvider, ModelSelection, OpenSession, Passkey, PortalRequest, ProfilesState,
-    ProviderAccount, ProviderInfo, SearchHit, SecretInfo, SessionRow, TurnStep, TurnTimeline,
-    TurnTimingRow, UsageAccount, UsageData, UsageProvider, UsageResetOption, UsageResets,
-    UsageWindow, VoiceSettings, is_image_path, model_provider_key,
+    GatewayLogRow, GroupArchiveIdleResult, GroupCounts, GroupOverviewData, GroupThread,
+    HistoryMessage, Live, LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me,
+    ModelChoice, ModelFavorite, ModelPicks, ModelPreset, ModelPresetPick, ModelProvider,
+    ModelSelection, OpenSession, Passkey, PortalRequest, ProfilesState, ProviderAccount,
+    ProviderInfo, SearchHit, SecretInfo, SessionRow, TurnStep, TurnTimeline, TurnTimingRow,
+    UsageAccount, UsageData, UsageProvider, UsageResetOption, UsageResets, UsageWindow,
+    VoiceSettings, is_image_path, latest_mini_messages, model_provider_key,
 };
 use rune::{ClipboardContent, FileHandle, Image, ImageCache, PointerPress, TextEdit, Tx};
 use rune_kit::{ImageZoom, KitTheme};
@@ -254,6 +255,33 @@ impl Default for DocsState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GroupDockStage {
+    #[default]
+    Addon,
+    List,
+    Chat,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GroupDockState {
+    pub stage: GroupDockStage,
+    pub mini_id: Option<String>,
+    pub show_archived: bool,
+    pub archive_preview: Option<GroupArchiveIdleResult>,
+    pub archive_busy: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MiniThreadCache {
+    pub messages: Vec<HistoryMessage>,
+    pub refresh_from: Option<i64>,
+    pub running: bool,
+    pub live: Option<Live>,
+    pub loaded: bool,
+    pub error: Option<String>,
+}
+
 pub struct AppState {
     pub config: AppConfig,
     pub kit_theme: KitTheme,
@@ -280,7 +308,10 @@ pub struct AppState {
     pub archived_sessions: Vec<ArchivedSession>,
     pub sessions_loaded: bool,
     pub groups: Vec<ChatGroup>,
-    pub folded_groups: HashSet<String>,
+    pub group_overviews: HashMap<String, GroupOverviewData>,
+    pub group_overview_sync: HashMap<String, String>,
+    pub mini_threads: HashMap<String, MiniThreadCache>,
+    pub group_dock: GroupDockState,
 
     // Open chat state
     pub current: Option<OpenSession>,
@@ -392,7 +423,10 @@ impl AppState {
             archived_sessions: Vec::new(),
             sessions_loaded: false,
             groups: Vec::new(),
-            folded_groups: HashSet::new(),
+            group_overviews: HashMap::new(),
+            group_overview_sync: HashMap::new(),
+            mini_threads: HashMap::new(),
+            group_dock: GroupDockState::default(),
             current: None,
             loading_session: false,
             loading_older: false,
@@ -637,6 +671,7 @@ impl AppState {
         self.chat_at_bottom = true;
         self.chat_find_open = false;
         self.processes.clear();
+        self.group_dock = GroupDockState::default();
         self.close_popovers();
         self.restore_draft("new");
         self.send_cmd(BackendCmd::Watch {
@@ -666,16 +701,26 @@ impl AppState {
         }
         self.secret_dock_input = TextEdit::default();
         self.secret_dock_revealed = false;
+        self.group_dock = GroupDockState::default();
         self.close_popovers();
         self.restore_draft(&id);
 
+        let mut switched_title = None;
         if let Some(row) = self.sessions.iter_mut().find(|r| r.id == id) {
             row.finished = Some(false);
             row.unread = Some(false);
+            switched_title = Some(row.title.clone());
             tx.set_title(format!("{} - Nako", row.title));
         }
 
-        if !self.demo_mode {
+        if self.demo_mode {
+            if let Some(ref mut cur) = self.current {
+                cur.session = id.clone();
+                if let Some(title) = switched_title {
+                    cur.title = title;
+                }
+            }
+        } else {
             self.send_cmd(BackendCmd::Watch {
                 session: Some(id.clone()),
                 looking: true,
@@ -685,6 +730,7 @@ impl AppState {
                 refresh: false,
                 since: None,
             });
+            self.ensure_group_overview(false);
         }
     }
 
@@ -842,11 +888,179 @@ impl AppState {
     }
 
     fn current_draft_key(&self) -> Option<String> {
+        if self.group_dock.stage == GroupDockStage::Chat
+            && let Some(ref mini_id) = self.group_dock.mini_id
+        {
+            return Some(mini_id.clone());
+        }
         match &self.route {
             ActiveRoute::NewChat => Some("new".to_owned()),
             ActiveRoute::Chat(id) => Some(id.clone()),
             ActiveRoute::Settings(_) | ActiveRoute::Docs => None,
         }
+    }
+
+    pub fn current_session_id(&self) -> Option<&str> {
+        match &self.route {
+            ActiveRoute::Chat(id) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn current_session_group(&self) -> Option<&ChatGroup> {
+        let sid = self.current_session_id()?;
+        self.sessions
+            .iter()
+            .find(|r| r.id == sid)
+            .and_then(|r| r.group.as_ref())
+    }
+
+    fn group_sync_signature(&self, group_id: &str) -> String {
+        self.sessions
+            .iter()
+            .filter(|s| s.group.as_ref().is_some_and(|g| g.id == group_id))
+            .map(|s| {
+                format!(
+                    "{}:{}:{}:{}:{}:{}",
+                    s.id,
+                    s.status.as_deref().unwrap_or(""),
+                    s.group_status.as_deref().unwrap_or(""),
+                    if s.finished.unwrap_or(false) { 1 } else { 0 },
+                    s.title,
+                    s.group
+                        .as_ref()
+                        .and_then(|g| g.lead_session.as_deref())
+                        .unwrap_or(""),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    pub fn ensure_group_overview(&mut self, force: bool) {
+        if self.demo_mode {
+            return;
+        }
+        let Some(group_id) = self.current_session_group().map(|g| g.id.clone()) else {
+            return;
+        };
+        let sig = self.group_sync_signature(&group_id);
+        let changed = self
+            .group_overview_sync
+            .get(&group_id)
+            .is_none_or(|prev| prev != &sig);
+        if force || changed || !self.group_overviews.contains_key(&group_id) {
+            self.group_overview_sync.insert(group_id.clone(), sig);
+            self.send_cmd(BackendCmd::LoadGroupOverview { group: group_id });
+        }
+    }
+
+    pub fn set_group_lead(&mut self, group_id: String, lead_session: Option<String>) {
+        self.close_popovers();
+        for row in &mut self.sessions {
+            if let Some(ref mut g) = row.group
+                && g.id == group_id
+            {
+                g.lead_session = lead_session.clone();
+            }
+        }
+        for g in &mut self.groups {
+            if g.id == group_id {
+                g.lead_session = lead_session.clone();
+            }
+        }
+        if let Some(ov) = self.group_overviews.get_mut(&group_id) {
+            ov.lead_session = lead_session.clone();
+            ov.group.lead_session = lead_session.clone();
+        }
+        if !self.demo_mode {
+            self.send_cmd(BackendCmd::UpdateGroup {
+                group: group_id,
+                body: json!({ "lead_session": lead_session }),
+            });
+        }
+    }
+
+    pub fn toggle_group_dock_list(&mut self) {
+        self.group_dock.stage = if self.group_dock.stage == GroupDockStage::List {
+            GroupDockStage::Addon
+        } else {
+            GroupDockStage::List
+        };
+        if self.group_dock.stage == GroupDockStage::List {
+            self.ensure_group_overview(true);
+        }
+    }
+
+    pub fn open_mini_thread(&mut self, session_id: String) {
+        self.save_current_draft();
+        self.group_dock.mini_id = Some(session_id.clone());
+        self.group_dock.stage = GroupDockStage::Chat;
+        self.restore_draft(&session_id);
+        if !self.demo_mode {
+            let since = self
+                .mini_threads
+                .get(&session_id)
+                .and_then(|c| c.refresh_from);
+            self.send_cmd(BackendCmd::LoadMiniThread {
+                session: session_id,
+                since,
+            });
+        }
+    }
+
+    pub fn close_mini_to_list(&mut self) {
+        self.save_current_draft();
+        self.group_dock.stage = GroupDockStage::List;
+        self.group_dock.mini_id = None;
+        if let Some(key) = self.current_draft_key() {
+            self.restore_draft(&key);
+        }
+    }
+
+    pub fn collapse_group_dock(&mut self) {
+        self.save_current_draft();
+        self.group_dock.stage = GroupDockStage::Addon;
+        self.group_dock.mini_id = None;
+        if let Some(key) = self.current_draft_key() {
+            self.restore_draft(&key);
+        }
+    }
+
+    pub fn step_back_group_dock(&mut self) -> bool {
+        match self.group_dock.stage {
+            GroupDockStage::Chat => {
+                self.close_mini_to_list();
+                true
+            }
+            GroupDockStage::List => {
+                self.collapse_group_dock();
+                true
+            }
+            GroupDockStage::Addon => false,
+        }
+    }
+
+    pub fn preview_archive_idle(&mut self, group_id: String) {
+        if self.group_dock.archive_busy || self.demo_mode {
+            return;
+        }
+        self.group_dock.archive_busy = true;
+        self.send_cmd(BackendCmd::ArchiveIdleInGroup {
+            group: group_id,
+            dry_run: true,
+        });
+    }
+
+    pub fn confirm_archive_idle(&mut self, group_id: String) {
+        if self.group_dock.archive_busy || self.demo_mode {
+            return;
+        }
+        self.group_dock.archive_busy = true;
+        self.send_cmd(BackendCmd::ArchiveIdleInGroup {
+            group: group_id,
+            dry_run: false,
+        });
     }
 
     fn save_current_draft(&mut self) {
@@ -1110,6 +1324,34 @@ impl AppState {
         }
         self.banner_error = None;
 
+        if self.group_dock.stage == GroupDockStage::Chat
+            && let Some(mini_id) = self.group_dock.mini_id.clone()
+            && let Some(group_id) = self.current_session_group().map(|g| g.id.clone())
+        {
+            let entry = self.mini_threads.entry(mini_id.clone()).or_default();
+            entry.loaded = true;
+            entry.messages.push(HistoryMessage::User {
+                text: text.clone(),
+                row_id: None,
+                timestamp: Some(chrono::Utc::now().timestamp() as f64),
+                images: None,
+                steered: Some(entry.running),
+                sender: None,
+                origin: None,
+            });
+            entry.running = true;
+            if !self.demo_mode {
+                self.send_cmd(BackendCmd::SendMiniMessage {
+                    session: mini_id,
+                    group: group_id,
+                    text,
+                    files,
+                });
+            }
+            tx.scroll_to_bottom("group-mini-scroll");
+            return;
+        }
+
         if let ActiveRoute::Chat(ref session_id) = self.route
             && files.is_empty()
             && self.is_slash_command(&text)
@@ -1207,6 +1449,14 @@ impl AppState {
     }
 
     pub fn stop_turn(&mut self) {
+        if self.group_dock.stage == GroupDockStage::Chat
+            && let Some(ref mini_id) = self.group_dock.mini_id
+        {
+            self.send_cmd(BackendCmd::StopTurn {
+                session: mini_id.clone(),
+            });
+            return;
+        }
         if let ActiveRoute::Chat(ref id) = self.route {
             self.send_cmd(BackendCmd::StopTurn {
                 session: id.clone(),
@@ -1651,6 +1901,7 @@ impl AppState {
                 self.send_cmd(BackendCmd::RefreshSessions);
                 if let ActiveRoute::Chat(ref id) = self.route {
                     self.refresh_session(id.clone());
+                    self.ensure_group_overview(true);
                 }
             }
             BackendEvent::HubDisconnected => {
@@ -1663,6 +1914,7 @@ impl AppState {
             BackendEvent::SessionsLoaded(rows) => {
                 self.sessions = rows;
                 self.sessions_loaded = true;
+                self.ensure_group_overview(false);
             }
             BackendEvent::ArchivedSessionsLoaded(rows) => {
                 self.archived_sessions = rows;
@@ -1976,7 +2228,24 @@ impl AppState {
                     cur.queued = Some(Vec::new());
                     self.live = Live::default();
                     self.refresh_session(session.clone());
-                    self.send_cmd(BackendCmd::LoadProcesses { session });
+                    self.send_cmd(BackendCmd::LoadProcesses {
+                        session: session.clone(),
+                    });
+                }
+                if self.group_dock.stage == GroupDockStage::Chat
+                    && self.group_dock.mini_id.as_deref() == Some(session.as_str())
+                {
+                    let since = self
+                        .mini_threads
+                        .get(&session)
+                        .and_then(|c| c.refresh_from);
+                    self.send_cmd(BackendCmd::LoadMiniThread {
+                        session: session.clone(),
+                        since,
+                    });
+                }
+                if self.current_session_group().is_some() {
+                    self.ensure_group_overview(true);
                 }
             }
             BackendEvent::SessionTitleChanged { session, title } => {
@@ -2019,6 +2288,51 @@ impl AppState {
             }
             BackendEvent::GroupsLoaded(groups) => {
                 self.groups = groups;
+            }
+            BackendEvent::GroupOverviewLoaded { group, data } => {
+                self.group_overviews.insert(group, *data);
+            }
+            BackendEvent::GroupOverviewFailed { group, error } => {
+                let _ = (group, error);
+            }
+            BackendEvent::GroupArchiveIdleResult { group, result } => {
+                self.group_dock.archive_busy = false;
+                if self
+                    .current_session_group()
+                    .is_some_and(|g| g.id == group)
+                {
+                    if result.dry_run {
+                        self.group_dock.archive_preview = Some(result);
+                    } else {
+                        self.group_dock.archive_preview = None;
+                    }
+                }
+            }
+            BackendEvent::MiniThreadLoaded {
+                session,
+                opened,
+                since,
+            } => {
+                let entry = self.mini_threads.entry(session).or_default();
+                let merged = if let Some(from) = since {
+                    crate::model::merge_session_page(&entry.messages, opened.messages, from)
+                } else {
+                    opened.messages
+                };
+                entry.messages = latest_mini_messages(merged);
+                entry.refresh_from = opened
+                    .refresh_from
+                    .or_else(|| crate::model::last_row_id(&entry.messages))
+                    .or(since);
+                entry.running = opened.running;
+                entry.live = opened.live;
+                entry.loaded = true;
+                entry.error = None;
+            }
+            BackendEvent::MiniThreadFailed { session, error } => {
+                let entry = self.mini_threads.entry(session).or_default();
+                entry.loaded = true;
+                entry.error = Some(error);
             }
             BackendEvent::RemoteInvalidated(kind) => match kind {
                 "profile" => {
@@ -2203,6 +2517,75 @@ impl AppState {
             lead_session: Some("ses-rune-1".into()),
         };
         self.groups = vec![grp.clone()];
+        self.group_overviews.insert(
+            grp.id.clone(),
+            GroupOverviewData {
+                group: grp.clone(),
+                lead_session: grp.lead_session.clone(),
+                lead: Some(GroupThread {
+                    id: "ses-rune-1".into(),
+                    title: "Rune desktop canary port".into(),
+                    status: if streaming { "working" } else { "idle" }.into(),
+                    activity: "polishing native group dock".into(),
+                    last_active: now - 120.0,
+                    started_at: now - 120.0,
+                    is_lead: Some(true),
+                    ..Default::default()
+                }),
+                children: vec![GroupThread {
+                    id: "ses-rune-2".into(),
+                    title: "Verify tray & notifications".into(),
+                    status: "needs_you".into(),
+                    summary: "waiting for passkey check on windows".into(),
+                    last_active: now - 900.0,
+                    started_at: now - 900.0,
+                    ..Default::default()
+                }],
+                now,
+                read_only: false,
+                counts: GroupCounts {
+                    total: 2,
+                    active: 2,
+                    needs_you: 1,
+                    ..Default::default()
+                },
+                child_counts: GroupCounts {
+                    total: 1,
+                    active: 1,
+                    needs_you: 1,
+                    ..Default::default()
+                },
+                threads: Vec::new(),
+            },
+        );
+        self.mini_threads.insert(
+            "ses-rune-2".into(),
+            MiniThreadCache {
+                messages: vec![
+                    HistoryMessage::User {
+                        text: "can you check tray notifications on windows?".into(),
+                        row_id: Some(Value::from(1)),
+                        timestamp: Some(now - 900.0),
+                        images: None,
+                        steered: None,
+                        sender: None,
+                        origin: None,
+                    },
+                    HistoryMessage::Assistant {
+                        text: "ready for your check on windows toast notifications.".into(),
+                        row_id: Some(Value::from(2)),
+                        timestamp: Some(now - 880.0),
+                        reasoning: None,
+                        label: None,
+                    },
+                ],
+                refresh_from: Some(2),
+                running: false,
+                live: None,
+                loaded: true,
+                error: None,
+            },
+        );
         self.sessions = vec![
             SessionRow {
                 id: "ses-inbox".into(),

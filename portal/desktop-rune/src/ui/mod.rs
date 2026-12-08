@@ -3,6 +3,7 @@ mod composer;
 mod connect;
 mod dialogs;
 mod docs;
+mod group_dock;
 mod settings;
 mod sidebar;
 
@@ -191,6 +192,9 @@ pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
         }
         if !matches!(s.popover, ActivePopover::None) {
             s.close_popovers();
+            return true;
+        }
+        if s.step_back_group_dock() {
             return true;
         }
         if s.mobile_drawer_open {

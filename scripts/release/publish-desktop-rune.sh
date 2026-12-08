@@ -136,13 +136,13 @@ if [ -n "${STABLE_LATEST_TAG:-}" ] && [ "$STABLE_LATEST_TAG" != "$RELEASE_TAG" ]
   gh release upload "$STABLE_LATEST_TAG" -R "$GH_REPO" "$work/stable/latest.json" --clobber
 fi
 
-# For rolling canary releases, keep the newest 2 versioned zips per updated platform.
+# For rolling canary releases, keep the newest 2 versioned artifacts per updated platform.
 if [ "$IS_PRERELEASE" = "true" ]; then
   assets_json=$(gh release view "$RELEASE_TAG" -R "$GH_REPO" --json assets)
   for plat in "${updated_platforms[@]}"; do
     mapfile -t stale < <(
-      printf '%s' "$assets_json" | jq -r --arg suffix "-${plat}.zip" '
-        [.assets[] | select(.name | endswith($suffix))]
+      printf '%s' "$assets_json" | jq -r --arg pat "-${plat}." '
+        [.assets[] | select(.name | contains($pat))]
         | sort_by(.updatedAt) | reverse
         | .[2:] | .[].name
       '

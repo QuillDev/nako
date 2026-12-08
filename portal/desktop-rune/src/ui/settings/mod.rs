@@ -476,7 +476,7 @@ fn notifications_page(s: &AppState, k: &Kit) -> El {
         .gap(8.0)
         .child(setting_row("Desktop alerts", k, toggle))
         .child(
-            text(if cfg!(target_arch = "wasm32") {
+            text(if cfg!(any(target_arch = "wasm32", target_os = "android")) {
                 "Desktop alerts are only available in the native desktop app."
             } else {
                 "Show OS alerts when a turn finishes or needs approval while unfocused."
@@ -486,7 +486,7 @@ fn notifications_page(s: &AppState, k: &Kit) -> El {
             .wrap(),
         );
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     let base = base.child(
         row().pt(6.0).child(
             Button::new("Send test notification")

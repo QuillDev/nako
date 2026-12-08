@@ -57,6 +57,14 @@ jobs:
           cache-bin: false
           lookup-only: true
           save-if: "false"
+      - name: Touch Android rust-cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: portal/desktop-rune
+          shared-key: desktop-rune-android-arm64
+          cache-bin: false
+          lookup-only: true
+          save-if: "false"
       - name: Prune superseded desktop-rune caches
         env:
           GH_TOKEN: ${{ github.token }}
@@ -75,6 +83,7 @@ jobs:
               "v0-rust-desktop-rune-windows-xwin-",
               "v0-rust-desktop-rune-macos-arm64-",
               "v0-rust-desktop-rune-web-wasm-",
+              "v0-rust-desktop-rune-android-arm64-",
               "xwin-crt-sdk-",
           ]
           groups = {p: [] for p in prefixes}

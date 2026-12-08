@@ -5,11 +5,14 @@ use rune::{Cx, El, col, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner, TextInput, WindowTitlebar};
 
 pub fn connect_screen(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
+    let safe = cx.safe_area();
+    let pad_b = safe[2].max(cx.keyboard_inset());
     let top_bar = auth_titlebar(k, cx);
 
     let mut form = col()
         .key("connect-form")
-        .w(360.0)
+        .w_full()
+        .max_w(360.0)
         .gap(16.0)
         .padding(24.0)
         .child(
@@ -67,15 +70,28 @@ pub fn connect_screen(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
         .h_full()
         .fill(k.c.bg_base)
         .child(top_bar)
-        .child(col().grow(1.0).w_full().center().child(form))
+        .child(
+            col()
+                .grow(1.0)
+                .w_full()
+                .pt(safe[0])
+                .pr(safe[1])
+                .pb(pad_b)
+                .pl(safe[3])
+                .center()
+                .child(form),
+        )
 }
 
 pub fn signin_screen(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
+    let safe = cx.safe_area();
+    let pad_b = safe[2].max(cx.keyboard_inset());
     let top_bar = auth_titlebar(k, cx);
 
     let mut form = col()
         .key("signin-card")
-        .w(380.0)
+        .w_full()
+        .max_w(380.0)
         .gap(16.0)
         .padding(24.0)
         .child(
@@ -176,10 +192,23 @@ pub fn signin_screen(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
         .h_full()
         .fill(k.c.bg_base)
         .child(top_bar)
-        .child(col().grow(1.0).w_full().center().child(form))
+        .child(
+            col()
+                .grow(1.0)
+                .w_full()
+                .pt(safe[0])
+                .pr(safe[1])
+                .pb(pad_b)
+                .pl(safe[3])
+                .center()
+                .child(form),
+        )
 }
 
 fn auth_titlebar(k: &Kit, cx: &Cx<AppState>) -> El {
+    if cfg!(target_os = "android") {
+        return col().key("auth-titlebar");
+    }
     let insets = cx.chrome_insets();
     let mut bar = WindowTitlebar::from_insets(insets)
         .key("auth-titlebar")

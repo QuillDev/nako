@@ -1670,7 +1670,7 @@ impl AppState {
             self.add_attachments(content.files());
             attached = true;
         } else if let Some(img) = content.image() {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             match save_pasted_png(img.png()) {
                 Ok(path) => {
                     self.add_attachments(&[path]);
@@ -1680,7 +1680,7 @@ impl AppState {
                     self.banner_error = Some(format!("Could not attach pasted image: {err}"));
                 }
             }
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", target_os = "android"))]
             {
                 static NEXT_PASTE_ID: AtomicU64 = AtomicU64::new(1);
                 let seq = NEXT_PASTE_ID.fetch_add(1, Ordering::Relaxed);
@@ -2241,7 +2241,7 @@ impl AppState {
                 title,
                 body,
             } => {
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
                 if self.config.notifications && !rune_notify::app_focused() {
                     let mut note = rune_notify::Notification::new(
                         session.as_deref().unwrap_or("nako-alert"),
@@ -2254,7 +2254,7 @@ impl AppState {
                     }
                     let _ = rune_notify::post(&note);
                 }
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(any(target_arch = "wasm32", target_os = "android"))]
                 let _ = (session, title, body);
             }
             BackendEvent::SessionMoved { from, to } => {
@@ -3263,7 +3263,7 @@ pub fn short_model_name(raw: &str) -> String {
     raw.rsplit('/').next().unwrap_or(raw).to_owned()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 fn save_pasted_png(png: &[u8]) -> std::io::Result<PathBuf> {
     static NEXT_PASTE_ID: AtomicU64 = AtomicU64::new(1);
     let dir = std::env::temp_dir().join("nako-desktop-rune-paste");

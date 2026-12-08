@@ -8,6 +8,7 @@ on:
     paths:
       - "portal/desktop-rune/**"
       - "scripts/release/publish-desktop-rune.sh"
+      - "scripts/release/package-desktop-rune-android.sh"
       - ".github/workflows/desktop-rune-canary.yml"
   workflow_dispatch:
     inputs:
@@ -24,6 +25,10 @@ on:
         required: true
       NAKO_UPDATER_KEY_PASSWORD:
         required: true
+      NAKO_RUNE_ANDROID_KEYSTORE:
+        required: false
+      NAKO_RUNE_ANDROID_KEYSTORE_PASSWORD:
+        required: false
 
 permissions:
   contents: write
@@ -47,6 +52,7 @@ jobs:
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       published_at: ${{ steps.meta.outputs.published_at }}
       notes: ${{ steps.meta.outputs.notes }}
+      android_version_code: ${{ steps.meta.outputs.android_version_code }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -56,6 +62,7 @@ jobs:
         run: |
           set -euo pipefail
           published_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          android_version_code=$(( $(date -u +%s) / 60 ))
           short_sha=${GITHUB_SHA::7}
           subject=$(git log -1 --format=%s)
           notes="${subject} (${short_sha})"
@@ -85,6 +92,7 @@ jobs:
             echo "stable_latest_tag=$stable_latest_tag"
             echo "is_prerelease=$is_prerelease"
             echo "published_at=$published_at"
+            echo "android_version_code=$android_version_code"
             echo "notes<<EOF"
             echo "$notes"
             echo "EOF"
@@ -275,8 +283,70 @@ jobs:
           retention-days: 1
           compression-level: 0
 
+  build-android:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: aarch64-linux-android
+      - name: Remove unused Rust toolchains
+        run: |
+          active=$(rustup show active-toolchain | awk '{print $1}')
+          for tc in $(rustup toolchain list --quiet); do
+            [ "$tc" = "$active" ] || rustup toolchain uninstall "$tc"
+          done
+      - name: Configure Android NDK toolchain
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$ndk" ] && [ -d "${ANDROID_HOME:-}/ndk" ]; then
+            ndk="$(ls -1d "$ANDROID_HOME"/ndk/* | sort -V | tail -n 1)"
+          fi
+          ndk_bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cc="$ndk_bin/aarch64-linux-android26-clang"
+          if [ ! -x "$cc" ]; then
+            cc="$(ls -1 "$ndk_bin"/aarch64-linux-android*-clang | sort -V | head -n 1)"
+          fi
+          {
+            echo "CC_aarch64_linux_android=$cc"
+            echo "AR_aarch64_linux_android=$ndk_bin/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$cc"
+          } >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: portal/desktop-rune
+          shared-key: desktop-rune-android-arm64
+          cache-bin: false
+          cache-on-failure: false
+          save-if: "true"
+      - name: Build Android arm64 release library
+        working-directory: portal/desktop-rune
+        env:
+          NAKO_DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
+        run: cargo rustc --release --locked --target aarch64-linux-android --lib --crate-type cdylib
+      - name: Package and sign Android APK
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          VERSION_CODE: ${{ needs.prepare.outputs.android_version_code }}
+          SO_PATH: portal/desktop-rune/target/aarch64-linux-android/release/libnako_desktop_rune.so
+          OUT_APK: portal/desktop-rune/target/aarch64-linux-android/release/dist/nako-desktop-rune-${{ needs.prepare.outputs.version }}-android-arm64.apk
+          NAKO_RUNE_ANDROID_KEYSTORE: ${{ secrets.NAKO_RUNE_ANDROID_KEYSTORE }}
+          NAKO_RUNE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.NAKO_RUNE_ANDROID_KEYSTORE_PASSWORD }}
+        run: bash scripts/release/package-desktop-rune-android.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-rune-android-arm64
+          path: portal/desktop-rune/target/aarch64-linux-android/release/dist/*.apk
+          retention-days: 1
+          compression-level: 0
+
   publish:
-    needs: [prepare, build-windows, build-macos, build-web]
+    needs: [prepare, build-windows, build-macos, build-web, build-android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -295,7 +365,7 @@ jobs:
           pattern: desktop-rune-*
           merge-multiple: true
           path: dist
-      - name: Sign and publish Windows + macOS + Web
+      - name: Sign and publish Windows + macOS + Web + Android
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -311,4 +381,5 @@ jobs:
           bash scripts/release/publish-desktop-rune.sh \
             "windows-x64=dist/nako-desktop-rune-${VERSION}-windows-x64.zip" \
             "macos-arm64=dist/nako-desktop-rune-${VERSION}-macos-arm64.zip" \
-            "web=dist/nako-desktop-rune-${VERSION}-web.zip"
+            "web=dist/nako-desktop-rune-${VERSION}-web.zip" \
+            "android-arm64=dist/nako-desktop-rune-${VERSION}-android-arm64.apk"

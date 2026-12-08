@@ -2012,3 +2012,124 @@ fn backend_bridge_dictation_settings_and_wav_transcription() {
 
     server_handle.abort();
 }
+
+#[test]
+fn android_audio_bridge_captures_wav_and_handles_permission_errors() {
+    use crate::dictation::android_bridge::AndroidBridgeRecorder;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // 1. Authenticated PCM16 stream (split across an odd byte boundary) -> 16 kHz mono WAV + ticks.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let token = "secret-test-token-1234";
+    let expected_samples: Vec<i16> = vec![0, 8192, -8192, 16384, -16384, 4096];
+    let pcm_bytes: Vec<u8> = expected_samples
+        .iter()
+        .flat_map(|s| s.to_le_bytes())
+        .collect();
+    let pcm_for_server = pcm_bytes.clone();
+    let token_for_server = token.to_owned();
+
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let mut auth = String::new();
+        reader.read_line(&mut auth).unwrap();
+        assert_eq!(auth.trim_end(), token_for_server);
+        writer.write_all(b"OK\n").unwrap();
+        // Split across an odd byte count to exercise leftover-byte reassembly.
+        writer.write_all(&pcm_for_server[..5]).unwrap();
+        writer.flush().unwrap();
+        writer.write_all(&pcm_for_server[5..]).unwrap();
+        writer.flush().unwrap();
+
+        let mut cmd = String::new();
+        reader.read_line(&mut cmd).unwrap();
+        assert_eq!(cmd.trim_end(), "STOP");
+    });
+
+    let max_level_bits = Arc::new(AtomicU32::new(0));
+    let max_level_cb = max_level_bits.clone();
+    let wav = rt.block_on(async {
+        let rec = AndroidBridgeRecorder::start(
+            addr,
+            token.to_owned(),
+            Arc::new(move |_elapsed, level| {
+                let _ = max_level_cb.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    (level > f32::from_bits(cur)).then(|| level.to_bits())
+                });
+            }),
+        )
+        .await
+        .expect("bridge start");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        rec.finish().await.expect("bridge finish")
+    });
+    server.join().unwrap();
+
+    assert_eq!(&wav[0..4], b"RIFF");
+    assert_eq!(&wav[8..12], b"WAVE");
+    assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1);
+    assert_eq!(u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]), 16_000);
+    assert_eq!(&wav[44..], pcm_bytes.as_slice());
+    assert!(f32::from_bits(max_level_bits.load(Ordering::Relaxed)) > 0.1);
+
+    // 2. Permission denied error propagates verbatim to the UI.
+    let err_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let err_addr = err_listener.local_addr().unwrap();
+    let err_server = std::thread::spawn(move || {
+        let (mut stream, _) = err_listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut auth = String::new();
+        reader.read_line(&mut auth).unwrap();
+        stream
+            .write_all(b"ERR Microphone permission was denied\n")
+            .unwrap();
+        stream.flush().unwrap();
+    });
+    let err = rt
+        .block_on(AndroidBridgeRecorder::start(
+            err_addr,
+            token.to_owned(),
+            Arc::new(|_, _| {}),
+        ))
+        .err()
+        .expect("expected permission error");
+    err_server.join().unwrap();
+    assert_eq!(err, "Microphone permission was denied");
+
+    // 3. Cancel closes the bridge connection promptly.
+    let cancel_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cancel_addr = cancel_listener.local_addr().unwrap();
+    let cancel_server = std::thread::spawn(move || {
+        let (mut stream, _) = cancel_listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut auth = String::new();
+        reader.read_line(&mut auth).unwrap();
+        stream.write_all(b"OK\n").unwrap();
+        stream.flush().unwrap();
+        let mut cmd = String::new();
+        let n = reader.read_line(&mut cmd).unwrap();
+        assert_eq!(n, 0, "expected EOF on cancel");
+    });
+    rt.block_on(async {
+        let rec = AndroidBridgeRecorder::start(
+            cancel_addr,
+            token.to_owned(),
+            Arc::new(|_, _| {}),
+        )
+        .await
+        .expect("cancel start");
+        rec.cancel();
+    });
+    cancel_server.join().unwrap();
+}

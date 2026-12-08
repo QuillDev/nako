@@ -440,11 +440,283 @@ mod platform {
     }
 }
 
+// ── Native Android recorder (NakoActivity AudioRecord bridge) ────────────────
+
+#[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
+pub(crate) mod android_bridge {
+    use super::{MAX_RECORDING_SECONDS, TARGET_SAMPLE_RATE, encode_wav_i16, rms_level_i16};
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, SocketAddr, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+    use std::time::{Duration, Instant};
+    use tokio::sync::oneshot;
+
+    const MAX_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * MAX_RECORDING_SECONDS;
+
+    enum Ctrl {
+        Finish(oneshot::Sender<Result<Vec<u8>, String>>),
+        Cancel,
+    }
+
+    pub struct AndroidBridgeRecorder {
+        ctrl: std_mpsc::Sender<Ctrl>,
+    }
+
+    impl AndroidBridgeRecorder {
+        pub async fn start(
+            addr: SocketAddr,
+            token: String,
+            on_tick: Arc<dyn Fn(u32, f32) + Send + Sync>,
+        ) -> Result<Self, String> {
+            let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
+            let (ctrl_tx, ctrl_rx) = std_mpsc::channel::<Ctrl>();
+
+            std::thread::Builder::new()
+                .name("nako-dictation-audio".into())
+                .spawn(move || {
+                    run_android_capture(addr, &token, ready_tx, ctrl_rx, on_tick);
+                })
+                .map_err(|e| format!("Could not start audio thread: {e}"))?;
+
+            ready_rx
+                .await
+                .map_err(|_| "Audio capture stopped unexpectedly".to_owned())??;
+
+            Ok(Self { ctrl: ctrl_tx })
+        }
+
+        pub async fn finish(self) -> Result<Vec<u8>, String> {
+            let (tx, rx) = oneshot::channel();
+            self.ctrl
+                .send(Ctrl::Finish(tx))
+                .map_err(|_| "Recording already stopped".to_owned())?;
+            rx.await
+                .map_err(|_| "Audio capture stopped unexpectedly".to_owned())?
+        }
+
+        pub fn cancel(self) {
+            let _ = self.ctrl.send(Ctrl::Cancel);
+        }
+    }
+
+    fn read_line_bounded(stream: &mut TcpStream, max_bytes: usize) -> std::io::Result<Option<String>> {
+        let mut buf = Vec::with_capacity(64);
+        let mut byte = [0u8; 1];
+        while buf.len() < max_bytes {
+            match stream.read(&mut byte) {
+                Ok(0) => {
+                    if buf.is_empty() {
+                        return Ok(None);
+                    }
+                    break;
+                }
+                Ok(_) => {
+                    if byte[0] == b'\n' {
+                        if buf.last() == Some(&b'\r') {
+                            buf.pop();
+                        }
+                        return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+                    }
+                    buf.push(byte[0]);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        if buf.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+        }
+    }
+
+    fn run_android_capture(
+        addr: SocketAddr,
+        token: &str,
+        ready_tx: oneshot::Sender<Result<(), String>>,
+        ctrl_rx: std_mpsc::Receiver<Ctrl>,
+        on_tick: Arc<dyn Fn(u32, f32) + Send + Sync>,
+    ) {
+        let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = ready_tx.send(Err(format!("Could not reach microphone bridge: {err}")));
+                return;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+
+        if let Err(err) = stream
+            .write_all(format!("{token}\n").as_bytes())
+            .and_then(|()| stream.flush())
+        {
+            let _ = ready_tx.send(Err(format!("Microphone bridge handshake failed: {err}")));
+            return;
+        }
+
+        let status = match read_line_bounded(&mut stream, 512) {
+            Ok(Some(line)) => line,
+            Ok(None) => {
+                let _ = ready_tx.send(Err("Microphone bridge closed unexpectedly".to_owned()));
+                return;
+            }
+            Err(err) => {
+                let _ = ready_tx.send(Err(format!("Microphone bridge error: {err}")));
+                return;
+            }
+        };
+
+        if status != "OK" {
+            let msg = status
+                .strip_prefix("ERR ")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Could not open microphone")
+                .to_owned();
+            let _ = ready_tx.send(Err(msg));
+            return;
+        }
+
+        let mut write_stream = match stream.try_clone() {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = ready_tx.send(Err(format!("Could not clone microphone stream: {err}")));
+                return;
+            }
+        };
+
+        let _ = ready_tx.send(Ok(()));
+
+        let samples = Arc::new(Mutex::new(Vec::<i16>::with_capacity(
+            TARGET_SAMPLE_RATE as usize * 10,
+        )));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let level_bits = Arc::new(AtomicU32::new(0));
+        let started = Instant::now();
+
+        let reader_samples = samples.clone();
+        let reader_cancelled = cancelled.clone();
+        let reader_level = level_bits.clone();
+        let reader_tick = on_tick.clone();
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0u8; 3200];
+            let mut leftover: Option<u8> = None;
+            let mut chunk_samples = Vec::with_capacity(1600);
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if reader_cancelled.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        chunk_samples.clear();
+                        let mut i = 0;
+                        if let Some(prev) = leftover.take() {
+                            chunk_samples.push(i16::from_le_bytes([prev, buf[0]]));
+                            i = 1;
+                        }
+                        while i + 1 < n {
+                            chunk_samples.push(i16::from_le_bytes([buf[i], buf[i + 1]]));
+                            i += 2;
+                        }
+                        if i < n {
+                            leftover = Some(buf[i]);
+                        }
+                        if !chunk_samples.is_empty() {
+                            let level = rms_level_i16(&chunk_samples);
+                            reader_level.store(level.to_bits(), Ordering::Relaxed);
+                            if let Ok(mut guard) = reader_samples.lock() {
+                                let remaining = MAX_SAMPLES.saturating_sub(guard.len());
+                                if remaining > 0 {
+                                    let take = chunk_samples.len().min(remaining);
+                                    guard.extend_from_slice(&chunk_samples[..take]);
+                                }
+                            }
+                            reader_tick(started.elapsed().as_secs() as u32, level);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+
+        loop {
+            match ctrl_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(Ctrl::Finish(reply)) => {
+                    let _ = write_stream.write_all(b"STOP\n");
+                    let _ = write_stream.flush();
+                    let _ = write_stream.shutdown(Shutdown::Write);
+                    let _ = reader.join();
+                    let recorded = samples
+                        .lock()
+                        .map(|mut g| std::mem::take(&mut *g))
+                        .unwrap_or_default();
+                    if recorded.is_empty() {
+                        let _ = reply.send(Err("No audio recorded".to_owned()));
+                    } else {
+                        let _ = reply.send(Ok(encode_wav_i16(&recorded, TARGET_SAMPLE_RATE)));
+                    }
+                    return;
+                }
+                Ok(Ctrl::Cancel) | Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                    cancelled.store(true, Ordering::Relaxed);
+                    let _ = write_stream.shutdown(Shutdown::Both);
+                    let _ = reader.join();
+                    return;
+                }
+                Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                    let level = f32::from_bits(level_bits.load(Ordering::Relaxed));
+                    on_tick(started.elapsed().as_secs() as u32, level);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+mod platform {
+    use super::android_bridge::AndroidBridgeRecorder;
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+    use std::sync::Arc;
+
+    pub struct ActiveRecorder(AndroidBridgeRecorder);
+
+    impl ActiveRecorder {
+        pub async fn start(
+            on_tick: Arc<dyn Fn(u32, f32) + Send + Sync>,
+        ) -> Result<Self, String> {
+            let port: u16 = std::env::var("NAKO_ANDROID_AUDIO_PORT")
+                .ok()
+                .and_then(|raw| raw.trim().parse().ok())
+                .filter(|&p| p > 0)
+                .ok_or_else(|| "Android microphone bridge is not available".to_owned())?;
+            let token = std::env::var("NAKO_ANDROID_AUDIO_TOKEN")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Android microphone bridge is not available".to_owned())?;
+            let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+            AndroidBridgeRecorder::start(addr, token, on_tick)
+                .await
+                .map(Self)
+        }
+
+        pub async fn finish(self) -> Result<Vec<u8>, String> {
+            self.0.finish().await
+        }
+
+        pub fn cancel(self) {
+            self.0.cancel();
+        }
+    }
+}
+
 // ── Native Linux recorder (pw-record / parecord / arecord) ───────────────────
 
 #[cfg(all(
     not(target_arch = "wasm32"),
-    not(any(target_os = "macos", target_os = "windows"))
+    not(any(target_os = "macos", target_os = "windows", target_os = "android"))
 ))]
 mod platform {
     use super::{

@@ -1724,6 +1724,151 @@ fn updater_verifies_minisign_extracts_zip_swaps_binary_and_rejects_tampering() {
 }
 
 #[test]
+fn updater_extracts_and_swaps_macos_app_bundle_and_keeps_bare_binary_compat() {
+    use crate::updater::{
+        extract_zip_app_bundle, extract_zip_binary, macos_app_bundle, swap_app_bundle,
+    };
+
+    // Build a deterministic stored-entry ZIP in memory so tests don't depend on external tools.
+    fn build_zip(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data, ext_attrs) in entries {
+            let offset = out.len() as u32;
+            let crc = crc32fast::hash(data);
+            let len = data.len() as u32;
+            let name_bytes = name.as_bytes();
+            let name_len = name_bytes.len() as u16;
+
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // method 0 (stored)
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&0x031eu16.to_le_bytes()); // UNIX creator
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&name_len.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&ext_attrs.to_le_bytes());
+            cd.extend_from_slice(&offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    let zip = build_zip(&[
+        ("Nako.app/", b"", 0o040755 << 16),
+        ("Nako.app/Contents/", b"", 0o040755 << 16),
+        ("Nako.app/Contents/Info.plist", b"<plist>v2</plist>", 0o100644 << 16),
+        ("Nako.app/Contents/MacOS/", b"", 0o040755 << 16),
+        (
+            "Nako.app/Contents/MacOS/nako-desktop-rune",
+            b"#!/bin/sh\necho nako-v2\n",
+            0o100755 << 16,
+        ),
+        (
+            "Nako.app/Contents/Resources/AppIcon.icns",
+            b"icns-v2",
+            0o100644 << 16,
+        ),
+    ]);
+
+    // Existing bare-binary installs must still be able to pull the binary out of a .app zip.
+    let extracted_bin =
+        extract_zip_binary(&zip, "nako-desktop-rune").expect("bare binary extraction succeeds");
+    assert_eq!(extracted_bin, b"#!/bin/sh\necho nako-v2\n");
+
+    let root = std::env::temp_dir().join(format!("nako-bundle-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let target_bundle = root.join("Nako.app");
+    let target_exe = target_bundle
+        .join("Contents")
+        .join("MacOS")
+        .join("nako-desktop-rune");
+    std::fs::create_dir_all(target_exe.parent().unwrap()).expect("create v1 bundle");
+    std::fs::write(&target_exe, b"#!/bin/sh\necho nako-v1\n").expect("write v1 bin");
+    std::fs::write(target_bundle.join("Contents/Info.plist"), b"<plist>v1</plist>")
+        .expect("write v1 plist");
+
+    assert_eq!(macos_app_bundle(&target_exe).as_deref(), Some(target_bundle.as_path()));
+    assert_eq!(macos_app_bundle(&root.join("nako-desktop-rune")), None);
+
+    let staged = root.join(".nako-update-0.2.0.app.new");
+    extract_zip_app_bundle(&zip, &staged, "nako-desktop-rune")
+        .expect("extract_zip_app_bundle succeeds");
+    swap_app_bundle(&staged, &target_bundle).expect("swap_app_bundle succeeds");
+
+    assert_eq!(
+        std::fs::read_to_string(&target_exe).expect("read swapped bin"),
+        "#!/bin/sh\necho nako-v2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(target_bundle.join("Contents/Info.plist"))
+            .expect("read swapped plist"),
+        "<plist>v2</plist>"
+    );
+    assert_eq!(
+        std::fs::read_to_string(target_bundle.join("Contents/Resources/AppIcon.icns"))
+            .expect("read swapped icon"),
+        "icns-v2"
+    );
+    assert!(!staged.exists(), "staged bundle should be moved into place");
+    assert!(
+        !root.join("Nako.app.old").exists(),
+        "old backup bundle should be cleaned up"
+    );
+
+    // Path traversal inside a bundle archive must be rejected before writing outside dest_dir.
+    let bad_zip = build_zip(&[
+        (
+            "Nako.app/Contents/MacOS/nako-desktop-rune",
+            b"bin",
+            0o100755 << 16,
+        ),
+        ("Nako.app/../evil.txt", b"nope", 0o100644 << 16),
+    ]);
+    let bad_dest = root.join("bad-stage");
+    assert!(
+        extract_zip_app_bundle(&bad_zip, &bad_dest, "nako-desktop-rune").is_err(),
+        "path traversal in bundle zip must fail"
+    );
+    assert!(!root.join("evil.txt").exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn dictation_audio_encodes_16k_mono_wav_and_appends_transcripts() {
     use crate::dictation::{
         TARGET_SAMPLE_RATE, append_transcript, downmix_to_mono, encode_wav_pcm16, resample_mono,

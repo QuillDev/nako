@@ -2,8 +2,8 @@
 //!
 //! Fetches the channel manifest (`latest.json`), downloads the platform zip,
 //! verifies its minisign signature against the baked-in updater public key,
-//! stages the extracted binary beside the running executable, and swaps +
-//! relaunches atomically when the user confirms.
+//! stages the extracted binary (or macOS `.app` bundle) beside the running
+//! installation, and swaps + relaunches atomically when the user confirms.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -259,9 +259,17 @@ fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes(slice))
 }
 
-/// Extract a single binary entry from a standard ZIP archive using its Central Directory,
-/// verifying both uncompressed length and CRC-32.
-pub fn extract_zip_binary(zip: &[u8], expected_name: &str) -> Result<Vec<u8>, String> {
+struct ZipEntry<'a> {
+    name: &'a str,
+    method: u16,
+    expected_crc: u32,
+    comp_size: usize,
+    uncomp_size: usize,
+    local_offset: usize,
+    external_attrs: u32,
+}
+
+fn parse_zip_entries(zip: &[u8]) -> Result<Vec<ZipEntry<'_>>, String> {
     if zip.len() < 22 {
         return Err("Update archive is too small to be a valid zip".into());
     }
@@ -285,6 +293,7 @@ pub fn extract_zip_binary(zip: &[u8], expected_name: &str) -> Result<Vec<u8>, St
         return Err("Zip central directory extends past EOCD".into());
     }
 
+    let mut entries = Vec::with_capacity(entry_count.min(4096));
     let mut pos = cd_offset;
     for _ in 0..entry_count {
         if pos + 46 > cd_end || read_u32_le(zip, pos) != Some(0x0201_4b50) {
@@ -297,6 +306,7 @@ pub fn extract_zip_binary(zip: &[u8], expected_name: &str) -> Result<Vec<u8>, St
         let name_len = read_u16_le(zip, pos + 28).unwrap_or(0) as usize;
         let extra_len = read_u16_le(zip, pos + 30).unwrap_or(0) as usize;
         let comment_len = read_u16_le(zip, pos + 32).unwrap_or(0) as usize;
+        let external_attrs = read_u32_le(zip, pos + 38).unwrap_or(0);
         let local_offset = read_u32_le(zip, pos + 42).unwrap_or(0) as usize;
 
         let name_start = pos + 46;
@@ -305,60 +315,233 @@ pub fn extract_zip_binary(zip: &[u8], expected_name: &str) -> Result<Vec<u8>, St
         if next_pos > cd_end {
             return Err("Truncated zip central directory entry".into());
         }
-        let entry_name = std::str::from_utf8(&zip[name_start..name_end]).unwrap_or("");
+        let name = std::str::from_utf8(&zip[name_start..name_end])
+            .map_err(|_| "Zip entry name is not valid UTF-8".to_owned())?;
         pos = next_pos;
 
-        let base = entry_name.rsplit('/').next().unwrap_or(entry_name);
+        entries.push(ZipEntry {
+            name,
+            method,
+            expected_crc,
+            comp_size,
+            uncomp_size,
+            local_offset,
+            external_attrs,
+        });
+    }
+    Ok(entries)
+}
+
+fn decompress_zip_entry(
+    zip: &[u8],
+    entry: &ZipEntry<'_>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if entry.uncomp_size > max_bytes {
+        return Err("Update archive exceeds safety size limit".into());
+    }
+    if entry.local_offset + 30 > zip.len()
+        || read_u32_le(zip, entry.local_offset) != Some(0x0403_4b50)
+    {
+        return Err("Corrupt zip local file header".into());
+    }
+    let l_name_len = read_u16_le(zip, entry.local_offset + 26).unwrap_or(0) as usize;
+    let l_extra_len = read_u16_le(zip, entry.local_offset + 28).unwrap_or(0) as usize;
+    let data_start = entry.local_offset + 30 + l_name_len + l_extra_len;
+    let data_end = data_start
+        .checked_add(entry.comp_size)
+        .ok_or_else(|| "Zip entry offset overflow".to_owned())?;
+    if data_end > zip.len() {
+        return Err("Truncated zip entry payload".into());
+    }
+    let payload = &zip[data_start..data_end];
+    let out = match entry.method {
+        0 => payload.to_vec(),
+        8 => {
+            let decoder = DeflateDecoder::new(payload);
+            let mut out = Vec::with_capacity(entry.uncomp_size.min(64 * 1024 * 1024));
+            decoder
+                .take((max_bytes as u64) + 1)
+                .read_to_end(&mut out)
+                .map_err(|e| format!("Failed to decompress update entry: {e}"))?;
+            out
+        }
+        other => return Err(format!("Unsupported zip compression method: {other}")),
+    };
+    if out.len() != entry.uncomp_size {
+        return Err(format!(
+            "Update entry size mismatch (expected {}, got {})",
+            entry.uncomp_size,
+            out.len()
+        ));
+    }
+    let actual_crc = crc32fast::hash(&out);
+    if actual_crc != entry.expected_crc {
+        return Err("Update entry CRC-32 mismatch".into());
+    }
+    Ok(out)
+}
+
+/// Extract a single binary entry from a standard ZIP archive using its Central Directory,
+/// verifying both uncompressed length and CRC-32.
+pub fn extract_zip_binary(zip: &[u8], expected_name: &str) -> Result<Vec<u8>, String> {
+    let entries = parse_zip_entries(zip)?;
+    for entry in &entries {
+        if entry.name.ends_with('/') {
+            continue;
+        }
+        let base = entry.name.rsplit('/').next().unwrap_or(entry.name);
         if base != expected_name {
             continue;
         }
-        if uncomp_size > MAX_ARCHIVE_BYTES {
-            return Err("Update binary exceeds safety size limit".into());
-        }
-        if local_offset + 30 > zip.len()
-            || read_u32_le(zip, local_offset) != Some(0x0403_4b50)
-        {
-            return Err("Corrupt zip local file header".into());
-        }
-        let l_name_len = read_u16_le(zip, local_offset + 26).unwrap_or(0) as usize;
-        let l_extra_len = read_u16_le(zip, local_offset + 28).unwrap_or(0) as usize;
-        let data_start = local_offset + 30 + l_name_len + l_extra_len;
-        let data_end = data_start
-            .checked_add(comp_size)
-            .ok_or_else(|| "Zip entry offset overflow".to_owned())?;
-        if data_end > zip.len() {
-            return Err("Truncated zip entry payload".into());
-        }
-        let payload = &zip[data_start..data_end];
-        let out = match method {
-            0 => payload.to_vec(),
-            8 => {
-                let decoder = DeflateDecoder::new(payload);
-                let mut out = Vec::with_capacity(uncomp_size.min(64 * 1024 * 1024));
-                decoder
-                    .take((MAX_ARCHIVE_BYTES as u64) + 1)
-                    .read_to_end(&mut out)
-                    .map_err(|e| format!("Failed to decompress update binary: {e}"))?;
-                out
-            }
-            other => return Err(format!("Unsupported zip compression method: {other}")),
-        };
-        if out.len() != uncomp_size {
-            return Err(format!(
-                "Update binary size mismatch (expected {uncomp_size}, got {})",
-                out.len()
-            ));
-        }
-        let actual_crc = crc32fast::hash(&out);
-        if actual_crc != expected_crc {
-            return Err("Update binary CRC-32 mismatch".into());
-        }
-        return Ok(out);
+        return decompress_zip_entry(zip, entry, MAX_ARCHIVE_BYTES);
     }
 
     Err(format!(
         "Update archive did not contain `{expected_name}`"
     ))
+}
+
+fn find_app_bundle_prefix<'a>(entries: &[ZipEntry<'a>], expected_bin_name: &str) -> Option<&'a str> {
+    let expected_suffix = format!("/Contents/MacOS/{expected_bin_name}");
+    for entry in entries {
+        if let Some(bundle_name) = entry.name.strip_suffix(&expected_suffix)
+            && !bundle_name.is_empty()
+            && !bundle_name.contains('/')
+            && bundle_name.to_ascii_lowercase().ends_with(".app")
+        {
+            return Some(bundle_name);
+        }
+    }
+    None
+}
+
+fn validate_bundle_rel_path(rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
+        return Err(format!("Invalid path in update bundle: `{rel}`"));
+    }
+    let mut out = PathBuf::new();
+    for part in rel.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(format!("Unsafe path component in update bundle: `{rel}`"));
+        }
+        out.push(part);
+    }
+    Ok(out)
+}
+
+/// Extract a macOS `<Name>.app/` bundle from a verified ZIP archive into `dest_dir`,
+/// validating paths, CRC-32 checksums, permissions, and the presence of
+/// `Contents/MacOS/<expected_bin_name>`.
+pub fn extract_zip_app_bundle(
+    zip: &[u8],
+    dest_dir: &Path,
+    expected_bin_name: &str,
+) -> Result<(), String> {
+    let entries = parse_zip_entries(zip)?;
+    let Some(bundle_name) = find_app_bundle_prefix(&entries, expected_bin_name) else {
+        return Err(format!(
+            "Update archive did not contain a macOS .app bundle with `{expected_bin_name}`"
+        ));
+    };
+    let prefix = format!("{bundle_name}/");
+
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("Failed creating staged app bundle directory: {e}"))?;
+
+    let mut total_bytes: usize = 0;
+    for entry in &entries {
+        let Some(rest) = entry.name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        let file_type = (entry.external_attrs >> 16) & 0o170000;
+        if file_type == 0o120000 {
+            return Err(format!(
+                "Refusing symlink inside update bundle: `{}`",
+                entry.name
+            ));
+        }
+        if let Some(dir_rel) = rest.strip_suffix('/') {
+            let rel_path = validate_bundle_rel_path(dir_rel)?;
+            fs::create_dir_all(dest_dir.join(rel_path))
+                .map_err(|e| format!("Failed creating bundle subdirectory: {e}"))?;
+            continue;
+        }
+
+        let rel_path = validate_bundle_rel_path(rest)?;
+        let remaining = MAX_ARCHIVE_BYTES.saturating_sub(total_bytes);
+        let data = decompress_zip_entry(zip, entry, remaining)?;
+        total_bytes = total_bytes.saturating_add(data.len());
+
+        let out_path = dest_dir.join(&rel_path);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating bundle parent directory: {e}"))?;
+        }
+        fs::write(&out_path, &data)
+            .map_err(|e| format!("Failed writing bundle file `{}`: {e}", rel_path.display()))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let raw_mode = (entry.external_attrs >> 16) & 0o777;
+            let mode = if raw_mode != 0 { raw_mode } else { 0o644 };
+            fs::set_permissions(&out_path, fs::Permissions::from_mode(mode)).map_err(|e| {
+                format!(
+                    "Failed setting permissions on bundle file `{}`: {e}",
+                    rel_path.display()
+                )
+            })?;
+        }
+    }
+
+    let bin_path = dest_dir
+        .join("Contents")
+        .join("MacOS")
+        .join(expected_bin_name);
+    if !bin_path.is_file() {
+        return Err(format!(
+            "Extracted app bundle is missing Contents/MacOS/{expected_bin_name}"
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("Failed marking bundled executable runnable: {e}"))?;
+    }
+    Ok(())
+}
+
+/// If `exe` sits at `<dir>/<Name>.app/Contents/MacOS/<bin>`, returns `<dir>/<Name>.app`.
+pub fn macos_app_bundle(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let bundle_dir = contents_dir.parent()?;
+    let ext = bundle_dir.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("app") {
+        Some(bundle_dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn remove_path(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 fn sanitize_version_for_filename(version: &str) -> String {
@@ -392,31 +575,38 @@ fn check_dir_writable(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Best-effort cleanup of `<exe>.old` left behind by a previous Windows swap and
-/// any interrupted `.part` staging files.
-pub fn cleanup_old_binary() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let old = old_binary_path(&exe);
+fn cleanup_dir_artifacts(target: &Path) {
+    let old = old_binary_path(target);
     if old.exists() {
         for _ in 0..8 {
-            if fs::remove_file(&old).is_ok() || !old.exists() {
+            if remove_path(&old).is_ok() || !old.exists() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(250));
         }
     }
-    if let Some(dir) = exe.parent()
+    if let Some(dir) = target.parent()
         && let Ok(entries) = fs::read_dir(dir)
     {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let s = name.to_string_lossy();
             if s.starts_with(".nako-update-") && s.ends_with(".part") {
-                let _ = fs::remove_file(entry.path());
+                let _ = remove_path(&entry.path());
             }
         }
+    }
+}
+
+/// Best-effort cleanup of `<target>.old` left behind by a previous Windows or macOS
+/// `.app` swap and any interrupted `.part` staging files/directories.
+pub fn cleanup_old_binary() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    cleanup_dir_artifacts(&exe);
+    if let Some(bundle) = macos_app_bundle(&exe) {
+        cleanup_dir_artifacts(&bundle);
     }
 }
 
@@ -473,13 +663,17 @@ pub async fn check_and_stage_for(
         });
     }
 
+    let target_bundle = macos_app_bundle(target_exe);
     let exe_dir = target_exe
         .parent()
         .ok_or_else(|| "Couldn't locate install folder".to_owned())?;
-    check_dir_writable(exe_dir)?;
+    let install_dir = target_bundle
+        .as_deref()
+        .and_then(Path::parent)
+        .unwrap_or(exe_dir);
+    check_dir_writable(install_dir)?;
 
     let safe_ver = sanitize_version_for_filename(candidate);
-    let staged_path = exe_dir.join(format!(".nako-update-{safe_ver}.new"));
 
     on_downloading(candidate.to_owned());
 
@@ -522,22 +716,47 @@ pub async fn check_and_stage_for(
     // Verify cryptographic signature BEFORE parsing or extracting the archive.
     verify_minisign_signature(&zip_bytes, &asset.signature, pubkey, Some(candidate))?;
 
-    let binary = extract_zip_binary(&zip_bytes, expected_bin_name)?;
+    let stage_as_bundle = target_bundle.is_some()
+        && parse_zip_entries(&zip_bytes)
+            .ok()
+            .and_then(|entries| find_app_bundle_prefix(&entries, expected_bin_name).map(|_| ()))
+            .is_some();
 
-    let part_path = exe_dir.join(format!(".nako-update-{safe_ver}.part"));
-    fs::write(&part_path, &binary)
-        .map_err(|e| format!("Failed writing staged update: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&part_path, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("Failed marking staged update executable: {e}"))?;
-    }
-    fs::rename(&part_path, &staged_path)
-        .map_err(|e| format!("Failed finalizing staged update: {e}"))?;
+    let (stage_dir, staged_path) = if stage_as_bundle {
+        let part_path = install_dir.join(format!(".nako-update-{safe_ver}.app.part"));
+        let staged_path = install_dir.join(format!(".nako-update-{safe_ver}.app.new"));
+        let _ = remove_path(&part_path);
+        if let Err(e) = extract_zip_app_bundle(&zip_bytes, &part_path, expected_bin_name) {
+            let _ = remove_path(&part_path);
+            return Err(e);
+        }
+        let _ = remove_path(&staged_path);
+        fs::rename(&part_path, &staged_path)
+            .map_err(|e| format!("Failed finalizing staged app bundle: {e}"))?;
+        (install_dir, staged_path)
+    } else {
+        if exe_dir != install_dir {
+            check_dir_writable(exe_dir)?;
+        }
+        let binary = extract_zip_binary(&zip_bytes, expected_bin_name)?;
+        let part_path = exe_dir.join(format!(".nako-update-{safe_ver}.part"));
+        let staged_path = exe_dir.join(format!(".nako-update-{safe_ver}.new"));
+        let _ = remove_path(&part_path);
+        fs::write(&part_path, &binary)
+            .map_err(|e| format!("Failed writing staged update: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&part_path, fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("Failed marking staged update executable: {e}"))?;
+        }
+        fs::rename(&part_path, &staged_path)
+            .map_err(|e| format!("Failed finalizing staged update: {e}"))?;
+        (exe_dir, staged_path)
+    };
 
-    // Clean up any older staged `.new` files for superseded versions.
-    if let Ok(entries) = fs::read_dir(exe_dir) {
+    // Clean up any older staged `.new` files or app bundles for superseded versions.
+    if let Ok(entries) = fs::read_dir(stage_dir) {
         for entry in entries.flatten() {
             let p = entry.path();
             if p != staged_path
@@ -545,7 +764,7 @@ pub async fn check_and_stage_for(
                 && name.starts_with(".nako-update-")
                 && name.ends_with(".new")
             {
-                let _ = fs::remove_file(&p);
+                let _ = remove_path(&p);
             }
         }
     }
@@ -613,10 +832,51 @@ pub fn swap_binary(staged_path: &Path, target_exe: &Path) -> Result<(), String> 
     Ok(())
 }
 
-/// Replace the running executable with `staged_path` and spawn the updated binary.
+/// Swap a staged macOS `.app` bundle directory into `target_bundle` atomically,
+/// rolling back if the replacement rename fails.
+pub fn swap_app_bundle(staged_bundle: &Path, target_bundle: &Path) -> Result<(), String> {
+    if !staged_bundle.is_dir() {
+        return Err("Staged app bundle is missing; check for updates again".into());
+    }
+    let old = old_binary_path(target_bundle);
+    if old.exists() {
+        let _ = remove_path(&old);
+    }
+    fs::rename(target_bundle, &old)
+        .map_err(|e| format!("Couldn't move running app bundle aside: {e}"))?;
+    if let Err(e) = fs::rename(staged_bundle, target_bundle) {
+        let _ = fs::rename(&old, target_bundle);
+        return Err(format!("Couldn't move new app bundle into place: {e}"));
+    }
+    let _ = remove_path(&old);
+    Ok(())
+}
+
+/// Replace the running executable (or macOS `.app` bundle) with `staged_path` and
+/// spawn the updated app.
 pub fn apply_and_relaunch(staged_path: &Path) -> Result<(), String> {
     let target_exe = std::env::current_exe()
         .map_err(|e| format!("Couldn't resolve running executable path: {e}"))?;
+    if staged_path.is_dir()
+        && let Some(target_bundle) = macos_app_bundle(&target_exe)
+    {
+        swap_app_bundle(staged_path, &target_bundle)?;
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(status) = Command::new("/usr/bin/open")
+                .arg("-n")
+                .arg(&target_bundle)
+                .status()
+                && status.success()
+            {
+                return Ok(());
+            }
+        }
+        Command::new(&target_exe)
+            .spawn()
+            .map_err(|e| format!("Installed update, but failed to relaunch: {e}"))?;
+        return Ok(());
+    }
     swap_binary(staged_path, &target_exe)?;
     Command::new(&target_exe)
         .spawn()

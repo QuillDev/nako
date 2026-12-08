@@ -870,7 +870,7 @@ pub struct CommandNote {
     pub text: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolStep {
     pub key: String,
     pub name: String,
@@ -1322,6 +1322,119 @@ pub fn build_transcript_blocks(
     out
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LiveTailItem {
+    Tools(Vec<ToolStep>),
+    Message {
+        id: String,
+        text: String,
+        streaming: bool,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveTail {
+    pub items: Vec<LiveTailItem>,
+    pub show_working: bool,
+}
+
+impl LiveTail {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty() && !self.show_working
+    }
+}
+
+/// Filters already-persisted tool calls and assistant replies out of a running turn's live tail
+/// and interleaves live messages with tool steps (matching Portal web `LiveTail`, plus handling
+/// mid-turn steered user messages).
+pub fn build_live_tail(messages: &[HistoryMessage], live: &Live, running: bool) -> LiveTail {
+    let saved_tools: HashSet<&str> = messages
+        .iter()
+        .filter_map(|m| match m {
+            HistoryMessage::Tool {
+                tool_call_id: Some(id),
+                ..
+            } if !id.is_empty() => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    let turn_start = messages
+        .iter()
+        .rposition(|m| matches!(m, HistoryMessage::User { steered, .. } if !steered.unwrap_or(false)))
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let saved_messages: HashSet<&str> = messages[turn_start..]
+        .iter()
+        .filter_map(|m| match m {
+            HistoryMessage::Assistant { text, .. } => {
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            _ => None,
+        })
+        .collect();
+
+    let pending: Vec<&LiveMessage> = live
+        .messages
+        .iter()
+        .filter(|m| {
+            let trimmed = m.text.trim();
+            !trimmed.is_empty() && !saved_messages.contains(trimmed)
+        })
+        .collect();
+
+    let tools = &live.tools;
+    let steps_between = |from: usize, to: usize| -> Vec<ToolStep> {
+        tools[from..to]
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.id.is_empty() || !saved_tools.contains(t.id.as_str()))
+            .map(|(offset, t)| ToolStep {
+                key: if t.id.is_empty() {
+                    format!("live-{}", from + offset)
+                } else {
+                    t.id.clone()
+                },
+                name: if t.name.is_empty() {
+                    "tool".to_owned()
+                } else {
+                    t.name.clone()
+                },
+                context: one_line(Some(&t.context)),
+                state: t.state.clone(),
+            })
+            .collect()
+    };
+
+    let mut shown_tools = 0usize;
+    let mut items = Vec::new();
+    for (idx, msg) in pending.iter().enumerate() {
+        let up_to = shown_tools.max(msg.after.unwrap_or(0).min(tools.len()));
+        let steps = steps_between(shown_tools, up_to);
+        if !steps.is_empty() {
+            items.push(LiveTailItem::Tools(steps));
+        }
+        shown_tools = up_to;
+        items.push(LiveTailItem::Message {
+            id: msg.id.clone(),
+            text: msg.text.clone(),
+            streaming: running && idx + 1 == pending.len() && shown_tools == tools.len(),
+        });
+    }
+
+    let rest = steps_between(shown_tools, tools.len());
+    if !rest.is_empty() {
+        items.push(LiveTailItem::Tools(rest));
+    }
+
+    let show_working = running && (pending.is_empty() || shown_tools < tools.len());
+    LiveTail {
+        items,
+        show_working,
+    }
+}
+
 pub enum SidebarEntry<'a> {
     Chat(&'a SessionRow),
     Group(ChatGroup, Vec<&'a SessionRow>),
@@ -1446,5 +1559,110 @@ mod tests {
             other => panic!("expected tools block, got {other:?}"),
         }
         assert!(matches!(blocks[3], TranscriptBlock::Assistant { .. }));
+    }
+
+    #[test]
+    fn deduplicates_saved_live_tools_and_messages_across_steered_turns() {
+        let msgs = vec![
+            HistoryMessage::User {
+                text: "check wms".into(),
+                row_id: Some(Value::from(1)),
+                timestamp: Some(1_700_000_000.0),
+                images: None,
+                steered: None,
+                sender: None,
+                origin: None,
+            },
+            HistoryMessage::Tool {
+                name: "agy_execute".into(),
+                context: Some("git show 5c891e776".into()),
+                tool_call_id: Some("tc-show".into()),
+            },
+            HistoryMessage::Assistant {
+                text: "yes, that makes total sense".into(),
+                timestamp: Some(1_700_000_010.0),
+                reasoning: None,
+                label: None,
+                row_id: Some(Value::from(3)),
+            },
+            HistoryMessage::User {
+                text: "add bestEffort".into(),
+                row_id: Some(Value::from(4)),
+                timestamp: Some(1_700_000_020.0),
+                images: None,
+                steered: Some(true),
+                sender: None,
+                origin: None,
+            },
+            HistoryMessage::Tool {
+                name: "agy_execute".into(),
+                context: Some("grep bestEffort".into()),
+                tool_call_id: Some("tc-1".into()),
+            },
+            HistoryMessage::User {
+                text: "yes please, can we do that?".into(),
+                row_id: Some(Value::from(6)),
+                timestamp: Some(1_700_000_030.0),
+                images: None,
+                steered: Some(true),
+                sender: None,
+                origin: None,
+            },
+        ];
+
+        let live = Live {
+            tools: vec![
+                LiveTool {
+                    id: "tc-show".into(),
+                    name: "agy_execute".into(),
+                    context: "git show 5c891e776".into(),
+                    state: "done".into(),
+                },
+                LiveTool {
+                    id: "tc-1".into(),
+                    name: "agy_execute".into(),
+                    context: "grep bestEffort".into(),
+                    state: "done".into(),
+                },
+                LiveTool {
+                    id: "tc-new".into(),
+                    name: "agy_read".into(),
+                    context: "logging.ts\nline 2".into(),
+                    state: "running".into(),
+                },
+            ],
+            messages: vec![
+                LiveMessage {
+                    id: "lm-saved".into(),
+                    text: "yes, that makes total sense".into(),
+                    after: Some(1),
+                },
+                LiveMessage {
+                    id: "lm-new".into(),
+                    text: "checking logging next".into(),
+                    after: Some(3),
+                },
+            ],
+        };
+
+        let tail = build_live_tail(&msgs, &live, true);
+        assert_eq!(tail.items.len(), 2);
+        match &tail.items[0] {
+            LiveTailItem::Tools(steps) => {
+                assert_eq!(steps.len(), 1);
+                assert_eq!(steps[0].key, "tc-new");
+                assert_eq!(steps[0].context, "logging.ts");
+            }
+            other => panic!("expected tools item, got {other:?}"),
+        }
+        assert_eq!(
+            tail.items[1],
+            LiveTailItem::Message {
+                id: "lm-new".into(),
+                text: "checking logging next".into(),
+                streaming: true,
+            }
+        );
+        assert!(!tail.show_working);
     }
 }

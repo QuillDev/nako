@@ -1,7 +1,8 @@
 use crate::backend::{BackendCmd, file_api_url};
 use crate::icons;
 use crate::model::{
-    PortalRequest, ToolStep, TranscriptBlock, build_transcript_blocks, format_time, is_image_path,
+    LiveTail, LiveTailItem, PortalRequest, ToolStep, TranscriptBlock, build_live_tail,
+    build_transcript_blocks, format_time, is_image_path,
 };
 use crate::state::{ActivePopover, ActiveRoute, AppState};
 use crate::theme::user_bubble;
@@ -430,8 +431,9 @@ fn transcript_view(s: &AppState, cur: &crate::model::OpenSession, k: &Kit, phone
         ));
     }
 
-    if cur.running || !s.live.tools.is_empty() || !s.live.messages.is_empty() {
-        stream = stream.child(render_live_turn(s, k));
+    let live_tail = build_live_tail(&cur.messages, &s.live, cur.running);
+    if !live_tail.is_empty() {
+        stream = stream.child(render_live_turn(&live_tail, k));
     }
 
     if let Some(ref queued) = cur.queued {
@@ -936,59 +938,65 @@ fn render_tools_group(s: &AppState, key: String, steps: &[ToolStep], k: &Kit) ->
         .key(key)
 }
 
-fn render_live_turn(s: &AppState, k: &Kit) -> El {
+fn render_live_turn(tail: &LiveTail, k: &Kit) -> El {
     let mut live_col = col().key("live-turn").w_full().gap(10.0);
 
-    if !s.live.tools.is_empty() {
-        let mut tools_col = col().w_full().gap(5.0);
-        for tool in &s.live.tools {
-            let leading = match tool.state.as_str() {
-                "running" => Spinner::new().size(13.0).color(k.c.icon_accent).build(k),
-                "failed" => icon(&icons::CLOSE, 13.0).color(k.c.danger.icon),
-                _ => icon(&icons::CHECK, 13.0).color(k.c.icon_muted),
-            };
-            tools_col = tools_col.child(
-                row()
-                    .center_y()
-                    .gap(8.0)
-                    .child(leading)
-                    .child(
-                        text(&tool.name)
-                            .font(k.ty.small_medium)
-                            .color(if tool.state == "running" {
-                                k.c.text_base
-                            } else {
-                                k.c.text_muted
-                            }),
-                    )
-                    .child(
-                        text(&tool.context)
-                            .font(k.ty.small)
-                            .color(k.c.text_faint)
-                            .grow(1.0)
-                            .truncate(),
-                    ),
-            );
+    for item in &tail.items {
+        match item {
+            LiveTailItem::Tools(steps) => {
+                let mut tools_col = col().w_full().gap(5.0);
+                for tool in steps {
+                    let leading = match tool.state.as_str() {
+                        "running" => Spinner::new().size(13.0).color(k.c.icon_accent).build(k),
+                        "failed" => icon(&icons::CLOSE, 13.0).color(k.c.danger.icon),
+                        _ => icon(&icons::CHECK, 13.0).color(k.c.icon_muted),
+                    };
+                    tools_col = tools_col.child(
+                        row()
+                            .key(format!("live-tool-{}", tool.key))
+                            .center_y()
+                            .gap(8.0)
+                            .child(leading)
+                            .child(
+                                text(&tool.name)
+                                    .font(k.ty.small_medium)
+                                    .color(if tool.state == "running" {
+                                        k.c.text_base
+                                    } else {
+                                        k.c.text_muted
+                                    }),
+                            )
+                            .child(
+                                text(&tool.context)
+                                    .font(k.ty.small)
+                                    .color(k.c.text_faint)
+                                    .grow(1.0)
+                                    .truncate(),
+                            ),
+                    );
+                }
+                live_col = live_col.child(tools_col);
+            }
+            LiveTailItem::Message {
+                id,
+                text,
+                streaming,
+            } => {
+                live_col = live_col.child(
+                    Markdown::new(text)
+                        .streaming(*streaming)
+                        .selectable(true)
+                        .on_link_tx(|_: &mut AppState, url, tx| {
+                            let _ = tx.open_url(url);
+                        })
+                        .build(k)
+                        .key(format!("live-md-{id}")),
+                );
+            }
         }
-        live_col = live_col.child(tools_col);
     }
 
-    for msg in &s.live.messages {
-        if !msg.text.trim().is_empty() {
-            live_col = live_col.child(
-                Markdown::new(&msg.text)
-                    .streaming(true)
-                    .selectable(true)
-                    .on_link_tx(|_: &mut AppState, url, tx| {
-                        let _ = tx.open_url(url);
-                    })
-                    .build(k)
-                    .key(format!("live-md-{}", msg.id)),
-            );
-        }
-    }
-
-    if s.live.messages.is_empty() {
+    if tail.show_working {
         live_col = live_col.child(
             row()
                 .center_y()

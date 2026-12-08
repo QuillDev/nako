@@ -64,6 +64,7 @@ pub enum BackendCmd {
     LoadSession {
         id: String,
         refresh: bool,
+        since: Option<i64>,
     },
     LoadOlder {
         id: String,
@@ -316,9 +317,11 @@ pub enum BackendEvent {
     SessionLoaded {
         session: OpenSession,
         refresh: bool,
+        since: Option<i64>,
     },
     OlderLoaded {
         session_id: String,
+        before: i64,
         older: OpenSession,
     },
     ProcessesLoaded {
@@ -778,15 +781,24 @@ async fn run_worker(
                 }
             }
 
-            BackendCmd::LoadSession { id, refresh } => {
+            BackendCmd::LoadSession { id, refresh, since } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/sessions/{}?paging=row", encode_seg(&id));
+                        let since = since.filter(|&s| s > 0);
+                        let path = match since {
+                            Some(from) => format!(
+                                "/api/sessions/{}?paging=row&since={from}",
+                                encode_seg(&id)
+                            ),
+                            None => format!("/api/sessions/{}?paging=row", encode_seg(&id)),
+                        };
                         match c.get_json::<OpenSession>(&path).await {
                             Ok(mut session) => {
-                                let mut next = session.next;
+                                let mut from_cursor = since.unwrap_or(0);
+                                let mut next = session.next.filter(|&n| n > from_cursor);
                                 while let Some(from) = next {
+                                    from_cursor = from;
                                     let p = format!(
                                         "/api/sessions/{}?paging=row&since={from}",
                                         encode_seg(&id)
@@ -794,12 +806,31 @@ async fn run_worker(
                                     match c.get_json::<OpenSession>(&p).await {
                                         Ok(page) => {
                                             session.messages.extend(page.messages);
-                                            next = page.next.filter(|&n| n > from);
+                                            session.title = page.title;
+                                            session.running = page.running;
+                                            session.status = page.status;
+                                            session.requests = page.requests;
+                                            session.live = page.live;
+                                            session.queued = page.queued;
+                                            session.prs = page.prs;
+                                            session.moved_to = page.moved_to;
+                                            if page.refresh_from.is_some() {
+                                                session.refresh_from = page.refresh_from;
+                                            }
+                                            next = page.next.filter(|&n| n > from_cursor);
                                         }
                                         Err(_) => break,
                                     }
                                 }
-                                emit(BackendEvent::SessionLoaded { session, refresh });
+                                if session.refresh_from.is_none() {
+                                    session.refresh_from =
+                                        crate::model::last_row_id(&session.messages).or(since);
+                                }
+                                emit(BackendEvent::SessionLoaded {
+                                    session,
+                                    refresh,
+                                    since,
+                                });
                             }
                             Err(e) if e == "401" => emit(BackendEvent::SignedOut),
                             Err(e) => emit(BackendEvent::Error(e)),
@@ -836,6 +867,7 @@ async fn run_worker(
                         match c.get_json::<OpenSession>(&path).await {
                             Ok(older) => emit(BackendEvent::OlderLoaded {
                                 session_id: id,
+                                before,
                                 older,
                             }),
                             Err(e) => emit(BackendEvent::Error(e)),

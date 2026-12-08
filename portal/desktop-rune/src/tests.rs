@@ -482,6 +482,7 @@ fn backend_bridge_talks_to_stub_portal_http_api() {
     bridge.send(BackendCmd::LoadSession {
         id: "ses-1".into(),
         refresh: false,
+        since: None,
     });
     bridge.send(BackendCmd::LoadSecrets);
     bridge.send(BackendCmd::RevealSecret {
@@ -788,4 +789,312 @@ fn clipboard_image_paste_attaches_png_focused_and_unfocused() {
 
     let _ = std::fs::remove_file(first_path);
     let _ = std::fs::remove_file(second_path);
+}
+
+#[test]
+fn session_paging_loads_earlier_pages_when_cursor_is_nonzero_and_preserves_history_on_refresh() {
+    use crate::model::{HistoryMessage, OpenSession};
+
+    let mut state = test_state();
+    state.screen = crate::state::Screen::Main;
+    state.connected = true;
+    state.route = ActiveRoute::Chat("ses-paged".into());
+
+    // Simulate `?paging=row` response for a long tool-call turn: `start` is always 0,
+    // `cursor` holds the row id of the earliest loaded row, and only the last 48 tools +
+    // final reply fit in the initial page.
+    let make_tools = |range: std::ops::RangeInclusive<i64>| -> Vec<HistoryMessage> {
+        range
+            .map(|i| HistoryMessage::Tool {
+                name: "run_command".into(),
+                context: Some(format!("step {i}")),
+                tool_call_id: Some(format!("tc-{i}")),
+                row_id: Some(Value::from(794_672 + i)),
+            })
+            .collect()
+    };
+
+    let mut initial_msgs = make_tools(128..=175);
+    initial_msgs.push(HistoryMessage::Assistant {
+        text: "done and pushed to PR #796.".into(),
+        timestamp: Some(1_796_697_720.0),
+        reasoning: Some("checked everything".into()),
+        label: None,
+        row_id: Some(Value::from(794_850)),
+    });
+
+    let mut rt = new_runtime(state);
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::SessionLoaded {
+                session: OpenSession {
+                    session: "ses-paged".into(),
+                    title: "wms inventory history".into(),
+                    messages: initial_msgs,
+                    start: 0,
+                    cursor: Some(794_800),
+                    refresh_from: Some(794_850),
+                    running: false,
+                    ..Default::default()
+                },
+                refresh: false,
+                since: None,
+            },
+            tx,
+        );
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    // 1. Because `cursor > 0` and the initial page is shorter than the viewport, the sentinel
+    // mounts and auto-triggers loading earlier messages.
+    assert!(
+        rt.find("older-sentinel-ses-paged-794800").is_some(),
+        "expected older-messages sentinel when cursor > 0 even though start == 0"
+    );
+    assert!(
+        rt.state.loading_older,
+        "expected visible older-messages sentinel to auto-trigger loading earlier messages"
+    );
+
+    // 2. First older page returns more collapsed tool calls (still shorter than viewport).
+    // Sentinel re-keys to the new cursor and auto-triggers the next page automatically.
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::OlderLoaded {
+                session_id: "ses-paged".into(),
+                before: 794_800,
+                older: OpenSession {
+                    session: "ses-paged".into(),
+                    messages: make_tools(80..=127),
+                    start: 0,
+                    cursor: Some(794_752),
+                    ..Default::default()
+                },
+            },
+            tx,
+        );
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.current.as_ref().unwrap().messages.len(), 97);
+    assert!(rt.find("older-sentinel-ses-paged-794752").is_some());
+    assert!(
+        rt.state.loading_older,
+        "expected still-visible sentinel to keep paging through collapsed tool calls"
+    );
+
+    // 3. Second older page brings enough earlier turns to overflow the viewport; stick_bottom
+    // keeps the latest reply at the bottom so the sentinel moves off-screen and stops loading.
+    let mut overflow_msgs = Vec::new();
+    for i in 0..16 {
+        overflow_msgs.push(HistoryMessage::User {
+            text: format!("earlier prompt {i}\nwith enough text to take vertical space in the transcript."),
+            row_id: Some(Value::from(794_500 + i * 2)),
+            timestamp: Some(1_796_696_000.0 + (i as f64) * 30.0),
+            images: None,
+            steered: None,
+            sender: None,
+            origin: None,
+        });
+        overflow_msgs.push(HistoryMessage::Assistant {
+            text: format!("earlier reply {i}\n\nwith a couple of paragraphs so the transcript overflows the 780pt viewport."),
+            timestamp: Some(1_796_696_010.0 + (i as f64) * 30.0),
+            reasoning: None,
+            label: None,
+            row_id: Some(Value::from(794_501 + i * 2)),
+        });
+    }
+    overflow_msgs.extend(make_tools(1..=79));
+
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::OlderLoaded {
+                session_id: "ses-paged".into(),
+                before: 794_752,
+                older: OpenSession {
+                    session: "ses-paged".into(),
+                    messages: overflow_msgs,
+                    start: 0,
+                    cursor: Some(794_500),
+                    ..Default::default()
+                },
+            },
+            tx,
+        );
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        !rt.state.loading_older,
+        "once transcript overflows and stays at bottom, sentinel is off-screen and stops auto-loading"
+    );
+    // All 175 tool calls should be merged under one stable Tools block keyed by the last tool.
+    let blocks = crate::model::build_transcript_blocks(&rt.state.current.as_ref().unwrap().messages, &[]);
+    let last_tools = blocks
+        .iter()
+        .rev()
+        .find_map(|b| match b {
+            crate::model::TranscriptBlock::Tools { key, steps } => Some((key.as_str(), steps.len())),
+            _ => None,
+        })
+        .expect("expected merged tools block");
+    assert_eq!(last_tools, ("tools-tc-175", 175));
+
+    // 4. Scrolling up to the top makes the sentinel visible again and triggers the next older page.
+    rt.update(|_, tx| tx.scroll_to_y("chat-scroll", 0.0));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.state.loading_older,
+        "scrolling up to the top should trigger loading the next older page"
+    );
+    let anchor_before_y = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("u-794500"))
+        .expect("first loaded user message should be drawn")
+        .rect[1];
+
+    // 5. Prepending the oldest page (`cursor: 0`) preserves the reader's scroll position on u-794500
+    // and removes the sentinel.
+    let mut oldest_msgs = Vec::new();
+    for i in 0..10 {
+        oldest_msgs.push(HistoryMessage::User {
+            text: format!("oldest prompt {i}\npushing earlier content down if unanchored"),
+            row_id: Some(Value::from(794_100 + i * 2)),
+            timestamp: Some(1_796_695_000.0 + (i as f64) * 30.0),
+            images: None,
+            steered: None,
+            sender: None,
+            origin: None,
+        });
+    }
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::OlderLoaded {
+                session_id: "ses-paged".into(),
+                before: 794_500,
+                older: OpenSession {
+                    session: "ses-paged".into(),
+                    messages: oldest_msgs,
+                    start: 0,
+                    cursor: Some(0),
+                    ..Default::default()
+                },
+            },
+            tx,
+        );
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(!rt.state.loading_older);
+    assert!(rt.find("older-sentinel-ses-paged-0").is_none());
+    let anchor_after_y = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("u-794500"))
+        .expect("anchor message should remain visible after prepending older page")
+        .rect[1];
+    assert!(
+        (anchor_after_y - anchor_before_y).abs() < 40.0,
+        "expected keep_on_screen to hold anchor near y={anchor_before_y}, got y={anchor_after_y}"
+    );
+
+    // 6. Incremental refresh (`since = Some(794_850)`) merges tail updates without wiping loaded older pages.
+    let total_before_refresh = rt.state.current.as_ref().unwrap().messages.len();
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::SessionLoaded {
+                session: OpenSession {
+                    session: "ses-paged".into(),
+                    title: "wms inventory history".into(),
+                    messages: vec![
+                        HistoryMessage::Assistant {
+                            text: "done and pushed to PR #796.".into(),
+                            timestamp: Some(1_796_697_720.0),
+                            reasoning: Some("checked everything".into()),
+                            label: None,
+                            row_id: Some(Value::from(794_850)),
+                        },
+                        HistoryMessage::User {
+                            text: "looks good".into(),
+                            row_id: Some(Value::from(794_851)),
+                            timestamp: Some(1_796_697_800.0),
+                            images: None,
+                            steered: None,
+                            sender: None,
+                            origin: None,
+                        },
+                    ],
+                    start: 0,
+                    cursor: Some(794_850),
+                    refresh_from: Some(794_851),
+                    running: false,
+                    ..Default::default()
+                },
+                refresh: true,
+                since: Some(794_850),
+            },
+            tx,
+        );
+    });
+    let cur = rt.state.current.as_ref().unwrap();
+    assert_eq!(cur.messages.len(), total_before_refresh + 1);
+    assert_eq!(cur.cursor, Some(0), "incremental refresh must keep existing older cursor");
+    assert_eq!(cur.refresh_from, Some(794_851));
+
+    // 7. Switching to another tall session while scrolled up opens at bottom and does not
+    // spuriously trigger loading older pages of the new session.
+    let mut tall_other = Vec::new();
+    for i in 0..20 {
+        tall_other.push(HistoryMessage::User {
+            text: format!("other session prompt {i}\nwith multiple lines\nto fill height"),
+            row_id: Some(Value::from(900_000 + i * 2)),
+            timestamp: Some(1_796_697_000.0 + (i as f64) * 30.0),
+            images: None,
+            steered: None,
+            sender: None,
+            origin: None,
+        });
+        tall_other.push(HistoryMessage::Assistant {
+            text: format!("other session reply {i}\n\nanother paragraph of content"),
+            timestamp: Some(1_796_697_010.0 + (i as f64) * 30.0),
+            reasoning: None,
+            label: None,
+            row_id: Some(Value::from(900_001 + i * 2)),
+        });
+    }
+    rt.update(|s, tx| {
+        s.route = ActiveRoute::Chat("ses-tall".into());
+        s.apply_event(
+            BackendEvent::SessionLoaded {
+                session: OpenSession {
+                    session: "ses-tall".into(),
+                    title: "Tall chat".into(),
+                    messages: tall_other,
+                    start: 0,
+                    cursor: Some(899_900),
+                    refresh_from: Some(900_039),
+                    running: false,
+                    ..Default::default()
+                },
+                refresh: false,
+                since: None,
+            },
+            tx,
+        );
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        !rt.state.loading_older,
+        "switching to a tall session should open at the bottom without spuriously loading older pages"
+    );
 }

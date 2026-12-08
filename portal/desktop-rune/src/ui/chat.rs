@@ -80,10 +80,7 @@ pub fn header(
                 .variant(IconButtonVariant::Ghost)
                 .label("Refresh chat")
                 .on_press(move |s: &mut AppState| {
-                    s.send_cmd(BackendCmd::LoadSession {
-                        id: rid.clone(),
-                        refresh: true,
-                    });
+                    s.refresh_session(rid.clone());
                     s.send_cmd(BackendCmd::LoadProcesses {
                         session: rid.clone(),
                     });
@@ -367,29 +364,30 @@ fn transcript_view(s: &AppState, cur: &crate::model::OpenSession, k: &Kit, phone
     let pad_x = if phone { 12.0 } else { 24.0 };
     let mut stream = col().w_full().max_w(780.0).gap(16.0).px(pad_x).py(16.0);
 
-    if cur.start > 0 {
-        let sid = cur.session.clone();
-        let before = cur.cursor.unwrap_or(cur.start);
+    if let Some(before) = cur.older_cursor() {
+        let sentinel_key = format!("older-sentinel-{}-{before}", cur.session);
         stream = stream.child(
-            row().w_full().justify_center().child(
-                Button::new(if s.loading_older {
-                    "Loading earlier messages..."
-                } else {
-                    "Load earlier messages"
-                })
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut AppState| {
-                    if !s.loading_older {
-                        s.loading_older = true;
-                        s.send_cmd(BackendCmd::LoadOlder {
-                            id: sid.clone(),
-                            before,
-                        });
+            row()
+                .key(sentinel_key)
+                .no_scroll_anchor()
+                .w_full()
+                .justify_center()
+                .on_visible(|s: &mut AppState, visible, _| {
+                    if visible {
+                        s.load_older();
                     }
                 })
-                .build(k),
-            ),
+                .child(
+                    Button::new(if s.loading_older {
+                        "Loading earlier messages..."
+                    } else {
+                        "Load earlier messages"
+                    })
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| s.load_older())
+                    .build(k),
+                ),
         );
     }
 
@@ -466,7 +464,12 @@ fn transcript_view(s: &AppState, cur: &crate::model::OpenSession, k: &Kit, phone
         .grow(1.0)
         .min_h(0.0)
         .w_full()
-        .scroll(ScrollSpec::default())
+        .scroll(ScrollSpec::stick_bottom())
+        .scroll_anchor()
+        .on_at_bottom_if(|s: &mut AppState, at| {
+            s.chat_at_bottom = at;
+            false
+        })
         .child(centered);
 
     scroll_bar(k, "chat-scroll-area", "chat-scroll", viewport)

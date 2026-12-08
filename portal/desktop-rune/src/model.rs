@@ -203,7 +203,19 @@ pub enum HistoryMessage {
         context: Option<String>,
         #[serde(default)]
         tool_call_id: Option<String>,
+        #[serde(default)]
+        row_id: Option<Value>,
     },
+}
+
+impl HistoryMessage {
+    pub fn row_id_i64(&self) -> Option<i64> {
+        match self {
+            Self::User { row_id, .. }
+            | Self::Assistant { row_id, .. }
+            | Self::Tool { row_id, .. } => row_id_i64(row_id),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -286,6 +298,8 @@ pub struct OpenSession {
     pub start: i64,
     pub cursor: Option<i64>,
     pub next: Option<i64>,
+    #[serde(rename = "refreshFrom")]
+    pub refresh_from: Option<i64>,
     pub running: bool,
     pub status: Option<String>,
     pub requests: Vec<PortalRequest>,
@@ -300,6 +314,61 @@ impl OpenSession {
             .as_deref()
             .is_some_and(|s| !s.is_empty() && s != "portal")
     }
+
+    /// Cursor for fetching the next older page, matching Portal web (`cursor ?? start`).
+    pub fn older_cursor(&self) -> Option<i64> {
+        let pos = self.cursor.unwrap_or(self.start);
+        (pos > 0).then_some(pos)
+    }
+
+    /// Row id to pass as `since=` on incremental refresh so loaded older pages are preserved.
+    pub fn effective_refresh_from(&self) -> Option<i64> {
+        self.refresh_from
+            .filter(|&id| id > 0)
+            .or_else(|| last_row_id(&self.messages))
+    }
+}
+
+pub fn last_row_id(messages: &[HistoryMessage]) -> Option<i64> {
+    messages.iter().rev().find_map(HistoryMessage::row_id_i64)
+}
+
+/// Merges an incremental `?since=` page onto the loaded transcript tail (matching `mergePage` in
+/// Portal web), preserving all earlier loaded pages and replacing any trailing optimistic copy.
+pub fn merge_session_page(
+    existing: &[HistoryMessage],
+    incoming: Vec<HistoryMessage>,
+    since: i64,
+) -> Vec<HistoryMessage> {
+    let mut prefix = match existing
+        .iter()
+        .position(|m| m.row_id_i64().is_some_and(|id| id >= since))
+    {
+        Some(at) => existing[..at].to_vec(),
+        None => {
+            let incoming_users: HashSet<&str> = incoming
+                .iter()
+                .filter_map(|m| match m {
+                    HistoryMessage::User { text, .. } => Some(text.trim()),
+                    _ => None,
+                })
+                .collect();
+            let mut kept = existing.to_vec();
+            while let Some(HistoryMessage::User {
+                row_id: None, text, ..
+            }) = kept.last()
+            {
+                if incoming_users.contains(text.trim()) {
+                    kept.pop();
+                } else {
+                    break;
+                }
+            }
+            kept
+        }
+    };
+    prefix.extend(incoming);
+    prefix
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1139,8 +1208,14 @@ pub fn build_transcript_blocks(
 
     let flush_tools = |out: &mut Vec<TranscriptBlock>, steps: &mut Vec<ToolStep>| {
         if !steps.is_empty() {
+            // Key by the last step so prepending earlier turns or earlier tools of the same turn
+            // preserves block identity for scroll anchoring and expanded state.
+            let anchor = steps
+                .last()
+                .map(|s| s.key.as_str())
+                .unwrap_or("empty");
             out.push(TranscriptBlock::Tools {
-                key: format!("tools-{}", out.len()),
+                key: format!("tools-{anchor}"),
                 steps: std::mem::take(steps),
             });
         }
@@ -1171,11 +1246,13 @@ pub fn build_transcript_blocks(
                 name,
                 context,
                 tool_call_id,
-                ..
+                row_id,
             } => {
                 steps.push(ToolStep {
                     key: tool_call_id
                         .clone()
+                        .filter(|id| !id.is_empty())
+                        .or_else(|| row_id_i64(row_id).map(|r| format!("r-{r}")))
                         .unwrap_or_else(|| format!("tool-{idx}")),
                     name: if name.is_empty() {
                         "tool".to_owned()
@@ -1320,6 +1397,22 @@ pub fn build_transcript_blocks(
     push_notes(&mut out, &mut steps, messages.len(), messages.len());
     flush_tools(&mut out, &mut steps);
     out
+}
+
+/// First rendered content block key that survives prepending older messages (skips `Day` dividers,
+/// which can move upward when an earlier message from the same day lands above them).
+pub fn first_anchor_block_key(messages: &[HistoryMessage], notes: &[CommandNote]) -> Option<String> {
+    build_transcript_blocks(messages, notes)
+        .into_iter()
+        .find_map(|block| match block {
+            TranscriptBlock::Day { .. } => None,
+            TranscriptBlock::User { key, .. }
+            | TranscriptBlock::Assistant { key, .. }
+            | TranscriptBlock::Tools { key, .. }
+            | TranscriptBlock::System { key, .. }
+            | TranscriptBlock::Handoff { key, .. }
+            | TranscriptBlock::Note { key, .. } => Some(key),
+        })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1535,11 +1628,13 @@ mod tests {
                 name: "run_command".into(),
                 context: Some("cargo test".into()),
                 tool_call_id: Some("t1".into()),
+                row_id: Some(Value::from(2)),
             },
             HistoryMessage::Tool {
                 name: "read_file".into(),
                 context: Some("src/main.rs".into()),
                 tool_call_id: Some("t2".into()),
+                row_id: Some(Value::from(3)),
             },
             HistoryMessage::Assistant {
                 text: "all green".into(),
@@ -1577,6 +1672,7 @@ mod tests {
                 name: "agy_execute".into(),
                 context: Some("git show 5c891e776".into()),
                 tool_call_id: Some("tc-show".into()),
+                row_id: Some(Value::from(2)),
             },
             HistoryMessage::Assistant {
                 text: "yes, that makes total sense".into(),
@@ -1598,6 +1694,7 @@ mod tests {
                 name: "agy_execute".into(),
                 context: Some("grep bestEffort".into()),
                 tool_call_id: Some("tc-1".into()),
+                row_id: Some(Value::from(5)),
             },
             HistoryMessage::User {
                 text: "yes please, can we do that?".into(),

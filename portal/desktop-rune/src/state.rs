@@ -286,6 +286,7 @@ pub struct AppState {
     pub current: Option<OpenSession>,
     pub loading_session: bool,
     pub loading_older: bool,
+    pub chat_at_bottom: bool,
     pub live: Live,
     pub command_notes: HashMap<String, Vec<CommandNote>>,
     pub expanded_tools: HashSet<String>,
@@ -395,6 +396,7 @@ impl AppState {
             current: None,
             loading_session: false,
             loading_older: false,
+            chat_at_bottom: true,
             live: Live::default(),
             command_notes: HashMap::new(),
             expanded_tools: HashSet::new(),
@@ -631,6 +633,8 @@ impl AppState {
         self.current = None;
         self.live = Live::default();
         self.loading_session = false;
+        self.loading_older = false;
+        self.chat_at_bottom = true;
         self.chat_find_open = false;
         self.processes.clear();
         self.close_popovers();
@@ -653,6 +657,7 @@ impl AppState {
         self.last_chat_route = Some(id.clone());
         self.loading_session = !self.demo_mode;
         self.loading_older = false;
+        self.chat_at_bottom = true;
         self.live = Live::default();
         self.chat_find_open = false;
         self.processes.clear();
@@ -675,8 +680,45 @@ impl AppState {
                 session: Some(id.clone()),
                 looking: true,
             });
-            self.send_cmd(BackendCmd::LoadSession { id, refresh: false });
+            self.send_cmd(BackendCmd::LoadSession {
+                id,
+                refresh: false,
+                since: None,
+            });
         }
+    }
+
+    pub fn refresh_session(&self, id: String) {
+        let since = self
+            .current
+            .as_ref()
+            .filter(|c| c.session == id)
+            .and_then(OpenSession::effective_refresh_from);
+        self.send_cmd(BackendCmd::LoadSession {
+            id,
+            refresh: true,
+            since,
+        });
+    }
+
+    pub fn load_older(&mut self) {
+        if self.loading_older || self.loading_session || self.demo_mode {
+            return;
+        }
+        let Some(ref cur) = self.current else {
+            return;
+        };
+        if !matches!(&self.route, ActiveRoute::Chat(id) if id == &cur.session) {
+            return;
+        }
+        let Some(before) = cur.older_cursor() else {
+            return;
+        };
+        self.loading_older = true;
+        self.send_cmd(BackendCmd::LoadOlder {
+            id: cur.session.clone(),
+            before,
+        });
     }
 
     pub fn open_settings(&mut self, page: SettingsPage, tx: &mut Tx) {
@@ -1608,10 +1650,7 @@ impl AppState {
                 }
                 self.send_cmd(BackendCmd::RefreshSessions);
                 if let ActiveRoute::Chat(ref id) = self.route {
-                    self.send_cmd(BackendCmd::LoadSession {
-                        id: id.clone(),
-                        refresh: true,
-                    });
+                    self.refresh_session(id.clone());
                 }
             }
             BackendEvent::HubDisconnected => {
@@ -1637,7 +1676,11 @@ impl AppState {
             BackendEvent::ModelPicksLoaded(picks) => {
                 self.model_picks = picks;
             }
-            BackendEvent::SessionLoaded { session, refresh } => {
+            BackendEvent::SessionLoaded {
+                mut session,
+                refresh,
+                since,
+            } => {
                 let matches_route =
                     matches!(&self.route, ActiveRoute::Chat(id) if id == &session.session);
                 if !matches_route {
@@ -1654,24 +1697,83 @@ impl AppState {
                     self.live = Live::default();
                 }
                 tx.set_title(format!("{} - Nako", session.title));
-                self.current = Some(session);
-                self.ensure_chat_images();
-                if !refresh {
-                    tx.scroll_to_bottom_instant("chat-scroll");
+                if let Some(from) = since
+                    && let Some(ref mut cur) = self.current
+                    && cur.session == session.session
+                {
+                    cur.messages =
+                        crate::model::merge_session_page(&cur.messages, session.messages, from);
+                    cur.refresh_from = session
+                        .refresh_from
+                        .or_else(|| crate::model::last_row_id(&cur.messages))
+                        .or(Some(from));
+                    cur.title = session.title;
+                    cur.source = session.source;
+                    cur.running = session.running;
+                    cur.status = session.status;
+                    cur.requests = session.requests;
+                    cur.live = session.live;
+                    cur.queued = session.queued;
+                    cur.prs = session.prs;
+                    cur.moved_to = session.moved_to;
+                } else {
+                    if session.refresh_from.is_none() {
+                        session.refresh_from = crate::model::last_row_id(&session.messages);
+                    }
+                    self.current = Some(session);
+                    if !refresh {
+                        self.chat_at_bottom = true;
+                        tx.scroll_to_bottom_instant("chat-scroll");
+                    }
                 }
+                self.ensure_chat_images();
             }
-            BackendEvent::OlderLoaded { session_id, older } => {
-                self.loading_older = false;
+            BackendEvent::OlderLoaded {
+                session_id,
+                before,
+                older,
+            } => {
+                if matches!(&self.route, ActiveRoute::Chat(id) if id == &session_id) {
+                    self.loading_older = false;
+                }
                 if let Some(ref mut cur) = self.current
                     && cur.session == session_id
+                    && cur.older_cursor() == Some(before)
                 {
+                    if !self.chat_at_bottom {
+                        let notes = self
+                            .command_notes
+                            .get(&session_id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        if let Some(anchor) =
+                            crate::model::first_anchor_block_key(&cur.messages, notes)
+                        {
+                            tx.keep_on_screen(anchor);
+                        }
+                    }
+                    let prepended = older.messages.len();
                     let mut merged = older.messages;
                     merged.append(&mut cur.messages);
                     cur.messages = merged;
-                    cur.start = older.start;
-                    cur.cursor = older.cursor;
+                    if prepended > 0
+                        && let Some(notes) = self.command_notes.get_mut(&session_id)
+                    {
+                        for note in notes {
+                            note.at += prepended;
+                        }
+                    }
+                    cur.start = if older.cursor.is_none() && older.start >= before {
+                        0
+                    } else {
+                        older.start
+                    };
+                    cur.cursor = older.cursor.map(|c| if c >= before { 0 } else { c });
+                    if cur.refresh_from.is_none() {
+                        cur.refresh_from = crate::model::last_row_id(&cur.messages);
+                    }
+                    self.ensure_chat_images();
                 }
-                self.ensure_chat_images();
             }
             BackendEvent::ProcessesLoaded {
                 session_id,
@@ -1713,10 +1815,7 @@ impl AppState {
                     if let Some(ref cur) = self.current
                         && !cur.running
                     {
-                        self.send_cmd(BackendCmd::LoadSession {
-                            id: cur.session.clone(),
-                            refresh: true,
-                        });
+                        self.refresh_session(cur.session.clone());
                     }
                     return;
                 }
@@ -1741,7 +1840,9 @@ impl AppState {
                     && !cur.requests.iter().any(|r| r.id == request.id)
                 {
                     cur.requests.push(request);
-                    tx.scroll_to_bottom("chat-scroll");
+                    if self.chat_at_bottom {
+                        tx.scroll_to_bottom("chat-scroll");
+                    }
                 }
             }
             BackendEvent::RequestClosed { session, id } => {
@@ -1787,7 +1888,9 @@ impl AppState {
                     self.send_cmd(BackendCmd::LoadProcesses {
                         session: session.clone(),
                     });
-                    tx.scroll_to_bottom("chat-scroll");
+                    if self.chat_at_bottom {
+                        tx.scroll_to_bottom("chat-scroll");
+                    }
                 }
             }
             BackendEvent::LiveMessageUpdate { session, message } => {
@@ -1807,7 +1910,9 @@ impl AppState {
                             after: Some(after),
                         });
                     }
-                    tx.scroll_to_bottom("chat-scroll");
+                    if self.chat_at_bottom {
+                        tx.scroll_to_bottom("chat-scroll");
+                    }
                 }
             }
             BackendEvent::LiveToolUpdate { session, tool } => {
@@ -1822,7 +1927,9 @@ impl AppState {
                     } else {
                         self.live.tools.push(tool);
                     }
-                    tx.scroll_to_bottom("chat-scroll");
+                    if self.chat_at_bottom {
+                        tx.scroll_to_bottom("chat-scroll");
+                    }
                 }
             }
             BackendEvent::MessageQueued { session, item } => {
@@ -1843,10 +1950,7 @@ impl AppState {
                     if let Some(ref mut q) = cur.queued {
                         q.retain(|item| item.id != id);
                     }
-                    self.send_cmd(BackendCmd::LoadSession {
-                        id: session,
-                        refresh: true,
-                    });
+                    self.refresh_session(session);
                 }
             }
             BackendEvent::TurnSynced {
@@ -1871,10 +1975,7 @@ impl AppState {
                     cur.running = false;
                     cur.queued = Some(Vec::new());
                     self.live = Live::default();
-                    self.send_cmd(BackendCmd::LoadSession {
-                        id: session.clone(),
-                        refresh: true,
-                    });
+                    self.refresh_session(session.clone());
                     self.send_cmd(BackendCmd::LoadProcesses { session });
                 }
             }
@@ -1929,10 +2030,7 @@ impl AppState {
                 "mcp" => self.send_cmd(BackendCmd::LoadMcp),
                 "prs" => {
                     if let ActiveRoute::Chat(ref id) = self.route {
-                        self.send_cmd(BackendCmd::LoadSession {
-                            id: id.clone(),
-                            refresh: true,
-                        });
+                        self.refresh_session(id.clone());
                     }
                 }
                 _ => {}
@@ -2539,11 +2637,13 @@ impl AppState {
                     name: "read_file".into(),
                     context: Some("portal/web/src/hooks/use-portal.ts".into()),
                     tool_call_id: Some("tc-1".into()),
+                    row_id: Some(Value::from(2)),
                 },
                 HistoryMessage::Tool {
                     name: "run_command".into(),
                     context: Some("cargo check --manifest-path portal/desktop-rune/Cargo.toml".into()),
                     tool_call_id: Some("tc-2".into()),
+                    row_id: Some(Value::from(3)),
                 },
                 HistoryMessage::Assistant {
                     text: if streaming {

@@ -1722,3 +1722,293 @@ fn updater_verifies_minisign_extracts_zip_swaps_binary_and_rejects_tampering() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn dictation_audio_encodes_16k_mono_wav_and_appends_transcripts() {
+    use crate::dictation::{
+        TARGET_SAMPLE_RATE, append_transcript, downmix_to_mono, encode_wav_pcm16, resample_mono,
+    };
+
+    // Stereo 48 kHz (L=+1.0, R=-0.5 -> mono average +0.25) resampled down to 16 kHz mono WAV.
+    let mut stereo_48k = Vec::with_capacity(480 * 2);
+    for _ in 0..480 {
+        stereo_48k.push(1.0_f32);
+        stereo_48k.push(-0.5_f32);
+    }
+    let mono_48k = downmix_to_mono(&stereo_48k, 2);
+    assert_eq!(mono_48k.len(), 480);
+    let mono_16k = resample_mono(&mono_48k, 48_000, TARGET_SAMPLE_RATE);
+    assert_eq!(mono_16k.len(), 160);
+
+    let wav = encode_wav_pcm16(&mono_16k, TARGET_SAMPLE_RATE);
+    assert_eq!(&wav[0..4], b"RIFF");
+    assert_eq!(&wav[8..12], b"WAVE");
+    assert_eq!(&wav[12..16], b"fmt ");
+    assert_eq!(u16::from_le_bytes([wav[20], wav[21]]), 1); // PCM
+    assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1); // Mono
+    assert_eq!(
+        u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]),
+        16_000
+    );
+    assert_eq!(u16::from_le_bytes([wav[34], wav[35]]), 16); // 16-bit
+    assert_eq!(&wav[36..40], b"data");
+    assert_eq!(
+        u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]),
+        320
+    );
+    assert_eq!(wav.len(), 44 + 320);
+    let first_sample = i16::from_le_bytes([wav[44], wav[45]]);
+    assert!(
+        (first_sample - 8192).abs() <= 2,
+        "expected ~0.25 full-scale PCM16, got {first_sample}"
+    );
+
+    assert_eq!(append_transcript("", "hello world"), "hello world");
+    assert_eq!(append_transcript("draft", "hello"), "draft hello");
+    assert_eq!(append_transcript("draft ", "hello"), "draft hello");
+    assert_eq!(append_transcript("draft\n", "hello"), "draft\nhello");
+    assert_eq!(append_transcript("draft", ""), "draft");
+}
+
+#[test]
+fn backend_bridge_dictation_settings_and_wav_transcription() {
+    use crate::dictation::{TARGET_SAMPLE_RATE, encode_wav_pcm16};
+    use crate::model::DictationUpdate;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let recorded_wav_bytes = Arc::new(Mutex::new(None::<(String, Vec<u8>)>));
+    let recorded_post_body = Arc::new(Mutex::new(None::<Value>));
+    let wav_sink = recorded_wav_bytes.clone();
+    let post_sink = recorded_post_body.clone();
+
+    let (port, server_handle) = rt.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let wav_sink = wav_sink.clone();
+                let post_sink = post_sink.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let head_str = String::from_utf8_lossy(&raw[..pos]);
+                            for line in head_str.lines() {
+                                if let Some(val) = line
+                                    .strip_prefix("content-length:")
+                                    .or_else(|| line.strip_prefix("Content-Length:"))
+                                {
+                                    content_len = val.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && raw.len() >= end + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let end = header_end.unwrap_or(raw.len());
+                    let head_str = String::from_utf8_lossy(&raw[..end]);
+                    let first_line = head_str.lines().next().unwrap_or("");
+                    let body_bytes = &raw[end..];
+                    let content_type = head_str
+                        .lines()
+                        .find_map(|l| {
+                            let low = l.to_ascii_lowercase();
+                            low.starts_with("content-type:")
+                                .then(|| l.split_once(':').map(|(_, v)| v.trim().to_owned()))
+                                .flatten()
+                        })
+                        .unwrap_or_default();
+
+                    let resp_body = if first_line.starts_with("GET /api/me ") {
+                        json!({ "signed_in": true, "has_passkeys": true, "connected": true, "name": "Quill" }).to_string()
+                    } else if first_line.starts_with("GET /api/sessions ")
+                        || first_line.starts_with("GET /api/commands ")
+                        || first_line.starts_with("GET /api/groups ")
+                    {
+                        "[]".to_owned()
+                    } else if first_line.starts_with("GET /api/model ") {
+                        json!({ "provider": "anthropic", "model": "claude-opus-4-6" }).to_string()
+                    } else if first_line.starts_with("GET /api/model-picks ") {
+                        json!({ "presets": [], "favorites": [] }).to_string()
+                    } else if first_line.starts_with("GET /api/dictation?models=1 ") {
+                        json!({
+                            "available": true,
+                            "enabled": true,
+                            "model": "parakeet-tdt-0.6b-v2-int8",
+                            "language": "en",
+                            "status": "ready",
+                            "progress": null,
+                            "error": null,
+                            "models": [{
+                                "id": "parakeet-tdt-0.6b-v2-int8",
+                                "name": "Parakeet TDT v2",
+                                "installed": true,
+                                "verified": true,
+                                "downloadBytes": 670000000,
+                                "languages": ["en"],
+                                "supportsLanguageDetection": false
+                            }]
+                        })
+                        .to_string()
+                    } else if first_line.starts_with("GET /api/dictation ") {
+                        json!({
+                            "available": true,
+                            "enabled": false,
+                            "model": "parakeet-tdt-0.6b-v2-int8",
+                            "language": "en",
+                            "status": "idle",
+                            "progress": null,
+                            "error": null
+                        })
+                        .to_string()
+                    } else if first_line.starts_with("POST /api/dictation ") {
+                        if let Ok(v) = serde_json::from_slice::<Value>(body_bytes) {
+                            *post_sink.lock().unwrap() = Some(v);
+                        }
+                        json!({
+                            "available": true,
+                            "enabled": true,
+                            "model": "whisper-large-v3-turbo",
+                            "language": "en",
+                            "status": "ready",
+                            "progress": null,
+                            "error": null
+                        })
+                        .to_string()
+                    } else if first_line.starts_with("POST /api/dictation/transcribe ") {
+                        *wav_sink.lock().unwrap() = Some((content_type, body_bytes.to_vec()));
+                        json!({ "transcript": "hello from rune", "durationMs": 250 }).to_string()
+                    } else {
+                        "{}".to_owned()
+                    };
+
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (port, handle)
+    });
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<BackendEvent>();
+    let bridge = BackendBridge::spawn(move |ev| {
+        let _ = ev_tx.send(ev);
+    });
+
+    bridge.send(BackendCmd::Connect {
+        origin: format!("http://127.0.0.1:{port}"),
+        cookie: Some("portal=test".into()),
+    });
+
+    rt.block_on(async {
+        let mut saw_initial_dict = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !saw_initial_dict {
+            if let Ok(Some(BackendEvent::DictationLoaded(Some(st)))) =
+                tokio::time::timeout(Duration::from_millis(500), ev_rx.recv()).await
+            {
+                assert!(st.available);
+                assert!(!st.enabled);
+                saw_initial_dict = true;
+            }
+        }
+        assert!(saw_initial_dict, "expected initial GET /api/dictation load");
+
+        bridge.send(BackendCmd::LoadDictation {
+            include_models: true,
+        });
+        let mut saw_models = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !saw_models {
+            if let Ok(Some(BackendEvent::DictationLoaded(Some(st)))) =
+                tokio::time::timeout(Duration::from_millis(500), ev_rx.recv()).await
+                && let Some(models) = st.models
+            {
+                assert_eq!(models.len(), 1);
+                assert_eq!(models[0].id, "parakeet-tdt-0.6b-v2-int8");
+                saw_models = true;
+            }
+        }
+        assert!(saw_models, "expected GET /api/dictation?models=1 catalog");
+
+        bridge.send(BackendCmd::UpdateDictation {
+            update: DictationUpdate {
+                enabled: Some(true),
+                model: Some("whisper-large-v3-turbo".into()),
+                ..Default::default()
+            },
+        });
+        let mut saw_updated = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !saw_updated {
+            if let Ok(Some(BackendEvent::DictationLoaded(Some(st)))) =
+                tokio::time::timeout(Duration::from_millis(500), ev_rx.recv()).await
+                && st.model == "whisper-large-v3-turbo"
+            {
+                assert!(st.enabled);
+                saw_updated = true;
+            }
+        }
+        assert!(saw_updated, "expected POST /api/dictation response");
+
+        let wav = encode_wav_pcm16(&[0.0, 0.25, -0.25, 0.5], TARGET_SAMPLE_RATE);
+        let expected_wav = wav.clone();
+        bridge.send(BackendCmd::TranscribeWav { wav });
+        let mut saw_transcript = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && saw_transcript.is_none() {
+            if let Ok(Some(BackendEvent::DictationTranscript(text))) =
+                tokio::time::timeout(Duration::from_millis(500), ev_rx.recv()).await
+            {
+                saw_transcript = Some(text);
+            }
+        }
+        assert_eq!(saw_transcript.as_deref(), Some("hello from rune"));
+
+        let post_body = recorded_post_body
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("POST /api/dictation body recorded");
+        assert_eq!(post_body.get("enabled").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            post_body.get("model").and_then(|v| v.as_str()),
+            Some("whisper-large-v3-turbo")
+        );
+
+        let (ct, sent_wav) = recorded_wav_bytes
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("POST /api/dictation/transcribe WAV recorded");
+        assert_eq!(ct, "audio/wav");
+        assert_eq!(sent_wav, expected_wav);
+    });
+
+    server_handle.abort();
+}

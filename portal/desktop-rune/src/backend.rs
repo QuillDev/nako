@@ -1,13 +1,14 @@
 #[cfg(not(target_arch = "wasm32"))]
 use crate::auth;
+use crate::dictation::ActiveRecorder;
 use crate::model::{
     AgentBuild, AppUpdateState, ArchivedSession, BackgroundProcess, ChatGroup, CommandItem,
-    DesktopInfo, DocContentResponse, DocsListResponse, DocsSearchResponse, EnvironmentsData,
-    ErrorPage, GatewayLogPage, GroupArchiveIdleResult, GroupOverviewData, Live, LiveMessage,
-    LiveTool, McpCatalogEntry, McpList, McpTestResult, Me, ModelChoice, ModelFavorite, ModelPicks,
-    ModelPreset, ModelSelection, OpenSession, Passkey, PortalRequest, ProfilesState, ProviderInfo,
-    QueuedMessage, SearchHit, SecretInfo, SessionRow, TimingsPage, TurnTimeline, UsageData,
-    VoiceSettings,
+    DesktopInfo, DictationState, DictationUpdate, DocContentResponse, DocsListResponse,
+    DocsSearchResponse, EnvironmentsData, ErrorPage, GatewayLogPage, GroupArchiveIdleResult,
+    GroupOverviewData, Live, LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me,
+    ModelChoice, ModelFavorite, ModelPicks, ModelPreset, ModelSelection, OpenSession, Passkey,
+    PortalRequest, ProfilesState, ProviderInfo, QueuedMessage, SearchHit, SecretInfo, SessionRow,
+    TimingsPage, TranscribeResponse, TurnTimeline, UsageData, VoiceSettings,
 };
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use crate::updater;
@@ -204,6 +205,19 @@ pub enum BackendCmd {
     },
     SetVoiceSpeed {
         speed: f64,
+    },
+    LoadDictation {
+        include_models: bool,
+    },
+    UpdateDictation {
+        update: DictationUpdate,
+    },
+    StartDictation,
+    CancelDictation,
+    FinishDictation,
+    #[cfg(test)]
+    TranscribeWav {
+        wav: Vec<u8>,
     },
 
     // Settings: Errors, Performance, Usage, Logs
@@ -476,6 +490,16 @@ pub enum BackendEvent {
     ProfilesLoaded(ProfilesState),
     SlackJudgeLoaded(Option<ModelChoice>),
     VoiceLoaded(Option<VoiceSettings>),
+    DictationLoaded(Option<DictationState>),
+    DictationRecordingStarted,
+    DictationRecordingTick {
+        elapsed_secs: u32,
+        level: f32,
+    },
+    DictationTranscribing,
+    DictationTranscript(String),
+    DictationCancelled,
+    DictationFailed(String),
     ErrorsLoaded {
         page: ErrorPage,
         append: bool,
@@ -666,6 +690,28 @@ impl SessionCreds {
             serde_json::from_str(&text).map_err(|e| format!("Decode error on {path}: {e}"))
         }
     }
+
+    async fn post_wav(&self, path: &str, wav: Vec<u8>) -> Result<TranscribeResponse, String> {
+        let req = self
+            .post(path)
+            .header("Content-Type", "audio/wav")
+            .body(wav);
+        #[cfg(not(target_arch = "wasm32"))]
+        let req = req.timeout(Duration::from_secs(120));
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Network error: {e}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if status.as_u16() == 401 {
+            return Err("401".to_owned());
+        }
+        if !status.is_success() {
+            return Err(extract_error(&text, status.as_u16()));
+        }
+        serde_json::from_str(&text).map_err(|e| format!("Decode error on {path}: {e}"))
+    }
 }
 
 fn extract_error(body: &str, status: u16) -> String {
@@ -700,6 +746,17 @@ impl WsStop {
     }
 }
 
+enum DictationWorkerMsg {
+    Started {
+        generation: u64,
+        res: Result<ActiveRecorder, String>,
+    },
+    StateFetched {
+        preparing: bool,
+        include_models: bool,
+    },
+}
+
 async fn run_worker(
     mut rx: mpsc::UnboundedReceiver<BackendCmd>,
     emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
@@ -719,13 +776,126 @@ async fn run_worker(
     let mut watched_session: Option<String> = None;
     let mut is_looking = true;
 
-    while let Some(cmd) = rx.recv().await {
+    let (dict_tx, mut dict_rx) = mpsc::unbounded_channel::<DictationWorkerMsg>();
+    let mut dictation_recorder: Option<ActiveRecorder> = None;
+    let mut dictation_gen: u64 = 0;
+    let dictation_tick_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut dictation_transcribe_cancel: Option<tokio::sync::oneshot::Sender<()>> = None;
+    let mut dictation_poll_cancel: Option<tokio::sync::oneshot::Sender<()>> = None;
+    let mut dictation_poll_models = false;
+
+    loop {
+        let next_cmd = {
+            let cmd_fut = std::pin::pin!(rx.recv());
+            let dict_fut = std::pin::pin!(dict_rx.recv());
+            match futures_util::future::select(cmd_fut, dict_fut).await {
+                futures_util::future::Either::Left((Some(cmd), _)) => Some(cmd),
+                futures_util::future::Either::Left((None, _)) => break,
+                futures_util::future::Either::Right((Some(msg), _)) => {
+                    match msg {
+                        DictationWorkerMsg::Started { generation, res } => {
+                            if generation != dictation_gen {
+                                if let Ok(rec) = res {
+                                    rec.cancel();
+                                }
+                            } else {
+                                match res {
+                                    Ok(rec) => {
+                                        dictation_recorder = Some(rec);
+                                        emit(BackendEvent::DictationRecordingStarted);
+                                    }
+                                    Err(err) => {
+                                        emit(BackendEvent::DictationFailed(err));
+                                    }
+                                }
+                            }
+                        }
+                        DictationWorkerMsg::StateFetched {
+                            preparing,
+                            include_models,
+                        } => {
+                            if include_models {
+                                dictation_poll_models = true;
+                            }
+                            if preparing {
+                                if dictation_poll_cancel.is_none()
+                                    && let Some(c) = creds.clone()
+                                {
+                                    let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
+                                    dictation_poll_cancel = Some(cancel_tx);
+                                    let emit_poll = emit.clone();
+                                    let dict_tx_poll = dict_tx.clone();
+                                    let with_models = dictation_poll_models;
+                                    spawn_task(async move {
+                                        loop {
+                                            if sleep_or_cancel(800, &mut cancel_rx).await {
+                                                return;
+                                            }
+                                            let path = if with_models {
+                                                "/api/dictation?models=1"
+                                            } else {
+                                                "/api/dictation"
+                                            };
+                                            match c.get_json_status::<DictationState>(path).await {
+                                                Ok(st) => {
+                                                    let still = st.is_preparing();
+                                                    emit_poll(BackendEvent::DictationLoaded(Some(
+                                                        st,
+                                                    )));
+                                                    if !still {
+                                                        let _ = dict_tx_poll.send(
+                                                            DictationWorkerMsg::StateFetched {
+                                                                preparing: false,
+                                                                include_models: false,
+                                                            },
+                                                        );
+                                                        return;
+                                                    }
+                                                }
+                                                Err(_) => {
+                                                    let _ = dict_tx_poll.send(
+                                                        DictationWorkerMsg::StateFetched {
+                                                            preparing: false,
+                                                            include_models: false,
+                                                        },
+                                                    );
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            } else if let Some(tx) = dictation_poll_cancel.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                    None
+                }
+                futures_util::future::Either::Right((None, _)) => None,
+            }
+        };
+        let Some(cmd) = next_cmd else {
+            continue;
+        };
         match cmd {
             BackendCmd::Connect { origin, cookie } => {
                 if let Some(handle) = ws_abort.take() {
                     handle.stop();
                 }
                 ws_out = None;
+                dictation_gen = dictation_gen.wrapping_add(1);
+                dictation_tick_gen.store(dictation_gen, std::sync::atomic::Ordering::Release);
+                if let Some(rec) = dictation_recorder.take() {
+                    rec.cancel();
+                }
+                if let Some(tx) = dictation_transcribe_cancel.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(tx) = dictation_poll_cancel.take() {
+                    let _ = tx.send(());
+                }
+                dictation_poll_models = false;
 
                 let c = std::sync::Arc::new(SessionCreds::new(origin.clone(), cookie));
                 creds = Some(c.clone());
@@ -762,7 +932,7 @@ async fn run_worker(
                                 ws_abort = Some(WsStop(stop_tx));
                             }
 
-                            spawn_initial_loads(c, emit.clone());
+                            spawn_initial_loads(c, emit.clone(), dict_tx.clone());
                         }
                     }
                     Err(err) if err == "401" => {
@@ -1312,6 +1482,18 @@ async fn run_worker(
                     handle.stop();
                 }
                 ws_out = None;
+                dictation_gen = dictation_gen.wrapping_add(1);
+                dictation_tick_gen.store(dictation_gen, std::sync::atomic::Ordering::Release);
+                if let Some(rec) = dictation_recorder.take() {
+                    rec.cancel();
+                }
+                if let Some(tx) = dictation_transcribe_cancel.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(tx) = dictation_poll_cancel.take() {
+                    let _ = tx.send(());
+                }
+                dictation_poll_models = false;
                 if let Some(c) = creds.take() {
                     let _ = c.post_json::<Value>("/api/logout", json!({})).await;
                 }
@@ -1704,6 +1886,7 @@ async fn run_worker(
             BackendCmd::SetProfile { profile } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
+                    let dict_tx = dict_tx.clone();
                     spawn_task(async move {
                         match c
                             .post_json::<ProfilesState>("/api/profile", json!({ "profile": profile }))
@@ -1711,7 +1894,7 @@ async fn run_worker(
                         {
                             Ok(p) => {
                                 emit(BackendEvent::ProfilesLoaded(p));
-                                spawn_initial_loads(c, emit);
+                                spawn_initial_loads(c, emit, dict_tx);
                             }
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
@@ -1786,6 +1969,147 @@ async fn run_worker(
                         {
                             Ok(v) => emit(BackendEvent::VoiceLoaded(Some(v))),
                             Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadDictation { include_models } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    let dict_tx = dict_tx.clone();
+                    spawn_task(async move {
+                        let path = if include_models {
+                            "/api/dictation?models=1"
+                        } else {
+                            "/api/dictation"
+                        };
+                        match c.get_json_status::<DictationState>(path).await {
+                            Ok(st) => {
+                                let preparing = st.is_preparing();
+                                emit(BackendEvent::DictationLoaded(Some(st)));
+                                let _ = dict_tx.send(DictationWorkerMsg::StateFetched {
+                                    preparing,
+                                    include_models,
+                                });
+                            }
+                            Err((404, _)) => emit(BackendEvent::DictationLoaded(None)),
+                            Err((_, _)) => emit(BackendEvent::DictationLoaded(None)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::UpdateDictation { update } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    let dict_tx = dict_tx.clone();
+                    spawn_task(async move {
+                        let body = serde_json::to_value(&update).unwrap_or_else(|_| json!({}));
+                        match c.post_json::<DictationState>("/api/dictation", body).await {
+                            Ok(st) => {
+                                let preparing = st.is_preparing();
+                                emit(BackendEvent::DictationLoaded(Some(st)));
+                                let _ = dict_tx.send(DictationWorkerMsg::StateFetched {
+                                    preparing,
+                                    include_models: false,
+                                });
+                            }
+                            Err(e) if e == "401" => emit(BackendEvent::SignedOut),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::StartDictation => {
+                dictation_gen = dictation_gen.wrapping_add(1);
+                let generation = dictation_gen;
+                dictation_tick_gen.store(generation, std::sync::atomic::Ordering::Release);
+                if let Some(rec) = dictation_recorder.take() {
+                    rec.cancel();
+                }
+                if let Some(tx) = dictation_transcribe_cancel.take() {
+                    let _ = tx.send(());
+                }
+                let dict_tx_start = dict_tx.clone();
+                let emit_tick = emit.clone();
+                let tick_gen = dictation_tick_gen.clone();
+                spawn_task(async move {
+                    let on_tick: std::sync::Arc<dyn Fn(u32, f32) + Send + Sync> =
+                        std::sync::Arc::new(move |elapsed_secs, level| {
+                            if tick_gen.load(std::sync::atomic::Ordering::Acquire) == generation {
+                                emit_tick(BackendEvent::DictationRecordingTick {
+                                    elapsed_secs,
+                                    level,
+                                });
+                            }
+                        });
+                    let res = ActiveRecorder::start(on_tick).await;
+                    let _ = dict_tx_start.send(DictationWorkerMsg::Started { generation, res });
+                });
+            }
+
+            BackendCmd::CancelDictation => {
+                dictation_gen = dictation_gen.wrapping_add(1);
+                dictation_tick_gen.store(dictation_gen, std::sync::atomic::Ordering::Release);
+                if let Some(rec) = dictation_recorder.take() {
+                    rec.cancel();
+                }
+                if let Some(tx) = dictation_transcribe_cancel.take() {
+                    let _ = tx.send(());
+                }
+                emit(BackendEvent::DictationCancelled);
+            }
+
+            BackendCmd::FinishDictation => {
+                let Some(rec) = dictation_recorder.take() else {
+                    emit(BackendEvent::DictationCancelled);
+                    continue;
+                };
+                dictation_gen = dictation_gen.wrapping_add(1);
+                dictation_tick_gen.store(dictation_gen, std::sync::atomic::Ordering::Release);
+                if let Some(tx) = dictation_transcribe_cancel.take() {
+                    let _ = tx.send(());
+                }
+                let Some(c) = creds.clone() else {
+                    rec.cancel();
+                    emit(BackendEvent::DictationFailed("Not connected to Portal".to_owned()));
+                    continue;
+                };
+                emit(BackendEvent::DictationTranscribing);
+                let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+                dictation_transcribe_cancel = Some(cancel_tx);
+                let emit_done = emit.clone();
+                spawn_task(async move {
+                    let work = async move {
+                        let wav = rec.finish().await?;
+                        c.post_wav("/api/dictation/transcribe", wav).await
+                    };
+                    let work = std::pin::pin!(work);
+                    let cancel = std::pin::pin!(cancel_rx);
+                    if let futures_util::future::Either::Left((res, _)) =
+                        futures_util::future::select(work, cancel).await
+                    {
+                        match res {
+                            Ok(done) => emit_done(BackendEvent::DictationTranscript(done.transcript)),
+                            Err(e) if e == "401" => emit_done(BackendEvent::SignedOut),
+                            Err(e) => emit_done(BackendEvent::DictationFailed(e)),
+                        }
+                    }
+                });
+            }
+
+            #[cfg(test)]
+            BackendCmd::TranscribeWav { wav } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        emit(BackendEvent::DictationTranscribing);
+                        match c.post_wav("/api/dictation/transcribe", wav).await {
+                            Ok(done) => emit(BackendEvent::DictationTranscript(done.transcript)),
+                            Err(e) if e == "401" => emit(BackendEvent::SignedOut),
+                            Err(e) => emit(BackendEvent::DictationFailed(e)),
                         }
                     });
                 }
@@ -2503,6 +2827,7 @@ async fn run_app_update_check(
 fn spawn_initial_loads(
     c: std::sync::Arc<SessionCreds>,
     emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
+    dict_tx: mpsc::UnboundedSender<DictationWorkerMsg>,
 ) {
     let c1 = c.clone();
     let e1 = emit.clone();
@@ -2538,11 +2863,36 @@ fn spawn_initial_loads(
         }
     });
 
+    let c5 = c.clone();
+    let e5 = emit.clone();
     spawn_task(async move {
-        if let Ok(groups) = c.get_json::<Vec<ChatGroup>>("/api/groups").await {
-            emit(BackendEvent::GroupsLoaded(groups));
+        if let Ok(groups) = c5.get_json::<Vec<ChatGroup>>("/api/groups").await {
+            e5(BackendEvent::GroupsLoaded(groups));
         }
     });
+
+    spawn_task(async move {
+        match c.get_json_status::<DictationState>("/api/dictation").await {
+            Ok(st) => {
+                let preparing = st.is_preparing();
+                emit(BackendEvent::DictationLoaded(Some(st)));
+                let _ = dict_tx.send(DictationWorkerMsg::StateFetched {
+                    preparing,
+                    include_models: false,
+                });
+            }
+            Err(_) => emit(BackendEvent::DictationLoaded(None)),
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn sleep_or_cancel(ms: u64, cancel_rx: &mut tokio::sync::oneshot::Receiver<()>) -> bool {
+    let sleep = std::pin::pin!(tokio::time::sleep(Duration::from_millis(ms)));
+    matches!(
+        futures_util::future::select(sleep, cancel_rx).await,
+        futures_util::future::Either::Right(_)
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]

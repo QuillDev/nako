@@ -4,6 +4,7 @@
 mod auth;
 mod backend;
 mod config;
+mod dictation;
 mod icons;
 mod model;
 mod state;
@@ -46,6 +47,7 @@ pub fn start() {
             ("chat", |s| s.load_demo_chat(false, false)),
             ("chat-light", |s| s.load_demo_chat(false, true)),
             ("streaming", |s| s.load_demo_chat(true, false)),
+            ("dictation-recording", |s| s.load_demo_dictation_recording()),
             ("search", |s| {
                 s.load_demo_chat(false, false);
                 s.open_search();

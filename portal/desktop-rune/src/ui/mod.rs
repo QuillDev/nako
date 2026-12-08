@@ -186,6 +186,10 @@ pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
         }
     }
     if ev.key == Key::Escape {
+        if s.dictation_is_capturing() {
+            s.cancel_dictation();
+            return true;
+        }
         if !matches!(s.modal, ActiveModal::None) {
             if matches!(s.modal, ActiveModal::Lightbox { .. }) && s.image_zoom.owns_escape() {
                 s.image_zoom.fit(tx);

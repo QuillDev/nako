@@ -1,7 +1,10 @@
 use crate::backend::BackendCmd;
+use crate::dictation::format_elapsed;
 use crate::icons;
 use crate::model::{PortalRequest, source_display_name};
-use crate::state::{ActivePopover, ActiveRoute, AppState, SettingsPage, short_model_name};
+use crate::state::{
+    ActivePopover, ActiveRoute, AppState, DictationPhase, SettingsPage, short_model_name,
+};
 use crate::theme::accent_soft;
 use rune::{
     Color, Cx, El, FileDialogOptions, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, icon, row,
@@ -489,7 +492,143 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         } else {
             k.c.icon_faint
         }));
-    right_btns = right_btns.child(send_btn);
+
+    if s.dictation_enabled() {
+        match s.dictation.phase {
+            DictationPhase::Recording => {
+                let level = s.dictation.level.clamp(0.0, 1.0);
+                let bar_h = |weight: f32| (14.0 * (0.28 + level * weight).clamp(0.28, 1.0)).round();
+                let cancel_btn = el()
+                    .key("dictation-cancel-btn")
+                    .role("button")
+                    .label("Cancel dictation")
+                    .focusable(true)
+                    .size(30.0, 30.0)
+                    .radius(15.0)
+                    .center()
+                    .hover_fill(k.c.hover)
+                    .on_press(|s: &mut AppState| s.cancel_dictation())
+                    .child(icon(&icons::CLOSE, 15.0).color(k.c.icon_muted));
+
+                let pill = row()
+                    .key("dictation-recording")
+                    .center_y()
+                    .h(30.0)
+                    .gap(8.0)
+                    .px(10.0)
+                    .radius(15.0)
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_base)
+                    .child(el().size(7.0, 7.0).radius(4.0).fill(k.c.danger.fg))
+                    .child(
+                        text(format_elapsed(s.dictation.elapsed_secs))
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base),
+                    )
+                    .child(
+                        row()
+                            .center_y()
+                            .h(14.0)
+                            .gap(2.0)
+                            .child(
+                                el().size(2.0, bar_h(0.75))
+                                    .radius(1.0)
+                                    .fill(k.c.text_muted),
+                            )
+                            .child(
+                                el().size(2.0, bar_h(1.15))
+                                    .radius(1.0)
+                                    .fill(k.c.text_base),
+                            )
+                            .child(
+                                el().size(2.0, bar_h(0.85))
+                                    .radius(1.0)
+                                    .fill(k.c.text_muted),
+                            ),
+                    );
+
+                let finish_btn = el()
+                    .key("dictation-finish-btn")
+                    .role("button")
+                    .label("Finish dictation")
+                    .focusable(true)
+                    .size(30.0, 30.0)
+                    .radius(15.0)
+                    .center()
+                    .fill(k.c.bg_accent)
+                    .hover_fill(k.c.bg_accent.alpha(0.88))
+                    .on_press_tx(|s: &mut AppState, tx| s.finish_dictation(tx))
+                    .child(icon(&icons::CHECK, 15.0).color(k.c.submit_icon));
+
+                right_btns = right_btns
+                    .child(cancel_btn)
+                    .child(pill)
+                    .child(finish_btn);
+            }
+            DictationPhase::Starting | DictationPhase::Transcribing => {
+                let label = if s.dictation.phase == DictationPhase::Starting {
+                    "Starting microphone"
+                } else {
+                    "Transcribing dictation"
+                };
+                let busy_btn = el()
+                    .key("dictation-busy-btn")
+                    .role("button")
+                    .label(label)
+                    .focusable(false)
+                    .size(30.0, 30.0)
+                    .radius(15.0)
+                    .center()
+                    .fill(k.c.layer_02)
+                    .child(icon(&icons::LOADER, 15.0).color(k.c.icon_muted));
+                right_btns = right_btns.child(busy_btn).child(send_btn);
+            }
+            DictationPhase::Idle => {
+                let preparing = s.dictation_preparing();
+                let mic_enabled = !offline && !preparing;
+                let mic_btn = el()
+                    .key("dictation-mic-btn")
+                    .role("button")
+                    .label(if preparing {
+                        "Preparing dictation model"
+                    } else {
+                        "Dictate"
+                    })
+                    .focusable(mic_enabled)
+                    .size(30.0, 30.0)
+                    .radius(15.0)
+                    .center()
+                    .hover_fill(if mic_enabled {
+                        k.c.hover
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .on_press(move |s: &mut AppState| {
+                        if mic_enabled {
+                            s.start_dictation();
+                        }
+                    })
+                    .child(
+                        icon(
+                            if preparing {
+                                &icons::LOADER
+                            } else {
+                                &icons::MIC
+                            },
+                            15.0,
+                        )
+                        .color(if mic_enabled {
+                            k.c.icon_muted
+                        } else {
+                            k.c.icon_faint
+                        }),
+                    );
+                right_btns = right_btns.child(mic_btn).child(send_btn);
+            }
+        }
+    } else {
+        right_btns = right_btns.child(send_btn);
+    }
 
     let controls_row = row()
         .key("composer-controls")

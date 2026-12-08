@@ -11,7 +11,7 @@ import type { MessageRow } from "../db/schemas.ts";
 import { z } from "zod";
 import { contextWindowFor, type ModelRoute, streamWithFallback } from "../providers/registry.ts";
 import type { AgentToolHost, ChatMessage, StreamEvent, ToolCall, ToolContext, ToolSchemaSpec, UsageStats } from "../providers/types.ts";
-import { COMPACTION_THRESHOLD, COMPACTION_TOKEN_CAP, compactIfNeeded, generousTokens, hydrateUserImages, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
+import { COMPACTION_THRESHOLD, COMPACTION_TOKEN_CAP, compactIfNeeded, generousTokens, hydrateUserImages, pairToolResults, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
 import { annotate, endedSpan, setRound, span, startSpan } from "../trace.ts";
 import { deliveryCheck, postedTo, readTaskOrigin } from "./task-origin.ts";
 
@@ -89,7 +89,7 @@ const HANDOFF_PROMPT = (reason: string) => `[This thread is being handed off to 
 - decisions, constraints and preferences the user stated in this thread
 - exact paths, branches, PRs, ids, commands and numbers you'll need
 - anything you promised the user
-Keep it dense; leave out anything you can look up again. The new thread can read this one in full with history_query, so name what to look up rather than pasting long output. The user's messages since your last reply are copied after your note and answered in the next thread: don't answer or repeat them here. Write only the note: no greeting, no sign-off.]`;
+Keep it dense; leave out anything you can look up again. The new thread can read this one in full with search_context, so name what to look up rather than pasting long output. The user's messages since your last reply are copied after your note and answered in the next thread: don't answer or repeat them here. Write only the note: no greeting, no sign-off.]`;
 
 /** The abort reason when Nako is restarting, so a stopped tool says why. */
 export class RestartInterrupt extends Error {
@@ -502,7 +502,7 @@ class TurnRunner {
       const images = Array.isArray(parts) ? parts.filter(part => part.type === "image") : [];
       latest.prompt_images = await this.#opts.store.snapshotMessageImages(latest.id, JSON.stringify(images));
     }
-    return { system: this.#opts.systemPrompt, messages: [...summaryMessages(summaries), ...conversation.map(rowToMessage)] };
+    return { system: this.#opts.systemPrompt, messages: [...summaryMessages(summaries), ...pairToolResults(conversation.map(rowToMessage))] };
   }
 
   async #streamWithContextRecovery(): Promise<RoundOutput> {

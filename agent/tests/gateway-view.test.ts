@@ -85,6 +85,8 @@ test("platforms and people take several values, and the to-Nako filter keeps men
   await log.record({ ...discord, channel: "G1", messageId: "11", text: "lunch?", raw: { guild_id: "S1", mentions: [] } });
   await log.record({ ...discord, channel: "DM1", messageId: "12", text: "hi there", raw: { mentions: [] } });
   view.knowBot("discord", "DBOT");
+  expect((await view.filters("default")).bots.toSorted((a, b) => a.user.localeCompare(b.user)))
+    .toEqual([{ platform: "discord", user: "DBOT" }, { platform: "slack", user: "UBOT" }]);
   const texts = async (f: Parameters<GatewayView["stream"]>[1]) => (await view.stream("default", f)).rows.map((r) => r.text).toSorted();
   expect(await texts({ to: true })).toEqual(["<@UBOT> can you check", "hey <@DBOT>", "hi there", "quick one", "rerun the accrual check", "thanks, NAKO!"].toSorted());
   expect(await texts({ to: true, platform: ["slack", "discord"], user: ["discord:URILEY"] })).toEqual(["hey <@DBOT>", "hi there"]);
@@ -119,4 +121,43 @@ test("the pickers list channels and people, naming channels the log has no name 
   await view.filters("default");
   expect(asked).toEqual(["D1"]);
   expect((await view.stream("default", { platform: "discord" })).rows[0]?.channel_name).toBe("#lunch");
+});
+
+test("a message's context is the conversation around it, paging older and newer, with a Slack thread kept apart from its channel", async () => {
+  const database = await openDatabase(":memory:");
+  cleanups.push(() => database.close());
+  const store = new SessionStore(database);
+  const log = new PlatformLog(store);
+  const slack = { profile: "default", platform: "slack", channel: "C1" } as const;
+  for (let i = 1; i <= 60; i++) {
+    await log.record({ ...slack, kind: "message", messageId: `${i}.0`, userId: "USAM", userName: "Sam", text: `channel ${i}` });
+  }
+  await log.record({ ...slack, kind: "message", messageId: "30.5", threadId: "30.0", userId: "UALEX", userName: "Alex", text: "in the thread" });
+  await log.record({ ...slack, kind: "sent", messageId: "30.6", threadId: "30.0", text: "thread reply" });
+  await log.record({ ...slack, kind: "edited", messageId: "31.0", userId: "USAM", text: "channel 31 (edited)" });
+  const view = new GatewayView(store);
+
+  const around = await view.context("default", "slack", "C1", "30.0");
+  expect(around!.rows.map((r) => r.text)).toContain("channel 30");
+  expect(around!.rows.map((r) => r.text)).not.toContain("in the thread");
+  expect(around!.rows.at(0)!.text).toBe("channel 10");
+  expect(around!.rows.find((r) => r.message_id === "31.0")).toMatchObject({ text: "channel 31 (edited)", edited: true });
+  expect([around!.older, around!.newer, around!.thread]).toEqual([true, true, false]);
+
+  const older = await view.context("default", "slack", "C1", around!.rows[0]!.message_id, "older");
+  expect(older!.rows.map((r) => r.text)).toEqual(Array.from({ length: 9 }, (_, i) => `channel ${i + 1}`));
+  expect(older!.older).toBe(false);
+
+  const thread = await view.context("default", "slack", "C1", "30.5");
+  expect(thread!.rows.map((r) => [r.user_name, r.text])).toEqual([["Sam", "channel 30"], ["Alex", "in the thread"], ["Nako", "thread reply"]]);
+  expect(thread!.thread).toBe(true);
+
+  expect(await view.context("default", "slack", "C1", "404.0")).toBeNull();
+});
+
+test("a portal message's context is its chat's words and finished replies, not tool rounds", async () => {
+  const { view, chat, reply } = await seeded();
+  const page = await view.context("default", "portal", chat, String(reply));
+  expect(page!.rows.map((r) => [r.user_name, r.text])).toEqual([["You", "rerun the accrual check"], ["Nako", "accruals match"]]);
+  expect(await view.context("work", "portal", chat, String(reply))).toBeNull();
 });

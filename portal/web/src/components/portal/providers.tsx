@@ -1,10 +1,10 @@
-import { ArrowUpIcon, CheckIcon, ChevronRightIcon, CopyIcon, ExternalLinkIcon, EyeIcon, EyeOffIcon, KeyRoundIcon, PlusIcon, UserRoundIcon, SearchIcon, TerminalIcon, Trash2Icon, XIcon } from "lucide-react"
+import { ArrowUpIcon, CheckIcon, ChevronRightIcon, CopyIcon, ExternalLinkIcon, EyeIcon, EyeOffIcon, KeyRoundIcon, PlusIcon, UserRoundIcon, SearchIcon, TerminalIcon, Trash2Icon } from "lucide-react"
 import { memo, useEffect, useRef, useState } from "react"
+import { CloseButton } from "./panel"
 import { ProviderListHeader } from "./settings-loading"
 import { Skullet } from "@/components/ui/skeleton"
 import { ProviderMark } from "./provider-mark"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "nakomponents"
 import { cn } from "@/lib/utils"
 import {
   type Account,
@@ -37,16 +37,6 @@ const words = (text: string) => text.toLowerCase().replace(/[_\-./]+/g, " ").tri
 /** A check that draws itself in, for something that just saved. */
 function SavedCheck({ className }: { className?: string }) {
   return <CheckIcon className={cn("secret-check", className)} />
-}
-
-function CloseButton() {
-  return (
-    <DialogClose asChild>
-      <Button aria-label="Close" className="rounded-full text-muted-foreground" size="icon-sm" variant="ghost">
-        <XIcon />
-      </Button>
-    </DialogClose>
-  )
 }
 
 function CopyButton({ value, label }: { value: string; label: string }) {
@@ -267,7 +257,9 @@ function KeyPanel({ provider, onClose, onError }: { provider: Provider; onClose:
       {replacing ? (
         <KeyField busy={busy} done={done} label={`New key for ${provider.label}`} onSave={replace} />
       ) : (
-        <p className="px-1 text-muted-foreground text-sm">An API key is saved for this profile.</p>
+        <p className="px-1 text-muted-foreground text-sm">
+          {provider.slug === "elevenlabs" ? "An API key is saved for this profile." : "An API key is saved and shared by every profile."}
+        </p>
       )}
       <div className="flex items-center gap-2 pt-1">
         <Button className="px-2 text-destructive hover:text-destructive" disabled={busy} onClick={remove} size="sm" variant="ghost">
@@ -313,7 +305,11 @@ function NewKeyPanel({ provider, onClose, onError }: { provider: Provider; onClo
         <CloseButton />
       </DialogHeader>
       <DialogDescription className="px-1 text-foreground">
-        {done ? "Saved." : "Paste your API key. It's saved to the profile you're using."}
+        {done
+          ? "Saved."
+          : provider.slug === "elevenlabs"
+            ? "Paste your API key. It's saved to the profile you're using."
+            : "Paste your API key. It's shared by every profile."}
       </DialogDescription>
       <KeyField busy={busy} done={done} label={`Key for ${provider.label}`} onSave={save} />
       {!done && provider.signup_url && (

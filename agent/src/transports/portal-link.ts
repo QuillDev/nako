@@ -6,7 +6,7 @@
  * the hub what happens in portal threads. Frames are JSON: a call is `{id, call, args}`, its
  * answer `{id, result}` or `{id, error, type}` where `type` is "value", "connection" or "other".
  */
-import { lastThreadReply, projectThread, readThreadPage, readThreadStatus } from "./thread-page.ts";
+import { lastThreadReply, readThreadPage, readThreadStatus } from "./thread-page.ts";
 export { projectThread } from "./thread-page.ts";
 import { randomUUID } from "node:crypto";
 import { readBuildInfo } from "../build-info.ts";
@@ -16,12 +16,17 @@ import { z } from "zod";
 import type { SessionRow } from "../db/schemas.ts";
 import type { MessageSender } from "../db/sessions.ts";
 import type { GatewayState } from "../gateway/handover.ts";
-import type { InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
+import type { ActiveTurnSnapshot, InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
+import type { DesktopManager } from "../desktops/manager.ts";
+import { desktopManager } from "../desktops/reaper.ts";
+import { DocNotFoundError, listCachedDocs, readCachedDocContent, resolveCachedDocAsset, searchCachedDocs } from "../docs-view.ts";
 import { startTally } from "../trace.ts";
 import { groupBy, phasesOf, timedTurns, turnSteps } from "../trace-report.ts";
 
-import { LinkConnectionError, Peer, ValueError } from "./portal-peer.ts";
-export { CALL_TIMEOUT_MS, LinkConnectionError, Peer, ValueError } from "./portal-peer.ts";
+import { LinkConnectionError, Peer, ValueError } from "../../../shared/portal-peer.ts";
+export { CALL_TIMEOUT_MS, LinkConnectionError, Peer, ValueError } from "../../../shared/portal-peer.ts";
+import type { BackendMethod, HubCall, HubCallArgs } from "../../../shared/rpc.ts";
+export { BACKEND_ASYNC, BACKEND_SYNC, HUB_CALLS, type BackendMethod, type HubCall } from "../../../shared/rpc.ts";
 export const HOME_CHANNEL = "inbox";
 export const NEW_THREAD = "new";
 export const CHANNELS: Record<string, string> = { inbox: "Notifications" };
@@ -34,26 +39,6 @@ const strs = (v: unknown) => (Array.isArray(v) ? v : [v]).map(str).filter((x): x
 /** Turns sent per page of timings. */
 const TIMINGS_PAGE = 50;
 
-export const BACKEND_SYNC = [
-  "agent_errors", "turn_timings", "turn_timeline", "search_sessions", "sessions", "archived_sessions", "thread", "thread_page", "thread_status", "last_reply", "chat_of", "title_of",
-  "session_of", "set_title", "set_archived", "is_archived", "set_pinned", "set_yolo", "commands", "processes",
-  "process_log", "sign_off", "sign_off_models", "sign_off_model", "set_sign_off_model", "profiles", "use_profile",
-  "models", "model", "usage", "use_reset", "secrets", "secret", "set_secret", "remove_secret", "providers",
-  "set_provider_key", "remove_provider_key", "start_provider_signin", "provider_signin", "start_account_signin",
-  "finish_account_signin", "account_signin", "cancel_account_signin", "remove_account", "mcp_servers", "mcp_catalog",
-  "mcp_install", "mcp_add", "mcp_set_enabled", "mcp_remove", "mcp_test", "mcp_set_tools", "mcp_start_signin",
-  "mcp_signin", "mcp_cancel_signin", "mcp_oauth_callback", "model_options", "set_model_options", "session_model",
-  "slack_judge", "set_slack_judge",
-  "chat_votes", "set_vote", "gateway_log", "gateway_filters", "gateway_message",
-] as const;
-export const BACKEND_ASYNC = ["restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "resolve", "set_session_model"] as const;
-export const HUB_CALLS = [
-  "turn_started", "turn_finished", "outgoing", "ask", "tool", "message_steered", "sync_turns",
-  "sessions_changed", "secrets_changed", "providers_changed", "mcp_changed", "release_queued",
-] as const;
-
-export type BackendMethod = (typeof BACKEND_SYNC)[number] | (typeof BACKEND_ASYNC)[number];
-export type HubCall = (typeof HUB_CALLS)[number];
 type Method = (...args: never[]) => unknown;
 
 /** Bun's client takes headers; the DOM lib's constructor type doesn't know that. */
@@ -70,6 +55,7 @@ export type PortalLinkOptions = {
   version?: string;
   build?: string;
   gatewayState?: () => GatewayState;
+  activeTurns?: () => ActiveTurnSnapshot[] | Promise<ActiveTurnSnapshot[]>;
   handoff?: () => Promise<GatewayState>;
   retryMs?: number;
   maxRetryMs?: number;
@@ -245,8 +231,7 @@ export class PortalLink {
       );
       if (this.#options.gatewayState) this.gatewayChanged(this.#options.gatewayState());
       if (this.#queued) this.tell("release_queued", this.#queued);
-      const active = this.runtime.activePortalTurns();
-      if (active.length) this.tell("sync_turns", active);
+      void this.#syncActiveTurns();
       for (const waiter of this.#connectedWaiters.splice(0)) waiter();
       void this.#openHomeChannels();
     });
@@ -280,6 +265,19 @@ export class PortalLink {
     }, delay);
   }
 
+  async #activeTurns(): Promise<ActiveTurnSnapshot[]> {
+    return this.#options.activeTurns ? await this.#options.activeTurns() : this.runtime.activePortalTurns();
+  }
+
+  async #syncActiveTurns(): Promise<void> {
+    try {
+      const active = await this.#activeTurns();
+      if (active.length) this.tell("sync_turns", active);
+    } catch (error) {
+      console.warn("portal: syncing active turns failed:", error);
+    }
+  }
+
   async #openHomeChannels(): Promise<void> {
     try {
       for (const profile of this.runtime.profiles()) {
@@ -298,14 +296,14 @@ export class PortalLink {
   }
 
   /** Tells the hub something and moves on; nothing waits for the answer. */
-  tell(method: HubCall, ...args: unknown[]): void {
+  tell<M extends HubCall>(method: M, ...args: HubCallArgs[M]): void {
     this.call(method, ...args).catch((error: unknown) => {
       if (!(error instanceof LinkConnectionError)) console.warn(`portal: telling the hub ${method} failed:`, error);
     });
   }
 
   /** Hub calls about one chat, one after another, so a reply never lands before its turn starts. */
-  #inOrder(chat: string, method: HubCall, ...args: unknown[]): Promise<void> {
+  #inOrder<M extends HubCall>(chat: string, method: M, ...args: HubCallArgs[M]): Promise<void> {
     const previous = this.#chatQueues.get(chat) ?? Promise.resolve();
     const sent = startTally("portal frame");
     const next = previous.then(() =>
@@ -354,10 +352,16 @@ export class PortalLink {
       session = await this.runtime.ensureChat("portal", target, { title: CHANNELS[target] });
     } else {
       const row = await this.runtime.store.getSession(target);
-      if (row && (row.source !== "portal" || (row.profile_name ?? "default") !== this.runtime.profile || row.ended_at !== null)) {
-        throw new ValueError(`Portal thread not found: ${target}`);
+      if (row) {
+        if (row.source !== "portal" || (row.profile_name ?? "default") !== this.runtime.profile) {
+          throw new ValueError(`Portal thread not found: ${target}`);
+        }
+        const live = await this.runtime.store.liveSession(row);
+        if (!live || live.ended_at !== null) throw new ValueError(`Portal thread not found: ${target}`);
+        session = live;
+      } else {
+        session = await this.runtime.findChat("portal", target);
       }
-      session = row ?? await this.runtime.findChat("portal", target);
     }
     if (!session?.chat_id) throw new ValueError(`Portal thread not found: ${target}`);
     await this.runtime.store.appendMessage({ sessionId: session.id, role: "assistant", content: text });
@@ -369,6 +373,11 @@ export class PortalLink {
   async #portalSession(id: string): Promise<SessionRow | null> {
     const row = await this.runtime.store.getSession(id);
     return row && (row.profile_name ?? "default") === this.runtime.profile ? row : null;
+  }
+
+  async #livePortalSession(id: string): Promise<SessionRow | null> {
+    const row = await this.#portalSession(id);
+    return row ? this.runtime.store.liveSession(row) : null;
   }
 
   async #previews(ids: readonly string[]): Promise<Map<string, string>> {
@@ -464,60 +473,34 @@ export class PortalLink {
         return { id: Number(turn.id), session: turn.session_id, title: session?.title ?? null, at: Number(turn.started_at), ms: Number(turn.duration_ms),
           model: turn.model, rounds: Number(turn.rounds), outcome: turn.outcome, error: turn.error, steps: turnSteps(await store.traceSpans([Number(turn.id)])) };
       },
-      search_sessions: async (query: string) => {
-        const hits = await store.searchMessages(String(query ?? ""), { limit: 100 });
-        const portal = hits.filter((h) => h.source === "portal");
-        const ids = [...new Set(portal.map((h) => h.sessionId))];
-        if (ids.length === 0) return [];
-        const owned = await db
-          .selectFrom("sessions")
-          .select("id")
-          .where("id", "in", ids)
-          .where("profile_name", "=", rt.profile)
-          .where("ended_at", "is", null)
-          .execute();
-        const keep = new Set(owned.map((r) => r.id));
-        const seen = new Set<string>();
-        const out: Record<string, unknown>[] = [];
-        for (const hit of portal) {
-          if (!keep.has(hit.sessionId) || seen.has(hit.sessionId)) continue;
-          seen.add(hit.sessionId);
-          out.push({ id: hit.sessionId, title: hit.title || "untitled", snippet: hit.snippet, archived: hit.archived, at: hit.timestamp });
-        }
-        return out.slice(0, 20);
-      },
+      search_sessions: async (query: string) => store.searchPortalSessions(String(query ?? ""), rt.profile),
       sessions: async () =>
         this.#listRows(await store.listSessions({ source: "portal", profileName: rt.profile, limit: 300 })),
       archived_sessions: async () =>
         this.#listRows(await store.listSessions({ source: "portal", archived: true, profileName: rt.profile, limit: 300 })),
-      thread: async (session: string) => {
-        const row = await this.#portalSession(String(session));
-        if (!row || row.source === "tool") return null;
-        const messages = projectThread(await store.getMessages(row.id));
-        return { title: row.title ?? "", messages, source: row.source };
-      },
       thread_page: async (session: string, before: number | null, since: number | null) => {
         const row = await this.#portalSession(String(session));
         if (!row || row.source === "tool") return null;
         // A link to a thread that was handed off opens the chat where it continues.
-        const live = row.end_reason === "handoff" && row.chat_id ? await rt.findChat("portal", row.chat_id, rt.profile) : null;
+        const live = await store.liveSession(row);
         if (live && live.id !== row.id) return { ...(await readThreadPage(store, live, before, since)), moved_to: live.id };
         return readThreadPage(store, row, before, since);
       },
       thread_status: async (session: string, last: number, tools: number) => {
-        const row = await this.#portalSession(session);
+        const row = await this.#livePortalSession(String(session));
         return row && row.source !== "tool" ? readThreadStatus(store, row, Math.min(50, Math.max(1, last)), Math.min(50, Math.max(0, tools))) : null;
       },
       last_reply: async (session: string) => {
-        const row = await this.#portalSession(session);
+        const row = await this.#livePortalSession(String(session));
         return row && row.source !== "tool" ? lastThreadReply(store, row.id) : "";
       },
       chat_of: async (session: string) => {
         const row = await this.#portalSession(String(session));
         return row?.source === "portal" ? row.chat_id : null;
       },
+      chats_of: async (sessions: unknown) => Object.fromEntries(await store.chatsOf(strs(sessions), { source: "portal" })),
       title_of: async (session: string) => {
-        const row = await this.#portalSession(String(session));
+        const row = await this.#livePortalSession(String(session));
         return row ? (row.title ?? "") : null;
       },
       session_of: async (chat: string) => {
@@ -529,18 +512,22 @@ export class PortalLink {
         }
         return null;
       },
+      sessions_of: async (chats: unknown) => Object.fromEntries(await store.liveSessionsOf(strs(chats), { source: "portal", preferProfile: rt.profile })),
       set_title: async (session: string, title: string) => {
-        await store.setTitle(String(session), String(title));
+        const live = await this.#livePortalSession(String(session));
+        await store.setTitle(live?.id ?? String(session), String(title));
       },
       set_archived: async (session: string, archived: boolean) => {
-        await store.setArchived(String(session), Boolean(archived));
+        const live = await this.#livePortalSession(String(session));
+        await store.setArchived(live?.id ?? String(session), Boolean(archived));
       },
       is_archived: async (session: string) => {
-        const row = await this.#portalSession(String(session));
+        const row = await this.#livePortalSession(String(session));
         return row?.source === "portal" && row.archived !== 0;
       },
       set_pinned: async (session: string, pinned: boolean) => {
-        await store.setPinned(String(session), Boolean(pinned));
+        const live = await this.#livePortalSession(String(session));
+        await store.setPinned(live?.id ?? String(session), Boolean(pinned));
       },
       set_yolo: async (chat: string) => {
         await store.setKv(`yolo:portal:${rt.profile}:${String(chat)}`, "1");
@@ -596,6 +583,7 @@ export class PortalLink {
       },
       set_session_model: (session: string, body: unknown) =>
         refusing(() => rt.facade.setSessionModel(rt.profile, String(session), body)),
+      active_turns: () => this.#activeTurns(),
       ...this.#voteMethods(),
     };
     return methods;
@@ -617,6 +605,43 @@ export class PortalLink {
         if (!found) throw new ValueError("No message with that id");
         return found;
       },
+      gateway_context: async (platform: string, channel: string, messageId: string, dir?: string | null) => {
+        const direction = dir === "older" || dir === "newer" ? dir : "around";
+        const found = await rt.gatewayView.context(rt.profile, String(platform), String(channel), String(messageId), direction);
+        if (!found) throw new ValueError("No message with that id");
+        return found;
+      },
+      docs_list: () => listCachedDocs(rt.profileHome(rt.profile)),
+      docs_read: (docId: string, tab?: string | null) => {
+        try {
+          return readCachedDocContent(rt.profileHome(rt.profile), String(docId ?? ""), str(tab));
+        } catch (error) {
+          if (error instanceof DocNotFoundError) throw new ValueError(error.message);
+          throw error;
+        }
+      },
+      docs_search: (query: string, limit?: number | null) =>
+        searchCachedDocs(rt.profileHome(rt.profile), String(query ?? ""), typeof limit === "number" ? limit : 30),
+      docs_asset: (docId: string, name: string) => {
+        try {
+          return resolveCachedDocAsset(rt.profileHome(rt.profile), String(docId ?? ""), String(name ?? ""));
+        } catch (error) {
+          if (error instanceof DocNotFoundError) throw new ValueError(error.message);
+          throw error;
+        }
+      },
+      desktops: async () => {
+        const rows = await (await this.#desktops()).statuses();
+        // The owner's chat as the portal links it: the live session after handoffs, when it's a portal chat.
+        const ownerChat = async (owner: string | null) => {
+          const live = owner ? await this.#livePortalSession(owner) : null;
+          return live?.source === "portal" ? live.id : null;
+        };
+        return Promise.all(rows.map(async (d) => ({ name: d.name, state: d.state, since: d.since, viewer: d.viewer, cdp: d.cdp, pinned: d.pinned,
+          owner: d.owner, owner_chat: await ownerChat(d.owner) })));
+      },
+      desktop_stop: (name: string) => this.#desktopAction(name, (m) => m.stop(String(name))),
+      desktop_purge: (name: string) => this.#desktopAction(name, (m) => m.purge(String(name))),
       chat_votes: async (session: string) => {
         const row = await this.#portalSession(String(session));
         return row ? rt.votes.portalVotes(row.id) : {};
@@ -639,6 +664,21 @@ export class PortalLink {
     };
   }
 
+  async #desktops() {
+    return desktopManager(await this.runtime.config.get(this.runtime.profile), this.runtime.rootHome);
+  }
+
+  async #desktopAction(name: string, act: (manager: DesktopManager) => Promise<void>) {
+    const manager = await this.#desktops();
+    if (!manager.read(String(name))) throw new ValueError("No desktop with that name");
+    try {
+      await act(manager);
+    } catch (error) {
+      throw new ValueError(error instanceof Error ? error.message : String(error));
+    }
+    return null;
+  }
+
   #settingsMethods() {
     const rt = this.runtime;
     const signIns = () => {
@@ -647,9 +687,6 @@ export class PortalLink {
     };
     return {
       sign_off: () => null,
-      sign_off_models: () => [],
-      sign_off_model: () => ({ provider: "auto", model: "" }),
-      set_sign_off_model: unsupported("Choosing the sign-off model"),
       profiles: () => ({ profile: rt.profile, profiles: rt.profiles() }),
       use_profile: async (name: string) => {
         await refusing(() => rt.useProfile(String(name)));
@@ -681,20 +718,20 @@ export class PortalLink {
         }),
       start_provider_signin: (slug: string) => refusing(async () => {
         if (slug !== "openai-codex") throw new ValueError("Open the provider's account panel to sign in");
-        const prompt = await signIns().start(rt.profileHome(rt.profile), slug);
+        const prompt = await signIns().start(rt.rootHome, slug);
         if (prompt.mode !== "code") throw new ValueError("This provider requires an account sign-in");
         return { session_id: prompt.attempt, verification_url: prompt.verification_url, user_code: prompt.user_code,
           poll_interval: prompt.poll_interval, expires_in: 900 };
       }),
       provider_signin: (slug: string, attempt: string) => refusing(() => {
-        const state = signIns().poll(rt.profileHome(rt.profile), slug, attempt);
+        const state = signIns().poll(rt.rootHome, slug, attempt);
         return { status: state.status === "done" ? "approved" : state.status, error: state.status === "error" ? state.error : null };
       }),
-      start_account_signin: (slug: string) => refusing(() => signIns().start(rt.profileHome(rt.profile), slug)),
+      start_account_signin: (slug: string) => refusing(() => signIns().start(rt.rootHome, slug)),
       finish_account_signin: (slug: string, attempt: string, code: string) =>
-        refusing(() => signIns().finish(rt.profileHome(rt.profile), slug, attempt, String(code ?? ""))),
-      account_signin: (slug: string, attempt: string) => refusing(() => signIns().poll(rt.profileHome(rt.profile), slug, attempt)),
-      cancel_account_signin: (slug: string, attempt: string) => refusing(() => signIns().cancel(rt.profileHome(rt.profile), slug, attempt)),
+        refusing(() => signIns().finish(rt.rootHome, slug, attempt, String(code ?? ""))),
+      account_signin: (slug: string, attempt: string) => refusing(() => signIns().poll(rt.rootHome, slug, attempt)),
+      cancel_account_signin: (slug: string, attempt: string) => refusing(() => signIns().cancel(rt.rootHome, slug, attempt)),
       remove_account: unsupported("Removing accounts"),
       mcp_servers: () => rt.facade.mcpServers(rt.profile),
       mcp_catalog: () => [],

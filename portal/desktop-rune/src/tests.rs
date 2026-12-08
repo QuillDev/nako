@@ -1,0 +1,691 @@
+use crate::backend::{BackendBridge, BackendCmd, BackendEvent};
+use crate::model::{PortalRequest, RequestParams};
+use crate::state::{ActiveRoute, AppState, SettingsPage};
+use crate::ui;
+use futures_util::{SinkExt, StreamExt};
+use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+
+fn test_state() -> AppState {
+    AppState::new(Arc::new(|| {}))
+}
+
+fn new_runtime(state: AppState) -> Runtime<AppState> {
+    let mut rt = Runtime::new(state, ui::view, (1180.0, 780.0), Env::new(true, 1.0));
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    rt
+}
+
+fn primary_key(ch: char) -> KeyEvent {
+    let mut mods = Mods::default();
+    #[cfg(target_os = "macos")]
+    {
+        mods.cmd = true;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        mods.ctrl = true;
+    }
+    KeyEvent {
+        key: Key::Command(ch),
+        mods,
+    }
+}
+
+fn escape_key() -> KeyEvent {
+    KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    }
+}
+
+#[test]
+fn interactive_navigation_sidebar_docs_and_all_settings_pages() {
+    let mut s = test_state();
+    s.load_demo_chat(false, false);
+    let mut rt = new_runtime(s);
+
+    // Clicking another session switches route.
+    assert!(rt.find("sb-row-ses-pin-1").is_some());
+    rt.click("sb-row-ses-pin-1");
+    assert_eq!(rt.state.route, ActiveRoute::Chat("ses-pin-1".into()));
+
+    // Folding and unfolding a sidebar group hides/shows its member rows.
+    assert!(rt.find("sb-row-ses-rune-2").is_some());
+    rt.click("grp-hdr-grp-rune");
+    assert!(rt.state.folded_groups.contains("grp-rune"));
+    assert!(rt.find("sb-row-ses-rune-2").is_none());
+    rt.click("grp-hdr-grp-rune");
+    assert!(!rt.state.folded_groups.contains("grp-rune"));
+    assert!(rt.find("sb-row-ses-rune-2").is_some());
+
+    // Open group action menu and confirm it mounts cleanly.
+    rt.click("grp-more-grp-rune");
+    assert_eq!(rt.state.group_menu_id.as_deref(), Some("grp-rune"));
+    assert!(rt.find("grp-act-grp-rune").is_some());
+
+    // Escape closes open popovers.
+    rt.key(escape_key());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.group_menu_id, None);
+
+    // Focus composer (or any descendant) and verify global shortcuts:
+    // Ctrl/Cmd+B toggles sidebar; Ctrl/Cmd+N opens new chat; Ctrl/Cmd+, opens native settings.
+    rt.click("composer-input");
+    rt.key(primary_key('b'));
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.sidebar_open);
+    rt.click("composer-input");
+    rt.key(primary_key('b'));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.sidebar_open);
+
+    rt.click("composer-input");
+    rt.key(primary_key('n'));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.route, ActiveRoute::NewChat);
+
+    rt.click("composer-input");
+    rt.key(primary_key(','));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.route, ActiveRoute::Settings(SettingsPage::General));
+
+    // Walk every single native SettingsPage and verify each renders cleanly without panicking.
+    let all_pages = [
+        SettingsPage::General,
+        SettingsPage::Notifications,
+        SettingsPage::Account,
+        SettingsPage::Models,
+        SettingsPage::Providers,
+        SettingsPage::Secrets,
+        SettingsPage::Mcp,
+        SettingsPage::Errors,
+        SettingsPage::Performance,
+        SettingsPage::Usage,
+        SettingsPage::Logs,
+        SettingsPage::Desktops,
+        SettingsPage::Environments,
+    ];
+    for page in all_pages {
+        rt.click(&format!("snav-{page:?}"));
+        assert_eq!(rt.state.route, ActiveRoute::Settings(page));
+        assert!(rt.find("settings-view").is_some());
+    }
+
+    // Load Docs demo view and verify folder tree + markdown reader mount.
+    rt.update(|s, _| s.load_demo_docs());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.route, ActiveRoute::Docs);
+    assert!(rt.find("docs-view").is_some());
+    assert!(rt.find("doc-doc-erp").is_some());
+}
+
+#[test]
+fn interactive_composer_popups_model_picker_and_secret_dock() {
+    let mut s = test_state();
+    s.load_demo_chat(false, false);
+    let mut rt = new_runtime(s);
+
+    // 1. Model picker popover opens when trigger is clicked and selects a model.
+    assert!(rt.find("model-picker-trigger").is_some());
+    rt.click("model-picker-trigger");
+    assert!(rt.state.model_picker_open);
+    assert!(rt.find("model-filter-input").is_some());
+    assert!(rt.find("mp-preset-preset-coding").is_some());
+    rt.click("mp-preset-preset-coding");
+    assert!(!rt.state.model_picker_open);
+
+    // 2. Slash command popup appears when typing `/comp` and inserts `/compact ` on click.
+    rt.update(|s, _| s.composer = TextEdit::new("/comp"));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("composer-popup-menu").is_some());
+    rt.click("cpop-0");
+    assert_eq!(rt.state.composer.text, "/compact ");
+
+    // 3. Skill popup appears for `$writ` and Mention popup appears for `@Rune`.
+    rt.update(|s, _| s.composer = TextEdit::new("run $writ"));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("composer-popup-menu").is_some());
+    rt.click("cpop-0");
+    assert_eq!(rt.state.composer.text, "run $writing-software ");
+
+    rt.update(|s, _| s.composer = TextEdit::new("check @Rune"));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("composer-popup-menu").is_some());
+    rt.click("cpop-0");
+    assert_eq!(rt.state.composer.text, "check @group:grp-rune ");
+
+    // 4. Pending secret request takes over the composer with SecretDock.
+    rt.update(|s, _| {
+        if let Some(ref mut cur) = s.current {
+            cur.requests.push(PortalRequest {
+                id: "req-sec-1".into(),
+                method: "secret".into(),
+                answerable: true,
+                params: RequestParams {
+                    name: Some("STRIPE_API_KEY".into()),
+                    note: Some("Used for billing reconciliation".into()),
+                    replace: Some(false),
+                    ..Default::default()
+                },
+            });
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("secret-dock").is_some());
+    assert!(rt.find("composer-pill").is_none());
+
+    // Entering a secret and clicking Save clears the request and restores composer.
+    rt.update(|s, _| s.secret_dock_input = TextEdit::new("sk_live_test_123"));
+    rt.frame(1.0 / 60.0);
+    rt.click("secret-save-btn");
+    assert!(
+        rt.state
+            .current
+            .as_ref()
+            .unwrap()
+            .requests
+            .iter()
+            .all(|r| r.id != "req-sec-1")
+    );
+    assert!(rt.find("composer-pill").is_some());
+
+    // 5. Read-only external chats show read-only banner instead of composer.
+    rt.update(|s, _| {
+        if let Some(ref mut cur) = s.current {
+            cur.source = Some("slack".into());
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("composer-readonly").is_some());
+    assert!(rt.find("composer-pill").is_none());
+}
+
+#[test]
+fn interactive_chat_find_and_search_dialog() {
+    let mut s = test_state();
+    s.load_demo_chat(false, false);
+    let mut rt = new_runtime(s);
+
+    // Ctrl/Cmd+F opens in-chat find bar.
+    rt.click("composer-input");
+    rt.key(primary_key('f'));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.chat_find_open);
+    assert!(rt.find("chat-find-bar").is_some());
+
+    // Escape closes find bar.
+    rt.key(escape_key());
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.chat_find_open);
+
+    // Ctrl/Cmd+K opens search dialog and filtering yields clickable hit.
+    rt.click("composer-input");
+    rt.key(primary_key('k'));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.search_open);
+    rt.update(|s, _| {
+        s.search_input = TextEdit::new("WMS");
+        s.trigger_search();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("sr-ses-3").is_some());
+    rt.click("sr-ses-3");
+    assert!(!rt.state.search_open);
+    assert_eq!(rt.state.route, ActiveRoute::Chat("ses-3".into()));
+}
+
+#[derive(Default)]
+struct StubServerState {
+    received_posts: Vec<(String, Value)>,
+    received_cookies: Vec<String>,
+    received_origins: Vec<String>,
+}
+
+async fn start_stub_portal_server() -> (String, Arc<Mutex<StubServerState>>, mpsc::UnboundedSender<Value>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stub");
+    let addr = listener.local_addr().expect("local_addr");
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let shared = Arc::new(Mutex::new(StubServerState::default()));
+    let (ws_tx, ws_rx) = mpsc::unbounded_channel::<Value>();
+    let ws_rx = Arc::new(tokio::sync::Mutex::new(Some(ws_rx)));
+
+    let shared_srv = shared.clone();
+    let origin_srv = origin.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let shared = shared_srv.clone();
+            let ws_rx = ws_rx.clone();
+            let origin_srv = origin_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32 * 1024];
+                let n = match stream.read(&mut buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                let mut lines = req_str.split("\r\n");
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET").to_owned();
+                let path = parts.next().unwrap_or("/").to_owned();
+
+                let mut headers = HashMap::new();
+                for line in lines {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                    }
+                }
+
+                // Record cookie and origin headers for CSRF/auth assertions.
+                {
+                    let mut st = shared.lock().unwrap();
+                    if let Some(c) = headers.get("cookie") {
+                        st.received_cookies.push(c.clone());
+                    }
+                    if let Some(o) = headers.get("origin") {
+                        st.received_origins.push(o.clone());
+                    }
+                }
+
+                // WebSocket connections are tested in `backend_bridge_streams_live_websocket_events`.
+                if path.starts_with("/ws") {
+                    return;
+                }
+
+                // Read remaining body if Content-Length exceeds first chunk.
+                let body_start = req_str.find("\r\n\r\n").map(|i| i + 4).unwrap_or(n);
+                let content_len: usize = headers
+                    .get("content-length")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                let mut body_bytes = buf[body_start..n].to_vec();
+                while body_bytes.len() < content_len {
+                    let mut more = vec![0u8; content_len - body_bytes.len()];
+                    match stream.read(&mut more).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(m) => body_bytes.extend_from_slice(&more[..m]),
+                    }
+                }
+                let body_json: Value =
+                    serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+
+                if method == "POST" || method == "PATCH" || method == "PUT" || method == "DELETE" {
+                    shared
+                        .lock()
+                        .unwrap()
+                        .received_posts
+                        .push((format!("{method} {path}"), body_json.clone()));
+                }
+
+                let resp_json = match (method.as_str(), path.as_str()) {
+                    ("GET", "/api/me") => json!({
+                        "signed_in": true,
+                        "has_passkeys": true,
+                        "connected": true,
+                        "origin": origin_srv,
+                        "name": "Quill",
+                        "environments": true,
+                    }),
+                    ("GET", "/api/sessions") => json!([
+                        {
+                            "id": "ses-1",
+                            "title": "Integration chat",
+                            "started_at": 1730000000.0,
+                            "pinned": false,
+                            "status": null
+                        }
+                    ]),
+                    ("GET", "/api/commands") => json!([
+                        { "name": "compact", "description": "Compact context", "skill": false }
+                    ]),
+                    ("GET", "/api/model") => json!({
+                        "provider": "anthropic",
+                        "model": "claude-opus-4-6",
+                        "effort": "high",
+                        "speed": "fast",
+                        "providers": [{
+                            "provider": "anthropic",
+                            "label": "Anthropic",
+                            "models": ["claude-opus-4-6"]
+                        }]
+                    }),
+                    ("GET", "/api/models/picks") => json!({
+                        "presets": [],
+                        "favorites": []
+                    }),
+                    ("GET", "/api/groups") => json!([
+                        { "id": "grp-1", "name": "Alpha", "color": "blue" }
+                    ]),
+                    ("GET", p) if p.starts_with("/api/sessions/ses-1") && !p.contains("/model") && !p.contains("/processes") => json!({
+                        "session": "ses-1",
+                        "title": "Integration chat",
+                        "messages": [
+                            { "role": "user", "text": "hello stub", "row_id": 1, "timestamp": 1730000001.0 },
+                            { "role": "assistant", "text": "hi from stub\nSECRET:DEMO_KEY", "row_id": 2, "timestamp": 1730000002.0 }
+                        ],
+                        "start": 0,
+                        "running": false,
+                        "requests": []
+                    }),
+                    ("GET", "/api/sessions/ses-1/model") => json!({
+                        "provider": "anthropic",
+                        "model": "claude-opus-4-6"
+                    }),
+                    ("GET", "/api/sessions/ses-1/processes") => json!([]),
+                    ("GET", "/api/secrets") => json!([
+                        { "name": "DEMO_KEY", "note": "test secret", "origin": "you", "created_at": 1.0, "updated_at": 1.0 }
+                    ]),
+                    ("GET", "/api/secrets/DEMO_KEY") => json!({
+                        "value": "super-secret-42"
+                    }),
+                    ("GET", "/api/docs") => json!({
+                        "initialized": true,
+                        "docs": [{
+                            "doc_id": "d-1",
+                            "name": "Runbook",
+                            "doc_type": "doc",
+                            "folder_path": "Ops",
+                            "modified_time": "2026-12-07",
+                            "last_synced_at": "2026-12-07",
+                            "remotes": []
+                        }],
+                        "healthy": true,
+                        "sync_error": ""
+                    }),
+                    ("GET", p) if p.starts_with("/api/docs/item") => json!({
+                        "kind": "markdown",
+                        "doc": {
+                            "doc_id": "d-1",
+                            "name": "Runbook",
+                            "doc_type": "doc",
+                            "folder_path": "Ops",
+                            "modified_time": "2026-12-07",
+                            "last_synced_at": "2026-12-07",
+                            "remotes": []
+                        },
+                        "markdown": "# Runbook\n\nAll systems go."
+                    }),
+                    _ => json!({ "ok": true }),
+                };
+
+                let _ = ws_rx;
+                let payload = serde_json::to_vec(&resp_json).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(&payload).await;
+            });
+        }
+    });
+
+    (origin, shared, ws_tx)
+}
+
+#[test]
+fn backend_bridge_talks_to_stub_portal_http_api() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (origin, shared, _ws_tx) = rt.block_on(start_stub_portal_server());
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<BackendEvent>();
+    let bridge = BackendBridge::spawn(move |ev| {
+        let _ = ev_tx.send(ev);
+    });
+
+    bridge.send(BackendCmd::Connect {
+        origin: origin.clone(),
+        cookie: Some("portal_session=stub-cookie".into()),
+    });
+    bridge.send(BackendCmd::LoadSession {
+        id: "ses-1".into(),
+        refresh: false,
+    });
+    bridge.send(BackendCmd::LoadSecrets);
+    bridge.send(BackendCmd::RevealSecret {
+        name: "DEMO_KEY".into(),
+        copy: false,
+    });
+    bridge.send(BackendCmd::LoadDocsList);
+    bridge.send(BackendCmd::LoadDocItem {
+        id: "d-1".into(),
+        tab: None,
+    });
+    bridge.send(BackendCmd::PinSession {
+        session: "ses-1".into(),
+        pinned: true,
+    });
+
+    let mut got_me = false;
+    let mut got_sessions = false;
+    let mut got_session = false;
+    let mut got_secret_reveal = false;
+    let mut got_docs = false;
+    let mut got_doc_item = false;
+
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if got_me
+                && got_sessions
+                && got_session
+                && got_secret_reveal
+                && got_docs
+                && got_doc_item
+            {
+                break;
+            }
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_millis(200), ev_rx.recv()).await
+            {
+                match ev {
+                    BackendEvent::MeLoaded { me, .. } => {
+                        assert!(me.signed_in);
+                        assert_eq!(me.name.as_deref(), Some("Quill"));
+                        got_me = true;
+                    }
+                    BackendEvent::SessionsLoaded(rows) => {
+                        assert_eq!(rows.len(), 1);
+                        assert_eq!(rows[0].id, "ses-1");
+                        got_sessions = true;
+                    }
+                    BackendEvent::SessionLoaded { session, .. } => {
+                        assert_eq!(session.session, "ses-1");
+                        assert_eq!(session.messages.len(), 2);
+                        got_session = true;
+                    }
+                    BackendEvent::SecretRevealed { name, value, copy } => {
+                        assert_eq!(name, "DEMO_KEY");
+                        assert_eq!(value, "super-secret-42");
+                        assert!(!copy);
+                        got_secret_reveal = true;
+                    }
+                    BackendEvent::DocsListLoaded(list) => {
+                        assert_eq!(list.docs.len(), 1);
+                        got_docs = true;
+                    }
+                    BackendEvent::DocContentLoaded(doc) => {
+                        assert_eq!(doc.doc.doc_id, "d-1");
+                        assert!(doc.markdown.unwrap_or_default().contains("All systems go."));
+                        got_doc_item = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    assert!(got_me, "expected MeLoaded");
+    assert!(got_sessions, "expected SessionsLoaded");
+    assert!(got_session, "expected SessionLoaded");
+    assert!(got_secret_reveal, "expected SecretRevealed");
+    assert!(got_docs, "expected DocsListLoaded");
+    assert!(got_doc_item, "expected DocContentLoaded");
+
+    let st = shared.lock().unwrap();
+    assert!(
+        st.received_cookies
+            .iter()
+            .any(|c| c.contains("portal_session=stub-cookie")),
+        "requests should carry session cookie"
+    );
+    assert!(
+        st.received_origins.iter().any(|o| o == &origin),
+        "mutating requests should carry CSRF Origin header"
+    );
+    assert!(
+        st.received_posts
+            .iter()
+            .any(|(ep, body)| ep == "POST /api/sessions/ses-1/pin" && body["pinned"] == json!(true)),
+        "pin command should POST to /api/sessions/ses-1/pin"
+    );
+}
+
+#[test]
+fn backend_bridge_streams_live_websocket_events() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (origin, ws_received_watch) = rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+        let watched = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let watched_srv = watched.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let watched = watched_srv.clone();
+                tokio::spawn(async move {
+                    let mut peek = [0u8; 64];
+                    let n = stream.peek(&mut peek).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&peek[..n]);
+                    if head.starts_with("GET /ws") {
+                        if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                            let events = [
+                                json!({ "kind": "hub.connected", "hermes": { "version": "0.9.0", "build": "0.9.0+test" } }),
+                                json!({ "kind": "event", "session": "ses-ws", "type": "message.start", "payload": {} }),
+                                json!({ "kind": "event", "session": "ses-ws", "type": "tool", "payload": { "id": "t1", "name": "read_file", "context": "src/main.rs", "state": "done" } }),
+                                json!({ "kind": "event", "session": "ses-ws", "type": "gateway.message", "payload": { "id": "m1", "text": "streaming hello" } }),
+                                json!({ "kind": "event", "session": "ses-ws", "type": "session.title", "payload": { "title": "Renamed over WS" } }),
+                                json!({ "kind": "event", "session": "ses-ws", "type": "message.complete", "payload": {} }),
+                            ];
+                            for ev in events {
+                                let _ = ws
+                                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                                        ev.to_string().into(),
+                                    ))
+                                    .await;
+                            }
+                            while let Ok(Some(Ok(msg))) =
+                                tokio::time::timeout(Duration::from_millis(500), ws.next()).await
+                            {
+                                if let tokio_tungstenite::tungstenite::Message::Text(txt) = msg
+                                    && let Ok(v) = serde_json::from_str::<Value>(&txt)
+                                {
+                                    watched.lock().unwrap().push(v);
+                                }
+                            }
+                        }
+                    } else {
+                        let mut stream = stream;
+                        let mut tmp = [0u8; 4096];
+                        let _ = stream.read(&mut tmp).await;
+                        let body = b"{\"signed_in\":true,\"connected\":true,\"has_passkeys\":true}";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    }
+                });
+            }
+        });
+        (origin, watched)
+    });
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<BackendEvent>();
+    let bridge = BackendBridge::spawn(move |ev| {
+        let _ = ev_tx.send(ev);
+    });
+
+    bridge.send(BackendCmd::Connect {
+        origin,
+        cookie: Some("portal_session=ws-cookie".into()),
+    });
+    bridge.send(BackendCmd::Watch {
+        session: Some("ses-ws".into()),
+        looking: true,
+    });
+
+    let mut linked = false;
+    let mut hub_connected = false;
+    let mut saw_tool = false;
+    let mut saw_msg = false;
+    let mut saw_title = false;
+    let mut saw_done = false;
+
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if linked && hub_connected && saw_tool && saw_msg && saw_title && saw_done {
+                break;
+            }
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_millis(200), ev_rx.recv()).await
+            {
+                match ev {
+                    BackendEvent::WsLinked(true) => linked = true,
+                    BackendEvent::HubConnected(Some(build)) => {
+                        assert_eq!(build.version, "0.9.0");
+                        hub_connected = true;
+                    }
+                    BackendEvent::LiveToolUpdate { session, tool } => {
+                        assert_eq!(session, "ses-ws");
+                        assert_eq!(tool.name, "read_file");
+                        saw_tool = true;
+                    }
+                    BackendEvent::LiveMessageUpdate { session, message } => {
+                        assert_eq!(session, "ses-ws");
+                        assert_eq!(message.text, "streaming hello");
+                        saw_msg = true;
+                    }
+                    BackendEvent::SessionTitleChanged { session, title } => {
+                        assert_eq!(session, "ses-ws");
+                        assert_eq!(title, "Renamed over WS");
+                        saw_title = true;
+                    }
+                    BackendEvent::TurnCompleted { session } => {
+                        assert_eq!(session, "ses-ws");
+                        saw_done = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    assert!(linked, "expected WsLinked(true)");
+    assert!(hub_connected, "expected HubConnected");
+    assert!(saw_tool, "expected LiveToolUpdate");
+    assert!(saw_msg, "expected LiveMessageUpdate");
+    assert!(saw_title, "expected SessionTitleChanged");
+    assert!(saw_done, "expected TurnCompleted");
+    let _ = ws_received_watch;
+}

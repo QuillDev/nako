@@ -1,5 +1,5 @@
 import type { ReactNode } from "react"
-import { CircleAlertIcon, BellIcon, GaugeIcon, BoxesIcon, ChartLineIcon, ChevronRightIcon, KeyRoundIcon, type LucideIcon, BlocksIcon, NetworkIcon, PlugIcon, ScrollTextIcon, SlidersHorizontalIcon, SparklesIcon, UserIcon } from "lucide-react"
+import { CircleAlertIcon, BellIcon, GaugeIcon, BoxesIcon, ChartLineIcon, ChevronRightIcon, KeyRoundIcon, MonitorIcon, type LucideIcon, BlocksIcon, PlugIcon, ScrollTextIcon, SlidersHorizontalIcon, SparklesIcon, UserIcon } from "lucide-react"
 import { navigate } from "@/hooks/use-portal"
 import { cn } from "@/lib/utils"
 import { PageHeader } from "./header"
@@ -8,7 +8,7 @@ import { GatewayLogLoading } from "./gateway-log-loading"
 import { UsageSkeleton } from "./usage-skeleton"
 
 export function SettingsPlaceholder({ page }: { page: string | null }) {
-  if (page === "gateway-log") return <GatewayLogLoading />
+  if (page === "logs") return <GatewayLogLoading />
   return page === "usage" ? <UsageSkeleton /> : <SettingsLoading page={page ?? "general"} />
 }
 
@@ -20,9 +20,9 @@ function SettingsMenu({ buckets, current }: { buckets: Bucket[]; current: string
   // Phones show the menu on its own, so no row there reads as the open page.
   return (
     <nav aria-label="Settings" className="flex flex-col px-2 pb-6 md:w-52 md:shrink-0">
-      {buckets.map((bucket, index) => (
-        <div className="flex flex-col" key={bucket.label || index}>
-          {bucket.label ? <p className={cn("px-2 pt-3 pb-1 text-muted-foreground text-xs", bucket.pages.every(page => page.unavailable) && "invisible")}>{bucket.label}</p> : <div className="h-3" />}
+      {buckets.map(bucket => (
+        <div className="flex flex-col" key={bucket.label}>
+          <p className={cn("px-2 pt-3 pb-1 text-muted-foreground text-xs", bucket.pages.every(page => page.unavailable) && "invisible")}>{bucket.label}</p>
           {bucket.pages.map(page => page.unavailable ? (
             <div key={page.id} aria-hidden="true" className="h-10 md:h-9" />
           ) : (
@@ -50,16 +50,22 @@ type FrameProps = {
 }
 export function SettingsFrame({ page, hasEnvironments, environmentsTitle, unavailable = {}, error, children }: FrameProps) {
   const buckets: Bucket[] = [
-    { label: "App", pages: [{ id: "general", label: "General", icon: SlidersHorizontalIcon }, { id: "notifications", label: "Notifications", icon: BellIcon }] },
+    {
+      label: "App",
+      pages: [
+        { id: "general", label: "General", icon: SlidersHorizontalIcon },
+        { id: "notifications", label: "Notifications", icon: BellIcon },
+        { id: "account", label: "Account", icon: UserIcon },
+      ],
+    },
     {
       label: "Nako",
       pages: [
-        { id: "gateway", label: "Gateway", icon: NetworkIcon },
-        { id: "nako", label: "Model & profile", icon: SparklesIcon },
+        { id: "nako", label: "Models", icon: SparklesIcon },
         { id: "errors", label: "Errors", icon: CircleAlertIcon },
         { id: "performance", label: "Performance", icon: GaugeIcon },
         { id: "usage", label: "Usage", icon: ChartLineIcon, unavailable: unavailable.usage },
-        { id: "gateway-log", label: "Gateway log", icon: ScrollTextIcon },
+        { id: "logs", label: "Logs", icon: ScrollTextIcon },
         { id: "providers", label: "Providers", icon: PlugIcon, unavailable: unavailable.providers },
         { id: "secrets", label: "Secrets", icon: KeyRoundIcon, unavailable: unavailable.secrets },
         { id: "mcp", label: "MCP servers", icon: BlocksIcon, unavailable: unavailable.mcp },
@@ -68,10 +74,10 @@ export function SettingsFrame({ page, hasEnvironments, environmentsTitle, unavai
     {
       label: "Machines",
       pages: [
+        { id: "desktops", label: "Desktops", icon: MonitorIcon },
         { id: "environments", label: environmentsTitle || "Environments", icon: BoxesIcon, unavailable: !hasEnvironments },
       ],
     },
-    { label: "", pages: [{ id: "account", label: "Account", icon: UserIcon }] },
   ].filter(bucket => bucket.pages.length > 0)
   // Wide screens always show a page beside the menu; phones show the menu until one is picked.
   const shown = page ?? "general"
@@ -98,7 +104,7 @@ export function SettingsFrame({ page, hasEnvironments, environmentsTitle, unavai
           <SettingsMenu buckets={buckets} current={shown} />
         </div>
         <section className={cn("min-w-0 flex-1 overflow-y-auto md:block md:border-l", !page && "hidden")}>
-          <div className="flex w-full max-w-xl flex-col gap-2 px-4 pb-6 md:px-6">
+          <div className={cn("flex w-full flex-col gap-2 px-4 pb-6 md:px-6", shown !== "logs" && "max-w-xl")}>
             <h3 className="hidden pt-1.5 pb-2 font-semibold text-[15px] md:block">{label}</h3>
             {selected?.unavailable ? <p className="text-muted-foreground text-sm">Unavailable on this portal.</p> : children}
             {error && <p className="pt-4 text-destructive text-sm">{error}</p>}

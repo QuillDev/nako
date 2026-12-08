@@ -47,6 +47,22 @@ function resolveSessions(sessions: string[] | undefined, current: string): strin
   return list;
 }
 
+async function followUpThread(
+  call: PortalApiCall,
+  sessions: SessionStore | undefined,
+  opts: { to: string; brief: string; from?: string; replyTo?: string; rules?: string },
+): Promise<{ session_id: string }> {
+  const target = (await sessions?.liveSession(opts.to))?.id ?? opts.to;
+  // A thread already working for another request is a different task: don't steer it with this one.
+  const owned = sessions ? await readTaskOrigin(sessions, target) : null;
+  if (opts.replyTo && owned && owned.replyTo !== opts.replyTo) {
+    throw new Error(`Thread ${target} works for ${owned.replyTo}, not ${opts.replyTo}; start a new thread for this request`);
+  }
+  await call("POST", `/sessions/${q(target)}/messages`, { text: opts.brief, from: opts.from });
+  if (opts.replyTo && sessions) await writeTaskOrigin(sessions, target, { replyTo: opts.replyTo, rules: opts.rules ?? owned?.rules });
+  return { session_id: target };
+}
+
 export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall; sessions?: SessionStore }): RegisteredTool[] {
   const call = deps.call ?? makePortalCaller(deps.portalDir);
 
@@ -99,7 +115,8 @@ export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall
     }),
     defineTool({
       name: "group_thread_update",
-      description: "Update a portal thread's explicit task_state, short summary, or attached artifact links shown in its group overview.",
+      description:
+        "Update a portal thread's explicit task_state, short summary, or attached artifact links shown in its group overview. 'working' is transient and only shows while a turn is live; use 'waiting' for background waits like CI and 'needs_you', 'done', or 'idle' for handoff states.",
       deferred: true,
       parameters: z.object({
         session: z.string().optional(),
@@ -182,16 +199,7 @@ export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall
       }),
       execute: async ({ brief, preset, title, cwd, to, archived, reply_to, rules }, ctx) => {
         const from = ctx.sessionId || undefined;
-        if (to) {
-          // A thread already working for another request is a different task: don't steer it with this one.
-          const owned = deps.sessions ? await readTaskOrigin(deps.sessions, to) : null;
-          if (reply_to && owned && owned.replyTo !== reply_to) {
-            throw new Error(`Thread ${to} works for ${owned.replyTo}, not ${reply_to}; start a new thread for this request`);
-          }
-          await call("POST", `/sessions/${q(to)}/messages`, { text: brief, from });
-          if (reply_to && deps.sessions) await writeTaskOrigin(deps.sessions, to, { replyTo: reply_to, rules: rules ?? owned?.rules });
-          return { session_id: to };
-        }
+        if (to) return followUpThread(call, deps.sessions, { to, brief, from, replyTo: reply_to, rules });
         if (!preset) throw new Error("Choose a preset for the new thread");
         // Quill's rule: review threads and threads started for a Slack request start archived.
         const archive = archived ?? (ctx.platform === "slack" || /\b(re-?)?review/.test(`${title ?? ""}\n${brief.slice(0, 400)}`.toLowerCase()));

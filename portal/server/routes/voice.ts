@@ -1,10 +1,9 @@
-/** Cached voice audio lives alongside the portal store; reading it never calls the agent. */
+/** Voice settings and cached clip routes. */
 import { join } from "node:path";
 import type { AgentLink } from "../agent-link.ts";
+import { isRecord } from "../errors.ts";
 import { fileReply } from "../file-reply.ts";
-import { isDict } from "../pyjson.ts";
-import { httpError, json, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
-import { pyGet, pyItem, pyIter, pyStr, pyTruthy } from "../store/python.ts";
+import { httpError, json, jsonObject, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
 import { ClipMissing, kinds, Voice } from "../voice/voice.ts";
 
@@ -16,20 +15,16 @@ export function voiceRoutes(store: Store, origin: Origin, data: string, link: Pi
     signedIn(request);
     const saved = voice.settings();
     const listed = link.online ? await link.call("secrets") : null;
-    const stored = listed === null ? null : new Set(pyIter(listed).map((row) => pyItem(row, "name")));
-    const withPresence = (row: unknown) => {
-      if (!isDict(row)) throw new TypeError("provider is not an object");
-      const fields = new Map(row instanceof Map ? row : Object.entries(row));
-      fields.set("has_key", stored === null ? null : stored.has(pyItem(row, "secret")));
-      return fields;
-    };
+    const stored = Array.isArray(listed)
+      ? new Set(listed.filter(isRecord).map((row) => row.name))
+      : null;
+    const withPresence = (row: { secret: string; [key: string]: unknown }) => ({
+      ...row,
+      has_key: stored === null ? null : stored.has(row.secret),
+    });
     return json({ ...saved, providers: saved.providers.map(withPresence), kinds: kinds().map(withPresence) });
   };
-  const body = async (request: Request) => {
-    const value = await readJson(request, true);
-    if (!isDict(value)) throw new TypeError("body is not an object");
-    return value;
-  };
+  const body = async (request: Request) => jsonObject(await readJson(request));
   return {
     "GET /api/voice": settings,
     "POST /api/voice/providers": async (request, params) => {
@@ -44,14 +39,14 @@ export function voiceRoutes(store: Store, origin: Origin, data: string, link: Pi
     },
     "POST /api/voice/active": async (request, params) => {
       signedIn(request);
-      const active = pyGet(await body(request), "active", null);
-      voice.setActive(active === null ? null : pyStr(active));
+      const data = await body(request);
+      voice.setActive(data.active === null || data.active === undefined ? null : String(data.active));
       return settings(request, params);
     },
     "POST /api/voice/speed": async (request, params) => {
       signedIn(request);
-      const speed = pyGet(await body(request), "speed", null);
-      voice.setSpeed(pyTruthy(speed) ? speed : 0);
+      const data = await body(request);
+      voice.setSpeed(data.speed ?? 0);
       return settings(request, params);
     },
     "GET /api/voice/clips/{clip}": (request, { clip }) => {

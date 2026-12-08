@@ -1,7 +1,6 @@
 import { AudioLinesIcon, GaugeIcon } from "lucide-react"
 import { useEffect, useState } from "react"
-import { SearchableDropdown } from "@/components/ui/searchable-dropdown"
-import { Switch } from "@/components/ui/switch"
+import { SearchableDropdown, Switch } from "nakomponents"
 import { putVoiceProvider, setActiveVoice, setVoiceSpeed, useVoice, type VoiceOption, voiceOptions, type VoiceProvider } from "@/lib/voice"
 import { Row } from "./settings"
 

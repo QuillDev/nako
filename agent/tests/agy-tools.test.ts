@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { serveAgyTools } from "../src/providers/agy-mcp.ts";
+import { type AgyToolTurn, serveAgyTools } from "../src/providers/agy-mcp.ts";
 import { AntigravityClient } from "../src/providers/gemini.ts";
 import type { AgentToolHost, StreamEvent } from "../src/providers/types.ts";
 
@@ -27,12 +27,18 @@ test("the ACP stdio MCP server lists scoped tools and returns actual results, im
         : { content: [{ type: "image", base64: "YWJj", mimeType: "image/png" }] };
     },
   };
-  const bridge = serveAgyTools(() => ({ host, signal: controller.signal }));
+  let activeTurn: AgyToolTurn | undefined;
+  const bridge = serveAgyTools(() => activeTurn, [receipt]);
   const env = Object.fromEntries(bridge.config.env.map((e) => [e.name, e.value]));
   const client = new Client({ name: "agy-test", version: "1" });
   try {
     expect((await fetch(env.NAKO_TOOL_ENDPOINT!)).status).toBe(403);
     await client.connect(new StdioClientTransport({ ...bridge.config, env }));
+    // Tool discovery must work before any turn starts (session startup / between turns), while execution stays blocked.
+    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(["receipt", "result_page"]);
+    await expect(client.callTool({ name: "receipt", arguments: {} })).rejects.toThrow(/403/);
+    expect(calls).toEqual([]);
+    activeTurn = { host, signal: controller.signal };
     expect((await client.listTools()).tools.map((t) => t.name)).toEqual(["receipt", "result_page"]);
     expect((await client.callTool({ name: "receipt", arguments: {} })).content).toEqual([
       { type: "image", data: "YWJj", mimeType: "image/png" },
@@ -74,7 +80,16 @@ for await(const line of createInterface({input:process.stdin})) {
   if(method==="session/new") {
     const dir = process.argv[process.argv.indexOf("--gemini-dir") + 1];
     const config = JSON.parse(require("node:fs").readFileSync(dir + "/config/mcp_config.json", "utf8"));
-    if(params.cwd!==process.cwd() || !config.mcpServers.nako) process.exit(2);
+    const nako = config.mcpServers.nako;
+    if(params.cwd!==process.cwd() || !nako) process.exit(2);
+    const mcp = Bun.spawn([nako.command, ...nako.args], { env: { ...process.env, ...nako.env }, stdin: "pipe", stdout: "pipe" });
+    mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "agy", version: "1" } } }) + "\\n");
+    mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }) + "\\n");
+    mcp.stdin.end();
+    const replies = (await new Response(mcp.stdout).text()).trim().split("\\n").map(l => JSON.parse(l));
+    await mcp.exited;
+    const names = replies.find(r => r.id === 2)?.result?.tools?.map(t => t.name) ?? [];
+    if(names.join(",") !== "receipt,result_page") process.exit(3);
     emit({id,result:{sessionId:"s",models:{currentModelId:"test"}}});
   }
   if(method==="session/prompt") {

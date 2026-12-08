@@ -1,0 +1,148 @@
+#![forbid(unsafe_code)]
+
+mod auth;
+mod backend;
+mod config;
+mod icons;
+mod model;
+mod state;
+mod theme;
+mod ui;
+#[cfg(test)]
+mod tests;
+
+use crate::backend::BackendBridge;
+use crate::state::{AppState, NAKO_AVATAR_PNG, SettingsPage};
+use rune::{
+    App, AppHandle, AppSpec, TextEdit, Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec,
+};
+use std::sync::{Arc, OnceLock};
+
+static WAKE_SLOT: OnceLock<AppHandle<AppState>> = OnceLock::new();
+
+fn init_state() -> AppState {
+    let img_waker: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {
+        if let Some(handle) = WAKE_SLOT.get() {
+            handle.wake();
+        }
+    });
+    AppState::new(img_waker)
+}
+
+fn main() {
+    let _ = rune_notify::register(&rune_notify::Identity::new("bot.nako.desktop.rune", "Nako"));
+
+    let spec = AppSpec::<AppState> {
+        scenes: &[
+            ("connect", |s| s.load_demo_connect()),
+            ("chat", |s| s.load_demo_chat(false, false)),
+            ("chat-light", |s| s.load_demo_chat(false, true)),
+            ("streaming", |s| s.load_demo_chat(true, false)),
+            ("search", |s| {
+                s.load_demo_chat(false, false);
+                s.open_search();
+                s.search_input = TextEdit::new("Rune");
+                s.trigger_search();
+            }),
+            ("settings-general", |s| s.load_demo_settings(SettingsPage::General)),
+            ("settings-models", |s| s.load_demo_settings(SettingsPage::Models)),
+            ("settings-secrets", |s| s.load_demo_settings(SettingsPage::Secrets)),
+            ("docs", |s| s.load_demo_docs()),
+        ],
+        ..AppSpec::new("Nako", (1180.0, 780.0), init_state, ui::view)
+    };
+
+    let app = App::new(spec)
+        .titlebar(Titlebar::new(46.0).controls(cfg!(target_os = "macos")))
+        .on_key_capture(ui::handle_global_keys)
+        .keep_running();
+
+    let handle = app.handle();
+    let _ = WAKE_SLOT.set(handle.clone());
+
+    // Wire native notification click -> focus app and open that chat.
+    let click_handle = handle.clone();
+    rune_notify::on_click(move |click| {
+        let session = click.get("session").map(str::to_owned);
+        click_handle.show();
+        click_handle.focus();
+        if let Some(sid) = session {
+            click_handle.update(move |s, tx| s.open_session(sid, tx));
+        }
+    });
+
+    // Wire background HTTP + WebSocket bridge into Rune's UI state.
+    let backend_handle = handle.clone();
+    let bridge = Arc::new(BackendBridge::spawn(move |event| {
+        backend_handle.update(move |s, tx| s.apply_event(event, tx));
+    }));
+
+    let attach_handle = handle.clone();
+    let attach_bridge = bridge.clone();
+    attach_handle.update(move |s, _| s.attach_backend(attach_bridge));
+
+    // Native system tray (Linux SNI, macOS NSStatusItem, Windows Shell_NotifyIcon).
+    let _tray = setup_tray(handle.clone());
+
+    app.run();
+}
+
+fn setup_tray(handle: AppHandle<AppState>) -> Option<Tray> {
+    let icon = TrayIcon::from_png(NAKO_AVATAR_PNG).ok()?;
+    let spec = TraySpec::new("bot.nako.desktop.rune", "Nako", icon).menu(vec![
+        TrayItem::Action {
+            id: "show".into(),
+            label: "Show Nako".into(),
+            enabled: true,
+        },
+        TrayItem::Action {
+            id: "new".into(),
+            label: "New Chat".into(),
+            enabled: true,
+        },
+        TrayItem::Separator,
+        TrayItem::Action {
+            id: "signout".into(),
+            label: "Sign Out".into(),
+            enabled: true,
+        },
+        TrayItem::Action {
+            id: "quit".into(),
+            label: "Quit Nako".into(),
+            enabled: true,
+        },
+    ]);
+
+    Tray::new(spec, move |event| match event {
+        TrayEvent::Activate { .. } => {
+            if handle.is_visible() {
+                handle.focus();
+            } else {
+                handle.show();
+                handle.focus();
+            }
+        }
+        TrayEvent::Menu(id) => match id.as_str() {
+            "show" => {
+                handle.show();
+                handle.focus();
+            }
+            "new" => {
+                handle.show();
+                handle.focus();
+                handle.update(|s, tx| s.open_new_chat(tx));
+            }
+            "signout" => {
+                handle.show();
+                handle.focus();
+                handle.update(|s, _| s.sign_out());
+            }
+            "quit" => {
+                handle.quit();
+            }
+            _ => {}
+        },
+        _ => {}
+    })
+    .ok()
+}

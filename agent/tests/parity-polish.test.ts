@@ -321,7 +321,7 @@ describe("messaging, groups, media uploads, effort, MCP config, migrator", () =>
     }
   });
 
-  test("reasoning effort persists & forwards to provider, and mcpAdd/mcpSetTools/mcpRemove edit config.yaml", async () => {
+  test("reasoning effort persists & forwards to provider, and mcpAdd/mcpSetTools/mcpRemove persist in the database", async () => {
     const dir = makeTempDir("facade-parity-");
     writeFileSync(join(dir, ".env"), "OPENAI_API_KEY=sk-test\n", "utf8");
     const db = await openDatabase(join(dir, "state.db"));
@@ -348,11 +348,12 @@ describe("messaging, groups, media uploads, effort, MCP config, migrator", () =>
 
       await facade.mcpAdd!("default", { name: "demo", url: "https://example.com/mcp", token: "tok123" });
       await facade.mcpSetTools!("default", "demo", ["a", "b"], ["a"]);
-      const cfg = readFileSync(join(dir, "config.yaml"), "utf8");
-      expect(cfg).toContain("demo:");
-      expect(cfg).toContain("disabled_tools");
+      const cfg = await runtime.config.get("default");
+      expect(cfg.mcp_servers?.demo?.url).toBe("https://example.com/mcp");
+      expect(cfg.mcp_servers?.demo?.disabled_tools).toEqual(["b"]);
+      expect(existsSync(join(dir, "config.yaml"))).toBe(false);
       await facade.mcpRemove!("default", "demo");
-      expect(readFileSync(join(dir, "config.yaml"), "utf8")).not.toContain("https://example.com/mcp");
+      expect((await runtime.config.get("default")).mcp_servers?.demo).toBeUndefined();
     } finally {
       await runtime.close();
     }

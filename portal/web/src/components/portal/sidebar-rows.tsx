@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef } from "react";
-import { ArchiveIcon, ArrowUpIcon, ChevronDownIcon, FolderMinusIcon, MessageSquareIcon, PencilIcon, type LucideIcon } from "lucide-react";
-import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
+import { ArchiveIcon, ArrowUpIcon, FolderMinusIcon, MessageSquareIcon, PencilIcon, type LucideIcon } from "lucide-react";
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "nakomponents";
 import { type ChatGroup, GROUP_COLORS, type GroupColor, type SessionRow, type Status } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { GROUP_HEX, GroupSwatch } from "./groups";
@@ -112,12 +112,9 @@ export const ChatRow = memo(function ChatRow({
 type GroupProps = {
   group: ChatGroup;
   rows: SessionRow[];
-  folded: boolean;
   open: string | null;
-  fold: (id: string) => void;
   go: (hash: string) => void;
   prefetch: (session: string) => void;
-  actions: ChatActions;
   groupActions: GroupActions;
   drag?: ChatDrag;
   // A dragged chat is hovering over this group.
@@ -139,7 +136,7 @@ function groupRollup(rows: SessionRow[], open: string | null) {
   return { needsAttention, hasWorking, hasUnread };
 }
 
-function FoldedRollup({ rows, childCount, open }: { rows: SessionRow[]; childCount: number; open: string | null }) {
+function GroupRollup({ rows, childCount, open }: { rows: SessionRow[]; childCount: number; open: string | null }) {
   const { needsAttention, hasWorking, hasUnread } = groupRollup(rows, open);
   return (
     <span className="flex shrink-0 items-center gap-1.5">
@@ -222,8 +219,6 @@ function GroupHeaderButton({
   group,
   leadRow,
   targetId,
-  folded,
-  isLeadOpen,
   childCount,
   open,
   rows,
@@ -233,8 +228,6 @@ function GroupHeaderButton({
   group: ChatGroup;
   leadRow: SessionRow | null;
   targetId: string | null;
-  folded: boolean;
-  isLeadOpen: boolean;
   childCount: number;
   open: string | null;
   rows: SessionRow[];
@@ -245,7 +238,7 @@ function GroupHeaderButton({
   useEffect(() => () => clearTimeout(hover.current), []);
   return (
     <button
-      className="flex min-w-0 flex-1 items-center gap-2 py-2 pr-1 pl-2 text-left"
+      className="flex min-w-0 flex-1 items-center gap-2 px-2 py-2 text-left"
       onClick={() => targetId && go(`#/c/${targetId}`)}
       onFocus={() => targetId && prefetch(targetId)}
       onPointerDown={() => targetId && prefetch(targetId)}
@@ -260,26 +253,19 @@ function GroupHeaderButton({
     >
       <GroupSwatch color={group.color} />
       <span className="min-w-0 flex-1 truncate font-medium">{group.name}</span>
-      {folded ? (
-        <FoldedRollup childCount={childCount} open={open} rows={rows} />
-      ) : (
-        leadRow && <StatusDot row={leadRow} selected={isLeadOpen} />
-      )}
+      <GroupRollup childCount={childCount} open={open} rows={rows} />
     </button>
   );
 }
 
-// A chat group: the group row itself IS the main (lead) chat; clicking the group name opens it
-// directly in Portal's core chat view, while the chevron folds/unfolds its child worker threads.
+// A chat group: always shown as a single sidebar row that opens the group's main (or latest) chat;
+// child threads are accessed from inside the group rather than expanded in the sidebar.
 export const GroupBlock = memo(function GroupBlock({
   group,
   rows,
-  folded,
   open,
-  fold,
   go,
   prefetch,
-  actions,
   groupActions,
   drag,
   target,
@@ -299,35 +285,19 @@ export const GroupBlock = memo(function GroupBlock({
           <div
             className={cn(
               "flex w-full select-none items-center rounded-md text-sm hover:bg-accent data-[state=open]:bg-accent",
-              (isLeadOpen || (folded && holdsOpen)) && "bg-accent",
+              (isLeadOpen || holdsOpen) && "bg-accent",
             )}
           >
             <GroupHeaderButton
               childCount={leadId ? childRows.length : rows.length}
-              folded={folded}
               go={go}
               group={group}
-              isLeadOpen={isLeadOpen}
               leadRow={leadRow}
               open={open}
               prefetch={prefetch}
               rows={rows}
               targetId={targetId}
             />
-            {childRows.length > 0 && (
-              <button
-                aria-expanded={!folded}
-                aria-label={folded ? `Expand ${group.name}` : `Collapse ${group.name}`}
-                className="grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground hover:text-foreground"
-                onClick={() => fold(group.id)}
-                title={folded ? "Expand threads" : "Collapse threads"}
-                type="button"
-              >
-                <ChevronDownIcon
-                  className={cn("size-4 shrink-0 transition-transform", folded && "-rotate-90")}
-                />
-              </button>
-            )}
           </div>
         </ContextMenuTrigger>
         <GroupRowMenu
@@ -339,26 +309,6 @@ export const GroupBlock = memo(function GroupBlock({
           targetId={targetId}
         />
       </ContextMenu>
-      {!folded && childRows.length > 0 && (
-        <div className="relative pl-5">
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-y-0 left-[13px] w-0.5 opacity-70"
-            style={{ background: GROUP_HEX[group.color] }}
-          />
-          {childRows.map((row) => (
-            <ChatRow
-              actions={actions}
-              drag={drag}
-              go={go}
-              key={row.id}
-              prefetch={prefetch}
-              row={row}
-              selected={open === row.id}
-            />
-          ))}
-        </div>
-      )}
     </div>
   );
 });

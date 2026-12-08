@@ -1,8 +1,6 @@
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import YAML from "yaml";
 import { z } from "zod";
-import type { McpServerConfig } from "../config/index.ts";
+import { loadProfileEnv, type McpServerConfig } from "../config/index.ts";
 import { defineTool, type ToolRegistry } from "../tools/registry.ts";
 import { McpConnection, type McpToolInfo, transportKind } from "./client.ts";
 import { McpTokenStore, refreshIfNeeded } from "./oauth.ts";
@@ -49,14 +47,14 @@ function toolAllowed(cfg: McpServerConfig, tool: string): boolean {
 }
 
 /**
- * Connects the MCP servers from config.yaml `mcp_servers`, registers their tools into the
+ * Connects the MCP servers from profile config `mcp_servers`, registers their tools into the
  * ToolRegistry (deferred by default, named mcp__<server>__<tool>), and serves the Portal's
  * status / list / test / enable / disable / tools actions.
  */
 export class McpManager {
   readonly #registry: ToolRegistry;
   readonly #profileHome: string;
-  readonly #configPath: string;
+  readonly #onSaveEnabled: ((name: string, enabled: boolean) => Promise<void> | void) | undefined;
   readonly #env: Record<string, string | undefined> | undefined;
   readonly #fetch: FetchLike | undefined;
   readonly #servers = new Map<string, ServerEntry>();
@@ -66,13 +64,13 @@ export class McpManager {
     registry: ToolRegistry;
     profileHome: string;
     servers?: Record<string, McpServerConfig>;
-    configPath?: string;
+    onSaveEnabled?: (name: string, enabled: boolean) => Promise<void> | void;
     env?: Record<string, string | undefined>;
     fetch?: FetchLike;
   }) {
     this.#registry = options.registry;
     this.#profileHome = options.profileHome;
-    this.#configPath = options.configPath ?? join(options.profileHome, "config.yaml");
+    this.#onSaveEnabled = options.onSaveEnabled;
     this.#env = options.env;
     this.#fetch = options.fetch;
     for (const [name, config] of Object.entries(options.servers ?? {})) {
@@ -82,6 +80,11 @@ export class McpManager {
 
   get #tokenDir(): string {
     return join(this.#profileHome, "mcp-tokens");
+  }
+
+  /** Read on every connect, so a token rewritten in the profile's .env works without a restart. */
+  #currentEnv(): Record<string, string | undefined> {
+    return { ...(this.#env ?? process.env), ...loadProfileEnv(this.#profileHome) };
   }
 
   #entry(name: string): ServerEntry {
@@ -102,7 +105,7 @@ export class McpManager {
     entry.error = null;
     let connection: McpConnection | null = null;
     try {
-      connection = new McpConnection(name, entry.config, { tokenDir: this.#tokenDir, env: this.#env, fetch: this.#fetch });
+      connection = new McpConnection(name, entry.config, { tokenDir: this.#tokenDir, env: this.#currentEnv(), fetch: this.#fetch });
       await connection.connect();
       entry.tools = await connection.listTools();
       entry.connection = connection;
@@ -174,8 +177,8 @@ export class McpManager {
           source: `mcp:${name}`,
           execute: async (args, ctx) => {
             let live = this.#servers.get(name)?.connection;
-            if (!live?.connected) {
-              // The server went away (crash, idle close): reconnect once before failing the call.
+            if (!live?.connected || live.headersChanged(this.#currentEnv())) {
+              // The server went away (crash, idle close) or its .env token changed: reconnect once before failing the call.
               const restarted = await this.start(name);
               live = this.#servers.get(name)?.connection;
               if (restarted.state !== "connected" || !live) return { error: `MCP server "${name}" is ${restarted.state}: ${restarted.error ?? ""}` };
@@ -229,7 +232,7 @@ export class McpManager {
   async test(name: string): Promise<{ ok: boolean; tools: string[]; error: string | null; elapsed_ms: number }> {
     const entry = this.#entry(name);
     const started = Date.now();
-    const conn = new McpConnection(name, entry.config, { tokenDir: this.#tokenDir, env: this.#env, fetch: this.#fetch });
+    const conn = new McpConnection(name, entry.config, { tokenDir: this.#tokenDir, env: this.#currentEnv(), fetch: this.#fetch });
     try {
       await conn.connect();
       const tools = await conn.listTools();
@@ -249,23 +252,19 @@ export class McpManager {
   async enable(name: string): Promise<McpServerStatus> {
     const entry = this.#entry(name);
     entry.config = { ...entry.config, enabled: true };
-    this.#persistEnabled(name, true);
+    await this.#persistEnabled(name, true);
     return this.start(name);
   }
 
   async disable(name: string): Promise<McpServerStatus> {
     const entry = this.#entry(name);
     entry.config = { ...entry.config, enabled: false };
-    this.#persistEnabled(name, false);
+    await this.#persistEnabled(name, false);
     return this.stop(name);
   }
 
-  #persistEnabled(name: string, enabled: boolean): void {
-    const doc = existsSync(this.#configPath) ? YAML.parseDocument(readFileSync(this.#configPath, "utf8")) : new YAML.Document({});
-    doc.setIn(["mcp_servers", name, "enabled"], enabled);
-    const tmp = `${this.#configPath}.tmp.${process.pid}`;
-    writeFileSync(tmp, doc.toString(), "utf8");
-    renameSync(tmp, this.#configPath);
+  async #persistEnabled(name: string, enabled: boolean): Promise<void> {
+    await this.#onSaveEnabled?.(name, enabled);
   }
 
   async shutdown(): Promise<void> {

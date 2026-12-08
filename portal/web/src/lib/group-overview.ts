@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useSyncExternalStore } from "react"
 import { api } from "@/lib/api"
+import { createSignal, useVisiblePolling } from "@/lib/external-store"
 import { d, type Infer } from "@/lib/decode"
 import { ChatGroup, GROUP_THREAD_STATUSES, type GroupThreadStatus } from "@/lib/types"
 
@@ -120,17 +121,8 @@ const POLL_MS = 10_000
 type CacheEntry = { data: GroupOverviewData | null; error: string }
 const EMPTY_ENTRY: CacheEntry = { data: null, error: "" }
 const cache = new Map<string, CacheEntry>()
-const listeners = new Set<() => void>()
 const inflight = new Map<string, Promise<void>>()
-
-function emit() {
-  for (const listener of listeners) listener()
-}
-
-function subscribe(listener: () => void) {
-  listeners.add(listener)
-  return () => listeners.delete(listener)
-}
+const { emit, subscribe } = createSignal()
 
 export function loadGroupOverview(groupId: string): Promise<void> {
   const existing = inflight.get(groupId)
@@ -163,18 +155,11 @@ export function useGroupOverview(groupId: string | null, syncKey = "") {
   useEffect(() => {
     if (!groupId) return
     if (syncKey.length >= 0) void loadGroupOverview(groupId)
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") void loadGroupOverview(groupId)
-    }, POLL_MS)
-    const onVisible = () => {
-      if (document.visibilityState === "visible") void loadGroupOverview(groupId)
-    }
-    document.addEventListener("visibilitychange", onVisible)
-    return () => {
-      clearInterval(timer)
-      document.removeEventListener("visibilitychange", onVisible)
-    }
   }, [groupId, syncKey])
+
+  useVisiblePolling(Boolean(groupId), POLL_MS, () => {
+    if (groupId) void loadGroupOverview(groupId)
+  }, { immediate: false })
 
   return { data: entry.data, error: entry.error, loading: Boolean(groupId) && entry.data === null && !entry.error, reload }
 }

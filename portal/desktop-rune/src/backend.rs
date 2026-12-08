@@ -1,0 +1,2372 @@
+use crate::auth;
+use crate::model::{
+    AgentBuild, ArchivedSession, BackgroundProcess, ChatGroup, CommandItem, DesktopInfo,
+    DocContentResponse, DocsListResponse, DocsSearchResponse, EnvironmentsData, ErrorPage,
+    GatewayLogPage, Live, LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me,
+    ModelChoice, ModelFavorite, ModelPicks, ModelPreset, ModelSelection, OpenSession, Passkey,
+    PortalRequest, ProfilesState, ProviderInfo, QueuedMessage, SearchHit, SecretInfo, SessionRow,
+    TimingsPage, TurnTimeline, UsageData, VoiceSettings,
+};
+use futures_util::{SinkExt, StreamExt};
+use reqwest::header::{COOKIE, HeaderMap, HeaderValue, ORIGIN, USER_AGENT};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+const UA: &str = "NakoDesktop/0.1.0-canary.2 (Rune)";
+
+#[derive(Debug)]
+pub enum BackendCmd {
+    Connect {
+        origin: String,
+        cookie: Option<String>,
+    },
+    StartSignIn {
+        origin: String,
+    },
+    CancelSignIn,
+    RefreshSessions,
+    LoadArchivedSessions,
+    LoadSession {
+        id: String,
+        refresh: bool,
+    },
+    LoadOlder {
+        id: String,
+        before: i64,
+    },
+    LoadProcesses {
+        session: String,
+    },
+    LoadProcessLog {
+        session: String,
+        process_id: String,
+    },
+    Watch {
+        session: Option<String>,
+        looking: bool,
+    },
+    SendMessage {
+        session: Option<String>,
+        text: String,
+        files: Vec<PathBuf>,
+        model: Option<ModelSelection>,
+        client_id: String,
+    },
+    RunCommand {
+        session: String,
+        text: String,
+    },
+    StopTurn {
+        session: String,
+    },
+    AnswerRequest {
+        request_id: String,
+        result: Value,
+    },
+    PinSession {
+        session: String,
+        pinned: bool,
+    },
+    ArchiveSession {
+        session: String,
+        archived: bool,
+    },
+    RenameSession {
+        session: String,
+        title: String,
+    },
+    SetSessionModel {
+        session: String,
+        pick: ModelSelection,
+    },
+    SetDefaultModel {
+        pick: ModelSelection,
+    },
+    RefreshModelPicks,
+    SaveModelPreset {
+        preset: ModelPreset,
+    },
+    RemoveModelPreset {
+        id: String,
+    },
+    ToggleModelFavorite {
+        favorite: ModelFavorite,
+    },
+    Search {
+        query: String,
+    },
+    FetchFile {
+        url: String,
+    },
+    SignOut,
+
+    // Groups
+    LoadGroups,
+    CreateGroup {
+        name: String,
+        assign_session: Option<String>,
+    },
+    SetSessionGroup {
+        session: String,
+        group: Option<String>,
+    },
+    UpdateGroup {
+        group: String,
+        body: Value,
+    },
+    DeleteGroup {
+        group: String,
+    },
+    ArchiveGroup {
+        group: String,
+        sessions: Vec<String>,
+    },
+
+    // Settings: General / Account / Nako
+    SetName {
+        name: String,
+    },
+    LoadPasskeys,
+    RemovePasskey {
+        id: String,
+    },
+    LoadSignoff,
+    SetSignoff {
+        on: bool,
+    },
+    LoadProfiles,
+    SetProfile {
+        profile: String,
+    },
+    LoadSlackJudge,
+    SetSlackJudge {
+        pick: ModelSelection,
+    },
+    LoadVoice,
+    SetVoiceActive {
+        id: Option<String>,
+    },
+    SetVoiceSpeed {
+        speed: f64,
+    },
+
+    // Settings: Errors, Performance, Usage, Logs
+    LoadErrors {
+        before: Option<i64>,
+        shell: bool,
+    },
+    LoadTimings {
+        session: Option<String>,
+        before: Option<i64>,
+    },
+    LoadTurnTimeline {
+        turn_id: i64,
+    },
+    LoadUsage,
+    RedeemUsageReset {
+        provider: String,
+        account: String,
+        grant: String,
+    },
+    LoadGatewayLog {
+        platform: Option<String>,
+        kind: Option<String>,
+        text: Option<String>,
+        to_nako: bool,
+        before: Option<i64>,
+    },
+
+    // Settings: Providers, Secrets, MCP, Desktops, Environments
+    LoadProviders,
+    SetProviderKey {
+        slug: String,
+        value: String,
+    },
+    RemoveProviderKey {
+        slug: String,
+    },
+    RemoveProviderAccount {
+        slug: String,
+        account: String,
+    },
+    LoadSecrets,
+    RevealSecret {
+        name: String,
+        copy: bool,
+    },
+    SaveSecret {
+        name: String,
+        value: String,
+        note: String,
+    },
+    RemoveSecret {
+        name: String,
+    },
+    LoadMcp,
+    LoadMcpCatalog,
+    SetMcpEnabled {
+        name: String,
+        enabled: bool,
+    },
+    TestMcp {
+        name: String,
+    },
+    SetMcpTools {
+        name: String,
+        tools: Vec<String>,
+        on: Vec<String>,
+    },
+    RemoveMcp {
+        name: String,
+    },
+    InstallMcpCatalog {
+        name: String,
+        env: HashMap<String, String>,
+    },
+    AddCustomMcp {
+        name: String,
+        url: Option<String>,
+        command: Option<String>,
+        args: Vec<String>,
+        token: Option<String>,
+    },
+    LoadDesktops,
+    DesktopAction {
+        name: String,
+        action: String,
+    },
+    LoadEnvironments,
+    StopEnvironment {
+        name: String,
+    },
+
+    // Docs
+    LoadDocsList,
+    SearchDocs {
+        query: String,
+    },
+    LoadDocItem {
+        id: String,
+        tab: Option<String>,
+    },
+}
+
+#[derive(Debug)]
+pub enum BackendEvent {
+    MeLoaded {
+        origin: String,
+        me: Me,
+    },
+    NameSaved(String),
+    SignedOut,
+    SignInUrl {
+        url: String,
+    },
+    SignInComplete {
+        origin: String,
+        cookie: String,
+    },
+    SignInFailed(String),
+    WsLinked(bool),
+    HubConnected(Option<AgentBuild>),
+    HubDisconnected,
+    AgentBuild(AgentBuild),
+    SessionsLoaded(Vec<SessionRow>),
+    ArchivedSessionsLoaded(Vec<ArchivedSession>),
+    CommandsLoaded(Vec<CommandItem>),
+    DefaultModelLoaded(ModelChoice),
+    ModelPicksLoaded(ModelPicks),
+    SessionLoaded {
+        session: OpenSession,
+        refresh: bool,
+    },
+    OlderLoaded {
+        session_id: String,
+        older: OpenSession,
+    },
+    ProcessesLoaded {
+        session_id: String,
+        processes: Vec<BackgroundProcess>,
+    },
+    ProcessLogLoaded {
+        process_id: String,
+        output: String,
+    },
+    SessionModelLoaded {
+        session_id: String,
+        choice: ModelChoice,
+    },
+    ModelConfirmationNeeded {
+        session_id: String,
+        pick: ModelSelection,
+        confirmation: String,
+        message: String,
+    },
+    StatusChanged {
+        session: String,
+        status: Option<String>,
+        unread: bool,
+    },
+    RequestAdded {
+        session: String,
+        request: PortalRequest,
+    },
+    RequestClosed {
+        session: String,
+        id: String,
+    },
+    Alert {
+        session: Option<String>,
+        title: String,
+        body: String,
+    },
+    SessionMoved {
+        from: String,
+        to: String,
+    },
+    TurnStarted {
+        session: String,
+    },
+    LiveMessageUpdate {
+        session: String,
+        message: LiveMessage,
+    },
+    LiveToolUpdate {
+        session: String,
+        tool: LiveTool,
+    },
+    MessageQueued {
+        session: String,
+        item: QueuedMessage,
+    },
+    MessageSteered {
+        session: String,
+        id: String,
+    },
+    TurnSynced {
+        session: String,
+        live: Option<Live>,
+        queued: Vec<QueuedMessage>,
+    },
+    TurnCompleted {
+        session: String,
+    },
+    SessionTitleChanged {
+        session: String,
+        title: String,
+    },
+    SessionCreated {
+        session: String,
+    },
+    CommandOutput {
+        session: String,
+        text: String,
+    },
+    SearchResults {
+        query: String,
+        hits: Vec<SearchHit>,
+    },
+    FileFetched {
+        url: String,
+        bytes: Vec<u8>,
+    },
+    GroupsLoaded(Vec<ChatGroup>),
+    RemoteInvalidated(&'static str),
+
+    // Settings events
+    PasskeysLoaded(Vec<Passkey>),
+    SignoffLoaded(bool),
+    ProfilesLoaded(ProfilesState),
+    SlackJudgeLoaded(Option<ModelChoice>),
+    VoiceLoaded(Option<VoiceSettings>),
+    ErrorsLoaded {
+        page: ErrorPage,
+        append: bool,
+    },
+    TimingsLoaded {
+        page: TimingsPage,
+        append: bool,
+    },
+    TurnTimelineLoaded(TurnTimeline),
+    UsageLoaded(Option<UsageData>),
+    GatewayLogLoaded {
+        page: GatewayLogPage,
+        append: bool,
+    },
+    ProvidersLoaded(Option<Vec<ProviderInfo>>),
+    SecretsLoaded(Option<Vec<SecretInfo>>),
+    SecretRevealed {
+        name: String,
+        value: String,
+        copy: bool,
+    },
+    McpLoaded(Option<McpList>),
+    McpCatalogLoaded(Vec<McpCatalogEntry>),
+    McpTested {
+        name: String,
+        result: McpTestResult,
+    },
+    DesktopsLoaded(Vec<DesktopInfo>),
+    EnvironmentsLoaded(Option<EnvironmentsData>),
+    SettingsNotice(String),
+
+    // Docs events
+    DocsListLoaded(DocsListResponse),
+    DocsSearchLoaded(DocsSearchResponse),
+    DocContentLoaded(DocContentResponse),
+
+    Error(String),
+}
+
+pub struct BackendBridge {
+    tx: mpsc::UnboundedSender<BackendCmd>,
+}
+
+impl BackendBridge {
+    pub fn spawn(emit: impl Fn(BackendEvent) + Send + Sync + 'static) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let emit = std::sync::Arc::new(emit);
+        std::thread::Builder::new()
+            .name("nako-backend".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        emit(BackendEvent::Error(format!("Failed to start runtime: {e}")));
+                        return;
+                    }
+                };
+                rt.block_on(run_worker(rx, emit));
+            })
+            .expect("spawn backend thread");
+        Self { tx }
+    }
+
+    pub fn send(&self, cmd: BackendCmd) {
+        let _ = self.tx.send(cmd);
+    }
+}
+
+struct SessionCreds {
+    origin: String,
+    cookie: Option<String>,
+    http: reqwest::Client,
+}
+
+impl SessionCreds {
+    fn new(origin: String, cookie: Option<String>) -> Self {
+        let mut headers = HeaderMap::new();
+        headers.insert(USER_AGENT, HeaderValue::from_static(UA));
+        if let Ok(val) = HeaderValue::from_str(&origin) {
+            headers.insert(ORIGIN, val);
+        }
+        if let Some(ref c) = cookie
+            && let Ok(val) = HeaderValue::from_str(c)
+        {
+            headers.insert(COOKIE, val);
+        }
+        let http = reqwest::Client::builder()
+            .default_headers(headers)
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            origin: origin.trim_end_matches('/').to_owned(),
+            cookie,
+            http,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        if path.starts_with("http://") || path.starts_with("https://") {
+            path.to_owned()
+        } else {
+            format!("{}{}", self.origin, path)
+        }
+    }
+
+    async fn get_json_status<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<T, (u16, String)> {
+        let resp = self
+            .http
+            .get(self.url(path))
+            .send()
+            .await
+            .map_err(|e| (0, format!("Network error: {e}")))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        if status == 401 {
+            return Err((401, "401".to_owned()));
+        }
+        if !(200..300).contains(&status) {
+            return Err((status, extract_error(&text, status)));
+        }
+        serde_json::from_str(&text).map_err(|e| (status, format!("Decode error on {path}: {e}")))
+    }
+
+    async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, String> {
+        self.get_json_status(path).await.map_err(|(_, msg)| msg)
+    }
+
+    async fn post_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Value,
+    ) -> Result<T, String> {
+        let resp = self
+            .http
+            .post(self.url(path))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("Network error: {e}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if status.as_u16() == 401 {
+            return Err("401".to_owned());
+        }
+        if !status.is_success() {
+            return Err(extract_error(&text, status.as_u16()));
+        }
+        if text.trim().is_empty() {
+            serde_json::from_str("null").map_err(|e| format!("Decode error: {e}"))
+        } else {
+            serde_json::from_str(&text).map_err(|e| format!("Decode error on {path}: {e}"))
+        }
+    }
+}
+
+fn extract_error(body: &str, status: u16) -> String {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+        .unwrap_or_else(|| {
+            let trimmed = body.trim();
+            if !trimmed.is_empty() && trimmed.len() < 160 && !trimmed.starts_with('<') {
+                trimmed.to_owned()
+            } else {
+                format!("Request failed (HTTP {status})")
+            }
+        })
+}
+
+async fn run_worker(
+    mut rx: mpsc::UnboundedReceiver<BackendCmd>,
+    emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
+) {
+    let mut creds: Option<std::sync::Arc<SessionCreds>> = None;
+    let mut ws_abort: Option<tokio::task::AbortHandle> = None;
+    let mut ws_out: Option<mpsc::UnboundedSender<String>> = None;
+    let mut signin_abort: Option<tokio::task::AbortHandle> = None;
+    let mut watched_session: Option<String> = None;
+    let mut is_looking = true;
+
+    while let Some(cmd) = rx.recv().await {
+        match cmd {
+            BackendCmd::Connect { origin, cookie } => {
+                if let Some(handle) = ws_abort.take() {
+                    handle.abort();
+                }
+                ws_out = None;
+
+                let c = std::sync::Arc::new(SessionCreds::new(origin.clone(), cookie));
+                creds = Some(c.clone());
+
+                match c.get_json::<Me>("/api/me").await {
+                    Ok(me) => {
+                        let signed_in = me.signed_in;
+                        emit(BackendEvent::MeLoaded {
+                            origin: origin.clone(),
+                            me,
+                        });
+                        if signed_in {
+                            let (out_tx, out_rx) = mpsc::unbounded_channel();
+                            ws_out = Some(out_tx.clone());
+                            let _ = out_tx.send(
+                                json!({ "watch": watched_session, "looking": is_looking })
+                                    .to_string(),
+                            );
+                            let ws_creds = c.clone();
+                            let ws_emit = emit.clone();
+                            let handle = tokio::spawn(async move {
+                                run_ws_loop(ws_creds, out_rx, ws_emit).await;
+                            });
+                            ws_abort = Some(handle.abort_handle());
+
+                            spawn_initial_loads(c, emit.clone());
+                        }
+                    }
+                    Err(err) if err == "401" => {
+                        emit(BackendEvent::SignedOut);
+                    }
+                    Err(err) => {
+                        emit(BackendEvent::Error(format!(
+                            "Could not reach {origin}: {err}"
+                        )));
+                    }
+                }
+            }
+
+            BackendCmd::StartSignIn { origin } => {
+                if let Some(handle) = signin_abort.take() {
+                    handle.abort();
+                }
+                match auth::begin_signin(&origin).await {
+                    Ok(pending) => {
+                        let url = pending.browser_url.clone();
+                        emit(BackendEvent::SignInUrl { url });
+                        let emit_done = emit.clone();
+                        let origin_done = origin.clone();
+                        let handle = tokio::spawn(async move {
+                            match pending.finish(Duration::from_secs(300)).await {
+                                Ok(cookie) => {
+                                    emit_done(BackendEvent::SignInComplete {
+                                        origin: origin_done,
+                                        cookie,
+                                    });
+                                }
+                                Err(err) => {
+                                    emit_done(BackendEvent::SignInFailed(err));
+                                }
+                            }
+                        });
+                        signin_abort = Some(handle.abort_handle());
+                    }
+                    Err(err) => emit(BackendEvent::SignInFailed(err)),
+                }
+            }
+
+            BackendCmd::CancelSignIn => {
+                if let Some(handle) = signin_abort.take() {
+                    handle.abort();
+                }
+            }
+
+            BackendCmd::RefreshSessions => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        match c.get_json::<Vec<SessionRow>>("/api/sessions").await {
+                            Ok(rows) => emit(BackendEvent::SessionsLoaded(rows)),
+                            Err(e) if e == "401" => emit(BackendEvent::SignedOut),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadArchivedSessions => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        if let Ok(rows) = c
+                            .get_json::<Vec<ArchivedSession>>("/api/sessions?archived=only")
+                            .await
+                        {
+                            emit(BackendEvent::ArchivedSessionsLoaded(rows));
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadSession { id, refresh } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/sessions/{}?paging=row", encode_seg(&id));
+                        match c.get_json::<OpenSession>(&path).await {
+                            Ok(mut session) => {
+                                let mut next = session.next;
+                                while let Some(from) = next {
+                                    let p = format!(
+                                        "/api/sessions/{}?paging=row&since={from}",
+                                        encode_seg(&id)
+                                    );
+                                    match c.get_json::<OpenSession>(&p).await {
+                                        Ok(page) => {
+                                            session.messages.extend(page.messages);
+                                            next = page.next.filter(|&n| n > from);
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                emit(BackendEvent::SessionLoaded { session, refresh });
+                            }
+                            Err(e) if e == "401" => emit(BackendEvent::SignedOut),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                        if !refresh {
+                            let model_path = format!("/api/sessions/{}/model", encode_seg(&id));
+                            if let Ok(choice) = c.get_json::<ModelChoice>(&model_path).await {
+                                emit(BackendEvent::SessionModelLoaded {
+                                    session_id: id.clone(),
+                                    choice,
+                                });
+                            }
+                            let proc_path = format!("/api/sessions/{}/processes", encode_seg(&id));
+                            if let Ok(procs) = c.get_json::<Vec<BackgroundProcess>>(&proc_path).await
+                            {
+                                emit(BackendEvent::ProcessesLoaded {
+                                    session_id: id,
+                                    processes: procs,
+                                });
+                            }
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadOlder { id, before } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!(
+                            "/api/sessions/{}?paging=row&before={before}",
+                            encode_seg(&id)
+                        );
+                        match c.get_json::<OpenSession>(&path).await {
+                            Ok(older) => emit(BackendEvent::OlderLoaded {
+                                session_id: id,
+                                older,
+                            }),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadProcesses { session } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/sessions/{}/processes", encode_seg(&session));
+                        if let Ok(processes) = c.get_json::<Vec<BackgroundProcess>>(&path).await {
+                            emit(BackendEvent::ProcessesLoaded {
+                                session_id: session,
+                                processes,
+                            });
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadProcessLog {
+                session,
+                process_id,
+            } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!(
+                            "/api/sessions/{}/processes/{}/log",
+                            encode_seg(&session),
+                            encode_seg(&process_id)
+                        );
+                        match c.get_json::<Value>(&path).await {
+                            Ok(val) => {
+                                let out = val
+                                    .get("output")
+                                    .or_else(|| val.get("log"))
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_owned)
+                                    .or_else(|| val.as_str().map(str::to_owned))
+                                    .unwrap_or_else(|| val.to_string());
+                                emit(BackendEvent::ProcessLogLoaded {
+                                    process_id,
+                                    output: out,
+                                });
+                            }
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::Watch { session, looking } => {
+                watched_session = session.clone();
+                is_looking = looking;
+                if let Some(ref tx) = ws_out {
+                    let _ = tx.send(json!({ "watch": session, "looking": looking }).to_string());
+                }
+            }
+
+            BackendCmd::SendMessage {
+                session,
+                text,
+                files,
+                model,
+                client_id,
+            } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let mut form = reqwest::multipart::Form::new().text("text", text);
+                        if session.is_some() {
+                            form = form.text("id", client_id);
+                        }
+                        if let Some(pick) = model
+                            && let Ok(raw) = serde_json::to_string(&pick)
+                        {
+                            form = form.text("model", raw);
+                        }
+                        for path in files {
+                            if let Ok(bytes) = tokio::fs::read(&path).await {
+                                let name = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("attachment")
+                                    .to_owned();
+                                let part = reqwest::multipart::Part::bytes(bytes).file_name(name);
+                                form = form.part("file", part);
+                            }
+                        }
+                        let endpoint = match &session {
+                            Some(id) => format!("/api/sessions/{}/messages", encode_seg(id)),
+                            None => "/api/sessions".to_owned(),
+                        };
+                        let resp = c.http.post(c.url(&endpoint)).multipart(form).send().await;
+                        match resp {
+                            Ok(r) => {
+                                let status = r.status();
+                                let body = r.text().await.unwrap_or_default();
+                                if status.as_u16() == 401 {
+                                    emit(BackendEvent::SignedOut);
+                                } else if !status.is_success() {
+                                    emit(BackendEvent::Error(extract_error(
+                                        &body,
+                                        status.as_u16(),
+                                    )));
+                                } else if session.is_none()
+                                    && let Ok(v) = serde_json::from_str::<Value>(&body)
+                                    && let Some(new_id) = v.get("session").and_then(|s| s.as_str())
+                                {
+                                    emit(BackendEvent::SessionCreated {
+                                        session: new_id.to_owned(),
+                                    });
+                                }
+                            }
+                            Err(e) => emit(BackendEvent::Error(format!("Send failed: {e}"))),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::RunCommand { session, text } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/sessions/{}/command", encode_seg(&session));
+                        match c.post_json::<Value>(&path, json!({ "text": text })).await {
+                            Ok(v) => {
+                                let out = v
+                                    .get("output")
+                                    .or_else(|| v.get("text"))
+                                    .or_else(|| v.get("message"))
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("")
+                                    .to_owned();
+                                if !out.is_empty() {
+                                    emit(BackendEvent::CommandOutput { session, text: out });
+                                }
+                            }
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::StopTurn { session } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/sessions/{}/stop", encode_seg(&session));
+                        if let Err(e) = c.post_json::<Value>(&path, json!({})).await {
+                            emit(BackendEvent::Error(e));
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::AnswerRequest { request_id, result } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/requests/{}", encode_seg(&request_id));
+                        if let Err(e) = c
+                            .post_json::<Value>(&path, json!({ "result": result }))
+                            .await
+                        {
+                            emit(BackendEvent::Error(e));
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::PinSession { session, pinned } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/sessions/{}/pin", encode_seg(&session));
+                        if let Err(e) = c
+                            .post_json::<Value>(&path, json!({ "pinned": pinned }))
+                            .await
+                        {
+                            emit(BackendEvent::Error(e));
+                        } else if let Ok(rows) =
+                            c.get_json::<Vec<SessionRow>>("/api/sessions").await
+                        {
+                            emit(BackendEvent::SessionsLoaded(rows));
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::ArchiveSession { session, archived } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/sessions/{}/archive", encode_seg(&session));
+                        if let Err(e) = c
+                            .post_json::<Value>(&path, json!({ "archived": archived }))
+                            .await
+                        {
+                            emit(BackendEvent::Error(e));
+                        } else if let Ok(rows) =
+                            c.get_json::<Vec<SessionRow>>("/api/sessions").await
+                        {
+                            emit(BackendEvent::SessionsLoaded(rows));
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::RenameSession { session, title } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/sessions/{}/title", encode_seg(&session));
+                        if let Err(e) = c.post_json::<Value>(&path, json!({ "title": title })).await
+                        {
+                            emit(BackendEvent::Error(e));
+                        } else if let Ok(rows) =
+                            c.get_json::<Vec<SessionRow>>("/api/sessions").await
+                        {
+                            emit(BackendEvent::SessionsLoaded(rows));
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::SetSessionModel { session, pick } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/sessions/{}/model", encode_seg(&session));
+                        let body = serde_json::to_value(&pick).unwrap_or_else(|_| json!({}));
+                        match c.post_json::<Value>(&path, body).await {
+                            Ok(raw) => {
+                                if let (Some(conf), Some(msg)) = (
+                                    raw.get("confirmation").and_then(|v| v.as_str()),
+                                    raw.get("message").and_then(|v| v.as_str()),
+                                ) {
+                                    emit(BackendEvent::ModelConfirmationNeeded {
+                                        session_id: session,
+                                        pick,
+                                        confirmation: conf.to_owned(),
+                                        message: msg.to_owned(),
+                                    });
+                                } else if let Ok(choice) = serde_json::from_value::<ModelChoice>(raw)
+                                {
+                                    emit(BackendEvent::SessionModelLoaded {
+                                        session_id: session,
+                                        choice,
+                                    });
+                                }
+                            }
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::SetDefaultModel { pick } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let body = serde_json::to_value(&pick).unwrap_or_else(|_| json!({}));
+                        match c.post_json::<ModelChoice>("/api/model", body).await {
+                            Ok(choice) => emit(BackendEvent::DefaultModelLoaded(choice)),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::RefreshModelPicks => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        if let Ok(picks) = c.get_json::<ModelPicks>("/api/model-picks").await {
+                            emit(BackendEvent::ModelPicksLoaded(picks));
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::SaveModelPreset { preset } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let body = serde_json::to_value(&preset).unwrap_or_else(|_| json!({}));
+                        match c
+                            .post_json::<ModelPicks>("/api/model-picks/presets", body)
+                            .await
+                        {
+                            Ok(picks) => {
+                                emit(BackendEvent::ModelPicksLoaded(picks));
+                                emit(BackendEvent::SettingsNotice("Preset saved".to_owned()));
+                            }
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::RemoveModelPreset { id } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/model-picks/presets/{}/remove", encode_seg(&id));
+                        match c.post_json::<ModelPicks>(&path, json!({})).await {
+                            Ok(picks) => emit(BackendEvent::ModelPicksLoaded(picks)),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::ToggleModelFavorite { favorite } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let body = serde_json::to_value(&favorite).unwrap_or_else(|_| json!({}));
+                        match c
+                            .post_json::<ModelPicks>("/api/model-picks/favorites", body)
+                            .await
+                        {
+                            Ok(picks) => emit(BackendEvent::ModelPicksLoaded(picks)),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::Search { query } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    let path = {
+                        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                        ser.append_pair("q", &query);
+                        format!("/api/search?{}", ser.finish())
+                    };
+                    tokio::spawn(async move {
+                        match c.get_json::<Vec<SearchHit>>(&path).await {
+                            Ok(hits) => emit(BackendEvent::SearchResults { query, hits }),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::FetchFile { url } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        if let Ok(resp) = c.http.get(c.url(&url)).send().await
+                            && resp.status().is_success()
+                            && let Ok(bytes) = resp.bytes().await
+                        {
+                            emit(BackendEvent::FileFetched {
+                                url,
+                                bytes: bytes.to_vec(),
+                            });
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::SignOut => {
+                if let Some(handle) = ws_abort.take() {
+                    handle.abort();
+                }
+                ws_out = None;
+                if let Some(c) = creds.take() {
+                    let _ = c.post_json::<Value>("/api/logout", json!({})).await;
+                }
+                emit(BackendEvent::SignedOut);
+            }
+
+            // ── Groups ──────────────────────────────────────────────────────
+            BackendCmd::LoadGroups => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        match c.get_json::<Vec<ChatGroup>>("/api/groups").await {
+                            Ok(groups) => emit(BackendEvent::GroupsLoaded(groups)),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::CreateGroup {
+                name,
+                assign_session,
+            } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        match c
+                            .post_json::<ChatGroup>("/api/groups", json!({ "name": name }))
+                            .await
+                        {
+                            Ok(made) => {
+                                if let Some(session) = assign_session {
+                                    let path =
+                                        format!("/api/sessions/{}/group", encode_seg(&session));
+                                    if let Err(e) = c
+                                        .post_json::<Value>(&path, json!({ "group": made.id }))
+                                        .await
+                                    {
+                                        emit(BackendEvent::Error(e));
+                                    }
+                                }
+                                if let Ok(rows) =
+                                    c.get_json::<Vec<SessionRow>>("/api/sessions").await
+                                {
+                                    emit(BackendEvent::SessionsLoaded(rows));
+                                }
+                                if let Ok(groups) =
+                                    c.get_json::<Vec<ChatGroup>>("/api/groups").await
+                                {
+                                    emit(BackendEvent::GroupsLoaded(groups));
+                                }
+                            }
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::SetSessionGroup { session, group } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/sessions/{}/group", encode_seg(&session));
+                        if let Err(e) = c.post_json::<Value>(&path, json!({ "group": group })).await
+                        {
+                            emit(BackendEvent::Error(e));
+                        } else if let Ok(rows) =
+                            c.get_json::<Vec<SessionRow>>("/api/sessions").await
+                        {
+                            emit(BackendEvent::SessionsLoaded(rows));
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::UpdateGroup { group, body } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/groups/{}", encode_seg(&group));
+                        if let Err(e) = c.post_json::<Value>(&path, body).await {
+                            emit(BackendEvent::Error(e));
+                        } else if let Ok(rows) =
+                            c.get_json::<Vec<SessionRow>>("/api/sessions").await
+                        {
+                            emit(BackendEvent::SessionsLoaded(rows));
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::DeleteGroup { group } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/groups/{}/remove", encode_seg(&group));
+                        if let Err(e) = c.post_json::<Value>(&path, json!({})).await {
+                            emit(BackendEvent::Error(e));
+                        } else if let Ok(rows) =
+                            c.get_json::<Vec<SessionRow>>("/api/sessions").await
+                        {
+                            emit(BackendEvent::SessionsLoaded(rows));
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::ArchiveGroup { group, sessions } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        for session in sessions {
+                            let path = format!("/api/sessions/{}/archive", encode_seg(&session));
+                            let _ = c
+                                .post_json::<Value>(&path, json!({ "archived": true }))
+                                .await;
+                        }
+                        let del = format!("/api/groups/{}/remove", encode_seg(&group));
+                        let _ = c.post_json::<Value>(&del, json!({})).await;
+                        if let Ok(rows) = c.get_json::<Vec<SessionRow>>("/api/sessions").await {
+                            emit(BackendEvent::SessionsLoaded(rows));
+                        }
+                    });
+                }
+            }
+
+            // ── Settings: General / Account / Nako ──────────────────────────
+            BackendCmd::SetName { name } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        match c
+                            .post_json::<Value>("/api/me/name", json!({ "name": name }))
+                            .await
+                        {
+                            Ok(v) => {
+                                let saved = v
+                                    .get("name")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or(&name)
+                                    .to_owned();
+                                emit(BackendEvent::NameSaved(saved));
+                                emit(BackendEvent::SettingsNotice("Name saved".to_owned()));
+                            }
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadPasskeys => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        match c.get_json::<Vec<Passkey>>("/api/passkeys").await {
+                            Ok(keys) => emit(BackendEvent::PasskeysLoaded(keys)),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::RemovePasskey { id } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/passkeys/{}/remove", encode_seg(&id));
+                        if let Err(e) = c.post_json::<Value>(&path, json!({})).await {
+                            emit(BackendEvent::Error(e));
+                        } else if let Ok(keys) = c.get_json::<Vec<Passkey>>("/api/passkeys").await {
+                            emit(BackendEvent::PasskeysLoaded(keys));
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadSignoff => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        if let Ok(v) = c.get_json::<Value>("/api/signoff").await {
+                            let on = v.get("on").and_then(|b| b.as_bool()).unwrap_or(true);
+                            emit(BackendEvent::SignoffLoaded(on));
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::SetSignoff { on } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        match c
+                            .post_json::<Value>("/api/signoff", json!({ "on": on }))
+                            .await
+                        {
+                            Ok(v) => {
+                                let saved = v.get("on").and_then(|b| b.as_bool()).unwrap_or(on);
+                                emit(BackendEvent::SignoffLoaded(saved));
+                            }
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadProfiles => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        match c.get_json::<ProfilesState>("/api/profile").await {
+                            Ok(p) => emit(BackendEvent::ProfilesLoaded(p)),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::SetProfile { profile } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        match c
+                            .post_json::<ProfilesState>("/api/profile", json!({ "profile": profile }))
+                            .await
+                        {
+                            Ok(p) => {
+                                emit(BackendEvent::ProfilesLoaded(p));
+                                spawn_initial_loads(c, emit);
+                            }
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadSlackJudge => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        match c.get_json_status::<ModelChoice>("/api/slack-judge").await {
+                            Ok(choice) => emit(BackendEvent::SlackJudgeLoaded(Some(choice))),
+                            Err((404, _)) => emit(BackendEvent::SlackJudgeLoaded(None)),
+                            Err((_, e)) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::SetSlackJudge { pick } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let body = serde_json::to_value(&pick).unwrap_or_else(|_| json!({}));
+                        match c.post_json::<ModelChoice>("/api/slack-judge", body).await {
+                            Ok(choice) => emit(BackendEvent::SlackJudgeLoaded(Some(choice))),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadVoice => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        match c.get_json_status::<VoiceSettings>("/api/voice").await {
+                            Ok(v) => emit(BackendEvent::VoiceLoaded(Some(v))),
+                            Err((404, _)) => emit(BackendEvent::VoiceLoaded(None)),
+                            Err((_, _)) => emit(BackendEvent::VoiceLoaded(None)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::SetVoiceActive { id } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        match c
+                            .post_json::<VoiceSettings>("/api/voice/active", json!({ "id": id }))
+                            .await
+                        {
+                            Ok(v) => emit(BackendEvent::VoiceLoaded(Some(v))),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::SetVoiceSpeed { speed } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        match c
+                            .post_json::<VoiceSettings>(
+                                "/api/voice/speed",
+                                json!({ "speed": speed }),
+                            )
+                            .await
+                        {
+                            Ok(v) => emit(BackendEvent::VoiceLoaded(Some(v))),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            // ── Settings: Errors / Timings / Usage / Logs ───────────────────
+            BackendCmd::LoadErrors { before, shell } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    let append = before.is_some();
+                    tokio::spawn(async move {
+                        let path = {
+                            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                            if let Some(b) = before {
+                                ser.append_pair("before", &b.to_string());
+                            }
+                            if !shell {
+                                ser.append_pair("shell", "0");
+                            }
+                            let q = ser.finish();
+                            if q.is_empty() {
+                                "/api/errors".to_owned()
+                            } else {
+                                format!("/api/errors?{q}")
+                            }
+                        };
+                        match c.get_json::<ErrorPage>(&path).await {
+                            Ok(page) => emit(BackendEvent::ErrorsLoaded { page, append }),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadTimings { session, before } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    let append = before.is_some();
+                    tokio::spawn(async move {
+                        let path = {
+                            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                            if let Some(ref s) = session {
+                                ser.append_pair("session", s);
+                            }
+                            if let Some(b) = before {
+                                ser.append_pair("before", &b.to_string());
+                            }
+                            let q = ser.finish();
+                            if q.is_empty() {
+                                "/api/timings".to_owned()
+                            } else {
+                                format!("/api/timings?{q}")
+                            }
+                        };
+                        match c.get_json::<TimingsPage>(&path).await {
+                            Ok(page) => emit(BackendEvent::TimingsLoaded { page, append }),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadTurnTimeline { turn_id } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/timings/{turn_id}");
+                        match c.get_json::<TurnTimeline>(&path).await {
+                            Ok(tl) => emit(BackendEvent::TurnTimelineLoaded(tl)),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadUsage => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        match c.get_json_status::<UsageData>("/api/usage").await {
+                            Ok(u) => emit(BackendEvent::UsageLoaded(Some(u))),
+                            Err((404, _)) => emit(BackendEvent::UsageLoaded(None)),
+                            Err((_, e)) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::RedeemUsageReset {
+                provider,
+                account,
+                grant,
+            } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let mut body = json!({
+                            "provider": provider,
+                            "account": account,
+                            "force": true,
+                        });
+                        if !grant.is_empty() {
+                            body["grant"] = json!(grant);
+                        }
+                        match c.post_json::<UsageData>("/api/usage/reset", body).await {
+                            Ok(u) => {
+                                emit(BackendEvent::UsageLoaded(Some(u)));
+                                emit(BackendEvent::SettingsNotice("Usage reset applied".to_owned()));
+                            }
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadGatewayLog {
+                platform,
+                kind,
+                text,
+                to_nako,
+                before,
+            } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    let append = before.is_some();
+                    tokio::spawn(async move {
+                        let path = {
+                            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                            if let Some(ref p) = platform
+                                && !p.is_empty()
+                            {
+                                ser.append_pair("platform", p);
+                            }
+                            if let Some(ref k) = kind
+                                && !k.is_empty()
+                            {
+                                ser.append_pair("kind", k);
+                            }
+                            if let Some(ref t) = text
+                                && !t.trim().is_empty()
+                            {
+                                ser.append_pair("text", t.trim());
+                            }
+                            if to_nako {
+                                ser.append_pair("to", "nako");
+                            }
+                            if let Some(b) = before {
+                                ser.append_pair("before", &b.to_string());
+                            }
+                            let q = ser.finish();
+                            if q.is_empty() {
+                                "/api/gateway/log".to_owned()
+                            } else {
+                                format!("/api/gateway/log?{q}")
+                            }
+                        };
+                        match c.get_json::<GatewayLogPage>(&path).await {
+                            Ok(page) => emit(BackendEvent::GatewayLogLoaded { page, append }),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            // ── Settings: Providers, Secrets, MCP, Desktops, Environments ───
+            BackendCmd::LoadProviders => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        match c.get_json_status::<Vec<ProviderInfo>>("/api/providers").await {
+                            Ok(list) => emit(BackendEvent::ProvidersLoaded(Some(list))),
+                            Err((404, _)) => emit(BackendEvent::ProvidersLoaded(None)),
+                            Err((_, e)) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::SetProviderKey { slug, value } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/providers/{}/key", encode_seg(&slug));
+                        match c
+                            .post_json::<Value>(&path, json!({ "value": value }))
+                            .await
+                        {
+                            Ok(_) => {
+                                emit(BackendEvent::SettingsNotice("API key saved".to_owned()));
+                                if let Ok(list) =
+                                    c.get_json::<Vec<ProviderInfo>>("/api/providers").await
+                                {
+                                    emit(BackendEvent::ProvidersLoaded(Some(list)));
+                                }
+                            }
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::RemoveProviderKey { slug } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/providers/{}/remove", encode_seg(&slug));
+                        match c.post_json::<Value>(&path, json!({})).await {
+                            Ok(_) => {
+                                if let Ok(list) =
+                                    c.get_json::<Vec<ProviderInfo>>("/api/providers").await
+                                {
+                                    emit(BackendEvent::ProvidersLoaded(Some(list)));
+                                }
+                            }
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::RemoveProviderAccount { slug, account } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!(
+                            "/api/providers/{}/accounts/{}/remove",
+                            encode_seg(&slug),
+                            encode_seg(&account)
+                        );
+                        match c.post_json::<Value>(&path, json!({})).await {
+                            Ok(_) => {
+                                if let Ok(list) =
+                                    c.get_json::<Vec<ProviderInfo>>("/api/providers").await
+                                {
+                                    emit(BackendEvent::ProvidersLoaded(Some(list)));
+                                }
+                            }
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadSecrets => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        match c.get_json_status::<Vec<SecretInfo>>("/api/secrets").await {
+                            Ok(list) => emit(BackendEvent::SecretsLoaded(Some(list))),
+                            Err((404, _)) => emit(BackendEvent::SecretsLoaded(None)),
+                            Err((_, e)) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::RevealSecret { name, copy } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/secrets/{}", encode_seg(&name));
+                        match c.get_json::<Value>(&path).await {
+                            Ok(v) => {
+                                let value = v
+                                    .get("value")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("")
+                                    .to_owned();
+                                emit(BackendEvent::SecretRevealed { name, value, copy });
+                            }
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::SaveSecret { name, value, note } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/secrets/{}", encode_seg(&name));
+                        let body = if note.is_empty() {
+                            json!({ "value": value })
+                        } else {
+                            json!({ "value": value, "note": note })
+                        };
+                        match c.post_json::<Value>(&path, body).await {
+                            Ok(_) => {
+                                emit(BackendEvent::SettingsNotice(format!("{name} saved")));
+                                if let Ok(list) =
+                                    c.get_json::<Vec<SecretInfo>>("/api/secrets").await
+                                {
+                                    emit(BackendEvent::SecretsLoaded(Some(list)));
+                                }
+                            }
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::RemoveSecret { name } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/secrets/{}/remove", encode_seg(&name));
+                        match c.post_json::<Value>(&path, json!({})).await {
+                            Ok(_) => {
+                                if let Ok(list) =
+                                    c.get_json::<Vec<SecretInfo>>("/api/secrets").await
+                                {
+                                    emit(BackendEvent::SecretsLoaded(Some(list)));
+                                }
+                            }
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadMcp => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        match c.get_json_status::<McpList>("/api/mcp").await {
+                            Ok(list) => emit(BackendEvent::McpLoaded(Some(list))),
+                            Err((404, _)) => emit(BackendEvent::McpLoaded(None)),
+                            Err((_, e)) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadMcpCatalog => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        match c.get_json::<Vec<McpCatalogEntry>>("/api/mcp/catalog").await {
+                            Ok(entries) => emit(BackendEvent::McpCatalogLoaded(entries)),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::SetMcpEnabled { name, enabled } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/mcp/servers/{}/enabled", encode_seg(&name));
+                        if let Err(e) = c
+                            .post_json::<Value>(&path, json!({ "enabled": enabled }))
+                            .await
+                        {
+                            emit(BackendEvent::Error(e));
+                        } else if let Ok(list) = c.get_json::<McpList>("/api/mcp").await {
+                            emit(BackendEvent::McpLoaded(Some(list)));
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::TestMcp { name } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/mcp/servers/{}/test", encode_seg(&name));
+                        match c.post_json::<McpTestResult>(&path, json!({})).await {
+                            Ok(result) => emit(BackendEvent::McpTested { name, result }),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::SetMcpTools { name, tools, on } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/mcp/servers/{}/tools", encode_seg(&name));
+                        if let Err(e) = c
+                            .post_json::<Value>(&path, json!({ "tools": tools, "on": on }))
+                            .await
+                        {
+                            emit(BackendEvent::Error(e));
+                        } else {
+                            emit(BackendEvent::SettingsNotice(format!(
+                                "Updated tools for {name}"
+                            )));
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::RemoveMcp { name } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/mcp/servers/{}/remove", encode_seg(&name));
+                        if let Err(e) = c.post_json::<Value>(&path, json!({})).await {
+                            emit(BackendEvent::Error(e));
+                        } else if let Ok(list) = c.get_json::<McpList>("/api/mcp").await {
+                            emit(BackendEvent::McpLoaded(Some(list)));
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::InstallMcpCatalog { name, env } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/mcp/catalog/{}/install", encode_seg(&name));
+                        match c.post_json::<Value>(&path, json!({ "env": env })).await {
+                            Ok(_) => {
+                                emit(BackendEvent::SettingsNotice(format!("Installed {name}")));
+                                if let Ok(list) = c.get_json::<McpList>("/api/mcp").await {
+                                    emit(BackendEvent::McpLoaded(Some(list)));
+                                }
+                                if let Ok(cat) =
+                                    c.get_json::<Vec<McpCatalogEntry>>("/api/mcp/catalog").await
+                                {
+                                    emit(BackendEvent::McpCatalogLoaded(cat));
+                                }
+                            }
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::AddCustomMcp {
+                name,
+                url,
+                command,
+                args,
+                token,
+            } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let mut body = json!({ "name": name });
+                        if let Some(u) = url
+                            && !u.trim().is_empty()
+                        {
+                            body["url"] = json!(u.trim());
+                        }
+                        if let Some(cmd) = command
+                            && !cmd.trim().is_empty()
+                        {
+                            body["command"] = json!(cmd.trim());
+                            if !args.is_empty() {
+                                body["args"] = json!(args);
+                            }
+                        }
+                        if let Some(t) = token
+                            && !t.trim().is_empty()
+                        {
+                            body["token"] = json!(t.trim());
+                        }
+                        match c.post_json::<Value>("/api/mcp/servers", body).await {
+                            Ok(_) => {
+                                emit(BackendEvent::SettingsNotice(format!("Added {name}")));
+                                if let Ok(list) = c.get_json::<McpList>("/api/mcp").await {
+                                    emit(BackendEvent::McpLoaded(Some(list)));
+                                }
+                            }
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadDesktops => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        match c.get_json::<Vec<DesktopInfo>>("/api/desktops").await {
+                            Ok(rows) => emit(BackendEvent::DesktopsLoaded(rows)),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::DesktopAction { name, action } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/desktops/{}/{}", encode_seg(&name), action);
+                        if let Err(e) = c.post_json::<Value>(&path, json!({})).await {
+                            emit(BackendEvent::Error(e));
+                        } else if let Ok(rows) =
+                            c.get_json::<Vec<DesktopInfo>>("/api/desktops").await
+                        {
+                            emit(BackendEvent::DesktopsLoaded(rows));
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadEnvironments => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        match c
+                            .get_json_status::<EnvironmentsData>("/api/environments")
+                            .await
+                        {
+                            Ok(data) => emit(BackendEvent::EnvironmentsLoaded(Some(data))),
+                            Err((404, _)) => emit(BackendEvent::EnvironmentsLoaded(None)),
+                            Err((_, e)) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::StopEnvironment { name } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/api/environments/{}/stop", encode_seg(&name));
+                        if let Err(e) = c.post_json::<Value>(&path, json!({})).await {
+                            emit(BackendEvent::Error(e));
+                        } else if let Ok(data) =
+                            c.get_json::<EnvironmentsData>("/api/environments").await
+                        {
+                            emit(BackendEvent::EnvironmentsLoaded(Some(data)));
+                        }
+                    });
+                }
+            }
+
+            // ── Docs ────────────────────────────────────────────────────────
+            BackendCmd::LoadDocsList => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        match c.get_json::<DocsListResponse>("/api/docs").await {
+                            Ok(list) => emit(BackendEvent::DocsListLoaded(list)),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::SearchDocs { query } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = {
+                            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                            ser.append_pair("q", &query);
+                            ser.append_pair("limit", "30");
+                            format!("/api/docs/search?{}", ser.finish())
+                        };
+                        match c.get_json::<DocsSearchResponse>(&path).await {
+                            Ok(res) => emit(BackendEvent::DocsSearchLoaded(res)),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadDocItem { id, tab } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    tokio::spawn(async move {
+                        let path = {
+                            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                            ser.append_pair("id", &id);
+                            if let Some(ref t) = tab
+                                && !t.is_empty()
+                            {
+                                ser.append_pair("tab", t);
+                            }
+                            format!("/api/docs/item?{}", ser.finish())
+                        };
+                        match c.get_json::<DocContentResponse>(&path).await {
+                            Ok(doc) => emit(BackendEvent::DocContentLoaded(doc)),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn spawn_initial_loads(
+    c: std::sync::Arc<SessionCreds>,
+    emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
+) {
+    let c1 = c.clone();
+    let e1 = emit.clone();
+    tokio::spawn(async move {
+        match c1.get_json::<Vec<SessionRow>>("/api/sessions").await {
+            Ok(rows) => e1(BackendEvent::SessionsLoaded(rows)),
+            Err(e) if e == "401" => e1(BackendEvent::SignedOut),
+            Err(e) => e1(BackendEvent::Error(e)),
+        }
+    });
+
+    let c2 = c.clone();
+    let e2 = emit.clone();
+    tokio::spawn(async move {
+        if let Ok(cmds) = c2.get_json::<Vec<CommandItem>>("/api/commands").await {
+            e2(BackendEvent::CommandsLoaded(cmds));
+        }
+    });
+
+    let c3 = c.clone();
+    let e3 = emit.clone();
+    tokio::spawn(async move {
+        if let Ok(choice) = c3.get_json::<ModelChoice>("/api/model").await {
+            e3(BackendEvent::DefaultModelLoaded(choice));
+        }
+    });
+
+    let c4 = c.clone();
+    let e4 = emit.clone();
+    tokio::spawn(async move {
+        if let Ok(picks) = c4.get_json::<ModelPicks>("/api/model-picks").await {
+            e4(BackendEvent::ModelPicksLoaded(picks));
+        }
+    });
+
+    tokio::spawn(async move {
+        if let Ok(groups) = c.get_json::<Vec<ChatGroup>>("/api/groups").await {
+            emit(BackendEvent::GroupsLoaded(groups));
+        }
+    });
+}
+
+async fn run_ws_loop(
+    creds: std::sync::Arc<SessionCreds>,
+    mut out_rx: mpsc::UnboundedReceiver<String>,
+    emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
+) {
+    let mut backoff_ms: u64 = 1000;
+    let mut last_watch: Option<String> = None;
+
+    loop {
+        while let Ok(msg) = out_rx.try_recv() {
+            last_watch = Some(msg);
+        }
+
+        let ws_url = if let Some(rest) = creds.origin.strip_prefix("https://") {
+            format!("wss://{rest}/ws")
+        } else if let Some(rest) = creds.origin.strip_prefix("http://") {
+            format!("ws://{rest}/ws")
+        } else {
+            format!("wss://{}/ws", creds.origin)
+        };
+
+        let mut req = match ws_url.into_client_request() {
+            Ok(r) => r,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                continue;
+            }
+        };
+        if let Ok(val) = HeaderValue::from_str(&creds.origin) {
+            req.headers_mut().insert("Origin", val);
+        }
+        req.headers_mut()
+            .insert("User-Agent", HeaderValue::from_static(UA));
+        if let Some(ref c) = creds.cookie
+            && let Ok(val) = HeaderValue::from_str(c)
+        {
+            req.headers_mut().insert("Cookie", val);
+        }
+
+        match tokio_tungstenite::connect_async(req).await {
+            Ok((ws_stream, _)) => {
+                backoff_ms = 1000;
+                emit(BackendEvent::WsLinked(true));
+                let (mut sink, mut stream) = ws_stream.split();
+                if let Some(ref msg) = last_watch {
+                    let _ = sink.send(WsMessage::Text(msg.clone().into())).await;
+                }
+
+                let mut revoked = false;
+                loop {
+                    tokio::select! {
+                        Some(msg) = out_rx.recv() => {
+                            last_watch = Some(msg.clone());
+                            if sink.send(WsMessage::Text(msg.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        frame = stream.next() => {
+                            match frame {
+                                Some(Ok(WsMessage::Text(text))) => {
+                                    handle_ws_frame(&text, &emit);
+                                }
+                                Some(Ok(WsMessage::Close(close))) => {
+                                    if close.as_ref().is_some_and(|c| u16::from(c.code) == 1008) {
+                                        revoked = true;
+                                    }
+                                    break;
+                                }
+                                Some(Ok(WsMessage::Ping(p))) => {
+                                    let _ = sink.send(WsMessage::Pong(p)).await;
+                                }
+                                Some(Ok(_)) => {}
+                                Some(Err(_)) | None => break,
+                            }
+                        }
+                    }
+                }
+                emit(BackendEvent::WsLinked(false));
+                if revoked {
+                    emit(BackendEvent::SignedOut);
+                    return;
+                }
+            }
+            Err(_) => {
+                emit(BackendEvent::WsLinked(false));
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        backoff_ms = (backoff_ms * 2).min(15_000);
+    }
+}
+
+fn handle_ws_frame(raw: &str, emit: &std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>) {
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return;
+    };
+    let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+    match kind {
+        "hub.connected" => {
+            let build = v
+                .get("hermes")
+                .and_then(|h| serde_json::from_value::<AgentBuild>(h.clone()).ok());
+            emit(BackendEvent::HubConnected(build));
+        }
+        "hub.disconnected" => emit(BackendEvent::HubDisconnected),
+        "agent.build" => {
+            if let Some(build) = v
+                .get("hermes")
+                .and_then(|h| serde_json::from_value::<AgentBuild>(h.clone()).ok())
+            {
+                emit(BackendEvent::AgentBuild(build));
+            }
+        }
+        "sessions.changed" => {
+            emit(BackendEvent::StatusChanged {
+                session: String::new(),
+                status: None,
+                unread: false,
+            });
+        }
+        "profile.changed" => emit(BackendEvent::RemoteInvalidated("profile")),
+        "secrets.changed" => emit(BackendEvent::RemoteInvalidated("secrets")),
+        "providers.changed" => emit(BackendEvent::RemoteInvalidated("providers")),
+        "mcp.changed" => emit(BackendEvent::RemoteInvalidated("mcp")),
+        "prs.changed" => emit(BackendEvent::RemoteInvalidated("prs")),
+        "status" => {
+            let session = v
+                .get("session")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let status = v.get("status").and_then(|s| s.as_str()).map(str::to_owned);
+            let unread = v.get("unread").and_then(|b| b.as_bool()).unwrap_or(false);
+            if !session.is_empty() {
+                emit(BackendEvent::StatusChanged {
+                    session,
+                    status,
+                    unread,
+                });
+            }
+        }
+        "request" => {
+            let session = v
+                .get("session")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if let Some(req) = v
+                .get("request")
+                .and_then(|r| serde_json::from_value::<PortalRequest>(r.clone()).ok())
+            {
+                emit(BackendEvent::RequestAdded {
+                    session,
+                    request: req,
+                });
+            }
+        }
+        "request.closed" => {
+            let session = v
+                .get("session")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let id = v
+                .get("id")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_owned();
+            emit(BackendEvent::RequestClosed { session, id });
+        }
+        "alert" => {
+            let session = v.get("session").and_then(|s| s.as_str()).map(str::to_owned);
+            let title = v
+                .get("title")
+                .and_then(|s| s.as_str())
+                .unwrap_or("Nako")
+                .to_owned();
+            let body = v
+                .get("body")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_owned();
+            emit(BackendEvent::Alert {
+                session,
+                title,
+                body,
+            });
+        }
+        "session.moved" => {
+            let from = v
+                .get("from")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let to = v
+                .get("to")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if !from.is_empty() && !to.is_empty() {
+                emit(BackendEvent::SessionMoved { from, to });
+            }
+        }
+        "event" => {
+            let session = v
+                .get("session")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let ev_type = v.get("type").and_then(|s| s.as_str()).unwrap_or("");
+            let p = v.get("payload").cloned().unwrap_or(Value::Null);
+            match ev_type {
+                "message.start" => emit(BackendEvent::TurnStarted { session }),
+                "gateway.message" => {
+                    let message = LiveMessage {
+                        id: p
+                            .get("id")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_owned(),
+                        text: p
+                            .get("text")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_owned(),
+                        after: None,
+                    };
+                    emit(BackendEvent::LiveMessageUpdate { session, message });
+                }
+                "tool" => {
+                    let state = match p.get("state").and_then(|s| s.as_str()).unwrap_or("done") {
+                        "running" => "running",
+                        "failed" => "failed",
+                        _ => "done",
+                    };
+                    let tool = LiveTool {
+                        id: p
+                            .get("id")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_owned(),
+                        name: p
+                            .get("name")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("tool")
+                            .to_owned(),
+                        context: p
+                            .get("context")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_owned(),
+                        state: state.to_owned(),
+                    };
+                    emit(BackendEvent::LiveToolUpdate { session, tool });
+                }
+                "message.queued" => {
+                    if let Ok(item) = serde_json::from_value::<QueuedMessage>(p)
+                        && !item.id.is_empty()
+                    {
+                        emit(BackendEvent::MessageQueued { session, item });
+                    }
+                }
+                "message.steered" => {
+                    let id = p
+                        .get("id")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    emit(BackendEvent::MessageSteered { session, id });
+                }
+                "turn.synced" => {
+                    let live = p
+                        .get("live")
+                        .and_then(|l| serde_json::from_value::<Live>(l.clone()).ok());
+                    let queued = p
+                        .get("queued")
+                        .and_then(|q| serde_json::from_value::<Vec<QueuedMessage>>(q.clone()).ok())
+                        .unwrap_or_default();
+                    emit(BackendEvent::TurnSynced {
+                        session,
+                        live,
+                        queued,
+                    });
+                }
+                "message.complete" => emit(BackendEvent::TurnCompleted { session }),
+                "session.title" => {
+                    if let Some(title) = p.get("title").and_then(|s| s.as_str()) {
+                        emit(BackendEvent::SessionTitleChanged {
+                            session,
+                            title: title.to_owned(),
+                        });
+                    }
+                }
+                "error" => {
+                    let msg = p
+                        .get("message")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("Something went wrong")
+                        .to_owned();
+                    emit(BackendEvent::Error(msg));
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn encode_seg(raw: &str) -> String {
+    url::form_urlencoded::byte_serialize(raw.as_bytes()).collect()
+}
+
+pub fn file_api_url(session: &str, path: &str, row_id: Option<i64>) -> String {
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    ser.append_pair("session", session);
+    ser.append_pair("path", path);
+    if let Some(row) = row_id {
+        ser.append_pair("row", &row.to_string());
+    }
+    format!("/api/file?{}", ser.finish())
+}

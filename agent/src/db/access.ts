@@ -1,6 +1,6 @@
 /**
  * Who may talk to Nako on Slack and Discord, per profile, kept in the kv table so a change applies
- * to the next message without a restart. Each list starts as the old .env or config.yaml value.
+ * to the next message without a restart. Each list starts from the .env or profile config value.
  */
 import type { SessionStore } from "./sessions.ts";
 

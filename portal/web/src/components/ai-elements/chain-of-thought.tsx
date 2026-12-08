@@ -1,11 +1,7 @@
 "use client";
 
 import { useControllableState } from "@/lib/use-controllable";
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@/components/ui/collapsible";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "nakomponents";
 import { cn } from "@/lib/utils";
 import {
   BrainIcon,
@@ -79,10 +75,17 @@ export const ChainOfThought = memo(
 
 export type ChainOfThoughtHeaderProps = ComponentProps<
   typeof CollapsibleTrigger
->;
+> & {
+  icon?: LucideIcon;
+};
 
 export const ChainOfThoughtHeader = memo(
-  ({ className, children, ...props }: ChainOfThoughtHeaderProps) => {
+  ({
+    className,
+    children,
+    icon: Icon = BrainIcon,
+    ...props
+  }: ChainOfThoughtHeaderProps) => {
     const { isOpen } = useChainOfThought();
 
     return (
@@ -93,7 +96,7 @@ export const ChainOfThoughtHeader = memo(
           )}
           {...props}
         >
-          <BrainIcon className="size-4" />
+          <Icon className="size-4" />
           <span className="flex-1 text-left">
             {children ?? "Chain of Thought"}
           </span>
@@ -142,7 +145,7 @@ export const ChainOfThoughtStep = memo(
         {...props}
       >
         <div className="relative mt-0.5">
-          <Icon className="size-4" />
+          <Icon className={cn("size-4", status === "active" && "animate-spin")} />
           <div className="-mx-px absolute top-7 bottom-0 left-1/2 w-px bg-border" />
         </div>
         <div className="flex-1 space-y-2 overflow-hidden">

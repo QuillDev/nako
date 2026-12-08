@@ -105,6 +105,28 @@ test("replays a migrated tool call alongside a Bun call with inputs and result I
   expect(wire[2]?.content.slice(0, 2).map(block => block.tool_use_id)).toEqual(["old", "new"]);
 });
 
+test("a message saved between a tool call and its result, or a call with no result, still sends a valid history", async () => {
+  const { store, sessionId } = await freshStore();
+  await store.appendMessage({ sessionId, role: "user", content: "Check it" });
+  await store.appendMessage({ sessionId, role: "assistant", content: "", toolCalls: JSON.stringify([{ id: "late", name: "terminal", arguments: {} }]) });
+  // Another Nako saved a background-job notice before this call's result landed.
+  await store.appendMessage({ sessionId, role: "user", content: "[Background process proc_1 exited with code 0 after 9s. This is not a message from the user.]", sender: { type: "process", id: "proc_1" } });
+  await store.appendMessage({ sessionId, role: "tool", toolCallId: "late", toolName: "terminal", content: "late result" });
+  await store.appendMessage({ sessionId, role: "assistant", content: "", toolCalls: JSON.stringify([{ id: "lost", name: "terminal", arguments: {} }]) });
+  const model = new ScriptedModel([[text("Done"), done()]]);
+  await runAgentTurn({ store, sessionId, routes: [route(model)], systemPrompt: "sys", userMessage: "continue?", toolContext });
+  const wire = toAnthropicMessages(model.requests[0]!.messages, false).messages;
+  const summary = wire.map(m => `${m.role}: ${m.content.map(b => b.type === "text" ? b.text : `${b.type} ${b.id ?? b.tool_use_id}`).join(" | ")}`);
+  expect(summary).toEqual([
+    "user: Check it",
+    "assistant: tool_use late",
+    "user: tool_result late | [Background process proc_1 exited with code 0 after 9s. This is not a message from the user.]",
+    "assistant: tool_use lost",
+    "user: tool_result lost | continue?",
+  ]);
+  expect(wire[4]!.content[0]).toMatchObject({ content: "[No result was saved for this call.]" });
+});
+
 describe("runAgentTurn: tools, steering, cancellation", () => {
   test("runs several tool rounds, executes one round's calls in parallel, and records messages and usage", async () => {
     const { store, sessionId } = await freshStore();

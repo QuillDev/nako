@@ -170,7 +170,7 @@ describe("PortalLink", () => {
     expect(turn[3]!.args[1]).toBe(turn[4]!.args[1]);
     expect(turn[5]!.args).toEqual(["chat-1", "success"]);
 
-    const thread = (await portal.result("thread", session)) as { title: string; messages: Array<{ role: string; text: string }> };
+    const thread = (await portal.result("thread_page", session, null, null)) as { title: string; messages: Array<{ role: string; text: string }> };
     expect(thread.title).toBe("First thread");
     expect(thread.messages.map((m) => m.role)).toEqual(["user", "assistant"]);
     expect(thread.messages[0]!.text).toStartWith("hi there\n[attached: ");
@@ -182,7 +182,7 @@ describe("PortalLink", () => {
     const session = await portal.result("new_thread", "parent-chat", "Parent") as string;
     expect(await link.post(session, "worker update")).toBe("parent-chat");
     expect(await link.post("parent-chat", "scheduled update")).toBe("parent-chat");
-    const thread = await portal.result("thread", session) as { messages: { text: string }[] };
+    const thread = await portal.result("thread_page", session, null, null) as { messages: { text: string }[] };
     expect(thread.messages.map((m) => m.text)).toEqual(["worker update", "scheduled update"]);
     expect(await portal.result("session_of", session)).toBeNull();
   });
@@ -227,10 +227,10 @@ describe("PortalLink", () => {
     expect(await portal.result("secrets")).toEqual([]);
   });
 
-  test("links and refreshes profile accounts through the portal and keeps cancelled logins isolated", async () => {
+  test("links and refreshes shared accounts across profiles through the portal and keeps cancelled logins isolated", async () => {
     const facade = echoFacade();
     const { portal, runtime } = await setup(facade);
-    const home = runtime.profileHome("default");
+    const home = runtime.rootHome;
     const claude = join(home, "mock-claude");
     writeFileSync(claude, `#!/bin/sh
 echo 'https://claude.ai/oauth/authorize?state=test'
@@ -255,19 +255,22 @@ echo '{"tokens":{"access_token":"test-openai","refresh_token":"refresh"}}' > "$C
       await portal.result("start_account_signin", provider, null) as { attempt: string; mode: string };
     const provider = "claude-subscription";
     const cancelled = await start(provider);
-    await portal.result("use_profile", "personal");
-    expect(await portal.call("finish_account_signin", provider, cancelled.attempt, "approved")).toMatchObject({ type: "value" });
-    await portal.result("use_profile", "default");
     await portal.result("cancel_account_signin", provider, cancelled.attempt);
+    expect(await portal.call("finish_account_signin", provider, cancelled.attempt, "approved")).toMatchObject({ type: "value" });
     expect(auth.peek(provider)).toBeNull();
+
+    // Signing in from a non-default profile writes to the shared store and stays valid across profile switches.
+    await portal.result("use_profile", "personal");
     for (const outcome of ["added", "refreshed"]) {
       const prompt = await start(provider);
       expect(prompt.mode).toBe("paste");
+      await portal.result("use_profile", outcome === "added" ? "default" : "personal");
       expect(await portal.result("finish_account_signin", provider, prompt.attempt, "approved")).toMatchObject({ outcome, email: "claude@example.test" });
     }
     expect(accountSettings(home, provider).accounts).toHaveLength(1);
     expect(auth.peek(provider)).toMatchObject({ accessToken: "test-claude" });
 
+    await portal.result("use_profile", "personal");
     const prompt = await start("openai-codex");
     expect(prompt).toMatchObject({ mode: "code", user_code: "TEST-ABCDE" });
     let state;
@@ -348,8 +351,10 @@ describe("PortalLink mid-turn delivery", () => {
     expect(typeof steered.args[2]).toBe("number");
     await portal.waitFor((c) => c.call === "turn_finished");
 
-    const thread = (await portal.result("thread", session)) as { messages: Array<{ role: string; text: string; display_kind?: string }> };
-    expect(thread.messages.filter((m) => m.role === "user").map((m) => [m.text, m.display_kind ?? null])).toEqual([
+    const thread = (await portal.result("thread_page", session, null, null)) as { messages: Array<{ role: string; text: string }> };
+    expect(thread.messages.filter((m) => m.role === "user").map((m) => m.text)).toEqual(["work on pr", "also check logs"]);
+    const stored = await runtime.store.getMessages(session);
+    expect(stored.filter((m) => m.role === "user").map((m) => [m.content, m.display_kind ?? null])).toEqual([
       ["work on pr", null],
       ["also check logs", "steer"],
     ]);

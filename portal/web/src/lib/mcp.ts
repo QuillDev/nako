@@ -1,7 +1,7 @@
 // MCP servers: the list `hermes mcp` keeps for the shown profile. The gateway reads and writes
 // it with Hermes's own helpers; header and env values never come back, only their names.
-import { useSyncExternalStore } from "react"
 import { api, ApiError } from "@/lib/api"
+import { createCachedResource } from "@/lib/external-store"
 
 export type McpServer = {
   name: string
@@ -44,33 +44,16 @@ export type McpCustom = { name: string; url?: string; command?: string; args?: s
 
 const serverPath = (name: string) => `/api/mcp/servers/${encodeURIComponent(name)}`
 
-let list: McpList | false | null = null
-let loading: Promise<void> | null = null
-const listeners = new Set<() => void>()
+// A Hermes that can't run MCP servers (or a gateway that went away): no page.
+const resource = createCachedResource(
+  () => api<McpList>("/api/mcp"),
+  (error, prev) => (error instanceof ApiError && error.status === 404 ? false : prev || false),
+)
 
-export function reloadMcp() {
-  loading = api<McpList>("/api/mcp").then(
-    rows => {
-      list = rows
-      for (const l of listeners) l()
-    },
-    e => {
-      // A Hermes that can't run MCP servers (or a gateway that went away): no page.
-      list = e instanceof ApiError && e.status === 404 ? false : list || false
-      for (const l of listeners) l()
-    },
-  )
-  return loading
-}
-
-function subscribe(listener: () => void) {
-  listeners.add(listener)
-  if (!loading) void reloadMcp()
-  return () => listeners.delete(listener)
-}
+export const reloadMcp = resource.reload
 
 /** null until the first read; false when this install has no MCP; the list after. */
-export const useMcp = () => useSyncExternalStore(subscribe, () => list)
+export const useMcp = resource.use
 
 export const mcpCatalog = () => api<McpCatalogEntry[]>("/api/mcp/catalog")
 

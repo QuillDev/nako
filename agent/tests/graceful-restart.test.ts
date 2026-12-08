@@ -63,10 +63,10 @@ function setup() {
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   ensureProfileDirs(root);
   writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
-  writeFileSync(join(root, "config.yaml"), "model:\n  provider: anthropic\n  default: claude-sonnet-5-5\n", "utf8");
   const dbPath = join(root, "state.db");
   const start = async (fetch: unknown) => {
     const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(dbPath), profile: "default" });
+    await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
     runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: fetch as never, agyCommand: null });
     return runtime;
   };

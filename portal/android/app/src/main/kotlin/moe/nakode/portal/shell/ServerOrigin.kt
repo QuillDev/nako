@@ -19,6 +19,9 @@ value class ServerOrigin private constructor(val value: String) {
     /** The live-event socket the notification service listens on. */
     val socketUrl: String get() = value.replaceFirst("http", "ws") + "/ws"
 
+    /** The portal endpoint that stores the phone's latest location. */
+    val locationUrl: String get() = "$value/api/location"
+
     companion object {
         private val SESSION = Regex("[\\w.-]{1,120}")
 

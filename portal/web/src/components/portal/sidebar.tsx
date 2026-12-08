@@ -1,6 +1,6 @@
-import { BellIcon, ChevronLeftIcon, PinIcon, PlusIcon, SearchIcon, SettingsIcon } from "lucide-react";
+import { BellIcon, ChevronLeftIcon, LibraryIcon, PinIcon, PlusIcon, SearchIcon, SettingsIcon } from "lucide-react";
 import { type DragEvent, memo, useMemo, useRef, useState } from "react";
-import { Button } from "@/components/ui/button";
+import { Button } from "nakomponents";
 import { openChatSearch, SEARCH_KEYS } from "@/components/portal/chat-search";
 import type { Portal } from "@/hooks/use-portal";
 import { inBubble } from "@/lib/bubble";
@@ -11,7 +11,7 @@ import { LoadingRows } from "./screen-loading";
 import { LoadWarning } from "./load-warning";
 import { useGroupPicker, useGroupRename } from "./groups";
 import { useRenameDialog } from "./session-actions";
-import { CHAT_DRAG, canDrag, type ChatDrag, sections, useFolded } from "./sidebar-utils";
+import { CHAT_DRAG, canDrag, type ChatDrag, sections } from "./sidebar-utils";
 import { ChannelRow, ChatRow, GroupBlock } from "./sidebar-rows";
 import { AgentVersion, ConnectionDot } from "./sidebar-footer";
 
@@ -27,7 +27,6 @@ export const Sidebar = memo(function Sidebar({ className, currentSession, curren
   const rename = useRenameDialog({ ...portal, current: currentSession ? { session: currentSession, title: currentTitle ?? "" } : null });
   const picker = useGroupPicker(portal);
   const renameGroup = useGroupRename(portal);
-  const [folded, fold] = useFolded();
   const { sessions, pin, archive, prefetch, setGroup, updateGroup, deleteGroup, archiveGroup } = portal;
   const listed = useMemo(
     () =>
@@ -160,6 +159,17 @@ export const Sidebar = memo(function Sidebar({ className, currentSession, curren
           open={open}
           row={inbox}
         />
+        <button
+          className={cn(
+            "flex w-full select-none items-center gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-accent",
+            portal.route.view === "docs" && "bg-accent",
+          )}
+          onClick={() => go("#/docs")}
+          type="button"
+        >
+          <LibraryIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+          <span className="min-w-0 flex-1 truncate">Docs</span>
+        </button>
         {portal.sessionsState === "loading" && <LoadingRows label="Loading chats…" />}
         {portal.sessionsState === "failed" && <p role="alert" className="px-2 py-1 text-muted-foreground text-xs">Could not load chats.</p>}
         {portal.sessionsState === "ready" && listed.length === 0 && (
@@ -176,10 +186,7 @@ export const Sidebar = memo(function Sidebar({ className, currentSession, curren
             {items.map((entry) =>
               entry.kind === "group" ? (
                 <GroupBlock
-                  actions={actions}
                   drag={drag}
-                  fold={fold}
-                  folded={folded.has(entry.group.id)}
                   go={go}
                   group={entry.group}
                   groupActions={groupActions}

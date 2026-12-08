@@ -13,8 +13,7 @@
         "src/components/portal/presence.tsx",
         "src/components/portal/settings.tsx",
         "src/components/portal/sidebar.tsx",
-        "src/components/portal/transcript.tsx",
-        "src/hooks/use-portal.ts"
+        "src/components/portal/transcript.tsx"
       ],
       "rules": {
         "eslint/complexity": "off"
@@ -24,8 +23,7 @@
       "files": [
         "src/components/portal/drawer.tsx",
         "src/components/portal/settings.tsx",
-        "src/components/portal/sidebar.tsx",
-        "src/hooks/use-portal.ts"
+        "src/components/portal/sidebar.tsx"
       ],
       "rules": {
         "eslint/max-lines-per-function": "off"
@@ -122,7 +120,6 @@
         "src/components/portal/chat-search.tsx",
         "src/components/portal/code-fullscreen.tsx",
         "src/components/portal/drawer.tsx",
-        "src/components/portal/gateway-restart.tsx",
         "src/components/portal/html-viewer.tsx",
         "src/components/portal/image-viewer.tsx",
         "src/components/portal/mcp.tsx",
@@ -146,7 +143,6 @@
       "files": [
         "src/components/portal/chat.tsx",
         "src/components/portal/composer.tsx",
-        "src/hooks/use-portal.ts",
         "src/lib/passkeys.ts"
       ],
       "rules": {
@@ -351,7 +347,6 @@
     },
     {
       "files": [
-        "src/hooks/use-portal.ts",
         "src/lib/attachments.ts"
       ],
       "rules": {

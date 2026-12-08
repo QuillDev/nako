@@ -1,0 +1,76 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openDatabase } from "../src/db/database.ts";
+import { SessionStore } from "../src/db/sessions.ts";
+import { DesktopManager, reapDesktops } from "../src/desktops/manager.ts";
+import { chatLiveness } from "../src/desktops/reaper.ts";
+import { checkDesktopDeps } from "../src/desktops/setup.ts";
+
+// These run real Xvfb/Chrome desktops as systemd user units under a test-only unit prefix and port range.
+const root = mkdtempSync(join(tmpdir(), "nako-desktops-test-"));
+const prefix = `nako-dt${process.pid}`;
+const manager = new DesktopManager({ root, unit_prefix: prefix, display_base: 700, port_base: 27000, max_slots: 10, idle_minutes: 30 }, root);
+const ready = (await checkDesktopDeps(manager)).filter((c) => !c.name.startsWith("screenshots")).every((c) => c.ok);
+const cdpUp = (port: number) => fetch(`http://127.0.0.1:${port}/json/version`).then((r) => r.ok, () => false);
+
+afterAll(async () => {
+  for (const d of manager.list()) {
+    manager.setPinned(d.name, false);
+    await manager.purge(d.name).catch(() => undefined);
+  }
+  for (const f of ["", "-xvfb", "-session", "-chrome", "-vnc", "-novnc"]) rmSync(join(manager.unitDir, `${prefix}${f}@.${f ? "service" : "target"}`), { force: true });
+  Bun.spawnSync(["systemctl", "--user", "daemon-reload"]);
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe.if(ready)("desktops", () => {
+  test("a chat's desktop comes up on a stale display slot, is stopped when idle and purged when its chat is archived", async () => {
+    // A dead Xvfb left display :701's socket and lock behind (lock names a pid that no longer runs).
+    const dead = Bun.spawnSync(["python3", "-c", "import socket;s=socket.socket(socket.AF_UNIX);s.bind('/tmp/.X11-unix/X701')"]);
+    expect(dead.exitCode).toBe(0);
+    writeFileSync("/tmp/.X701-lock", "999999999\n");
+
+    const db = await openDatabase(":memory:");
+    const store = new SessionStore(db);
+    const chat = await store.createSession({ source: "portal", chatId: "c1", profileName: "default" });
+
+    const desk = await manager.open("work", chat.id);
+    expect(desk.display).toBe(701);
+    expect(desk.state).toBe("running");
+    expect(await cdpUp(desk.cdpPort)).toBe(true);
+    expect((await fetch(`http://127.0.0.1:${desk.viewerPort}/vnc.html`)).ok).toBe(true);
+    expect(manager.read("work")?.owner).toBe(chat.id);
+
+    const chats = chatLiveness(store);
+    // Recently used: nothing happens.
+    expect(await reapDesktops(manager, chats)).toEqual({ stopped: [], purged: [] });
+    // An hour later with no use, past the 30 minute limit: stopped, profile kept.
+    expect(await reapDesktops(manager, chats, Date.now() / 1000 + 3600)).toEqual({ stopped: ["work"], purged: [] });
+    expect((await manager.status(manager.read("work")!)).state).toBe("stopped");
+    expect(await cdpUp(desk.cdpPort)).toBe(false);
+    expect(existsSync(join(root, "work"))).toBe(true);
+
+    // The chat is archived: the desktop is deleted.
+    await store.setArchived(chat.id, true);
+    expect(await reapDesktops(manager, chats)).toEqual({ stopped: [], purged: ["work"] });
+    expect(manager.read("work")).toBeNull();
+    await db.close();
+  }, 90_000);
+
+  test("pinned desktops and desktops nobody owns are never reaped", async () => {
+    const db = await openDatabase(":memory:");
+    const store = new SessionStore(db);
+    const chat = await store.createSession({ source: "portal", chatId: "c2", profileName: "default" });
+    await manager.open("pinned", chat.id);
+    manager.setPinned("pinned", true);
+    await manager.open("loose", null);
+
+    expect(await reapDesktops(manager, chatLiveness(store), Date.now() / 1000 + 86_400)).toEqual({ stopped: [], purged: [] });
+    expect((await manager.status(manager.read("pinned")!)).state).toBe("running");
+    await expect(manager.purge("pinned")).rejects.toThrow("pinned");
+    manager.setPinned("pinned", false);
+    await db.close();
+  }, 90_000);
+});

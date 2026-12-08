@@ -190,13 +190,16 @@ export class SessionStore {
 
   /**
    * Ends a chat's session and opens the one that continues it on the same chat: the same title,
-   * model and settings, linked back through parent_session_id. Returns the new session.
+   * model and settings, linked back through parent_session_id. Returns the new session, or null
+   * when the session had already ended, so one thread is never continued twice.
    */
-  async handOff(fromId: string): Promise<SessionRow> {
+  async handOff(fromId: string): Promise<SessionRow | null> {
     const from = await this.getSession(fromId);
     if (!from) throw new Error(`No session ${fromId}`);
     const next = await this.#appDb.db.transaction().execute(async (trx) => {
-      await trx.updateTable("sessions").set({ ended_at: Date.now() / 1000, end_reason: "handoff" }).where("id", "=", fromId).execute();
+      const ended = await trx.updateTable("sessions").set({ ended_at: Date.now() / 1000, end_reason: "handoff" })
+        .where("id", "=", fromId).where("ended_at", "is", null).executeTakeFirst();
+      if (!ended.numUpdatedRows) return null;
       const store = new SessionStore({ ...this.#appDb, db: trx });
       const created = await store.createSession({
         source: from.source, chatId: from.chat_id, chatType: from.chat_type, userId: from.user_id, displayName: from.display_name,
@@ -210,7 +213,7 @@ export class SessionStore {
       }
       return created;
     });
-    return (await this.getSession(next.id))!;
+    return next && (await this.getSession(next.id))!;
   }
 
   async getSession(id: string): Promise<SessionRow | null> {
@@ -232,6 +235,100 @@ export class SessionStore {
       .orderBy("started_at", "desc")
       .executeTakeFirst();
     return row ? SessionRowSchema.parse(row) : null;
+  }
+
+  /** Follows a handed-off session to the live session continuing its chat. Zero extra queries when already live. */
+  async liveSession(idOrRow: string | SessionRow): Promise<SessionRow | null> {
+    const row = typeof idOrRow === "string" ? await this.getSession(idOrRow) : idOrRow;
+    if (!row || row.ended_at === null) return row;
+    if (row.end_reason !== "handoff" || !row.chat_id) return row;
+    const live = await this.#appDb.db
+      .selectFrom("sessions")
+      .selectAll()
+      .where("source", "=", row.source)
+      .where("chat_id", "=", row.chat_id)
+      .where("ended_at", "is", null)
+      .where(sql<string>`coalesce(profile_name, 'default')`, "=", row.profile_name ?? "default")
+      .orderBy("started_at", "desc")
+      .executeTakeFirst();
+    return live ? SessionRowSchema.parse(live) : row;
+  }
+
+  /** Batch session id -> stable chat_id lookup. */
+  async chatsOf(sessionIds: readonly string[], options?: { source?: string; profileName?: string }): Promise<Map<string, string>> {
+    const unique = [...new Set(sessionIds.filter(Boolean))];
+    const out = new Map<string, string>();
+    for (let i = 0; i < unique.length; i += 500) {
+      let q = this.#appDb.db
+        .selectFrom("sessions")
+        .select(["id", "chat_id"])
+        .where("id", "in", unique.slice(i, i + 500))
+        .where("chat_id", "is not", null);
+      if (options?.source) q = q.where("source", "=", options.source);
+      if (options?.profileName) q = q.where(sql<string>`coalesce(profile_name, 'default')`, "=", options.profileName);
+      for (const row of await q.execute()) {
+        if (row.chat_id) out.set(row.id, row.chat_id);
+      }
+    }
+    return out;
+  }
+
+  /** Batch chat_id (or legacy session_id) -> current live session_id lookup. */
+  async liveSessionsOf(
+    refs: readonly string[],
+    options?: { source?: string; profileName?: string; preferProfile?: string },
+  ): Promise<Map<string, string>> {
+    const unique = [...new Set(refs.filter(Boolean))];
+    const out = new Map<string, string>();
+    if (unique.length === 0) return out;
+    const byChat = async (chatIds: string[], profileName?: string) => {
+      const found = new Map<string, string>();
+      for (let i = 0; i < chatIds.length; i += 500) {
+        let q = this.#appDb.db
+          .selectFrom("sessions")
+          .select(["id", "chat_id"])
+          .where("chat_id", "in", chatIds.slice(i, i + 500))
+          .where("ended_at", "is", null);
+        if (options?.source) q = q.where("source", "=", options.source);
+        if (profileName) q = q.where(sql<string>`coalesce(profile_name, 'default')`, "=", profileName);
+        else if (options?.preferProfile) {
+          q = q.orderBy(sql`case when coalesce(profile_name, 'default') = ${options.preferProfile} then 0 else 1 end`, "asc");
+        }
+        for (const row of await q.orderBy("started_at", "desc").execute()) {
+          if (row.chat_id && !found.has(row.chat_id)) found.set(row.chat_id, row.id);
+        }
+      }
+      return found;
+    };
+    for (const [chat, id] of await byChat(unique, options?.profileName)) out.set(chat, id);
+    const missing = unique.filter((ref) => !out.has(ref));
+    if (missing.length === 0) return out;
+    const byProfile = new Map<string, Array<{ sid: string; chat: string }>>();
+    for (let i = 0; i < missing.length; i += 500) {
+      let q = this.#appDb.db
+        .selectFrom("sessions")
+        .select(["id", "chat_id", "ended_at", "end_reason", "profile_name"])
+        .where("id", "in", missing.slice(i, i + 500));
+      if (options?.source) q = q.where("source", "=", options.source);
+      if (options?.profileName) q = q.where(sql<string>`coalesce(profile_name, 'default')`, "=", options.profileName);
+      for (const row of await q.execute()) {
+        if (row.ended_at === null) out.set(row.id, row.id);
+        else if (row.end_reason === "handoff" && row.chat_id) {
+          const prof = row.profile_name ?? "default";
+          const list = byProfile.get(prof) ?? [];
+          list.push({ sid: row.id, chat: row.chat_id });
+          byProfile.set(prof, list);
+        }
+      }
+    }
+    for (const [prof, entries] of byProfile) {
+      const liveForLegacy = await byChat([...new Set(entries.map((e) => e.chat))], prof);
+      for (const { sid, chat } of entries) {
+        const live = liveForLegacy.get(chat);
+        if (live) out.set(sid, live);
+      }
+    }
+    return out;
   }
 
   async listSessions(options?: {
@@ -654,11 +751,13 @@ export class SessionStore {
     return rows.map((r) => SessionUsageRowSchema.parse(r));
   }
 
-  async searchMessages(query: string, options?: { limit?: number; includeArchived?: boolean }): Promise<SearchHit[]> {
+  async searchMessages(query: string, options?: { limit?: number; includeArchived?: boolean; profileName?: string; source?: string }): Promise<SearchHit[]> {
     const trimmed = query.trim();
     if (!trimmed) return [];
     const limit = Math.min(Math.max(options?.limit ?? 20, 1), 100);
     const includeArchived = options?.includeArchived ?? true;
+    const profileFilter = options?.profileName ? sql`AND COALESCE(s.profile_name, 'default') = ${options.profileName}` : sql``;
+    const sourceFilter = options?.source ? sql`AND s.source = ${options.source}` : sql``;
 
     let rows: z.infer<typeof SearchHitRowSchema>[];
     if (this.#appDb.kind === "sqlite") {
@@ -678,6 +777,8 @@ export class SessionStore {
           WHERE messages_fts MATCH ${ftsQuery}
             AND s.hidden = 0
             AND (${includeArchived ? 1 : 0} = 1 OR s.archived = 0)
+            ${profileFilter}
+            ${sourceFilter}
           ORDER BY m.timestamp DESC
           LIMIT ${limit}
         `,
@@ -693,6 +794,8 @@ export class SessionStore {
           WHERE to_tsvector('english', COALESCE(m.content, '')) @@ websearch_to_tsquery('english', ${trimmed})
             AND s.hidden = 0
             AND (${includeArchived ? 1 : 0} = 1 OR s.archived = 0)
+            ${profileFilter}
+            ${sourceFilter}
           ORDER BY m.timestamp DESC
           LIMIT ${limit}
         `,
@@ -789,5 +892,42 @@ export class SessionStore {
       .values({ key, value })
       .onConflict((oc) => oc.column("key").doUpdateSet({ value }))
       .execute();
+  }
+
+  /** Full-text search over portal chats, collapsing handed-off lineage hits onto each chat's live session. */
+  async searchPortalSessions(
+    query: string,
+    profileName?: string,
+    limit = 20,
+  ): Promise<Array<{ id: string; title: string; snippet: string; archived: boolean; at: number }>> {
+    const trimmed = String(query ?? "").trim();
+    if (Array.from(trimmed).length < 2) return [];
+    const portal = await this.searchMessages(trimmed, { limit: 100, profileName, source: "portal" });
+    const ids = [...new Set(portal.map((h) => h.sessionId))];
+    if (ids.length === 0) return [];
+    const resolved = await this.liveSessionsOf(ids, {
+      source: "portal",
+      ...(profileName ? { profileName } : {}),
+    });
+    if (resolved.size === 0) return [];
+    const liveIds = [...new Set(resolved.values())];
+    const liveRows = await this.#appDb.db
+      .selectFrom("sessions")
+      .select(["id", "title", "archived"])
+      .where("id", "in", liveIds)
+      .execute();
+    const liveById = new Map(liveRows.map((r) => [r.id, r]));
+    const seen = new Set<string>();
+    const out: Array<{ id: string; title: string; snippet: string; archived: boolean; at: number }> = [];
+    for (const hit of portal) {
+      const liveId = resolved.get(hit.sessionId);
+      if (!liveId || seen.has(liveId)) continue;
+      const live = liveById.get(liveId);
+      if (!live) continue;
+      seen.add(liveId);
+      out.push({ id: liveId, title: live.title || hit.title || "untitled", snippet: hit.snippet, archived: live.archived !== 0, at: hit.timestamp });
+      if (out.length >= limit) break;
+    }
+    return out;
   }
 }

@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import YAML from "yaml";
 import { createAgentFacade } from "../src/agent/facade.ts";
 import { ensureProfileDirs } from "../src/config/index.ts";
 import { openDatabase } from "../src/db/database.ts";
@@ -52,15 +51,18 @@ await server.connect(new StdioServerTransport());
 }
 
 describe("MCP stdio servers", () => {
-  test("connects, registers deferred tools, calls them, and enable/disable persists to config.yaml", async () => {
+  test("connects, registers deferred tools, calls them, and enable/disable persists through onSaveEnabled", async () => {
     const home = tempDir();
     const script = writeStdioServer(home);
-    writeFileSync(join(home, "config.yaml"), "# my config\nmcp_servers:\n  local:\n    command: placeholder\n");
+    const saved: Array<[string, boolean]> = [];
     const registry = new ToolRegistry();
     const manager = new McpManager({
       registry,
       profileHome: home,
       env: { GREETER: "nako" },
+      onSaveEnabled: (name, enabled) => {
+        saved.push([name, enabled]);
+      },
       servers: {
         local: { command: process.execPath, args: [script], env: { GREETER: "${GREETER}" }, disabled_tools: ["explode"] },
       },
@@ -104,15 +106,11 @@ describe("MCP stdio servers", () => {
     const off = await manager.disable("local");
     expect(off).toMatchObject({ enabled: false, state: "disabled", tools: 0 });
     expect(registry.has("mcp__local__add")).toBe(false);
-    const saved = readFileSync(join(home, "config.yaml"), "utf8");
-    expect(saved).toContain("# my config");
-    expect((YAML.parse(saved) as { mcp_servers: { local: { enabled: boolean; command: string } } }).mcp_servers.local).toEqual({
-      command: "placeholder",
-      enabled: false,
-    });
+    expect(saved).toEqual([["local", false]]);
 
     const on = await manager.enable("local");
     expect(on.state).toBe("connected");
+    expect(saved).toEqual([["local", false], ["local", true]]);
     expect(await registry.call("mcp__local__add", { a: 40, b: 2 }, ctx(home))).toBe("42");
   }, 30_000);
 
@@ -199,6 +197,44 @@ describe("MCP Streamable HTTP servers with OAuth", () => {
   }, 30_000);
 });
 
+describe("MCP Streamable HTTP servers with a bearer header from .env", () => {
+  test("a token renewed in .env is used on the next tool call, with no restart", async () => {
+    const home = tempDir();
+    let accepted = "token-1";
+    const server = Bun.serve({
+      port: 0,
+      fetch: async (req) => {
+        if (req.headers.get("authorization") !== `Bearer ${accepted}`) return new Response("unauthorized", { status: 401 });
+        const mcp = new McpServer({ name: "erp", version: "0.0.1" });
+        mcp.registerTool("whoami", { description: "Who the token belongs to", inputSchema: {} }, async () => ({
+          content: [{ type: "text", text: `signed in with ${accepted}` }],
+        }));
+        const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+        await mcp.connect(transport);
+        return transport.handleRequest(req);
+      },
+    });
+    cleanups.push(() => server.stop(true));
+
+    writeFileSync(join(home, ".env"), "ERP_TOKEN=token-1\n");
+    const registry = new ToolRegistry();
+    const manager = new McpManager({
+      registry,
+      profileHome: home,
+      env: { ERP_TOKEN: "token-1" },
+      servers: { erp: { url: `http://127.0.0.1:${server.port}/mcp`, headers: { Authorization: "Bearer ${ERP_TOKEN}" }, deferred: false } },
+    });
+    cleanups.push(() => manager.shutdown());
+    expect(await manager.start("erp")).toMatchObject({ state: "connected", tools: 1 });
+    expect(await registry.call("mcp__erp__whoami", {}, ctx(home))).toBe("signed in with token-1");
+
+    // The old token stops working and a renewal job writes the new one into .env.
+    accepted = "token-2";
+    writeFileSync(join(home, ".env"), "ERP_TOKEN=token-2\n");
+    expect(await registry.call("mcp__erp__whoami", {}, ctx(home))).toBe("signed in with token-2");
+  }, 30_000);
+});
+
 /** An OAuth-protected MCP server that signs in through the browser, like the ERP. */
 function oauthServer() {
   const codes = new Map<string, { challenge: string; redirect: string }>();
@@ -266,8 +302,8 @@ describe("MCP sign-in from the Portal", () => {
     const root = tempDir();
     ensureProfileDirs(root);
     const { origin } = oauthServer();
-    writeFileSync(join(root, "config.yaml"), YAML.stringify({ mcp_servers: { erp: { url: `${origin}/mcp`, auth: "oauth", deferred: false } } }));
     const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), profile: "default" });
+    await runtime.config.set("default", { mcp_servers: { erp: { url: `${origin}/mcp`, auth: "oauth", deferred: false } } });
     runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null });
     cleanups.push(() => runtime.close());
     const portal = new PortalLink(runtime).methods() as Record<string, (...args: unknown[]) => Promise<unknown>>;

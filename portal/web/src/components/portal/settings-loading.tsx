@@ -1,5 +1,5 @@
 import { ChevronRightIcon, PlusIcon, SearchIcon } from "lucide-react"
-import { Button } from "@/components/ui/button"
+import { Button } from "nakomponents"
 import { Skullet } from "@/components/ui/skeleton"
 
 export function ProviderListHeader({ onAdd }: { onAdd?: () => void }) {
@@ -8,13 +8,12 @@ export function ProviderListHeader({ onAdd }: { onAdd?: () => void }) {
   </div>
 }
 
-const ROW_PAGES = new Set(["general", "notifications", "nako", "profile", "presets", "signoff", "account", "gateway"])
+const ROW_PAGES = new Set(["general", "notifications", "nako", "profile", "presets", "signoff", "account"])
 const PAGE_IDS: Record<string, string> = {
   providers: "settings-providers",
   secrets: "settings-secrets",
   mcp: "settings-mcp",
   environments: "settings-environments",
-  gateway: "settings-gateway",
   profile: "settings-profile",
   presets: "settings-presets",
   signoff: "settings-signoff",

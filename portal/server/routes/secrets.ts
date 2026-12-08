@@ -1,33 +1,44 @@
-/**
- * The agent's secrets, answering as server.py does: the list and one value, each a call to the agent
- * through the link tap. Setting and removing stay in Python: they tell every open app through the
- * hub's broadcast (`hub.secrets_changed`).
- */
-import type { AgentCall } from "../agent-link.ts";
-import { json, requireLogin, type Handler, type Origin } from "../reply.ts";
+/** Settings > Secrets: list, reveal, set, and remove routes. */
+import { LinkConnectionError } from "../../../shared/portal-peer.ts";
+import { privateWrite } from "../errors.ts";
+import type { Hub } from "../hub/api.ts";
+import { httpError, json, jsonObject, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
 
 export const MISSING_SECRETS = "The agent-secrets plugin isn't installed";
 
-export function secretsRoutes(store: Store, origin: Origin, call: AgentCall): Record<string, Handler> {
+type SecretsHub = Pick<Hub, "connected" | "secrets" | "secret" | "setSecret" | "removeSecret">;
+
+export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
-  const signedIn = (request: Request) => requireLogin(store, request, cookie);
+  const auth = (handler: Handler): Handler => (request, params) => {
+    requireLogin(store, request, cookie);
+    return handler(request, params);
+  };
+  const available = async () => {
+    if (!hub.connected) throw new LinkConnectionError("offline");
+    const listed = await hub.secrets();
+    if (listed === null) throw httpError(404, MISSING_SECRETS);
+    return listed;
+  };
 
   return {
-    "GET /api/secrets": async (request) => {
-      signedIn(request);
-      const listed = await call("secrets");
-      if (listed === null) return json({ error: MISSING_SECRETS }, 404);
-      return json(listed);
-    },
-    "GET /api/secrets/{name}": async (request, params) => {
-      signedIn(request);
-      // `_secrets`: whether the plugin is installed is its own call, before the read.
-      if ((await call("secrets")) === null) return json({ error: MISSING_SECRETS }, 404);
-      const name = params.name!;
-      const value = await call("secret", name);
+    "GET /api/secrets": auth(async () => json(await available())),
+    "GET /api/secrets/{name}": auth(async (_request, { name }) => {
+      await available();
+      const value = await hub.secret(name!);
       if (value === null) return json({ error: `No secret named ${name}` }, 404);
       return json({ name, value });
-    },
+    }),
+    "POST /api/secrets/{name}": auth(async (request, { name }) => {
+      await available();
+      const body = jsonObject(await readJson(request));
+      await privateWrite(() => hub.setSecret(name, body.value, body.note ?? null), body.value);
+      return json({ ok: true });
+    }),
+    "POST /api/secrets/{name}/remove": auth(async (_request, { name }) => {
+      await available();
+      return json({ removed: await hub.removeSecret(name) });
+    }),
   };
 }

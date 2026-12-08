@@ -1,15 +1,11 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from "react"
 import { forgetShapes } from "skullet"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
+import { Button, Input, SearchableDropdown, Switch } from "nakomponents"
 import { Skullet } from "@/components/ui/skeleton"
-import { SearchableDropdown } from "@/components/ui/searchable-dropdown"
-import { Switch } from "@/components/ui/switch"
-import { GatewayRestart } from "./gateway-restart"
 import { type Portal } from "@/hooks/use-portal"
 import { api, ApiError } from "@/lib/api"
 import { cancelled, register } from "@/lib/passkeys"
-import { appAlerts, appBubble, enablePush, openAppNotificationSettings, pushState, setAppBubble } from "@/lib/push"
+import { appAlerts, appBubble, appLocation, enablePush, openAppNotificationSettings, pushState, setAppBubble, setAppLocation } from "@/lib/push"
 import { setTheme, type Theme, useTheme } from "@/lib/theme"
 import { useEnvironments } from "@/lib/environments"
 import { useMcp } from "@/lib/mcp"
@@ -28,6 +24,7 @@ const McpSettings = lazy(() => import("./mcp").then(m => ({ default: m.McpSettin
 const ProvidersSettings = lazy(() => import("./providers").then(m => ({ default: m.ProvidersSettings })))
 const SignOffSettings = lazy(() => import("./sign-off-settings").then(m => ({ default: m.SignOffSettings })))
 const SlackJudgeSettings = lazy(() => import("./slack-judge-settings").then(m => ({ default: m.SlackJudgeSettings })))
+const DesktopsSettings = lazy(() => import("./desktops").then(m => ({ default: m.DesktopsSettings })))
 const EnvironmentsSettings = lazy(() => import("./environments").then(m => ({ default: m.EnvironmentsSettings })))
 const UsageSettings = lazy(() => import("./usage-settings").then(m => ({ default: m.UsageSettings })))
 const ModelPresetSettings = lazy(() => import("./model-preset-settings").then(m => ({ default: m.ModelPresetSettings })))
@@ -140,20 +137,25 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
   const [push, setPush] = useState(pushState())
   const [app, setApp] = useState(appAlerts())
   const [bubble, setBubble] = useState(appBubble())
-  // Coming back from the phone's notification or overlay settings shows what was picked there.
+  const [locationSharing, setLocationSharing] = useState(appLocation())
+  // Coming back from the phone's notification, overlay, or location settings shows what was picked there.
   useEffect(() => {
     const reread = () => {
       if (document.visibilityState !== "visible") return
       setApp(appAlerts())
       setBubble(appBubble())
+      setLocationSharing(appLocation())
     }
     // The desktop app says when its floating Nako is turned on or off from its tray menu.
     const floating = () => setBubble(appBubble())
+    const syncLocation = () => setLocationSharing(appLocation())
     document.addEventListener("visibilitychange", reread)
     window.addEventListener("nako-floating", floating)
+    window.addEventListener("nako-location", syncLocation)
     return () => {
       document.removeEventListener("visibilitychange", reread)
       window.removeEventListener("nako-floating", floating)
+      window.removeEventListener("nako-location", syncLocation)
     }
   }, [])
   const [error, setError] = useState("")
@@ -237,6 +239,18 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
             />
           </Row>
         )}
+        {locationSharing && (
+          <Row label="Share location">
+            <Switch
+              checked={locationSharing === "on"}
+              label="Share location"
+              onCheckedChange={on => {
+                setAppLocation(on)
+                setLocationSharing(appLocation())
+              }}
+            />
+          </Row>
+        )}
       </>
     ),
     nako: (
@@ -246,14 +260,14 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
       </>
     ),
     errors: <AgentErrors />,
-    "gateway-log": <GatewayLog />,
+    logs: <GatewayLog />,
     performance: <PerformanceSettings session={portal.route.view === "settings" ? portal.route.fromChat : undefined} />,
     usage: usage !== "unsupported" && usage !== "failed" && <UsageSettings state={usage} providers={providers || null} session={portal.route.view === "settings" ? portal.route.fromChat : undefined} onUpdate={setUsage} onError={setError} />,
     providers: <ProvidersSettings onError={setError} />,
     secrets: <SecretsSettings onError={setError} />,
     mcp: <McpSettings onError={setError} />,
-    gateway: <GatewayRestart />,
     environments: <EnvironmentsSettings />,
+    desktops: <DesktopsSettings />,
     account: (
       <>
         <p className="pt-1 pb-1 text-muted-foreground text-xs">Session</p>

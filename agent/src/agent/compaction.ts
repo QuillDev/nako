@@ -114,6 +114,25 @@ export function rowToMessage(row: MessageRow): ChatMessage {
   return msg;
 }
 
+/**
+ * Puts each tool result right after the message that called it, as providers require. A message
+ * saved between a call and its result moves after the results, and a call whose result never
+ * got saved gets one saying so.
+ */
+export function pairToolResults(messages: ChatMessage[]): ChatMessage[] {
+  const results = new Map<string, ChatMessage>();
+  for (const msg of messages) if (msg.role === "tool" && msg.toolCallId && !results.has(msg.toolCallId)) results.set(msg.toolCallId, msg);
+  const out: ChatMessage[] = [];
+  for (const msg of messages) {
+    if (msg.role === "tool") continue;
+    out.push(msg);
+    for (const call of msg.toolCalls ?? []) {
+      out.push(results.get(call.id) ?? { role: "tool", toolCallId: call.id, toolName: call.name, content: "[No result was saved for this call.]" });
+    }
+  }
+  return out;
+}
+
 /** Active rows split into compaction summaries (oldest first) and the live conversation. */
 export function splitHistory(rows: MessageRow[]): { summaries: MessageRow[]; conversation: MessageRow[] } {
   return { summaries: rows.filter(isSummaryRow), conversation: rows.filter((r) => !isSummaryRow(r)) };

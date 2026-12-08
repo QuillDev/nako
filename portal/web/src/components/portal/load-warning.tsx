@@ -1,7 +1,7 @@
 import { CpuIcon, DatabaseZapIcon, MemoryStickIcon, type LucideIcon } from "lucide-react"
 import { useEffect, useState } from "react"
 import { Popover } from "radix-ui"
-import { Button } from "@/components/ui/button"
+import { Button } from "nakomponents"
 import { api } from "@/lib/api"
 import { STATUS_DOT, useEnvironments } from "@/lib/environments"
 import { CRITICAL_AT, gigabytes, loadWarning, type MachineLoad, useMachineLoad } from "@/lib/machine-load"

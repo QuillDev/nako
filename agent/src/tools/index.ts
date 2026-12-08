@@ -7,11 +7,16 @@ import type { SecretsVault } from "../vault/vault.ts";
 import { createAccessTools } from "./access.ts";
 import { BrowserSessions, createBrowserTools } from "./browser.ts";
 import { createComputerUseTools } from "./computer_use.ts";
+import { createDesktopTools } from "./desktop.ts";
+import { DesktopManager } from "../desktops/manager.ts";
+import { desktopsConfig } from "../desktops/reaper.ts";
+import { getRootHome } from "../config/index.ts";
 import { type CronJob, createCronTools } from "./cron.ts";
+import { createContextTools } from "./context.ts";
 import { CodeWorkerPool, createExecuteCodeTools } from "./execute_code.ts";
 import { createFileTools } from "./files.ts";
 import { createGroupTools, type PortalApiCall } from "./groups.ts";
-import { createHistoryTools } from "./history.ts";
+import { createLocationTools } from "./location.ts";
 import { createImageGenTools } from "./image_gen.ts";
 import { createMessageLogTools } from "./message-log.ts";
 import { createMcpSignInTools, type McpSignInHost } from "./mcp-signin.ts";
@@ -32,6 +37,7 @@ const DEFERRED = new Set([
   "access_manage",
   "browser_vault",
   "computer_use",
+  "desktop",
   "cronjob_manage",
   "image_generate",
   "session_search",
@@ -50,16 +56,21 @@ const DEFERRED = new Set([
   "group_delete",
   "group_add",
   "group_remove",
+  "user_location",
 ]);
 
 export type BuiltinToolDeps = {
   profileHome: string;
+  /** The Nako root desktops live under; defaults to $NAKO_BUN_HOME. */
+  rootHome?: string;
   config?: AppConfig;
+  liveConfig?: () => Promise<AppConfig> | AppConfig;
   env?: Record<string, string | undefined>;
+  providerKey?: (name: string) => string | undefined;
   skills?: SkillsStore;
   sessions?: SessionStore;
   access?: AccessStore;
-  /** The SQLite file chats are kept in; history_query is offered only when set. */
+  /** The SQLite file chats are kept in; search_context searches chats, Slack and Discord only when set. */
   historyPath?: string;
   vault?: SecretsVault;
   portalDir?: string;
@@ -69,6 +80,7 @@ export type BuiltinToolDeps = {
   slackActions?: () => SlackActions | null;
   mcpSignIn?: McpSignInHost;
   runCronJob?: (job: CronJob, ctx: ToolContext) => Promise<unknown>;
+  listPresets?: (profile: string) => Promise<{ id: string; name: string }[]>;
   onProcessExit?: (exit: ProcessExit) => void;
 };
 
@@ -84,13 +96,12 @@ function optionalTools(deps: BuiltinToolDeps): RegisteredTool[] {
   if (deps.skills) out.push(...createSkillTools(deps.skills));
   if (deps.sessions) out.push(...createSessionTools(deps.sessions), ...createMessageLogTools(deps.sessions, deps.slackActions));
   if (deps.access && deps.sessions) out.push(...createAccessTools({ access: deps.access, sessions: deps.sessions }));
-  if (deps.historyPath && deps.access && deps.sessions) out.push(...createHistoryTools({ path: deps.historyPath, sessions: deps.sessions, access: deps.access }));
   if (deps.vault) out.push(...createSecretTools({ vault: deps.vault, onSecretRequest: deps.onSecretRequest }));
   if (deps.onSendMessage) out.push(...createMessagingTools(deps.onSendMessage, deps.slackActions));
   if (deps.mcpSignIn) out.push(...createMcpSignInTools(deps.mcpSignIn));
   if (deps.portalDir || deps.portalApiCall) {
     const portalDeps = { portalDir: deps.portalDir ?? "", call: deps.portalApiCall, sessions: deps.sessions };
-    out.push(...createGroupTools(portalDeps));
+    out.push(...createGroupTools(portalDeps), ...createLocationTools(portalDeps));
   }
   return out;
 }
@@ -102,6 +113,21 @@ export function createBuiltinTools(deps: BuiltinToolDeps): BuiltinTools {
   const pool = new CodeWorkerPool();
   const browserSessions = new BrowserSessions();
   const browserCfg = deps.config?.browser ?? {};
+  const rootHome = deps.rootHome ?? getRootHome();
+  const desktopConfig = async () => {
+    try {
+      return deps.liveConfig ? await deps.liveConfig() : deps.config;
+    } catch {
+      return deps.config;
+    }
+  };
+  const desktopEndpoint = async (name: string) => {
+    const manager = new DesktopManager(desktopsConfig(await desktopConfig()), rootHome);
+    const desk = manager.read(name);
+    if (!desk) return null;
+    manager.touch(name);
+    return `http://127.0.0.1:${desk.cdpPort}`;
+  };
 
   const tools = [
     ...createFileTools(),
@@ -115,10 +141,13 @@ export function createBuiltinTools(deps: BuiltinToolDeps): BuiltinTools {
       sessions: browserSessions,
       endpoint: typeof browserCfg.cdp_url === "string" ? browserCfg.cdp_url : undefined,
       chromePath: typeof browserCfg.chrome_path === "string" ? browserCfg.chrome_path : undefined,
+      desktopEndpoint,
     }),
+    ...createDesktopTools({ profileHome: deps.profileHome, rootHome, config: desktopConfig }),
     ...createComputerUseTools({ profileHome: deps.profileHome }),
-    ...createImageGenTools({ profileHome: deps.profileHome, env, config: deps.config?.image_gen }),
-    ...createCronTools({ profileHome: deps.profileHome, runJob: deps.runCronJob }),
+    ...createImageGenTools({ profileHome: deps.profileHome, env, providerKey: deps.providerKey, config: deps.config?.image_gen }),
+    ...createCronTools({ profileHome: deps.profileHome, runJob: deps.runCronJob, listPresets: deps.listPresets }),
+    ...createContextTools({ profileHome: deps.profileHome, env, path: deps.historyPath, sessions: deps.sessions, access: deps.access }),
     ...createTodoTools(),
     ...optionalTools(deps),
   ];

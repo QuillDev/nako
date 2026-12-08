@@ -1,8 +1,7 @@
 "use client";
 
-import { Button } from "@/components/ui/button";
-import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
-import { InputGroup, InputGroupButton, InputGroupTextarea } from "@/components/ui/input-group";
+import { Button, HoverCard, HoverCardContent, HoverCardTrigger } from "nakomponents";
+import { InputGroup, InputGroupButton } from "@/components/ui/input-group";
 import { editDraft, remainingAttachments, submittedDraftIsCurrent, type Draft } from "@/lib/draft-state";
 import { holdReload } from "@/lib/reload-state";
 import { cn } from "@/lib/utils";
@@ -10,9 +9,9 @@ import { attachmentDataUrl, validateAttachments, type AttachmentFile, type Attac
 import { CornerDownLeftIcon, Loader2Icon, PaperclipIcon, SquareIcon, XIcon } from "lucide-react";
 import { id } from "@/lib/id";
 import {
-  type ChangeEvent, type ChangeEventHandler, Children, type ClipboardEventHandler,
+  type ChangeEventHandler, Children,
   type ComponentProps, createContext, type FormEvent, type FormEventHandler, Fragment,
-  type HTMLAttributes, type KeyboardEventHandler, type PropsWithChildren, type ReactNode,
+  type HTMLAttributes, type PropsWithChildren, type ReactNode,
   useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState,
 } from "react";
 
@@ -320,111 +319,6 @@ export const PromptInput = ({ className, accept, multiple, globalDrop, maxFiles,
         <InputGroup className="overflow-hidden">{children}</InputGroup>
       </form>
     </AttachmentsContext.Provider>
-  );
-};
-
-export type PromptInputTextareaProps = ComponentProps<
-  typeof InputGroupTextarea
->;
-
-export const PromptInputTextarea = ({
-  onChange,
-  className,
-  placeholder = "What would you like to know?",
-  ...props
-}: PromptInputTextareaProps) => {
-  const controller = useOptionalPromptInputController();
-  const attachments = usePromptInputAttachments();
-  const [isComposing, setIsComposing] = useState(false);
-
-  const handleKeyDown: KeyboardEventHandler<HTMLTextAreaElement> = (e) => {
-    if (e.key === "Enter") {
-      if (isComposing || e.nativeEvent.isComposing) {
-        return;
-      }
-      if (e.shiftKey) {
-        return;
-      }
-      // Portal: on a touch keyboard Enter is a newline; the send button sends.
-      if (window.matchMedia("(pointer: coarse)").matches) {
-        return;
-      }
-      e.preventDefault();
-
-      // Check if the submit button is disabled before submitting
-      const form = e.currentTarget.form;
-      const submitButton = form?.querySelector(
-        'button[type="submit"]'
-      ) as HTMLButtonElement | null;
-      if (submitButton?.disabled) {
-        return;
-      }
-
-      form?.requestSubmit();
-    }
-
-    // Remove last attachment when Backspace is pressed and textarea is empty
-    if (
-      e.key === "Backspace" &&
-      e.currentTarget.value === "" &&
-      attachments.files.length > 0
-    ) {
-      e.preventDefault();
-      const lastAttachment = attachments.files.at(-1);
-      if (lastAttachment) {
-        attachments.remove(lastAttachment.id);
-      }
-    }
-  };
-
-  const handlePaste: ClipboardEventHandler<HTMLTextAreaElement> = (event) => {
-    const items = event.clipboardData?.items;
-
-    if (!items) {
-      return;
-    }
-
-    const files: File[] = [];
-
-    for (const item of items) {
-      if (item.kind === "file") {
-        const file = item.getAsFile();
-        if (file) {
-          files.push(file);
-        }
-      }
-    }
-
-    if (files.length > 0) {
-      event.preventDefault();
-      attachments.add(files);
-    }
-  };
-
-  const controlledProps = controller
-    ? {
-        value: controller.textInput.value,
-        onChange: (e: ChangeEvent<HTMLTextAreaElement>) => {
-          controller.textInput.setInput(e.currentTarget.value);
-          onChange?.(e);
-        },
-      }
-    : {
-        onChange,
-      };
-
-  return (
-    <InputGroupTextarea
-      className={cn("field-sizing-content max-h-48 min-h-16", className)}
-      name="message"
-      onCompositionEnd={() => setIsComposing(false)}
-      onCompositionStart={() => setIsComposing(true)}
-      onKeyDown={handleKeyDown}
-      onPaste={handlePaste}
-      placeholder={placeholder}
-      {...props}
-      {...controlledProps}
-    />
   );
 };
 

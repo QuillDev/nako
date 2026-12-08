@@ -1,0 +1,473 @@
+/** Administrative CLI subcommands: migrate, sessions, config, access, desktop, slack, secret, profile, status, auth, cron, and docs. */
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import process from "node:process";
+import { parseArgs } from "node:util";
+import { z } from "zod";
+import { createAgentFacade } from "../agent/facade.ts";
+import { backfillSlack } from "../backfill/slack.ts";
+import {
+  ensureProfileDirs,
+  getProfileHome,
+  getRootHome,
+  listProfiles,
+  loadProfileEnv,
+  validateProfileName,
+} from "../config/index.ts";
+import { CronScheduler } from "../cron/scheduler.ts";
+import { ACCESS_LISTS, type AccessList } from "../db/access.ts";
+import { getConfigPath, setConfigPath, unsetConfigPath } from "../db/config.ts";
+import { desktopManager } from "../desktops/reaper.ts";
+import { runSetup } from "../desktops/setup.ts";
+import { listCachedDocs, resolveDocStoreRoot } from "../docs-view.ts";
+import { loadSyncHealth, runDocSyncCycle } from "../docs/sync.ts";
+import { describeTarget, migrate } from "../migrate/migrator.ts";
+import type { NakoRuntime } from "../runtime.ts";
+import { SkillsStore } from "../skills/store.ts";
+import { SlackTransport } from "../transports/slack.ts";
+import { SecretsVault } from "../vault/vault.ts";
+import { databaseTarget, fail, pipedText, printTable, readSecretValue, when, withRuntime } from "./helpers.ts";
+
+export async function migrateCommand(argv: string[]): Promise<void> {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      from: { type: "string" },
+      to: { type: "string" },
+      db: { type: "string" },
+      days: { type: "string" },
+      all: { type: "boolean" },
+    },
+  });
+  const from = resolve(values.from ?? join(homedir(), ".nako"));
+  const to = resolve(values.to ?? getRootHome());
+  const days = values.days === undefined ? undefined : z.coerce.number().positive().parse(values.days);
+  const report = await migrate({ from, to, db: values.db, days, all: values.all ?? false, log: (line) => console.log(line) });
+  console.log(`migrated ${report.from} -> ${report.to} (database ${describeTarget(report.db)})`);
+}
+
+export async function sessionsCommand(argv: string[]): Promise<void> {
+  const [sub = "list", ...rest] = argv;
+  const { values, positionals } = parseArgs({
+    args: rest,
+    allowPositionals: true,
+    options: {
+      archived: { type: "boolean" },
+      source: { type: "string" },
+      limit: { type: "string" },
+      profile: { type: "string" },
+    },
+  });
+  await withRuntime(values.profile, async (runtime) => {
+    const store = runtime.store;
+    if (sub === "list") {
+      const rows = await store.listSessions({
+        source: values.source,
+        archived: values.archived ? true : undefined,
+        profileName: runtime.profile,
+        limit: z.coerce.number().int().positive().parse(values.limit ?? "50"),
+      });
+      printTable([
+        ["ID", "SOURCE", "LAST ACTIVE", "MSGS", "TITLE"],
+        ...rows.map((r) => [r.id, r.source, when(r.last_activity_at), String(r.message_count), r.title ?? ""]),
+      ]);
+      return;
+    }
+    if (sub === "search") {
+      const query = positionals.join(" ");
+      if (!query) fail("sessions search <query>");
+      const hits = await store.searchMessages(query, {
+        limit: z.coerce.number().int().positive().parse(values.limit ?? "20"),
+        profileName: runtime.profile,
+      });
+      for (const hit of hits) {
+        console.log(`${hit.sessionId}  ${when(hit.timestamp)}  ${hit.title ?? ""}\n  ${hit.role}: ${hit.snippet.replace(/\s+/g, " ")}`);
+      }
+      return;
+    }
+    const [id, ...titleParts] = positionals;
+    if (!id) fail(`sessions ${sub} <id>`);
+    if (!(await store.getSession(id))) fail(`No session ${id}`);
+    if (sub === "archive" || sub === "unarchive") {
+      await store.setArchived(id, sub === "archive");
+      console.log(`${sub}d ${id}`);
+    } else if (sub === "rename") {
+      const title = titleParts.join(" ").trim();
+      if (!title) fail("sessions rename <id> <title>");
+      await store.setTitle(id, title);
+      console.log(`renamed ${id}: ${title}`);
+    } else {
+      fail(`Unknown sessions command "${sub}"`);
+    }
+  });
+}
+
+/** Rebuilds the gateway log from Slack history; progress goes to stderr, the totals to stdout. */
+async function slackBackfill(runtime: NakoRuntime, botToken: string, values: { profile?: string; channel?: string[]; "dry-run"?: boolean; pace?: string }): Promise<void> {
+  const dryRun = values["dry-run"] ?? false;
+  const pace = values.pace === undefined ? undefined : Number(values.pace);
+  if (pace !== undefined && !(pace >= 0)) fail("--pace takes seconds between calls, like 3");
+  const counts = await backfillSlack({ store: runtime.store, profile: values.profile ?? "default", botToken, channels: values.channel, dryRun, pace,
+    progress: (line) => console.error(line) });
+  console.log(JSON.stringify({ ok: true, dry_run: dryRun, ...counts }));
+}
+
+function parseConfigValue(raw: string, forceString: boolean): unknown {
+  if (forceString) return raw;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/** Reads or edits profile settings stored in the runtime database. */
+export async function configCommand(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      profile: { type: "string" },
+      string: { type: "boolean" },
+    },
+  });
+  const [sub = "show", path, ...rest] = positionals;
+  const profile = validateProfileName(values.profile ?? "default");
+  await withRuntime(profile, async (runtime) => {
+    if (sub === "show") {
+      console.log(JSON.stringify(await runtime.config.get(profile), null, 2));
+      return;
+    }
+    if (sub === "get") {
+      if (!path) fail("config get <path>");
+      const value = getConfigPath(await runtime.config.get(profile), path);
+      if (value === undefined) fail(`Config path "${path}" is not set`);
+      console.log(typeof value === "string" ? value : JSON.stringify(value, null, 2));
+      return;
+    }
+    if (sub === "set") {
+      if (!path) fail("config set <path> [<value>]");
+      const raw = rest.length > 0 ? rest.join(" ") : !process.stdin.isTTY ? await pipedText() : fail("config set <path> <value>");
+      const value = parseConfigValue(raw, Boolean(values.string));
+      await runtime.config.update(profile, (draft) => setConfigPath(draft, path, value));
+      console.log(JSON.stringify({ ok: true, profile, path, value }));
+      return;
+    }
+    if (sub === "unset") {
+      if (!path) fail("config unset <path>");
+      let removed = false;
+      await runtime.config.update(profile, (draft) => {
+        const res = unsetConfigPath(draft, path);
+        removed = res.removed;
+        return res.config;
+      });
+      console.log(JSON.stringify({ ok: true, profile, path, removed }));
+      return;
+    }
+    fail(`Unknown config command "${sub}". Use show, get, set, or unset.`);
+  });
+}
+
+/** Shows or changes who may talk to Nako; the running gateway sees it on the next message. */
+export async function accessCommand(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: { profile: { type: "string" } } });
+  const [sub = "list", list, ...ids] = positionals;
+  const profile = validateProfileName(values.profile ?? "default");
+  await withRuntime(profile, async (runtime) => {
+    if (sub === "list") {
+      printTable([["list", "ids"], ...await Promise.all((Object.keys(ACCESS_LISTS) as AccessList[]).map(async (l) => [l, (await runtime.access.get(profile, l)).join(",") || "-"]))]);
+      return;
+    }
+    if (sub !== "add" && sub !== "remove") fail(`Unknown access command "${sub}"`);
+    if (!list || !(list in ACCESS_LISTS) || ids.length === 0) fail(`access ${sub} <${Object.keys(ACCESS_LISTS).join("|")}> <id>...`);
+    const next = await runtime.access[sub](profile, list as AccessList, ids);
+    console.log(JSON.stringify({ ok: true, list, ids: next }));
+  });
+}
+
+/** Virtual desktops: the clean-machine setup check, and listing, opening, stopping and purging them. */
+export async function desktopCommand(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: { profile: { type: "string" }, install: { type: "boolean" }, "no-test": { type: "boolean" } } });
+  const [sub = "list", name] = positionals;
+  const profile = validateProfileName(values.profile ?? "default");
+  const root = getRootHome();
+  const cfg = await withRuntime(profile, (runtime) => runtime.config.get(profile));
+  const manager = desktopManager(cfg, root);
+  if (sub === "setup") {
+    const report = await runSetup(manager, { install: Boolean(values.install), test: !values["no-test"], log: (line) => console.log(line) });
+    if (report.checks.some((c) => !c.ok) || report.test?.ok === false) process.exitCode = 1;
+    return;
+  }
+  if (sub === "list") {
+    const rows = await manager.statuses();
+    printTable([["name", "state", "owner", "since", "viewer", "cdp"], ...rows.map((d) => [d.name + (d.pinned ? " (pinned)" : ""), d.state, d.owner ?? "-", when(d.since), d.viewer, d.cdp])]);
+    return;
+  }
+  if (!name) fail(`desktop ${sub} <name>`);
+  if (sub === "open") console.log(JSON.stringify(await manager.open(name, null), null, 2));
+  else if (sub === "stop") await manager.stop(name);
+  else if (sub === "purge") await manager.purge(name);
+  else if (sub === "pin" || sub === "unpin") manager.setPinned(name, sub === "pin");
+  else fail(`Unknown desktop command "${sub}"`);
+}
+
+/** Posts, edits, deletes or downloads in Slack through the same connector the gateway uses, for scripts. */
+export async function slackCommand(argv: string[]): Promise<void> {
+  const [sub, ...rest] = argv;
+  const { values, positionals } = parseArgs({
+    args: rest,
+    allowPositionals: true,
+    options: { profile: { type: "string" }, file: { type: "string", multiple: true }, blocks: { type: "string" }, dir: { type: "string" }, "no-previews": { type: "boolean" },
+      channel: { type: "string", multiple: true }, "dry-run": { type: "boolean" }, pace: { type: "string" } },
+  });
+  const home = getProfileHome(validateProfileName(values.profile ?? "default"), getRootHome());
+  const env: Record<string, string | undefined> = { ...loadProfileEnv(home), ...process.env };
+  if (!env.SLACK_BOT_TOKEN) fail("SLACK_BOT_TOKEN isn't set for this profile");
+  if (sub === "backfill") {
+    await withRuntime(values.profile, (runtime) => slackBackfill(runtime, env.SLACK_BOT_TOKEN!, values));
+    return;
+  }
+  const blocks = values.blocks ? z.array(z.record(z.string(), z.unknown())).parse(JSON.parse(readFileSync(values.blocks, "utf8"))) : undefined;
+  await withRuntime(values.profile, async (runtime) => {
+    const slack = new SlackTransport(runtime, { botToken: env.SLACK_BOT_TOKEN!, appToken: env.SLACK_APP_TOKEN ?? "", homeChannel: env.SLACK_HOME_CHANNEL ?? null });
+    const [target, ts] = positionals;
+    if (sub === "post") {
+      if (!target) fail("slack post <channel>[:<thread_ts>] [--file <path>]... [--blocks <json>] [--no-previews] < message");
+      const message = [await pipedText(), ...(values.file ?? []).map((p) => `MEDIA:${resolve(p)}`)].filter(Boolean).join("\n");
+      if (!message.trim() && !blocks?.length) fail("Nothing to post: pipe the message on stdin");
+      console.log(JSON.stringify({ ok: true, ts: await slack.send(target, message, null, blocks, values["no-previews"] ?? false) }));
+    } else if (sub === "edit") {
+      if (!target || !ts) fail("slack edit <channel> <ts> [--blocks <json>] < message");
+      await slack.update(target, ts, await pipedText(), blocks);
+      console.log(JSON.stringify({ ok: true, ts }));
+    } else if (sub === "delete") {
+      if (!target || !ts) fail("slack delete <channel> <ts>");
+      await slack.remove(target, ts);
+      console.log(JSON.stringify({ ok: true, ts }));
+    } else if (sub === "download") {
+      if (!target) fail("slack download <file id or url> [--dir <dir>]");
+      console.log(JSON.stringify({ ok: true, path: await slack.downloadFile(target, resolve(values.dir ?? ".")) }));
+    } else {
+      fail(`Unknown slack command "${sub ?? ""}"`);
+    }
+  });
+}
+
+export async function secretCommand(argv: string[]): Promise<void> {
+  const split = argv.indexOf("--");
+  const head = split === -1 ? argv : argv.slice(0, split);
+  const command = split === -1 ? [] : argv.slice(split + 1);
+  const [sub = "list", ...rest] = head;
+  const { values, positionals } = parseArgs({
+    args: rest,
+    allowPositionals: true,
+    options: { note: { type: "string" }, profile: { type: "string" } },
+  });
+  const vault = new SecretsVault(getProfileHome(validateProfileName(values.profile ?? "default"), getRootHome()));
+  try {
+    const name = positionals[0];
+    if (sub === "list") {
+      printTable([["NAME", "ORIGIN", "UPDATED", "NOTE"], ...vault.list().map((s) => [s.name, s.origin, when(s.updated_at), s.note])]);
+    } else if (!name) {
+      fail(`secret ${sub} <name>`);
+    } else if (sub === "set") {
+      vault.put(name, await readSecretValue(), { note: values.note, origin: "you" });
+      console.log(`stored ${name}`);
+    } else if (sub === "get") {
+      const value = vault.get(name);
+      if (value === null) fail(`No secret ${name}`);
+      process.stdout.write(`${value}\n`);
+    } else if (sub === "remove") {
+      if (!vault.remove(name)) fail(`No secret ${name}`);
+      console.log(`removed ${name}`);
+    } else if (sub === "run") {
+      if (command.length === 0) fail("secret run <name> -- <command...>");
+      const value = vault.get(name);
+      if (value === null) fail(`No secret ${name}`);
+      const proc = Bun.spawn(command, { env: { ...process.env, [name]: value }, stdio: ["inherit", "inherit", "inherit"] });
+      process.exitCode = await proc.exited;
+    } else {
+      fail(`Unknown secret command "${sub}"`);
+    }
+  } finally {
+    vault.close();
+  }
+}
+
+export function profileCommand(argv: string[]): void {
+  const [sub = "list", name] = argv;
+  const root = getRootHome();
+  if (sub === "list") {
+    for (const profile of listProfiles(root)) console.log(`${profile}  ${getProfileHome(profile, root)}`);
+  } else if (sub === "create") {
+    if (!name || name === "default") fail("profile create <name>");
+    const home = getProfileHome(validateProfileName(name), root);
+    if (existsSync(home)) fail(`Profile ${name} already exists`);
+    ensureProfileDirs(home);
+    console.log(`created ${name} at ${home}`);
+  } else {
+    fail(`Unknown profile command "${sub}"`);
+  }
+}
+
+export async function statusCommand(): Promise<void> {
+  const root = getRootHome();
+  console.log(`home      ${root}`);
+  console.log(`database  ${describeTarget(databaseTarget(root))}`);
+  await withRuntime(undefined, async (runtime) => {
+    for (const profile of runtime.profiles()) {
+      const home = runtime.profileHome(profile);
+      const sessions = await runtime.store.listSessions({ profileName: profile, includeArchived: true, limit: 100_000 });
+      const env = loadProfileEnv(home);
+      const jobs = new CronScheduler({ profileHome: home, run: () => Promise.resolve({ text: "", ok: true }) }).listJobs();
+      const chats = [env.DISCORD_BOT_TOKEN ? "discord" : null, env.SLACK_BOT_TOKEN && env.SLACK_APP_TOKEN ? "slack" : null].filter(Boolean);
+      console.log(
+        `profile   ${profile}: ${sessions.length} open sessions, ${runtime.vault(profile).list().length} secrets, ` +
+          `${jobs.filter((j) => j.enabled !== false).length}/${jobs.length} cron jobs on, chat: ${chats.join(", ") || "none"}`,
+      );
+    }
+  });
+  const portalDir = join(root, "nako-portal");
+  console.log(`portal    ${existsSync(join(portalDir, "local-url")) ? `configured (${portalDir})` : "not configured"}`);
+}
+
+const AuthFileSchema = z.looseObject({
+  providers: z.record(z.string(), z.unknown()).optional(),
+  credential_pool: z.record(z.string(), z.unknown()).optional(),
+  active_provider: z.string().nullish(),
+});
+
+/** Shared model credentials and per-profile .env keys, by name only. */
+export function authCommand(): void {
+  const root = getRootHome();
+  const shared: string[] = [];
+  const authPath = join(root, "auth.json");
+  if (existsSync(authPath)) {
+    const auth = AuthFileSchema.safeParse(JSON.parse(readFileSync(authPath, "utf8")));
+    if (auth.success) {
+      const names = [...new Set([...Object.keys(auth.data.providers ?? {}), ...Object.keys(auth.data.credential_pool ?? {})])].toSorted();
+      shared.push(`signed in: ${names.join(", ") || "none"}${auth.data.active_provider ? ` (active: ${auth.data.active_provider})` : ""}`);
+    }
+  }
+  const logins = join(root, "claude-logins");
+  if (existsSync(logins)) shared.push(`claude logins: ${readdirSync(logins).length}`);
+  console.log(`shared\n  ${shared.join("\n  ") || "no accounts"}`);
+  for (const profile of listProfiles(root)) {
+    const home = getProfileHome(profile, root);
+    const keys = Object.keys(loadProfileEnv(home)).filter((k) => /_(API_KEY|TOKEN)$/.test(k)).toSorted();
+    console.log(`${profile}\n  ${keys.length > 0 ? `keys in .env: ${keys.join(", ")}` : "no keys in .env"}`);
+  }
+}
+
+export async function cronCommand(argv: string[]): Promise<void> {
+  const [sub = "list", ...rest] = argv;
+  const { values, positionals } = parseArgs({
+    args: rest,
+    allowPositionals: true,
+    options: { profile: { type: "string" } },
+  });
+  const root = getRootHome();
+  const profile = validateProfileName(values.profile ?? "default");
+  const home = getProfileHome(profile, root);
+  if (sub === "list") {
+    const scheduler = new CronScheduler({ profileHome: home, run: () => Promise.resolve({ text: "", ok: true }) });
+    for (const job of scheduler.listJobs()) {
+      const state = job.enabled === false || job.state === "paused" ? "paused" : (job.state ?? "on");
+      const sched = job.schedule.kind === "cron" ? job.schedule.expr : job.schedule.kind === "interval" ? `every ${job.schedule.minutes}m` : job.schedule.run_at;
+      console.log(`${job.id}  ${state.padEnd(9)} ${sched.padEnd(22)} ${job.name ?? ""}`);
+    }
+    return;
+  }
+  const target = positionals[0];
+  if (!target) fail(`cron ${sub} <id-or-name>`);
+  if (sub === "pause" || sub === "resume") {
+    const scheduler = new CronScheduler({ profileHome: home, run: () => Promise.resolve({ text: "", ok: true }) });
+    const updated = scheduler.setJobEnabled(target, sub === "resume");
+    console.log(`${updated.id} (${updated.name ?? ""}) -> ${updated.state}`);
+    return;
+  }
+  if (sub === "run") {
+    await withRuntime(profile, async (runtime) => {
+      runtime.facade = createAgentFacade(runtime, { connectMcp: false });
+      const skills = new SkillsStore(home);
+      const scheduler = new CronScheduler({
+        profileHome: home,
+        loadSkill: (name) => skills.view(name)?.content ?? null,
+        run: async (job, prompt) => {
+          const out = await runtime.handleInbound({
+            platform: "cron",
+            chatId: `${job.id}:${Date.now()}`,
+            sender: { type: "cron", id: job.id },
+            title: job.name ?? job.id,
+            text: prompt,
+            profile,
+            workdir: job.workdir ?? undefined,
+            preset: job.preset ?? undefined,
+            model: job.model ?? undefined,
+            provider: job.provider ?? undefined,
+            enabledToolsets: job.enabled_toolsets ?? undefined,
+            reasoningEffort: job.reasoning_effort ?? undefined,
+          });
+          return { text: out.text, ok: out.outcome === "success" };
+        },
+      });
+      const job = scheduler.findJob(target);
+      if (!job) fail(`No cron job "${target}"`);
+      const res = await scheduler.runJob(job);
+      console.log(res.text || (res.noChange ? "(no change)" : res.skipped ? "(skipped by wake gate)" : "(empty)"));
+    });
+    return;
+  }
+  fail(`Unknown cron command "${sub}"`);
+}
+
+export async function docsCommand(argv: string[]): Promise<void> {
+  const [sub = "status", ...rest] = argv;
+  const { values } = parseArgs({
+    args: rest,
+    allowPositionals: true,
+    options: {
+      profile: { type: "string" },
+      bootstrap: { type: "boolean" },
+      account: { type: "string" },
+      "drive-only": { type: "boolean" },
+      "erp-only": { type: "boolean" },
+    },
+  });
+  const root = getRootHome();
+  const profile = validateProfileName(values.profile ?? "default");
+  const home = getProfileHome(profile, root);
+  const env: Record<string, string | undefined> = { ...loadProfileEnv(home), ...process.env };
+  const cfg = (await withRuntime(profile, (runtime) => runtime.config.get(profile))).docs;
+
+  if (sub === "status") {
+    const storeRoot = resolveDocStoreRoot(home, env);
+    const listed = listCachedDocs(home, env);
+    const health = loadSyncHealth(storeRoot);
+    console.log(`store       ${storeRoot}`);
+    console.log(`initialized ${listed.initialized ? "yes" : "no"}`);
+    console.log(`docs        ${listed.docs.length}`);
+    console.log(`synced_at   ${listed.synced_at ?? health.last_success_at ?? "never"}`);
+    console.log(`healthy     ${listed.healthy ? "yes" : `no (${health.consecutive_failures} failure(s): ${health.last_error})`}`);
+    return;
+  }
+
+  if (sub === "sync") {
+    const res = await runDocSyncCycle({
+      profileHome: home,
+      env,
+      bootstrap: values.bootstrap ?? false,
+      account: values.account,
+      driveOnly: values["drive-only"] ?? false,
+      erpOnly: values["erp-only"] ?? false,
+      erpServerName: cfg?.erp_server,
+      erpApiUrl: cfg?.erp_api_url,
+    });
+    console.log(JSON.stringify(res, null, 2));
+    if (res.errors.length > 0) process.exitCode = 1;
+    return;
+  }
+
+  fail(`Unknown docs command "${sub}". Use "docs sync" or "docs status".`);
+}

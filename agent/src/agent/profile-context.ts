@@ -1,0 +1,162 @@
+/** Shared types, schemas, and toolset filtering for AgentRuntimeFacade services. */
+import { z } from "zod";
+import type { AppConfig } from "../config/index.ts";
+import type { McpManager } from "../mcp/manager.ts";
+import type { AuthLoader } from "../providers/auth.ts";
+import type { ClaudeResets } from "../providers/claude-resets.ts";
+import type { FetchLike } from "../providers/http.ts";
+import type { ProviderRegistry } from "../providers/registry.ts";
+import type { ToolContext, ToolSchemaSpec } from "../providers/types.ts";
+import type { CommandInfo } from "../runtime.ts";
+import type { SkillsStore } from "../skills/store.ts";
+import type { CronJob } from "../tools/cron.ts";
+import type { PortalApiCall } from "../tools/groups.ts";
+import type { BuiltinToolDeps, BuiltinTools } from "../tools/index.ts";
+import type { SendMessageFn, SlackActions } from "../tools/messaging.ts";
+
+export const BUILTIN_COMMANDS: CommandInfo[] = [
+  { name: "stop", description: "Stop the running turn", skill: false },
+  { name: "compact", description: "Summarize older turns to free context space", skill: false },
+  { name: "handoff", description: "Continue in a fresh thread from a note Nako writes; add a goal or leave it to her", skill: false },
+  { name: "status", description: "Show profile, active model, and connected MCP servers", skill: false },
+  { name: "model", description: "Switch this chat to a named preset (/model preset name or /model reset)", skill: false },
+];
+
+export const PresetsSchema = z.array(
+  z.object({
+    id: z.string(),
+    name: z.string(),
+    instructions: z.string().optional(),
+    pick: z.object({ provider: z.string(), model: z.string(), effort: z.string(), speed: z.string() }),
+  }),
+);
+export type PresetEntry = z.infer<typeof PresetsSchema>[number];
+
+export const ModelBodySchema = z.looseObject({
+  presetId: z.string().optional(),
+  provider: z.string().optional(),
+  model: z.string().optional(),
+  effort: z.string().optional(),
+  speed: z.enum(["", "normal", "fast", "ultrafast"]).optional(),
+  reset: z.boolean().optional(),
+});
+
+/** The model a chat left on a switch, kept until its next turn hands off. */
+export const SwitchSchema = z.object({ provider: z.string(), model: z.string() });
+
+export type ProfileContext = {
+  profile: string;
+  profileHome: string;
+  config: AppConfig;
+  env: Record<string, string | undefined>;
+  auth: AuthLoader;
+  registry: ProviderRegistry;
+  claudeResets: ClaudeResets;
+  skills: SkillsStore;
+  tools: BuiltinTools;
+  mcp: McpManager;
+  modelsCache: { at: number; rows: Array<{ provider: string; label: string; models: string[] }> } | null;
+};
+
+export type AgentFacadeOptions = {
+  connectMcp?: boolean;
+  fetch?: FetchLike;
+  baseUrls?: Partial<Record<string, string>>;
+  agyCommand?: string | null;
+  portalDir?: string;
+  portalApiCall?: PortalApiCall;
+  onSendMessage?: SendMessageFn;
+  slackActions?: () => SlackActions | null;
+  runCronJob?: (job: CronJob, ctx: ToolContext) => Promise<unknown>;
+  onProcessExit?: BuiltinToolDeps["onProcessExit"];
+};
+
+export type ContextAccess = {
+  getContext: (profile: string) => Promise<ProfileContext>;
+  reloadProfile: (profile: string) => Promise<void>;
+  reloadAuth: () => void;
+};
+
+/** What a Discord guest may use: searching the web, and nothing that reads this machine or the network behind it. */
+export const GUEST_TOOLS = new Set(["web_search"]);
+
+export const TOOLSET_BY_TOOL: Record<string, string> = {
+  read_file: "file",
+  write_file: "file",
+  patch: "file",
+  search_files: "file",
+  terminal: "terminal",
+  process_manage: "terminal",
+  web_search: "web",
+  web_extract: "web",
+  vision_analyze: "vision",
+  browser_exec: "browser",
+  browser_vault: "browser",
+  computer_use: "computer_use",
+  execute_code: "code_execution",
+  image_generate: "image_gen",
+  cronjob_manage: "cronjob",
+  skills_list: "skills",
+  skill_view: "skills",
+  skill_manage: "skills",
+  session_search: "session_search",
+  search_context: "session_search",
+  todo_list: "todo",
+  secret_list: "secrets",
+  secret_request: "secrets",
+  secret_share: "secrets",
+  access_manage: "access",
+  send_message: "messaging",
+  slack_message: "messaging",
+  slack_file_download: "messaging",
+  mcp_signin: "connections",
+  preset_manage: "presets",
+  spawn_thread: "groups",
+  group_list: "groups",
+  group_overview: "groups",
+  group_create: "groups",
+  group_update: "groups",
+  group_thread_update: "groups",
+  group_delete: "groups",
+  group_add: "groups",
+  group_remove: "groups",
+  user_location: "location",
+};
+
+export function filterToolsForToolsets(
+  specs: ToolSchemaSpec[],
+  enabledToolsets: readonly string[] | null | undefined,
+  configuredMcp: readonly string[],
+): ToolSchemaSpec[] {
+  if (enabledToolsets === null || enabledToolsets === undefined) return specs;
+  if (enabledToolsets.length === 0) return [];
+  const raw = new Set(enabledToolsets.map((s) => s.trim()).filter(Boolean));
+  const noMcp = raw.has("no_mcp");
+  raw.delete("no_mcp");
+  const knownMcp = new Set(configuredMcp);
+  const explicitMcp = new Set<string>();
+  for (const t of raw) {
+    const bare = t.startsWith("mcp-") ? t.slice(4) : t;
+    if (knownMcp.has(bare)) explicitMcp.add(bare);
+  }
+  const allowAllMcp = !noMcp && explicitMcp.size === 0;
+  return specs.filter((spec) => {
+    if (spec.name === "tool_search" || spec.name === "tool_describe" || spec.name === "tool_call") return true;
+    if (spec.name.startsWith("mcp__")) {
+      if (noMcp) return false;
+      const server = spec.name.slice(5).split("__")[0] ?? "";
+      return allowAllMcp || explicitMcp.has(server);
+    }
+    const ts = TOOLSET_BY_TOOL[spec.name];
+    return Boolean(ts && raw.has(ts));
+  });
+}
+
+export function toolSummary(args: Record<string, unknown>): string {
+  for (const key of ["command", "path", "url", "query", "pattern", "name", "code"]) {
+    const val = args[key];
+    if (typeof val === "string" && val.trim()) return val.trim().split("\n")[0]!.slice(0, 80);
+  }
+  const first = Object.values(args).find((v): v is string => typeof v === "string" && v.trim() !== "");
+  return (first ?? "").trim().split("\n")[0]!.slice(0, 80);
+}

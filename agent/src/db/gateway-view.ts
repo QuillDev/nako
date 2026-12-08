@@ -62,6 +62,13 @@ function standing(reactions: EventRow[]): string[] {
   return [...new Set([...on.keys()].map((k) => k.split("\u0000")[1]!))];
 }
 
+/** Messages per page of a message's surrounding conversation. */
+const CONTEXT = 40;
+export type ContextDirection = "around" | "older" | "newer";
+export type ContextRow = { message_id: string; user_name: string | null; nako: boolean; text: string; at: number; edited: boolean; deleted: boolean };
+/** Messages oldest first; `older` / `newer` say whether more lie beyond either end; `thread` marks a Slack thread. */
+export type ContextPage = { rows: ContextRow[]; older: boolean; newer: boolean; thread: boolean };
+
 /** Looks up a channel's display name on its platform. */
 export type ChannelNamer = (channel: string) => Promise<string | null>;
 
@@ -239,7 +246,7 @@ export class GatewayView {
     return { rows: page, before: page.length === limit ? page.at(-1)!.at : null };
   }
 
-  /** The channels and people the stream's pickers offer. */
+  /** The channels and people the stream's pickers offer, and the bot's own ids, so a mention of it reads as Nako. */
   async filters(profile: string) {
     const channels = await this.#db.selectFrom("platform_events").select(["platform", "channel"]).where("profile", "=", profile)
       .where("kind", "in", ["message", "sent"]).groupBy(["platform", "channel"]).execute();
@@ -250,6 +257,7 @@ export class GatewayView {
     return {
       channels: channels.map((c) => ({ platform: c.platform, channel: c.channel, name: names.get(channelNameKey(profile, c.platform, c.channel)) ?? null })),
       people: people.map((p) => ({ platform: p.platform, user: p.user_id!, name: p.user_name ?? null })),
+      bots: await this.#botIds(profile),
     };
   }
 
@@ -288,6 +296,87 @@ export class GatewayView {
       user_name: nako ? "Nako" : nameOf(self), nako, text: self.text ?? "", at: Number(self.at), backfilled: Number(self.backfilled) === 1,
       session: self.session_id ?? replies.find((r) => r.session_id)?.session_id ?? null,
       in_reply_to: source ? { user_name: source.user_name, text: source.text } : null, events, reactions: [...seen.values()],
+    };
+  }
+
+  /**
+   * The conversation a message sits in, a page at a time: `around` it, or `older` / `newer` than it.
+   * A Slack thread reply's conversation is its thread; any other Slack message's is the channel's
+   * top-level messages. A Discord channel and a portal chat are one conversation each.
+   */
+  async context(profile: string, platform: string, channel: string, messageId: string, dir: ContextDirection = "around"): Promise<ContextPage | null> {
+    if (platform === "portal") return this.#portalContext(profile, channel, messageId, dir);
+    const self = (await this.#db.selectFrom("platform_events").selectAll().where("profile", "=", profile).where("platform", "=", platform)
+      .where("channel", "=", channel).where("message_id", "=", messageId).where("kind", "in", ["message", "sent"])
+      .orderBy("id").executeTakeFirst()) as unknown as EventRow | undefined;
+    if (!self) return null;
+    const thread = self.thread_id && self.thread_id !== self.message_id ? self.thread_id : null;
+    const base = () => {
+      let q = this.#db.selectFrom("platform_events").selectAll().where("profile", "=", profile).where("platform", "=", platform)
+        .where("channel", "=", channel).where("kind", "in", ["message", "sent"]);
+      if (platform === "slack") {
+        q = thread
+          ? q.where((eb) => eb.or([eb("thread_id", "=", thread), eb("message_id", "=", thread)]))
+          : q.where((eb) => eb.or([eb("thread_id", "is", null), eb("thread_id", "=", eb.ref("message_id"))]));
+      }
+      return q;
+    };
+    const at = Number(self.at), id = Number(self.id);
+    const older = (limit: number) => base().where((eb) => eb.or([eb("at", "<", at), eb.and([eb("at", "=", at), eb("id", "<", id)])]))
+      .orderBy("at", "desc").orderBy("id", "desc").limit(limit).execute() as unknown as Promise<EventRow[]>;
+    const newer = (limit: number) => base().where((eb) => eb.or([eb("at", ">", at), eb.and([eb("at", "=", at), eb("id", ">", id)])]))
+      .orderBy("at").orderBy("id").limit(limit).execute() as unknown as Promise<EventRow[]>;
+    const before = dir === "newer" ? [] : await older(dir === "around" ? CONTEXT / 2 + 1 : CONTEXT + 1);
+    const after = dir === "older" ? [] : await newer(dir === "around" ? CONTEXT / 2 + 1 : CONTEXT + 1);
+    const keep = dir === "around" ? CONTEXT / 2 : CONTEXT;
+    const picked = [...before.slice(0, keep).toReversed(), ...(dir === "around" ? [self] : []), ...after.slice(0, keep)];
+    // One row per message: a backfill can log a message a second time.
+    const seen = new Set<string>();
+    const rows = picked.filter((r) => r.message_id && !seen.has(r.message_id) && seen.add(r.message_id));
+    const ids = rows.map((r) => r.message_id!);
+    const changes = ids.length === 0 ? [] : (await this.#db.selectFrom("platform_events").select(["kind", "message_id", "text"]).where("profile", "=", profile)
+      .where("platform", "=", platform).where("channel", "=", channel).where("kind", "in", ["edited", "deleted"]).where("message_id", "in", ids)
+      .orderBy("id").execute());
+    const names = await this.#userNames(profile, rows.filter((r) => !r.user_name && r.user_id).map((r) => r.user_id!));
+    return {
+      thread: thread !== null,
+      older: dir !== "newer" && before.length > keep,
+      newer: dir !== "older" && after.length > keep,
+      rows: rows.map((r) => {
+        const nako = r.kind === "sent";
+        const edits = nako ? [] : changes.filter((c) => c.kind === "edited" && c.message_id === r.message_id);
+        return {
+          message_id: r.message_id!, user_name: nako ? "Nako" : r.user_name ?? (r.user_id ? names.get(r.user_id) ?? r.user_id : null), nako,
+          text: edits.at(-1)?.text || r.text || "", at: Number(r.at), edited: edits.length > 0,
+          deleted: changes.some((c) => c.kind === "deleted" && c.message_id === r.message_id),
+        };
+      }),
+    };
+  }
+
+  async #portalContext(profile: string, session: string, id: string, dir: ContextDirection): Promise<ContextPage | null> {
+    const anchor = Number(id);
+    if (!Number.isSafeInteger(anchor)) return null;
+    const base = () => this.#db.selectFrom("messages as m").innerJoin("sessions as s", "s.id", "m.session_id")
+      .select(["m.id", "m.role", "m.content", "m.timestamp"]).where("s.source", "=", "portal").where("s.profile_name", "=", profile)
+      .where("m.session_id", "=", session).where("m.display_kind", "is", null)
+      // The same rows the stream shows: a person's words and Nako's finished replies.
+      .where((eb) => eb.or([
+        eb.and([eb("m.role", "=", "user"), eb.or([eb("m.sender_type", "is", null), eb("m.sender_type", "=", "user")])]),
+        eb.and([eb("m.role", "=", "assistant"), eb("m.tool_calls", "is", null), eb("m.content", "<>", "")]),
+      ]));
+    const self = await base().where("m.id", "=", anchor).executeTakeFirst();
+    if (!self) return null;
+    const keep = dir === "around" ? CONTEXT / 2 : CONTEXT;
+    const before = dir === "newer" ? [] : await base().where("m.id", "<", anchor).orderBy("m.id", "desc").limit(keep + 1).execute();
+    const after = dir === "older" ? [] : await base().where("m.id", ">", anchor).orderBy("m.id").limit(keep + 1).execute();
+    const rows = [...before.slice(0, keep).toReversed(), ...(dir === "around" ? [self] : []), ...after.slice(0, keep)];
+    return {
+      thread: false, older: before.length > keep, newer: after.length > keep,
+      rows: rows.map((m) => {
+        const nako = m.role === "assistant";
+        return { message_id: String(m.id), user_name: nako ? "Nako" : "You", nako, text: m.content ?? "", at: Number(m.timestamp), edited: false, deleted: false };
+      }),
     };
   }
 

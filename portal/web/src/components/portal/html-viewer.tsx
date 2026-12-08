@@ -1,6 +1,6 @@
 import { DownloadIcon, Maximize2Icon, XIcon } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
-import { DialogClose } from "@/components/ui/dialog"
+import { DialogClose } from "nakomponents"
 import { Skeleton } from "@/components/ui/skeleton"
 
 // Runs in an opaque origin (no portal cookies/storage/DOM access) while letting scripts, styles and links work.

@@ -1,13 +1,12 @@
-import { AlertCircleIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, ClockIcon, CopyIcon, CornerDownLeftIcon, FileIcon, ForwardIcon, ImageOffIcon, LoaderCircleIcon, LoaderIcon, PauseIcon, ThumbsDownIcon, ThumbsUpIcon, Volume2Icon, XIcon } from "lucide-react"
+import { AlertCircleIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, ClockIcon, CopyIcon, CornerDownLeftIcon, FileIcon, ForwardIcon, HammerIcon, ImageOffIcon, LoaderCircleIcon, LoaderIcon, PauseIcon, ThumbsDownIcon, ThumbsUpIcon, Volume2Icon, XIcon } from "lucide-react"
 import { createContext, memo, type MouseEvent, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react"
 import { useStickToBottomContext } from "use-stick-to-bottom"
 import { ChainOfThought, ChainOfThoughtContent, ChainOfThoughtHeader, ChainOfThoughtStep } from "@/components/ai-elements/chain-of-thought"
 import { Message, MessageContent, MessageResponse } from "@/components/ai-elements/message"
 import { Reasoning, ReasoningContent, ReasoningTrigger } from "@/components/ai-elements/reasoning"
 import { Shimmer } from "@/components/ai-elements/shimmer"
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogTitle, Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "nakomponents"
 import { Skeleton } from "@/components/ui/skeleton"
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { api, downloadUrl, fileUrl } from "@/lib/api"
 import { SharedSecret } from "./secrets"
 import { GroupMention, markdownComponents, ReplyPrs } from "./markdown-link"
@@ -154,7 +153,7 @@ const Steps = memo(function Steps({ steps }: { steps: Step[] }) {
   const label = `${steps.length} tool ${steps.length === 1 ? "call" : "calls"}`
   return (
     <ChainOfThought className="-my-2" defaultOpen={false}>
-      <ChainOfThoughtHeader className="w-fit" onClick={stopScroll}>{label}</ChainOfThoughtHeader>
+      <ChainOfThoughtHeader className="w-fit" icon={HammerIcon} onClick={stopScroll}>{label}</ChainOfThoughtHeader>
       <ChainOfThoughtContent>
         {steps.map(s => (
           <ChainOfThoughtStep
@@ -765,14 +764,28 @@ const LiveTail = memo(function LiveTail({
     const turn = messages.slice(messages.findLastIndex(m => m.role === "user") + 1)
     return new Set(turn.filter(m => m.role === "assistant").map(m => m.text.trim()))
   }, [messages])
+  const savedTools = useMemo(() => new Set(messages.flatMap(m => (m.role === "tool" && m.tool_call_id ? [m.tool_call_id] : []))), [messages])
   const written = live?.messages.filter(m => m.text.trim() && !saved.has(m.text.trim())) ?? []
   const pending = written
+  // Each message sits after the tool calls she had started when she wrote it.
+  const tools = live?.tools ?? []
+  const stepsBetween = (from: number, to: number): Step[] =>
+    tools.slice(from, to).filter(t => !savedTools.has(t.id)).map((t, i) => ({ key: t.id || String(from + i), name: t.name, context: oneLine(t.context), state: t.state }))
+  let shownTools = 0
+  const rows: ReactNode[] = []
+  pending.forEach((m, i) => {
+    const upTo = Math.max(shownTools, Math.min(m.after ?? 0, tools.length))
+    const steps = stepsBetween(shownTools, upTo)
+    if (steps.length) rows.push(<Steps key={`live-tools-${shownTools}`} steps={steps} />)
+    shownTools = upTo
+    rows.push(<Assistant key={m.id} session={session} streaming={running && i === pending.length - 1 && shownTools === tools.length} text={m.text} />)
+  })
+  const rest = stepsBetween(shownTools, tools.length)
+  if (rest.length) rows.push(<Steps key={`live-tools-${shownTools}`} steps={rest} />)
   return (
     <>
-      {pending.map((m, i) => (
-        <Assistant key={m.id} session={session} streaming={running && i === pending.length - 1} text={m.text} />
-      ))}
-      {running && !pending.length && (
+      {rows}
+      {running && (!pending.length || shownTools < tools.length) && (
         <Shimmer className="self-start text-sm">{live?.tools.some(t => t.id === "handoff" && t.state === "running") ? "starting a new thread…" : "working…"}</Shimmer>
       )}
     </>
@@ -832,7 +845,8 @@ export const Transcript = memo(function Transcript({
   compact?: boolean
   onRetry?: (clientId: string) => void
 }) {
-  const votes = useChatVotes(session, !compact)
+  // A message shown outside its chat (the gateway log) has no session to vote in.
+  const votes = useChatVotes(session, !compact && session !== "")
   const sessionPrs = useMemo(() => {
     const known: PrRepos = new Map()
     for (const link of prs ?? []) {

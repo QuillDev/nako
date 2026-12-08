@@ -42,7 +42,6 @@ async function setup(answer: (last: string) => Step[]) {
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   ensureProfileDirs(root);
   writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
-  writeFileSync(join(root, "config.yaml"), "model:\n  provider: anthropic\n  default: claude-sonnet-5-5\n", "utf8");
   const systems: string[] = [];
   const fetch = async (_url: unknown, options?: { body?: string }) => {
     const body = JSON.parse(options?.body ?? "{}") as { system?: unknown; messages?: unknown[] };
@@ -54,6 +53,7 @@ async function setup(answer: (last: string) => Step[]) {
   const steered: string[] = [];
   const db = await openDatabase(":memory:");
   const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
+  await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
   runtime.facade = createAgentFacade(runtime, {
     connectMcp: false, fetch: fetch as never, agyCommand: null,
     onSendMessage: async ({ target, message }) => {

@@ -264,7 +264,7 @@ describe("skills, sessions, todo, cron", () => {
     expect((await call("skill_view", { name: "deploy", file_path: "references/steps.md" })).content).toBe("step 1");
   });
 
-  test("session_search finds past messages and reads a session", async () => {
+  test("session_search finds past messages and reads a session within the active profile", async () => {
     const home = tempDir();
     const appDb = await openDatabase(":memory:");
     cleanups.push(() => appDb.close());
@@ -272,14 +272,29 @@ describe("skills, sessions, todo, cron", () => {
     const s = await sessions.createSession({ source: "portal", title: "Kysely talk" });
     await sessions.appendMessage({ sessionId: s.id, role: "user", content: "How do I migrate to Kysely?" });
     await sessions.appendMessage({ sessionId: s.id, role: "assistant", content: "Start with the schema." });
+    const other = await sessions.createSession({ source: "portal", title: "Work Kysely", profileName: "work" });
+    await sessions.appendMessage({ sessionId: other.id, role: "user", content: "Work note on how to migrate to Kysely." });
     const { registry } = createBuiltinTools({ profileHome: home, sessions });
-    const c = { sessionId: "now", profileName: "default", profileHome: home, cwd: home };
+    const defCtx = { sessionId: "now", profileName: "default", profileHome: home, cwd: home };
+    const workCtx = { sessionId: "work-now", profileName: "work", profileHome: home, cwd: home };
 
-    const hits = (await registry.call("session_search", { query: "migrate kysely" }, c)) as Any;
+    const hits = (await registry.call("session_search", { query: "migrate kysely" }, defCtx)) as Any;
     expect(hits.results).toHaveLength(1);
     expect(hits.results[0]).toMatchObject({ session_id: s.id, title: "Kysely talk", role: "user" });
-    const read = (await registry.call("session_search", { session_id: s.id, limit: 1, offset: 1 }, c)) as Any;
+    const read = (await registry.call("session_search", { session_id: s.id, limit: 1, offset: 1 }, defCtx)) as Any;
     expect(read.messages.map((m: Any) => m.content)).toEqual(["Start with the schema."]);
+    expect(await registry.call("session_search", { session_id: other.id }, defCtx)).toEqual({ error: `No session ${other.id}` });
+
+    const workHits = (await registry.call("session_search", { query: "migrate kysely" }, workCtx)) as Any;
+    expect(workHits.results.map((r: Any) => r.session_id)).toEqual([other.id]);
+    expect(await registry.call("session_search", { session_id: s.id }, workCtx)).toEqual({ error: `No session ${s.id}` });
+
+    // Portal search filters by profile before applying its internal hit cap.
+    for (let i = 0; i < 105; i++) {
+      await sessions.appendMessage({ sessionId: s.id, role: "user", content: `crowded token kysely ${i}` });
+    }
+    const workPortal = await sessions.searchPortalSessions("kysely", "work");
+    expect(workPortal.map((r) => r.id)).toEqual([other.id]);
   });
 
   test("todo_list replaces and merges per session", async () => {
@@ -315,6 +330,24 @@ describe("skills, sessions, todo, cron", () => {
     expect((await call("cronjob_manage", { action: "remove", job_id: created.created.id })).removed).toBe(created.created.id);
     expect((await call("cronjob_manage", { action: "list" })).jobs.map((j: Any) => j.name)).toEqual(["email-watch"]);
     expect((await call("cronjob_manage", { action: "create", prompt: "x", preset: "Daily coding", schedule: "whenever" })).error).toContain("Unrecognized schedule");
+  });
+
+  test("cronjob_manage rejects a preset that doesn't exist instead of failing at run time", async () => {
+    const home = tempDir();
+    const presets = [{ id: "p1", name: "Daily coding" }, { id: "p2", name: "Deep work" }];
+    const built = createBuiltinTools({ profileHome: home, listPresets: async () => presets });
+    cleanups.push(() => built.shutdown());
+    const ctx: ToolContext = { sessionId: "s1", profileName: "default", profileHome: home, cwd: home };
+    const call = async (args: unknown) => (await built.registry.call("cronjob_manage", args, ctx)) as Any;
+
+    const bad = await call({ action: "create", prompt: "ping", preset: "default", schedule: "2026-12-05T10:00:00" });
+    expect(bad.error).toBe('Unknown preset "default". Available presets: Daily coding, Deep work');
+    expect((await call({ action: "list" })).jobs).toEqual([]);
+
+    const byName = await call({ action: "create", prompt: "ping", preset: "daily CODING", schedule: "every 1h" });
+    expect(byName.created.preset).toBe("daily CODING");
+    expect((await call({ action: "create", prompt: "ping", preset: "p2", schedule: "every 1h" })).created).toBeDefined();
+    expect((await call({ action: "edit", job_id: byName.created.id, preset: "nope" })).error).toContain('Unknown preset "nope"');
   });
 
   test("cron expressions fire on the next matching local time", () => {

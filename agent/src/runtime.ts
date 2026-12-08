@@ -10,8 +10,10 @@ import { fitImageForModelSync, sniffImageType } from "./tools/vision.ts";
 import { type MessageSender, SessionStore } from "./db/sessions.ts";
 import { GatewayView } from "./db/gateway-view.ts";
 import { PlatformLog } from "./db/platform-log.ts";
+import { PortalStateStore } from "./db/portal-state.ts";
 import { VoteStore } from "./db/votes.ts";
 import { AccessStore } from "./db/access.ts";
+import { ConfigStore } from "./db/config.ts";
 import { readBuildInfo } from "./build-info.ts";
 import { runTraced, span, TurnTrace } from "./trace.ts";
 import { SecretsVault } from "./vault/vault.ts";
@@ -46,6 +48,7 @@ export type ActiveTurnSnapshot = {
   chat: string;
   tools: ToolEvent[];
   queued: QueuedMessage[];
+  requests?: Array<AskRequest & { id: string }>;
 };
 
 export type InboundAccepted = {
@@ -255,7 +258,12 @@ type ActiveTurn = {
   queued: QueuedMessage[];
 };
 
-type PendingAsk = { resolve: (value: unknown) => void; reject: (error: Error) => void };
+type PendingAsk = {
+  sessionId: string;
+  request: AskRequest & { id: string };
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+};
 
 type ChatOptions = { title?: string | null; profile?: string; cwd?: string | null; userId?: string | null; displayName?: string | null; chatType?: string };
 
@@ -276,8 +284,10 @@ export class NakoRuntime {
   readonly store: SessionStore;
   readonly votes: VoteStore;
   readonly access: AccessStore;
+  readonly config: ConfigStore;
   readonly platformLog: PlatformLog;
   readonly gatewayView: GatewayView;
+  readonly portalState: PortalStateStore;
   facade: AgentRuntimeFacade;
   #profile: string;
   readonly #vaults = new Map<string, SecretsVault>();
@@ -294,6 +304,8 @@ export class NakoRuntime {
     this.store = new SessionStore(options.database);
     this.votes = new VoteStore(this.store);
     this.access = new AccessStore(this.store);
+    this.config = new ConfigStore(this.store);
+    this.portalState = new PortalStateStore(options.database);
     this.platformLog = new PlatformLog(this.store);
     this.gatewayView = new GatewayView(this.store);
     this.facade = options.facade ?? createStubFacade();
@@ -392,16 +404,18 @@ export class NakoRuntime {
     }));
   }
 
-  /** Active portal turns with their live tools and queued steering messages, for reconnect sync. */
+  /** Active portal turns with their live tools, queued steering messages and open requests, for reconnect sync. */
   activePortalTurns(): ActiveTurnSnapshot[] {
     const out: ActiveTurnSnapshot[] = [];
     for (const [session, entry] of this.#turns) {
       if (entry.platform !== "portal") continue;
+      const requests = [...this.#asks.values()].filter((ask) => ask.sessionId === session).map((ask) => ask.request);
       out.push({
         session,
         chat: entry.chatId,
         tools: [...entry.tools.values()],
         queued: entry.queued.map((item) => ({ id: item.id, text: item.text, timestamp: item.timestamp })),
+        ...(requests.length ? { requests } : {}),
       });
     }
     return out;
@@ -650,10 +664,20 @@ export class NakoRuntime {
   async #continueHandoff(from: SessionRow, profile: string, settings: TurnSettings, sink: TurnSink, handoff: Handoff,
     queued: QueuedSteer[]): Promise<TurnOutput> {
     const next = await span("hand off thread", () => this.store.handOff(from.id));
+    if (!next) {
+      // Another turn already continued this chat. Messages only this turn held go to that thread.
+      const live = (await this.store.liveSession(from.id)) ?? from;
+      for (const message of queued) {
+        await this.store.appendMessage({ sessionId: live.id, role: "user", content: message.content, promptImages: message.promptImages, sender: message.sender });
+      }
+      const output: TurnOutput = { text: "", outcome: "success", persisted: true };
+      await sink.finished?.(live, output);
+      return output;
+    }
     const name = (from.title ?? "").replace(/\s+/g, " ").replaceAll('"', "'").slice(0, 80) || "untitled";
     await this.store.appendMessage({
       sessionId: next.id, role: "user", sender: { type: "agent", id: from.id }, displayKind: HANDOFF_KIND,
-      content: `[Handed off from the previous thread "${name}" (session ${from.id}). Your note is below. For anything it leaves out, query the old thread with history_query, e.g. SELECT role, content FROM messages WHERE session_id = '${from.id}' ORDER BY id DESC LIMIT 20, or search it by adding AND content LIKE '%word%'.]\n\n${handoff.note}`,
+      content: `[Handed off from the previous thread "${name}" (session ${from.id}). Your note is below. For anything it leaves out, query the old thread with search_context, e.g. sql: SELECT who, text FROM context_chat WHERE place_id = '${from.id}' ORDER BY at DESC LIMIT 20, or search it by adding AND text LIKE '%word%'.]\n\n${handoff.note}`,
     });
     // Unanswered messages already show above the divider; queued ones were never saved, so they show here.
     for (const message of handoff.pending) {
@@ -731,8 +755,9 @@ export class NakoRuntime {
     if (!sink.ask) throw new Error("Nobody is here to answer that");
     signal.throwIfAborted();
     const id = randomUUID().replaceAll("-", "");
+    const payload = { id, method: request.method, params: request.params, private: request.private ?? {} };
     const answered = new Promise<unknown>((resolve, reject) => {
-      this.#asks.set(id, { resolve, reject });
+      this.#asks.set(id, { sessionId: session.id, request: payload, resolve, reject });
     });
     const cancel = () => this.#asks.get(id)?.reject(signal.reason);
     signal.addEventListener("abort", cancel, { once: true });

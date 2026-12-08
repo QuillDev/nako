@@ -1,6 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react"
 import { d, type Infer, type Decoder } from "@/lib/decode"
 import { api } from "@/lib/api"
+import { createSignal } from "@/lib/external-store"
 import { favorite, favoriteId, type ModelFavorite } from "@/lib/model-favorites"
 
 const selection = d.object({ provider: d.string().min(1), model: d.string().min(1), effort: d.string(), speed: d.string() })
@@ -10,16 +11,11 @@ const picks = d.object({ presets: d.array(d.unknown()), favorites: d.array(d.unk
 
 // Presets and starred models live on the portal server, so every device shows the same ones.
 let state: { presets: ModelPreset[]; favorites: ModelFavorite[] } = { presets: [], favorites: [] }
-const listeners = new Set<() => void>()
+const signal = createSignal()
 let loading: Promise<void> | null = null
 let loadState: "pending" | "ready" | "failed" = "pending"
 
-export const usePicksLoadState = () => useSyncExternalStore(subscribe, () => loadState)
-
-function subscribe(update: () => void) {
-  listeners.add(update)
-  return () => { listeners.delete(update) }
-}
+export const usePicksLoadState = () => useSyncExternalStore(signal.subscribe, () => loadState)
 
 function valid<T>(schema: Decoder<T>, entries: unknown[]) {
   return entries.flatMap(entry => {
@@ -32,7 +28,7 @@ function apply(raw: unknown) {
   const parsed = picks.parse(raw)
   loadState = "ready"
   state = { presets: valid(preset, parsed.presets), favorites: valid(favorite, parsed.favorites) }
-  listeners.forEach(update => update())
+  signal.emit()
 }
 
 // Older builds kept presets and favorites in this browser only. Hand the server any it
@@ -61,14 +57,14 @@ async function adoptLegacy() {
 // Read the saved picks again, e.g. when the picker opens after another device changed them.
 export function refreshModelPicks() {
   loading ??= api<unknown>("/api/model-picks").then(apply).then(adoptLegacy).catch(() => {
-    if (loadState !== "ready") { loadState = "failed"; listeners.forEach(update => update()) }
+    if (loadState !== "ready") { loadState = "failed"; signal.emit() }
   }).finally(() => { loading = null })
   return loading
 }
 
 function useModelPicks() {
   useEffect(() => { void refreshModelPicks() }, [])
-  return useSyncExternalStore(subscribe, () => state)
+  return useSyncExternalStore(signal.subscribe, () => state)
 }
 
 export function useModelPresets() {

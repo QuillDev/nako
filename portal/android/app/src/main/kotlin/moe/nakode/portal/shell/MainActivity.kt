@@ -51,6 +51,7 @@ import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.launch
 import moe.nakode.portal.R
 import moe.nakode.portal.bubble.Bubble
+import moe.nakode.portal.location.LocationReporter
 import moe.nakode.portal.notify.AlertService
 import moe.nakode.portal.update.AppUpdater
 
@@ -73,6 +74,26 @@ class MainActivity : ComponentActivity() {
 
     private val askNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         startListening()
+    }
+
+    private val askBackgroundLocation = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        startListening()
+        AlertService.running?.refreshLocation()
+        notifyLocationChanged()
+    }
+
+    private val askLocation = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        if (LocationReporter.hasForegroundPermission(this)) {
+            startListening()
+            AlertService.running?.refreshLocation()
+            notifyLocationChanged()
+            if (!LocationReporter.hasBackgroundPermission(this)) {
+                askBackgroundLocation.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+            }
+        } else {
+            preferences.edit { putBoolean(LocationReporter.KEY_ON, false) }
+            notifyLocationChanged()
+        }
     }
 
     private var origin: ServerOrigin?
@@ -114,6 +135,8 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         val server = origin ?: return
         startListening()
+        AlertService.running?.refreshLocation()
+        notifyLocationChanged()
         lifecycleScope.launch { updater.checkAndInstall(server, this@MainActivity) }
     }
 
@@ -163,8 +186,12 @@ class MainActivity : ComponentActivity() {
             askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
             return
         }
-        // The bubble lives in the same service, so it keeps it running even with alerts off.
-        if (granted || Bubble.enabled(this)) AlertService.start(this)
+        // The bubble and location sharing live in the same service, so they keep it running even with alerts off.
+        if (granted || Bubble.enabled(this) || LocationReporter.enabled(this)) AlertService.start(this)
+    }
+
+    private fun notifyLocationChanged() {
+        webView?.evaluateJavascript("window.dispatchEvent(new Event('nako-location'))", null)
     }
 
     /** What the web app's Settings can ask the shell: the app's own alerts, which web push can't do here. */
@@ -187,6 +214,47 @@ class MainActivity : ComponentActivity() {
                 }
                 if (on) startListening()
                 AlertService.running?.refreshBubble()
+            }
+        }
+
+        /** Background phone location sharing: "on" when switched on and location permission is granted. */
+        @JavascriptInterface
+        fun location(): String = if (LocationReporter.enabled(this@MainActivity)) "on" else "off"
+
+        /** Switches phone location sharing; turning it on asks for foreground then background location permission. */
+        @JavascriptInterface
+        fun setLocation(on: Boolean) {
+            runOnUiThread {
+                preferences.edit { putBoolean(LocationReporter.KEY_ON, on) }
+                if (!on) {
+                    val running = AlertService.running
+                    if (running != null) {
+                        running.refreshLocation(clearWhenOff = true)
+                    } else {
+                        origin?.let { LocationReporter.clearRemote(it) }
+                    }
+                    notifyLocationChanged()
+                    return@runOnUiThread
+                }
+                if (!LocationReporter.hasForegroundPermission(this@MainActivity)) {
+                    val askedBefore = preferences.getBoolean(KEY_ASKED_LOCATION, false)
+                    val canPrompt = !askedBefore ||
+                        shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION) ||
+                        shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_COARSE_LOCATION)
+                    if (canPrompt) {
+                        preferences.edit { putBoolean(KEY_ASKED_LOCATION, true) }
+                        askLocation.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+                    } else {
+                        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                    }
+                    return@runOnUiThread
+                }
+                startListening()
+                AlertService.running?.refreshLocation()
+                notifyLocationChanged()
+                if (!LocationReporter.hasBackgroundPermission(this@MainActivity)) {
+                    askBackgroundLocation.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                }
             }
         }
 
@@ -411,6 +479,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_SESSION = "session"
+        private const val KEY_ASKED_LOCATION = "asked_location"
 
         /** Whether the app is on screen; the bubble stays away while it is. */
         var visible = false

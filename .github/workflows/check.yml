@@ -1,0 +1,67 @@
+name: Check
+
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - name: Install agent dependencies
+        working-directory: agent
+        run: bun install --frozen-lockfile
+      - name: Run agent checks
+        working-directory: agent
+        run: bun run check
+
+  portal-server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - name: Install dependencies
+        run: |
+          (cd agent && bun install --frozen-lockfile)
+          (cd portal/server && bun install --frozen-lockfile)
+      - name: Run portal server checks
+        working-directory: portal/server
+        run: bun run check
+
+  portal-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - name: Install portal web dependencies
+        working-directory: portal/web
+        run: bun install --frozen-lockfile
+      - name: Run portal web checks and build
+        working-directory: portal/web
+        run: bun run check && bun run build

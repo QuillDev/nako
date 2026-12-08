@@ -6,19 +6,19 @@ use crate::backend::BackendCmd;
 use crate::config::ThemePref;
 use crate::icons;
 use crate::state::{AppState, SettingsPage};
-use crate::theme::NakoColors;
-use crate::ui::{needs_custom_window_controls, window_controls};
+use crate::theme::accent_soft;
+use crate::ui::{is_phone, page_header, page_header_with_back, skeleton};
 use rune::{Color, Cx, El, Icon, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
-    Switch, TextInput, scroll_bar,
+    SegmentedControl, Switch, TextInput, scroll_bar,
 };
 
 const NAV_GROUPS: &[(&str, &[(SettingsPage, &Icon)])] = &[
     (
         "App",
         &[
-            (SettingsPage::General, &icons::SLIDERS),
+            (SettingsPage::General, &icons::SLIDERS_HORIZONTAL),
             (SettingsPage::Notifications, &icons::BELL),
             (SettingsPage::Account, &icons::USER),
         ],
@@ -27,22 +27,17 @@ const NAV_GROUPS: &[(&str, &[(SettingsPage, &Icon)])] = &[
         "Nako",
         &[
             (SettingsPage::Models, &icons::SPARKLES),
+            (SettingsPage::Errors, &icons::CIRCLE_ALERT),
+            (SettingsPage::Performance, &icons::GAUGE),
+            (SettingsPage::Usage, &icons::CHART_LINE),
+            (SettingsPage::Logs, &icons::SCROLL_TEXT),
             (SettingsPage::Providers, &icons::PLUG),
-            (SettingsPage::Secrets, &icons::KEY),
+            (SettingsPage::Secrets, &icons::KEY_ROUND),
             (SettingsPage::Mcp, &icons::BLOCKS),
         ],
     ),
     (
-        "Activity",
-        &[
-            (SettingsPage::Errors, &icons::ALERT),
-            (SettingsPage::Performance, &icons::GAUGE),
-            (SettingsPage::Usage, &icons::CHART),
-            (SettingsPage::Logs, &icons::SCROLL),
-        ],
-    ),
-    (
-        "Workspace",
+        "Machines",
         &[
             (SettingsPage::Desktops, &icons::MONITOR),
             (SettingsPage::Environments, &icons::BOXES),
@@ -54,79 +49,88 @@ pub fn view(
     s: &AppState,
     page: SettingsPage,
     k: &Kit,
-    c: &NakoColors,
     cx: &mut Cx<AppState>,
     layer: &mut Vec<El>,
 ) -> El {
-    let insets = cx.chrome_insets();
-    let mut top = row()
-        .key("settings-header")
-        .w_full()
-        .h(insets.height.max(46.0))
-        .px(12.0)
-        .center_y()
-        .gap(8.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], c.border)
-        .window_drag();
+    let phone = is_phone(cx);
+    let safe = cx.safe_area();
+    let show_detail = !phone || s.settings_mobile_detail;
 
-    if !s.sidebar_open && insets.leading > 0.0 {
-        top = top.child(el().w(insets.leading));
-    }
-    if !s.sidebar_open {
-        top = top.child(
-            IconButton::new(&icons::SIDEBAR_LEFT)
-                .variant(IconButtonVariant::Ghost)
-                .label("Show chats")
-                .on_press(|s: &mut AppState| s.toggle_sidebar())
-                .build(k),
-        );
-    }
-
-    top = top
-        .child(
-            IconButton::new(&icons::ARROW_LEFT)
-                .variant(IconButtonVariant::Ghost)
-                .label("Back to chat")
-                .on_press_tx(|s: &mut AppState, tx| s.back_from_page(tx))
-                .build(k),
-        )
-        .child(icon(&icons::SETTINGS, 16.0).color(c.primary))
-        .child(
-            text(format!("Settings · {}", page.label()))
-                .font(k.ty.body_medium)
-                .color(c.fg)
-                .grow(1.0)
-                .truncate(),
-        )
-        .child(
+    let mut trailing = Vec::new();
+    if show_detail {
+        trailing.push(
             IconButton::new(&icons::REFRESH)
                 .variant(IconButtonVariant::Ghost)
                 .label("Refresh settings page")
                 .on_press(move |s: &mut AppState| s.load_settings_page(page))
-                .build(k),
+                .build(k)
+                .key("settings-refresh-btn"),
         );
-
-    if let Some(controls) = window_controls(c, needs_custom_window_controls()) {
-        top = top.child(controls);
     }
 
-    let mut content_col = col().w_full().max_w(820.0).gap(16.0).px(24.0).py(20.0);
+    let top = if phone && s.settings_mobile_detail {
+        page_header_with_back(
+            "settings-header",
+            page.label(),
+            s,
+            k,
+            cx,
+            Some(|s: &mut AppState| s.settings_mobile_detail = false),
+            trailing,
+        )
+    } else {
+        page_header("settings-header", "Settings", s, k, cx, trailing)
+    };
+
+    if phone && !s.settings_mobile_detail {
+        return col()
+            .key("settings-view")
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .w_full()
+            .h_full()
+            .fill(k.c.bg_base)
+            .child(top)
+            .child(nav_rail(s, page, k, true, safe[2]));
+    }
+
+    let pad_x = if phone { 16.0 } else { 24.0 };
+    let mut content_col = col()
+        .w_full()
+        .gap(10.0)
+        .px(pad_x)
+        .pt(8.0)
+        .pb(28.0 + safe[2]);
+    if page != SettingsPage::Logs {
+        content_col = content_col.max_w(576.0);
+    }
+
+    if !phone {
+        content_col = content_col.child(
+            text(page.label())
+                .font(k.ty.body_medium)
+                .color(k.c.text_base)
+                .pb(6.0),
+        );
+    }
 
     if let Some(ref err) = s.banner_error {
         content_col = content_col.child(
             row()
+                .key("settings-banner-error")
                 .w_full()
                 .center_y()
                 .gap(8.0)
                 .px(12.0)
                 .py(8.0)
                 .radius(8.0)
-                .fill(c.destructive.alpha(0.14))
-                .border(1.0, c.destructive.alpha(0.35))
+                .fill(k.c.danger.bg)
+                .border(1.0, k.c.danger.border)
                 .child(
                     text(err)
                         .font(k.ty.text_small)
-                        .color(c.destructive)
+                        .color(k.c.danger.fg)
                         .grow(1.0)
                         .wrap(),
                 )
@@ -143,18 +147,19 @@ pub fn view(
     if let Some(ref notice) = s.settings.notice {
         content_col = content_col.child(
             row()
+                .key("settings-notice")
                 .w_full()
                 .center_y()
                 .gap(8.0)
                 .px(12.0)
                 .py(8.0)
                 .radius(8.0)
-                .fill(c.primary_soft)
-                .border(1.0, c.primary.alpha(0.35))
+                .fill(accent_soft(k))
+                .border(1.0, k.c.bg_accent.alpha(0.35))
                 .child(
                     text(notice)
                         .font(k.ty.text_small)
-                        .color(c.fg)
+                        .color(k.c.text_base)
                         .grow(1.0)
                         .wrap(),
                 )
@@ -169,105 +174,130 @@ pub fn view(
     }
 
     let page_body = match page {
-        SettingsPage::General => general_page(s, k, c),
-        SettingsPage::Notifications => notifications_page(s, k, c),
-        SettingsPage::Account => account_page(s, k, c),
-        SettingsPage::Models => models::view(s, k, c, layer),
-        SettingsPage::Errors => observability::errors_page(s, k, c),
-        SettingsPage::Performance => observability::performance_page(s, k, c),
-        SettingsPage::Usage => observability::usage_page(s, k, c),
-        SettingsPage::Logs => observability::logs_page(s, k, c),
-        SettingsPage::Providers => integrations::providers_page(s, k, c),
-        SettingsPage::Secrets => integrations::secrets_page(s, k, c),
-        SettingsPage::Mcp => integrations::mcp_page(s, k, c),
-        SettingsPage::Desktops => integrations::desktops_page(s, k, c),
-        SettingsPage::Environments => integrations::environments_page(s, k, c),
+        SettingsPage::General => general_page(s, k),
+        SettingsPage::Notifications => notifications_page(s, k),
+        SettingsPage::Account => account_page(s, k),
+        SettingsPage::Models => models::view(s, k, layer),
+        SettingsPage::Errors => observability::errors_page(s, k),
+        SettingsPage::Performance => observability::performance_page(s, k),
+        SettingsPage::Usage => observability::usage_page(s, k),
+        SettingsPage::Logs => observability::logs_page(s, k),
+        SettingsPage::Providers => integrations::providers_page(s, k),
+        SettingsPage::Secrets => integrations::secrets_page(s, k),
+        SettingsPage::Mcp => integrations::mcp_page(s, k),
+        SettingsPage::Desktops => integrations::desktops_page(s, k),
+        SettingsPage::Environments => integrations::environments_page(s, k),
     };
-    content_col = content_col.child(page_body);
+    content_col = content_col.child(page_body.key(format!("settings-page-{}", page.label())));
 
     let viewport = col()
         .key("settings-body-scroll")
         .grow(1.0)
         .min_h(0.0)
         .w_full()
-        .items_center()
         .scroll(ScrollSpec::default())
         .child(content_col);
 
-    let scroller = scroll_bar(k, "settings-body-area", "settings-body-scroll", viewport)
+    let mut scroller = scroll_bar(k, "settings-body-area", "settings-body-scroll", viewport)
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
         .h_full();
+    if !phone {
+        scroller = scroller.border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base);
+    }
 
-    let split = row()
-        .grow(1.0)
-        .min_h(0.0)
-        .w_full()
-        .child(nav_rail(s, page, k, c))
-        .child(scroller);
+    let body = if phone {
+        scroller
+    } else {
+        row()
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .child(nav_rail(s, page, k, false, safe[2]))
+            .child(scroller)
+    };
 
     col()
         .key("settings-view")
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
+        .w_full()
         .h_full()
-        .fill(c.bg)
+        .fill(k.c.bg_base)
         .child(top)
-        .child(split)
+        .child(body)
 }
 
-fn nav_rail(s: &AppState, active_page: SettingsPage, k: &Kit, c: &NakoColors) -> El {
+fn nav_rail(
+    s: &AppState,
+    active_page: SettingsPage,
+    k: &Kit,
+    phone: bool,
+    safe_bottom: f32,
+) -> El {
     let show_envs = s
         .me
         .as_ref()
         .and_then(|m| m.environments)
         .unwrap_or(true);
-    let mut rail = col().w_full().gap(4.0).px(10.0).py(12.0);
+    let mut rail = col().w_full().gap(2.0).px(8.0).pt(4.0).pb(24.0 + safe_bottom);
 
     for &(group_label, items) in NAV_GROUPS {
         rail = rail.child(
             text(group_label)
-                .font(k.ty.small_medium)
-                .color(c.faint_fg)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
                 .px(8.0)
-                .pt(8.0)
-                .pb(2.0),
+                .pt(10.0)
+                .pb(3.0),
         );
         for &(page, glyph) in items {
             if page == SettingsPage::Environments && !show_envs {
                 continue;
             }
-            let active = page == active_page;
-            rail = rail.child(
-                row()
-                    .key(format!("snav-{page:?}"))
-                    .role("button")
-                    .label(page.label())
-                    .focusable(true)
-                    .w_full()
-                    .center_y()
-                    .gap(8.0)
-                    .px(8.0)
-                    .py(7.0)
-                    .radius(7.0)
-                    .fill(if active {
-                        c.accent_surface
+            let active = !phone && page == active_page;
+            let mut item_row = row()
+                .key(format!("snav-{page:?}"))
+                .role("button")
+                .label(page.label())
+                .focusable(true)
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .px(8.0)
+                .py(if phone { 10.0 } else { 7.0 })
+                .radius(6.0)
+                .fill(if active {
+                    k.c.layer_03
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(k.c.hover)
+                .on_press_tx(move |s: &mut AppState, tx| s.open_settings(page, tx))
+                .child(
+                    icon(glyph, 15.0).color(if active {
+                        k.c.text_base
                     } else {
-                        Color::TRANSPARENT
-                    })
-                    .hover_fill(c.hover)
-                    .on_press_tx(move |s: &mut AppState, tx| s.open_settings(page, tx))
-                    .child(icon(glyph, 14.0).color(if active { c.primary } else { c.muted_fg }))
-                    .child(
-                        text(page.label())
-                            .font(if active { k.ty.ui_medium } else { k.ty.ui })
-                            .color(if active { c.fg } else { c.fg.alpha(0.86) })
-                            .grow(1.0)
-                            .truncate(),
-                    ),
-            );
+                        k.c.icon_muted
+                    }),
+                )
+                .child(
+                    text(page.label())
+                        .font(k.ty.ui)
+                        .color(if active {
+                            k.c.text_base
+                        } else {
+                            k.c.text_muted
+                        })
+                        .grow(1.0)
+                        .truncate(),
+                );
+            if phone {
+                item_row = item_row.child(icon(&icons::CHEVRON_RIGHT, 14.0).color(k.c.icon_faint));
+            }
+            rail = rail.child(item_row);
         }
     }
 
@@ -279,74 +309,90 @@ fn nav_rail(s: &AppState, active_page: SettingsPage, k: &Kit, c: &NakoColors) ->
         .scroll(ScrollSpec::default())
         .child(rail);
 
-    col()
+    // Transparent flat nav rail matching portal/web SettingsMenu (divider is on content section).
+    let nav = col()
         .key("settings-nav")
-        .w(212.0)
-        .h_full()
         .min_h(0.0)
-        .fill(c.card)
-        .border_sides([0.0, 1.0, 0.0, 0.0], c.border)
-        .child(viewport)
+        .child(viewport);
+    if phone {
+        nav.grow(1.0).w_full()
+    } else {
+        nav.w(208.0).h_full()
+    }
 }
 
-pub(super) fn section_card(title: &str, k: &Kit, c: &NakoColors, body: El) -> El {
-    col()
-        .w_full()
-        .gap(10.0)
-        .padding(16.0)
-        .radius(12.0)
-        .fill(c.card)
-        .border(1.0, c.border)
-        .child(text(title).font(k.ty.ui_medium).color(c.fg))
-        .child(body)
+/// Quiet flat section label matching `portal/web/src/components/portal/settings.tsx`.
+pub(super) fn section_heading(title: &str, k: &Kit) -> El {
+    text(title)
+        .font(k.ty.small)
+        .color(k.c.text_muted)
+        .pt(14.0)
+        .pb(2.0)
 }
 
-pub(super) fn kv_row(label: &str, value: impl Into<String>, k: &Kit, c: &NakoColors) -> El {
+/// Flat label-left, control-right row (`min-h-9`), matching `Row` in `portal/web`.
+pub(super) fn setting_row(label: &str, k: &Kit, control: El) -> El {
     row()
         .w_full()
+        .min_h(36.0)
+        .center_y()
+        .justify_between()
+        .gap(16.0)
+        .child(text(label).font(k.ty.ui).color(k.c.text_base))
+        .child(control)
+}
+
+pub(super) fn kv_row(label: &str, value: impl Into<String>, k: &Kit) -> El {
+    row()
+        .w_full()
+        .min_h(32.0)
         .center_y()
         .justify_between()
         .gap(12.0)
-        .child(text(label).font(k.ty.text_small).color(c.muted_fg))
-        .child(text(value.into()).font(k.ty.mono).color(c.fg).truncate())
+        .child(text(label).font(k.ty.text_small).color(k.c.text_muted))
+        .child(text(value.into()).font(k.ty.mono).color(k.c.text_base).truncate())
 }
 
-fn general_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
-    let mut theme_row = row().w_full().flex_wrap().gap(8.0);
-    for (pref, label) in [
-        (ThemePref::System, "System"),
-        (ThemePref::Dark, "Dark"),
-        (ThemePref::Light, "Light"),
-    ] {
-        let active = s.config.theme == pref;
-        theme_row = theme_row.child(
-            Button::new(label)
-                .variant(if active {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Neutral
-                })
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut AppState| s.set_theme(pref))
-                .build(k),
-        );
-    }
+fn general_page(s: &AppState, k: &Kit) -> El {
+    let theme_idx = match s.config.theme {
+        ThemePref::System => 0,
+        ThemePref::Light => 1,
+        ThemePref::Dark => 2,
+    };
+    let theme_seg = SegmentedControl::new(&["system", "light", "dark"], Some(theme_idx))
+        .label("Theme")
+        .fit()
+        .on_pick(|s: &mut AppState, i, _| {
+            let pref = match i {
+                1 => ThemePref::Light,
+                2 => ThemePref::Dark,
+                _ => ThemePref::System,
+            };
+            s.set_theme(pref);
+        })
+        .build(k);
 
-    let name_row = row()
-        .w_full()
+    let name_control = row()
         .center_y()
-        .gap(8.0)
+        .gap(6.0)
         .child(
-            el().grow(1.0).min_w(0.0).child(
+            el().w(180.0).child(
                 TextInput::new(&s.settings.name_input)
                     .width(None)
-                    .placeholder("Your name")
-                    .label("Display name")
+                    .placeholder("for the greeting")
+                    .label("Your name")
                     .on_edit(|s: &mut AppState| &mut s.settings.name_input)
                     .on_submit(|s: &mut AppState, _| {
                         let name = s.settings.name_input.text.trim().to_owned();
                         if !name.is_empty() {
-                            s.send_cmd(BackendCmd::SetName { name });
+                            if s.demo_mode {
+                                if let Some(ref mut me) = s.me {
+                                    me.name = Some(name);
+                                }
+                                s.settings.notice = Some("Saved".to_owned());
+                            } else {
+                                s.send_cmd(BackendCmd::SetName { name });
+                            }
                         }
                     })
                     .build(k)
@@ -355,7 +401,7 @@ fn general_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
         )
         .child(
             Button::new("Save")
-                .variant(ButtonVariant::Submit)
+                .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .on_press(|s: &mut AppState| {
                     let name = s.settings.name_input.text.trim().to_owned();
@@ -364,7 +410,7 @@ fn general_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
                             if let Some(ref mut me) = s.me {
                                 me.name = Some(name);
                             }
-                            s.settings.notice = Some("Display name saved".to_owned());
+                            s.settings.notice = Some("Saved".to_owned());
                         } else {
                             s.send_cmd(BackendCmd::SetName { name });
                         }
@@ -379,28 +425,28 @@ fn general_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
         .map(|a| format!("{} ({})", a.version, a.build))
         .unwrap_or_else(|| "disconnected".to_owned());
 
-    let server_body = col()
+    let conn_status = if s.connected && s.linked {
+        "connected"
+    } else if s.connected {
+        "linking..."
+    } else {
+        "offline"
+    };
+
+    col()
         .w_full()
-        .gap(8.0)
-        .child(kv_row("Portal server", s.origin_str(), k, c))
-        .child(kv_row("Nako build", build, k, c))
-        .child(kv_row(
-            "Connection",
-            if s.connected && s.linked {
-                "connected"
-            } else if s.connected {
-                "linking..."
-            } else {
-                "offline"
-            },
-            k,
-            c,
-        ))
+        .gap(6.0)
+        .child(setting_row("Theme", k, theme_seg))
+        .child(setting_row("Your name", k, name_control))
+        .child(section_heading("Server & client", k))
+        .child(kv_row("Portal server", s.origin_str(), k))
+        .child(kv_row("Nako build", build, k))
+        .child(kv_row("Connection", conn_status, k))
         .child(
             row()
                 .w_full()
                 .gap(8.0)
-                .pt(4.0)
+                .pt(6.0)
                 .child(
                     Button::new("Change server")
                         .variant(ButtonVariant::Neutral)
@@ -415,51 +461,34 @@ fn general_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
                         .on_press(|s: &mut AppState| s.sign_out())
                         .build(k),
                 ),
-        );
-
-    col()
-        .w_full()
-        .gap(14.0)
-        .child(section_card("Appearance", k, c, theme_row))
-        .child(section_card("Display name", k, c, name_row))
-        .child(section_card("Server & client", k, c, server_body))
+        )
 }
 
-fn notifications_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
-    let toggle_row = row()
+fn notifications_page(s: &AppState, k: &Kit) -> El {
+    let toggle = Switch::new(s.config.notifications)
+        .label("Desktop alerts")
+        .hide_label()
+        .on_toggle(|s: &mut AppState| s.set_notifications(!s.config.notifications))
+        .build(k);
+
+    let base = col()
         .w_full()
-        .center_y()
-        .justify_between()
-        .gap(12.0)
+        .gap(8.0)
+        .child(setting_row("Desktop alerts", k, toggle))
         .child(
-            col()
-                .grow(1.0)
-                .gap(2.0)
-                .child(
-                    text("Desktop notifications")
-                        .font(k.ty.ui_medium)
-                        .color(c.fg),
-                )
-                .child(
-                    text("Show OS alerts when a turn finishes or needs approval while unfocused.")
-                        .font(k.ty.small)
-                        .color(c.muted_fg)
-                        .wrap(),
-                ),
-        )
-        .child(
-            Switch::new(s.config.notifications)
-                .label("Desktop notifications")
-                .hide_label()
-                .on_toggle(|s: &mut AppState| s.set_notifications(!s.config.notifications))
-                .build(k),
+            text(if cfg!(target_arch = "wasm32") {
+                "Desktop alerts are only available in the native desktop app."
+            } else {
+                "Show OS alerts when a turn finishes or needs approval while unfocused."
+            })
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .wrap(),
         );
 
-    let test_row = row()
-        .w_full()
-        .center_y()
-        .gap(8.0)
-        .child(
+    #[cfg(not(target_arch = "wasm32"))]
+    let base = base.child(
+        row().pt(6.0).child(
             Button::new("Send test notification")
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
@@ -474,91 +503,88 @@ fn notifications_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
                     }
                 })
                 .build(k),
-        );
+        ),
+    );
 
-    col().w_full().gap(14.0).child(section_card(
-        "Desktop alerts",
-        k,
-        c,
-        col().w_full().gap(12.0).child(toggle_row).child(test_row),
-    ))
+    base
 }
 
-fn account_page(s: &AppState, k: &Kit, c: &NakoColors) -> El {
-    let mut list = col().w_full().gap(8.0);
+fn account_page(s: &AppState, k: &Kit) -> El {
+    let browser_url = format!("{}/#/settings/account", s.origin_str());
+
+    let mut list = col().w_full().gap(4.0);
     if !s.settings.passkeys_loaded && !s.demo_mode {
-        list = list.child(
-            text("Loading passkeys...")
-                .font(k.ty.text_small)
-                .color(c.muted_fg),
-        );
+        list = list.child(skeleton::list_rows(2, false, k));
     } else if s.settings.passkeys.is_empty() {
         list = list.child(
             text("No passkeys registered.")
                 .font(k.ty.text_small)
-                .color(c.muted_fg),
+                .color(k.c.text_muted),
         );
     } else {
         for pk in &s.settings.passkeys {
             let pid = pk.id.clone();
-            let mut item = row()
-                .w_full()
+            let is_current = pk.current.unwrap_or(false);
+            let mut left = row()
                 .center_y()
                 .gap(8.0)
-                .px(10.0)
-                .py(8.0)
-                .radius(8.0)
-                .fill(c.secondary)
-                .child(icon(&icons::KEY, 14.0).color(c.muted_fg))
-                .child(
-                    text(&pk.label)
-                        .font(k.ty.ui)
-                        .color(c.fg)
-                        .grow(1.0)
-                        .truncate(),
+                .grow(1.0)
+                .min_w(0.0)
+                .child(icon(&icons::KEY_ROUND, 14.0).color(k.c.icon_muted))
+                .child(text(&pk.label).font(k.ty.ui).color(k.c.text_base).truncate());
+            if is_current {
+                left = left.child(
+                    Badge::new("this device")
+                        .variant(BadgeVariant::Subtle)
+                        .build(k),
                 );
-            if pk.current.unwrap_or(false) {
-                item = item.child(Badge::new("current").variant(BadgeVariant::Subtle).build(k));
             }
-            item = item.child(
-                Button::new("Remove")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut AppState| {
-                        s.settings.passkeys.retain(|x| x.id != pid);
-                        s.send_cmd(BackendCmd::RemovePasskey { id: pid.clone() });
-                    })
-                    .build(k),
-            );
+            let mut item = row()
+                .w_full()
+                .min_h(36.0)
+                .center_y()
+                .gap(8.0)
+                .child(left);
+            if !is_current {
+                item = item.child(
+                    Button::new("Remove")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| {
+                            s.settings.passkeys.retain(|x| x.id != pid);
+                            s.send_cmd(BackendCmd::RemovePasskey { id: pid.clone() });
+                        })
+                        .build(k),
+                );
+            }
             list = list.child(item);
         }
     }
 
-    let browser_url = format!("{}/#/settings/account", s.origin_str());
-    let actions = row()
+    col()
         .w_full()
-        .gap(8.0)
-        .child(
-            Button::new("Add passkey in browser")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |_: &mut AppState, tx| {
-                    let _ = tx.open_url(&browser_url);
-                })
-                .build(k),
-        )
-        .child(
+        .gap(6.0)
+        .child(text("Session").font(k.ty.small).color(k.c.text_muted))
+        .child(setting_row(
+            "Sign out of this device",
+            k,
             Button::new("Sign out")
-                .variant(ButtonVariant::Ghost)
+                .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .on_press(|s: &mut AppState| s.sign_out())
                 .build(k),
-        );
-
-    col().w_full().gap(14.0).child(section_card(
-        "Passkeys & session",
-        k,
-        c,
-        col().w_full().gap(12.0).child(list).child(actions),
-    ))
+        ))
+        .child(section_heading("Passkeys", k))
+        .child(
+            row().w_full().justify_end().child(
+                Button::new("Add passkey")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |_: &mut AppState, tx| {
+                        let _ = tx.open_url(&browser_url);
+                    })
+                    .build(k),
+            ),
+        )
+        .child(list)
 }

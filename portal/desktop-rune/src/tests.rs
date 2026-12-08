@@ -1,6 +1,6 @@
 use crate::backend::{BackendBridge, BackendCmd, BackendEvent};
 use crate::model::{PortalRequest, RequestParams};
-use crate::state::{ActiveRoute, AppState, SettingsPage};
+use crate::state::{ActiveModal, ActivePopover, ActiveRoute, AppState, SettingsPage};
 use crate::ui;
 use futures_util::{SinkExt, StreamExt};
 use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit};
@@ -57,24 +57,41 @@ fn interactive_navigation_sidebar_docs_and_all_settings_pages() {
     rt.click("sb-row-ses-pin-1");
     assert_eq!(rt.state.route, ActiveRoute::Chat("ses-pin-1".into()));
 
-    // Folding and unfolding a sidebar group hides/shows its member rows.
-    assert!(rt.find("sb-row-ses-rune-2").is_some());
-    rt.click("grp-hdr-grp-rune");
-    assert!(rt.state.folded_groups.contains("grp-rune"));
+    // Sidebar groups stay collapsed to a single row (no inline child rows); clicking opens the group's main chat.
+    assert!(rt.find("sb-row-ses-rune-1").is_none());
     assert!(rt.find("sb-row-ses-rune-2").is_none());
     rt.click("grp-hdr-grp-rune");
-    assert!(!rt.state.folded_groups.contains("grp-rune"));
-    assert!(rt.find("sb-row-ses-rune-2").is_some());
+    assert_eq!(rt.state.route, ActiveRoute::Chat("ses-rune-1".into()));
 
-    // Open group action menu and confirm it mounts cleanly.
-    rt.click("grp-more-grp-rune");
-    assert_eq!(rt.state.group_menu_id.as_deref(), Some("grp-rune"));
-    assert!(rt.find("grp-act-grp-rune").is_some());
+    // Inside a grouped chat with peer threads, the composer top-addon dock exposes child threads and mini-chat.
+    assert!(rt.find("group-dock-toggle").is_some());
+    rt.click("group-dock-toggle");
+    assert!(rt.find("group-dock-thread-ses-rune-2").is_some());
+    rt.click("group-dock-thread-ses-rune-2");
+    assert!(rt.find("group-mini-back").is_some());
+    rt.key(escape_key());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("group-dock-thread-ses-rune-2").is_some());
+    rt.click("group-dock-open-ses-rune-2");
+    assert_eq!(rt.state.route, ActiveRoute::Chat("ses-rune-2".into()));
+    assert!(rt.find("group-back-chip").is_some());
+    rt.click("group-back-chip");
+    assert_eq!(rt.state.route, ActiveRoute::Chat("ses-rune-1".into()));
+
+    // Right-click group header opens native context menu; Escape closes it.
+    let (gx, gy) = rt.find("grp-hdr-grp-rune").expect("group header bounds");
+    rt.secondary_down(gx, gy);
+    rt.secondary_up(gx, gy);
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(
+        rt.state.popover,
+        ActivePopover::GroupContext { ref group_id, .. } if group_id == "grp-rune"
+    ));
 
     // Escape closes open popovers.
     rt.key(escape_key());
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.group_menu_id, None);
+    assert_eq!(rt.state.popover, ActivePopover::None);
 
     // Focus composer (or any descendant) and verify global shortcuts:
     // Ctrl/Cmd+B toggles sidebar; Ctrl/Cmd+N opens new chat; Ctrl/Cmd+, opens native settings.
@@ -119,6 +136,29 @@ fn interactive_navigation_sidebar_docs_and_all_settings_pages() {
         assert!(rt.find("settings-view").is_some());
     }
 
+    // Clicking a Provider row opens ProviderDetail dialog; clicking a Secret row opens SecretDetail dialog.
+    rt.click("snav-Providers");
+    assert!(rt.find("prov-row-claude-subscription-directsdk-experimental").is_some());
+    rt.click("prov-row-claude-subscription-directsdk-experimental");
+    assert!(matches!(
+        rt.state.modal,
+        ActiveModal::ProviderDetail { ref slug, .. } if slug == "claude-subscription-directsdk-experimental"
+    ));
+    rt.key(escape_key());
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(rt.state.modal, ActiveModal::None));
+
+    rt.click("snav-Secrets");
+    assert!(rt.find("sec-row-GITHUB_TOKEN").is_some());
+    rt.click("sec-row-GITHUB_TOKEN");
+    assert!(matches!(
+        rt.state.modal,
+        ActiveModal::SecretDetail { ref name, .. } if name == "GITHUB_TOKEN"
+    ));
+    rt.key(escape_key());
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(rt.state.modal, ActiveModal::None));
+
     // Load Docs demo view and verify folder tree + markdown reader mount.
     rt.update(|s, _| s.load_demo_docs());
     rt.frame(1.0 / 60.0);
@@ -136,30 +176,30 @@ fn interactive_composer_popups_model_picker_and_secret_dock() {
     // 1. Model picker popover opens when trigger is clicked and selects a model.
     assert!(rt.find("model-picker-trigger").is_some());
     rt.click("model-picker-trigger");
-    assert!(rt.state.model_picker_open);
+    assert_eq!(rt.state.popover, ActivePopover::ModelPicker);
     assert!(rt.find("model-filter-input").is_some());
     assert!(rt.find("mp-preset-preset-coding").is_some());
     rt.click("mp-preset-preset-coding");
-    assert!(!rt.state.model_picker_open);
+    assert_eq!(rt.state.popover, ActivePopover::None);
 
-    // 2. Slash command popup appears when typing `/comp` and inserts `/compact ` on click.
+    // 2. Slash command popup (native PopupList) appears when typing `/comp` and inserts `/compact ` on click.
     rt.update(|s, _| s.composer = TextEdit::new("/comp"));
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("composer-popup-menu").is_some());
-    rt.click("cpop-0");
+    assert!(rt.find("composer-popup-option-0").is_some());
+    rt.click("composer-popup-option-0");
     assert_eq!(rt.state.composer.text, "/compact ");
 
     // 3. Skill popup appears for `$writ` and Mention popup appears for `@Rune`.
     rt.update(|s, _| s.composer = TextEdit::new("run $writ"));
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("composer-popup-menu").is_some());
-    rt.click("cpop-0");
+    assert!(rt.find("composer-popup-option-0").is_some());
+    rt.click("composer-popup-option-0");
     assert_eq!(rt.state.composer.text, "run $writing-software ");
 
     rt.update(|s, _| s.composer = TextEdit::new("check @Rune"));
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("composer-popup-menu").is_some());
-    rt.click("cpop-0");
+    assert!(rt.find("composer-popup-option-0").is_some());
+    rt.click("composer-popup-option-0");
     assert_eq!(rt.state.composer.text, "check @group:grp-rune ");
 
     // 4. Pending secret request takes over the composer with SecretDock.
@@ -230,7 +270,7 @@ fn interactive_chat_find_and_search_dialog() {
     rt.click("composer-input");
     rt.key(primary_key('k'));
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.search_open);
+    assert!(matches!(rt.state.modal, ActiveModal::Search));
     rt.update(|s, _| {
         s.search_input = TextEdit::new("WMS");
         s.trigger_search();
@@ -238,7 +278,7 @@ fn interactive_chat_find_and_search_dialog() {
     rt.frame(1.0 / 60.0);
     assert!(rt.find("sr-ses-3").is_some());
     rt.click("sr-ses-3");
-    assert!(!rt.state.search_open);
+    assert!(matches!(rt.state.modal, ActiveModal::None));
     assert_eq!(rt.state.route, ActiveRoute::Chat("ses-3".into()));
 }
 
@@ -454,6 +494,7 @@ fn backend_bridge_talks_to_stub_portal_http_api() {
     bridge.send(BackendCmd::LoadSession {
         id: "ses-1".into(),
         refresh: false,
+        since: None,
     });
     bridge.send(BackendCmd::LoadSecrets);
     bridge.send(BackendCmd::RevealSecret {
@@ -688,4 +729,996 @@ fn backend_bridge_streams_live_websocket_events() {
     assert!(saw_title, "expected SessionTitleChanged");
     assert!(saw_done, "expected TurnCompleted");
     let _ = ws_received_watch;
+}
+
+#[test]
+fn embedded_brand_images_decode() {
+    let state = AppState::new(Arc::new(|| {}));
+    let avatar_dims = state.avatar_image.wait().expect("avatar png should decode");
+    assert!(avatar_dims[0] > 0 && avatar_dims[1] > 0);
+    let agy_dims = state
+        .antigravity_image
+        .wait()
+        .expect("antigravity svg should decode");
+    assert!(agy_dims[0] > 0 && agy_dims[1] > 0);
+}
+
+#[test]
+fn timings_and_gateway_log_decode_float_before_cursors() {
+    let timings: crate::model::TimingsPage = serde_json::from_str(
+        r#"{"turns":[{"id":8761,"session":"s1","title":"Chat","source":"portal","at":1796687253.524,"ms":3219.7,"model":"m","rounds":1,"outcome":"success","phases":{"model":1200.5}}],"before":1796687175.796}"#,
+    )
+    .expect("TimingsPage should decode float before cursor");
+    assert_eq!(timings.turns.len(), 1);
+    assert_eq!(timings.before, Some(1796687175.796));
+
+    let logs: crate::model::GatewayLogPage = serde_json::from_str(
+        r#"{"rows":[],"before":1796687175.796}"#,
+    )
+    .expect("GatewayLogPage should decode float before cursor");
+    assert_eq!(logs.before, Some(1796687175.796));
+}
+
+#[test]
+fn clipboard_image_paste_attaches_png_focused_and_unfocused() {
+    use rune::clipboard::{self, ClipboardContent, ClipboardImage};
+
+    let board = clipboard::memory();
+    let img = ClipboardImage::from_png(crate::state::NAKO_AVATAR_PNG)
+        .expect("bundled avatar png should be valid clipboard image");
+
+    let mut state = AppState::new(Arc::new(|| {}));
+    state.load_demo_chat(false, false);
+    let mut rt = Runtime::new(state, crate::ui::view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.use_clipboard(&board);
+    rt.frame(0.0);
+
+    // 1. Unfocused chat window paste attaches the clipboard image.
+    board.set_content(ClipboardContent::new("").with_image(img.clone()));
+    rt.update(|_, tx| tx.request_paste());
+    rt.frame(0.0);
+    assert_eq!(rt.state.attachments.len(), 1, "unfocused paste should attach image");
+    let first_path = rt.state.attachments[0].path.clone();
+    assert_eq!(std::fs::read(&first_path).unwrap(), img.png());
+
+    // 2. Focused composer paste attaches another clipboard image and keeps text empty.
+    rt.update(|s, _| s.composer.focused = true);
+    rt.frame(0.0);
+    board.set_content(ClipboardContent::new("").with_image(img.clone()));
+    rt.update(|_, tx| tx.request_paste());
+    rt.frame(0.0);
+    assert_eq!(rt.state.attachments.len(), 2, "focused composer paste should attach image");
+    assert!(rt.state.composer.text.is_empty());
+    let second_path = rt.state.attachments[1].path.clone();
+    assert_eq!(std::fs::read(&second_path).unwrap(), img.png());
+
+    // 3. Plain text paste into the focused composer still inserts text normally.
+    board.set_content(ClipboardContent::new("hello clipboard"));
+    rt.update(|_, tx| tx.request_paste());
+    rt.frame(0.0);
+    assert_eq!(rt.state.composer.text, "hello clipboard");
+    assert_eq!(rt.state.attachments.len(), 2);
+
+    let _ = std::fs::remove_file(first_path);
+    let _ = std::fs::remove_file(second_path);
+}
+
+#[test]
+fn session_paging_loads_earlier_pages_when_cursor_is_nonzero_and_preserves_history_on_refresh() {
+    use crate::model::{HistoryMessage, OpenSession};
+
+    let mut state = test_state();
+    state.screen = crate::state::Screen::Main;
+    state.connected = true;
+    state.route = ActiveRoute::Chat("ses-paged".into());
+
+    // Simulate `?paging=row` response for a long tool-call turn: `start` is always 0,
+    // `cursor` holds the row id of the earliest loaded row, and only the last 48 tools +
+    // final reply fit in the initial page.
+    let make_tools = |range: std::ops::RangeInclusive<i64>| -> Vec<HistoryMessage> {
+        range
+            .map(|i| HistoryMessage::Tool {
+                name: "run_command".into(),
+                context: Some(format!("step {i}")),
+                tool_call_id: Some(format!("tc-{i}")),
+                row_id: Some(Value::from(794_672 + i)),
+            })
+            .collect()
+    };
+
+    let mut initial_msgs = make_tools(128..=175);
+    initial_msgs.push(HistoryMessage::Assistant {
+        text: "done and pushed to PR #796.".into(),
+        timestamp: Some(1_796_697_720.0),
+        reasoning: Some("checked everything".into()),
+        label: None,
+        row_id: Some(Value::from(794_850)),
+    });
+
+    let mut rt = new_runtime(state);
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::SessionLoaded {
+                session: OpenSession {
+                    session: "ses-paged".into(),
+                    title: "wms inventory history".into(),
+                    messages: initial_msgs,
+                    start: 0,
+                    cursor: Some(794_800),
+                    refresh_from: Some(794_850),
+                    running: false,
+                    ..Default::default()
+                },
+                refresh: false,
+                since: None,
+            },
+            tx,
+        );
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    // 1. Because `cursor > 0` and the initial page is shorter than the viewport, the sentinel
+    // mounts and auto-triggers loading earlier messages.
+    assert!(
+        rt.find("older-sentinel-ses-paged-794800").is_some(),
+        "expected older-messages sentinel when cursor > 0 even though start == 0"
+    );
+    assert!(
+        rt.state.loading_older,
+        "expected visible older-messages sentinel to auto-trigger loading earlier messages"
+    );
+
+    // 2. First older page returns more collapsed tool calls (still shorter than viewport).
+    // Sentinel re-keys to the new cursor and auto-triggers the next page automatically.
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::OlderLoaded {
+                session_id: "ses-paged".into(),
+                before: 794_800,
+                older: OpenSession {
+                    session: "ses-paged".into(),
+                    messages: make_tools(80..=127),
+                    start: 0,
+                    cursor: Some(794_752),
+                    ..Default::default()
+                },
+            },
+            tx,
+        );
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.current.as_ref().unwrap().messages.len(), 97);
+    assert!(rt.find("older-sentinel-ses-paged-794752").is_some());
+    assert!(
+        rt.state.loading_older,
+        "expected still-visible sentinel to keep paging through collapsed tool calls"
+    );
+
+    // 3. Second older page brings enough earlier turns to overflow the viewport; stick_bottom
+    // keeps the latest reply at the bottom so the sentinel moves off-screen and stops loading.
+    let mut overflow_msgs = Vec::new();
+    for i in 0..16 {
+        overflow_msgs.push(HistoryMessage::User {
+            text: format!("earlier prompt {i}\nwith enough text to take vertical space in the transcript."),
+            row_id: Some(Value::from(794_500 + i * 2)),
+            timestamp: Some(1_796_696_000.0 + (i as f64) * 30.0),
+            images: None,
+            steered: None,
+            sender: None,
+            origin: None,
+        });
+        overflow_msgs.push(HistoryMessage::Assistant {
+            text: format!("earlier reply {i}\n\nwith a couple of paragraphs so the transcript overflows the 780pt viewport."),
+            timestamp: Some(1_796_696_010.0 + (i as f64) * 30.0),
+            reasoning: None,
+            label: None,
+            row_id: Some(Value::from(794_501 + i * 2)),
+        });
+    }
+    overflow_msgs.extend(make_tools(1..=79));
+
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::OlderLoaded {
+                session_id: "ses-paged".into(),
+                before: 794_752,
+                older: OpenSession {
+                    session: "ses-paged".into(),
+                    messages: overflow_msgs,
+                    start: 0,
+                    cursor: Some(794_500),
+                    ..Default::default()
+                },
+            },
+            tx,
+        );
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        !rt.state.loading_older,
+        "once transcript overflows and stays at bottom, sentinel is off-screen and stops auto-loading"
+    );
+    // All 175 tool calls should be merged under one stable Tools block keyed by the last tool.
+    let blocks = crate::model::build_transcript_blocks(&rt.state.current.as_ref().unwrap().messages, &[]);
+    let last_tools = blocks
+        .iter()
+        .rev()
+        .find_map(|b| match b {
+            crate::model::TranscriptBlock::Tools { key, steps } => Some((key.as_str(), steps.len())),
+            _ => None,
+        })
+        .expect("expected merged tools block");
+    assert_eq!(last_tools, ("tools-tc-175", 175));
+
+    // 4. Scrolling up to the top makes the sentinel visible again and triggers the next older page.
+    rt.update(|_, tx| tx.scroll_to_y("chat-scroll", 0.0));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.state.loading_older,
+        "scrolling up to the top should trigger loading the next older page"
+    );
+    let anchor_before_y = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("u-794500"))
+        .expect("first loaded user message should be drawn")
+        .rect[1];
+
+    // 5. Prepending the oldest page (`cursor: 0`) preserves the reader's scroll position on u-794500
+    // and removes the sentinel.
+    let mut oldest_msgs = Vec::new();
+    for i in 0..10 {
+        oldest_msgs.push(HistoryMessage::User {
+            text: format!("oldest prompt {i}\npushing earlier content down if unanchored"),
+            row_id: Some(Value::from(794_100 + i * 2)),
+            timestamp: Some(1_796_695_000.0 + (i as f64) * 30.0),
+            images: None,
+            steered: None,
+            sender: None,
+            origin: None,
+        });
+    }
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::OlderLoaded {
+                session_id: "ses-paged".into(),
+                before: 794_500,
+                older: OpenSession {
+                    session: "ses-paged".into(),
+                    messages: oldest_msgs,
+                    start: 0,
+                    cursor: Some(0),
+                    ..Default::default()
+                },
+            },
+            tx,
+        );
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(!rt.state.loading_older);
+    assert!(rt.find("older-sentinel-ses-paged-0").is_none());
+    let anchor_after_y = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("u-794500"))
+        .expect("anchor message should remain visible after prepending older page")
+        .rect[1];
+    assert!(
+        (anchor_after_y - anchor_before_y).abs() < 40.0,
+        "expected keep_on_screen to hold anchor near y={anchor_before_y}, got y={anchor_after_y}"
+    );
+
+    // 6. Incremental refresh (`since = Some(794_850)`) merges tail updates without wiping loaded older pages.
+    let total_before_refresh = rt.state.current.as_ref().unwrap().messages.len();
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::SessionLoaded {
+                session: OpenSession {
+                    session: "ses-paged".into(),
+                    title: "wms inventory history".into(),
+                    messages: vec![
+                        HistoryMessage::Assistant {
+                            text: "done and pushed to PR #796.".into(),
+                            timestamp: Some(1_796_697_720.0),
+                            reasoning: Some("checked everything".into()),
+                            label: None,
+                            row_id: Some(Value::from(794_850)),
+                        },
+                        HistoryMessage::User {
+                            text: "looks good".into(),
+                            row_id: Some(Value::from(794_851)),
+                            timestamp: Some(1_796_697_800.0),
+                            images: None,
+                            steered: None,
+                            sender: None,
+                            origin: None,
+                        },
+                    ],
+                    start: 0,
+                    cursor: Some(794_850),
+                    refresh_from: Some(794_851),
+                    running: false,
+                    ..Default::default()
+                },
+                refresh: true,
+                since: Some(794_850),
+            },
+            tx,
+        );
+    });
+    let cur = rt.state.current.as_ref().unwrap();
+    assert_eq!(cur.messages.len(), total_before_refresh + 1);
+    assert_eq!(cur.cursor, Some(0), "incremental refresh must keep existing older cursor");
+    assert_eq!(cur.refresh_from, Some(794_851));
+
+    // 7. Switching to another tall session while scrolled up opens at bottom and does not
+    // spuriously trigger loading older pages of the new session.
+    let mut tall_other = Vec::new();
+    for i in 0..20 {
+        tall_other.push(HistoryMessage::User {
+            text: format!("other session prompt {i}\nwith multiple lines\nto fill height"),
+            row_id: Some(Value::from(900_000 + i * 2)),
+            timestamp: Some(1_796_697_000.0 + (i as f64) * 30.0),
+            images: None,
+            steered: None,
+            sender: None,
+            origin: None,
+        });
+        tall_other.push(HistoryMessage::Assistant {
+            text: format!("other session reply {i}\n\nanother paragraph of content"),
+            timestamp: Some(1_796_697_010.0 + (i as f64) * 30.0),
+            reasoning: None,
+            label: None,
+            row_id: Some(Value::from(900_001 + i * 2)),
+        });
+    }
+    rt.update(|s, tx| {
+        s.route = ActiveRoute::Chat("ses-tall".into());
+        s.apply_event(
+            BackendEvent::SessionLoaded {
+                session: OpenSession {
+                    session: "ses-tall".into(),
+                    title: "Tall chat".into(),
+                    messages: tall_other,
+                    start: 0,
+                    cursor: Some(899_900),
+                    refresh_from: Some(900_039),
+                    running: false,
+                    ..Default::default()
+                },
+                refresh: false,
+                since: None,
+            },
+            tx,
+        );
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        !rt.state.loading_older,
+        "switching to a tall session should open at the bottom without spuriously loading older pages"
+    );
+}
+
+#[test]
+fn switching_chats_uses_skeletons_for_uncached_and_cache_for_visited() {
+    use crate::model::{HistoryMessage, OpenSession, SessionRow};
+
+    let mut state = test_state();
+    state.screen = crate::state::Screen::Main;
+    state.connected = true;
+    state.linked = true;
+    state.sessions_loaded = true;
+    state.sessions = vec![
+        SessionRow {
+            id: "ses-a".into(),
+            title: "Alpha".into(),
+            started_at: 1_796_697_000.0,
+            ..Default::default()
+        },
+        SessionRow {
+            id: "ses-b".into(),
+            title: "Beta".into(),
+            started_at: 1_796_697_100.0,
+            ..Default::default()
+        },
+    ];
+    state.route = ActiveRoute::Chat("ses-a".into());
+
+    let mut rt = new_runtime(state);
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::SessionLoaded {
+                session: OpenSession {
+                    session: "ses-a".into(),
+                    title: "Alpha".into(),
+                    messages: vec![HistoryMessage::User {
+                        text: "hello from alpha".into(),
+                        row_id: Some(Value::from(100)),
+                        timestamp: Some(1_796_697_000.0),
+                        images: None,
+                        steered: None,
+                        sender: None,
+                        origin: None,
+                    }],
+                    refresh_from: Some(100),
+                    ..Default::default()
+                },
+                refresh: false,
+                since: None,
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("u-100").is_some());
+
+    // Switching to uncached ses-b should immediately clear the stale ses-a transcript and show turn skeletons.
+    rt.update(|s, tx| s.open_session("ses-b".into(), tx));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find("u-100").is_none(),
+        "stale transcript from previous session should not remain visible while loading another chat"
+    );
+    assert!(
+        rt.find("chat-loading-skeleton").is_some(),
+        "loading an uncached chat should render turn skeletons"
+    );
+
+    // Deliver ses-b.
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::SessionLoaded {
+                session: OpenSession {
+                    session: "ses-b".into(),
+                    title: "Beta".into(),
+                    messages: vec![HistoryMessage::User {
+                        text: "hello from beta".into(),
+                        row_id: Some(Value::from(200)),
+                        timestamp: Some(1_796_697_100.0),
+                        images: None,
+                        steered: None,
+                        sender: None,
+                        origin: None,
+                    }],
+                    refresh_from: Some(200),
+                    ..Default::default()
+                },
+                refresh: false,
+                since: None,
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("u-200").is_some());
+
+    // Switching back to already-visited ses-a restores from LRU cache immediately without flashing skeletons.
+    rt.update(|s, tx| s.open_session("ses-a".into(), tx));
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.loading_session);
+    assert!(
+        rt.find("chat-loading-skeleton").is_none(),
+        "returning to a cached chat should not flash loading skeletons"
+    );
+    assert!(
+        rt.find("u-100").is_some(),
+        "returning to a cached chat should render its messages immediately"
+    );
+}
+
+#[test]
+fn turn_completed_keeps_live_reply_until_saved_session_arrives() {
+    use crate::model::{HistoryMessage, LiveMessage, OpenSession};
+
+    let mut state = test_state();
+    state.screen = crate::state::Screen::Main;
+    state.connected = true;
+    state.linked = true;
+    state.sessions_loaded = true;
+    state.route = ActiveRoute::Chat("ses-live".into());
+    state.current = Some(OpenSession {
+        session: "ses-live".into(),
+        title: "Live".into(),
+        messages: vec![HistoryMessage::User {
+            text: "ping".into(),
+            row_id: Some(Value::from(500)),
+            timestamp: Some(1_796_697_000.0),
+            images: None,
+            steered: None,
+            sender: None,
+            origin: None,
+        }],
+        running: true,
+        refresh_from: Some(500),
+        ..Default::default()
+    });
+
+    let mut rt = new_runtime(state);
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::LiveMessageUpdate {
+                session: "ses-live".into(),
+                message: LiveMessage {
+                    id: "m1".into(),
+                    text: "pong from live stream".into(),
+                    after: None,
+                },
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("live-md-m1").is_some());
+
+    // TurnCompleted arrives before the refreshed session page comes back from HTTP.
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::TurnCompleted {
+                session: "ses-live".into(),
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find("live-md-m1").is_some(),
+        "streamed reply must stay visible after TurnCompleted until SessionLoaded returns the persisted reply"
+    );
+
+    // Once SessionLoaded delivers the saved assistant reply, live tail clears cleanly.
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::SessionLoaded {
+                session: OpenSession {
+                    session: "ses-live".into(),
+                    title: "Live".into(),
+                    messages: vec![HistoryMessage::Assistant {
+                        text: "pong from live stream".into(),
+                        timestamp: Some(1_796_697_005.0),
+                        reasoning: None,
+                        label: None,
+                        row_id: Some(Value::from(501)),
+                    }],
+                    running: false,
+                    refresh_from: Some(501),
+                    ..Default::default()
+                },
+                refresh: true,
+                since: Some(500),
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("a-501").is_some());
+    assert!(rt.find("live-md-m1").is_none());
+}
+
+#[test]
+fn unloaded_inline_image_reserves_thumbnail_height_without_layout_jump() {
+    use crate::backend::file_api_url;
+    use crate::model::{HistoryMessage, OpenSession};
+
+    let mut state = test_state();
+    state.screen = crate::state::Screen::Main;
+    state.connected = true;
+    state.linked = true;
+    state.sessions_loaded = true;
+    state.route = ActiveRoute::Chat("ses-img".into());
+    state.current = Some(OpenSession {
+        session: "ses-img".into(),
+        title: "Images".into(),
+        messages: vec![HistoryMessage::Assistant {
+            text: "Here is the screenshot:\nMEDIA:/tmp/shot.png".into(),
+            timestamp: Some(1_796_697_000.0),
+            reasoning: None,
+            label: None,
+            row_id: Some(Value::from(600)),
+        }],
+        ..Default::default()
+    });
+
+    let api_url = file_api_url("ses-img", "/tmp/shot.png", Some(600));
+    let img_key = format!("img-{api_url}");
+
+    let mut rt = new_runtime(state);
+    let before = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(img_key.as_str()))
+        .expect("unloaded inline image should render a keyed placeholder box matching its final thumbnail");
+    assert!(
+        (before.rect[3] - 150.0).abs() < 2.0,
+        "expected unloaded image placeholder height ~150pt, got {}",
+        before.rect[3]
+    );
+
+    // Deliver the fetched image bytes; height should remain identical (zero layout jump).
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::FileFetched {
+                url: api_url.clone(),
+                bytes: crate::state::NAKO_AVATAR_PNG.to_vec(),
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    let after = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(img_key.as_str()))
+        .expect("loaded inline image should keep the same element key");
+    assert!(
+        (after.rect[3] - before.rect[3]).abs() < 1.0,
+        "image load caused vertical layout shift: before={}, after={}",
+        before.rect[3],
+        after.rect[3]
+    );
+}
+
+#[test]
+fn group_dock_and_readonly_composer_stay_stable_while_switching_chats() {
+    use crate::model::{ChatGroup, GroupOverviewData, GroupThread, OpenSession, SessionRow};
+
+    let grp = ChatGroup {
+        id: "grp-1".into(),
+        name: "Work".into(),
+        color: "blue".into(),
+        lead_session: Some("ses-g1".into()),
+        goal: None,
+    };
+
+    let mut state = test_state();
+    state.screen = crate::state::Screen::Main;
+    state.connected = true;
+    state.linked = true;
+    state.sessions_loaded = true;
+    state.sessions = vec![
+        SessionRow {
+            id: "ses-g1".into(),
+            title: "Lead".into(),
+            started_at: 1_796_697_000.0,
+            group: Some(grp.clone()),
+            ..Default::default()
+        },
+        SessionRow {
+            id: "ses-g2".into(),
+            title: "Child".into(),
+            started_at: 1_796_697_010.0,
+            group: Some(grp.clone()),
+            ..Default::default()
+        },
+        SessionRow {
+            id: "ses-normal".into(),
+            title: "Normal".into(),
+            started_at: 1_796_697_020.0,
+            ..Default::default()
+        },
+    ];
+    state.group_overviews.insert(
+        "grp-1".into(),
+        GroupOverviewData {
+            group: grp.clone(),
+            lead_session: Some("ses-g1".into()),
+            lead: Some(GroupThread {
+                id: "ses-g1".into(),
+                title: "Lead".into(),
+                status: "idle".into(),
+                is_lead: Some(true),
+                ..Default::default()
+            }),
+            children: vec![GroupThread {
+                id: "ses-g2".into(),
+                title: "Child".into(),
+                status: "done".into(),
+                ..Default::default()
+            }],
+            now: 1_796_697_100.0,
+            ..Default::default()
+        },
+    );
+    state.route = ActiveRoute::Chat("ses-g1".into());
+    state.current = Some(OpenSession {
+        session: "ses-g1".into(),
+        title: "Lead".into(),
+        ..Default::default()
+    });
+
+    let mut rt = new_runtime(state);
+    assert!(rt.find("group-dock-top").is_some());
+    assert!(rt.find("composer-body").is_some());
+
+    // Switch to uncached sibling in the same group: group dock should NOT disappear during load.
+    rt.update(|s, tx| s.open_session("ses-g2".into(), tx));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.loading_session);
+    assert!(
+        rt.find("group-dock-top").is_some(),
+        "group dock should remain visible while switching between chats in the same group"
+    );
+    assert!(rt.find("composer-body").is_some());
+
+    // Switching from a read-only chat to an uncached normal chat must not linger the read-only banner.
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::SessionLoaded {
+                session: OpenSession {
+                    session: "ses-g2".into(),
+                    title: "Slack".into(),
+                    source: Some("slack".into()),
+                    ..Default::default()
+                },
+                refresh: false,
+                since: None,
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("composer-readonly").is_some());
+    rt.update(|s, tx| s.open_session("ses-normal".into(), tx));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find("composer-readonly").is_none(),
+        "stale read-only banner from previous chat must not linger when opening another chat"
+    );
+}
+
+#[test]
+fn live_tools_render_collapsed_by_default_and_preserve_toggle_across_updates() {
+    use crate::model::{Live, LiveTool, OpenSession};
+
+    let mut state = test_state();
+    state.screen = crate::state::Screen::Main;
+    state.connected = true;
+    state.linked = true;
+    state.sessions_loaded = true;
+    state.route = ActiveRoute::Chat("ses-live".into());
+    state.current = Some(OpenSession {
+        session: "ses-live".into(),
+        title: "Live".into(),
+        running: true,
+        ..Default::default()
+    });
+    state.live = Live {
+        tools: vec![
+            LiveTool {
+                id: "lt-1".into(),
+                name: "skill_view".into(),
+                context: "writing-software".into(),
+                state: "done".into(),
+            },
+            LiveTool {
+                id: "lt-2".into(),
+                name: "agy_execute".into(),
+                context: "git status".into(),
+                state: "running".into(),
+            },
+        ],
+        messages: Vec::new(),
+    };
+
+    let mut rt = new_runtime(state);
+
+    // Live tool calls must be collapsed behind a single disclosure by default,
+    // matching portal/web (<Steps defaultOpen={false}>).
+    assert!(
+        rt.find("live-tools-ses-live-0").is_some(),
+        "expected collapsed live tools disclosure"
+    );
+    assert!(
+        rt.find("lt-1").is_none() && rt.find("live-tool-lt-1").is_none(),
+        "individual live tool rows must stay hidden while collapsed"
+    );
+
+    // Clicking the disclosure expands it to show the tool rows.
+    rt.click("live-tools-ses-live-0");
+    assert!(rt.find("lt-1").is_some(), "expected first live tool after expand");
+    assert!(rt.find("lt-2").is_some(), "expected second live tool after expand");
+
+    // Appending another live tool keeps the disclosure open with its stable key.
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::LiveToolUpdate {
+                session: "ses-live".into(),
+                tool: LiveTool {
+                    id: "lt-3".into(),
+                    name: "search_context".into(),
+                    context: "desktop-rune".into(),
+                    state: "done".into(),
+                },
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find("lt-3").is_some(),
+        "expected newly streamed live tool to remain visible while disclosure is open"
+    );
+
+    // Starting a new turn in the same session resets live tool expansion to collapsed.
+    rt.update(|s, tx| {
+        s.apply_event(
+            BackendEvent::TurnStarted {
+                session: "ses-live".into(),
+            },
+            tx,
+        );
+        s.apply_event(
+            BackendEvent::LiveToolUpdate {
+                session: "ses-live".into(),
+                tool: LiveTool {
+                    id: "lt-4".into(),
+                    name: "read_file".into(),
+                    context: "chat.rs".into(),
+                    state: "running".into(),
+                },
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("live-tools-ses-live-0").is_some());
+    assert!(
+        rt.find("lt-4").is_none(),
+        "new turn live tools must start collapsed again"
+    );
+}
+
+#[test]
+fn updater_semver_never_downgrades_and_orders_canary_vs_stable() {
+    use crate::updater::is_newer;
+
+    assert!(is_newer(
+        "0.1.0-canary.20261208050000.abcdef1",
+        "0.1.0-canary.20261208040000.1234567"
+    ));
+    assert!(is_newer(
+        "0.1.0-canary.20261208050000.abcdef1",
+        "0.1.0-canary.1"
+    ));
+    assert!(is_newer("0.1.0", "0.1.0-canary.20261208050000.abcdef1"));
+    assert!(is_newer("0.2.0", "0.1.9"));
+
+    // Equal or older must never trigger an update.
+    assert!(!is_newer("0.1.0", "0.1.0"));
+    assert!(!is_newer("0.1.0-canary.20261208050000.abcdef1", "0.1.0"));
+    assert!(!is_newer(
+        "0.1.0-canary.20261208040000.1234567",
+        "0.1.0-canary.20261208050000.abcdef1"
+    ));
+}
+
+#[test]
+fn updater_verifies_minisign_extracts_zip_swaps_binary_and_rejects_tampering() {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as B64;
+    use crate::updater::{CheckOutcome, check_and_stage_for, swap_binary, verify_minisign_signature};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // Throwaway test-only minisign keypair + signed zip containing `nako-desktop-rune` ("#!/bin/sh\necho nako-v2\n").
+    const TEST_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEJDNzczREUxMzkwRTc4MEMKUldRTWVBNDU0VDEzdk5oYm5kTkZMQ3N3WWNoZDlCMFhBMU9FSXZydWNpbmQ4cTdDdDdpSU9rUkEK";
+    const TEST_ZIP_B64: &str = "UEsDBBQAAAAIAOMliF2jCkw3GQAAABcAAAARAAAAbmFrby1kZXNrdG9wLXJ1bmVTVtRPyszTL87gSk3OyFfIS8zO1y0z4gIAUEsBAhQDFAAAAAgA4yWIXaMKTDcZAAAAFwAAABEAAAAAAAAAAAAAALSBAAAAAG5ha28tZGVza3RvcC1ydW5lUEsFBgAAAAABAAEAPwAAAEgAAAAAAA==";
+    const TEST_SIG_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRTWVBNDU0VDEzdkZ0VUh3TzF4Uk1FRG9FVXluQ1NSUVZEaHdDa1E5VHdQV2RqRFg2VmNVNDZlak50N3VaZVhJMi9RSVVFcVpaWCtTbTM5VGFFMzhldW5LZGFCbCthZFFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NzA1MjI3CWZpbGU6dXBkYXRlLnppcAl2ZXJzaW9uOjAuMi4wCjVvYTBIM0xBOVFVYnBtcCt5dUpTbmtiOGs4eng2dEo0d2NkcXpPak9Rd2xmMFVibXMxa1RKd3R4cmsrQmdmTEt4OUFmYUlxb0RQVERsUVI0NXZSVkR3PT0K";
+
+    let zip_bytes = B64.decode(TEST_ZIP_B64).expect("decode test zip");
+
+    // Direct signature guards: valid passes; tampered bytes or spoofed manifest version fail.
+    verify_minisign_signature(&zip_bytes, TEST_SIG_B64, TEST_PUBKEY, Some("0.2.0"))
+        .expect("valid signature must pass");
+    assert!(
+        verify_minisign_signature(&zip_bytes, TEST_SIG_B64, TEST_PUBKEY, Some("0.3.0")).is_err(),
+        "manifest version mismatch against signed trusted comment must fail"
+    );
+    let mut tampered = zip_bytes.clone();
+    tampered[0] ^= 0xff;
+    assert!(
+        verify_minisign_signature(&tampered, TEST_SIG_B64, TEST_PUBKEY, Some("0.2.0")).is_err(),
+        "tampered zip bytes must fail signature verification"
+    );
+
+    // Local HTTP server serving manifest + signed zip for full check_and_stage_for + swap_binary.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test server");
+    let addr = listener.local_addr().expect("local addr");
+    let manifest_body = serde_json::json!({
+        "version": "0.2.0",
+        "notes": "Fast cached update",
+        "platforms": {
+            "linux-x64": {
+                "version": "0.2.0",
+                "url": format!("http://{addr}/update.zip"),
+                "signature": TEST_SIG_B64,
+                "size": zip_bytes.len()
+            }
+        }
+    })
+    .to_string();
+
+    let zip_clone = zip_bytes.clone();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut req_buf = [0u8; 2048];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let (ct, body): (&str, &[u8]) = if req.starts_with("GET /latest.json") {
+                ("application/json", manifest_body.as_bytes())
+            } else {
+                ("application/zip", &zip_clone)
+            };
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "nako-updater-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let fake_exe = dir.join("nako-desktop-rune");
+    std::fs::write(&fake_exe, b"#!/bin/sh\necho nako-v1\n").expect("write v1 exe");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    let client = reqwest::Client::new();
+    let mut saw_downloading = None;
+    let outcome = rt
+        .block_on(check_and_stage_for(
+            &client,
+            &format!("http://{addr}/latest.json"),
+            TEST_PUBKEY,
+            "linux-x64",
+            "0.1.0-canary.1",
+            &fake_exe,
+            "nako-desktop-rune",
+            None,
+            |v| saw_downloading = Some(v),
+        ))
+        .expect("check_and_stage_for succeeds");
+    server.join().expect("server thread");
+
+    assert_eq!(saw_downloading.as_deref(), Some("0.2.0"));
+    let staged = match outcome {
+        CheckOutcome::Ready {
+            version,
+            notes,
+            staged_path,
+        } => {
+            assert_eq!(version, "0.2.0");
+            assert_eq!(notes.as_deref(), Some("Fast cached update"));
+            staged_path
+        }
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    assert!(staged.exists(), "staged binary must exist on disk");
+
+    swap_binary(&staged, &fake_exe).expect("swap_binary succeeds");
+    let installed = std::fs::read_to_string(&fake_exe).expect("read swapped exe");
+    assert_eq!(installed, "#!/bin/sh\necho nako-v2\n");
+    assert!(!staged.exists(), "staged path should be moved into target");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -3,37 +3,147 @@ mod composer;
 mod connect;
 mod dialogs;
 mod docs;
+mod group_dock;
 mod settings;
 mod sidebar;
+mod skeleton;
 
 use crate::icons;
-use crate::state::{ActiveRoute, AppState, Screen, SettingsPage};
-use crate::theme::{NakoColors, nako_kit};
-use rune::{Cx, El, Key, KeyEvent, SurfaceFit, Tx, col, el, icon, row, text};
-use rune_kit::Kit;
+use crate::model::{AppUpdateState, short_build_label};
+use crate::state::{ActiveModal, ActivePopover, ActiveRoute, AppState, Screen, SettingsPage};
+use rune::{Anim, Cx, Drag, El, Key, KeyEvent, Live, Phase, SurfaceFit, Tx, col, el, icon, row, text};
+use rune_kit::{IconButton, IconButtonVariant, Kit, KitCx, WindowTitlebar};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// Viewport width breakpoint matching `portal/web`'s `(max-width: 767.98px)` mobile drawer layout.
+pub const PHONE_BREAKPOINT: f32 = 768.0;
+
+/// Flick speed in logical pt/s (matching `0.3 px/ms` in `portal/web/src/components/portal/drawer.tsx`).
+const DRAWER_FLICK_SPEED: f32 = 300.0;
+const DRAWER_MIN_VELOCITY_DT: f64 = 0.004;
+const DRAWER_STALE_FLICK_SECS: f64 = 0.1;
+const DRAWER_VELOCITY_EMA: f32 = 0.65;
+
+#[derive(Clone, Copy, Default)]
+struct DrawerDragState {
+    start_open: bool,
+    start_offset: f32,
+    last_offset: f32,
+    last_at: f64,
+    last_move_at: f64,
+    velocity: f32,
+    has_velocity: bool,
+    engaged: bool,
+    ignored: bool,
+}
+
+struct LiveDrawer {
+    panel_offset: Live<[f32; 2]>,
+    scrim_opacity: Live<f32>,
+    composer_rect: Cell<[f32; 4]>,
+    drag_active: Cell<bool>,
+    initialized: Cell<bool>,
+    last_width: Cell<f32>,
+    drag: Cell<DrawerDragState>,
+}
+
+impl LiveDrawer {
+    fn new() -> Self {
+        Self {
+            panel_offset: Live::new([0.0, 0.0]),
+            scrim_opacity: Live::new(0.0),
+            composer_rect: Cell::new([0.0; 4]),
+            drag_active: Cell::new(false),
+            initialized: Cell::new(false),
+            last_width: Cell::new(0.0),
+            drag: Cell::new(DrawerDragState::default()),
+        }
+    }
+
+    fn set_rest(&self, open: bool, width: f32, snap: bool) {
+        let x = if open { 0.0 } else { -width };
+        let opacity = if open { 1.0 } else { 0.0 };
+        if snap {
+            self.panel_offset.snap([x, 0.0]);
+            self.scrim_opacity.snap(opacity);
+        } else {
+            self.panel_offset.set([x, 0.0]);
+            self.scrim_opacity.set(opacity);
+        }
+    }
+}
+
+thread_local! {
+    static DRAWERS: RefCell<HashMap<u64, Rc<LiveDrawer>>> = RefCell::new(HashMap::new());
+}
+
+fn live_drawer() -> Rc<LiveDrawer> {
+    let rt_id = rune::current_runtime_id();
+    DRAWERS.with(|map| {
+        let mut map = map.borrow_mut();
+        if map.len() >= 16 && !map.contains_key(&rt_id) {
+            map.retain(|_, v| Rc::strong_count(v) > 1 || v.drag_active.get());
+        }
+        Rc::clone(map.entry(rt_id).or_insert_with(|| Rc::new(LiveDrawer::new())))
+    })
+}
+
+pub(super) fn composer_rect_writer() -> impl Fn([f32; 4]) + 'static {
+    let slot = live_drawer();
+    move |rect| slot.composer_rect.set(rect)
+}
+
+pub(super) fn clear_composer_rect() {
+    live_drawer().composer_rect.set([0.0; 4]);
+}
+
+pub fn is_phone(cx: &Cx<AppState>) -> bool {
+    cx.window_size().0 < PHONE_BREAKPOINT
+}
+
+pub fn mobile_drawer_width(viewport_w: f32) -> f32 {
+    (viewport_w * 0.85).clamp(240.0, 384.0).min(viewport_w.max(1.0))
+}
+
+fn rect_contains(r: [f32; 4], x: f32, y: f32) -> bool {
+    r[2] > 0.0 && r[3] > 0.0 && x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]
+}
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
-    let dark = s.is_dark(cx.system_dark());
-    let (kit, colors) = nako_kit(dark);
-    let mut layer = Vec::new();
+    cx.with_kit(&s.kit_theme, |cx| {
+        let k = cx.kit();
+        let mut layer = Vec::new();
 
-    let body = match s.screen {
-        Screen::Connect => connect::connect_screen(s, &kit, &colors, cx),
-        Screen::SignIn => connect::signin_screen(s, &kit, &colors, cx),
-        Screen::Main => main_shell(s, &kit, &colors, cx, &mut layer),
-    };
+        let body = if let AppUpdateState::Installing { ref version } = s.app_update {
+            updating_screen(version, &k, cx)
+        } else {
+            match s.screen {
+                Screen::Connect => connect::connect_screen(s, &k, cx),
+                Screen::SignIn => connect::signin_screen(s, &k, cx),
+                Screen::Main => main_shell(s, &k, cx, &mut layer),
+            }
+        };
 
-    dialogs::build_dialogs(s, &kit, &colors, &mut layer);
+        if !matches!(s.app_update, AppUpdateState::Installing { .. }) {
+            dialogs::build_dialogs(s, &k, cx, &mut layer);
+        }
 
-    let root = col()
-        .key("nako-root")
-        .w_full()
-        .h_full()
-        .fill(colors.bg)
-        .on_key_preview(handle_global_keys)
-        .child(body);
+        let root = col()
+            .key("nako-root")
+            .w_full()
+            .h_full()
+            .fill(k.c.bg_base)
+            .on_key_preview(handle_global_keys)
+            .child(body);
 
-    rune_kit::root(root, layer)
+        rune_kit::root(root, layer).on_paste_content(|s: &mut AppState, content, _| {
+            if s.can_paste_attachment() {
+                s.handle_clipboard_paste(content);
+            }
+        })
+    })
 }
 
 pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -45,15 +155,15 @@ pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
     if let Some(ch) = cmd_char {
         match ch {
             'k' if s.screen == Screen::Main => {
-                if s.search_open {
-                    s.search_open = false;
+                if matches!(s.modal, ActiveModal::Search) {
+                    s.close_modal();
                 } else {
                     s.open_search();
                 }
                 return true;
             }
             'b' if s.screen == Screen::Main => {
-                s.toggle_sidebar();
+                s.toggle_sidebar(tx);
                 return true;
             }
             'n' if s.screen == Screen::Main => {
@@ -76,56 +186,27 @@ pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
         }
     }
     if ev.key == Key::Escape {
-        if s.lightbox_url.is_some() {
-            s.lightbox_url = None;
-            return true;
-        }
-        if s.process_log.is_some() {
-            s.process_log = None;
-            return true;
-        }
-        if s.settings.editing_preset.is_some() {
-            s.settings.editing_preset = None;
-            return true;
-        }
-        if s.settings.new_secret_open {
-            s.settings.new_secret_open = false;
-            return true;
-        }
-        if s.model_confirm.is_some() {
-            s.model_confirm = None;
-            return true;
-        }
-        if s.group_picker_session.is_some() {
-            s.group_picker_session = None;
-            return true;
-        }
-        if s.group_rename_id.is_some() {
-            s.group_rename_id = None;
-            return true;
-        }
-        if s.search_open {
-            s.search_open = false;
-            return true;
-        }
-        if s.rename_target.is_some() {
-            s.rename_target = None;
+        if !matches!(s.modal, ActiveModal::None) {
+            if matches!(s.modal, ActiveModal::Lightbox { .. }) && s.image_zoom.owns_escape() {
+                s.image_zoom.fit(tx);
+                return true;
+            }
+            s.close_modal();
             return true;
         }
         if s.chat_find_open {
             s.chat_find_open = false;
             return true;
         }
-        if s.model_picker_open
-            || s.effort_popover_open
-            || s.speed_popover_open
-            || s.processes_open
-            || s.actions_menu_session.is_some()
-            || s.group_menu_id.is_some()
-            || s.settings.default_model_picker_open
-            || s.settings.slack_judge_picker_open
-        {
+        if !matches!(s.popover, ActivePopover::None) {
             s.close_popovers();
+            return true;
+        }
+        if s.step_back_group_dock(tx) {
+            return true;
+        }
+        if s.mobile_drawer_open {
+            s.close_mobile_drawer();
             return true;
         }
     }
@@ -135,19 +216,20 @@ pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
 fn main_shell(
     s: &AppState,
     k: &Kit,
-    c: &NakoColors,
     cx: &mut Cx<AppState>,
     layer: &mut Vec<El>,
 ) -> El {
-    let mut split = row().key("main-shell").w_full().h_full().min_h(0.0);
+    let (vw, _) = cx.window_size();
+    let phone = vw < PHONE_BREAKPOINT;
+    let slot = live_drawer();
 
-    if s.sidebar_open {
-        split = split.child(sidebar::view(s, k, c, cx));
+    if !matches!(s.route, ActiveRoute::NewChat | ActiveRoute::Chat(_)) {
+        slot.composer_rect.set([0.0; 4]);
     }
 
     let right_pane = match s.route {
-        ActiveRoute::Settings(page) => settings::view(s, page, k, c, cx, layer),
-        ActiveRoute::Docs => docs::view(s, k, c, cx),
+        ActiveRoute::Settings(page) => settings::view(s, page, k, cx, layer),
+        ActiveRoute::Docs => docs::view(s, k, cx),
         ActiveRoute::NewChat | ActiveRoute::Chat(_) => {
             let main_col = col()
                 .key("main-column")
@@ -155,22 +237,23 @@ fn main_shell(
                 .min_w(0.0)
                 .min_h(0.0)
                 .h_full()
-                .fill(c.bg)
+                .fill(k.c.bg_base)
                 .on_drop_hover(|s: &mut AppState, hovering, _| {
                     s.drop_hover = hovering;
                 })
-                .on_drop_files(|s: &mut AppState, paths, _| {
+                .on_drop_file_handles(|s: &mut AppState, handles, _| {
                     s.drop_hover = false;
-                    s.add_attachments(paths);
+                    s.add_attachment_handles(handles);
                 })
-                .child(chat::header(s, k, c, cx, layer))
-                .child(chat::body(s, k, c, layer))
-                .child(composer::view(s, k, c, layer));
+                .child(chat::header(s, k, cx, layer))
+                .child(chat::body(s, k, cx, layer))
+                .child(composer::view(s, k, cx, layer));
 
             let mut content = el()
                 .grow(1.0)
                 .min_w(0.0)
                 .min_h(0.0)
+                .w_full()
                 .h_full()
                 .child(main_col);
 
@@ -182,7 +265,7 @@ fn main_shell(
                     .h_full()
                     .center()
                     .padding(16.0)
-                    .fill(c.bg.alpha(0.86))
+                    .fill(k.c.bg_base.alpha(0.86))
                     .child(
                         col()
                             .w_full()
@@ -190,12 +273,12 @@ fn main_shell(
                             .center()
                             .gap(8.0)
                             .radius(14.0)
-                            .border(1.5, c.primary.alpha(0.6))
-                            .child(icon(&icons::PAPERCLIP, 24.0).color(c.primary))
+                            .border(1.5, k.c.bg_accent.alpha(0.6))
+                            .child(icon(&icons::PAPERCLIP, 24.0).color(k.c.icon_accent))
                             .child(
                                 text("Drop files to attach")
                                     .font(k.ty.body_medium)
-                                    .color(c.fg),
+                                    .color(k.c.text_base),
                             ),
                     );
                 content = content.child(overlay);
@@ -204,7 +287,198 @@ fn main_shell(
         }
     };
 
-    split.child(right_pane)
+    if !phone {
+        slot.initialized.set(false);
+        slot.drag_active.set(false);
+        let mut split = row().key("main-shell").w_full().h_full().min_h(0.0);
+        if s.sidebar_open {
+            split = split.child(sidebar::view(s, k, cx, layer, false, sidebar::SIDEBAR_WIDTH));
+        }
+        return split.child(right_pane);
+    }
+
+    let drawer_w = mobile_drawer_width(vw);
+    let reduced = cx.is_reduced_motion();
+    let anim: Anim = if reduced {
+        Anim::INSTANT
+    } else {
+        k.motion.disclosure.into()
+    };
+
+    if !slot.drag_active.get() {
+        let width_changed_while_closed =
+            (slot.last_width.get() - drawer_w).abs() > 0.5 && !s.mobile_drawer_open;
+        let snap = reduced || !slot.initialized.get() || width_changed_while_closed;
+        slot.set_rest(s.mobile_drawer_open, drawer_w, snap);
+        slot.initialized.set(true);
+        slot.last_width.set(drawer_w);
+    }
+
+    let page_layer = if s.mobile_drawer_open {
+        right_pane.inert()
+    } else {
+        right_pane
+    };
+
+    let mut scrim = el()
+        .key("mobile-drawer-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(k.c.scrim)
+        .live_opacity(slot.scrim_opacity.smooth_with(anim));
+    scrim = if s.mobile_drawer_open {
+        scrim
+            .role("button")
+            .label("Close chats")
+            .on_press(|s: &mut AppState| s.close_mobile_drawer())
+    } else {
+        scrim.inert().a11y_hidden()
+    };
+
+    let mut drawer_panel = el()
+        .key("mobile-drawer-panel")
+        .pin(Some(0.0), Some(0.0), None, Some(0.0))
+        .w(drawer_w)
+        .h_full()
+        .live_offset(slot.panel_offset.smooth_with(anim))
+        .child(sidebar::view(s, k, cx, layer, true, drawer_w));
+    drawer_panel = if s.mobile_drawer_open {
+        k.elevate(drawer_panel, &k.elevation.overlay)
+            .role("dialog")
+            .label("Chats")
+    } else {
+        drawer_panel.inert().a11y_hidden()
+    };
+
+    let mut shell = el()
+        .key("main-shell")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .clip_soft(0.0)
+        .child(page_layer)
+        .child(scrim)
+        .child(drawer_panel);
+
+    if matches!(s.modal, ActiveModal::None) {
+        let drag_slot = Rc::clone(&slot);
+        shell = shell
+            .touch_drag_axis(true)
+            .claims_drag_axis(true)
+            .drag_threshold(f32::INFINITY)
+            .on_drag(move |s: &mut AppState, d: &mut Drag, tx: &mut Tx| {
+                if !d.touch() {
+                    tx.live_only();
+                    return;
+                }
+                let now = tx.clock();
+                match d.phase {
+                    Phase::Down => {
+                        let start_open = s.mobile_drawer_open;
+                        let start_offset = if start_open { drawer_w } else { 0.0 };
+                        let ignored = !start_open
+                            && rect_contains(drag_slot.composer_rect.get(), d.start_x, d.start_y);
+                        drag_slot.drag_active.set(!ignored);
+                        drag_slot.drag.set(DrawerDragState {
+                            start_open,
+                            start_offset,
+                            last_offset: start_offset,
+                            last_at: now,
+                            last_move_at: now,
+                            velocity: 0.0,
+                            has_velocity: false,
+                            engaged: false,
+                            ignored,
+                        });
+                        tx.live_only();
+                    }
+                    Phase::Move => {
+                        let mut st = drag_slot.drag.get();
+                        if st.ignored {
+                            tx.live_only();
+                            return;
+                        }
+                        if !st.engaged {
+                            let toward = if st.start_open {
+                                d.dx < 0.0
+                            } else {
+                                d.dx > 0.0
+                            };
+                            if !toward {
+                                tx.live_only();
+                                return;
+                            }
+                            st.engaged = true;
+                        }
+                        let offset = (st.start_offset + d.dx).clamp(0.0, drawer_w);
+                        let dt = now - st.last_at;
+                        let delta = offset - st.last_offset;
+                        if dt >= DRAWER_MIN_VELOCITY_DT && delta.abs() > f32::EPSILON {
+                            let inst = delta / dt as f32;
+                            st.velocity = if st.has_velocity {
+                                DRAWER_VELOCITY_EMA * inst + (1.0 - DRAWER_VELOCITY_EMA) * st.velocity
+                            } else {
+                                inst
+                            };
+                            st.has_velocity = true;
+                            st.last_move_at = now;
+                        } else if dt >= DRAWER_STALE_FLICK_SECS {
+                            st.has_velocity = false;
+                            st.velocity = 0.0;
+                        }
+                        if delta.abs() > f32::EPSILON || dt >= DRAWER_MIN_VELOCITY_DT {
+                            st.last_offset = offset;
+                            st.last_at = now;
+                        }
+                        drag_slot.drag.set(st);
+                        drag_slot.panel_offset.snap([offset - drawer_w, 0.0]);
+                        drag_slot
+                            .scrim_opacity
+                            .snap((offset / drawer_w).clamp(0.0, 1.0));
+                        tx.live_only();
+                    }
+                    Phase::Up => {
+                        let st = drag_slot.drag.get();
+                        drag_slot.drag_active.set(false);
+                        if st.ignored || !st.engaged {
+                            tx.live_only();
+                            return;
+                        }
+                        if d.cancelled() {
+                            drag_slot.set_rest(st.start_open, drawer_w, reduced);
+                            tx.live_only();
+                            return;
+                        }
+                        let speed = if st.has_velocity && (now - st.last_move_at) <= DRAWER_STALE_FLICK_SECS {
+                            st.velocity
+                        } else {
+                            0.0
+                        };
+                        let next_open = if speed > DRAWER_FLICK_SPEED {
+                            true
+                        } else if speed < -DRAWER_FLICK_SPEED {
+                            false
+                        } else {
+                            st.last_offset > drawer_w * 0.5
+                        };
+                        drag_slot.set_rest(next_open, drawer_w, reduced);
+                        if next_open != s.mobile_drawer_open {
+                            if next_open {
+                                s.open_mobile_drawer();
+                            } else {
+                                s.close_mobile_drawer();
+                            }
+                        } else {
+                            tx.live_only();
+                        }
+                    }
+                }
+            });
+    }
+
+    shell
 }
 
 pub fn avatar_el(s: &AppState, size: f32) -> El {
@@ -214,8 +488,119 @@ pub fn avatar_el(s: &AppState, size: f32) -> El {
         .pixels_fit(s.avatar_image.pixels(), SurfaceFit::Fit)
 }
 
+/// Borderless page header matching `PageHeader` in `portal/web/src/components/portal/header.tsx`,
+/// built on `rune_kit::WindowTitlebar` on desktop and a safe-area-aware bar on mobile.
+pub fn page_header(
+    key: &'static str,
+    title: impl Into<String>,
+    s: &AppState,
+    k: &Kit,
+    cx: &Cx<AppState>,
+    trailing: Vec<El>,
+) -> El {
+    page_header_with_back(key, title, s, k, cx, None::<fn(&mut AppState)>, trailing)
+}
+
+pub fn page_header_with_back(
+    key: &'static str,
+    title: impl Into<String>,
+    s: &AppState,
+    k: &Kit,
+    cx: &Cx<AppState>,
+    on_back: Option<impl Fn(&mut AppState) + 'static>,
+    trailing: Vec<El>,
+) -> El {
+    let safe = cx.safe_area();
+    if is_phone(cx) {
+        let leading = if let Some(back) = on_back {
+            IconButton::new(&icons::CHEVRON_LEFT)
+                .variant(IconButtonVariant::Ghost)
+                .label("Back")
+                .on_press(back)
+                .build(k)
+                .key("mobile-back-btn")
+        } else {
+            IconButton::new(&icons::MENU)
+                .variant(IconButtonVariant::Ghost)
+                .label("Chats")
+                .on_press(|s: &mut AppState| s.open_mobile_drawer())
+                .build(k)
+                .key("mobile-menu-btn")
+        };
+
+        let mut bar = row()
+            .key(key)
+            .w_full()
+            .h(46.0 + safe[0])
+            .pt(safe[0])
+            .pl(8.0 + safe[3])
+            .pr(8.0 + safe[1])
+            .center_y()
+            .gap(4.0)
+            .fill(k.c.bg_base)
+            .child(leading)
+            .child(
+                text(title.into())
+                    .key("page-header-title")
+                    .font(k.ty.body_medium)
+                    .color(k.c.text_base)
+                    .px(4.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            );
+
+        for item in trailing {
+            bar = bar.child(item);
+        }
+        return bar;
+    }
+
+    let mut insets = cx.chrome_insets();
+    if s.sidebar_open {
+        // The sidebar already reserves the leading macOS traffic-light inset.
+        insets.leading = 0.0;
+    }
+
+    let mut bar = WindowTitlebar::from_insets(insets)
+        .key(key)
+        .height(insets.height.max(46.0))
+        .leading_padding(12.0)
+        .trailing_padding(10.0)
+        .gap(4.0)
+        .fill(k.c.bg_base);
+
+    if !s.sidebar_open {
+        bar = bar.leading(
+            IconButton::new(&icons::CHEVRON_RIGHT)
+                .variant(IconButtonVariant::Ghost)
+                .label("Show chats")
+                .on_press_tx(|s: &mut AppState, tx| s.toggle_sidebar(tx))
+                .build(k),
+        );
+    }
+
+    bar = bar.tabs(
+        text(title.into())
+            .font(k.ty.body_medium)
+            .color(k.c.text_base)
+            .px(4.0)
+            .truncate(),
+    );
+
+    for item in trailing {
+        bar = bar.trailing(item);
+    }
+
+    if let Some(controls) = window_controls(k, needs_custom_window_controls()) {
+        bar = bar.trailing(controls);
+    }
+
+    bar.build(k)
+}
+
 /// Thin 10px Windows/Linux caption buttons for frameless windows (hidden on macOS native chrome).
-pub fn window_controls(c: &NakoColors, show_controls: bool) -> Option<El> {
+pub fn window_controls(k: &Kit, show_controls: bool) -> Option<El> {
     if !show_controls {
         return None;
     }
@@ -223,7 +608,7 @@ pub fn window_controls(c: &NakoColors, show_controls: bool) -> Option<El> {
         let hover_fill = if danger {
             crate::theme::rgb(0xe81123)
         } else {
-            c.hover
+            k.c.hover
         };
         el().key(key)
             .role("button")
@@ -233,7 +618,7 @@ pub fn window_controls(c: &NakoColors, show_controls: bool) -> Option<El> {
             .radius(6.0)
             .center()
             .hover_fill(hover_fill)
-            .child(icon(glyph, 10.0).color(c.muted_fg))
+            .child(icon(glyph, 10.0).color(k.c.icon_muted))
     };
 
     Some(
@@ -241,6 +626,7 @@ pub fn window_controls(c: &NakoColors, show_controls: bool) -> Option<El> {
             .key("window-controls")
             .center_y()
             .gap(2.0)
+            .pl(4.0)
             .child(
                 btn("win-min", &icons::WIN_MINIMIZE, "Minimize", false)
                     .on_press_tx(|_: &mut AppState, tx| tx.minimize()),
@@ -257,5 +643,50 @@ pub fn window_controls(c: &NakoColors, show_controls: bool) -> Option<El> {
 }
 
 pub fn needs_custom_window_controls() -> bool {
-    !cfg!(target_os = "macos")
+    !cfg!(target_os = "macos") && !cfg!(target_arch = "wasm32")
+}
+
+fn updating_screen(version: &str, k: &Kit, cx: &Cx<AppState>) -> El {
+    let reduced = cx.is_reduced_motion() || cx.system_reduced_motion();
+    let label = short_build_label(version);
+    let insets = cx.chrome_insets();
+    let mut top = WindowTitlebar::from_insets(insets)
+        .key("updating-titlebar")
+        .height(insets.height.max(40.0))
+        .fill(k.c.bg_base);
+    if let Some(ctrl) = window_controls(k, needs_custom_window_controls()) {
+        top = top.trailing(ctrl);
+    }
+    col()
+        .key("updating-screen")
+        .w_full()
+        .h_full()
+        .fill(k.c.bg_base)
+        .child(top.build(k))
+        .child(
+            col()
+                .grow(1.0)
+                .w_full()
+                .center()
+                .gap(10.0)
+                .px(24.0)
+                .child(
+                    text("Updating")
+                        .font(k.ty.body_medium)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text(format!("Installing {label}. Nako restarts when it's done."))
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    el().pt(4.0).child(chat::working_shimmer(
+                        "installing…",
+                        k.c.bg_base,
+                        reduced,
+                        k,
+                    )),
+                ),
+        )
 }

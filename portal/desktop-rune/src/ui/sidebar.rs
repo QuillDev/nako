@@ -1,10 +1,10 @@
 use crate::backend::BackendCmd;
 use crate::icons;
 use crate::model::{
-    AgentBuild, ChatGroup, GROUP_COLORS, SessionRow, SidebarEntry, build_kind,
-    group_target_and_child_count, partition_sidebar_buckets, version_label,
+    AgentBuild, AppUpdateState, ChatGroup, GROUP_COLORS, SessionRow, SidebarEntry, app_version,
+    build_kind, group_target_and_child_count, partition_sidebar_buckets, version_label,
 };
-use crate::state::{ActivePopover, ActiveRoute, AppState, SettingsPage};
+use crate::state::{ActiveModal, ActivePopover, ActiveRoute, AppState, SettingsPage};
 use crate::theme::group_color;
 use crate::ui::{avatar_el, skeleton};
 use rune::{Color, Cx, El, TextStyle, col, el, icon, row, text};
@@ -548,10 +548,15 @@ fn footer(s: &AppState, k: &Kit, layer: &mut Vec<El>, phone: bool, safe_bottom: 
                 .px(4.0)
                 .truncate(),
         );
+        if matches!(s.app_update, AppUpdateState::Ready { .. }) {
+            bar = bar.child(standalone_update_button(k));
+        }
     } else if (s.linked || s.demo_mode)
         && let Some(ref agent) = s.agent
     {
         bar = bar.child(agent_version(s, agent, k, layer));
+    } else if matches!(s.app_update, AppUpdateState::Ready { .. }) {
+        bar = bar.child(standalone_update_button(k));
     }
 
     bar.child(el().grow(1.0)).child(
@@ -570,21 +575,59 @@ fn footer(s: &AppState, k: &Kit, layer: &mut Vec<El>, phone: bool, safe_bottom: 
     )
 }
 
+fn standalone_update_button(k: &Kit) -> El {
+    row()
+        .key("standalone-app-update-btn")
+        .role("button")
+        .label("Update ready")
+        .focusable(true)
+        .center_y()
+        .gap(4.0)
+        .h(28.0)
+        .px(8.0)
+        .radius(6.0)
+        .hover_fill(k.c.hover)
+        .on_press(|s: &mut AppState| {
+            s.close_popovers();
+            s.modal = ActiveModal::UpdateReady;
+        })
+        .child(
+            text(version_label(app_version()))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        )
+        .child(icon(&icons::ARROW_DOWN_TO_LINE, 14.0).color(k.c.bg_accent))
+}
+
 fn agent_version(s: &AppState, agent: &AgentBuild, k: &Kit, layer: &mut Vec<El>) -> El {
     let label = version_label(&agent.version);
     let kind = build_kind(&agent.version);
     let pinned = matches!(s.popover, ActivePopover::VersionDetails);
     let open = pinned || s.version_trigger_hovered || s.version_popover_hovered;
+    let update_ready = matches!(s.app_update, AppUpdateState::Ready { .. });
+    let status_label = match &s.app_update {
+        AppUpdateState::Checking => Some("checking…"),
+        AppUpdateState::UpToDate => Some("up to date"),
+        AppUpdateState::Downloading { .. } => Some("downloading…"),
+        AppUpdateState::Error(_) => Some("couldn't check"),
+        AppUpdateState::Idle | AppUpdateState::Ready { .. } | AppUpdateState::Installing { .. } => {
+            None
+        }
+    };
 
     let mut trigger = row()
         .key("agent-version-btn")
         .role("button")
         .label(
-            agent
-                .queued
-                .as_deref()
-                .map(|q| format!("Restart queued: {q}"))
-                .unwrap_or_else(|| format!("Nako Agent {} build details", agent.version)),
+            if update_ready {
+                "Updates ready".to_owned()
+            } else {
+                agent
+                    .queued
+                    .as_deref()
+                    .map(|q| format!("Restart queued: {q}"))
+                    .unwrap_or_else(|| format!("Nako Agent {} build details", agent.version))
+            },
         )
         .focusable(true)
         .center_y()
@@ -602,22 +645,44 @@ fn agent_version(s: &AppState, agent: &AgentBuild, k: &Kit, layer: &mut Vec<El>)
             s.version_trigger_hovered = over;
         })
         .on_press(|s: &mut AppState| {
+            if matches!(s.app_update, AppUpdateState::Ready { .. }) {
+                s.close_popovers();
+                s.modal = ActiveModal::UpdateReady;
+                return;
+            }
+            s.check_app_update();
             let next = !matches!(s.popover, ActivePopover::VersionDetails);
             s.close_popovers();
             if next {
                 s.popover = ActivePopover::VersionDetails;
             }
-        })
-        .child(
+        });
+
+    if let Some(status) = status_label {
+        trigger = trigger.child(
+            text(status)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .max_w(112.0)
+                .truncate(),
+        );
+    } else {
+        trigger = trigger.child(
             text(label)
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .max_w(96.0)
                 .truncate(),
         );
-
-    if kind.is_some() {
-        trigger = trigger.child(icon(&icons::MOON, 12.0).color(k.c.text_muted));
+        if kind.is_some() {
+            trigger = trigger.child(icon(&icons::MOON, 12.0).color(k.c.text_muted));
+        }
+        if update_ready {
+            trigger = trigger.child(
+                el().pl(2.0)
+                    .child(icon(&icons::ARROW_DOWN_TO_LINE, 14.0).color(k.c.bg_accent)),
+            );
+        }
     }
 
     let mut body = col()
@@ -645,6 +710,36 @@ fn agent_version(s: &AppState, agent: &AgentBuild, k: &Kit, layer: &mut Vec<El>)
                 .color(k.c.text_muted)
                 .wrap(),
         );
+    }
+
+    if !cfg!(target_arch = "wasm32") {
+        let mut app_sec = col()
+            .w_full()
+            .gap(2.0)
+            .pt(6.0)
+            .mt(4.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
+            .child(
+                text("Nako Desktop")
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base),
+            )
+            .child(
+                text(app_version())
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap(),
+            );
+        if let AppUpdateState::Error(ref err) = s.app_update {
+            app_sec = app_sec.child(
+                text(err)
+                    .font(k.ty.small)
+                    .color(k.c.danger.fg)
+                    .pt(2.0)
+                    .wrap(),
+            );
+        }
+        body = body.child(app_sec);
     }
 
     if let Some(ref queued) = agent.queued {

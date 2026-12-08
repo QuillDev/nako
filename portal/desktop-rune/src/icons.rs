@@ -46,6 +46,12 @@ pub static ARROW_DOWN: Icon = Icon {
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></g>"#,
 };
 
+pub static ARROW_DOWN_TO_LINE: Icon = Icon {
+    name: "lucide-arrow-down-to-line",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17V3"/><path d="m6 11 6 6 6-6"/><path d="M19 21H5"/></g>"#,
+};
+
 pub static ARROW_LEFT: Icon = Icon {
     name: "lucide-arrow-left",
     view: 24.0,

@@ -1048,7 +1048,7 @@ fn render_tools_group(s: &AppState, key: String, steps: &[ToolStep], k: &Kit) ->
     collapsible.build(k).key(key)
 }
 
-fn working_shimmer(status: &str, surface_bg: Color, reduced_motion: bool, k: &Kit) -> El {
+pub(super) fn working_shimmer(status: &str, surface_bg: Color, reduced_motion: bool, k: &Kit) -> El {
     let mut wrapper = row()
         .key("working-shimmer")
         .self_start()

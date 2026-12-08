@@ -9,6 +9,8 @@ mod model;
 mod state;
 mod theme;
 mod ui;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod updater;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 
@@ -95,6 +97,15 @@ pub fn start() {
     let attach_handle = handle.clone();
     let attach_bridge = bridge.clone();
     attach_handle.update(move |s, _| s.attach_backend(attach_bridge));
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let headless = std::env::args().any(|a| a == "--scene" || a == "--snap");
+        if !headless {
+            std::thread::spawn(updater::cleanup_old_binary);
+            bridge.send(crate::backend::BackendCmd::StartAutoUpdater);
+        }
+    }
 
     // Native system tray (Linux SNI, macOS NSStatusItem, Windows Shell_NotifyIcon).
     #[cfg(not(target_arch = "wasm32"))]

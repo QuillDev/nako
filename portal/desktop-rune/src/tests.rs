@@ -1578,3 +1578,147 @@ fn live_tools_render_collapsed_by_default_and_preserve_toggle_across_updates() {
         "new turn live tools must start collapsed again"
     );
 }
+
+#[test]
+fn updater_semver_never_downgrades_and_orders_canary_vs_stable() {
+    use crate::updater::is_newer;
+
+    assert!(is_newer(
+        "0.1.0-canary.20261208050000.abcdef1",
+        "0.1.0-canary.20261208040000.1234567"
+    ));
+    assert!(is_newer(
+        "0.1.0-canary.20261208050000.abcdef1",
+        "0.1.0-canary.1"
+    ));
+    assert!(is_newer("0.1.0", "0.1.0-canary.20261208050000.abcdef1"));
+    assert!(is_newer("0.2.0", "0.1.9"));
+
+    // Equal or older must never trigger an update.
+    assert!(!is_newer("0.1.0", "0.1.0"));
+    assert!(!is_newer("0.1.0-canary.20261208050000.abcdef1", "0.1.0"));
+    assert!(!is_newer(
+        "0.1.0-canary.20261208040000.1234567",
+        "0.1.0-canary.20261208050000.abcdef1"
+    ));
+}
+
+#[test]
+fn updater_verifies_minisign_extracts_zip_swaps_binary_and_rejects_tampering() {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as B64;
+    use crate::updater::{CheckOutcome, check_and_stage_for, swap_binary, verify_minisign_signature};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // Throwaway test-only minisign keypair + signed zip containing `nako-desktop-rune` ("#!/bin/sh\necho nako-v2\n").
+    const TEST_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEJDNzczREUxMzkwRTc4MEMKUldRTWVBNDU0VDEzdk5oYm5kTkZMQ3N3WWNoZDlCMFhBMU9FSXZydWNpbmQ4cTdDdDdpSU9rUkEK";
+    const TEST_ZIP_B64: &str = "UEsDBBQAAAAIAOMliF2jCkw3GQAAABcAAAARAAAAbmFrby1kZXNrdG9wLXJ1bmVTVtRPyszTL87gSk3OyFfIS8zO1y0z4gIAUEsBAhQDFAAAAAgA4yWIXaMKTDcZAAAAFwAAABEAAAAAAAAAAAAAALSBAAAAAG5ha28tZGVza3RvcC1ydW5lUEsFBgAAAAABAAEAPwAAAEgAAAAAAA==";
+    const TEST_SIG_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRTWVBNDU0VDEzdkZ0VUh3TzF4Uk1FRG9FVXluQ1NSUVZEaHdDa1E5VHdQV2RqRFg2VmNVNDZlak50N3VaZVhJMi9RSVVFcVpaWCtTbTM5VGFFMzhldW5LZGFCbCthZFFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NzA1MjI3CWZpbGU6dXBkYXRlLnppcAl2ZXJzaW9uOjAuMi4wCjVvYTBIM0xBOVFVYnBtcCt5dUpTbmtiOGs4eng2dEo0d2NkcXpPak9Rd2xmMFVibXMxa1RKd3R4cmsrQmdmTEt4OUFmYUlxb0RQVERsUVI0NXZSVkR3PT0K";
+
+    let zip_bytes = B64.decode(TEST_ZIP_B64).expect("decode test zip");
+
+    // Direct signature guards: valid passes; tampered bytes or spoofed manifest version fail.
+    verify_minisign_signature(&zip_bytes, TEST_SIG_B64, TEST_PUBKEY, Some("0.2.0"))
+        .expect("valid signature must pass");
+    assert!(
+        verify_minisign_signature(&zip_bytes, TEST_SIG_B64, TEST_PUBKEY, Some("0.3.0")).is_err(),
+        "manifest version mismatch against signed trusted comment must fail"
+    );
+    let mut tampered = zip_bytes.clone();
+    tampered[0] ^= 0xff;
+    assert!(
+        verify_minisign_signature(&tampered, TEST_SIG_B64, TEST_PUBKEY, Some("0.2.0")).is_err(),
+        "tampered zip bytes must fail signature verification"
+    );
+
+    // Local HTTP server serving manifest + signed zip for full check_and_stage_for + swap_binary.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test server");
+    let addr = listener.local_addr().expect("local addr");
+    let manifest_body = serde_json::json!({
+        "version": "0.2.0",
+        "notes": "Fast cached update",
+        "platforms": {
+            "linux-x64": {
+                "version": "0.2.0",
+                "url": format!("http://{addr}/update.zip"),
+                "signature": TEST_SIG_B64,
+                "size": zip_bytes.len()
+            }
+        }
+    })
+    .to_string();
+
+    let zip_clone = zip_bytes.clone();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut req_buf = [0u8; 2048];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let (ct, body): (&str, &[u8]) = if req.starts_with("GET /latest.json") {
+                ("application/json", manifest_body.as_bytes())
+            } else {
+                ("application/zip", &zip_clone)
+            };
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "nako-updater-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let fake_exe = dir.join("nako-desktop-rune");
+    std::fs::write(&fake_exe, b"#!/bin/sh\necho nako-v1\n").expect("write v1 exe");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    let client = reqwest::Client::new();
+    let mut saw_downloading = None;
+    let outcome = rt
+        .block_on(check_and_stage_for(
+            &client,
+            &format!("http://{addr}/latest.json"),
+            TEST_PUBKEY,
+            "linux-x64",
+            "0.1.0-canary.1",
+            &fake_exe,
+            "nako-desktop-rune",
+            None,
+            |v| saw_downloading = Some(v),
+        ))
+        .expect("check_and_stage_for succeeds");
+    server.join().expect("server thread");
+
+    assert_eq!(saw_downloading.as_deref(), Some("0.2.0"));
+    let staged = match outcome {
+        CheckOutcome::Ready {
+            version,
+            notes,
+            staged_path,
+        } => {
+            assert_eq!(version, "0.2.0");
+            assert_eq!(notes.as_deref(), Some("Fast cached update"));
+            staged_path
+        }
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    assert!(staged.exists(), "staged binary must exist on disk");
+
+    swap_binary(&staged, &fake_exe).expect("swap_binary succeeds");
+    let installed = std::fs::read_to_string(&fake_exe).expect("read swapped exe");
+    assert_eq!(installed, "#!/bin/sh\necho nako-v2\n");
+    assert!(!staged.exists(), "staged path should be moved into target");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -9,6 +9,7 @@ mod sidebar;
 mod skeleton;
 
 use crate::icons;
+use crate::model::{AppUpdateState, short_build_label};
 use crate::state::{ActiveModal, ActivePopover, ActiveRoute, AppState, Screen, SettingsPage};
 use rune::{Anim, Cx, Drag, El, Key, KeyEvent, Live, Phase, SurfaceFit, Tx, col, el, icon, row, text};
 use rune_kit::{IconButton, IconButtonVariant, Kit, KitCx, WindowTitlebar};
@@ -115,13 +116,19 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         let k = cx.kit();
         let mut layer = Vec::new();
 
-        let body = match s.screen {
-            Screen::Connect => connect::connect_screen(s, &k, cx),
-            Screen::SignIn => connect::signin_screen(s, &k, cx),
-            Screen::Main => main_shell(s, &k, cx, &mut layer),
+        let body = if let AppUpdateState::Installing { ref version } = s.app_update {
+            updating_screen(version, &k, cx)
+        } else {
+            match s.screen {
+                Screen::Connect => connect::connect_screen(s, &k, cx),
+                Screen::SignIn => connect::signin_screen(s, &k, cx),
+                Screen::Main => main_shell(s, &k, cx, &mut layer),
+            }
         };
 
-        dialogs::build_dialogs(s, &k, cx, &mut layer);
+        if !matches!(s.app_update, AppUpdateState::Installing { .. }) {
+            dialogs::build_dialogs(s, &k, cx, &mut layer);
+        }
 
         let root = col()
             .key("nako-root")
@@ -637,4 +644,49 @@ pub fn window_controls(k: &Kit, show_controls: bool) -> Option<El> {
 
 pub fn needs_custom_window_controls() -> bool {
     !cfg!(target_os = "macos") && !cfg!(target_arch = "wasm32")
+}
+
+fn updating_screen(version: &str, k: &Kit, cx: &Cx<AppState>) -> El {
+    let reduced = cx.is_reduced_motion() || cx.system_reduced_motion();
+    let label = short_build_label(version);
+    let insets = cx.chrome_insets();
+    let mut top = WindowTitlebar::from_insets(insets)
+        .key("updating-titlebar")
+        .height(insets.height.max(40.0))
+        .fill(k.c.bg_base);
+    if let Some(ctrl) = window_controls(k, needs_custom_window_controls()) {
+        top = top.trailing(ctrl);
+    }
+    col()
+        .key("updating-screen")
+        .w_full()
+        .h_full()
+        .fill(k.c.bg_base)
+        .child(top.build(k))
+        .child(
+            col()
+                .grow(1.0)
+                .w_full()
+                .center()
+                .gap(10.0)
+                .px(24.0)
+                .child(
+                    text("Updating")
+                        .font(k.ty.body_medium)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text(format!("Installing {label}. Nako restarts when it's done."))
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    el().pt(4.0).child(chat::working_shimmer(
+                        "installing…",
+                        k.c.bg_base,
+                        reduced,
+                        k,
+                    )),
+                ),
+        )
 }

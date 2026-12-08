@@ -1,41 +1,258 @@
-name: Desktop Rune Canary
+name: Desktop Rune Release
 
-# Manual build only so PR velocity stays fast.
+# Builds cached native binaries and publishes signed auto-update releases.
+# Never runs on pull_request so PR CI stays fast.
 on:
+  push:
+    branches: [develop]
+    paths:
+      - "portal/desktop-rune/**"
+      - "scripts/release/publish-desktop-rune.sh"
+      - ".github/workflows/desktop-rune-canary.yml"
   workflow_dispatch:
+    inputs:
+      channel:
+        description: "Release channel to publish to"
+        type: choice
+        default: canary
+        options:
+          - canary
+          - stable
+  workflow_call:
+    secrets:
+      NAKO_UPDATER_KEY:
+        required: true
+      NAKO_UPDATER_KEY_PASSWORD:
+        required: true
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: desktop-rune-release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "5"
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            target: macos-arm64
-            bin: nako-desktop-rune
-          - os: windows-latest
-            target: windows-x64
-            bin: nako-desktop-rune.exe
-          - os: ubuntu-latest
-            target: linux-x64
-            bin: nako-desktop-rune
-    runs-on: ${{ matrix.os }}
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      stable_latest_tag: ${{ steps.meta.outputs.stable_latest_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      published_at: ${{ steps.meta.outputs.published_at }}
+      notes: ${{ steps.meta.outputs.notes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - id: meta
+        run: |
+          set -euo pipefail
+          published_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          short_sha=${GITHUB_SHA::7}
+          subject=$(git log -1 --format=%s)
+          notes="${subject} (${short_sha})"
+          base_ver=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+).*"/\1/p' portal/desktop-rune/Cargo.toml | head -n1)
+          base_ver=${base_ver:-0.1.0}
+
+          if [[ "$GITHUB_REF" == refs/tags/desktop-rune-v* ]]; then
+            version="${GITHUB_REF_NAME#desktop-rune-v}"
+            release_tag="$GITHUB_REF_NAME"
+            stable_latest_tag="desktop-rune-latest"
+            is_prerelease="false"
+          elif [[ "${{ inputs.channel }}" == "stable" ]]; then
+            version="$base_ver"
+            release_tag="desktop-rune-v${base_ver}"
+            stable_latest_tag="desktop-rune-latest"
+            is_prerelease="false"
+          else
+            version="${base_ver}-canary.$(date -u +%Y%m%d%H%M%S).${short_sha}"
+            release_tag="desktop-rune-canary"
+            stable_latest_tag=""
+            is_prerelease="true"
+          fi
+
+          {
+            echo "version=$version"
+            echo "release_tag=$release_tag"
+            echo "stable_latest_tag=$stable_latest_tag"
+            echo "is_prerelease=$is_prerelease"
+            echo "published_at=$published_at"
+            echo "notes<<EOF"
+            echo "$notes"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    needs: prepare
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.99.1
-      - name: Install Linux runtime libs
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon0 libwayland-client0 libxkbcommon-x11-0
-      - name: Build canary binary
+      - name: Install Linux build libs and lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 zip
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: portal/desktop-rune
+          shared-key: desktop-rune-linux-x64-v1
+          cache-on-failure: true
+          save-if: "true"
+      - name: Build Linux x64 release
         working-directory: portal/desktop-rune
-        run: cargo build --release
+        env:
+          NAKO_DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
+          RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+        run: cargo build --release --locked
+      - name: Package zip
+        working-directory: portal/desktop-rune/target/release
+        run: |
+          mkdir -p dist
+          zip -j "dist/nako-desktop-rune-${{ needs.prepare.outputs.version }}-linux-x64.zip" nako-desktop-rune
       - uses: actions/upload-artifact@v4
         with:
-          name: nako-desktop-rune-${{ matrix.target }}
-          path: portal/desktop-rune/target/release/${{ matrix.bin }}
+          name: desktop-rune-linux-x64
+          path: portal/desktop-rune/target/release/dist/*.zip
+          retention-days: 1
+
+  build-windows:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: portal/desktop-rune
+          shared-key: desktop-rune-windows-x64-v1
+          cache-on-failure: true
+          save-if: "true"
+      - name: Build Windows x64 release
+        working-directory: portal/desktop-rune
+        env:
+          NAKO_DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
+        run: cargo build --release --locked
+      - name: Package zip
+        shell: pwsh
+        working-directory: portal/desktop-rune/target/release
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Force -Path nako-desktop-rune.exe -DestinationPath "dist/nako-desktop-rune-${{ needs.prepare.outputs.version }}-windows-x64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-rune-windows-x64
+          path: portal/desktop-rune/target/release/dist/*.zip
+          retention-days: 1
+
+  build-macos:
+    needs: prepare
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: portal/desktop-rune
+          shared-key: desktop-rune-macos-arm64-v1
+          cache-on-failure: true
+          save-if: "true"
+      - name: Build macOS arm64 release
+        working-directory: portal/desktop-rune
+        env:
+          NAKO_DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
+        run: cargo build --release --locked
+      - name: Ad-hoc sign and package zip
+        working-directory: portal/desktop-rune/target/release
+        run: |
+          codesign --force --sign - nako-desktop-rune
+          mkdir -p dist
+          zip -j "dist/nako-desktop-rune-${{ needs.prepare.outputs.version }}-macos-arm64.zip" nako-desktop-rune
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-rune-macos-arm64
+          path: portal/desktop-rune/target/release/dist/*.zip
+          retention-days: 1
+
+  # Publish Linux + Windows immediately once they finish without waiting on macOS runner queues.
+  publish-fast:
+    needs: [prepare, build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Install minisign
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign jq
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-rune-linux-x64
+          path: dist/linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-rune-windows-x64
+          path: dist/windows
+      - name: Sign and publish Linux + Windows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          STABLE_LATEST_TAG: ${{ needs.prepare.outputs.stable_latest_tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          PUBLISHED_AT: ${{ needs.prepare.outputs.published_at }}
+          NOTES: ${{ needs.prepare.outputs.notes }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          NAKO_UPDATER_KEY: ${{ secrets.NAKO_UPDATER_KEY }}
+          NAKO_UPDATER_KEY_PASSWORD: ${{ secrets.NAKO_UPDATER_KEY_PASSWORD }}
+        run: |
+          bash scripts/release/publish-desktop-rune.sh \
+            "linux-x64=dist/linux/nako-desktop-rune-${VERSION}-linux-x64.zip" \
+            "windows-x64=dist/windows/nako-desktop-rune-${VERSION}-windows-x64.zip"
+
+  # Merge macOS into the same release + latest.json once the macOS runner completes.
+  publish-macos:
+    needs: [prepare, publish-fast, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Install minisign
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign jq
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-rune-macos-arm64
+          path: dist/macos
+      - name: Sign and merge macOS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          STABLE_LATEST_TAG: ${{ needs.prepare.outputs.stable_latest_tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          PUBLISHED_AT: ${{ needs.prepare.outputs.published_at }}
+          NOTES: ${{ needs.prepare.outputs.notes }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          NAKO_UPDATER_KEY: ${{ secrets.NAKO_UPDATER_KEY }}
+          NAKO_UPDATER_KEY_PASSWORD: ${{ secrets.NAKO_UPDATER_KEY_PASSWORD }}
+        run: |
+          bash scripts/release/publish-desktop-rune.sh \
+            "macos-arm64=dist/macos/nako-desktop-rune-${VERSION}-macos-arm64.zip"

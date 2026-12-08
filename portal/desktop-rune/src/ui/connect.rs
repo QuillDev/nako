@@ -91,17 +91,42 @@ pub fn signin_screen(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
                 ),
         )
         .child(
-            text("Approve sign-in in your browser using your passkey. Your session will link back to this app automatically.")
-                .font(k.ty.text_small)
-                .color(k.c.text_muted)
-                .wrap(),
+            text(if cfg!(target_arch = "wasm32") {
+                "Sign in to Nako Portal in this browser using your passkey, then return here and click Retry."
+            } else {
+                "Approve sign-in in your browser using your passkey. Your session will link back to this app automatically."
+            })
+            .font(k.ty.text_small)
+            .color(k.c.text_muted)
+            .wrap(),
         );
 
     if let Some(ref err) = s.auth_error {
         form = form.child(text(err).font(k.ty.text_small).color(k.c.danger.fg).wrap());
     }
 
-    let actions = if s.signing_in {
+    let actions = if cfg!(target_arch = "wasm32") {
+        let sign_in_url = format!("{}/", s.origin_str());
+        row()
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .child(
+                Button::new("Retry")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut AppState| s.retry_web_connect())
+                    .build(k),
+            )
+            .child(
+                Button::new("Open Portal sign-in")
+                    .variant(ButtonVariant::Submit)
+                    .leading(icon(&icons::EXTERNAL, 14.0).color(k.c.submit_icon))
+                    .on_press_tx(move |_: &mut AppState, tx| {
+                        let _ = tx.open_url(&sign_in_url);
+                    })
+                    .build(k),
+            )
+    } else if s.signing_in {
         row()
             .center_y()
             .justify_between()

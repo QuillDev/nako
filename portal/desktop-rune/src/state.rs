@@ -1,4 +1,4 @@
-use crate::backend::{BackendBridge, BackendCmd, BackendEvent, file_api_url};
+use crate::backend::{BackendBridge, BackendCmd, BackendEvent, UploadFile, file_api_url};
 use crate::config::{AppConfig, DEFAULT_ORIGIN, ThemePref, normalize_origin};
 use crate::icons::ANTIGRAVITY_SVG;
 use crate::model::{
@@ -77,6 +77,7 @@ pub enum ActiveRoute {
 pub struct PendingAttachment {
     pub path: PathBuf,
     pub name: String,
+    pub bytes: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug)]
@@ -351,7 +352,9 @@ impl AppState {
         let avatar_image = image_cache.load(Arc::<[u8]>::from(NAKO_AVATAR_PNG));
         let antigravity_image = image_cache.svg(Arc::<[u8]>::from(ANTIGRAVITY_SVG), 48.0, 2.0);
 
-        let screen = if config.origin.is_some() && config.cookie.is_some() {
+        let screen = if cfg!(target_arch = "wasm32")
+            || (config.origin.is_some() && config.cookie.is_some())
+        {
             Screen::Main
         } else if config.origin.is_some() {
             Screen::SignIn
@@ -436,13 +439,23 @@ impl AppState {
         self.backend = Some(bridge);
         if !self.demo_mode
             && let Some(origin) = self.config.origin.clone()
-            && self.config.cookie.is_some()
+            && (cfg!(target_arch = "wasm32") || self.config.cookie.is_some())
         {
             self.send_cmd(BackendCmd::Connect {
                 origin,
                 cookie: self.config.cookie.clone(),
             });
         }
+    }
+
+    pub fn retry_web_connect(&mut self) {
+        self.auth_error = None;
+        self.screen = Screen::Main;
+        let origin = self.origin_str();
+        self.send_cmd(BackendCmd::Connect {
+            origin,
+            cookie: None,
+        });
     }
 
     pub fn send_cmd(&self, cmd: BackendCmd) {
@@ -989,7 +1002,17 @@ impl AppState {
         if text.is_empty() && self.attachments.is_empty() {
             return;
         }
-        let files: Vec<PathBuf> = self.attachments.drain(..).map(|a| a.path).collect();
+        let files: Vec<UploadFile> = self
+            .attachments
+            .drain(..)
+            .map(|a| match a.bytes {
+                Some(bytes) => UploadFile::Bytes {
+                    name: a.name,
+                    bytes,
+                },
+                None => UploadFile::Path(a.path),
+            })
+            .collect();
         self.composer = TextEdit::default();
         self.composer_menu_idx = 0;
         if let Some(key) = self.current_draft_key() {
@@ -1114,6 +1137,7 @@ impl AppState {
             self.attachments.push(PendingAttachment {
                 path: path.clone(),
                 name,
+                bytes: None,
             });
         }
     }
@@ -1144,6 +1168,7 @@ impl AppState {
             self.add_attachments(content.files());
             attached = true;
         } else if let Some(img) = content.image() {
+            #[cfg(not(target_arch = "wasm32"))]
             match save_pasted_png(img.png()) {
                 Ok(path) => {
                     self.add_attachments(&[path]);
@@ -1152,6 +1177,18 @@ impl AppState {
                 Err(err) => {
                     self.banner_error = Some(format!("Could not attach pasted image: {err}"));
                 }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                static NEXT_PASTE_ID: AtomicU64 = AtomicU64::new(1);
+                let seq = NEXT_PASTE_ID.fetch_add(1, Ordering::Relaxed);
+                let name = format!("pasted-image-{seq}.png");
+                self.attachments.push(PendingAttachment {
+                    path: PathBuf::from(&name),
+                    name,
+                    bytes: Some(img.png().to_vec()),
+                });
+                attached = true;
             }
         }
         attached && content.text().is_empty()
@@ -1626,6 +1663,7 @@ impl AppState {
                 title,
                 body,
             } => {
+                #[cfg(not(target_arch = "wasm32"))]
                 if self.config.notifications && !rune_notify::app_focused() {
                     let mut note = rune_notify::Notification::new(
                         session.as_deref().unwrap_or("nako-alert"),
@@ -1638,6 +1676,8 @@ impl AppState {
                     }
                     let _ = rune_notify::post(&note);
                 }
+                #[cfg(target_arch = "wasm32")]
+                let _ = (session, title, body);
             }
             BackendEvent::SessionMoved { from, to } => {
                 if matches!(&self.route, ActiveRoute::Chat(id) if id == &from) {
@@ -2511,6 +2551,7 @@ pub fn short_model_name(raw: &str) -> String {
     raw.rsplit('/').next().unwrap_or(raw).to_owned()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn save_pasted_png(png: &[u8]) -> std::io::Result<PathBuf> {
     static NEXT_PASTE_ID: AtomicU64 = AtomicU64::new(1);
     let dir = std::env::temp_dir().join("nako-desktop-rune-paste");

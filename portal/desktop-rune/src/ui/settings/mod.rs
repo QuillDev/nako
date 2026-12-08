@@ -417,35 +417,42 @@ fn notifications_page(s: &AppState, k: &Kit) -> El {
         .on_toggle(|s: &mut AppState| s.set_notifications(!s.config.notifications))
         .build(k);
 
-    col()
+    let base = col()
         .w_full()
         .gap(8.0)
         .child(setting_row("Desktop alerts", k, toggle))
         .child(
-            text("Show OS alerts when a turn finishes or needs approval while unfocused.")
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap(),
-        )
-        .child(
-            row().pt(6.0).child(
-                Button::new("Send test notification")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut AppState| {
-                        let note = rune_notify::Notification::new("nako-test", "Nako Desktop")
-                            .body("Native Rune notifications are working.")
-                            .sound(true);
-                        if rune_notify::post(&note) {
-                            s.settings.notice = Some("Test notification sent".to_owned());
-                        } else {
-                            s.banner_error =
-                                Some("Desktop notification was not delivered".to_owned());
-                        }
-                    })
-                    .build(k),
-            ),
-        )
+            text(if cfg!(target_arch = "wasm32") {
+                "Desktop alerts are only available in the native desktop app."
+            } else {
+                "Show OS alerts when a turn finishes or needs approval while unfocused."
+            })
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .wrap(),
+        );
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let base = base.child(
+        row().pt(6.0).child(
+            Button::new("Send test notification")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| {
+                    let note = rune_notify::Notification::new("nako-test", "Nako Desktop")
+                        .body("Native Rune notifications are working.")
+                        .sound(true);
+                    if rune_notify::post(&note) {
+                        s.settings.notice = Some("Test notification sent".to_owned());
+                    } else {
+                        s.banner_error = Some("Desktop notification was not delivered".to_owned());
+                    }
+                })
+                .build(k),
+        ),
+    );
+
+    base
 }
 
 fn account_page(s: &AppState, k: &Kit) -> El {

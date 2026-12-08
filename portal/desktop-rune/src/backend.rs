@@ -1,3 +1,4 @@
+#[cfg(not(target_arch = "wasm32"))]
 use crate::auth;
 use crate::model::{
     AgentBuild, ArchivedSession, BackgroundProcess, ChatGroup, CommandItem, DesktopInfo,
@@ -7,17 +8,45 @@ use crate::model::{
     PortalRequest, ProfilesState, ProviderInfo, QueuedMessage, SearchHit, SecretInfo, SessionRow,
     TimingsPage, TurnTimeline, UsageData, VoiceSettings,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use futures_util::{SinkExt, StreamExt};
+#[cfg(not(target_arch = "wasm32"))]
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue, ORIGIN, USER_AGENT};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 use tokio::sync::mpsc;
+#[cfg(not(target_arch = "wasm32"))]
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+#[cfg(not(target_arch = "wasm32"))]
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+#[cfg(not(target_arch = "wasm32"))]
 const UA: &str = "NakoDesktop/0.1.0-canary.2 (Rune)";
+
+#[derive(Debug)]
+pub enum UploadFile {
+    Path(PathBuf),
+    Bytes { name: String, bytes: Vec<u8> },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_task<F>(fut: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(fut);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn spawn_task<F>(fut: F)
+where
+    F: std::future::Future<Output = ()> + 'static,
+{
+    wasm_bindgen_futures::spawn_local(fut);
+}
 
 #[derive(Debug)]
 pub enum BackendCmd {
@@ -53,7 +82,7 @@ pub enum BackendCmd {
     SendMessage {
         session: Option<String>,
         text: String,
-        files: Vec<PathBuf>,
+        files: Vec<UploadFile>,
         model: Option<ModelSelection>,
         client_id: String,
     },
@@ -264,9 +293,11 @@ pub enum BackendEvent {
     },
     NameSaved(String),
     SignedOut,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     SignInUrl {
         url: String,
     },
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     SignInComplete {
         origin: String,
         cookie: String,
@@ -431,6 +462,7 @@ impl BackendBridge {
     pub fn spawn(emit: impl Fn(BackendEvent) + Send + Sync + 'static) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let emit = std::sync::Arc::new(emit);
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::Builder::new()
             .name("nako-backend".into())
             .spawn(move || {
@@ -448,6 +480,8 @@ impl BackendBridge {
                 rt.block_on(run_worker(rx, emit));
             })
             .expect("spawn backend thread");
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(run_worker(rx, emit));
         Self { tx }
     }
 
@@ -458,11 +492,13 @@ impl BackendBridge {
 
 struct SessionCreds {
     origin: String,
+    #[cfg(not(target_arch = "wasm32"))]
     cookie: Option<String>,
     http: reqwest::Client,
 }
 
 impl SessionCreds {
+    #[cfg(not(target_arch = "wasm32"))]
     fn new(origin: String, cookie: Option<String>) -> Self {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(UA));
@@ -486,6 +522,14 @@ impl SessionCreds {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn new(origin: String, _cookie: Option<String>) -> Self {
+        Self {
+            origin: origin.trim_end_matches('/').to_owned(),
+            http: reqwest::Client::new(),
+        }
+    }
+
     fn url(&self, path: &str) -> String {
         if path.starts_with("http://") || path.starts_with("https://") {
             path.to_owned()
@@ -494,13 +538,26 @@ impl SessionCreds {
         }
     }
 
+    fn get(&self, path: &str) -> reqwest::RequestBuilder {
+        let req = self.http.get(self.url(path));
+        #[cfg(target_arch = "wasm32")]
+        let req = req.fetch_credentials_include();
+        req
+    }
+
+    fn post(&self, path: &str) -> reqwest::RequestBuilder {
+        let req = self.http.post(self.url(path));
+        #[cfg(target_arch = "wasm32")]
+        let req = req.fetch_credentials_include();
+        req
+    }
+
     async fn get_json_status<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
     ) -> Result<T, (u16, String)> {
         let resp = self
-            .http
-            .get(self.url(path))
+            .get(path)
             .send()
             .await
             .map_err(|e| (0, format!("Network error: {e}")))?;
@@ -525,8 +582,7 @@ impl SessionCreds {
         body: Value,
     ) -> Result<T, String> {
         let resp = self
-            .http
-            .post(self.url(path))
+            .post(path)
             .json(&body)
             .send()
             .await
@@ -561,13 +617,32 @@ fn extract_error(body: &str, status: u16) -> String {
         })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct WsStop(tokio::task::AbortHandle);
+#[cfg(not(target_arch = "wasm32"))]
+impl WsStop {
+    fn stop(self) {
+        self.0.abort();
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct WsStop(tokio::sync::oneshot::Sender<()>);
+#[cfg(target_arch = "wasm32")]
+impl WsStop {
+    fn stop(self) {
+        let _ = self.0.send(());
+    }
+}
+
 async fn run_worker(
     mut rx: mpsc::UnboundedReceiver<BackendCmd>,
     emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
 ) {
     let mut creds: Option<std::sync::Arc<SessionCreds>> = None;
-    let mut ws_abort: Option<tokio::task::AbortHandle> = None;
+    let mut ws_abort: Option<WsStop> = None;
     let mut ws_out: Option<mpsc::UnboundedSender<String>> = None;
+    #[cfg(not(target_arch = "wasm32"))]
     let mut signin_abort: Option<tokio::task::AbortHandle> = None;
     let mut watched_session: Option<String> = None;
     let mut is_looking = true;
@@ -576,7 +651,7 @@ async fn run_worker(
         match cmd {
             BackendCmd::Connect { origin, cookie } => {
                 if let Some(handle) = ws_abort.take() {
-                    handle.abort();
+                    handle.stop();
                 }
                 ws_out = None;
 
@@ -599,10 +674,21 @@ async fn run_worker(
                             );
                             let ws_creds = c.clone();
                             let ws_emit = emit.clone();
-                            let handle = tokio::spawn(async move {
-                                run_ws_loop(ws_creds, out_rx, ws_emit).await;
-                            });
-                            ws_abort = Some(handle.abort_handle());
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                let handle = tokio::spawn(async move {
+                                    run_ws_loop(ws_creds, out_rx, ws_emit).await;
+                                });
+                                ws_abort = Some(WsStop(handle.abort_handle()));
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    run_ws_loop(ws_creds, out_rx, stop_rx, ws_emit).await;
+                                });
+                                ws_abort = Some(WsStop(stop_tx));
+                            }
 
                             spawn_initial_loads(c, emit.clone());
                         }
@@ -619,35 +705,46 @@ async fn run_worker(
             }
 
             BackendCmd::StartSignIn { origin } => {
-                if let Some(handle) = signin_abort.take() {
-                    handle.abort();
-                }
-                match auth::begin_signin(&origin).await {
-                    Ok(pending) => {
-                        let url = pending.browser_url.clone();
-                        emit(BackendEvent::SignInUrl { url });
-                        let emit_done = emit.clone();
-                        let origin_done = origin.clone();
-                        let handle = tokio::spawn(async move {
-                            match pending.finish(Duration::from_secs(300)).await {
-                                Ok(cookie) => {
-                                    emit_done(BackendEvent::SignInComplete {
-                                        origin: origin_done,
-                                        cookie,
-                                    });
-                                }
-                                Err(err) => {
-                                    emit_done(BackendEvent::SignInFailed(err));
-                                }
-                            }
-                        });
-                        signin_abort = Some(handle.abort_handle());
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    if let Some(handle) = signin_abort.take() {
+                        handle.abort();
                     }
-                    Err(err) => emit(BackendEvent::SignInFailed(err)),
+                    match auth::begin_signin(&origin).await {
+                        Ok(pending) => {
+                            let url = pending.browser_url.clone();
+                            emit(BackendEvent::SignInUrl { url });
+                            let emit_done = emit.clone();
+                            let origin_done = origin.clone();
+                            let handle = tokio::spawn(async move {
+                                match pending.finish(Duration::from_secs(300)).await {
+                                    Ok(cookie) => {
+                                        emit_done(BackendEvent::SignInComplete {
+                                            origin: origin_done,
+                                            cookie,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        emit_done(BackendEvent::SignInFailed(err));
+                                    }
+                                }
+                            });
+                            signin_abort = Some(handle.abort_handle());
+                        }
+                        Err(err) => emit(BackendEvent::SignInFailed(err)),
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = origin;
+                    emit(BackendEvent::SignInFailed(
+                        "Sign in on Portal in this browser, then click Retry.".to_owned(),
+                    ));
                 }
             }
 
             BackendCmd::CancelSignIn => {
+                #[cfg(not(target_arch = "wasm32"))]
                 if let Some(handle) = signin_abort.take() {
                     handle.abort();
                 }
@@ -656,7 +753,7 @@ async fn run_worker(
             BackendCmd::RefreshSessions => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         match c.get_json::<Vec<SessionRow>>("/api/sessions").await {
                             Ok(rows) => emit(BackendEvent::SessionsLoaded(rows)),
                             Err(e) if e == "401" => emit(BackendEvent::SignedOut),
@@ -669,7 +766,7 @@ async fn run_worker(
             BackendCmd::LoadArchivedSessions => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         if let Ok(rows) = c
                             .get_json::<Vec<ArchivedSession>>("/api/sessions?archived=only")
                             .await
@@ -683,7 +780,7 @@ async fn run_worker(
             BackendCmd::LoadSession { id, refresh } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/sessions/{}?paging=row", encode_seg(&id));
                         match c.get_json::<OpenSession>(&path).await {
                             Ok(mut session) => {
@@ -730,7 +827,7 @@ async fn run_worker(
             BackendCmd::LoadOlder { id, before } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!(
                             "/api/sessions/{}?paging=row&before={before}",
                             encode_seg(&id)
@@ -749,7 +846,7 @@ async fn run_worker(
             BackendCmd::LoadProcesses { session } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/sessions/{}/processes", encode_seg(&session));
                         if let Ok(processes) = c.get_json::<Vec<BackgroundProcess>>(&path).await {
                             emit(BackendEvent::ProcessesLoaded {
@@ -767,7 +864,7 @@ async fn run_worker(
             } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!(
                             "/api/sessions/{}/processes/{}/log",
                             encode_seg(&session),
@@ -810,7 +907,7 @@ async fn run_worker(
             } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let mut form = reqwest::multipart::Form::new().text("text", text);
                         if session.is_some() {
                             form = form.text("id", client_id);
@@ -820,22 +917,35 @@ async fn run_worker(
                         {
                             form = form.text("model", raw);
                         }
-                        for path in files {
-                            if let Ok(bytes) = tokio::fs::read(&path).await {
-                                let name = path
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("attachment")
-                                    .to_owned();
-                                let part = reqwest::multipart::Part::bytes(bytes).file_name(name);
-                                form = form.part("file", part);
+                        for file in files {
+                            match file {
+                                UploadFile::Bytes { name, bytes } => {
+                                    let part =
+                                        reqwest::multipart::Part::bytes(bytes).file_name(name);
+                                    form = form.part("file", part);
+                                }
+                                UploadFile::Path(path) => {
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    if let Ok(bytes) = tokio::fs::read(&path).await {
+                                        let name = path
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("attachment")
+                                            .to_owned();
+                                        let part =
+                                            reqwest::multipart::Part::bytes(bytes).file_name(name);
+                                        form = form.part("file", part);
+                                    }
+                                    #[cfg(target_arch = "wasm32")]
+                                    let _ = path;
+                                }
                             }
                         }
                         let endpoint = match &session {
                             Some(id) => format!("/api/sessions/{}/messages", encode_seg(id)),
                             None => "/api/sessions".to_owned(),
                         };
-                        let resp = c.http.post(c.url(&endpoint)).multipart(form).send().await;
+                        let resp = c.post(&endpoint).multipart(form).send().await;
                         match resp {
                             Ok(r) => {
                                 let status = r.status();
@@ -865,7 +975,7 @@ async fn run_worker(
             BackendCmd::RunCommand { session, text } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/sessions/{}/command", encode_seg(&session));
                         match c.post_json::<Value>(&path, json!({ "text": text })).await {
                             Ok(v) => {
@@ -889,7 +999,7 @@ async fn run_worker(
             BackendCmd::StopTurn { session } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/sessions/{}/stop", encode_seg(&session));
                         if let Err(e) = c.post_json::<Value>(&path, json!({})).await {
                             emit(BackendEvent::Error(e));
@@ -901,7 +1011,7 @@ async fn run_worker(
             BackendCmd::AnswerRequest { request_id, result } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/requests/{}", encode_seg(&request_id));
                         if let Err(e) = c
                             .post_json::<Value>(&path, json!({ "result": result }))
@@ -916,7 +1026,7 @@ async fn run_worker(
             BackendCmd::PinSession { session, pinned } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/sessions/{}/pin", encode_seg(&session));
                         if let Err(e) = c
                             .post_json::<Value>(&path, json!({ "pinned": pinned }))
@@ -935,7 +1045,7 @@ async fn run_worker(
             BackendCmd::ArchiveSession { session, archived } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/sessions/{}/archive", encode_seg(&session));
                         if let Err(e) = c
                             .post_json::<Value>(&path, json!({ "archived": archived }))
@@ -954,7 +1064,7 @@ async fn run_worker(
             BackendCmd::RenameSession { session, title } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/sessions/{}/title", encode_seg(&session));
                         if let Err(e) = c.post_json::<Value>(&path, json!({ "title": title })).await
                         {
@@ -971,7 +1081,7 @@ async fn run_worker(
             BackendCmd::SetSessionModel { session, pick } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/sessions/{}/model", encode_seg(&session));
                         let body = serde_json::to_value(&pick).unwrap_or_else(|_| json!({}));
                         match c.post_json::<Value>(&path, body).await {
@@ -1003,7 +1113,7 @@ async fn run_worker(
             BackendCmd::SetDefaultModel { pick } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let body = serde_json::to_value(&pick).unwrap_or_else(|_| json!({}));
                         match c.post_json::<ModelChoice>("/api/model", body).await {
                             Ok(choice) => emit(BackendEvent::DefaultModelLoaded(choice)),
@@ -1016,7 +1126,7 @@ async fn run_worker(
             BackendCmd::RefreshModelPicks => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         if let Ok(picks) = c.get_json::<ModelPicks>("/api/model-picks").await {
                             emit(BackendEvent::ModelPicksLoaded(picks));
                         }
@@ -1027,7 +1137,7 @@ async fn run_worker(
             BackendCmd::SaveModelPreset { preset } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let body = serde_json::to_value(&preset).unwrap_or_else(|_| json!({}));
                         match c
                             .post_json::<ModelPicks>("/api/model-picks/presets", body)
@@ -1046,7 +1156,7 @@ async fn run_worker(
             BackendCmd::RemoveModelPreset { id } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/model-picks/presets/{}/remove", encode_seg(&id));
                         match c.post_json::<ModelPicks>(&path, json!({})).await {
                             Ok(picks) => emit(BackendEvent::ModelPicksLoaded(picks)),
@@ -1059,7 +1169,7 @@ async fn run_worker(
             BackendCmd::ToggleModelFavorite { favorite } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let body = serde_json::to_value(&favorite).unwrap_or_else(|_| json!({}));
                         match c
                             .post_json::<ModelPicks>("/api/model-picks/favorites", body)
@@ -1080,7 +1190,7 @@ async fn run_worker(
                         ser.append_pair("q", &query);
                         format!("/api/search?{}", ser.finish())
                     };
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         match c.get_json::<Vec<SearchHit>>(&path).await {
                             Ok(hits) => emit(BackendEvent::SearchResults { query, hits }),
                             Err(e) => emit(BackendEvent::Error(e)),
@@ -1092,8 +1202,8 @@ async fn run_worker(
             BackendCmd::FetchFile { url } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
-                        if let Ok(resp) = c.http.get(c.url(&url)).send().await
+                    spawn_task(async move {
+                        if let Ok(resp) = c.get(&url).send().await
                             && resp.status().is_success()
                             && let Ok(bytes) = resp.bytes().await
                         {
@@ -1108,7 +1218,7 @@ async fn run_worker(
 
             BackendCmd::SignOut => {
                 if let Some(handle) = ws_abort.take() {
-                    handle.abort();
+                    handle.stop();
                 }
                 ws_out = None;
                 if let Some(c) = creds.take() {
@@ -1121,7 +1231,7 @@ async fn run_worker(
             BackendCmd::LoadGroups => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         match c.get_json::<Vec<ChatGroup>>("/api/groups").await {
                             Ok(groups) => emit(BackendEvent::GroupsLoaded(groups)),
                             Err(e) => emit(BackendEvent::Error(e)),
@@ -1136,7 +1246,7 @@ async fn run_worker(
             } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         match c
                             .post_json::<ChatGroup>("/api/groups", json!({ "name": name }))
                             .await
@@ -1172,7 +1282,7 @@ async fn run_worker(
             BackendCmd::SetSessionGroup { session, group } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/sessions/{}/group", encode_seg(&session));
                         if let Err(e) = c.post_json::<Value>(&path, json!({ "group": group })).await
                         {
@@ -1189,7 +1299,7 @@ async fn run_worker(
             BackendCmd::UpdateGroup { group, body } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/groups/{}", encode_seg(&group));
                         if let Err(e) = c.post_json::<Value>(&path, body).await {
                             emit(BackendEvent::Error(e));
@@ -1205,7 +1315,7 @@ async fn run_worker(
             BackendCmd::DeleteGroup { group } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/groups/{}/remove", encode_seg(&group));
                         if let Err(e) = c.post_json::<Value>(&path, json!({})).await {
                             emit(BackendEvent::Error(e));
@@ -1221,7 +1331,7 @@ async fn run_worker(
             BackendCmd::ArchiveGroup { group, sessions } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         for session in sessions {
                             let path = format!("/api/sessions/{}/archive", encode_seg(&session));
                             let _ = c
@@ -1241,7 +1351,7 @@ async fn run_worker(
             BackendCmd::SetName { name } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         match c
                             .post_json::<Value>("/api/me/name", json!({ "name": name }))
                             .await
@@ -1264,7 +1374,7 @@ async fn run_worker(
             BackendCmd::LoadPasskeys => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         match c.get_json::<Vec<Passkey>>("/api/passkeys").await {
                             Ok(keys) => emit(BackendEvent::PasskeysLoaded(keys)),
                             Err(e) => emit(BackendEvent::Error(e)),
@@ -1276,7 +1386,7 @@ async fn run_worker(
             BackendCmd::RemovePasskey { id } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/passkeys/{}/remove", encode_seg(&id));
                         if let Err(e) = c.post_json::<Value>(&path, json!({})).await {
                             emit(BackendEvent::Error(e));
@@ -1290,7 +1400,7 @@ async fn run_worker(
             BackendCmd::LoadSignoff => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         if let Ok(v) = c.get_json::<Value>("/api/signoff").await {
                             let on = v.get("on").and_then(|b| b.as_bool()).unwrap_or(true);
                             emit(BackendEvent::SignoffLoaded(on));
@@ -1302,7 +1412,7 @@ async fn run_worker(
             BackendCmd::SetSignoff { on } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         match c
                             .post_json::<Value>("/api/signoff", json!({ "on": on }))
                             .await
@@ -1320,7 +1430,7 @@ async fn run_worker(
             BackendCmd::LoadProfiles => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         match c.get_json::<ProfilesState>("/api/profile").await {
                             Ok(p) => emit(BackendEvent::ProfilesLoaded(p)),
                             Err(e) => emit(BackendEvent::Error(e)),
@@ -1332,7 +1442,7 @@ async fn run_worker(
             BackendCmd::SetProfile { profile } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         match c
                             .post_json::<ProfilesState>("/api/profile", json!({ "profile": profile }))
                             .await
@@ -1350,7 +1460,7 @@ async fn run_worker(
             BackendCmd::LoadSlackJudge => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         match c.get_json_status::<ModelChoice>("/api/slack-judge").await {
                             Ok(choice) => emit(BackendEvent::SlackJudgeLoaded(Some(choice))),
                             Err((404, _)) => emit(BackendEvent::SlackJudgeLoaded(None)),
@@ -1363,7 +1473,7 @@ async fn run_worker(
             BackendCmd::SetSlackJudge { pick } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let body = serde_json::to_value(&pick).unwrap_or_else(|_| json!({}));
                         match c.post_json::<ModelChoice>("/api/slack-judge", body).await {
                             Ok(choice) => emit(BackendEvent::SlackJudgeLoaded(Some(choice))),
@@ -1376,7 +1486,7 @@ async fn run_worker(
             BackendCmd::LoadVoice => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         match c.get_json_status::<VoiceSettings>("/api/voice").await {
                             Ok(v) => emit(BackendEvent::VoiceLoaded(Some(v))),
                             Err((404, _)) => emit(BackendEvent::VoiceLoaded(None)),
@@ -1389,7 +1499,7 @@ async fn run_worker(
             BackendCmd::SetVoiceActive { id } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         match c
                             .post_json::<VoiceSettings>("/api/voice/active", json!({ "id": id }))
                             .await
@@ -1404,7 +1514,7 @@ async fn run_worker(
             BackendCmd::SetVoiceSpeed { speed } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         match c
                             .post_json::<VoiceSettings>(
                                 "/api/voice/speed",
@@ -1424,7 +1534,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     let append = before.is_some();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = {
                             let mut ser = url::form_urlencoded::Serializer::new(String::new());
                             if let Some(b) = before {
@@ -1452,7 +1562,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     let append = before.is_some();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = {
                             let mut ser = url::form_urlencoded::Serializer::new(String::new());
                             if let Some(ref s) = session {
@@ -1479,7 +1589,7 @@ async fn run_worker(
             BackendCmd::LoadTurnTimeline { turn_id } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/timings/{turn_id}");
                         match c.get_json::<TurnTimeline>(&path).await {
                             Ok(tl) => emit(BackendEvent::TurnTimelineLoaded(tl)),
@@ -1492,7 +1602,7 @@ async fn run_worker(
             BackendCmd::LoadUsage => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         match c.get_json_status::<UsageData>("/api/usage").await {
                             Ok(u) => emit(BackendEvent::UsageLoaded(Some(u))),
                             Err((404, _)) => emit(BackendEvent::UsageLoaded(None)),
@@ -1509,7 +1619,7 @@ async fn run_worker(
             } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let mut body = json!({
                             "provider": provider,
                             "account": account,
@@ -1539,7 +1649,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     let append = before.is_some();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = {
                             let mut ser = url::form_urlencoded::Serializer::new(String::new());
                             if let Some(ref p) = platform
@@ -1582,7 +1692,7 @@ async fn run_worker(
             BackendCmd::LoadProviders => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         match c.get_json_status::<Vec<ProviderInfo>>("/api/providers").await {
                             Ok(list) => emit(BackendEvent::ProvidersLoaded(Some(list))),
                             Err((404, _)) => emit(BackendEvent::ProvidersLoaded(None)),
@@ -1595,7 +1705,7 @@ async fn run_worker(
             BackendCmd::SetProviderKey { slug, value } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/providers/{}/key", encode_seg(&slug));
                         match c
                             .post_json::<Value>(&path, json!({ "value": value }))
@@ -1618,7 +1728,7 @@ async fn run_worker(
             BackendCmd::RemoveProviderKey { slug } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/providers/{}/remove", encode_seg(&slug));
                         match c.post_json::<Value>(&path, json!({})).await {
                             Ok(_) => {
@@ -1637,7 +1747,7 @@ async fn run_worker(
             BackendCmd::RemoveProviderAccount { slug, account } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!(
                             "/api/providers/{}/accounts/{}/remove",
                             encode_seg(&slug),
@@ -1660,7 +1770,7 @@ async fn run_worker(
             BackendCmd::LoadSecrets => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         match c.get_json_status::<Vec<SecretInfo>>("/api/secrets").await {
                             Ok(list) => emit(BackendEvent::SecretsLoaded(Some(list))),
                             Err((404, _)) => emit(BackendEvent::SecretsLoaded(None)),
@@ -1673,7 +1783,7 @@ async fn run_worker(
             BackendCmd::RevealSecret { name, copy } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/secrets/{}", encode_seg(&name));
                         match c.get_json::<Value>(&path).await {
                             Ok(v) => {
@@ -1693,7 +1803,7 @@ async fn run_worker(
             BackendCmd::SaveSecret { name, value, note } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/secrets/{}", encode_seg(&name));
                         let body = if note.is_empty() {
                             json!({ "value": value })
@@ -1718,7 +1828,7 @@ async fn run_worker(
             BackendCmd::RemoveSecret { name } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/secrets/{}/remove", encode_seg(&name));
                         match c.post_json::<Value>(&path, json!({})).await {
                             Ok(_) => {
@@ -1737,7 +1847,7 @@ async fn run_worker(
             BackendCmd::LoadMcp => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         match c.get_json_status::<McpList>("/api/mcp").await {
                             Ok(list) => emit(BackendEvent::McpLoaded(Some(list))),
                             Err((404, _)) => emit(BackendEvent::McpLoaded(None)),
@@ -1750,7 +1860,7 @@ async fn run_worker(
             BackendCmd::LoadMcpCatalog => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         match c.get_json::<Vec<McpCatalogEntry>>("/api/mcp/catalog").await {
                             Ok(entries) => emit(BackendEvent::McpCatalogLoaded(entries)),
                             Err(e) => emit(BackendEvent::Error(e)),
@@ -1762,7 +1872,7 @@ async fn run_worker(
             BackendCmd::SetMcpEnabled { name, enabled } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/mcp/servers/{}/enabled", encode_seg(&name));
                         if let Err(e) = c
                             .post_json::<Value>(&path, json!({ "enabled": enabled }))
@@ -1779,7 +1889,7 @@ async fn run_worker(
             BackendCmd::TestMcp { name } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/mcp/servers/{}/test", encode_seg(&name));
                         match c.post_json::<McpTestResult>(&path, json!({})).await {
                             Ok(result) => emit(BackendEvent::McpTested { name, result }),
@@ -1792,7 +1902,7 @@ async fn run_worker(
             BackendCmd::SetMcpTools { name, tools, on } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/mcp/servers/{}/tools", encode_seg(&name));
                         if let Err(e) = c
                             .post_json::<Value>(&path, json!({ "tools": tools, "on": on }))
@@ -1811,7 +1921,7 @@ async fn run_worker(
             BackendCmd::RemoveMcp { name } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/mcp/servers/{}/remove", encode_seg(&name));
                         if let Err(e) = c.post_json::<Value>(&path, json!({})).await {
                             emit(BackendEvent::Error(e));
@@ -1825,7 +1935,7 @@ async fn run_worker(
             BackendCmd::InstallMcpCatalog { name, env } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/mcp/catalog/{}/install", encode_seg(&name));
                         match c.post_json::<Value>(&path, json!({ "env": env })).await {
                             Ok(_) => {
@@ -1854,7 +1964,7 @@ async fn run_worker(
             } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let mut body = json!({ "name": name });
                         if let Some(u) = url
                             && !u.trim().is_empty()
@@ -1890,7 +2000,7 @@ async fn run_worker(
             BackendCmd::LoadDesktops => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         match c.get_json::<Vec<DesktopInfo>>("/api/desktops").await {
                             Ok(rows) => emit(BackendEvent::DesktopsLoaded(rows)),
                             Err(e) => emit(BackendEvent::Error(e)),
@@ -1902,7 +2012,7 @@ async fn run_worker(
             BackendCmd::DesktopAction { name, action } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/desktops/{}/{}", encode_seg(&name), action);
                         if let Err(e) = c.post_json::<Value>(&path, json!({})).await {
                             emit(BackendEvent::Error(e));
@@ -1918,7 +2028,7 @@ async fn run_worker(
             BackendCmd::LoadEnvironments => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         match c
                             .get_json_status::<EnvironmentsData>("/api/environments")
                             .await
@@ -1934,7 +2044,7 @@ async fn run_worker(
             BackendCmd::StopEnvironment { name } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = format!("/api/environments/{}/stop", encode_seg(&name));
                         if let Err(e) = c.post_json::<Value>(&path, json!({})).await {
                             emit(BackendEvent::Error(e));
@@ -1951,7 +2061,7 @@ async fn run_worker(
             BackendCmd::LoadDocsList => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         match c.get_json::<DocsListResponse>("/api/docs").await {
                             Ok(list) => emit(BackendEvent::DocsListLoaded(list)),
                             Err(e) => emit(BackendEvent::Error(e)),
@@ -1963,7 +2073,7 @@ async fn run_worker(
             BackendCmd::SearchDocs { query } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = {
                             let mut ser = url::form_urlencoded::Serializer::new(String::new());
                             ser.append_pair("q", &query);
@@ -1981,7 +2091,7 @@ async fn run_worker(
             BackendCmd::LoadDocItem { id, tab } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    tokio::spawn(async move {
+                    spawn_task(async move {
                         let path = {
                             let mut ser = url::form_urlencoded::Serializer::new(String::new());
                             ser.append_pair("id", &id);
@@ -2009,7 +2119,7 @@ fn spawn_initial_loads(
 ) {
     let c1 = c.clone();
     let e1 = emit.clone();
-    tokio::spawn(async move {
+    spawn_task(async move {
         match c1.get_json::<Vec<SessionRow>>("/api/sessions").await {
             Ok(rows) => e1(BackendEvent::SessionsLoaded(rows)),
             Err(e) if e == "401" => e1(BackendEvent::SignedOut),
@@ -2019,7 +2129,7 @@ fn spawn_initial_loads(
 
     let c2 = c.clone();
     let e2 = emit.clone();
-    tokio::spawn(async move {
+    spawn_task(async move {
         if let Ok(cmds) = c2.get_json::<Vec<CommandItem>>("/api/commands").await {
             e2(BackendEvent::CommandsLoaded(cmds));
         }
@@ -2027,7 +2137,7 @@ fn spawn_initial_loads(
 
     let c3 = c.clone();
     let e3 = emit.clone();
-    tokio::spawn(async move {
+    spawn_task(async move {
         if let Ok(choice) = c3.get_json::<ModelChoice>("/api/model").await {
             e3(BackendEvent::DefaultModelLoaded(choice));
         }
@@ -2035,19 +2145,20 @@ fn spawn_initial_loads(
 
     let c4 = c.clone();
     let e4 = emit.clone();
-    tokio::spawn(async move {
+    spawn_task(async move {
         if let Ok(picks) = c4.get_json::<ModelPicks>("/api/model-picks").await {
             e4(BackendEvent::ModelPicksLoaded(picks));
         }
     });
 
-    tokio::spawn(async move {
+    spawn_task(async move {
         if let Ok(groups) = c.get_json::<Vec<ChatGroup>>("/api/groups").await {
             emit(BackendEvent::GroupsLoaded(groups));
         }
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn run_ws_loop(
     creds: std::sync::Arc<SessionCreds>,
     mut out_rx: mpsc::UnboundedReceiver<String>,
@@ -2137,6 +2248,192 @@ async fn run_ws_loop(
         }
 
         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        backoff_ms = (backoff_ms * 2).min(15_000);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn sleep_or_cancel(ms: u64, cancel_rx: &mut tokio::sync::oneshot::Receiver<()>) -> bool {
+    use futures_util::future::{Either, select};
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::closure::Closure;
+
+    struct TimerGuard {
+        id: Option<i32>,
+        _cb: Closure<dyn FnMut()>,
+    }
+    impl Drop for TimerGuard {
+        fn drop(&mut self) {
+            if let Some(id) = self.id
+                && let Some(win) = web_sys::window()
+            {
+                win.clear_timeout_with_handle(id);
+            }
+        }
+    }
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let mut tx = Some(tx);
+    let cb = Closure::<dyn FnMut()>::new(move || {
+        if let Some(tx) = tx.take() {
+            let _ = tx.send(());
+        }
+    });
+    let id = web_sys::window().and_then(|win| {
+        win.set_timeout_with_callback_and_timeout_and_arguments_0(
+            cb.as_ref().unchecked_ref(),
+            ms.min(i32::MAX as u64) as i32,
+        )
+        .ok()
+    });
+    let _guard = TimerGuard { id, _cb: cb };
+    matches!(select(rx, cancel_rx).await, Either::Right(_))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn run_ws_loop(
+    creds: std::sync::Arc<SessionCreds>,
+    mut out_rx: mpsc::UnboundedReceiver<String>,
+    mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
+) {
+    use futures_util::future::{Either, select};
+    use std::pin::pin;
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::closure::Closure;
+
+    enum WsEv {
+        Open,
+        Text(String),
+        Closed(u16),
+        Error,
+    }
+
+    let mut backoff_ms: u64 = 1000;
+    let mut last_watch: Option<String> = None;
+
+    loop {
+        if !matches!(
+            cancel_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ) {
+            return;
+        }
+        while let Ok(msg) = out_rx.try_recv() {
+            last_watch = Some(msg);
+        }
+
+        let ws_url = if let Some(rest) = creds.origin.strip_prefix("https://") {
+            format!("wss://{rest}/ws")
+        } else if let Some(rest) = creds.origin.strip_prefix("http://") {
+            format!("ws://{rest}/ws")
+        } else {
+            format!("wss://{}/ws", creds.origin)
+        };
+
+        let Ok(ws) = web_sys::WebSocket::new(&ws_url) else {
+            emit(BackendEvent::WsLinked(false));
+            if sleep_or_cancel(backoff_ms, &mut cancel_rx).await {
+                return;
+            }
+            backoff_ms = (backoff_ms * 2).min(15_000);
+            continue;
+        };
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<WsEv>();
+
+        let open_tx = ev_tx.clone();
+        let onopen = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            let _ = open_tx.send(WsEv::Open);
+        });
+        ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
+
+        let msg_tx = ev_tx.clone();
+        let onmessage = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
+            move |ev: web_sys::MessageEvent| {
+                if let Some(text) = ev.data().as_string() {
+                    let _ = msg_tx.send(WsEv::Text(text));
+                }
+            },
+        );
+        ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
+
+        let close_tx = ev_tx.clone();
+        let onclose =
+            Closure::<dyn FnMut(web_sys::CloseEvent)>::new(move |ev: web_sys::CloseEvent| {
+                let _ = close_tx.send(WsEv::Closed(ev.code()));
+            });
+        ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
+
+        let err_tx = ev_tx;
+        let onerror = Closure::<dyn FnMut(web_sys::ErrorEvent)>::new(move |_| {
+            let _ = err_tx.send(WsEv::Error);
+        });
+        ws.set_onerror(Some(onerror.as_ref().unchecked_ref()));
+
+        let mut connected = false;
+        let mut revoked = false;
+        let mut cancelled = false;
+
+        loop {
+            let next_ev = pin!(ev_rx.recv());
+            let next_out = pin!(out_rx.recv());
+            let io_fut = select(next_ev, next_out);
+            match select(io_fut, &mut cancel_rx).await {
+                Either::Right(_) => {
+                    cancelled = true;
+                    break;
+                }
+                Either::Left((Either::Left((ev, _)), _)) => match ev {
+                    Some(WsEv::Open) => {
+                        connected = true;
+                        backoff_ms = 1000;
+                        emit(BackendEvent::WsLinked(true));
+                        if let Some(ref msg) = last_watch {
+                            let _ = ws.send_with_str(msg);
+                        }
+                    }
+                    Some(WsEv::Text(text)) => {
+                        handle_ws_frame(&text, &emit);
+                    }
+                    Some(WsEv::Closed(code)) => {
+                        if code == 1008 {
+                            revoked = true;
+                        }
+                        break;
+                    }
+                    Some(WsEv::Error) | None => break,
+                },
+                Either::Left((Either::Right((msg, _)), _)) => match msg {
+                    Some(msg) => {
+                        last_watch = Some(msg.clone());
+                        if connected && ws.send_with_str(&msg).is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        cancelled = true;
+                        break;
+                    }
+                },
+            }
+        }
+
+        ws.set_onopen(None);
+        ws.set_onmessage(None);
+        ws.set_onclose(None);
+        ws.set_onerror(None);
+        let _ = ws.close();
+        drop((onopen, onmessage, onclose, onerror));
+
+        emit(BackendEvent::WsLinked(false));
+        if revoked {
+            emit(BackendEvent::SignedOut);
+            return;
+        }
+        if cancelled || sleep_or_cancel(backoff_ms, &mut cancel_rx).await {
+            return;
+        }
         backoff_ms = (backoff_ms * 2).min(15_000);
     }
 }

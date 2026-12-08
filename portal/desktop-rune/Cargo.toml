@@ -33,12 +33,46 @@ tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "e5e151dadc258a194537bc63138b71a82318764d", default-features = false, features = ["dbus", "wayland-csd-frame", "wayland-csd-title", "x11"] }
 
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+cpal = "0.18"
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "e5e151dadc258a194537bc63138b71a82318764d", default-features = false, features = ["webgl"] }
 chrono = { version = "0.4", default-features = false, features = ["wasmbind"] }
+js-sys = "0.3"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["CloseEvent", "ErrorEvent", "Event", "Location", "MessageEvent", "Storage", "WebSocket", "Window"] }
+web-sys = { version = "0.3", features = [
+    "AnalyserNode",
+    "AudioBuffer",
+    "AudioBufferSourceNode",
+    "AudioContext",
+    "AudioDestinationNode",
+    "AudioNode",
+    "BaseAudioContext",
+    "Blob",
+    "BlobEvent",
+    "BlobPropertyBag",
+    "CloseEvent",
+    "DomException",
+    "ErrorEvent",
+    "Event",
+    "Location",
+    "MediaDevices",
+    "MediaRecorder",
+    "MediaRecorderOptions",
+    "MediaStream",
+    "MediaStreamAudioSourceNode",
+    "MediaStreamConstraints",
+    "MediaStreamTrack",
+    "MessageEvent",
+    "Navigator",
+    "OfflineAudioContext",
+    "RecordingState",
+    "Storage",
+    "WebSocket",
+    "Window",
+] }
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "e5e151dadc258a194537bc63138b71a82318764d" }

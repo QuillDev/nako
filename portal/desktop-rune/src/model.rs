@@ -979,6 +979,66 @@ pub struct VoiceSettings {
     pub providers: Vec<VoiceProviderInfo>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DictationModel {
+    pub id: String,
+    pub name: String,
+    pub installed: bool,
+    pub verified: bool,
+    #[serde(rename = "downloadBytes")]
+    pub download_bytes: u64,
+    pub languages: Vec<String>,
+    #[serde(rename = "supportsLanguageDetection")]
+    pub supports_language_detection: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DictationState {
+    pub available: bool,
+    pub enabled: bool,
+    pub model: String,
+    pub language: String,
+    pub status: String,
+    pub progress: Option<f64>,
+    pub error: Option<String>,
+    pub models: Option<Vec<DictationModel>>,
+}
+
+impl DictationState {
+    pub fn is_active(&self) -> bool {
+        self.available && self.enabled
+    }
+
+    pub fn is_preparing(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "downloading" | "verifying" | "loading"
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DictationUpdate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prepare: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct TranscribeResponse {
+    pub transcript: String,
+    #[serde(rename = "durationMs")]
+    pub duration_ms: u64,
+}
+
 // ── Docs models ──────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug, Default, Deserialize)]

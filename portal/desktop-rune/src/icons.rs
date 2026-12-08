@@ -226,6 +226,18 @@ pub static CHECK: Icon = Icon {
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></g>"#,
 };
 
+pub static MIC: Icon = Icon {
+    name: "lucide-mic",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19v3"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><rect x="9" y="2" width="6" height="13" rx="3"/></g>"#,
+};
+
+pub static LOADER: Icon = Icon {
+    name: "lucide-loader-circle",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></g>"#,
+};
+
 pub static STAR: Icon = Icon {
     name: "lucide-star",
     view: 24.0,

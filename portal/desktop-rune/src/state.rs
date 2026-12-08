@@ -1,16 +1,18 @@
 use crate::backend::{BackendBridge, BackendCmd, BackendEvent, UploadFile, file_api_url};
 use crate::config::{AppConfig, DEFAULT_ORIGIN, ThemePref, normalize_origin};
+use crate::dictation::append_transcript;
 use crate::icons::ANTIGRAVITY_SVG;
 use crate::model::{
     AgentBuild, AgentErrorRow, AppUpdateState, ArchivedSession, BackgroundProcess, ChatGroup,
-    CommandItem, CommandNote, DesktopInfo, DocContentResponse, DocSearchHit, DocsListResponse,
-    EnvironmentsData, GatewayLogRow, GroupArchiveIdleResult, GroupCounts, GroupOverviewData,
-    GroupThread, HistoryMessage, Live, LiveMessage, LiveTool, McpCatalogEntry, McpList,
-    McpTestResult, Me, ModelChoice, ModelFavorite, ModelPicks, ModelPreset, ModelPresetPick,
-    ModelProvider, ModelSelection, OpenSession, Passkey, PortalRequest, ProfilesState,
-    ProviderAccount, ProviderInfo, SearchHit, SecretInfo, SessionRow, TurnStep, TurnTimeline,
-    TurnTimingRow, UsageAccount, UsageData, UsageProvider, UsageResetOption, UsageResets,
-    UsageWindow, VoiceSettings, is_image_path, latest_mini_messages, model_provider_key,
+    CommandItem, CommandNote, DesktopInfo, DictationModel, DictationState, DictationUpdate,
+    DocContentResponse, DocSearchHit, DocsListResponse, EnvironmentsData, GatewayLogRow,
+    GroupArchiveIdleResult, GroupCounts, GroupOverviewData, GroupThread, HistoryMessage, Live,
+    LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me, ModelChoice, ModelFavorite,
+    ModelPicks, ModelPreset, ModelPresetPick, ModelProvider, ModelSelection, OpenSession, Passkey,
+    PortalRequest, ProfilesState, ProviderAccount, ProviderInfo, SearchHit, SecretInfo, SessionRow,
+    TurnStep, TurnTimeline, TurnTimingRow, UsageAccount, UsageData, UsageProvider,
+    UsageResetOption, UsageResets, UsageWindow, VoiceSettings, is_image_path, latest_mini_messages,
+    model_provider_key,
 };
 use rune::{ClipboardContent, FileHandle, Image, ImageCache, PointerPress, TextEdit, Tx};
 use rune_kit::{ImageZoom, KitTheme};
@@ -145,7 +147,26 @@ pub enum ActivePopover {
     Processes,
     DefaultModelPicker,
     SlackJudgePicker,
+    DictationModelPicker,
     VersionDetails,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DictationPhase {
+    #[default]
+    Idle,
+    Starting,
+    Recording,
+    Transcribing,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DictationUiState {
+    pub server: Option<DictationState>,
+    pub models: Vec<DictationModel>,
+    pub phase: DictationPhase,
+    pub elapsed_secs: u32,
+    pub level: f32,
 }
 
 #[derive(Default)]
@@ -162,6 +183,7 @@ pub struct SettingsState {
     pub slack_judge: Option<ModelChoice>,
     pub voice: Option<VoiceSettings>,
     pub default_model_filter: TextEdit,
+    pub dictation_model_filter: TextEdit,
     // Preset editor inputs
     pub preset_name_input: TextEdit,
     pub preset_icon_input: TextEdit,
@@ -351,6 +373,7 @@ pub struct AppState {
     pub model_filter: TextEdit,
     pub secret_dock_input: TextEdit,
     pub secret_dock_revealed: bool,
+    pub dictation: DictationUiState,
     pub next_client_id: u64,
 
     // Explicit modal & popover state machines
@@ -465,6 +488,7 @@ impl AppState {
             model_filter: TextEdit::default(),
             secret_dock_input: TextEdit::default(),
             secret_dock_revealed: false,
+            dictation: DictationUiState::default(),
             next_client_id: 1,
             modal: ActiveModal::None,
             popover: ActivePopover::None,
@@ -640,6 +664,7 @@ impl AppState {
         self.config.cookie = None;
         self.config.save();
         self.mobile_drawer_open = false;
+        self.dictation = DictationUiState::default();
         self.sessions.clear();
         self.current = None;
         self.session_cache.clear();
@@ -894,6 +919,9 @@ impl AppState {
     }
 
     fn open_settings_inner(&mut self, page: SettingsPage, mobile_detail: bool, tx: &mut Tx) {
+        if self.dictation_is_capturing() {
+            self.cancel_dictation();
+        }
         if let ActiveRoute::Chat(ref id) = self.route {
             self.last_chat_route = Some(id.clone());
         }
@@ -911,6 +939,9 @@ impl AppState {
     }
 
     pub fn open_docs(&mut self, tx: &mut Tx) {
+        if self.dictation_is_capturing() {
+            self.cancel_dictation();
+        }
         if let ActiveRoute::Chat(ref id) = self.route {
             self.last_chat_route = Some(id.clone());
         }
@@ -946,6 +977,9 @@ impl AppState {
                 self.send_cmd(BackendCmd::LoadSlackJudge);
                 self.send_cmd(BackendCmd::RefreshModelPicks);
                 self.send_cmd(BackendCmd::LoadVoice);
+                self.send_cmd(BackendCmd::LoadDictation {
+                    include_models: true,
+                });
             }
             SettingsPage::Errors => {
                 self.settings.errors_loading = true;
@@ -1989,6 +2023,7 @@ impl AppState {
                 self.linked = false;
                 self.connected = false;
                 self.me = None;
+                self.dictation = DictationUiState::default();
                 self.screen = Screen::SignIn;
             }
             BackendEvent::SignInUrl { url } => {
@@ -2498,6 +2533,52 @@ impl AppState {
             BackendEvent::VoiceLoaded(v) => {
                 self.settings.voice = v;
             }
+            BackendEvent::DictationLoaded(state) => {
+                if let Some(st) = state {
+                    if let Some(ref models) = st.models {
+                        self.dictation.models = models.clone();
+                    }
+                    self.dictation.server = Some(st);
+                } else {
+                    self.dictation.server = None;
+                    self.dictation.models.clear();
+                }
+            }
+            BackendEvent::DictationRecordingStarted => {
+                self.dictation.phase = DictationPhase::Recording;
+                self.dictation.elapsed_secs = 0;
+                self.dictation.level = 0.0;
+            }
+            BackendEvent::DictationRecordingTick {
+                elapsed_secs,
+                level,
+            } => {
+                if self.dictation.phase == DictationPhase::Recording {
+                    self.dictation.elapsed_secs = elapsed_secs;
+                    self.dictation.level = level;
+                }
+            }
+            BackendEvent::DictationTranscribing => {
+                self.dictation.phase = DictationPhase::Transcribing;
+                self.dictation.level = 0.0;
+            }
+            BackendEvent::DictationTranscript(text) => {
+                self.dictation.phase = DictationPhase::Idle;
+                self.dictation.elapsed_secs = 0;
+                self.dictation.level = 0.0;
+                self.insert_dictation_transcript(&text, tx);
+            }
+            BackendEvent::DictationCancelled => {
+                self.dictation.phase = DictationPhase::Idle;
+                self.dictation.elapsed_secs = 0;
+                self.dictation.level = 0.0;
+            }
+            BackendEvent::DictationFailed(msg) => {
+                self.dictation.phase = DictationPhase::Idle;
+                self.dictation.elapsed_secs = 0;
+                self.dictation.level = 0.0;
+                self.banner_error = Some(msg);
+            }
             BackendEvent::ErrorsLoaded { page, append } => {
                 self.settings.errors_loading = false;
                 if append {
@@ -2610,6 +2691,108 @@ impl AppState {
     pub fn is_favorite(&self, provider: &str, model: &str) -> bool {
         let key = format!("{}:{model}::", model_provider_key(provider));
         self.model_picks.favorites.iter().any(|f| f.key() == key)
+    }
+
+    pub fn dictation_enabled(&self) -> bool {
+        self.dictation
+            .server
+            .as_ref()
+            .is_some_and(DictationState::is_active)
+    }
+
+    pub fn dictation_preparing(&self) -> bool {
+        self.dictation
+            .server
+            .as_ref()
+            .is_some_and(DictationState::is_preparing)
+    }
+
+    pub fn dictation_is_capturing(&self) -> bool {
+        matches!(
+            self.dictation.phase,
+            DictationPhase::Starting | DictationPhase::Recording
+        )
+    }
+
+    pub fn start_dictation(&mut self) {
+        if self.dictation.phase != DictationPhase::Idle
+            || !self.dictation_enabled()
+            || self.dictation_preparing()
+        {
+            return;
+        }
+        self.banner_error = None;
+        if self.demo_mode {
+            self.dictation.phase = DictationPhase::Recording;
+            self.dictation.elapsed_secs = 0;
+            self.dictation.level = 0.45;
+            return;
+        }
+        self.dictation.phase = DictationPhase::Starting;
+        self.dictation.elapsed_secs = 0;
+        self.dictation.level = 0.0;
+        self.send_cmd(BackendCmd::StartDictation);
+    }
+
+    pub fn cancel_dictation(&mut self) {
+        if self.dictation.phase == DictationPhase::Idle {
+            return;
+        }
+        self.dictation.phase = DictationPhase::Idle;
+        self.dictation.elapsed_secs = 0;
+        self.dictation.level = 0.0;
+        if !self.demo_mode {
+            self.send_cmd(BackendCmd::CancelDictation);
+        }
+    }
+
+    pub fn finish_dictation(&mut self, tx: &mut Tx) {
+        if self.dictation.phase != DictationPhase::Recording {
+            return;
+        }
+        if self.demo_mode {
+            self.dictation.phase = DictationPhase::Idle;
+            self.dictation.elapsed_secs = 0;
+            self.dictation.level = 0.0;
+            self.insert_dictation_transcript("ship the rune dictation update", tx);
+            return;
+        }
+        self.dictation.phase = DictationPhase::Transcribing;
+        self.dictation.level = 0.0;
+        self.send_cmd(BackendCmd::FinishDictation);
+    }
+
+    pub fn update_dictation(&mut self, update: DictationUpdate) {
+        self.banner_error = None;
+        if self.demo_mode {
+            if let Some(ref mut st) = self.dictation.server {
+                if let Some(enabled) = update.enabled {
+                    st.enabled = enabled;
+                }
+                if let Some(model) = update.model {
+                    st.model = model;
+                    st.status = "ready".into();
+                    st.error = None;
+                }
+                if update.prepare == Some(true) {
+                    st.status = "ready".into();
+                    st.error = None;
+                }
+            }
+            return;
+        }
+        self.send_cmd(BackendCmd::UpdateDictation { update });
+    }
+
+    pub fn insert_dictation_transcript(&mut self, transcript: &str, tx: &mut Tx) {
+        if transcript.is_empty() {
+            return;
+        }
+        let next = append_transcript(&self.composer.text, transcript);
+        self.composer = TextEdit::new(next);
+        self.composer.focused = true;
+        self.composer_menu_idx = 0;
+        tx.focus_when_shown("composer-input", false);
     }
 
     /// Populates realistic fixture data for headless visual verification & interactive tests.
@@ -3124,6 +3307,42 @@ impl AppState {
         }];
         self.settings.desktops_loaded = true;
         self.settings.environments_loaded = true;
+        let demo_models = vec![
+            DictationModel {
+                id: "parakeet-tdt-0.6b-v2-int8".into(),
+                name: "Parakeet TDT v2 (English)".into(),
+                installed: true,
+                verified: true,
+                download_bytes: 670_000_000,
+                languages: vec!["en".into()],
+                supports_language_detection: false,
+            },
+            DictationModel {
+                id: "whisper-large-v3-turbo".into(),
+                name: "Whisper Large v3 Turbo".into(),
+                installed: false,
+                verified: false,
+                download_bytes: 1_620_000_000,
+                languages: vec!["en".into(), "ja".into(), "es".into()],
+                supports_language_detection: true,
+            },
+        ];
+        self.dictation = DictationUiState {
+            server: Some(DictationState {
+                available: true,
+                enabled: true,
+                model: "parakeet-tdt-0.6b-v2-int8".into(),
+                language: "en".into(),
+                status: "ready".into(),
+                progress: None,
+                error: None,
+                models: Some(demo_models.clone()),
+            }),
+            models: demo_models,
+            phase: DictationPhase::Idle,
+            elapsed_secs: 0,
+            level: 0.0,
+        };
         self.settings.mcp = Some(McpList {
             codex: false,
             servers: vec![crate::model::McpServer {
@@ -3220,6 +3439,13 @@ impl AppState {
     pub fn load_demo_settings(&mut self, page: SettingsPage) {
         self.load_demo_chat(false, false);
         self.route = ActiveRoute::Settings(page);
+    }
+
+    pub fn load_demo_dictation_recording(&mut self) {
+        self.load_demo_chat(false, false);
+        self.dictation.phase = DictationPhase::Recording;
+        self.dictation.elapsed_secs = 14;
+        self.dictation.level = 0.68;
     }
 
     pub fn load_demo_docs(&mut self) {

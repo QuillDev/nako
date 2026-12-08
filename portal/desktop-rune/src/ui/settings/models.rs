@@ -1,10 +1,11 @@
 use super::{section_heading, setting_row};
 use crate::backend::BackendCmd;
+use crate::dictation::{dictation_model_label, dictation_status_text};
 use crate::icons;
-use crate::model::ModelSelection;
+use crate::model::{DictationState, DictationUpdate, ModelSelection};
 use crate::state::{ActivePopover, AppState, short_model_name};
 use crate::theme::accent_soft;
-use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
+use rune::{Color, El, ScrollSpec, TextEdit, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Kit, Placement, Popover, SegmentedControl, Switch,
     TextInput,
@@ -334,7 +335,227 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .child(setting_row("Voice speed", k, speed_seg));
     }
 
+    // 7. Local Hex dictation (when available on the server)
+    if let Some(ref dict) = s.dictation.server
+        && dict.available
+    {
+        if s.settings.voice.is_none() {
+            out = out.child(section_heading("Voice", k));
+        }
+
+        let enabled = dict.enabled;
+        out = out.child(setting_row(
+            "Dictation",
+            k,
+            Switch::new(enabled)
+                .label("Dictation")
+                .hide_label()
+                .on_toggle(move |s: &mut AppState| {
+                    s.update_dictation(DictationUpdate {
+                        enabled: Some(!enabled),
+                        ..Default::default()
+                    });
+                })
+                .build(k)
+                .key("dictation-toggle"),
+        ));
+
+        if enabled {
+            out = out.child(dictation_model_row(s, dict, k, layer));
+        }
+    }
+
     out
+}
+
+fn dictation_model_row(
+    s: &AppState,
+    dict: &DictationState,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let models = dict.models.as_deref().unwrap_or(&s.dictation.models);
+    let current_label = models
+        .iter()
+        .find(|m| m.id == dict.model)
+        .map(dictation_model_label)
+        .unwrap_or_else(|| dict.model.clone());
+
+    let mut controls = row().center_y().gap(8.0);
+
+    if let Some(status_text) = dictation_status_text(&dict.status, dict.progress) {
+        controls = controls.child(
+            row()
+                .center_y()
+                .gap(5.0)
+                .child(icon(&icons::LOADER, 12.0).color(k.c.icon_muted))
+                .child(text(status_text).font(k.ty.small).color(k.c.text_muted)),
+        );
+    }
+
+    if dict.status == "error" {
+        if let Some(ref err) = dict.error
+            && !err.is_empty()
+        {
+            controls = controls.child(
+                text(err)
+                    .font(k.ty.small)
+                    .color(k.c.danger.fg)
+                    .max_w(200.0)
+                    .truncate(),
+            );
+        }
+        controls = controls.child(
+            Button::new("Retry")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| {
+                    s.update_dictation(DictationUpdate {
+                        prepare: Some(true),
+                        ..Default::default()
+                    });
+                })
+                .build(k)
+                .key("dictation-retry-btn"),
+        );
+    }
+
+    let open = matches!(s.popover, ActivePopover::DictationModelPicker);
+    let trigger = row()
+        .key("dictation-model-trigger")
+        .role("button")
+        .label("Choose dictation model")
+        .focusable(true)
+        .center_y()
+        .gap(6.0)
+        .px(10.0)
+        .py(5.0)
+        .radius(6.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .hover_fill(k.c.hover)
+        .on_press(|s: &mut AppState| {
+            let next = !matches!(s.popover, ActivePopover::DictationModelPicker);
+            s.close_popovers();
+            if next {
+                s.popover = ActivePopover::DictationModelPicker;
+                if !s.demo_mode && s.dictation.models.is_empty() {
+                    s.send_cmd(BackendCmd::LoadDictation {
+                        include_models: true,
+                    });
+                }
+            }
+        })
+        .child(
+            text(current_label)
+                .font(k.ty.text_small)
+                .color(k.c.text_base)
+                .max_w(220.0)
+                .truncate(),
+        )
+        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(k.c.icon_muted));
+
+    let picker = Popover::new("dictation-model-popover")
+        .trigger(trigger)
+        .open(open)
+        .placement(Placement::BottomEnd)
+        .width(300.0)
+        .padding(10.0)
+        .on_close(|s: &mut AppState| s.close_popovers())
+        .child(dictation_model_list(s, dict, k))
+        .build(k, layer);
+
+    controls = controls.child(picker);
+    setting_row("Dictation model", k, controls)
+}
+
+fn dictation_model_list(s: &AppState, dict: &DictationState, k: &Kit) -> El {
+    let filter = s
+        .settings
+        .dictation_model_filter
+        .text
+        .trim()
+        .to_ascii_lowercase();
+    let models = dict.models.as_deref().unwrap_or(&s.dictation.models);
+
+    let mut list = col()
+        .w_full()
+        .max_h(240.0)
+        .gap(3.0)
+        .scroll(ScrollSpec::default());
+
+    if models.is_empty() {
+        let id = dict.model.clone();
+        list = list.child(
+            row()
+                .w_full()
+                .px(8.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(accent_soft(k))
+                .child(text(id).font(k.ty.text_small).color(k.c.text_accent)),
+        );
+    } else {
+        for m in models {
+            let label = dictation_model_label(m);
+            if !filter.is_empty()
+                && !label.to_ascii_lowercase().contains(&filter)
+                && !m.id.to_ascii_lowercase().contains(&filter)
+            {
+                continue;
+            }
+            let active = m.id == dict.model;
+            let mid = m.id.clone();
+            list = list.child(
+                row()
+                    .key(format!("dictation-model-opt-{}", m.id))
+                    .role("button")
+                    .label(&label)
+                    .focusable(true)
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(if active {
+                        accent_soft(k)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(k.c.hover)
+                    .on_press(move |s: &mut AppState| {
+                        s.settings.dictation_model_filter = TextEdit::default();
+                        s.close_popovers();
+                        s.update_dictation(DictationUpdate {
+                            model: Some(mid.clone()),
+                            ..Default::default()
+                        });
+                    })
+                    .child(
+                        text(label)
+                            .font(k.ty.text_small)
+                            .color(if active {
+                                k.c.text_accent
+                            } else {
+                                k.c.text_base
+                            })
+                            .truncate(),
+                    ),
+            );
+        }
+    }
+
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(
+            TextInput::new(&s.settings.dictation_model_filter)
+                .width(None)
+                .placeholder("Filter dictation models...")
+                .label("Filter dictation models")
+                .on_edit(|s: &mut AppState| &mut s.settings.dictation_model_filter)
+                .build(k),
+        )
+        .child(list)
 }
 
 fn default_model_list(s: &AppState, k: &Kit, for_slack_judge: bool) -> El {

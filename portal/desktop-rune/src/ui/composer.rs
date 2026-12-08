@@ -322,7 +322,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         for (idx, item) in s.attachments.iter().enumerate() {
             strip = strip.child(
                 row()
-                    .key(format!("att-{}", item.path.to_string_lossy()))
+                    .key(format!("att-{}", item.key))
                     .center_y()
                     .gap(6.0)
                     .px(8.0)
@@ -379,9 +379,13 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         .variant(IconButtonVariant::Ghost)
         .label("Attach files")
         .on_press_tx(|_: &mut AppState, tx| {
-            tx.open_files(FileDialogOptions::default(), |s: &mut AppState, res, _| {
-                if let Ok(Some(paths)) = res {
-                    s.add_attachments(&paths);
+            tx.pick_files(FileDialogOptions::default(), |s: &mut AppState, res, _| {
+                match res {
+                    Ok(Some(handles)) => s.add_attachment_handles(&handles),
+                    Ok(None) => {}
+                    Err(err) => {
+                        s.banner_error = Some(format!("Could not open file picker: {err}"));
+                    }
                 }
             });
         })

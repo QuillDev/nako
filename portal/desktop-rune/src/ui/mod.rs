@@ -229,9 +229,9 @@ fn main_shell(
                 .on_drop_hover(|s: &mut AppState, hovering, _| {
                     s.drop_hover = hovering;
                 })
-                .on_drop_files(|s: &mut AppState, paths, _| {
+                .on_drop_file_handles(|s: &mut AppState, handles, _| {
                     s.drop_hover = false;
-                    s.add_attachments(paths);
+                    s.add_attachment_handles(handles);
                 })
                 .child(chat::header(s, k, cx, layer))
                 .child(chat::body(s, k, cx, layer))

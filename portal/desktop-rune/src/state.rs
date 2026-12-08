@@ -11,7 +11,7 @@ use crate::model::{
     TurnTimingRow, UsageAccount, UsageData, UsageProvider, UsageResetOption, UsageResets,
     UsageWindow, VoiceSettings, is_image_path, model_provider_key,
 };
-use rune::{ClipboardContent, Image, ImageCache, PointerPress, TextEdit, Tx};
+use rune::{ClipboardContent, FileHandle, Image, ImageCache, PointerPress, TextEdit, Tx};
 use rune_kit::{ImageZoom, KitTheme};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -75,8 +75,10 @@ pub enum ActiveRoute {
 
 #[derive(Clone, Debug)]
 pub struct PendingAttachment {
+    pub key: String,
     pub path: PathBuf,
     pub name: String,
+    pub handle: Option<FileHandle>,
     pub bytes: Option<Vec<u8>>,
 }
 
@@ -1046,12 +1048,17 @@ impl AppState {
         let files: Vec<UploadFile> = self
             .attachments
             .drain(..)
-            .map(|a| match a.bytes {
-                Some(bytes) => UploadFile::Bytes {
-                    name: a.name,
-                    bytes,
-                },
-                None => UploadFile::Path(a.path),
+            .map(|a| {
+                if let Some(bytes) = a.bytes {
+                    UploadFile::Bytes {
+                        name: a.name,
+                        bytes,
+                    }
+                } else if let Some(handle) = a.handle {
+                    UploadFile::Handle(handle)
+                } else {
+                    UploadFile::Path(a.path)
+                }
             })
             .collect();
         self.composer = TextEdit::default();
@@ -1176,10 +1183,52 @@ impl AppState {
                 .unwrap_or("file")
                 .to_owned();
             self.attachments.push(PendingAttachment {
+                key: path.to_string_lossy().into_owned(),
                 path: path.clone(),
                 name,
+                handle: None,
                 bytes: None,
             });
+        }
+    }
+
+    pub fn add_attachment_handles(&mut self, handles: &[FileHandle]) {
+        static NEXT_ATTACHMENT_ID: AtomicU64 = AtomicU64::new(1);
+        for handle in handles {
+            if let Some(path) = handle.path() {
+                if self.attachments.iter().any(|a| a.path == path) {
+                    continue;
+                }
+                let name = if handle.name().is_empty() {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_owned()
+                } else {
+                    handle.name().to_owned()
+                };
+                self.attachments.push(PendingAttachment {
+                    key: path.to_string_lossy().into_owned(),
+                    path: path.to_path_buf(),
+                    name,
+                    handle: Some(handle.clone()),
+                    bytes: None,
+                });
+            } else {
+                let seq = NEXT_ATTACHMENT_ID.fetch_add(1, Ordering::Relaxed);
+                let name = if handle.name().is_empty() {
+                    format!("file-{seq}")
+                } else {
+                    handle.name().to_owned()
+                };
+                self.attachments.push(PendingAttachment {
+                    key: format!("handle-{seq}"),
+                    path: PathBuf::new(),
+                    name,
+                    handle: Some(handle.clone()),
+                    bytes: None,
+                });
+            }
         }
     }
 
@@ -1225,8 +1274,10 @@ impl AppState {
                 let seq = NEXT_PASTE_ID.fetch_add(1, Ordering::Relaxed);
                 let name = format!("pasted-image-{seq}.png");
                 self.attachments.push(PendingAttachment {
+                    key: name.clone(),
                     path: PathBuf::from(&name),
                     name,
+                    handle: None,
                     bytes: Some(img.png().to_vec()),
                 });
                 attached = true;

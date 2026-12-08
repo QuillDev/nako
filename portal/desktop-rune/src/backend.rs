@@ -29,6 +29,7 @@ const UA: &str = "NakoDesktop/0.1.0-canary.2 (Rune)";
 #[derive(Debug)]
 pub enum UploadFile {
     Path(PathBuf),
+    Handle(rune::FileHandle),
     Bytes { name: String, bytes: Vec<u8> },
 }
 
@@ -924,6 +925,34 @@ async fn run_worker(
                                         reqwest::multipart::Part::bytes(bytes).file_name(name);
                                     form = form.part("file", part);
                                 }
+                                UploadFile::Handle(handle) => match handle.read().await {
+                                    Ok(bytes) => {
+                                        let name = if handle.name().is_empty() {
+                                            "attachment".to_owned()
+                                        } else {
+                                            handle.name().to_owned()
+                                        };
+                                        let part = reqwest::multipart::Part::bytes(bytes)
+                                            .file_name(name);
+                                        let part = if let Some(mime) = handle.mime()
+                                            && reqwest::multipart::Part::bytes(Vec::new())
+                                                .mime_str(mime)
+                                                .is_ok()
+                                        {
+                                            part.mime_str(mime).expect("validated mime")
+                                        } else {
+                                            part
+                                        };
+                                        form = form.part("file", part);
+                                    }
+                                    Err(e) => {
+                                        emit(BackendEvent::Error(format!(
+                                            "Could not read attachment {}: {e}",
+                                            handle.name()
+                                        )));
+                                        return;
+                                    }
+                                },
                                 UploadFile::Path(path) => {
                                     #[cfg(not(target_arch = "wasm32"))]
                                     if let Ok(bytes) = tokio::fs::read(&path).await {

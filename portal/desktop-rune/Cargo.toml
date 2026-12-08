@@ -5,11 +5,8 @@ edition = "2024"
 license = "MIT"
 description = "Canary native desktop client for Nako Portal built with Rune"
 
-[lib]
-crate-type = ["cdylib", "rlib"]
-
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "e5e151dadc258a194537bc63138b71a82318764d" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "e5e151dadc258a194537bc63138b71a82318764d", default-features = false, features = ["accessibility", "embedded-fonts", "jspi", "metal-backend", "svg"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "e5e151dadc258a194537bc63138b71a82318764d", features = ["markdown", "syntax", "mermaid"] }
 
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -23,15 +20,21 @@ url = "2"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "e5e151dadc258a194537bc63138b71a82318764d" }
 base64 = "0.22"
+crc32fast = "1"
 dirs = "6"
+flate2 = "1"
+minisign-verify = "0.3"
 rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 sha2 = "0.10"
 tokio = { version = "1", features = ["fs", "rt-multi-thread", "macros", "time", "net", "io-util"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "e5e151dadc258a194537bc63138b71a82318764d", default-features = false, features = ["dbus", "wayland-csd-frame", "wayland-csd-title", "x11"] }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "e5e151dadc258a194537bc63138b71a82318764d", features = ["webgl"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "e5e151dadc258a194537bc63138b71a82318764d", default-features = false, features = ["webgl"] }
 chrono = { version = "0.4", default-features = false, features = ["wasmbind"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
@@ -55,5 +58,10 @@ debug = "line-tables-only"
 debug = false
 
 [profile.release]
+opt-level = 2
 codegen-units = 16
 incremental = true
+
+[profile.release.package."*"]
+opt-level = 2
+codegen-units = 16

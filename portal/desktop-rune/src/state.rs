@@ -2,15 +2,15 @@ use crate::backend::{BackendBridge, BackendCmd, BackendEvent, UploadFile, file_a
 use crate::config::{AppConfig, DEFAULT_ORIGIN, ThemePref, normalize_origin};
 use crate::icons::ANTIGRAVITY_SVG;
 use crate::model::{
-    AgentBuild, AgentErrorRow, ArchivedSession, BackgroundProcess, ChatGroup, CommandItem,
-    CommandNote, DesktopInfo, DocContentResponse, DocSearchHit, DocsListResponse, EnvironmentsData,
-    GatewayLogRow, GroupArchiveIdleResult, GroupCounts, GroupOverviewData, GroupThread,
-    HistoryMessage, Live, LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me,
-    ModelChoice, ModelFavorite, ModelPicks, ModelPreset, ModelPresetPick, ModelProvider,
-    ModelSelection, OpenSession, Passkey, PortalRequest, ProfilesState, ProviderAccount,
-    ProviderInfo, SearchHit, SecretInfo, SessionRow, TurnStep, TurnTimeline, TurnTimingRow,
-    UsageAccount, UsageData, UsageProvider, UsageResetOption, UsageResets, UsageWindow,
-    VoiceSettings, is_image_path, latest_mini_messages, model_provider_key,
+    AgentBuild, AgentErrorRow, AppUpdateState, ArchivedSession, BackgroundProcess, ChatGroup,
+    CommandItem, CommandNote, DesktopInfo, DocContentResponse, DocSearchHit, DocsListResponse,
+    EnvironmentsData, GatewayLogRow, GroupArchiveIdleResult, GroupCounts, GroupOverviewData,
+    GroupThread, HistoryMessage, Live, LiveMessage, LiveTool, McpCatalogEntry, McpList,
+    McpTestResult, Me, ModelChoice, ModelFavorite, ModelPicks, ModelPreset, ModelPresetPick,
+    ModelProvider, ModelSelection, OpenSession, Passkey, PortalRequest, ProfilesState,
+    ProviderAccount, ProviderInfo, SearchHit, SecretInfo, SessionRow, TurnStep, TurnTimeline,
+    TurnTimingRow, UsageAccount, UsageData, UsageProvider, UsageResetOption, UsageResets,
+    UsageWindow, VoiceSettings, is_image_path, latest_mini_messages, model_provider_key,
 };
 use rune::{ClipboardContent, FileHandle, Image, ImageCache, PointerPress, TextEdit, Tx};
 use rune_kit::{ImageZoom, KitTheme};
@@ -124,6 +124,7 @@ pub enum ActiveModal {
     Lightbox {
         url: String,
     },
+    UpdateReady,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -357,6 +358,7 @@ pub struct AppState {
     pub popover: ActivePopover,
     pub version_trigger_hovered: bool,
     pub version_popover_hovered: bool,
+    pub app_update: AppUpdateState,
 
     // Dialog input buffers
     pub search_input: TextEdit,
@@ -468,6 +470,7 @@ impl AppState {
             popover: ActivePopover::None,
             version_trigger_hovered: false,
             version_popover_hovered: false,
+            app_update: AppUpdateState::Idle,
             search_input: TextEdit::default(),
             search_hits: Vec::new(),
             search_loading: false,
@@ -658,6 +661,37 @@ impl AppState {
 
     pub fn close_modal(&mut self) {
         self.modal = ActiveModal::None;
+    }
+
+    pub fn check_app_update(&mut self) {
+        if self.demo_mode || cfg!(target_arch = "wasm32") {
+            return;
+        }
+        if matches!(
+            self.app_update,
+            AppUpdateState::Checking
+                | AppUpdateState::Downloading { .. }
+                | AppUpdateState::Installing { .. }
+        ) {
+            return;
+        }
+        self.send_cmd(BackendCmd::CheckAppUpdate { manual: true });
+    }
+
+    pub fn install_app_update(&mut self) {
+        if let AppUpdateState::Ready {
+            version,
+            staged_path,
+            ..
+        } = self.app_update.clone()
+        {
+            self.close_popovers();
+            self.close_modal();
+            self.send_cmd(BackendCmd::InstallAppUpdate {
+                staged_path,
+                version,
+            });
+        }
     }
 
     pub fn open_provider_detail(&mut self, slug: String) {
@@ -2551,6 +2585,10 @@ impl AppState {
                 self.docs.loading_doc = false;
                 self.docs.active_doc_id = Some(doc.doc.doc_id.clone());
                 self.docs.content = Some(doc);
+            }
+
+            BackendEvent::AppUpdate(update) => {
+                self.app_update = update;
             }
 
             BackendEvent::Error(msg) => {

@@ -1,0 +1,16 @@
+name: Desktop Rune Stable Tag
+
+on:
+  push:
+    tags:
+      - "desktop-rune-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    uses: ./.github/workflows/desktop-rune-canary.yml
+    secrets:
+      NAKO_UPDATER_KEY: ${{ secrets.NAKO_UPDATER_KEY }}
+      NAKO_UPDATER_KEY_PASSWORD: ${{ secrets.NAKO_UPDATER_KEY_PASSWORD }}

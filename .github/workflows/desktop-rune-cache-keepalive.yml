@@ -1,0 +1,120 @@
+name: Desktop Rune Cache Keepalive
+
+# Keeps develop's desktop-rune build caches from expiring after 7 idle days
+# and prunes superseded entries so the repo stays well under the 10 GB cap.
+on:
+  schedule:
+    - cron: "0 6 */5 * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: desktop-rune-cache-keepalive-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "5"
+
+jobs:
+  touch-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: Remove unused Rust toolchains
+        run: |
+          active=$(rustup show active-toolchain | awk '{print $1}')
+          for tc in $(rustup toolchain list --quiet); do
+            [ "$tc" = "$active" ] || rustup toolchain uninstall "$tc"
+          done
+      - name: Touch xwin CRT/SDK cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/cargo-xwin
+          key: xwin-crt-sdk-x86_64-v1
+          lookup-only: true
+      - name: Touch Windows rust-cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: portal/desktop-rune
+          shared-key: desktop-rune-windows-xwin
+          cache-bin: false
+          lookup-only: true
+          save-if: "false"
+      - name: Touch Web rust-cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: portal/desktop-rune
+          shared-key: desktop-rune-web-wasm
+          cache-bin: false
+          lookup-only: true
+          save-if: "false"
+      - name: Prune superseded desktop-rune caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET_REF: ${{ github.ref }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          repo = os.environ["GH_REPO"]
+          target_ref = os.environ["TARGET_REF"]
+          data = json.loads(
+              subprocess.check_output(["gh", "api", f"repos/{repo}/actions/caches?per_page=100"])
+          )
+          prefixes = [
+              "v0-rust-desktop-rune-windows-xwin-",
+              "v0-rust-desktop-rune-macos-arm64-",
+              "v0-rust-desktop-rune-web-wasm-",
+              "xwin-crt-sdk-",
+          ]
+          groups = {p: [] for p in prefixes}
+          for entry in data.get("actions_caches", []):
+              if entry.get("ref") != target_ref:
+                  continue
+              key = entry.get("key", "")
+              for p in prefixes:
+                  if key.startswith(p):
+                      groups[p].append(entry)
+                      break
+
+          for p, items in groups.items():
+              items.sort(key=lambda c: c.get("last_accessed_at") or "", reverse=True)
+              for stale in items[1:]:
+                  print(f"Deleting superseded cache {stale['id']} ({stale['key']})")
+                  subprocess.check_call(
+                      ["gh", "api", "-X", "DELETE", f"repos/{repo}/actions/caches/{stale['id']}"]
+                  )
+          PY
+
+  touch-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: Remove unused Rust toolchains
+        run: |
+          active=$(rustup show active-toolchain | awk '{print $1}')
+          for tc in $(rustup toolchain list --quiet); do
+            [ "$tc" = "$active" ] || rustup toolchain uninstall "$tc"
+          done
+      - name: Touch macOS rust-cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: portal/desktop-rune
+          shared-key: desktop-rune-macos-arm64
+          cache-bin: false
+          lookup-only: true
+          save-if: "false"

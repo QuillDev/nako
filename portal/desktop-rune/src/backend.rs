@@ -1,14 +1,16 @@
 #[cfg(not(target_arch = "wasm32"))]
 use crate::auth;
 use crate::model::{
-    AgentBuild, ArchivedSession, BackgroundProcess, ChatGroup, CommandItem, DesktopInfo,
-    DocContentResponse, DocsListResponse, DocsSearchResponse, EnvironmentsData, ErrorPage,
-    GatewayLogPage, GroupArchiveIdleResult, GroupOverviewData, Live, LiveMessage, LiveTool,
-    McpCatalogEntry, McpList, McpTestResult, Me,
-    ModelChoice, ModelFavorite, ModelPicks, ModelPreset, ModelSelection, OpenSession, Passkey,
-    PortalRequest, ProfilesState, ProviderInfo, QueuedMessage, SearchHit, SecretInfo, SessionRow,
-    TimingsPage, TurnTimeline, UsageData, VoiceSettings,
+    AgentBuild, AppUpdateState, ArchivedSession, BackgroundProcess, ChatGroup, CommandItem,
+    DesktopInfo, DocContentResponse, DocsListResponse, DocsSearchResponse, EnvironmentsData,
+    ErrorPage, GatewayLogPage, GroupArchiveIdleResult, GroupOverviewData, Live, LiveMessage,
+    LiveTool, McpCatalogEntry, McpList, McpTestResult, Me, ModelChoice, ModelFavorite, ModelPicks,
+    ModelPreset, ModelSelection, OpenSession, Passkey, PortalRequest, ProfilesState, ProviderInfo,
+    QueuedMessage, SearchHit, SecretInfo, SessionRow, TimingsPage, TurnTimeline, UsageData,
+    VoiceSettings,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::updater;
 #[cfg(not(target_arch = "wasm32"))]
 use futures_util::{SinkExt, StreamExt};
 #[cfg(not(target_arch = "wasm32"))]
@@ -303,6 +305,19 @@ pub enum BackendCmd {
         id: String,
         tab: Option<String>,
     },
+
+    // Native app self-updater
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    StartAutoUpdater,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    CheckAppUpdate {
+        manual: bool,
+    },
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    InstallAppUpdate {
+        staged_path: String,
+        version: String,
+    },
 }
 
 #[derive(Debug)]
@@ -497,6 +512,10 @@ pub enum BackendEvent {
     DocsSearchLoaded(DocsSearchResponse),
     DocContentLoaded(DocContentResponse),
 
+    // Native app self-updater
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    AppUpdate(AppUpdateState),
+
     Error(String),
 }
 
@@ -690,6 +709,13 @@ async fn run_worker(
     let mut ws_out: Option<mpsc::UnboundedSender<String>> = None;
     #[cfg(not(target_arch = "wasm32"))]
     let mut signin_abort: Option<tokio::task::AbortHandle> = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    let update_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(not(target_arch = "wasm32"))]
+    let staged_update: std::sync::Arc<tokio::sync::Mutex<Option<(String, PathBuf)>>> =
+        std::sync::Arc::new(tokio::sync::Mutex::new(None));
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut auto_updater_started = false;
     let mut watched_session: Option<String> = None;
     let mut is_looking = true;
 
@@ -2345,8 +2371,133 @@ async fn run_worker(
                     });
                 }
             }
+            BackendCmd::StartAutoUpdater => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if !auto_updater_started && !updater::auto_update_disabled() {
+                    auto_updater_started = true;
+                    let emit = emit.clone();
+                    let busy = update_busy.clone();
+                    let staged = staged_update.clone();
+                    spawn_task(async move {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        loop {
+                            run_app_update_check(
+                                false,
+                                emit.clone(),
+                                busy.clone(),
+                                staged.clone(),
+                            )
+                            .await;
+                            tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+                        }
+                    });
+                }
+            }
+            BackendCmd::CheckAppUpdate { manual } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let emit = emit.clone();
+                    let busy = update_busy.clone();
+                    let staged = staged_update.clone();
+                    spawn_task(async move {
+                        run_app_update_check(manual, emit, busy, staged).await;
+                    });
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = manual;
+            }
+            BackendCmd::InstallAppUpdate {
+                staged_path,
+                version,
+            } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        emit(BackendEvent::AppUpdate(AppUpdateState::Installing {
+                            version: version.clone(),
+                        }));
+                        // Give the UI one beat to paint the "Updating" overlay before swap + exit.
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        let path = PathBuf::from(staged_path);
+                        let res = tokio::task::spawn_blocking(move || {
+                            updater::apply_and_relaunch(&path)
+                        })
+                        .await
+                        .map_err(|e| format!("Updater task failed: {e}"))
+                        .and_then(|inner| inner);
+                        match res {
+                            Ok(()) => std::process::exit(0),
+                            Err(msg) => emit(BackendEvent::AppUpdate(AppUpdateState::Error(msg))),
+                        }
+                    });
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = (staged_path, version);
+            }
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn run_app_update_check(
+    manual: bool,
+    emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
+    busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    staged: std::sync::Arc<tokio::sync::Mutex<Option<(String, PathBuf)>>>,
+) {
+    use std::sync::atomic::Ordering;
+    if busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if manual {
+        emit(BackendEvent::AppUpdate(AppUpdateState::Checking));
+    }
+    let already = staged.lock().await.clone();
+    let emit_dl = emit.clone();
+    let result = updater::check_and_stage(
+        already.as_ref().map(|(v, p)| (v.as_str(), p.as_path())),
+        move |version| {
+            emit_dl(BackendEvent::AppUpdate(AppUpdateState::Downloading {
+                version,
+            }));
+        },
+    )
+    .await;
+
+    match result {
+        Ok(updater::CheckOutcome::Ready {
+            version,
+            notes,
+            staged_path,
+        }) => {
+            *staged.lock().await = Some((version.clone(), staged_path.clone()));
+            emit(BackendEvent::AppUpdate(AppUpdateState::Ready {
+                version,
+                notes,
+                staged_path: staged_path.to_string_lossy().into_owned(),
+            }));
+        }
+        Ok(updater::CheckOutcome::UpToDate) => {
+            if manual {
+                emit(BackendEvent::AppUpdate(AppUpdateState::UpToDate));
+                let emit_reset = emit.clone();
+                let busy_reset = busy.clone();
+                spawn_task(async move {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    if !busy_reset.load(Ordering::Acquire) {
+                        emit_reset(BackendEvent::AppUpdate(AppUpdateState::Idle));
+                    }
+                });
+            }
+        }
+        Err(msg) => {
+            if manual {
+                emit(BackendEvent::AppUpdate(AppUpdateState::Error(msg)));
+            }
+        }
+    }
+    busy.store(false, Ordering::Release);
 }
 
 fn spawn_initial_loads(

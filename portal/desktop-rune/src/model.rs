@@ -95,6 +95,48 @@ pub fn build_kind(version: &str) -> Option<&'static str> {
     None
 }
 
+/// Running app version stamped at build time (`NAKO_DESKTOP_VERSION`), falling back to Cargo.toml.
+pub fn app_version() -> &'static str {
+    option_env!("NAKO_DESKTOP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+/// Compact build label (`0.1.0 (8496984)` when a commit hash suffix is present), matching `portal/web`.
+pub fn short_build_label(version: &str) -> String {
+    let base = version_label(version);
+    if let Some(tail) = version.rsplit(['.', '+']).next() {
+        let hex = tail.strip_suffix("-dirty").unwrap_or(tail);
+        if (7..=40).contains(&hex.len())
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            && !hex.bytes().all(|b| b.is_ascii_digit())
+        {
+            return format!("{base} ({})", &hex[..7]);
+        }
+    }
+    base.to_owned()
+}
+
+/// Native desktop auto-updater state (stays `Idle` on wasm32).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AppUpdateState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Downloading {
+        version: String,
+    },
+    Ready {
+        version: String,
+        notes: Option<String>,
+        staged_path: String,
+    },
+    Installing {
+        version: String,
+    },
+    Error(String),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ChatGroup {

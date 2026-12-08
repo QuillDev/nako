@@ -1,6 +1,8 @@
 use crate::backend::BackendCmd;
 use crate::icons;
-use crate::model::{ProviderInfo, SecretInfo, format_datetime};
+use crate::model::{
+    AppUpdateState, ProviderInfo, SecretInfo, app_version, format_datetime, short_build_label,
+};
 use crate::state::{ActiveModal, AppState, ModelConfirmState, short_model_name};
 use crate::theme::{accent_soft, group_color};
 use crate::ui::skeleton;
@@ -785,6 +787,93 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .build(&s.image_zoom, k, [win.0, win.1], cx.is_reduced_motion())
                 .key("image-lightbox");
                 layer.push(preview);
+            }
+        }
+
+        ActiveModal::UpdateReady => {
+            if let AppUpdateState::Ready {
+                ref version,
+                ref notes,
+                ..
+            } = s.app_update
+            {
+                let from = short_build_label(app_version());
+                let to = short_build_label(version);
+                let mut body = col()
+                    .w_full()
+                    .gap(10.0)
+                    .child(
+                        text("The app restarts when it's done.")
+                            .font(k.ty.text_small)
+                            .color(k.c.text_muted),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(12.0)
+                            .px(12.0)
+                            .py(10.0)
+                            .radius(12.0)
+                            .border(1.0, k.c.border_base)
+                            .child(
+                                text("App")
+                                    .font(k.ty.ui_medium)
+                                    .color(k.c.text_base)
+                                    .grow(1.0),
+                            )
+                            .child(
+                                text(format!("{from} → {to}"))
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted),
+                            ),
+                    );
+                if let Some(note) = notes
+                    && !note.trim().is_empty()
+                {
+                    body = body.child(
+                        col()
+                            .w_full()
+                            .gap(4.0)
+                            .child(
+                                text("What's new")
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base),
+                            )
+                            .child(
+                                text(note.trim())
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted)
+                                    .wrap(),
+                            ),
+                    );
+                }
+                let footer = row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(el().grow(1.0))
+                    .child(
+                        Button::new("Cancel")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut AppState| s.close_modal())
+                            .build(k),
+                    )
+                    .child(
+                        Button::new("Update")
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut AppState| s.install_app_update())
+                            .build(k),
+                    );
+                Dialog::new("app-update-dialog", "Updates ready")
+                    .open(true)
+                    .width(420.0)
+                    .fit()
+                    .child(body)
+                    .footer(footer)
+                    .on_close(|s: &mut AppState| s.close_modal())
+                    .build(k, layer);
             }
         }
     }

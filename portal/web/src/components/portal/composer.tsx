@@ -1,5 +1,5 @@
 import { PaperclipIcon, SquareIcon } from "lucide-react"
-import { memo, type ReactNode, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { memo, type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import {
   PromptInput,
@@ -19,6 +19,7 @@ import type { GroupColor } from "@/lib/types"
 import { Chip } from "@/components/ui/chip"
 import { GROUP_HEX } from "./groups"
 import { placeCaret } from "@/lib/composer-caret"
+import { DictationButton } from "./dictation-button"
 import { MentionInput } from "./mention-input"
 import { MentionMenu, useMentionMenu } from "./mention-menu"
 import { SkillMenu, useSkillMenu } from "./skill-menu"
@@ -205,6 +206,14 @@ function ComposerBody({ session, placeholder, running, inChat, attached, attache
     })
   }, [session, textInput])
 
+  const insertTranscript = useCallback((transcript: string) => {
+    const current = textInput.snapshot().value
+    const sep = current && !/\s$/.test(current) ? " " : ""
+    const next = current + sep + transcript
+    textInput.setInput(next)
+    placeCaret(composerInput(box), next.length)
+  }, [textInput])
+
   const promptClass = attached
     ? `[&>[data-slot=input-group]]:items-end [&>[data-slot=input-group]]:rounded-none [&>[data-slot=input-group]]:border-0 [&>[data-slot=input-group]]:bg-transparent [&>[data-slot=input-group]]:dark:bg-transparent [&>[data-slot=input-group]]:shadow-none ${TALL.group}`
     : `[&>[data-slot=input-group]]:items-end [&>[data-slot=input-group]]:rounded-3xl [&>[data-slot=input-group]]:bg-card ${TALL.group}`
@@ -275,7 +284,9 @@ function ComposerBody({ session, placeholder, running, inChat, attached, attache
               <SquareIcon className="size-4" />
             </PromptInputButton>
           )}
-          <PromptInputSubmit className="rounded-full" disabled={sending} status={sending ? "submitted" : undefined} />
+          <DictationButton disabled={sending} onError={setError} onTranscript={insertTranscript}>
+            <PromptInputSubmit className="rounded-full" disabled={sending} status={sending ? "submitted" : undefined} />
+          </DictationButton>
         </InputGroupAddon>
       </PromptInput>
     </div>

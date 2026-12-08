@@ -43,6 +43,7 @@ import { voiceRoutes } from "./routes/voice.ts";
 import { Sockets, loginRoutes as wsLoginRoutes, socketRoutes } from "./routes/ws.ts";
 import { StateDbPool } from "./state-db.ts";
 import type { Store } from "./store/store.ts";
+import { Dictation } from "./voice/dictation.ts";
 import { Voice } from "./voice/voice.ts";
 
 export type PortalConfig = {
@@ -56,6 +57,7 @@ export type PortalConfig = {
   desktopReleaseDir?: string | null;
   environmentsCommand?: string | null;
   environmentsStopCommand?: string | null;
+  hexCommand?: string | string[] | null;
   hermes?: unknown[] | null;
   agent?: string | null;
 };
@@ -196,6 +198,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
     },
   };
   const ceremonies = new Ceremonies(clock);
+  const dictation = new Dictation(store, { command: config.hexCommand });
 
   const routes: Record<string, Handler> = {
     ...authLoginRoutes(store.db, config.origin, cert, clock, ceremonies),
@@ -208,7 +211,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
       desktopReleaseDir: config.desktopReleaseDir || undefined,
     }),
     ...secretsRoutes(store, origin, api),
-    ...voiceRoutes(store, origin, config.data, agent),
+    ...voiceRoutes(store, origin, config.data, agent, dictation),
     ...agentRoutes(store, origin, agent.call),
     ...mcpRoutes(store, origin, api),
     ...providersRoutes(store, origin, api),
@@ -263,5 +266,20 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
     return server;
   }
 
-  return { hub, link, agent, routes, handler, serveLocal, shown, sockets, stateDb, close: () => stateDb.close() };
+  return {
+    hub,
+    link,
+    agent,
+    dictation,
+    routes,
+    handler,
+    serveLocal,
+    shown,
+    sockets,
+    stateDb,
+    close: () => {
+      void dictation.close();
+      stateDb.close();
+    },
+  };
 }

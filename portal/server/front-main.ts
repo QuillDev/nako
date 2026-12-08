@@ -17,6 +17,7 @@ const config = z.object({
   home: z.string().nullish(),
   environments_command: z.string().nullish(),
   environments_stop_command: z.string().nullish(),
+  hex_command: z.union([z.string(), z.array(z.string())]).nullish(),
   web_root: z.string().nullish(),
   contact: z.string().nullish(),
   hermes: z.array(z.string()).nullish(),
@@ -38,6 +39,7 @@ const app = createPortal({
   desktopReleaseDir: config.desktop_release_dir,
   environmentsCommand: config.environments_command,
   environmentsStopCommand: config.environments_stop_command,
+  hexCommand: config.hex_command,
   hermes: config.hermes,
   agent: config.agent,
 }, store);
@@ -64,5 +66,10 @@ if (!store.hasCredentials()) {
   writeFileSync(setupLink, `${config.origin}/#setup=${store.newSetupLink()}\n`);
   chmodSync(setupLink, 0o600);
   console.error(`portal: no passkey yet; a setup link is in ${setupLink}`);
+}
+for (const signal of ["SIGTERM", "SIGINT"] as const) {
+  process.on(signal, () => {
+    void app.dictation.close().finally(() => process.exit(0));
+  });
 }
 console.log(`http://127.0.0.1:${port}`);

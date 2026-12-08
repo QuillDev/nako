@@ -52,7 +52,11 @@ impl Default for AppConfig {
 impl AppConfig {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn path() -> Option<PathBuf> {
-        dirs::config_dir().map(|dir| dir.join("nako-desktop-rune").join("config.json"))
+        std::env::var_os("NAKO_CONFIG_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::config_dir)
+            .map(|dir| dir.join("nako-desktop-rune").join("config.json"))
     }
 
     #[cfg(not(target_arch = "wasm32"))]

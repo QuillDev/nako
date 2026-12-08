@@ -9,9 +9,9 @@ mod model;
 mod state;
 mod theme;
 mod ui;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub mod updater;
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android"))))]
 mod tests;
 
 use crate::backend::BackendBridge;
@@ -19,9 +19,9 @@ use crate::state::{AppState, SettingsPage};
 use rune::{App, AppHandle, AppSpec, TextEdit};
 use std::sync::{Arc, OnceLock};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use crate::state::NAKO_AVATAR_PNG;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use rune::{Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 
 static WAKE_SLOT: OnceLock<AppHandle<AppState>> = OnceLock::new();
@@ -37,7 +37,7 @@ fn init_state() -> AppState {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
 pub fn start() {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     let _ = rune_notify::register(&rune_notify::Identity::new("bot.nako.desktop.rune", "Nako"));
 
     let spec = AppSpec::<AppState> {
@@ -66,7 +66,7 @@ pub fn start() {
     };
 
     let app = App::new(spec).on_key_capture(ui::handle_global_keys);
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     let app = app
         .titlebar(Titlebar::new(46.0).controls(cfg!(target_os = "macos")))
         .keep_running();
@@ -75,7 +75,7 @@ pub fn start() {
     let _ = WAKE_SLOT.set(handle.clone());
 
     // Wire native notification click -> focus app and open that chat.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     {
         let click_handle = handle.clone();
         rune_notify::on_click(move |click| {
@@ -98,7 +98,7 @@ pub fn start() {
     let attach_bridge = bridge.clone();
     attach_handle.update(move |s, _| s.attach_backend(attach_bridge));
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     {
         let headless = std::env::args().any(|a| a == "--scene" || a == "--snap");
         if !headless {
@@ -108,13 +108,15 @@ pub fn start() {
     }
 
     // Native system tray (Linux SNI, macOS NSStatusItem, Windows Shell_NotifyIcon).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     let _tray = setup_tray(handle.clone());
 
     app.run();
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+rune::android_main!(start);
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 fn setup_tray(handle: AppHandle<AppState>) -> Option<Tray> {
     let icon = TrayIcon::from_png(NAKO_AVATAR_PNG).ok()?;
     let spec = TraySpec::new("bot.nako.desktop.rune", "Nako", icon).menu(vec![

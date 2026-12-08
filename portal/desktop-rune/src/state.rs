@@ -272,6 +272,8 @@ pub struct AppState {
 
     // Sidebar state
     pub sidebar_open: bool,
+    pub mobile_drawer_open: bool,
+    pub settings_mobile_detail: bool,
     pub sessions: Vec<SessionRow>,
     pub archived_sessions: Vec<ArchivedSession>,
     pub sessions_loaded: bool,
@@ -367,6 +369,8 @@ impl AppState {
 
         Self {
             sidebar_open: config.sidebar_open,
+            mobile_drawer_open: false,
+            settings_mobile_detail: false,
             config,
             kit_theme,
             screen,
@@ -499,6 +503,18 @@ impl AppState {
         }
     }
 
+    pub fn open_mobile_drawer(&mut self) {
+        self.close_popovers();
+        self.mobile_drawer_open = true;
+    }
+
+    pub fn close_mobile_drawer(&mut self) {
+        if self.mobile_drawer_open {
+            self.mobile_drawer_open = false;
+            self.close_popovers();
+        }
+    }
+
     pub fn submit_origin(&mut self) {
         let normalized = normalize_origin(&self.origin_input.text);
         if normalized.is_empty() {
@@ -550,6 +566,7 @@ impl AppState {
     pub fn sign_out(&mut self) {
         self.config.cookie = None;
         self.config.save();
+        self.mobile_drawer_open = false;
         self.sessions.clear();
         self.current = None;
         self.me = None;
@@ -607,6 +624,7 @@ impl AppState {
 
     pub fn open_new_chat(&mut self, tx: &mut Tx) {
         self.save_current_draft();
+        self.mobile_drawer_open = false;
         self.route = ActiveRoute::NewChat;
         self.current = None;
         self.live = Live::default();
@@ -624,6 +642,7 @@ impl AppState {
     }
 
     pub fn open_session(&mut self, id: String, tx: &mut Tx) {
+        self.mobile_drawer_open = false;
         if matches!(&self.route, ActiveRoute::Chat(cur) if cur == &id) && self.current.is_some() {
             return;
         }
@@ -659,10 +678,24 @@ impl AppState {
     }
 
     pub fn open_settings(&mut self, page: SettingsPage, tx: &mut Tx) {
+        self.open_settings_inner(page, true, tx);
+    }
+
+    pub fn open_settings_menu(&mut self, tx: &mut Tx) {
+        let page = match self.route {
+            ActiveRoute::Settings(p) => p,
+            _ => SettingsPage::General,
+        };
+        self.open_settings_inner(page, false, tx);
+    }
+
+    fn open_settings_inner(&mut self, page: SettingsPage, mobile_detail: bool, tx: &mut Tx) {
         if let ActiveRoute::Chat(ref id) = self.route {
             self.last_chat_route = Some(id.clone());
         }
         self.save_current_draft();
+        self.mobile_drawer_open = false;
+        self.settings_mobile_detail = mobile_detail;
         self.route = ActiveRoute::Settings(page);
         self.settings.notice = None;
         self.close_popovers();
@@ -677,6 +710,7 @@ impl AppState {
             self.last_chat_route = Some(id.clone());
         }
         self.save_current_draft();
+        self.mobile_drawer_open = false;
         self.route = ActiveRoute::Docs;
         self.close_popovers();
         tx.set_title("Docs - Nako");
@@ -1255,6 +1289,7 @@ impl AppState {
     }
 
     pub fn open_search(&mut self) {
+        self.mobile_drawer_open = false;
         self.close_popovers();
         self.modal = ActiveModal::Search;
         self.search_hits.clear();

@@ -54,7 +54,7 @@ pub fn header(
     let mut trailing = Vec::new();
     if let ActiveRoute::Chat(ref id) = s.route {
         if !s.processes.is_empty() {
-            trailing.push(processes_popover(s, id, k, layer));
+            trailing.push(processes_popover(s, id, k, cx, layer));
         }
 
         trailing.push(
@@ -110,6 +110,7 @@ fn processes_popover(
     s: &AppState,
     session_id: &str,
     k: &Kit,
+    cx: &Cx<AppState>,
     layer: &mut Vec<El>,
 ) -> El {
     let open = matches!(s.popover, ActivePopover::Processes);
@@ -199,18 +200,20 @@ fn processes_popover(
         );
     }
 
+    let pop_w = (cx.window_size().0 - 24.0).clamp(220.0, 340.0);
     Popover::new("processes-popover")
         .trigger(trigger)
         .open(open)
         .placement(Placement::BottomEnd)
-        .width(340.0)
+        .width(pop_w)
         .padding(10.0)
         .on_close(|s: &mut AppState| s.close_popovers())
         .child(list)
         .build(k, layer)
 }
 
-pub fn body(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
+pub fn body(s: &AppState, k: &Kit, cx: &Cx<AppState>, _layer: &mut Vec<El>) -> El {
+    let phone = super::is_phone(cx);
     let mut outer = col().grow(1.0).min_h(0.0).w_full();
 
     if let Some(ref err) = s.banner_error {
@@ -263,7 +266,7 @@ pub fn body(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
                         ),
                 )
             } else if let Some(ref cur) = s.current {
-                outer.child(transcript_view(s, cur, k))
+                outer.child(transcript_view(s, cur, k, phone))
             } else {
                 outer.child(empty_new_chat(s, k))
             }
@@ -346,7 +349,7 @@ fn empty_new_chat(s: &AppState, k: &Kit) -> El {
         .child(text(greeting).font(k.ty.body_medium).color(k.c.text_base))
 }
 
-fn transcript_view(s: &AppState, cur: &crate::model::OpenSession, k: &Kit) -> El {
+fn transcript_view(s: &AppState, cur: &crate::model::OpenSession, k: &Kit, phone: bool) -> El {
     let notes = s
         .command_notes
         .get(&cur.session)
@@ -360,7 +363,8 @@ fn transcript_view(s: &AppState, cur: &crate::model::OpenSession, k: &Kit) -> El
         None
     };
 
-    let mut stream = col().w_full().max_w(780.0).gap(16.0).px(24.0).py(16.0);
+    let pad_x = if phone { 12.0 } else { 24.0 };
+    let mut stream = col().w_full().max_w(780.0).gap(16.0).px(pad_x).py(16.0);
 
     if cur.start > 0 {
         let sid = cur.session.clone();

@@ -8,8 +8,105 @@ mod sidebar;
 
 use crate::icons;
 use crate::state::{ActiveModal, ActivePopover, ActiveRoute, AppState, Screen, SettingsPage};
-use rune::{Cx, El, Key, KeyEvent, SurfaceFit, Tx, col, el, icon, row, text};
+use rune::{Anim, Cx, Drag, El, Key, KeyEvent, Live, Phase, SurfaceFit, Tx, col, el, icon, row, text};
 use rune_kit::{IconButton, IconButtonVariant, Kit, KitCx, WindowTitlebar};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// Viewport width breakpoint matching `portal/web`'s `(max-width: 767.98px)` mobile drawer layout.
+pub const PHONE_BREAKPOINT: f32 = 768.0;
+
+/// Flick speed in logical pt/s (matching `0.3 px/ms` in `portal/web/src/components/portal/drawer.tsx`).
+const DRAWER_FLICK_SPEED: f32 = 300.0;
+const DRAWER_MIN_VELOCITY_DT: f64 = 0.004;
+const DRAWER_STALE_FLICK_SECS: f64 = 0.1;
+const DRAWER_VELOCITY_EMA: f32 = 0.65;
+
+#[derive(Clone, Copy, Default)]
+struct DrawerDragState {
+    start_open: bool,
+    start_offset: f32,
+    last_offset: f32,
+    last_at: f64,
+    last_move_at: f64,
+    velocity: f32,
+    has_velocity: bool,
+    engaged: bool,
+    ignored: bool,
+}
+
+struct LiveDrawer {
+    panel_offset: Live<[f32; 2]>,
+    scrim_opacity: Live<f32>,
+    composer_rect: Cell<[f32; 4]>,
+    drag_active: Cell<bool>,
+    initialized: Cell<bool>,
+    last_width: Cell<f32>,
+    drag: Cell<DrawerDragState>,
+}
+
+impl LiveDrawer {
+    fn new() -> Self {
+        Self {
+            panel_offset: Live::new([0.0, 0.0]),
+            scrim_opacity: Live::new(0.0),
+            composer_rect: Cell::new([0.0; 4]),
+            drag_active: Cell::new(false),
+            initialized: Cell::new(false),
+            last_width: Cell::new(0.0),
+            drag: Cell::new(DrawerDragState::default()),
+        }
+    }
+
+    fn set_rest(&self, open: bool, width: f32, snap: bool) {
+        let x = if open { 0.0 } else { -width };
+        let opacity = if open { 1.0 } else { 0.0 };
+        if snap {
+            self.panel_offset.snap([x, 0.0]);
+            self.scrim_opacity.snap(opacity);
+        } else {
+            self.panel_offset.set([x, 0.0]);
+            self.scrim_opacity.set(opacity);
+        }
+    }
+}
+
+thread_local! {
+    static DRAWERS: RefCell<HashMap<u64, Rc<LiveDrawer>>> = RefCell::new(HashMap::new());
+}
+
+fn live_drawer() -> Rc<LiveDrawer> {
+    let rt_id = rune::current_runtime_id();
+    DRAWERS.with(|map| {
+        let mut map = map.borrow_mut();
+        if map.len() >= 16 && !map.contains_key(&rt_id) {
+            map.retain(|_, v| Rc::strong_count(v) > 1 || v.drag_active.get());
+        }
+        Rc::clone(map.entry(rt_id).or_insert_with(|| Rc::new(LiveDrawer::new())))
+    })
+}
+
+pub(super) fn composer_rect_writer() -> impl Fn([f32; 4]) + 'static {
+    let slot = live_drawer();
+    move |rect| slot.composer_rect.set(rect)
+}
+
+pub(super) fn clear_composer_rect() {
+    live_drawer().composer_rect.set([0.0; 4]);
+}
+
+pub fn is_phone(cx: &Cx<AppState>) -> bool {
+    cx.window_size().0 < PHONE_BREAKPOINT
+}
+
+pub fn mobile_drawer_width(viewport_w: f32) -> f32 {
+    (viewport_w * 0.85).clamp(240.0, 384.0).min(viewport_w.max(1.0))
+}
+
+fn rect_contains(r: [f32; 4], x: f32, y: f32) -> bool {
+    r[2] > 0.0 && r[3] > 0.0 && x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]
+}
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     cx.with_kit(&s.kit_theme, |cx| {
@@ -96,6 +193,10 @@ pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             s.close_popovers();
             return true;
         }
+        if s.mobile_drawer_open {
+            s.close_mobile_drawer();
+            return true;
+        }
     }
     false
 }
@@ -106,10 +207,12 @@ fn main_shell(
     cx: &mut Cx<AppState>,
     layer: &mut Vec<El>,
 ) -> El {
-    let mut split = row().key("main-shell").w_full().h_full().min_h(0.0);
+    let (vw, _) = cx.window_size();
+    let phone = vw < PHONE_BREAKPOINT;
+    let slot = live_drawer();
 
-    if s.sidebar_open {
-        split = split.child(sidebar::view(s, k, cx, layer));
+    if !matches!(s.route, ActiveRoute::NewChat | ActiveRoute::Chat(_)) {
+        slot.composer_rect.set([0.0; 4]);
     }
 
     let right_pane = match s.route {
@@ -131,13 +234,14 @@ fn main_shell(
                     s.add_attachments(paths);
                 })
                 .child(chat::header(s, k, cx, layer))
-                .child(chat::body(s, k, layer))
-                .child(composer::view(s, k, layer));
+                .child(chat::body(s, k, cx, layer))
+                .child(composer::view(s, k, cx, layer));
 
             let mut content = el()
                 .grow(1.0)
                 .min_w(0.0)
                 .min_h(0.0)
+                .w_full()
                 .h_full()
                 .child(main_col);
 
@@ -171,7 +275,198 @@ fn main_shell(
         }
     };
 
-    split.child(right_pane)
+    if !phone {
+        slot.initialized.set(false);
+        slot.drag_active.set(false);
+        let mut split = row().key("main-shell").w_full().h_full().min_h(0.0);
+        if s.sidebar_open {
+            split = split.child(sidebar::view(s, k, cx, layer, false, sidebar::SIDEBAR_WIDTH));
+        }
+        return split.child(right_pane);
+    }
+
+    let drawer_w = mobile_drawer_width(vw);
+    let reduced = cx.is_reduced_motion();
+    let anim: Anim = if reduced {
+        Anim::INSTANT
+    } else {
+        k.motion.disclosure.into()
+    };
+
+    if !slot.drag_active.get() {
+        let width_changed_while_closed =
+            (slot.last_width.get() - drawer_w).abs() > 0.5 && !s.mobile_drawer_open;
+        let snap = reduced || !slot.initialized.get() || width_changed_while_closed;
+        slot.set_rest(s.mobile_drawer_open, drawer_w, snap);
+        slot.initialized.set(true);
+        slot.last_width.set(drawer_w);
+    }
+
+    let page_layer = if s.mobile_drawer_open {
+        right_pane.inert()
+    } else {
+        right_pane
+    };
+
+    let mut scrim = el()
+        .key("mobile-drawer-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(k.c.scrim)
+        .live_opacity(slot.scrim_opacity.smooth_with(anim));
+    scrim = if s.mobile_drawer_open {
+        scrim
+            .role("button")
+            .label("Close chats")
+            .on_press(|s: &mut AppState| s.close_mobile_drawer())
+    } else {
+        scrim.inert().a11y_hidden()
+    };
+
+    let mut drawer_panel = el()
+        .key("mobile-drawer-panel")
+        .pin(Some(0.0), Some(0.0), None, Some(0.0))
+        .w(drawer_w)
+        .h_full()
+        .live_offset(slot.panel_offset.smooth_with(anim))
+        .child(sidebar::view(s, k, cx, layer, true, drawer_w));
+    drawer_panel = if s.mobile_drawer_open {
+        k.elevate(drawer_panel, &k.elevation.overlay)
+            .role("dialog")
+            .label("Chats")
+    } else {
+        drawer_panel.inert().a11y_hidden()
+    };
+
+    let mut shell = el()
+        .key("main-shell")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .clip_soft(0.0)
+        .child(page_layer)
+        .child(scrim)
+        .child(drawer_panel);
+
+    if matches!(s.modal, ActiveModal::None) {
+        let drag_slot = Rc::clone(&slot);
+        shell = shell
+            .touch_drag_axis(true)
+            .claims_drag_axis(true)
+            .drag_threshold(f32::INFINITY)
+            .on_drag(move |s: &mut AppState, d: &mut Drag, tx: &mut Tx| {
+                if !d.touch() {
+                    tx.live_only();
+                    return;
+                }
+                let now = tx.clock();
+                match d.phase {
+                    Phase::Down => {
+                        let start_open = s.mobile_drawer_open;
+                        let start_offset = if start_open { drawer_w } else { 0.0 };
+                        let ignored = !start_open
+                            && rect_contains(drag_slot.composer_rect.get(), d.start_x, d.start_y);
+                        drag_slot.drag_active.set(!ignored);
+                        drag_slot.drag.set(DrawerDragState {
+                            start_open,
+                            start_offset,
+                            last_offset: start_offset,
+                            last_at: now,
+                            last_move_at: now,
+                            velocity: 0.0,
+                            has_velocity: false,
+                            engaged: false,
+                            ignored,
+                        });
+                        tx.live_only();
+                    }
+                    Phase::Move => {
+                        let mut st = drag_slot.drag.get();
+                        if st.ignored {
+                            tx.live_only();
+                            return;
+                        }
+                        if !st.engaged {
+                            let toward = if st.start_open {
+                                d.dx < 0.0
+                            } else {
+                                d.dx > 0.0
+                            };
+                            if !toward {
+                                tx.live_only();
+                                return;
+                            }
+                            st.engaged = true;
+                        }
+                        let offset = (st.start_offset + d.dx).clamp(0.0, drawer_w);
+                        let dt = now - st.last_at;
+                        let delta = offset - st.last_offset;
+                        if dt >= DRAWER_MIN_VELOCITY_DT && delta.abs() > f32::EPSILON {
+                            let inst = delta / dt as f32;
+                            st.velocity = if st.has_velocity {
+                                DRAWER_VELOCITY_EMA * inst + (1.0 - DRAWER_VELOCITY_EMA) * st.velocity
+                            } else {
+                                inst
+                            };
+                            st.has_velocity = true;
+                            st.last_move_at = now;
+                        } else if dt >= DRAWER_STALE_FLICK_SECS {
+                            st.has_velocity = false;
+                            st.velocity = 0.0;
+                        }
+                        if delta.abs() > f32::EPSILON || dt >= DRAWER_MIN_VELOCITY_DT {
+                            st.last_offset = offset;
+                            st.last_at = now;
+                        }
+                        drag_slot.drag.set(st);
+                        drag_slot.panel_offset.snap([offset - drawer_w, 0.0]);
+                        drag_slot
+                            .scrim_opacity
+                            .snap((offset / drawer_w).clamp(0.0, 1.0));
+                        tx.live_only();
+                    }
+                    Phase::Up => {
+                        let st = drag_slot.drag.get();
+                        drag_slot.drag_active.set(false);
+                        if st.ignored || !st.engaged {
+                            tx.live_only();
+                            return;
+                        }
+                        if d.cancelled() {
+                            drag_slot.set_rest(st.start_open, drawer_w, reduced);
+                            tx.live_only();
+                            return;
+                        }
+                        let speed = if st.has_velocity && (now - st.last_move_at) <= DRAWER_STALE_FLICK_SECS {
+                            st.velocity
+                        } else {
+                            0.0
+                        };
+                        let next_open = if speed > DRAWER_FLICK_SPEED {
+                            true
+                        } else if speed < -DRAWER_FLICK_SPEED {
+                            false
+                        } else {
+                            st.last_offset > drawer_w * 0.5
+                        };
+                        drag_slot.set_rest(next_open, drawer_w, reduced);
+                        if next_open != s.mobile_drawer_open {
+                            if next_open {
+                                s.open_mobile_drawer();
+                            } else {
+                                s.close_mobile_drawer();
+                            }
+                        } else {
+                            tx.live_only();
+                        }
+                    }
+                }
+            });
+    }
+
+    shell
 }
 
 pub fn avatar_el(s: &AppState, size: f32) -> El {
@@ -182,7 +477,7 @@ pub fn avatar_el(s: &AppState, size: f32) -> El {
 }
 
 /// Borderless page header matching `PageHeader` in `portal/web/src/components/portal/header.tsx`,
-/// built on `rune_kit::WindowTitlebar` so dragging and platform chrome insets are handled natively.
+/// built on `rune_kit::WindowTitlebar` on desktop and a safe-area-aware bar on mobile.
 pub fn page_header(
     key: &'static str,
     title: impl Into<String>,
@@ -191,6 +486,64 @@ pub fn page_header(
     cx: &Cx<AppState>,
     trailing: Vec<El>,
 ) -> El {
+    page_header_with_back(key, title, s, k, cx, None::<fn(&mut AppState)>, trailing)
+}
+
+pub fn page_header_with_back(
+    key: &'static str,
+    title: impl Into<String>,
+    s: &AppState,
+    k: &Kit,
+    cx: &Cx<AppState>,
+    on_back: Option<impl Fn(&mut AppState) + 'static>,
+    trailing: Vec<El>,
+) -> El {
+    let safe = cx.safe_area();
+    if is_phone(cx) {
+        let leading = if let Some(back) = on_back {
+            IconButton::new(&icons::CHEVRON_LEFT)
+                .variant(IconButtonVariant::Ghost)
+                .label("Back")
+                .on_press(back)
+                .build(k)
+                .key("mobile-back-btn")
+        } else {
+            IconButton::new(&icons::MENU)
+                .variant(IconButtonVariant::Ghost)
+                .label("Chats")
+                .on_press(|s: &mut AppState| s.open_mobile_drawer())
+                .build(k)
+                .key("mobile-menu-btn")
+        };
+
+        let mut bar = row()
+            .key(key)
+            .w_full()
+            .h(46.0 + safe[0])
+            .pt(safe[0])
+            .pl(8.0 + safe[3])
+            .pr(8.0 + safe[1])
+            .center_y()
+            .gap(4.0)
+            .fill(k.c.bg_base)
+            .child(leading)
+            .child(
+                text(title.into())
+                    .key("page-header-title")
+                    .font(k.ty.body_medium)
+                    .color(k.c.text_base)
+                    .px(4.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            );
+
+        for item in trailing {
+            bar = bar.child(item);
+        }
+        return bar;
+    }
+
     let mut insets = cx.chrome_insets();
     if s.sidebar_open {
         // The sidebar already reserves the leading macOS traffic-light inset.

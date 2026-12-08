@@ -2,7 +2,7 @@ use crate::backend::BackendCmd;
 use crate::icons;
 use crate::model::{DocContentResponse, DocSummary};
 use crate::state::AppState;
-use crate::ui::page_header;
+use crate::ui::{is_phone, page_header, page_header_with_back};
 use rune::{Color, Cx, El, Icon, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Collapsible, ControlSize, IconButton,
@@ -19,9 +19,13 @@ fn doc_type_icon(doc_type: &str) -> &'static Icon {
 }
 
 pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
+    let phone = is_phone(cx);
+    let safe = cx.safe_area();
+    let has_active_doc = s.docs.active_doc_id.is_some();
     let mut trailing = Vec::new();
 
-    if let Some(ref list) = s.docs.list
+    if !phone
+        && let Some(ref list) = s.docs.list
         && list.initialized
     {
         let failing = !list.healthy;
@@ -35,6 +39,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
         if !sync_label.is_empty() {
             trailing.push(
                 row()
+                    .key("docs-sync-chip")
                     .center_y()
                     .gap(6.0)
                     .px(6.0)
@@ -50,18 +55,21 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
         }
     }
 
-    trailing.push(
-        IconButton::new(&icons::PANEL_LEFT)
-            .variant(IconButtonVariant::Ghost)
-            .pressed(s.docs.rail_open)
-            .label(if s.docs.rail_open {
-                "Hide docs list"
-            } else {
-                "Show docs list"
-            })
-            .on_press(|s: &mut AppState| s.docs.rail_open = !s.docs.rail_open)
-            .build(k),
-    );
+    if !phone {
+        trailing.push(
+            IconButton::new(&icons::PANEL_LEFT)
+                .variant(IconButtonVariant::Ghost)
+                .pressed(s.docs.rail_open)
+                .label(if s.docs.rail_open {
+                    "Hide docs list"
+                } else {
+                    "Show docs list"
+                })
+                .on_press(|s: &mut AppState| s.docs.rail_open = !s.docs.rail_open)
+                .build(k)
+                .key("docs-rail-toggle"),
+        );
+    }
 
     trailing.push(
         IconButton::new(&icons::REFRESH)
@@ -71,29 +79,68 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
                 s.docs.loading_list = true;
                 s.send_cmd(BackendCmd::LoadDocsList);
             })
-            .build(k),
+            .build(k)
+            .key("docs-refresh-btn"),
     );
 
-    let top = page_header("docs-header", "Docs", s, k, cx, trailing);
+    let active_title = s
+        .docs
+        .content
+        .as_ref()
+        .map(|c| c.doc.name.as_str())
+        .or_else(|| {
+            let id = s.docs.active_doc_id.as_deref()?;
+            s.docs
+                .list
+                .as_ref()?
+                .docs
+                .iter()
+                .find(|d| d.doc_id == id)
+                .map(|d| d.name.as_str())
+        })
+        .unwrap_or("Docs");
 
-    let mut split = row().grow(1.0).min_h(0.0).w_full();
-    if s.docs.rail_open {
-        split = split.child(docs_rail(s, k));
-    }
-    split = split.child(docs_reader(s, k, s.docs.rail_open));
+    let top = if phone && has_active_doc {
+        page_header_with_back(
+            "docs-header",
+            active_title,
+            s,
+            k,
+            cx,
+            Some(|s: &mut AppState| s.docs.active_doc_id = None),
+            trailing,
+        )
+    } else {
+        page_header("docs-header", "Docs", s, k, cx, trailing)
+    };
+
+    let body = if phone {
+        if has_active_doc {
+            docs_reader(s, k, false, true, safe[2])
+        } else {
+            docs_rail(s, k, true, safe[2])
+        }
+    } else {
+        let mut split = row().grow(1.0).min_h(0.0).w_full();
+        if s.docs.rail_open {
+            split = split.child(docs_rail(s, k, false, safe[2]));
+        }
+        split.child(docs_reader(s, k, s.docs.rail_open, false, safe[2]))
+    };
 
     col()
         .key("docs-view")
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
+        .w_full()
         .h_full()
         .fill(k.c.bg_base)
         .child(top)
-        .child(split)
+        .child(body)
 }
 
-fn docs_rail(s: &AppState, k: &Kit) -> El {
+fn docs_rail(s: &AppState, k: &Kit, phone: bool, safe_bottom: f32) -> El {
     let search = el().w_full().px(12.0).pt(4.0).pb(8.0).child(
         TextInput::new(&s.docs.search_input)
             .width(None)
@@ -123,7 +170,7 @@ fn docs_rail(s: &AppState, k: &Kit) -> El {
             .key("docs-search-input"),
     );
 
-    let mut list = col().w_full().gap(4.0).px(8.0).pb(16.0);
+    let mut list = col().w_full().gap(4.0).px(8.0).pb(16.0 + safe_bottom);
     let q = s.docs.search_input.text.trim();
 
     if s.docs.searching {
@@ -327,17 +374,33 @@ fn docs_rail(s: &AppState, k: &Kit) -> El {
         .w_full();
 
     // Flat transparent rail matching portal/web (border sits on the reader pane's left side).
-    col()
+    let rail = col()
         .key("docs-rail")
-        .w(288.0)
-        .h_full()
         .min_h(0.0)
         .child(search)
-        .child(scroller)
+        .child(scroller);
+    if phone {
+        rail.grow(1.0).w_full()
+    } else {
+        rail.w(288.0).h_full()
+    }
 }
 
-fn docs_reader(s: &AppState, k: &Kit, rail_open: bool) -> El {
-    let mut inner = col().w_full().max_w(820.0).gap(14.0).px(28.0).py(16.0);
+fn docs_reader(
+    s: &AppState,
+    k: &Kit,
+    rail_open: bool,
+    phone: bool,
+    safe_bottom: f32,
+) -> El {
+    let pad_x = if phone { 16.0 } else { 28.0 };
+    let mut inner = col()
+        .w_full()
+        .max_w(820.0)
+        .gap(14.0)
+        .px(pad_x)
+        .pt(16.0)
+        .pb(16.0 + safe_bottom);
 
     if s.docs.loading_doc {
         inner = inner.child(

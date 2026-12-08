@@ -22,6 +22,12 @@ pub static PANEL_LEFT: Icon = Icon {
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></g>"#,
 };
 
+pub static MENU: Icon = Icon {
+    name: "lucide-menu",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16"/><path d="M4 6h16"/><path d="M4 18h16"/></g>"#,
+};
+
 pub static PAPERCLIP: Icon = Icon {
     name: "lucide-paperclip",
     view: 24.0,

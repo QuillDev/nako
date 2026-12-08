@@ -7,7 +7,7 @@ use crate::config::ThemePref;
 use crate::icons;
 use crate::state::{AppState, SettingsPage};
 use crate::theme::accent_soft;
-use crate::ui::page_header;
+use crate::ui::{is_phone, page_header, page_header_with_back};
 use rune::{Color, Cx, El, Icon, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
@@ -52,32 +52,68 @@ pub fn view(
     cx: &mut Cx<AppState>,
     layer: &mut Vec<El>,
 ) -> El {
-    let trailing = vec![
-        IconButton::new(&icons::REFRESH)
-            .variant(IconButtonVariant::Ghost)
-            .label("Refresh settings page")
-            .on_press(move |s: &mut AppState| s.load_settings_page(page))
-            .build(k),
-    ];
+    let phone = is_phone(cx);
+    let safe = cx.safe_area();
+    let show_detail = !phone || s.settings_mobile_detail;
 
-    let top = page_header("settings-header", "Settings", s, k, cx, trailing);
+    let mut trailing = Vec::new();
+    if show_detail {
+        trailing.push(
+            IconButton::new(&icons::REFRESH)
+                .variant(IconButtonVariant::Ghost)
+                .label("Refresh settings page")
+                .on_press(move |s: &mut AppState| s.load_settings_page(page))
+                .build(k)
+                .key("settings-refresh-btn"),
+        );
+    }
 
+    let top = if phone && s.settings_mobile_detail {
+        page_header_with_back(
+            "settings-header",
+            page.label(),
+            s,
+            k,
+            cx,
+            Some(|s: &mut AppState| s.settings_mobile_detail = false),
+            trailing,
+        )
+    } else {
+        page_header("settings-header", "Settings", s, k, cx, trailing)
+    };
+
+    if phone && !s.settings_mobile_detail {
+        return col()
+            .key("settings-view")
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .w_full()
+            .h_full()
+            .fill(k.c.bg_base)
+            .child(top)
+            .child(nav_rail(s, page, k, true, safe[2]));
+    }
+
+    let pad_x = if phone { 16.0 } else { 24.0 };
     let mut content_col = col()
         .w_full()
         .gap(10.0)
-        .px(24.0)
+        .px(pad_x)
         .pt(8.0)
-        .pb(28.0);
+        .pb(28.0 + safe[2]);
     if page != SettingsPage::Logs {
         content_col = content_col.max_w(576.0);
     }
 
-    content_col = content_col.child(
-        text(page.label())
-            .font(k.ty.body_medium)
-            .color(k.c.text_base)
-            .pb(6.0),
-    );
+    if !phone {
+        content_col = content_col.child(
+            text(page.label())
+                .font(k.ty.body_medium)
+                .color(k.c.text_base)
+                .pb(6.0),
+        );
+    }
 
     if let Some(ref err) = s.banner_error {
         content_col = content_col.child(
@@ -162,38 +198,51 @@ pub fn view(
         .scroll(ScrollSpec::default())
         .child(content_col);
 
-    let scroller = scroll_bar(k, "settings-body-area", "settings-body-scroll", viewport)
+    let mut scroller = scroll_bar(k, "settings-body-area", "settings-body-scroll", viewport)
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .h_full()
-        .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base);
+        .h_full();
+    if !phone {
+        scroller = scroller.border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base);
+    }
 
-    let split = row()
-        .grow(1.0)
-        .min_h(0.0)
-        .w_full()
-        .child(nav_rail(s, page, k))
-        .child(scroller);
+    let body = if phone {
+        scroller
+    } else {
+        row()
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .child(nav_rail(s, page, k, false, safe[2]))
+            .child(scroller)
+    };
 
     col()
         .key("settings-view")
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
+        .w_full()
         .h_full()
         .fill(k.c.bg_base)
         .child(top)
-        .child(split)
+        .child(body)
 }
 
-fn nav_rail(s: &AppState, active_page: SettingsPage, k: &Kit) -> El {
+fn nav_rail(
+    s: &AppState,
+    active_page: SettingsPage,
+    k: &Kit,
+    phone: bool,
+    safe_bottom: f32,
+) -> El {
     let show_envs = s
         .me
         .as_ref()
         .and_then(|m| m.environments)
         .unwrap_or(true);
-    let mut rail = col().w_full().gap(2.0).px(8.0).pt(4.0).pb(24.0);
+    let mut rail = col().w_full().gap(2.0).px(8.0).pt(4.0).pb(24.0 + safe_bottom);
 
     for &(group_label, items) in NAV_GROUPS {
         rail = rail.child(
@@ -208,45 +257,47 @@ fn nav_rail(s: &AppState, active_page: SettingsPage, k: &Kit) -> El {
             if page == SettingsPage::Environments && !show_envs {
                 continue;
             }
-            let active = page == active_page;
-            rail = rail.child(
-                row()
-                    .key(format!("snav-{page:?}"))
-                    .role("button")
-                    .label(page.label())
-                    .focusable(true)
-                    .w_full()
-                    .center_y()
-                    .gap(10.0)
-                    .px(8.0)
-                    .py(7.0)
-                    .radius(6.0)
-                    .fill(if active {
-                        k.c.layer_03
+            let active = !phone && page == active_page;
+            let mut item_row = row()
+                .key(format!("snav-{page:?}"))
+                .role("button")
+                .label(page.label())
+                .focusable(true)
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .px(8.0)
+                .py(if phone { 10.0 } else { 7.0 })
+                .radius(6.0)
+                .fill(if active {
+                    k.c.layer_03
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(k.c.hover)
+                .on_press_tx(move |s: &mut AppState, tx| s.open_settings(page, tx))
+                .child(
+                    icon(glyph, 15.0).color(if active {
+                        k.c.text_base
                     } else {
-                        Color::TRANSPARENT
-                    })
-                    .hover_fill(k.c.hover)
-                    .on_press_tx(move |s: &mut AppState, tx| s.open_settings(page, tx))
-                    .child(
-                        icon(glyph, 15.0).color(if active {
+                        k.c.icon_muted
+                    }),
+                )
+                .child(
+                    text(page.label())
+                        .font(k.ty.ui)
+                        .color(if active {
                             k.c.text_base
                         } else {
-                            k.c.icon_muted
-                        }),
-                    )
-                    .child(
-                        text(page.label())
-                            .font(k.ty.ui)
-                            .color(if active {
-                                k.c.text_base
-                            } else {
-                                k.c.text_muted
-                            })
-                            .grow(1.0)
-                            .truncate(),
-                    ),
-            );
+                            k.c.text_muted
+                        })
+                        .grow(1.0)
+                        .truncate(),
+                );
+            if phone {
+                item_row = item_row.child(icon(&icons::CHEVRON_RIGHT, 14.0).color(k.c.icon_faint));
+            }
+            rail = rail.child(item_row);
         }
     }
 
@@ -259,12 +310,15 @@ fn nav_rail(s: &AppState, active_page: SettingsPage, k: &Kit) -> El {
         .child(rail);
 
     // Transparent flat nav rail matching portal/web SettingsMenu (divider is on content section).
-    col()
+    let nav = col()
         .key("settings-nav")
-        .w(208.0)
-        .h_full()
         .min_h(0.0)
-        .child(viewport)
+        .child(viewport);
+    if phone {
+        nav.grow(1.0).w_full()
+    } else {
+        nav.w(208.0).h_full()
+    }
 }
 
 /// Quiet flat section label matching `portal/web/src/components/portal/settings.tsx`.

@@ -4,7 +4,8 @@ use crate::model::{PortalRequest, source_display_name};
 use crate::state::{ActivePopover, ActiveRoute, AppState, SettingsPage, short_model_name};
 use crate::theme::accent_soft;
 use rune::{
-    Color, El, FileDialogOptions, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, icon, row, text,
+    Color, Cx, El, FileDialogOptions, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, icon, row,
+    text,
 };
 use rune_kit::{
     IconButton, IconButtonVariant, Kit, Placement, Popover, PopupItem, PopupList, TextArea,
@@ -200,11 +201,18 @@ fn handle_composer_keys(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     }
 }
 
-pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
+pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El {
+    let (vw, _) = cx.window_size();
+    let phone = super::is_phone(cx);
+    let safe = cx.safe_area();
+    let pad_x = if phone { 10.0 } else { 16.0 };
+    let pad_b = 12.0 + safe[2].max(cx.keyboard_inset());
+
     // 1. Read-only chats (Slack, Discord, Cron, etc.) show a read-only banner instead of a composer.
     if let Some(ref cur) = s.current
         && cur.is_read_only()
     {
+        super::clear_composer_rect();
         let raw_src = cur.source.as_deref().unwrap_or("external");
         let src = source_display_name(raw_src);
         let mut inner = row()
@@ -229,8 +237,10 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .key("composer-readonly")
             .w_full()
             .items_center()
-            .px(16.0)
-            .py(12.0)
+            .pl(pad_x + safe[3])
+            .pr(pad_x + safe[1])
+            .pt(12.0)
+            .pb(pad_b)
             .child(inner);
     }
 
@@ -238,7 +248,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     if let Some(ref cur) = s.current
         && let Some(req) = cur.requests.iter().find(|r| r.method == "secret")
     {
-        return secret_dock_view(s, req, k);
+        return secret_dock_view(s, req, k, pad_x, safe, pad_b);
     }
 
     let running = s.current.as_ref().is_some_and(|cur| cur.running);
@@ -271,11 +281,12 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             })
             .collect();
 
+        let popup_w = (vw - 24.0).clamp(220.0, 420.0);
         PopupList::<AppState>::new("composer-popup", "composer-pill")
             .open(true)
             .placement(Placement::TopStart)
             .gutter(6.0)
-            .width(420.0)
+            .width(popup_w)
             .max_height(240.0)
             .items(rows)
             .active(Some(active_idx))
@@ -376,9 +387,11 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         })
         .build(k);
 
-    let model_btn = model_trigger(s, k, layer, running);
+    let model_btn = model_trigger(s, k, vw, layer, running);
 
     let mut left_controls = row()
+        .min_w(0.0)
+        .shrink()
         .center_y()
         .gap(4.0)
         .child(attach_btn)
@@ -473,6 +486,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(el().grow(1.0))
         .child(right_btns);
 
+    let set_composer_rect = super::composer_rect_writer();
     let pill = col()
         .key("composer-pill")
         .w_full()
@@ -481,6 +495,10 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .radius(22.0)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_strong)
+        .on_layout_any(move |rect, tx| {
+            set_composer_rect(rect);
+            tx.live_only();
+        })
         .child(attach_slot)
         .child(
             el().key("composer-editor-wrap")
@@ -496,12 +514,21 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .w_full()
         .items_center()
         .gap(6.0)
-        .px(16.0)
-        .py(12.0)
+        .pl(pad_x + safe[3])
+        .pr(pad_x + safe[1])
+        .pt(12.0)
+        .pb(pad_b)
         .child(pill)
 }
 
-fn secret_dock_view(s: &AppState, req: &PortalRequest, k: &Kit) -> El {
+fn secret_dock_view(
+    s: &AppState,
+    req: &PortalRequest,
+    k: &Kit,
+    pad_x: f32,
+    safe: [f32; 4],
+    pad_b: f32,
+) -> El {
     let name = req.params.name.as_deref().unwrap_or("SECRET");
     let note = req.params.note.as_deref().unwrap_or("");
     let replace = req.params.replace.unwrap_or(false);
@@ -605,12 +632,15 @@ fn secret_dock_view(s: &AppState, req: &PortalRequest, k: &Kit) -> El {
         .child(eye)
         .child(save_btn);
 
+    let set_composer_rect = super::composer_rect_writer();
     col()
         .key("secret-dock")
         .w_full()
         .items_center()
-        .px(16.0)
-        .py(12.0)
+        .pl(pad_x + safe[3])
+        .pr(pad_x + safe[1])
+        .pt(12.0)
+        .pb(pad_b)
         .child(
             col()
                 .w_full()
@@ -620,12 +650,16 @@ fn secret_dock_view(s: &AppState, req: &PortalRequest, k: &Kit) -> El {
                 .radius(22.0)
                 .fill(k.c.layer_01)
                 .border(1.0, k.c.bg_accent.alpha(0.5))
+                .on_layout_any(move |rect, tx| {
+                    set_composer_rect(rect);
+                    tx.live_only();
+                })
                 .child(top)
                 .child(bottom),
         )
 }
 
-fn model_trigger(s: &AppState, k: &Kit, layer: &mut Vec<El>, disabled: bool) -> El {
+fn model_trigger(s: &AppState, k: &Kit, vw: f32, layer: &mut Vec<El>, disabled: bool) -> El {
     let open = matches!(s.popover, ActivePopover::ModelPicker);
     let label = s.active_model_label();
     let active_provider = s
@@ -668,6 +702,8 @@ fn model_trigger(s: &AppState, k: &Kit, layer: &mut Vec<El>, disabled: bool) -> 
     }
 
     trigger = trigger
+        .min_w(0.0)
+        .shrink()
         .child(
             text(label)
                 .font(k.ty.small_medium)
@@ -675,17 +711,21 @@ fn model_trigger(s: &AppState, k: &Kit, layer: &mut Vec<El>, disabled: bool) -> 
                     k.c.text_faint
                 } else {
                     k.c.text_muted
-                }),
+                })
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
         )
         .child(icon(&icons::CHEVRON_DOWN, 12.0).color(k.c.icon_faint));
 
     let pop = build_model_popover_body(s, k);
+    let pop_w = (vw - 24.0).clamp(220.0, 320.0);
 
     Popover::new("model-picker")
         .trigger(trigger)
         .open(open)
         .placement(Placement::TopStart)
-        .width(320.0)
+        .width(pop_w)
         .padding(10.0)
         .on_close(|s: &mut AppState| s.close_popovers())
         .child(pop)

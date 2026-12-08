@@ -16,22 +16,31 @@ use serde_json::json;
 
 pub const SIDEBAR_WIDTH: f32 = 256.0;
 
-pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
+pub fn view(
+    s: &AppState,
+    k: &Kit,
+    cx: &mut Cx<AppState>,
+    layer: &mut Vec<El>,
+    phone: bool,
+    width: f32,
+) -> El {
     let insets = cx.chrome_insets();
-    let top_pad = if insets.leading > 0.0 {
+    let safe = cx.safe_area();
+    let top_pad = if phone {
+        10.0 + safe[0]
+    } else if insets.leading > 0.0 {
         insets.height.max(36.0) + 4.0
     } else {
-        10.0
+        10.0 + safe[0]
     };
 
-    // Portal web sidebar top bar: Avatar + "Nako" + New Chat (+) + Hide chats (<).
-    let top_bar = row()
+    // Portal web sidebar top bar: Avatar + "Nako" + New Chat (+) + Hide chats (< on desktop).
+    let mut top_bar = row()
         .key("sidebar-top-bar")
         .w_full()
         .center_y()
         .gap(6.0)
         .pl(4.0)
-        .window_drag()
         .child(avatar_el(s, 22.0))
         .child(
             text("Nako")
@@ -45,14 +54,16 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
                 .label("New chat")
                 .on_press_tx(|s: &mut AppState, tx| s.open_new_chat(tx))
                 .build(k),
-        )
-        .child(
+        );
+    if !phone {
+        top_bar = top_bar.window_drag().child(
             IconButton::new(&icons::CHEVRON_LEFT)
                 .variant(IconButtonVariant::Ghost)
                 .label("Hide chats")
                 .on_press(|s: &mut AppState| s.toggle_sidebar())
                 .build(k),
         );
+    }
 
     // Full-width quiet Find button row matching portal/web.
     let shortcut_hint = if cfg!(target_os = "macos") {
@@ -60,7 +71,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
     } else {
         "Ctrl+K"
     };
-    let find_row = row()
+    let mut find_row = row()
         .key("sidebar-find-btn")
         .role("button")
         .label("Find chats")
@@ -79,12 +90,14 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
                 .font(k.ty.ui)
                 .color(k.c.text_muted)
                 .grow(1.0),
-        )
-        .child(
+        );
+    if !phone {
+        find_row = find_row.child(
             text(shortcut_hint)
                 .font(k.ty.small)
                 .color(k.c.text_faint),
         );
+    }
 
     let open_id = match &s.route {
         ActiveRoute::Chat(id) => Some(id.as_str()),
@@ -150,13 +163,14 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
     }
 
     // Footer: connection dot + version on left, Settings gear on right (no theme toggle).
-    sb = sb.footer(footer(s, k, layer));
+    sb = sb.footer(footer(s, k, layer, phone, safe[2]));
 
     col()
         .key("sidebar-frame")
-        .w(SIDEBAR_WIDTH)
+        .w(width)
         .h_full()
         .min_h(0.0)
+        .pl(safe[3])
         .fill(k.c.bg_base)
         .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_base)
         .child(sb.build(k))
@@ -481,7 +495,7 @@ fn dot(color: Color) -> El {
     el().size(7.0, 7.0).radius(3.5).fill(color)
 }
 
-fn footer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
+fn footer(s: &AppState, k: &Kit, layer: &mut Vec<El>, phone: bool, safe_bottom: f32) -> El {
     let conn_color = if !s.connected && !s.demo_mode {
         k.c.danger.icon
     } else if !s.linked && !s.demo_mode {
@@ -498,6 +512,7 @@ fn footer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .center_y()
         .gap(6.0)
         .pt(6.0)
+        .pb(safe_bottom)
         .px(4.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
         .child(el().pl(4.0).child(dot(conn_color)));
@@ -521,7 +536,13 @@ fn footer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .variant(IconButtonVariant::Ghost)
             .pressed(settings_active)
             .label("Settings")
-            .on_press_tx(|s: &mut AppState, tx| s.open_settings(SettingsPage::General, tx))
+            .on_press_tx(move |s: &mut AppState, tx| {
+                if phone {
+                    s.open_settings_menu(tx);
+                } else {
+                    s.open_settings(SettingsPage::General, tx);
+                }
+            })
             .build(k),
     )
 }

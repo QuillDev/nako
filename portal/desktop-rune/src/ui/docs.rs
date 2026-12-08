@@ -2,94 +2,149 @@ use crate::backend::BackendCmd;
 use crate::icons;
 use crate::model::{DocContentResponse, DocSummary};
 use crate::state::AppState;
-use crate::theme::NakoColors;
-use crate::ui::{needs_custom_window_controls, window_controls};
-use rune::{Color, Cx, El, ScrollSpec, col, el, icon, row, text};
+use crate::ui::{is_phone, page_header, page_header_with_back, skeleton};
+use rune::{Color, Cx, El, Icon, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
-    Markdown, Spinner, TextInput, scroll_bar,
+    Badge, BadgeVariant, Button, ButtonVariant, Collapsible, ControlSize, IconButton,
+    IconButtonVariant, Kit, Markdown, SegmentedControl, TextInput, scroll_bar,
 };
 use std::collections::BTreeMap;
 
-pub fn view(s: &AppState, k: &Kit, c: &NakoColors, cx: &mut Cx<AppState>) -> El {
-    let insets = cx.chrome_insets();
-    let mut top = row()
-        .key("docs-header")
-        .w_full()
-        .h(insets.height.max(46.0))
-        .px(12.0)
-        .center_y()
-        .gap(8.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], c.border)
-        .window_drag();
-
-    if !s.sidebar_open && insets.leading > 0.0 {
-        top = top.child(el().w(insets.leading));
+fn doc_type_icon(doc_type: &str) -> &'static Icon {
+    match doc_type {
+        "sheet" | "csv" => &icons::TABLE_2,
+        "slides" => &icons::PRESENTATION,
+        _ => &icons::FILE_TEXT,
     }
-    if !s.sidebar_open {
-        top = top.child(
-            IconButton::new(&icons::SIDEBAR_LEFT)
-                .variant(IconButtonVariant::Ghost)
-                .label("Show chats")
-                .on_press(|s: &mut AppState| s.toggle_sidebar())
-                .build(k),
-        );
+}
+
+pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
+    let phone = is_phone(cx);
+    let safe = cx.safe_area();
+    let has_active_doc = s.docs.active_doc_id.is_some();
+    let mut trailing = Vec::new();
+
+    if !phone
+        && let Some(ref list) = s.docs.list
+        && list.initialized
+    {
+        let failing = !list.healthy;
+        let sync_label = if failing {
+            "sync failing".to_owned()
+        } else if let Some(ref at) = list.synced_at {
+            format!("synced {}", at.get(..10).unwrap_or(at))
+        } else {
+            String::new()
+        };
+        if !sync_label.is_empty() {
+            trailing.push(
+                row()
+                    .key("docs-sync-chip")
+                    .center_y()
+                    .gap(6.0)
+                    .px(6.0)
+                    .child(
+                        el().size(6.0, 6.0).radius(3.0).fill(if failing {
+                            k.c.danger.icon
+                        } else {
+                            k.c.success.icon
+                        }),
+                    )
+                    .child(text(sync_label).font(k.ty.small).color(k.c.text_muted)),
+            );
+        }
     }
 
-    top = top
-        .child(
-            IconButton::new(&icons::ARROW_LEFT)
+    if !phone {
+        trailing.push(
+            IconButton::new(&icons::PANEL_LEFT)
                 .variant(IconButtonVariant::Ghost)
-                .label("Back to chat")
-                .on_press_tx(|s: &mut AppState, tx| s.back_from_page(tx))
-                .build(k),
-        )
-        .child(icon(&icons::DOCS, 16.0).color(c.primary))
-        .child(
-            text("Docs")
-                .font(k.ty.body_medium)
-                .color(c.fg)
-                .grow(1.0)
-                .truncate(),
-        )
-        .child(
-            IconButton::new(&icons::REFRESH)
-                .variant(IconButtonVariant::Ghost)
-                .label("Refresh docs")
-                .on_press(|s: &mut AppState| {
-                    s.docs.loading_list = true;
-                    s.send_cmd(BackendCmd::LoadDocsList);
+                .pressed(s.docs.rail_open)
+                .label(if s.docs.rail_open {
+                    "Hide docs list"
+                } else {
+                    "Show docs list"
                 })
-                .build(k),
+                .on_press(|s: &mut AppState| s.docs.rail_open = !s.docs.rail_open)
+                .build(k)
+                .key("docs-rail-toggle"),
         );
-
-    if let Some(controls) = window_controls(c, needs_custom_window_controls()) {
-        top = top.child(controls);
     }
 
-    let split = row()
-        .grow(1.0)
-        .min_h(0.0)
-        .w_full()
-        .child(docs_rail(s, k, c))
-        .child(docs_reader(s, k, c));
+    trailing.push(
+        IconButton::new(&icons::REFRESH)
+            .variant(IconButtonVariant::Ghost)
+            .label("Refresh docs")
+            .on_press(|s: &mut AppState| {
+                s.docs.loading_list = true;
+                s.send_cmd(BackendCmd::LoadDocsList);
+            })
+            .build(k)
+            .key("docs-refresh-btn"),
+    );
+
+    let active_title = s
+        .docs
+        .content
+        .as_ref()
+        .map(|c| c.doc.name.as_str())
+        .or_else(|| {
+            let id = s.docs.active_doc_id.as_deref()?;
+            s.docs
+                .list
+                .as_ref()?
+                .docs
+                .iter()
+                .find(|d| d.doc_id == id)
+                .map(|d| d.name.as_str())
+        })
+        .unwrap_or("Docs");
+
+    let top = if phone && has_active_doc {
+        page_header_with_back(
+            "docs-header",
+            active_title,
+            s,
+            k,
+            cx,
+            Some(|s: &mut AppState| s.docs.active_doc_id = None),
+            trailing,
+        )
+    } else {
+        page_header("docs-header", "Docs", s, k, cx, trailing)
+    };
+
+    let body = if phone {
+        if has_active_doc {
+            docs_reader(s, k, false, true, safe[2])
+        } else {
+            docs_rail(s, k, true, safe[2])
+        }
+    } else {
+        let mut split = row().grow(1.0).min_h(0.0).w_full();
+        if s.docs.rail_open {
+            split = split.child(docs_rail(s, k, false, safe[2]));
+        }
+        split.child(docs_reader(s, k, s.docs.rail_open, false, safe[2]))
+    };
 
     col()
         .key("docs-view")
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
+        .w_full()
         .h_full()
-        .fill(c.bg)
+        .fill(k.c.bg_base)
         .child(top)
-        .child(split)
+        .child(body)
 }
 
-fn docs_rail(s: &AppState, k: &Kit, c: &NakoColors) -> El {
-    let search = el().w_full().px(10.0).py(8.0).child(
+fn docs_rail(s: &AppState, k: &Kit, phone: bool, safe_bottom: f32) -> El {
+    let search = el().w_full().px(12.0).pt(4.0).pb(8.0).child(
         TextInput::new(&s.docs.search_input)
             .width(None)
-            .placeholder("Search docs...")
+            .placeholder("Search docs")
             .label("Search docs")
             .on_edit(|s: &mut AppState| &mut s.docs.search_input)
             .on_change(|s: &mut AppState, _| {
@@ -115,25 +170,18 @@ fn docs_rail(s: &AppState, k: &Kit, c: &NakoColors) -> El {
             .key("docs-search-input"),
     );
 
-    let mut list = col().w_full().gap(4.0).px(8.0).pb(12.0);
+    let mut list = col().w_full().gap(4.0).px(8.0).pb(16.0 + safe_bottom);
     let q = s.docs.search_input.text.trim();
 
     if s.docs.searching {
-        list = list.child(
-            row()
-                .center_y()
-                .gap(8.0)
-                .padding(8.0)
-                .child(Spinner::new().build(k))
-                .child(text("Searching...").font(k.ty.small).color(c.muted_fg)),
-        );
+        list = list.child(skeleton::list_rows(4, true, k));
     } else if q.len() >= 2 && !s.demo_mode {
         if s.docs.search_hits.is_empty() {
             list = list.child(
                 el().padding(8.0).child(
-                    text("No matching docs")
+                    text("No matching docs.")
                         .font(k.ty.small)
-                        .color(c.muted_fg),
+                        .color(k.c.text_muted),
                 ),
             );
         } else {
@@ -150,52 +198,51 @@ fn docs_rail(s: &AppState, k: &Kit, c: &NakoColors) -> El {
                         .w_full()
                         .gap(2.0)
                         .px(8.0)
-                        .py(7.0)
-                        .radius(7.0)
+                        .py(6.0)
+                        .radius(6.0)
                         .fill(if active {
-                            c.accent_surface
+                            k.c.layer_03
                         } else {
                             Color::TRANSPARENT
                         })
-                        .hover_fill(c.hover)
-                        .on_press(move |s: &mut AppState| {
+                        .hover_fill(k.c.hover)
+                        .on_press_tx(move |s: &mut AppState, tx| {
                             s.docs.active_doc_id = Some(doc_id.clone());
                             s.docs.loading_doc = true;
+                            tx.settle();
                             s.send_cmd(BackendCmd::LoadDocItem {
                                 id: doc_id.clone(),
                                 tab: tab.clone(),
                             });
                         })
-                        .child(text(&hit.name).font(k.ty.ui_medium).color(c.fg).truncate())
+                        .child(
+                            text(&hit.name)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base)
+                                .truncate(),
+                        )
                         .child(
                             text(&hit.snippet)
                                 .font(k.ty.small)
-                                .color(c.muted_fg)
+                                .color(k.c.text_muted)
                                 .truncate(),
                         ),
                 );
             }
         }
     } else if s.docs.loading_list && s.docs.list.is_none() {
-        list = list.child(
-            row()
-                .center_y()
-                .gap(8.0)
-                .padding(8.0)
-                .child(Spinner::new().build(k))
-                .child(text("Loading docs...").font(k.ty.small).color(c.muted_fg)),
-        );
+        list = list.child(skeleton::list_rows(6, false, k));
     } else if let Some(ref resp) = s.docs.list {
         if !resp.sync_error.is_empty() {
             list = list.child(
                 el().px(8.0)
                     .py(6.0)
                     .radius(6.0)
-                    .fill(c.destructive.alpha(0.14))
+                    .fill(k.c.danger.bg)
                     .child(
                         text(&resp.sync_error)
                             .font(k.ty.small)
-                            .color(c.destructive)
+                            .color(k.c.danger.fg)
                             .wrap(),
                     ),
             );
@@ -222,95 +269,81 @@ fn docs_rail(s: &AppState, k: &Kit, c: &NakoColors) -> El {
                 el().padding(8.0).child(
                     text("No synced docs found.")
                         .font(k.ty.small)
-                        .color(c.muted_fg),
+                        .color(k.c.text_muted),
                 ),
             );
         } else {
             for (folder, docs) in by_folder {
-                let folded = s.docs.folded_folders.contains(folder);
+                let open = !s.docs.folded_folders.contains(folder);
                 let fkey = folder.to_owned();
+                let folder_name = folder.to_owned();
+                let muted = k.c.text_muted;
+
+                let mut items = col().w_full().gap(2.0);
+                for doc in docs {
+                    let active = s.docs.active_doc_id.as_deref() == Some(doc.doc_id.as_str());
+                    let id = doc.doc_id.clone();
+                    items = items.child(
+                        row()
+                            .key(format!("doc-{}", doc.doc_id))
+                            .role("button")
+                            .label(&doc.name)
+                            .focusable(true)
+                            .w_full()
+                            .center_y()
+                            .gap(8.0)
+                            .px(8.0)
+                            .py(6.0)
+                            .radius(6.0)
+                            .fill(if active {
+                                k.c.layer_03
+                            } else {
+                                Color::TRANSPARENT
+                            })
+                            .hover_fill(k.c.hover)
+                            .on_press_tx(move |s: &mut AppState, tx| {
+                                s.docs.active_doc_id = Some(id.clone());
+                                tx.settle();
+                                if !s.demo_mode {
+                                    s.docs.loading_doc = true;
+                                    s.send_cmd(BackendCmd::LoadDocItem {
+                                        id: id.clone(),
+                                        tab: None,
+                                    });
+                                }
+                            })
+                            .child(icon(doc_type_icon(&doc.doc_type), 14.0).color(k.c.icon_muted))
+                            .child(
+                                text(&doc.name)
+                                    .font(k.ty.ui)
+                                    .color(if active {
+                                        k.c.text_base
+                                    } else {
+                                        k.c.text_base.alpha(0.88)
+                                    })
+                                    .grow(1.0)
+                                    .truncate(),
+                            ),
+                    );
+                }
+
                 list = list.child(
-                    row()
-                        .key(format!("dfolder-{folder}"))
-                        .role("button")
-                        .label(format!("Folder {folder}"))
-                        .focusable(true)
-                        .w_full()
-                        .center_y()
-                        .gap(6.0)
-                        .px(6.0)
-                        .py(5.0)
-                        .radius(6.0)
-                        .hover_fill(c.hover)
-                        .on_press(move |s: &mut AppState| {
+                    Collapsible::new(folder, open)
+                        .ghost()
+                        .control_size(ControlSize::Small)
+                        .arrow_always()
+                        .title_with(move |font, _| {
+                            text(folder_name).font(font).color(muted).truncate()
+                        })
+                        .on_toggle(move |s: &mut AppState| {
                             if !s.docs.folded_folders.remove(&fkey) {
                                 s.docs.folded_folders.insert(fkey.clone());
                             }
                         })
-                        .child(
-                            icon(
-                                if folded {
-                                    &icons::CHEVRON_RIGHT
-                                } else {
-                                    &icons::CHEVRON_DOWN
-                                },
-                                11.0,
-                            )
-                            .color(c.faint_fg),
-                        )
-                        .child(icon(&icons::FOLDER, 12.0).color(c.muted_fg))
-                        .child(
-                            text(folder)
-                                .font(k.ty.small_medium)
-                                .color(c.muted_fg)
-                                .grow(1.0)
-                                .truncate(),
-                        ),
+                        .child(items)
+                        .build(k)
+                        .key(format!("dfolder-{folder}")),
                 );
-                if !folded {
-                    for doc in docs {
-                        let active = s.docs.active_doc_id.as_deref() == Some(doc.doc_id.as_str());
-                        let id = doc.doc_id.clone();
-                        list = list.child(
-                            row()
-                                .key(format!("doc-{}", doc.doc_id))
-                                .role("button")
-                                .label(&doc.name)
-                                .focusable(true)
-                                .w_full()
-                                .center_y()
-                                .gap(6.0)
-                                .pl(22.0)
-                                .pr(8.0)
-                                .py(6.0)
-                                .radius(6.0)
-                                .fill(if active {
-                                    c.accent_surface
-                                } else {
-                                    Color::TRANSPARENT
-                                })
-                                .hover_fill(c.hover)
-                                .on_press(move |s: &mut AppState| {
-                                    s.docs.active_doc_id = Some(id.clone());
-                                    if !s.demo_mode {
-                                        s.docs.loading_doc = true;
-                                        s.send_cmd(BackendCmd::LoadDocItem {
-                                            id: id.clone(),
-                                            tab: None,
-                                        });
-                                    }
-                                })
-                                .child(icon(&icons::FILE_TEXT, 12.0).color(c.faint_fg))
-                                .child(
-                                    text(&doc.name)
-                                        .font(k.ty.ui)
-                                        .color(if active { c.fg } else { c.fg.alpha(0.86) })
-                                        .grow(1.0)
-                                        .truncate(),
-                                ),
-                        );
-                    }
-                }
             }
         }
     }
@@ -328,30 +361,39 @@ fn docs_rail(s: &AppState, k: &Kit, c: &NakoColors) -> El {
         .min_h(0.0)
         .w_full();
 
-    col()
+    // Flat transparent rail matching portal/web (border sits on the reader pane's left side).
+    let rail = col()
         .key("docs-rail")
-        .w(280.0)
-        .h_full()
         .min_h(0.0)
-        .fill(c.card)
-        .border_sides([0.0, 1.0, 0.0, 0.0], c.border)
         .child(search)
-        .child(scroller)
+        .child(scroller);
+    if phone {
+        rail.grow(1.0).w_full()
+    } else {
+        rail.w(288.0).h_full()
+    }
 }
 
-fn docs_reader(s: &AppState, k: &Kit, c: &NakoColors) -> El {
-    let mut inner = col().w_full().max_w(820.0).gap(14.0).px(24.0).py(20.0);
+fn docs_reader(
+    s: &AppState,
+    k: &Kit,
+    rail_open: bool,
+    phone: bool,
+    safe_bottom: f32,
+) -> El {
+    let pad_x = if phone { 16.0 } else { 28.0 };
+    let mut inner = col()
+        .w_full()
+        .max_w(820.0)
+        .gap(14.0)
+        .px(pad_x)
+        .pt(16.0)
+        .pb(16.0 + safe_bottom);
 
     if s.docs.loading_doc {
-        inner = inner.child(
-            row()
-                .center_y()
-                .gap(8.0)
-                .child(Spinner::new().build(k))
-                .child(text("Loading document...").font(k.ty.text_small).color(c.muted_fg)),
-        );
+        inner = inner.child(skeleton::doc_reader(k));
     } else if let Some(ref content) = s.docs.content {
-        inner = render_doc_content(inner, content, k, c);
+        inner = render_doc_content(inner, content, k);
     } else {
         inner = inner.child(
             col()
@@ -359,11 +401,11 @@ fn docs_reader(s: &AppState, k: &Kit, c: &NakoColors) -> El {
                 .py(48.0)
                 .center()
                 .gap(8.0)
-                .child(icon(&icons::DOCS, 28.0).color(c.faint_fg))
+                .child(icon(&icons::LIBRARY, 24.0).color(k.c.icon_faint))
                 .child(
                     text("Select a document from the list to read it.")
                         .font(k.ty.text_small)
-                        .color(c.muted_fg),
+                        .color(k.c.text_muted),
                 ),
         );
     }
@@ -377,14 +419,19 @@ fn docs_reader(s: &AppState, k: &Kit, c: &NakoColors) -> El {
         .scroll(ScrollSpec::default())
         .child(inner);
 
-    scroll_bar(k, "docs-reader-area", "docs-reader-scroll", viewport)
+    let mut pane = scroll_bar(k, "docs-reader-area", "docs-reader-scroll", viewport)
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .h_full()
+        .h_full();
+
+    if rail_open {
+        pane = pane.border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base);
+    }
+    pane
 }
 
-fn render_doc_content(mut col_el: El, content: &DocContentResponse, k: &Kit, c: &NakoColors) -> El {
+fn render_doc_content(mut col_el: El, content: &DocContentResponse, k: &Kit) -> El {
     let mut meta = row().w_full().flex_wrap().center_y().gap(8.0);
     if !content.doc.folder_path.is_empty() {
         meta = meta.child(
@@ -404,7 +451,7 @@ fn render_doc_content(mut col_el: El, content: &DocContentResponse, k: &Kit, c: 
         meta = meta.child(
             text(format!("Updated {}", content.doc.modified_time))
                 .font(k.ty.small)
-                .color(c.faint_fg),
+                .color(k.c.text_faint),
         );
     }
     for remote in &content.doc.remotes {
@@ -421,40 +468,42 @@ fn render_doc_content(mut col_el: El, content: &DocContentResponse, k: &Kit, c: 
     }
 
     col_el = col_el
-        .child(text(&content.doc.name).font(k.ty.body_medium).color(c.fg).wrap())
+        .child(
+            text(&content.doc.name)
+                .font(k.ty.body_medium)
+                .color(k.c.text_base)
+                .wrap(),
+        )
         .child(meta);
 
-    // Sheet tabs if present
     if let Some(ref tabs) = content.tabs
         && !tabs.is_empty()
     {
-        let mut tab_bar = row().w_full().flex_wrap().gap(6.0);
-        for tab in tabs {
-            let active = content.active_tab.as_deref() == Some(tab.title.as_str());
-            let doc_id = content.doc.doc_id.clone();
-            let title = tab.title.clone();
-            tab_bar = tab_bar.child(
-                Button::new(&tab.title)
-                    .variant(if active {
-                        ButtonVariant::Submit
-                    } else {
-                        ButtonVariant::Neutral
-                    })
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut AppState| {
+        let labels: Vec<String> = tabs.iter().map(|t| t.title.clone()).collect();
+        let active_idx = content
+            .active_tab
+            .as_deref()
+            .and_then(|at| tabs.iter().position(|t| t.title == at))
+            .or(Some(0));
+        let doc_id = content.doc.doc_id.clone();
+        let tab_titles = labels.clone();
+        col_el = col_el.child(
+            SegmentedControl::new(&labels, active_idx)
+                .as_tabs()
+                .fit()
+                .on_pick(move |s: &mut AppState, idx, _| {
+                    if let Some(title) = tab_titles.get(idx) {
                         s.docs.loading_doc = true;
                         s.send_cmd(BackendCmd::LoadDocItem {
                             id: doc_id.clone(),
                             tab: Some(title.clone()),
                         });
-                    })
-                    .build(k),
-            );
-        }
-        col_el = col_el.child(tab_bar);
+                    }
+                })
+                .build(k),
+        );
     }
 
-    // Markdown body
     if let Some(ref md) = content.markdown
         && !md.trim().is_empty()
     {
@@ -470,25 +519,35 @@ fn render_doc_content(mut col_el: El, content: &DocContentResponse, k: &Kit, c: 
     } else if let Some(ref rows) = content.rows {
         let mut table = col()
             .w_full()
-            .gap(2.0)
-            .padding(10.0)
-            .radius(8.0)
-            .fill(c.card)
-            .border(1.0, c.border);
+            .gap(4.0)
+            .py(6.0);
         for (idx, r) in rows.iter().take(120).enumerate() {
             table = table.child(
-                text(r.join("  |  "))
-                    .font(if idx == 0 { k.ty.small_medium } else { k.ty.mono })
-                    .color(if idx == 0 { c.fg } else { c.muted_fg })
-                    .wrap()
-                    .selectable(true),
+                el().w_full()
+                    .py(4.0)
+                    .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+                    .child(
+                        text(r.join("  |  "))
+                            .font(if idx == 0 {
+                                k.ty.small_medium
+                            } else {
+                                k.ty.mono
+                            })
+                            .color(if idx == 0 {
+                                k.c.text_base
+                            } else {
+                                k.c.text_muted
+                            })
+                            .wrap()
+                            .selectable(true),
+                    ),
             );
         }
         if content.truncated.unwrap_or(false) {
             table = table.child(
                 text("(table truncated)")
                     .font(k.ty.small)
-                    .color(c.faint_fg),
+                    .color(k.c.text_faint),
             );
         }
         col_el = col_el.child(table);
@@ -496,7 +555,7 @@ fn render_doc_content(mut col_el: El, content: &DocContentResponse, k: &Kit, c: 
         col_el = col_el.child(
             text(plain)
                 .font(k.ty.body)
-                .color(c.fg)
+                .color(k.c.text_base)
                 .wrap()
                 .selectable(true),
         );
@@ -506,16 +565,19 @@ fn render_doc_content(mut col_el: El, content: &DocContentResponse, k: &Kit, c: 
                 col()
                     .w_full()
                     .gap(6.0)
-                    .padding(12.0)
-                    .radius(8.0)
-                    .fill(c.card)
-                    .border(1.0, c.border)
+                    .py(10.0)
+                    .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
                     .child(
                         text(format!("Slide {}: {}", slide.index + 1, slide.title))
                             .font(k.ty.ui_medium)
-                            .color(c.fg),
+                            .color(k.c.text_base),
                     )
-                    .child(text(&slide.notes).font(k.ty.text_small).color(c.muted_fg).wrap()),
+                    .child(
+                        text(&slide.notes)
+                            .font(k.ty.text_small)
+                            .color(k.c.text_muted)
+                            .wrap(),
+                    ),
             );
         }
     }

@@ -340,36 +340,41 @@ export class PortalLink {
     };
   }
 
-  /** Posts a message into a portal thread outside a turn (cron, another platform); returns the chat. */
-  async post(chat: string, text: string): Promise<string> {
+  /**
+   * Posts a message into a portal thread outside a turn (cron, another platform); returns the chat.
+   * `profile` is the sender's: `inbox` and `new` open in it, and a session id reaches its thread whatever Portal shows.
+   */
+  async post(chat: string, text: string, profile = this.runtime.profile): Promise<string> {
     const target = chat || HOME_CHANNEL;
     let session: SessionRow | null;
     if (target === NEW_THREAD) {
       const chatId = randomUUID().replaceAll("-", "").slice(0, 16);
       const title = (text.trim().split("\n")[0] || "new thread").slice(0, 80);
-      session = await this.runtime.ensureChat("portal", chatId, { title });
+      session = await this.runtime.ensureChat("portal", chatId, { title, profile });
     } else if (target === HOME_CHANNEL) {
-      session = await this.runtime.ensureChat("portal", target, { title: CHANNELS[target] });
+      session = await this.runtime.ensureChat("portal", target, { title: CHANNELS[target], profile });
     } else {
       const row = await this.runtime.store.getSession(target);
       if (row) {
-        if (row.source !== "portal" || (row.profile_name ?? "default") !== this.runtime.profile) {
-          throw new ValueError(`Portal thread not found: ${target}`);
-        }
+        if (row.source !== "portal") throw new ValueError(`Portal thread not found: ${target}`);
         const live = await this.runtime.store.liveSession(row);
         if (!live || live.ended_at !== null) throw new ValueError(`Portal thread not found: ${target}`);
         session = live;
       } else {
-        session = await this.runtime.findChat("portal", target);
+        session = await this.runtime.findChat("portal", target, profile);
       }
     }
     if (!session?.chat_id) throw new ValueError(`Portal thread not found: ${target}`);
     await this.runtime.store.appendMessage({ sessionId: session.id, role: "assistant", content: text });
-    this.tell("outgoing", session.chat_id, randomUUID().replaceAll("-", ""), text);
+    // Every profile has an inbox, and the hub reads that chat as the shown profile's.
+    if (session.chat_id !== HOME_CHANNEL || (session.profile_name ?? "default") === this.runtime.profile) {
+      this.tell("outgoing", session.chat_id, randomUUID().replaceAll("-", ""), text);
+    }
     this.tell("sessions_changed");
     return session.chat_id;
   }
 
+  /** A session of the profile Portal shows, for what the owner browses there. */
   async #portalSession(id: string): Promise<SessionRow | null> {
     const row = await this.runtime.store.getSession(id);
     return row && (row.profile_name ?? "default") === this.runtime.profile ? row : null;
@@ -378,6 +383,26 @@ export class PortalLink {
   async #livePortalSession(id: string): Promise<SessionRow | null> {
     const row = await this.#portalSession(id);
     return row ? this.runtime.store.liveSession(row) : null;
+  }
+
+  /** A session addressed by its id, in whichever profile owns it. */
+  async #addressedSession(id: string): Promise<SessionRow | null> {
+    const row = await this.runtime.store.getSession(id);
+    return row ? this.runtime.store.liveSession(row) : null;
+  }
+
+  /** The profile that owns a session, or the shown one when there is no such session. */
+  async #profileOf(session: string): Promise<string> {
+    return (await this.runtime.store.getSession(session))?.profile_name ?? this.runtime.profile;
+  }
+
+  /** The profile a portal chat belongs to: the shown one's first, else the one that has it, else the shown one. */
+  async #chatProfile(chat: string): Promise<string> {
+    if (await this.runtime.findChat("portal", chat, this.runtime.profile)) return this.runtime.profile;
+    for (const profile of this.runtime.profiles()) {
+      if (await this.runtime.findChat("portal", chat, profile)) return profile;
+    }
+    return this.runtime.profile;
   }
 
   async #previews(ids: readonly string[]): Promise<Map<string, string>> {
@@ -429,7 +454,7 @@ export class PortalLink {
   }
 
   async #startTurn(chat: string, text: string, files: InboundFile[], id?: string, sender?: MessageSender): Promise<Record<string, unknown>> {
-    const profile = this.runtime.profile;
+    const profile = await this.#chatProfile(chat);
     const { accepted, done } = await this.runtime.acceptInbound(
       { platform: "portal", chatId: chat, text, id, files, profile, userId: "owner", displayName: "you", sender },
       this.sinkFor(chat),
@@ -487,20 +512,20 @@ export class PortalLink {
         return readThreadPage(store, row, before, since);
       },
       thread_status: async (session: string, last: number, tools: number) => {
-        const row = await this.#livePortalSession(String(session));
+        const row = await this.#addressedSession(String(session));
         return row && row.source !== "tool" ? readThreadStatus(store, row, Math.min(50, Math.max(1, last)), Math.min(50, Math.max(0, tools))) : null;
       },
       last_reply: async (session: string) => {
-        const row = await this.#livePortalSession(String(session));
+        const row = await this.#addressedSession(String(session));
         return row && row.source !== "tool" ? lastThreadReply(store, row.id) : "";
       },
       chat_of: async (session: string) => {
-        const row = await this.#portalSession(String(session));
+        const row = await rt.store.getSession(String(session));
         return row?.source === "portal" ? row.chat_id : null;
       },
       chats_of: async (sessions: unknown) => Object.fromEntries(await store.chatsOf(strs(sessions), { source: "portal" })),
       title_of: async (session: string) => {
-        const row = await this.#livePortalSession(String(session));
+        const row = await this.#addressedSession(String(session));
         return row ? (row.title ?? "") : null;
       },
       session_of: async (chat: string) => {
@@ -518,11 +543,11 @@ export class PortalLink {
         await store.setTitle(live?.id ?? String(session), String(title));
       },
       set_archived: async (session: string, archived: boolean) => {
-        const live = await this.#livePortalSession(String(session));
+        const live = await this.#addressedSession(String(session));
         await store.setArchived(live?.id ?? String(session), Boolean(archived));
       },
       is_archived: async (session: string) => {
-        const row = await this.#livePortalSession(String(session));
+        const row = await this.#addressedSession(String(session));
         return row?.source === "portal" && row.archived !== 0;
       },
       set_pinned: async (session: string, pinned: boolean) => {
@@ -530,7 +555,7 @@ export class PortalLink {
         await store.setPinned(live?.id ?? String(session), Boolean(pinned));
       },
       set_yolo: async (chat: string) => {
-        await store.setKv(`yolo:portal:${rt.profile}:${String(chat)}`, "1");
+        await store.setKv(`yolo:portal:${await this.#chatProfile(String(chat))}:${String(chat)}`, "1");
       },
       commands: () => rt.facade.commands(rt.profile),
       processes: (session: string) => (rt.facade.processes ? rt.facade.processes(rt.profile, String(session)) : []),
@@ -547,7 +572,7 @@ export class PortalLink {
         return this.#options.handoff();
       },
       restart_thread: () => "Needs review",
-      new_thread: async (chat: string, title?: string | null, cwd?: string | null) => {
+      new_thread: async (chat: string, title?: string | null, cwd?: string | null, profile?: string | null) => {
         let directory: string | null = null;
         if (cwd) {
           directory = resolve(String(cwd).replace(/^~(?=\/|$)/, process.env.HOME ?? "~"));
@@ -555,7 +580,7 @@ export class PortalLink {
             throw new ValueError("Working directory does not exist");
           }
         }
-        const session = await rt.ensureChat("portal", String(chat), { title: title ?? null, cwd: directory });
+        const session = await rt.ensureChat("portal", String(chat), { title: title ?? null, cwd: directory, profile: profile ? String(profile) : undefined });
         return session.id;
       },
       adopt: async (chat: string, session: string) => {
@@ -582,7 +607,7 @@ export class PortalLink {
         return null;
       },
       set_session_model: (session: string, body: unknown) =>
-        refusing(() => rt.facade.setSessionModel(rt.profile, String(session), body)),
+        refusing(async () => rt.facade.setSessionModel(await this.#profileOf(String(session)), String(session), body)),
       active_turns: () => this.#activeTurns(),
       ...this.#voteMethods(),
     };
@@ -791,7 +816,7 @@ export class PortalLink {
           if (!rt.facade.setModelOptions) throw new ValueError("Model options aren't available here");
           return rt.facade.setModelOptions(rt.profile, body);
         }),
-      session_model: (session: string) => rt.facade.sessionModel(rt.profile, String(session)),
+      session_model: async (session: string) => rt.facade.sessionModel(await this.#profileOf(String(session)), String(session)),
       slack_judge: () => rt.facade.slackJudge?.(rt.profile) ?? null,
       set_slack_judge: (body: unknown) =>
         refusing(() => {

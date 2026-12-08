@@ -1,0 +1,180 @@
+#![forbid(unsafe_code)]
+
+#[cfg(not(target_arch = "wasm32"))]
+mod auth;
+mod backend;
+mod config;
+mod dictation;
+mod icons;
+mod model;
+mod state;
+mod theme;
+mod ui;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub mod updater;
+#[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android"))))]
+mod tests;
+
+use crate::backend::BackendBridge;
+use crate::state::{AppState, SettingsPage};
+use rune::{App, AppHandle, AppSpec, TextEdit};
+use std::sync::{Arc, OnceLock};
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+use crate::state::NAKO_AVATAR_PNG;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+use rune::{Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
+
+static WAKE_SLOT: OnceLock<AppHandle<AppState>> = OnceLock::new();
+
+fn init_state() -> AppState {
+    let img_waker: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {
+        if let Some(handle) = WAKE_SLOT.get() {
+            handle.wake();
+        }
+    });
+    AppState::new(img_waker)
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
+pub fn start() {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    let _ = rune_notify::register(&rune_notify::Identity::new("bot.nako.desktop.rune", "Nako"));
+
+    let spec = AppSpec::<AppState> {
+        scenes: &[
+            ("connect", |s| s.load_demo_connect()),
+            ("chat", |s| s.load_demo_chat(false, false)),
+            ("chat-light", |s| s.load_demo_chat(false, true)),
+            ("streaming", |s| s.load_demo_chat(true, false)),
+            ("dictation-recording", |s| s.load_demo_dictation_recording()),
+            ("search", |s| {
+                s.load_demo_chat(false, false);
+                s.open_search();
+                s.search_input = TextEdit::new("Rune");
+                s.trigger_search();
+            }),
+            ("settings-general", |s| s.load_demo_settings(SettingsPage::General)),
+            ("settings-models", |s| s.load_demo_settings(SettingsPage::Models)),
+            ("settings-providers", |s| s.load_demo_settings(SettingsPage::Providers)),
+            ("settings-secrets", |s| s.load_demo_settings(SettingsPage::Secrets)),
+            ("settings-usage", |s| s.load_demo_settings(SettingsPage::Usage)),
+            ("settings-logs", |s| s.load_demo_settings(SettingsPage::Logs)),
+            ("settings-mcp", |s| s.load_demo_settings(SettingsPage::Mcp)),
+            ("docs", |s| s.load_demo_docs()),
+        ],
+        poll: Some(|s, now, tx| s.image_zoom.gliding() && s.image_zoom.poll(now, tx)),
+        ..AppSpec::new("Nako", (1180.0, 780.0), init_state, ui::view)
+    };
+
+    let app = App::new(spec).on_key_capture(ui::handle_global_keys);
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    let app = app
+        .titlebar(Titlebar::new(46.0).controls(cfg!(target_os = "macos")))
+        .keep_running();
+
+    let handle = app.handle();
+    let _ = WAKE_SLOT.set(handle.clone());
+
+    // Wire native notification click -> focus app and open that chat.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    {
+        let click_handle = handle.clone();
+        rune_notify::on_click(move |click| {
+            let session = click.get("session").map(str::to_owned);
+            click_handle.show();
+            click_handle.focus();
+            if let Some(sid) = session {
+                click_handle.update(move |s, tx| s.open_session(sid, tx));
+            }
+        });
+    }
+
+    // Wire background HTTP + WebSocket bridge into Rune's UI state.
+    let backend_handle = handle.clone();
+    let bridge = Arc::new(BackendBridge::spawn(move |event| {
+        backend_handle.update(move |s, tx| s.apply_event(event, tx));
+    }));
+
+    let attach_handle = handle.clone();
+    let attach_bridge = bridge.clone();
+    attach_handle.update(move |s, _| s.attach_backend(attach_bridge));
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    {
+        let headless = std::env::args().any(|a| a == "--scene" || a == "--snap");
+        if !headless {
+            std::thread::spawn(updater::cleanup_old_binary);
+            bridge.send(crate::backend::BackendCmd::StartAutoUpdater);
+        }
+    }
+
+    // Native system tray (Linux SNI, macOS NSStatusItem, Windows Shell_NotifyIcon).
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    let _tray = setup_tray(handle.clone());
+
+    app.run();
+}
+
+rune::android_main!(start);
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+fn setup_tray(handle: AppHandle<AppState>) -> Option<Tray> {
+    let icon = TrayIcon::from_png(NAKO_AVATAR_PNG).ok()?;
+    let spec = TraySpec::new("bot.nako.desktop.rune", "Nako", icon).menu(vec![
+        TrayItem::Action {
+            id: "show".into(),
+            label: "Show Nako".into(),
+            enabled: true,
+        },
+        TrayItem::Action {
+            id: "new".into(),
+            label: "New Chat".into(),
+            enabled: true,
+        },
+        TrayItem::Separator,
+        TrayItem::Action {
+            id: "signout".into(),
+            label: "Sign Out".into(),
+            enabled: true,
+        },
+        TrayItem::Action {
+            id: "quit".into(),
+            label: "Quit Nako".into(),
+            enabled: true,
+        },
+    ]);
+
+    Tray::new(spec, move |event| match event {
+        TrayEvent::Activate { .. } => {
+            if handle.is_visible() {
+                handle.focus();
+            } else {
+                handle.show();
+                handle.focus();
+            }
+        }
+        TrayEvent::Menu(id) => match id.as_str() {
+            "show" => {
+                handle.show();
+                handle.focus();
+            }
+            "new" => {
+                handle.show();
+                handle.focus();
+                handle.update(|s, tx| s.open_new_chat(tx));
+            }
+            "signout" => {
+                handle.show();
+                handle.focus();
+                handle.update(|s, _| s.sign_out());
+            }
+            "quit" => {
+                handle.quit();
+            }
+            _ => {}
+        },
+        _ => {}
+    })
+    .ok()
+}

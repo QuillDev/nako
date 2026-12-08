@@ -1,41 +1,43 @@
 use crate::icons;
 use crate::state::AppState;
-use crate::theme::NakoColors;
 use crate::ui::{avatar_el, needs_custom_window_controls, window_controls};
-use rune::{Cx, El, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner, TextInput};
+use rune::{Cx, El, col, icon, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner, TextInput, WindowTitlebar};
 
-pub fn connect_screen(s: &AppState, k: &Kit, c: &NakoColors, cx: &mut Cx<AppState>) -> El {
-    let insets = cx.chrome_insets();
-    let top_bar = drag_bar(c, insets.height.max(40.0), insets.leading);
+pub fn connect_screen(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
+    let safe = cx.safe_area();
+    let pad_b = safe[2].max(cx.keyboard_inset());
+    let top_bar = auth_titlebar(k, cx);
 
     let mut form = col()
         .key("connect-form")
-        .w(360.0)
-        .gap(14.0)
+        .w_full()
+        .max_w(360.0)
+        .gap(16.0)
         .padding(24.0)
-        .radius(14.0)
-        .fill(c.card)
-        .border(1.0, c.border)
         .child(
-            row().center_y().gap(10.0).child(avatar_el(s, 32.0)).child(
-                col()
-                    .gap(2.0)
-                    .child(text("Nako Portal").font(k.ty.body_medium).color(c.fg))
-                    .child(
-                        text("Rune desktop canary")
-                            .font(k.ty.text_small)
-                            .color(c.muted_fg),
-                    ),
-            ),
+            row()
+                .center_y()
+                .gap(10.0)
+                .child(avatar_el(s, 32.0))
+                .child(
+                    col()
+                        .gap(2.0)
+                        .child(text("Nako Portal").font(k.ty.body_medium).color(k.c.text_base))
+                        .child(
+                            text("Connect to your portal server")
+                                .font(k.ty.text_small)
+                                .color(k.c.text_muted),
+                        ),
+                ),
         )
         .child(
             col()
                 .gap(6.0)
                 .child(
-                    text("Portal server")
+                    text("Server URL")
                         .font(k.ty.small_medium)
-                        .color(c.muted_fg),
+                        .color(k.c.text_muted),
                 )
                 .child(
                     TextInput::new(&s.origin_input)
@@ -49,7 +51,7 @@ pub fn connect_screen(s: &AppState, k: &Kit, c: &NakoColors, cx: &mut Cx<AppStat
         );
 
     if let Some(ref err) = s.auth_error {
-        form = form.child(text(err).font(k.ty.text_small).color(c.destructive).wrap());
+        form = form.child(text(err).font(k.ty.text_small).color(k.c.danger.fg).wrap());
     }
 
     form = form.child(
@@ -66,23 +68,32 @@ pub fn connect_screen(s: &AppState, k: &Kit, c: &NakoColors, cx: &mut Cx<AppStat
         .key("connect-screen")
         .w_full()
         .h_full()
-        .fill(c.bg)
+        .fill(k.c.bg_base)
         .child(top_bar)
-        .child(col().grow(1.0).w_full().center().child(form))
+        .child(
+            col()
+                .grow(1.0)
+                .w_full()
+                .pt(safe[0])
+                .pr(safe[1])
+                .pb(pad_b)
+                .pl(safe[3])
+                .center()
+                .child(form),
+        )
 }
 
-pub fn signin_screen(s: &AppState, k: &Kit, c: &NakoColors, cx: &mut Cx<AppState>) -> El {
-    let insets = cx.chrome_insets();
-    let top_bar = drag_bar(c, insets.height.max(40.0), insets.leading);
+pub fn signin_screen(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
+    let safe = cx.safe_area();
+    let pad_b = safe[2].max(cx.keyboard_inset());
+    let top_bar = auth_titlebar(k, cx);
 
-    let mut card = col()
+    let mut form = col()
         .key("signin-card")
-        .w(380.0)
-        .gap(14.0)
+        .w_full()
+        .max_w(380.0)
+        .gap(16.0)
         .padding(24.0)
-        .radius(14.0)
-        .fill(c.card)
-        .border(1.0, c.border)
         .child(
             row()
                 .center_y()
@@ -91,22 +102,47 @@ pub fn signin_screen(s: &AppState, k: &Kit, c: &NakoColors, cx: &mut Cx<AppState
                 .child(
                     col()
                         .gap(2.0)
-                        .child(text("Sign in to Nako").font(k.ty.body_medium).color(c.fg))
-                        .child(text(s.origin_str()).font(k.ty.text_small).color(c.muted_fg)),
+                        .child(text("Sign in to Nako").font(k.ty.body_medium).color(k.c.text_base))
+                        .child(text(s.origin_str()).font(k.ty.text_small).color(k.c.text_muted)),
                 ),
         )
         .child(
-            text("Approve sign-in in your browser using your passkey. Your session will link back to this app automatically.")
-                .font(k.ty.text_small)
-                .color(c.muted_fg)
-                .wrap(),
+            text(if cfg!(target_arch = "wasm32") {
+                "Sign in to Nako Portal in this browser using your passkey, then return here and click Retry."
+            } else {
+                "Approve sign-in in your browser using your passkey. Your session will link back to this app automatically."
+            })
+            .font(k.ty.text_small)
+            .color(k.c.text_muted)
+            .wrap(),
         );
 
     if let Some(ref err) = s.auth_error {
-        card = card.child(text(err).font(k.ty.text_small).color(c.destructive).wrap());
+        form = form.child(text(err).font(k.ty.text_small).color(k.c.danger.fg).wrap());
     }
 
-    let actions = if s.signing_in {
+    let actions = if cfg!(target_arch = "wasm32") {
+        let sign_in_url = format!("{}/", s.origin_str());
+        row()
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .child(
+                Button::new("Retry")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut AppState| s.retry_web_connect())
+                    .build(k),
+            )
+            .child(
+                Button::new("Open Portal sign-in")
+                    .variant(ButtonVariant::Submit)
+                    .leading(icon(&icons::EXTERNAL, 14.0).color(k.c.submit_icon))
+                    .on_press_tx(move |_: &mut AppState, tx| {
+                        let _ = tx.open_url(&sign_in_url);
+                    })
+                    .build(k),
+            )
+    } else if s.signing_in {
         row()
             .center_y()
             .justify_between()
@@ -119,7 +155,7 @@ pub fn signin_screen(s: &AppState, k: &Kit, c: &NakoColors, cx: &mut Cx<AppState
                     .child(
                         text("Waiting for browser...")
                             .font(k.ty.text_small)
-                            .color(c.muted_fg),
+                            .color(k.c.text_muted),
                     ),
             )
             .child(
@@ -142,37 +178,44 @@ pub fn signin_screen(s: &AppState, k: &Kit, c: &NakoColors, cx: &mut Cx<AppState
             .child(
                 Button::new("Sign in with browser")
                     .variant(ButtonVariant::Submit)
-                    .leading(icon(&icons::EXTERNAL, 14.0).color(c.primary_fg))
+                    .leading(icon(&icons::EXTERNAL, 14.0).color(k.c.submit_icon))
                     .on_press(|s: &mut AppState| s.start_browser_signin())
                     .build(k),
             )
     };
 
-    card = card.child(actions);
+    form = form.child(actions);
 
     col()
         .key("signin-screen")
         .w_full()
         .h_full()
-        .fill(c.bg)
+        .fill(k.c.bg_base)
         .child(top_bar)
-        .child(col().grow(1.0).w_full().center().child(card))
+        .child(
+            col()
+                .grow(1.0)
+                .w_full()
+                .pt(safe[0])
+                .pr(safe[1])
+                .pb(pad_b)
+                .pl(safe[3])
+                .center()
+                .child(form),
+        )
 }
 
-fn drag_bar(c: &NakoColors, height: f32, leading_inset: f32) -> El {
-    let mut bar = row()
+fn auth_titlebar(k: &Kit, cx: &Cx<AppState>) -> El {
+    if cfg!(target_os = "android") {
+        return col().key("auth-titlebar");
+    }
+    let insets = cx.chrome_insets();
+    let mut bar = WindowTitlebar::from_insets(insets)
         .key("auth-titlebar")
-        .w_full()
-        .h(height)
-        .px(10.0)
-        .center_y()
-        .window_drag();
-    if leading_inset > 0.0 {
-        bar = bar.child(el().w(leading_inset));
+        .height(insets.height.max(40.0))
+        .fill(k.c.bg_base);
+    if let Some(controls) = window_controls(k, needs_custom_window_controls()) {
+        bar = bar.trailing(controls);
     }
-    bar = bar.child(el().grow(1.0));
-    if let Some(controls) = window_controls(c, needs_custom_window_controls()) {
-        bar = bar.child(controls);
-    }
-    bar
+    bar.build(k)
 }

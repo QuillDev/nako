@@ -21,21 +21,220 @@ pub struct Me {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
+pub struct RetiringThread {
+    pub id: String,
+    pub title: String,
+    pub platform: String,
+    pub profile: String,
+    pub tools: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct RetiringSlot {
+    pub instance: String,
+    pub version: String,
+    pub threads: Vec<RetiringThread>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct AgentBuild {
     pub version: String,
     pub build: String,
     pub queued: Option<String>,
+    pub retiring: Vec<RetiringSlot>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+fn is_semver_core(s: &str) -> bool {
+    let mut parts = s.split('.');
+    let ok = (0..3).all(|_| {
+        parts
+            .next()
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    });
+    ok && parts.next().is_none()
+}
+
+/// Short `X.Y.Z` version label matching `portal/web` `sidebar-footer.tsx`.
+pub fn version_label(version: &str) -> &str {
+    let rest = version
+        .strip_prefix('v')
+        .or_else(|| version.strip_prefix('V'))
+        .unwrap_or(version);
+    let core = rest.split(['-', '+']).next().unwrap_or(rest);
+    if is_semver_core(core) { core } else { version }
+}
+
+/// Build channel label (`Nightly build`, `Local build`, `Prerelease build`) matching `portal/web`.
+pub fn build_kind(version: &str) -> Option<&'static str> {
+    if version
+        .split(['-', '+', '.'])
+        .any(|seg| seg.eq_ignore_ascii_case("nightly"))
+    {
+        return Some("Nightly build");
+    }
+    if let Some((_, plus)) = version.split_once('+') {
+        let low = plus.to_ascii_lowercase();
+        let hex = low.strip_suffix("-dirty").unwrap_or(&low);
+        if low.starts_with("handoff.")
+            || ((7..=40).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Some("Local build");
+        }
+    }
+    let rest = version
+        .strip_prefix('v')
+        .or_else(|| version.strip_prefix('V'))
+        .unwrap_or(version);
+    if let Some((core, _)) = rest.split_once('-')
+        && is_semver_core(core)
+    {
+        return Some("Prerelease build");
+    }
+    None
+}
+
+/// Running app version stamped at build time (`NAKO_DESKTOP_VERSION`), falling back to Cargo.toml.
+pub fn app_version() -> &'static str {
+    option_env!("NAKO_DESKTOP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+/// Compact build label (`0.1.0 (8496984)` when a commit hash suffix is present), matching `portal/web`.
+pub fn short_build_label(version: &str) -> String {
+    let base = version_label(version);
+    if let Some(tail) = version.rsplit(['.', '+']).next() {
+        let hex = tail.strip_suffix("-dirty").unwrap_or(tail);
+        if (7..=40).contains(&hex.len())
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            && !hex.bytes().all(|b| b.is_ascii_digit())
+        {
+            return format!("{base} ({})", &hex[..7]);
+        }
+    }
+    base.to_owned()
+}
+
+/// Native desktop auto-updater state (stays `Idle` on wasm32).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AppUpdateState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Downloading {
+        version: String,
+    },
+    Ready {
+        version: String,
+        notes: Option<String>,
+        staged_path: String,
+    },
+    Installing {
+        version: String,
+    },
+    Error(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
 pub struct ChatGroup {
     pub id: String,
     pub name: String,
     pub color: String,
-    #[serde(default)]
     pub goal: Option<String>,
-    #[serde(default)]
     pub lead_session: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct PreviewLink {
+    pub label: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct AttachedLink {
+    pub label: String,
+    pub url: String,
+    pub kind: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ThreadParent {
+    pub id: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct GroupThread {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub task_state: Option<String>,
+    pub reason: String,
+    pub activity: String,
+    pub summary: String,
+    pub last_active: f64,
+    pub started_at: f64,
+    pub message_count: usize,
+    pub pinned: bool,
+    pub archived: bool,
+    pub background: bool,
+    pub is_lead: Option<bool>,
+    pub prs: Vec<PullLink>,
+    pub previews: Vec<PreviewLink>,
+    pub branch: Option<String>,
+    pub links: Vec<AttachedLink>,
+    pub parent: Option<ThreadParent>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct GroupCounts {
+    pub total: usize,
+    pub active: usize,
+    pub background: usize,
+    pub needs_you: usize,
+    pub working: usize,
+    pub waiting: usize,
+    pub idle: usize,
+    pub done: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct GroupOverviewData {
+    pub group: ChatGroup,
+    pub lead_session: Option<String>,
+    pub lead: Option<GroupThread>,
+    pub children: Vec<GroupThread>,
+    pub now: f64,
+    pub read_only: bool,
+    pub counts: GroupCounts,
+    pub child_counts: GroupCounts,
+    pub threads: Vec<GroupThread>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct GroupArchiveTarget {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct GroupArchiveIdleResult {
+    pub dry_run: bool,
+    pub read_only: bool,
+    pub targets: Vec<GroupArchiveTarget>,
+    pub archived: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -135,7 +334,19 @@ pub enum HistoryMessage {
         context: Option<String>,
         #[serde(default)]
         tool_call_id: Option<String>,
+        #[serde(default)]
+        row_id: Option<Value>,
     },
+}
+
+impl HistoryMessage {
+    pub fn row_id_i64(&self) -> Option<i64> {
+        match self {
+            Self::User { row_id, .. }
+            | Self::Assistant { row_id, .. }
+            | Self::Tool { row_id, .. } => row_id_i64(row_id),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -218,6 +429,8 @@ pub struct OpenSession {
     pub start: i64,
     pub cursor: Option<i64>,
     pub next: Option<i64>,
+    #[serde(rename = "refreshFrom")]
+    pub refresh_from: Option<i64>,
     pub running: bool,
     pub status: Option<String>,
     pub requests: Vec<PortalRequest>,
@@ -232,6 +445,61 @@ impl OpenSession {
             .as_deref()
             .is_some_and(|s| !s.is_empty() && s != "portal")
     }
+
+    /// Cursor for fetching the next older page, matching Portal web (`cursor ?? start`).
+    pub fn older_cursor(&self) -> Option<i64> {
+        let pos = self.cursor.unwrap_or(self.start);
+        (pos > 0).then_some(pos)
+    }
+
+    /// Row id to pass as `since=` on incremental refresh so loaded older pages are preserved.
+    pub fn effective_refresh_from(&self) -> Option<i64> {
+        self.refresh_from
+            .filter(|&id| id > 0)
+            .or_else(|| last_row_id(&self.messages))
+    }
+}
+
+pub fn last_row_id(messages: &[HistoryMessage]) -> Option<i64> {
+    messages.iter().rev().find_map(HistoryMessage::row_id_i64)
+}
+
+/// Merges an incremental `?since=` page onto the loaded transcript tail (matching `mergePage` in
+/// Portal web), preserving all earlier loaded pages and replacing any trailing optimistic copy.
+pub fn merge_session_page(
+    existing: &[HistoryMessage],
+    incoming: Vec<HistoryMessage>,
+    since: i64,
+) -> Vec<HistoryMessage> {
+    let mut prefix = match existing
+        .iter()
+        .position(|m| m.row_id_i64().is_some_and(|id| id >= since))
+    {
+        Some(at) => existing[..at].to_vec(),
+        None => {
+            let incoming_users: HashSet<&str> = incoming
+                .iter()
+                .filter_map(|m| match m {
+                    HistoryMessage::User { text, .. } => Some(text.trim()),
+                    _ => None,
+                })
+                .collect();
+            let mut kept = existing.to_vec();
+            while let Some(HistoryMessage::User {
+                row_id: None, text, ..
+            }) = kept.last()
+            {
+                if incoming_users.contains(text.trim()) {
+                    kept.pop();
+                } else {
+                    break;
+                }
+            }
+            kept
+        }
+    };
+    prefix.extend(incoming);
+    prefix
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -438,7 +706,7 @@ pub struct TurnTimingRow {
 #[serde(default)]
 pub struct TimingsPage {
     pub turns: Vec<TurnTimingRow>,
-    pub before: Option<i64>,
+    pub before: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -546,7 +814,7 @@ pub struct GatewayLogRow {
 #[serde(default)]
 pub struct GatewayLogPage {
     pub rows: Vec<GatewayLogRow>,
-    pub before: Option<i64>,
+    pub before: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -711,6 +979,66 @@ pub struct VoiceSettings {
     pub providers: Vec<VoiceProviderInfo>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DictationModel {
+    pub id: String,
+    pub name: String,
+    pub installed: bool,
+    pub verified: bool,
+    #[serde(rename = "downloadBytes")]
+    pub download_bytes: u64,
+    pub languages: Vec<String>,
+    #[serde(rename = "supportsLanguageDetection")]
+    pub supports_language_detection: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DictationState {
+    pub available: bool,
+    pub enabled: bool,
+    pub model: String,
+    pub language: String,
+    pub status: String,
+    pub progress: Option<f64>,
+    pub error: Option<String>,
+    pub models: Option<Vec<DictationModel>>,
+}
+
+impl DictationState {
+    pub fn is_active(&self) -> bool {
+        self.available && self.enabled
+    }
+
+    pub fn is_preparing(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "downloading" | "verifying" | "loading"
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DictationUpdate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prepare: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct TranscribeResponse {
+    pub transcript: String,
+    #[serde(rename = "durationMs")]
+    pub duration_ms: u64,
+}
+
 // ── Docs models ──────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -802,7 +1130,7 @@ pub struct CommandNote {
     pub text: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolStep {
     pub key: String,
     pub name: String,
@@ -1071,8 +1399,14 @@ pub fn build_transcript_blocks(
 
     let flush_tools = |out: &mut Vec<TranscriptBlock>, steps: &mut Vec<ToolStep>| {
         if !steps.is_empty() {
+            // Key by the last step so prepending earlier turns or earlier tools of the same turn
+            // preserves block identity for scroll anchoring and expanded state.
+            let anchor = steps
+                .last()
+                .map(|s| s.key.as_str())
+                .unwrap_or("empty");
             out.push(TranscriptBlock::Tools {
-                key: format!("tools-{}", out.len()),
+                key: format!("tools-{anchor}"),
                 steps: std::mem::take(steps),
             });
         }
@@ -1103,11 +1437,13 @@ pub fn build_transcript_blocks(
                 name,
                 context,
                 tool_call_id,
-                ..
+                row_id,
             } => {
                 steps.push(ToolStep {
                     key: tool_call_id
                         .clone()
+                        .filter(|id| !id.is_empty())
+                        .or_else(|| row_id_i64(row_id).map(|r| format!("r-{r}")))
                         .unwrap_or_else(|| format!("tool-{idx}")),
                     name: if name.is_empty() {
                         "tool".to_owned()
@@ -1254,6 +1590,149 @@ pub fn build_transcript_blocks(
     out
 }
 
+/// First rendered content block key that survives prepending older messages (skips `Day` dividers,
+/// which can move upward when an earlier message from the same day lands above them).
+pub fn first_anchor_block_key(messages: &[HistoryMessage], notes: &[CommandNote]) -> Option<String> {
+    build_transcript_blocks(messages, notes)
+        .into_iter()
+        .find_map(|block| match block {
+            TranscriptBlock::Day { .. } => None,
+            TranscriptBlock::User { key, .. }
+            | TranscriptBlock::Assistant { key, .. }
+            | TranscriptBlock::Tools { key, .. }
+            | TranscriptBlock::System { key, .. }
+            | TranscriptBlock::Handoff { key, .. }
+            | TranscriptBlock::Note { key, .. } => Some(key),
+        })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LiveTailItem {
+    Tools {
+        start_idx: usize,
+        steps: Vec<ToolStep>,
+    },
+    Message {
+        id: String,
+        text: String,
+        streaming: bool,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveTail {
+    pub items: Vec<LiveTailItem>,
+    pub show_working: bool,
+    pub handoff_running: bool,
+}
+
+impl LiveTail {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty() && !self.show_working
+    }
+}
+
+/// Filters already-persisted tool calls and assistant replies out of a running turn's live tail
+/// and interleaves live messages with tool steps (matching Portal web `LiveTail`, plus handling
+/// mid-turn steered user messages).
+pub fn build_live_tail(messages: &[HistoryMessage], live: &Live, running: bool) -> LiveTail {
+    let saved_tools: HashSet<&str> = messages
+        .iter()
+        .filter_map(|m| match m {
+            HistoryMessage::Tool {
+                tool_call_id: Some(id),
+                ..
+            } if !id.is_empty() => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    let turn_start = messages
+        .iter()
+        .rposition(|m| matches!(m, HistoryMessage::User { steered, .. } if !steered.unwrap_or(false)))
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let saved_messages: HashSet<&str> = messages[turn_start..]
+        .iter()
+        .filter_map(|m| match m {
+            HistoryMessage::Assistant { text, .. } => {
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            _ => None,
+        })
+        .collect();
+
+    let pending: Vec<&LiveMessage> = live
+        .messages
+        .iter()
+        .filter(|m| {
+            let trimmed = m.text.trim();
+            !trimmed.is_empty() && !saved_messages.contains(trimmed)
+        })
+        .collect();
+
+    let tools = &live.tools;
+    let steps_between = |from: usize, to: usize| -> Vec<ToolStep> {
+        tools[from..to]
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.id.is_empty() || !saved_tools.contains(t.id.as_str()))
+            .map(|(offset, t)| ToolStep {
+                key: if t.id.is_empty() {
+                    format!("live-{}", from + offset)
+                } else {
+                    t.id.clone()
+                },
+                name: if t.name.is_empty() {
+                    "tool".to_owned()
+                } else {
+                    t.name.clone()
+                },
+                context: one_line(Some(&t.context)),
+                state: t.state.clone(),
+            })
+            .collect()
+    };
+
+    let mut shown_tools = 0usize;
+    let mut items = Vec::new();
+    for (idx, msg) in pending.iter().enumerate() {
+        let up_to = shown_tools.max(msg.after.unwrap_or(0).min(tools.len()));
+        let steps = steps_between(shown_tools, up_to);
+        if !steps.is_empty() {
+            items.push(LiveTailItem::Tools {
+                start_idx: shown_tools,
+                steps,
+            });
+        }
+        shown_tools = up_to;
+        items.push(LiveTailItem::Message {
+            id: msg.id.clone(),
+            text: msg.text.clone(),
+            streaming: running && idx + 1 == pending.len() && shown_tools == tools.len(),
+        });
+    }
+
+    let rest = steps_between(shown_tools, tools.len());
+    if !rest.is_empty() {
+        items.push(LiveTailItem::Tools {
+            start_idx: shown_tools,
+            steps: rest,
+        });
+    }
+
+    let show_working = running && (pending.is_empty() || shown_tools < tools.len());
+    let handoff_running = tools
+        .iter()
+        .any(|t| t.id == "handoff" && t.state == "running");
+    LiveTail {
+        items,
+        show_working,
+        handoff_running,
+    }
+}
+
 pub enum SidebarEntry<'a> {
     Chat(&'a SessionRow),
     Group(ChatGroup, Vec<&'a SessionRow>),
@@ -1325,6 +1804,123 @@ pub fn source_display_name(source: &str) -> &str {
     }
 }
 
+/// Computes the target session to open on click and the trailing child count for a collapsed
+/// sidebar group row, matching `portal/web/src/components/portal/sidebar-rows.tsx`.
+pub fn group_target_and_child_count<'a>(
+    group: &'a ChatGroup,
+    rows: &[&'a SessionRow],
+) -> (Option<&'a str>, usize) {
+    let lead_id = group.lead_session.as_deref().filter(|id| !id.is_empty());
+    let target = lead_id.or_else(|| rows.first().map(|r| r.id.as_str()));
+    let child_count = match lead_id {
+        Some(lead) => rows.iter().filter(|r| r.id != lead).count(),
+        None => rows.len(),
+    };
+    (target, child_count)
+}
+
+/// Partitions a group's peer threads (everything except `session`) into active and archived/background,
+/// plus the count of idle/done non-lead unpinned threads eligible for "Archive idle".
+pub fn collect_peer_threads<'a>(
+    data: &'a GroupOverviewData,
+    session: &str,
+) -> (Vec<&'a GroupThread>, Vec<&'a GroupThread>, usize) {
+    let mut ordered = Vec::new();
+    if let Some(ref lead) = data.lead
+        && lead.id != session
+    {
+        ordered.push(lead);
+    }
+    for child in &data.children {
+        if child.id != session {
+            ordered.push(child);
+        }
+    }
+    let mut active = Vec::new();
+    let mut archived = Vec::new();
+    for t in ordered {
+        if t.archived || t.background {
+            archived.push(t);
+        } else {
+            active.push(t);
+        }
+    }
+    let archivable = active
+        .iter()
+        .filter(|t| {
+            !t.is_lead.unwrap_or(false)
+                && !t.pinned
+                && matches!(t.status.as_str(), "idle" | "done")
+        })
+        .count();
+    (active, archived, archivable)
+}
+
+pub fn summarize_group_active_hint(active: &[&GroupThread], archived_count: usize) -> String {
+    if active.is_empty() {
+        return if archived_count > 0 {
+            format!("{archived_count} archived")
+        } else {
+            String::new()
+        };
+    }
+    let needs_you = active.iter().filter(|t| t.status == "needs_you").count();
+    let working = active.iter().filter(|t| t.status == "working").count();
+    let waiting = active.iter().filter(|t| t.status == "waiting").count();
+    if needs_you > 0 && working > 0 {
+        format!("{needs_you} needs you · {working} working")
+    } else if needs_you > 0 {
+        format!("{needs_you} needs you")
+    } else if working > 0 {
+        format!("{working} working")
+    } else if waiting > 0 {
+        format!("{waiting} waiting")
+    } else {
+        String::new()
+    }
+}
+
+pub fn format_group_span(seconds: f64) -> String {
+    let s = seconds.max(0.0).floor() as u64;
+    if s < 60 {
+        "now".to_owned()
+    } else if s < 3600 {
+        format!("{}m", s / 60)
+    } else if s < 86_400 {
+        format!("{}h", s / 3600)
+    } else {
+        format!("{}d", s / 86_400)
+    }
+}
+
+pub fn group_status_label(status: &str) -> &'static str {
+    match status {
+        "needs_you" => "Needs you",
+        "working" => "Working",
+        "waiting" => "Waiting",
+        "done" => "Done",
+        _ => "Idle",
+    }
+}
+
+/// Keeps the tail window of a mini-thread (up to 30 non-tool messages and 96 total rows),
+/// matching `portal/web/src/lib/mini-thread.ts`.
+pub fn latest_mini_messages(messages: Vec<HistoryMessage>) -> Vec<HistoryMessage> {
+    let mut start = messages.len();
+    let mut spoken = 0usize;
+    while start > 0 && spoken < 30 && messages.len() - start < 96 {
+        start -= 1;
+        if !matches!(messages[start], HistoryMessage::Tool { .. }) {
+            spoken += 1;
+        }
+    }
+    if start > 0 {
+        messages[start..].to_vec()
+    } else {
+        messages
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1354,11 +1950,13 @@ mod tests {
                 name: "run_command".into(),
                 context: Some("cargo test".into()),
                 tool_call_id: Some("t1".into()),
+                row_id: Some(Value::from(2)),
             },
             HistoryMessage::Tool {
                 name: "read_file".into(),
                 context: Some("src/main.rs".into()),
                 tool_call_id: Some("t2".into()),
+                row_id: Some(Value::from(3)),
             },
             HistoryMessage::Assistant {
                 text: "all green".into(),
@@ -1378,5 +1976,113 @@ mod tests {
             other => panic!("expected tools block, got {other:?}"),
         }
         assert!(matches!(blocks[3], TranscriptBlock::Assistant { .. }));
+    }
+
+    #[test]
+    fn deduplicates_saved_live_tools_and_messages_across_steered_turns() {
+        let msgs = vec![
+            HistoryMessage::User {
+                text: "check wms".into(),
+                row_id: Some(Value::from(1)),
+                timestamp: Some(1_700_000_000.0),
+                images: None,
+                steered: None,
+                sender: None,
+                origin: None,
+            },
+            HistoryMessage::Tool {
+                name: "agy_execute".into(),
+                context: Some("git show 5c891e776".into()),
+                tool_call_id: Some("tc-show".into()),
+                row_id: Some(Value::from(2)),
+            },
+            HistoryMessage::Assistant {
+                text: "yes, that makes total sense".into(),
+                timestamp: Some(1_700_000_010.0),
+                reasoning: None,
+                label: None,
+                row_id: Some(Value::from(3)),
+            },
+            HistoryMessage::User {
+                text: "add bestEffort".into(),
+                row_id: Some(Value::from(4)),
+                timestamp: Some(1_700_000_020.0),
+                images: None,
+                steered: Some(true),
+                sender: None,
+                origin: None,
+            },
+            HistoryMessage::Tool {
+                name: "agy_execute".into(),
+                context: Some("grep bestEffort".into()),
+                tool_call_id: Some("tc-1".into()),
+                row_id: Some(Value::from(5)),
+            },
+            HistoryMessage::User {
+                text: "yes please, can we do that?".into(),
+                row_id: Some(Value::from(6)),
+                timestamp: Some(1_700_000_030.0),
+                images: None,
+                steered: Some(true),
+                sender: None,
+                origin: None,
+            },
+        ];
+
+        let live = Live {
+            tools: vec![
+                LiveTool {
+                    id: "tc-show".into(),
+                    name: "agy_execute".into(),
+                    context: "git show 5c891e776".into(),
+                    state: "done".into(),
+                },
+                LiveTool {
+                    id: "tc-1".into(),
+                    name: "agy_execute".into(),
+                    context: "grep bestEffort".into(),
+                    state: "done".into(),
+                },
+                LiveTool {
+                    id: "tc-new".into(),
+                    name: "agy_read".into(),
+                    context: "logging.ts\nline 2".into(),
+                    state: "running".into(),
+                },
+            ],
+            messages: vec![
+                LiveMessage {
+                    id: "lm-saved".into(),
+                    text: "yes, that makes total sense".into(),
+                    after: Some(1),
+                },
+                LiveMessage {
+                    id: "lm-new".into(),
+                    text: "checking logging next".into(),
+                    after: Some(3),
+                },
+            ],
+        };
+
+        let tail = build_live_tail(&msgs, &live, true);
+        assert_eq!(tail.items.len(), 2);
+        match &tail.items[0] {
+            LiveTailItem::Tools { start_idx, steps } => {
+                assert_eq!(*start_idx, 0);
+                assert_eq!(steps.len(), 1);
+                assert_eq!(steps[0].key, "tc-new");
+                assert_eq!(steps[0].context, "logging.ts");
+            }
+            other => panic!("expected tools item, got {other:?}"),
+        }
+        assert_eq!(
+            tail.items[1],
+            LiveTailItem::Message {
+                id: "lm-new".into(),
+                text: "checking logging next".into(),
+                streaming: true,
+            }
+        );
+        assert!(!tail.show_working);
     }
 }

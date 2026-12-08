@@ -18,10 +18,14 @@ import { navigate } from "@/hooks/use-portal"
 import { cn } from "@/lib/utils"
 
 const PHONE = "(max-width: 767.98px)"
-// Movement before a touch counts as a swipe or a scroll.
-const SLOP = 10
-// A flick this fast (px/ms) settles the drawer whichever way it was going.
-const FLICK = 0.3
+// Movement before a touch counts as a swipe or a scroll (below mobile browser scroll slop).
+const SLOP = 6
+// A flick this fast (px/ms) over FLICK_WINDOW ms and at least FLICK_DISTANCE px settles the drawer.
+const FLICK = 0.15
+const FLICK_WINDOW = 150
+const FLICK_DISTANCE = 24
+// Fraction of drawer width dragged to commit a slow swipe.
+const COMMIT = 1 / 3
 
 const WIDTH = { min: 220, max: 480, initial: 288, collapseBelow: 160 }
 
@@ -52,6 +56,26 @@ function scrollsSideways(target: EventTarget | null, root: HTMLElement, dx: numb
     if (dx > 0 ? el.scrollLeft > 0 : el.scrollLeft + el.clientWidth < el.scrollWidth - 1) return true
   }
   return false
+}
+
+// Velocity (px/ms) over the last FLICK_WINDOW ms, stopping at any reversal (> 2px) so
+// changing direction mid-drag reflects the final flick rather than the earlier pull.
+function flickSpeed(samples: { offset: number; at: number }[], endAt: number) {
+  const last = samples[samples.length - 1]
+  if (!last || endAt - last.at > 100 || samples.length < 2) return 0
+  let first = samples[samples.length - 2]
+  let dir = Math.abs(last.offset - first.offset) > 2 ? Math.sign(last.offset - first.offset) : 0
+  for (let i = samples.length - 3; i >= 0 && last.at - samples[i].at <= FLICK_WINDOW; i--) {
+    const step = samples[i + 1].offset - samples[i].offset
+    if (Math.abs(step) > 2) {
+      const stepDir = Math.sign(step)
+      if (dir !== 0 && stepDir !== dir) break
+      dir = stepDir
+    }
+    first = samples[i]
+  }
+  const dt = last.at - first.at
+  return dt > 0 ? (last.offset - first.offset) / dt : 0
 }
 
 const clamp = (width: number) => Math.min(WIDTH.max, Math.max(WIDTH.min, width))
@@ -207,7 +231,15 @@ export function DrawerLayout({ list, sidebar, children }: { list: boolean; sideb
     const panel = panelRef.current
     const shade = shadeRef.current
     if (!phone || !root || !panel || !shade) return
-    let touch: { x: number; y: number; dragging: boolean; offset: number; at: number; speed: number } | null = null
+    let touch: {
+      x: number
+      y: number
+      opened: boolean
+      startOffset: number
+      dragging: boolean
+      offset: number
+      samples: { offset: number; at: number }[]
+    } | null = null
 
     const paint = (offset: number) => {
       const width = panel.offsetWidth
@@ -235,39 +267,51 @@ export function DrawerLayout({ list, sidebar, children }: { list: boolean; sideb
       touch = null
       if (e.touches.length !== 1 || target.closest("input, textarea, [contenteditable]")) return
       const { clientX: x, clientY: y } = e.touches[0]
-      touch = { x, y, dragging: false, offset: 0, at: e.timeStamp, speed: 0 }
+      const opened = state.current.open
+      const startOffset = opened ? panel.offsetWidth : 0
+      touch = { x, y, opened, startOffset, dragging: false, offset: startOffset, samples: [{ offset: startOffset, at: e.timeStamp }] }
     }
     const onMove = (e: TouchEvent) => {
       if (!touch) return
       const dx = e.touches[0].clientX - touch.x
       const dy = e.touches[0].clientY - touch.y
-      const opened = state.current.open
       if (!touch.dragging) {
+        if (!e.cancelable) {
+          touch = null
+          return
+        }
         if (Math.abs(dx) < SLOP && Math.abs(dy) < SLOP) return
-        const toward = opened ? dx < 0 : dx > 0
+        const toward = touch.opened ? dx < 0 : dx > 0
         if (Math.abs(dx) <= Math.abs(dy) || !toward || scrollsSideways(e.target, root, dx)) {
           touch = null
           return
         }
         touch.dragging = true
       }
-      e.preventDefault()
+      if (e.cancelable) e.preventDefault()
       const width = panel.offsetWidth
-      const offset = Math.min(width, Math.max(0, (opened ? width : 0) + dx))
-      const elapsed = e.timeStamp - touch.at
-      if (elapsed > 0) touch.speed = (offset - touch.offset) / elapsed
+      if (!width) return
+      const offset = Math.min(width, Math.max(0, touch.startOffset + dx))
       touch.offset = offset
-      touch.at = e.timeStamp
+      touch.samples.push({ offset, at: e.timeStamp })
+      const cutoff = e.timeStamp - FLICK_WINDOW
+      while (touch.samples.length > 2 && touch.samples[0].at < cutoff) touch.samples.shift()
       paint(offset)
     }
     const onEnd = (e: TouchEvent) => {
       const done = touch
       touch = null
       if (!done?.dragging) return
-      // A finger that stopped before lifting isn't flicking.
-      const speed = e.timeStamp - done.at > 100 ? 0 : done.speed
-      const half = done.offset > panel.offsetWidth / 2
-      settle(speed > FLICK ? true : speed < -FLICK ? false : half)
+      const speed = flickSpeed(done.samples, e.timeStamp)
+      const width = panel.offsetWidth
+      const moved = Math.abs(done.offset - done.startOffset)
+      const flicking = moved >= FLICK_DISTANCE && Math.abs(speed) > FLICK
+      const openNext = flicking
+        ? speed > 0
+        : done.opened
+          ? done.offset > width * (1 - COMMIT)
+          : done.offset > width * COMMIT
+      settle(openNext)
     }
 
     root.addEventListener("touchstart", onStart, { passive: true })

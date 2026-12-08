@@ -1,41 +1,385 @@
-name: Desktop Rune Canary
+name: Desktop Rune Release
 
-# Manual build only so PR velocity stays fast.
+# Builds cached native binaries and publishes signed auto-update releases.
+# Never runs on pull_request so PR CI stays fast.
 on:
+  push:
+    branches: [develop]
+    paths:
+      - "portal/desktop-rune/**"
+      - "scripts/release/publish-desktop-rune.sh"
+      - "scripts/release/package-desktop-rune-android.sh"
+      - ".github/workflows/desktop-rune-canary.yml"
   workflow_dispatch:
+    inputs:
+      channel:
+        description: "Release channel to publish to"
+        type: choice
+        default: canary
+        options:
+          - canary
+          - stable
+  workflow_call:
+    secrets:
+      NAKO_UPDATER_KEY:
+        required: true
+      NAKO_UPDATER_KEY_PASSWORD:
+        required: true
+      NAKO_RUNE_ANDROID_KEYSTORE:
+        required: false
+      NAKO_RUNE_ANDROID_KEYSTORE_PASSWORD:
+        required: false
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: desktop-rune-release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "5"
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            target: macos-arm64
-            bin: nako-desktop-rune
-          - os: windows-latest
-            target: windows-x64
-            bin: nako-desktop-rune.exe
-          - os: ubuntu-latest
-            target: linux-x64
-            bin: nako-desktop-rune
-    runs-on: ${{ matrix.os }}
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      stable_latest_tag: ${{ steps.meta.outputs.stable_latest_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      published_at: ${{ steps.meta.outputs.published_at }}
+      notes: ${{ steps.meta.outputs.notes }}
+      android_version_code: ${{ steps.meta.outputs.android_version_code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - id: meta
+        run: |
+          set -euo pipefail
+          published_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          android_version_code=$(( $(date -u +%s) / 60 ))
+          short_sha=${GITHUB_SHA::7}
+          subject=$(git log -1 --format=%s)
+          notes="${subject} (${short_sha})"
+          base_ver=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+).*"/\1/p' portal/desktop-rune/Cargo.toml | head -n1)
+          base_ver=${base_ver:-0.1.0}
+
+          if [[ "$GITHUB_REF" == refs/tags/desktop-rune-v* ]]; then
+            version="${GITHUB_REF_NAME#desktop-rune-v}"
+            release_tag="$GITHUB_REF_NAME"
+            stable_latest_tag="desktop-rune-latest"
+            is_prerelease="false"
+          elif [[ "${{ inputs.channel }}" == "stable" ]]; then
+            version="$base_ver"
+            release_tag="desktop-rune-v${base_ver}"
+            stable_latest_tag="desktop-rune-latest"
+            is_prerelease="false"
+          else
+            version="${base_ver}-canary.$(date -u +%Y%m%d%H%M%S).${short_sha}"
+            release_tag="desktop-rune-canary"
+            stable_latest_tag=""
+            is_prerelease="true"
+          fi
+
+          {
+            echo "version=$version"
+            echo "release_tag=$release_tag"
+            echo "stable_latest_tag=$stable_latest_tag"
+            echo "is_prerelease=$is_prerelease"
+            echo "published_at=$published_at"
+            echo "android_version_code=$android_version_code"
+            echo "notes<<EOF"
+            echo "$notes"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    needs: prepare
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.99.1
-      - name: Install Linux runtime libs
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon0 libwayland-client0 libxkbcommon-x11-0
-      - name: Build canary binary
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Remove unused Rust toolchains
+        run: |
+          active=$(rustup show active-toolchain | awk '{print $1}')
+          for tc in $(rustup toolchain list --quiet); do
+            [ "$tc" = "$active" ] || rustup toolchain uninstall "$tc"
+          done
+      - uses: taiki-e/install-action@cargo-xwin
+      - name: Install clang, lld, and llvm
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld llvm
+      - id: xwin-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/cargo-xwin
+          key: xwin-crt-sdk-x86_64-v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: portal/desktop-rune
+          shared-key: desktop-rune-windows-xwin
+          cache-bin: false
+          cache-on-failure: false
+          save-if: "true"
+      - name: Build Windows x64 release
         working-directory: portal/desktop-rune
-        run: cargo build --release
+        env:
+          NAKO_DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
+          XWIN_ARCH: x86_64
+          XWIN_CACHE_DIR: /home/runner/.cache/cargo-xwin
+        run: cargo xwin build --release --locked --target x86_64-pc-windows-msvc --bin nako-desktop-rune
+      - name: Save xwin CRT/SDK cache
+        if: always() && steps.xwin-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/cargo-xwin
+          key: xwin-crt-sdk-x86_64-v1
+      - name: Package zip
+        working-directory: portal/desktop-rune/target/x86_64-pc-windows-msvc/release
+        run: |
+          mkdir -p dist
+          zip -j "dist/nako-desktop-rune-${{ needs.prepare.outputs.version }}-windows-x64.zip" nako-desktop-rune.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: nako-desktop-rune-${{ matrix.target }}
-          path: portal/desktop-rune/target/release/${{ matrix.bin }}
+          name: desktop-rune-windows-x64
+          path: portal/desktop-rune/target/x86_64-pc-windows-msvc/release/dist/*.zip
+          retention-days: 1
+          compression-level: 0
+
+  build-macos:
+    needs: prepare
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: Remove unused Rust toolchains
+        run: |
+          active=$(rustup show active-toolchain | awk '{print $1}')
+          for tc in $(rustup toolchain list --quiet); do
+            [ "$tc" = "$active" ] || rustup toolchain uninstall "$tc"
+          done
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: portal/desktop-rune
+          shared-key: desktop-rune-macos-arm64
+          cache-bin: false
+          cache-on-failure: false
+          save-if: "true"
+      - name: Build macOS arm64 release
+        working-directory: portal/desktop-rune
+        env:
+          NAKO_DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
+        run: cargo build --release --locked --bin nako-desktop-rune
+      - name: Ad-hoc sign and package zip
+        working-directory: portal/desktop-rune/target/release
+        run: |
+          codesign --force --sign - nako-desktop-rune
+          mkdir -p dist
+          zip -j "dist/nako-desktop-rune-${{ needs.prepare.outputs.version }}-macos-arm64.zip" nako-desktop-rune
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-rune-macos-arm64
+          path: portal/desktop-rune/target/release/dist/*.zip
+          retention-days: 1
+          compression-level: 0
+
+  build-web:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Remove unused Rust toolchains
+        run: |
+          active=$(rustup show active-toolchain | awk '{print $1}')
+          for tc in $(rustup toolchain list --quiet); do
+            [ "$tc" = "$active" ] || rustup toolchain uninstall "$tc"
+          done
+      - name: Install wasm-bindgen
+        run: |
+          set -euo pipefail
+          wbg_ver=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("portal/desktop-rune/Cargo.lock","rb"))["package"] if p["name"]=="wasm-bindgen"))')
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${wbg_ver}/wasm-bindgen-${wbg_ver}-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/bin" --strip-components=1 "wasm-bindgen-${wbg_ver}-x86_64-unknown-linux-musl/wasm-bindgen"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: portal/desktop-rune
+          shared-key: desktop-rune-web-wasm
+          cache-bin: false
+          cache-on-failure: false
+          save-if: "true"
+      - name: Build Web wasm release
+        working-directory: portal/desktop-rune
+        env:
+          NAKO_DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
+        run: cargo rustc --release --locked --target wasm32-unknown-unknown --lib --crate-type cdylib
+      - name: Bundle and package web zip
+        working-directory: portal/desktop-rune
+        run: |
+          set -euo pipefail
+          stage="target/wasm32-unknown-unknown/release/web-dist"
+          rm -rf "$stage"
+          mkdir -p "$stage" target/wasm32-unknown-unknown/release/dist
+          wasm-bindgen --target web --remove-name-section --out-dir "$stage" --out-name app \
+            target/wasm32-unknown-unknown/release/nako_desktop_rune.wasm
+          rune_web_assets=$(cargo metadata --format-version 1 --offline --filter-platform wasm32-unknown-unknown | python3 -c '
+          import json, os, sys
+          m = json.load(sys.stdin)
+          for p in m["packages"]:
+              if p["name"] == "rune":
+                  d = os.path.join(os.path.dirname(p["manifest_path"]), "assets", "web")
+                  if os.path.isdir(d):
+                      print(d)
+                      break
+          ')
+          if [ -n "$rune_web_assets" ]; then
+            cp "$rune_web_assets"/Inter-Regular.ttf "$rune_web_assets"/Inter-Medium.ttf "$rune_web_assets"/Inter-SemiBold.ttf "$stage/"
+          fi
+          cat > "$stage/index.html" <<'HTML'
+          <!doctype html>
+          <html lang="en">
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+          <meta name="color-scheme" content="light dark">
+          <title>Nako</title>
+          <style>html,body{margin:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none;touch-action:none}#status{font:16px system-ui;padding:24px}</style>
+          <div id="status">Loading…</div>
+          <script type="module">
+          import init from './app.js';
+          try {
+              await init();
+              document.querySelector('#status').remove();
+          } catch (error) {
+              document.querySelector('#status').textContent = String(error);
+              console.error(error);
+          }
+          </script>
+          </html>
+          HTML
+          (cd "$stage" && zip -r -q "../dist/nako-desktop-rune-${{ needs.prepare.outputs.version }}-web.zip" .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-rune-web
+          path: portal/desktop-rune/target/wasm32-unknown-unknown/release/dist/*.zip
+          retention-days: 1
+          compression-level: 0
+
+  build-android:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: aarch64-linux-android
+      - name: Remove unused Rust toolchains
+        run: |
+          active=$(rustup show active-toolchain | awk '{print $1}')
+          for tc in $(rustup toolchain list --quiet); do
+            [ "$tc" = "$active" ] || rustup toolchain uninstall "$tc"
+          done
+      - name: Configure Android NDK toolchain
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$ndk" ] && [ -d "${ANDROID_HOME:-}/ndk" ]; then
+            ndk="$(ls -1d "$ANDROID_HOME"/ndk/* | sort -V | tail -n 1)"
+          fi
+          ndk_bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cc="$ndk_bin/aarch64-linux-android26-clang"
+          if [ ! -x "$cc" ]; then
+            cc="$(ls -1 "$ndk_bin"/aarch64-linux-android*-clang | sort -V | head -n 1)"
+          fi
+          {
+            echo "CC_aarch64_linux_android=$cc"
+            echo "AR_aarch64_linux_android=$ndk_bin/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$cc"
+          } >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: portal/desktop-rune
+          shared-key: desktop-rune-android-arm64
+          cache-bin: false
+          cache-on-failure: false
+          save-if: "true"
+      - name: Build Android arm64 release library
+        working-directory: portal/desktop-rune
+        env:
+          NAKO_DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
+        run: cargo rustc --release --locked --target aarch64-linux-android --lib --crate-type cdylib
+      - name: Package and sign Android APK
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          VERSION_CODE: ${{ needs.prepare.outputs.android_version_code }}
+          SO_PATH: portal/desktop-rune/target/aarch64-linux-android/release/libnako_desktop_rune.so
+          OUT_APK: portal/desktop-rune/target/aarch64-linux-android/release/dist/nako-desktop-rune-${{ needs.prepare.outputs.version }}-android-arm64.apk
+          NAKO_RUNE_ANDROID_KEYSTORE: ${{ secrets.NAKO_RUNE_ANDROID_KEYSTORE }}
+          NAKO_RUNE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.NAKO_RUNE_ANDROID_KEYSTORE_PASSWORD }}
+        run: bash scripts/release/package-desktop-rune-android.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-rune-android-arm64
+          path: portal/desktop-rune/target/aarch64-linux-android/release/dist/*.apk
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    needs: [prepare, build-windows, build-macos, build-web, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Install minisign
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-linux.tar.gz \
+            | tar -xz -C "$RUNNER_TEMP/bin" --strip-components=2 minisign-linux/x86_64/minisign
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-rune-*
+          merge-multiple: true
+          path: dist
+      - name: Sign and publish Windows + macOS + Web + Android
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          STABLE_LATEST_TAG: ${{ needs.prepare.outputs.stable_latest_tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          PUBLISHED_AT: ${{ needs.prepare.outputs.published_at }}
+          NOTES: ${{ needs.prepare.outputs.notes }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          NAKO_UPDATER_KEY: ${{ secrets.NAKO_UPDATER_KEY }}
+          NAKO_UPDATER_KEY_PASSWORD: ${{ secrets.NAKO_UPDATER_KEY_PASSWORD }}
+        run: |
+          bash scripts/release/publish-desktop-rune.sh \
+            "windows-x64=dist/nako-desktop-rune-${VERSION}-windows-x64.zip" \
+            "macos-arm64=dist/nako-desktop-rune-${VERSION}-macos-arm64.zip" \
+            "web=dist/nako-desktop-rune-${VERSION}-web.zip" \
+            "android-arm64=dist/nako-desktop-rune-${VERSION}-android-arm64.apk"

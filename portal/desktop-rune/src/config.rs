@@ -1,8 +1,12 @@
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
 pub const DEFAULT_ORIGIN: &str = "https://portal.nako.bot";
+#[cfg(target_arch = "wasm32")]
+const WEB_CONFIG_STORAGE_KEY: &str = "nako-desktop-rune.config";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -19,22 +23,6 @@ impl ThemePref {
             Self::System => system_dark,
             Self::Dark => true,
             Self::Light => false,
-        }
-    }
-
-    pub fn next(self) -> Self {
-        match self {
-            Self::System => Self::Dark,
-            Self::Dark => Self::Light,
-            Self::Light => Self::System,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::System => "Theme: Auto",
-            Self::Dark => "Theme: Dark",
-            Self::Light => "Theme: Light",
         }
     }
 }
@@ -62,10 +50,16 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn path() -> Option<PathBuf> {
-        dirs::config_dir().map(|dir| dir.join("nako-desktop-rune").join("config.json"))
+        std::env::var_os("NAKO_CONFIG_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::config_dir)
+            .map(|dir| dir.join("nako-desktop-rune").join("config.json"))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn load() -> Self {
         let mut cfg = Self::path()
             .and_then(|path| fs::read_to_string(path).ok())
@@ -87,6 +81,19 @@ impl AppConfig {
         cfg
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn load() -> Self {
+        let mut cfg = web_sys::window()
+            .and_then(|w| w.local_storage().ok().flatten())
+            .and_then(|storage| storage.get_item(WEB_CONFIG_STORAGE_KEY).ok().flatten())
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+            .unwrap_or_default();
+        cfg.origin = Some(browser_origin());
+        cfg.cookie = None;
+        cfg
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn save(&self) {
         let Some(path) = Self::path() else { return };
         if let Some(parent) = path.parent() {
@@ -101,6 +108,26 @@ impl AppConfig {
             }
         }
     }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn save(&self) {
+        let mut copy = self.clone();
+        copy.cookie = None;
+        if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+            && let Ok(json) = serde_json::to_string(&copy)
+        {
+            let _ = storage.set_item(WEB_CONFIG_STORAGE_KEY, &json);
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn browser_origin() -> String {
+    web_sys::window()
+        .and_then(|w| w.location().origin().ok())
+        .map(|o| normalize_origin(&o))
+        .filter(|o| !o.is_empty())
+        .unwrap_or_else(|| DEFAULT_ORIGIN.to_owned())
 }
 
 /// Normalizes a user-entered server URL into `scheme://host[:port]` without trailing slashes.

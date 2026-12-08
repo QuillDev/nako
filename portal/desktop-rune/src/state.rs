@@ -1,19 +1,26 @@
-use crate::backend::{BackendBridge, BackendCmd, BackendEvent, file_api_url};
+use crate::backend::{BackendBridge, BackendCmd, BackendEvent, UploadFile, file_api_url};
 use crate::config::{AppConfig, DEFAULT_ORIGIN, ThemePref, normalize_origin};
+use crate::dictation::append_transcript;
+use crate::icons::ANTIGRAVITY_SVG;
 use crate::model::{
-    AgentBuild, AgentErrorRow, ArchivedSession, BackgroundProcess, ChatGroup, CommandItem,
-    CommandNote, DesktopInfo, DocContentResponse, DocSearchHit, DocsListResponse, EnvironmentsData,
-    GatewayLogRow, HistoryMessage, Live, LiveMessage, LiveTool, McpCatalogEntry, McpList,
-    McpTestResult, Me, ModelChoice, ModelFavorite, ModelPicks, ModelPreset, ModelPresetPick,
-    ModelProvider, ModelSelection, OpenSession, Passkey, PortalRequest, ProfilesState,
-    ProviderInfo, SearchHit, SecretInfo, SessionRow, TurnTimeline, TurnTimingRow, UsageData,
-    VoiceSettings, is_image_path, model_provider_key,
+    AgentBuild, AgentErrorRow, AppUpdateState, ArchivedSession, BackgroundProcess, ChatGroup,
+    CommandItem, CommandNote, DesktopInfo, DictationModel, DictationState, DictationUpdate,
+    DocContentResponse, DocSearchHit, DocsListResponse, EnvironmentsData, GatewayLogRow,
+    GroupArchiveIdleResult, GroupCounts, GroupOverviewData, GroupThread, HistoryMessage, Live,
+    LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me, ModelChoice, ModelFavorite,
+    ModelPicks, ModelPreset, ModelPresetPick, ModelProvider, ModelSelection, OpenSession, Passkey,
+    PortalRequest, ProfilesState, ProviderAccount, ProviderInfo, SearchHit, SecretInfo, SessionRow,
+    TurnStep, TurnTimeline, TurnTimingRow, UsageAccount, UsageData, UsageProvider,
+    UsageResetOption, UsageResets, UsageWindow, VoiceSettings, is_image_path, latest_mini_messages,
+    model_provider_key,
 };
-use rune::{Image, ImageCache, TextEdit, Tx};
+use rune::{ClipboardContent, FileHandle, Image, ImageCache, PointerPress, TextEdit, Tx};
+use rune_kit::{ImageZoom, KitTheme};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const NAKO_AVATAR_PNG: &[u8] = include_bytes!("../assets/nako.png");
 
@@ -71,8 +78,11 @@ pub enum ActiveRoute {
 
 #[derive(Clone, Debug)]
 pub struct PendingAttachment {
+    pub key: String,
     pub path: PathBuf,
     pub name: String,
+    pub handle: Option<FileHandle>,
+    pub bytes: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug)]
@@ -81,6 +91,82 @@ pub struct ModelConfirmState {
     pub pick: ModelSelection,
     pub confirmation: String,
     pub message: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub enum ActiveModal {
+    #[default]
+    None,
+    Search,
+    RenameChat {
+        session_id: String,
+    },
+    GroupPicker {
+        session_id: String,
+    },
+    RenameGroup {
+        group_id: String,
+    },
+    ModelConfirm(ModelConfirmState),
+    EditPreset(ModelPreset),
+    ProviderDetail {
+        slug: String,
+        replacing: bool,
+    },
+    AddProvider,
+    SecretDetail {
+        name: String,
+        replacing: bool,
+    },
+    NewSecret,
+    ProcessLog {
+        pid: String,
+        output: String,
+    },
+    Lightbox {
+        url: String,
+    },
+    UpdateReady,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ActivePopover {
+    #[default]
+    None,
+    ChatContext {
+        session_id: String,
+        point: PointerPress,
+    },
+    GroupContext {
+        group_id: String,
+        point: PointerPress,
+    },
+    ModelPicker,
+    EffortPicker,
+    SpeedPicker,
+    Processes,
+    DefaultModelPicker,
+    SlackJudgePicker,
+    DictationModelPicker,
+    VersionDetails,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DictationPhase {
+    #[default]
+    Idle,
+    Starting,
+    Recording,
+    Transcribing,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DictationUiState {
+    pub server: Option<DictationState>,
+    pub models: Vec<DictationModel>,
+    pub phase: DictationPhase,
+    pub elapsed_secs: u32,
+    pub level: f32,
 }
 
 #[derive(Default)]
@@ -96,11 +182,9 @@ pub struct SettingsState {
     pub profiles: Option<ProfilesState>,
     pub slack_judge: Option<ModelChoice>,
     pub voice: Option<VoiceSettings>,
-    pub default_model_picker_open: bool,
     pub default_model_filter: TextEdit,
-    pub slack_judge_picker_open: bool,
-    // Preset editor modal
-    pub editing_preset: Option<ModelPreset>,
+    pub dictation_model_filter: TextEdit,
+    // Preset editor inputs
     pub preset_name_input: TextEdit,
     pub preset_icon_input: TextEdit,
     pub preset_model_filter: TextEdit,
@@ -112,7 +196,7 @@ pub struct SettingsState {
     pub errors_loading: bool,
     // Performance
     pub timings: Vec<TurnTimingRow>,
-    pub timings_before: Option<i64>,
+    pub timings_before: Option<f64>,
     pub timings_loading: bool,
     pub timeline: Option<TurnTimeline>,
     // Usage
@@ -121,7 +205,7 @@ pub struct SettingsState {
     pub usage_loading: bool,
     // Gateway Logs
     pub log_rows: Vec<GatewayLogRow>,
-    pub log_before: Option<i64>,
+    pub log_before: Option<f64>,
     pub log_loading: bool,
     pub log_platform: String,
     pub log_kind: String,
@@ -131,19 +215,19 @@ pub struct SettingsState {
     // Providers
     pub providers: Option<Vec<ProviderInfo>>,
     pub providers_unavailable: bool,
-    pub provider_key_slug: Option<String>,
     pub provider_key_input: TextEdit,
+    pub provider_key_revealed: bool,
+    pub add_provider_filter: TextEdit,
     // Secrets
     pub secrets: Option<Vec<SecretInfo>>,
     pub secrets_unavailable: bool,
     pub secrets_filter: TextEdit,
-    pub selected_secret: Option<String>,
-    pub secret_replace_mode: bool,
     pub secret_replace_input: TextEdit,
-    pub new_secret_open: bool,
+    pub secret_replace_revealed: bool,
     pub new_secret_name: TextEdit,
     pub new_secret_note: TextEdit,
     pub new_secret_value: TextEdit,
+    pub new_secret_revealed: bool,
     // MCP
     pub mcp: Option<McpList>,
     pub mcp_unavailable: bool,
@@ -164,7 +248,6 @@ pub struct SettingsState {
     pub environments_loaded: bool,
 }
 
-#[derive(Default)]
 pub struct DocsState {
     pub list: Option<DocsListResponse>,
     pub loading_list: bool,
@@ -175,10 +258,56 @@ pub struct DocsState {
     pub active_doc_id: Option<String>,
     pub content: Option<DocContentResponse>,
     pub loading_doc: bool,
+    pub rail_open: bool,
+}
+
+impl Default for DocsState {
+    fn default() -> Self {
+        Self {
+            list: None,
+            loading_list: false,
+            search_input: TextEdit::default(),
+            search_hits: Vec::new(),
+            searching: false,
+            folded_folders: HashSet::new(),
+            active_doc_id: None,
+            content: None,
+            loading_doc: false,
+            rail_open: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GroupDockStage {
+    #[default]
+    Addon,
+    List,
+    Chat,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GroupDockState {
+    pub stage: GroupDockStage,
+    pub mini_id: Option<String>,
+    pub show_archived: bool,
+    pub archive_preview: Option<GroupArchiveIdleResult>,
+    pub archive_busy: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MiniThreadCache {
+    pub messages: Vec<HistoryMessage>,
+    pub refresh_from: Option<i64>,
+    pub running: bool,
+    pub live: Option<Live>,
+    pub loaded: bool,
+    pub error: Option<String>,
 }
 
 pub struct AppState {
     pub config: AppConfig,
+    pub kit_theme: KitTheme,
     pub screen: Screen,
     pub route: ActiveRoute,
     pub last_chat_route: Option<String>,
@@ -189,6 +318,7 @@ pub struct AppState {
     pub me: Option<Me>,
     pub connected: bool,
     pub linked: bool,
+    pub connection_settled: bool,
     pub agent: Option<AgentBuild>,
     pub signing_in: bool,
     pub auth_error: Option<String>,
@@ -196,28 +326,33 @@ pub struct AppState {
 
     // Sidebar state
     pub sidebar_open: bool,
+    pub mobile_drawer_open: bool,
+    pub settings_mobile_detail: bool,
     pub sessions: Vec<SessionRow>,
     pub archived_sessions: Vec<ArchivedSession>,
     pub sessions_loaded: bool,
     pub groups: Vec<ChatGroup>,
-    pub folded_groups: HashSet<String>,
-    pub actions_menu_session: Option<String>,
-    pub group_menu_id: Option<String>,
+    pub group_overviews: HashMap<String, GroupOverviewData>,
+    pub group_overview_sync: HashMap<String, String>,
+    pub mini_threads: HashMap<String, MiniThreadCache>,
+    pub group_dock: GroupDockState,
 
     // Open chat state
     pub current: Option<OpenSession>,
+    pub session_cache: HashMap<String, OpenSession>,
+    pub session_cache_order: Vec<String>,
     pub loading_session: bool,
     pub loading_older: bool,
+    pub chat_at_bottom: bool,
     pub live: Live,
     pub command_notes: HashMap<String, Vec<CommandNote>>,
     pub expanded_tools: HashSet<String>,
     pub expanded_reasoning: HashSet<String>,
     pub expanded_system: HashSet<String>,
+    pub expanded_handoff: HashSet<String>,
     pub clarify_answers: HashMap<String, HashMap<String, TextEdit>>,
     pub revealed_secrets: HashMap<String, String>,
     pub processes: Vec<BackgroundProcess>,
-    pub processes_open: bool,
-    pub process_log: Option<(String, String)>,
 
     // In-chat Find (Ctrl/Cmd+F)
     pub chat_find_open: bool,
@@ -235,43 +370,46 @@ pub struct AppState {
     pub session_models: HashMap<String, ModelChoice>,
     pub model_picks: ModelPicks,
     pub new_chat_model: Option<ModelSelection>,
-    pub model_picker_open: bool,
     pub model_filter: TextEdit,
-    pub effort_popover_open: bool,
-    pub speed_popover_open: bool,
-    pub model_confirm: Option<ModelConfirmState>,
     pub secret_dock_input: TextEdit,
     pub secret_dock_revealed: bool,
+    pub dictation: DictationUiState,
     pub next_client_id: u64,
 
-    // Dialogs & overlays
-    pub search_open: bool,
+    // Explicit modal & popover state machines
+    pub modal: ActiveModal,
+    pub popover: ActivePopover,
+    pub version_trigger_hovered: bool,
+    pub version_popover_hovered: bool,
+    pub app_update: AppUpdateState,
+
+    // Dialog input buffers
     pub search_input: TextEdit,
     pub search_hits: Vec<SearchHit>,
     pub search_loading: bool,
-    pub rename_target: Option<String>,
     pub rename_input: TextEdit,
-    pub group_picker_session: Option<String>,
     pub group_picker_input: TextEdit,
-    pub group_rename_id: Option<String>,
     pub group_rename_input: TextEdit,
-    pub lightbox_url: Option<String>,
+    pub image_zoom: ImageZoom,
 
     // Settings & Docs
     pub settings: SettingsState,
     pub docs: DocsState,
 
-    // Images (bundled avatar + fetched authenticated chat media)
+    // Images (bundled avatar + antigravity SVG + fetched authenticated chat media)
     pub image_cache: ImageCache,
     pub avatar_image: Image,
+    pub antigravity_image: Image,
     pub fetched_images: HashMap<String, Image>,
     pub inflight_images: HashSet<String>,
+    pub failed_images: HashSet<String>,
     pub demo_mode: bool,
 }
 
 impl AppState {
     pub fn new(waker: Arc<dyn Fn() + Send + Sync>) -> Self {
         let config = AppConfig::load();
+        let kit_theme = crate::theme::nako_theme(config.theme);
         let initial_origin = config
             .origin
             .clone()
@@ -280,8 +418,11 @@ impl AppState {
 
         let image_cache = ImageCache::new(waker);
         let avatar_image = image_cache.load(Arc::<[u8]>::from(NAKO_AVATAR_PNG));
+        let antigravity_image = image_cache.svg(Arc::<[u8]>::from(ANTIGRAVITY_SVG), 48.0, 2.0);
 
-        let screen = if config.origin.is_some() && config.cookie.is_some() {
+        let screen = if cfg!(target_arch = "wasm32")
+            || (config.origin.is_some() && config.cookie.is_some())
+        {
             Screen::Main
         } else if config.origin.is_some() {
             Screen::SignIn
@@ -291,7 +432,10 @@ impl AppState {
 
         Self {
             sidebar_open: config.sidebar_open,
+            mobile_drawer_open: false,
+            settings_mobile_detail: false,
             config,
+            kit_theme,
             screen,
             route: ActiveRoute::NewChat,
             last_chat_route: None,
@@ -300,6 +444,7 @@ impl AppState {
             me: None,
             connected: false,
             linked: false,
+            connection_settled: false,
             agent: None,
             signing_in: false,
             auth_error: None,
@@ -308,22 +453,25 @@ impl AppState {
             archived_sessions: Vec::new(),
             sessions_loaded: false,
             groups: Vec::new(),
-            folded_groups: HashSet::new(),
-            actions_menu_session: None,
-            group_menu_id: None,
+            group_overviews: HashMap::new(),
+            group_overview_sync: HashMap::new(),
+            mini_threads: HashMap::new(),
+            group_dock: GroupDockState::default(),
             current: None,
+            session_cache: HashMap::new(),
+            session_cache_order: Vec::new(),
             loading_session: false,
             loading_older: false,
+            chat_at_bottom: true,
             live: Live::default(),
             command_notes: HashMap::new(),
             expanded_tools: HashSet::new(),
             expanded_reasoning: HashSet::new(),
             expanded_system: HashSet::new(),
+            expanded_handoff: HashSet::new(),
             clarify_answers: HashMap::new(),
             revealed_secrets: HashMap::new(),
             processes: Vec::new(),
-            processes_open: false,
-            process_log: None,
             chat_find_open: false,
             chat_find_input: TextEdit::default(),
             chat_find_idx: 0,
@@ -337,25 +485,23 @@ impl AppState {
             session_models: HashMap::new(),
             model_picks: ModelPicks::default(),
             new_chat_model: None,
-            model_picker_open: false,
             model_filter: TextEdit::default(),
-            effort_popover_open: false,
-            speed_popover_open: false,
-            model_confirm: None,
             secret_dock_input: TextEdit::default(),
             secret_dock_revealed: false,
+            dictation: DictationUiState::default(),
             next_client_id: 1,
-            search_open: false,
+            modal: ActiveModal::None,
+            popover: ActivePopover::None,
+            version_trigger_hovered: false,
+            version_popover_hovered: false,
+            app_update: AppUpdateState::Idle,
             search_input: TextEdit::default(),
             search_hits: Vec::new(),
             search_loading: false,
-            rename_target: None,
             rename_input: TextEdit::default(),
-            group_picker_session: None,
             group_picker_input: TextEdit::default(),
-            group_rename_id: None,
             group_rename_input: TextEdit::default(),
-            lightbox_url: None,
+            image_zoom: ImageZoom::new(),
             settings: SettingsState {
                 signoff_on: true,
                 ..SettingsState::default()
@@ -363,8 +509,10 @@ impl AppState {
             docs: DocsState::default(),
             image_cache,
             avatar_image,
+            antigravity_image,
             fetched_images: HashMap::new(),
             inflight_images: HashSet::new(),
+            failed_images: HashSet::new(),
             demo_mode: false,
         }
     }
@@ -373,13 +521,23 @@ impl AppState {
         self.backend = Some(bridge);
         if !self.demo_mode
             && let Some(origin) = self.config.origin.clone()
-            && self.config.cookie.is_some()
+            && (cfg!(target_arch = "wasm32") || self.config.cookie.is_some())
         {
             self.send_cmd(BackendCmd::Connect {
                 origin,
                 cookie: self.config.cookie.clone(),
             });
         }
+    }
+
+    pub fn retry_web_connect(&mut self) {
+        self.auth_error = None;
+        self.screen = Screen::Main;
+        let origin = self.origin_str();
+        self.send_cmd(BackendCmd::Connect {
+            origin,
+            cookie: None,
+        });
     }
 
     pub fn send_cmd(&self, cmd: BackendCmd) {
@@ -395,12 +553,9 @@ impl AppState {
             .unwrap_or_else(|| DEFAULT_ORIGIN.to_owned())
     }
 
-    pub fn is_dark(&self, system_dark: bool) -> bool {
-        self.config.theme.is_dark(system_dark)
-    }
-
     pub fn set_theme(&mut self, pref: ThemePref) {
         self.config.theme = pref;
+        self.kit_theme = crate::theme::nako_theme(pref);
         if !self.demo_mode {
             self.config.save();
         }
@@ -413,11 +568,47 @@ impl AppState {
         }
     }
 
-    pub fn toggle_sidebar(&mut self) {
+    pub fn toggle_sidebar(&mut self, tx: &mut Tx) {
         self.sidebar_open = !self.sidebar_open;
         self.config.sidebar_open = self.sidebar_open;
         if !self.demo_mode {
             self.config.save();
+        }
+        tx.instant();
+        if self.chat_at_bottom && matches!(self.route, ActiveRoute::Chat(_)) {
+            tx.scroll_to_bottom_instant("chat-scroll");
+        }
+    }
+
+    pub fn cache_session(&mut self, session: OpenSession) {
+        if self.demo_mode || session.session.is_empty() {
+            return;
+        }
+        const MAX_CACHED_SESSIONS: usize = 20;
+        let id = session.session.clone();
+        self.session_cache.insert(id.clone(), session);
+        self.session_cache_order.retain(|x| x != &id);
+        self.session_cache_order.push(id);
+        while self.session_cache_order.len() > MAX_CACHED_SESSIONS {
+            let oldest = self.session_cache_order.remove(0);
+            self.session_cache.remove(&oldest);
+        }
+    }
+
+    pub fn invalidate_cached_session(&mut self, session_id: &str) {
+        self.session_cache.remove(session_id);
+        self.session_cache_order.retain(|x| x != session_id);
+    }
+
+    pub fn open_mobile_drawer(&mut self) {
+        self.close_popovers();
+        self.mobile_drawer_open = true;
+    }
+
+    pub fn close_mobile_drawer(&mut self) {
+        if self.mobile_drawer_open {
+            self.mobile_drawer_open = false;
+            self.close_popovers();
         }
     }
 
@@ -472,85 +663,275 @@ impl AppState {
     pub fn sign_out(&mut self) {
         self.config.cookie = None;
         self.config.save();
+        self.mobile_drawer_open = false;
+        self.dictation = DictationUiState::default();
         self.sessions.clear();
         self.current = None;
+        self.session_cache.clear();
+        self.session_cache_order.clear();
+        self.failed_images.clear();
         self.me = None;
         self.linked = false;
         self.connected = false;
+        self.connection_settled = false;
         self.screen = Screen::SignIn;
         self.send_cmd(BackendCmd::SignOut);
     }
 
     pub fn close_popovers(&mut self) {
-        self.actions_menu_session = None;
-        self.group_menu_id = None;
-        self.model_picker_open = false;
-        self.effort_popover_open = false;
-        self.speed_popover_open = false;
-        self.processes_open = false;
-        self.settings.default_model_picker_open = false;
-        self.settings.slack_judge_picker_open = false;
+        self.popover = ActivePopover::None;
+        self.version_trigger_hovered = false;
+        self.version_popover_hovered = false;
+    }
+
+    pub fn close_modal(&mut self) {
+        self.modal = ActiveModal::None;
+    }
+
+    pub fn check_app_update(&mut self) {
+        if self.demo_mode || cfg!(target_arch = "wasm32") {
+            return;
+        }
+        if matches!(
+            self.app_update,
+            AppUpdateState::Checking
+                | AppUpdateState::Downloading { .. }
+                | AppUpdateState::Installing { .. }
+        ) {
+            return;
+        }
+        self.send_cmd(BackendCmd::CheckAppUpdate { manual: true });
+    }
+
+    pub fn install_app_update(&mut self) {
+        if let AppUpdateState::Ready {
+            version,
+            staged_path,
+            ..
+        } = self.app_update.clone()
+        {
+            self.close_popovers();
+            self.close_modal();
+            self.send_cmd(BackendCmd::InstallAppUpdate {
+                staged_path,
+                version,
+            });
+        }
+    }
+
+    pub fn open_provider_detail(&mut self, slug: String) {
+        self.settings.provider_key_input = TextEdit::default();
+        self.settings.provider_key_revealed = false;
+        self.modal = ActiveModal::ProviderDetail {
+            slug,
+            replacing: false,
+        };
+    }
+
+    pub fn open_add_provider(&mut self) {
+        self.settings.add_provider_filter = TextEdit::default();
+        self.modal = ActiveModal::AddProvider;
+    }
+
+    pub fn open_secret_detail(&mut self, name: String) {
+        self.settings.secret_replace_input = TextEdit::default();
+        self.settings.secret_replace_revealed = false;
+        self.modal = ActiveModal::SecretDetail {
+            name,
+            replacing: false,
+        };
+    }
+
+    pub fn open_new_secret(&mut self, initial_name: String) {
+        self.settings.new_secret_name = TextEdit::new(initial_name);
+        self.settings.new_secret_note = TextEdit::default();
+        self.settings.new_secret_value = TextEdit::default();
+        self.settings.new_secret_revealed = false;
+        self.modal = ActiveModal::NewSecret;
+    }
+
+    pub fn open_lightbox(&mut self, url: String) {
+        self.image_zoom.reset();
+        self.modal = ActiveModal::Lightbox { url };
+    }
+
+    fn clear_live_tool_expansions(&mut self, session: &str) {
+        let prefix = format!("live-tools-{session}-");
+        self.expanded_tools.retain(|key| !key.starts_with(&prefix));
     }
 
     pub fn open_new_chat(&mut self, tx: &mut Tx) {
         self.save_current_draft();
+        if let Some(prev) = self.current.take() {
+            self.cache_session(prev);
+        }
+        self.mobile_drawer_open = false;
         self.route = ActiveRoute::NewChat;
-        self.current = None;
         self.live = Live::default();
         self.loading_session = false;
+        self.loading_older = false;
+        self.chat_at_bottom = true;
         self.chat_find_open = false;
         self.processes.clear();
+        self.group_dock = GroupDockState::default();
         self.close_popovers();
         self.restore_draft("new");
         self.send_cmd(BackendCmd::Watch {
             session: None,
             looking: true,
         });
+        tx.settle();
         tx.set_title("Nako");
         tx.focus_when_shown("composer-input", false);
     }
 
     pub fn open_session(&mut self, id: String, tx: &mut Tx) {
-        if matches!(&self.route, ActiveRoute::Chat(cur) if cur == &id) && self.current.is_some() {
+        self.mobile_drawer_open = false;
+        if matches!(&self.route, ActiveRoute::Chat(cur) if cur == &id)
+            && self.current.as_ref().is_some_and(|c| c.session == id)
+        {
             return;
         }
         self.save_current_draft();
+        if !self.demo_mode
+            && let Some(prev) = self.current.take()
+        {
+            self.cache_session(prev);
+        }
         self.route = ActiveRoute::Chat(id.clone());
         self.last_chat_route = Some(id.clone());
-        self.loading_session = !self.demo_mode;
         self.loading_older = false;
+        self.chat_at_bottom = true;
         self.live = Live::default();
         self.chat_find_open = false;
         self.processes.clear();
-        self.process_log = None;
+        if matches!(self.modal, ActiveModal::ProcessLog { .. }) {
+            self.modal = ActiveModal::None;
+        }
         self.secret_dock_input = TextEdit::default();
         self.secret_dock_revealed = false;
+        self.group_dock = GroupDockState::default();
         self.close_popovers();
         self.restore_draft(&id);
+        tx.settle();
 
+        let mut switched_title = None;
         if let Some(row) = self.sessions.iter_mut().find(|r| r.id == id) {
             row.finished = Some(false);
             row.unread = Some(false);
+            switched_title = Some(row.title.clone());
             tx.set_title(format!("{} - Nako", row.title));
         }
 
-        if !self.demo_mode {
+        if self.demo_mode {
+            self.loading_session = false;
+            if let Some(ref mut cur) = self.current {
+                cur.session = id.clone();
+                if let Some(title) = switched_title {
+                    cur.title = title;
+                }
+            }
+        } else if let Some(mut cached) = self.session_cache.get(&id).cloned() {
+            if cached.title.is_empty()
+                && let Some(title) = switched_title
+            {
+                cached.title = title;
+            }
+            let since = cached.effective_refresh_from();
+            if cached.running
+                && let Some(live) = cached.live.clone()
+            {
+                self.live = live;
+            }
+            self.current = Some(cached);
+            self.loading_session = false;
+            self.ensure_chat_images();
+            tx.scroll_to_bottom_instant("chat-scroll");
             self.send_cmd(BackendCmd::Watch {
                 session: Some(id.clone()),
                 looking: true,
             });
-            self.send_cmd(BackendCmd::LoadSession { id, refresh: false });
+            self.send_cmd(BackendCmd::LoadSession {
+                id,
+                refresh: true,
+                since,
+            });
+            self.ensure_group_overview(false);
+        } else {
+            self.current = None;
+            self.loading_session = true;
+            self.send_cmd(BackendCmd::Watch {
+                session: Some(id.clone()),
+                looking: true,
+            });
+            self.send_cmd(BackendCmd::LoadSession {
+                id,
+                refresh: false,
+                since: None,
+            });
+            self.ensure_group_overview(false);
         }
     }
 
+    pub fn refresh_session(&self, id: String) {
+        let since = self
+            .current
+            .as_ref()
+            .filter(|c| c.session == id)
+            .and_then(OpenSession::effective_refresh_from);
+        self.send_cmd(BackendCmd::LoadSession {
+            id,
+            refresh: true,
+            since,
+        });
+    }
+
+    pub fn load_older(&mut self) {
+        if self.loading_older || self.loading_session || self.demo_mode {
+            return;
+        }
+        let Some(ref cur) = self.current else {
+            return;
+        };
+        if !matches!(&self.route, ActiveRoute::Chat(id) if id == &cur.session) {
+            return;
+        }
+        let Some(before) = cur.older_cursor() else {
+            return;
+        };
+        self.loading_older = true;
+        self.send_cmd(BackendCmd::LoadOlder {
+            id: cur.session.clone(),
+            before,
+        });
+    }
+
     pub fn open_settings(&mut self, page: SettingsPage, tx: &mut Tx) {
+        self.open_settings_inner(page, true, tx);
+    }
+
+    pub fn open_settings_menu(&mut self, tx: &mut Tx) {
+        let page = match self.route {
+            ActiveRoute::Settings(p) => p,
+            _ => SettingsPage::General,
+        };
+        self.open_settings_inner(page, false, tx);
+    }
+
+    fn open_settings_inner(&mut self, page: SettingsPage, mobile_detail: bool, tx: &mut Tx) {
+        if self.dictation_is_capturing() {
+            self.cancel_dictation();
+        }
         if let ActiveRoute::Chat(ref id) = self.route {
             self.last_chat_route = Some(id.clone());
         }
         self.save_current_draft();
+        self.mobile_drawer_open = false;
+        self.settings_mobile_detail = mobile_detail;
         self.route = ActiveRoute::Settings(page);
         self.settings.notice = None;
         self.close_popovers();
+        tx.settle();
         tx.set_title(format!("Settings · {} - Nako", page.label()));
         if !self.demo_mode {
             self.load_settings_page(page);
@@ -558,24 +939,21 @@ impl AppState {
     }
 
     pub fn open_docs(&mut self, tx: &mut Tx) {
+        if self.dictation_is_capturing() {
+            self.cancel_dictation();
+        }
         if let ActiveRoute::Chat(ref id) = self.route {
             self.last_chat_route = Some(id.clone());
         }
         self.save_current_draft();
+        self.mobile_drawer_open = false;
         self.route = ActiveRoute::Docs;
         self.close_popovers();
+        tx.settle();
         tx.set_title("Docs - Nako");
         if !self.demo_mode && self.docs.list.is_none() && !self.docs.loading_list {
             self.docs.loading_list = true;
             self.send_cmd(BackendCmd::LoadDocsList);
-        }
-    }
-
-    pub fn back_from_page(&mut self, tx: &mut Tx) {
-        if let Some(id) = self.last_chat_route.clone() {
-            self.open_session(id, tx);
-        } else {
-            self.open_new_chat(tx);
         }
     }
 
@@ -599,6 +977,9 @@ impl AppState {
                 self.send_cmd(BackendCmd::LoadSlackJudge);
                 self.send_cmd(BackendCmd::RefreshModelPicks);
                 self.send_cmd(BackendCmd::LoadVoice);
+                self.send_cmd(BackendCmd::LoadDictation {
+                    include_models: true,
+                });
             }
             SettingsPage::Errors => {
                 self.settings.errors_loading = true;
@@ -644,7 +1025,7 @@ impl AppState {
         }
     }
 
-    pub fn trigger_gateway_log_load(&mut self, before: Option<i64>) {
+    pub fn trigger_gateway_log_load(&mut self, before: Option<f64>) {
         self.settings.log_loading = true;
         self.send_cmd(BackendCmd::LoadGatewayLog {
             platform: (!self.settings.log_platform.is_empty())
@@ -657,11 +1038,183 @@ impl AppState {
     }
 
     fn current_draft_key(&self) -> Option<String> {
+        if self.group_dock.stage == GroupDockStage::Chat
+            && let Some(ref mini_id) = self.group_dock.mini_id
+        {
+            return Some(mini_id.clone());
+        }
         match &self.route {
             ActiveRoute::NewChat => Some("new".to_owned()),
             ActiveRoute::Chat(id) => Some(id.clone()),
             ActiveRoute::Settings(_) | ActiveRoute::Docs => None,
         }
+    }
+
+    pub fn current_session_id(&self) -> Option<&str> {
+        match &self.route {
+            ActiveRoute::Chat(id) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn current_session_group(&self) -> Option<&ChatGroup> {
+        let sid = self.current_session_id()?;
+        self.sessions
+            .iter()
+            .find(|r| r.id == sid)
+            .and_then(|r| r.group.as_ref())
+    }
+
+    fn group_sync_signature(&self, group_id: &str) -> String {
+        self.sessions
+            .iter()
+            .filter(|s| s.group.as_ref().is_some_and(|g| g.id == group_id))
+            .map(|s| {
+                format!(
+                    "{}:{}:{}:{}:{}:{}",
+                    s.id,
+                    s.status.as_deref().unwrap_or(""),
+                    s.group_status.as_deref().unwrap_or(""),
+                    if s.finished.unwrap_or(false) { 1 } else { 0 },
+                    s.title,
+                    s.group
+                        .as_ref()
+                        .and_then(|g| g.lead_session.as_deref())
+                        .unwrap_or(""),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    pub fn ensure_group_overview(&mut self, force: bool) {
+        if self.demo_mode {
+            return;
+        }
+        let Some(group_id) = self.current_session_group().map(|g| g.id.clone()) else {
+            return;
+        };
+        let sig = self.group_sync_signature(&group_id);
+        let changed = self
+            .group_overview_sync
+            .get(&group_id)
+            .is_none_or(|prev| prev != &sig);
+        if force || changed || !self.group_overviews.contains_key(&group_id) {
+            self.group_overview_sync.insert(group_id.clone(), sig);
+            self.send_cmd(BackendCmd::LoadGroupOverview { group: group_id });
+        }
+    }
+
+    pub fn set_group_lead(&mut self, group_id: String, lead_session: Option<String>) {
+        self.close_popovers();
+        for row in &mut self.sessions {
+            if let Some(ref mut g) = row.group
+                && g.id == group_id
+            {
+                g.lead_session = lead_session.clone();
+            }
+        }
+        for g in &mut self.groups {
+            if g.id == group_id {
+                g.lead_session = lead_session.clone();
+            }
+        }
+        if let Some(ov) = self.group_overviews.get_mut(&group_id) {
+            ov.lead_session = lead_session.clone();
+            ov.group.lead_session = lead_session.clone();
+        }
+        if !self.demo_mode {
+            self.send_cmd(BackendCmd::UpdateGroup {
+                group: group_id,
+                body: json!({ "lead_session": lead_session }),
+            });
+        }
+    }
+
+    pub fn toggle_group_dock_list(&mut self, tx: &mut Tx) {
+        self.group_dock.stage = if self.group_dock.stage == GroupDockStage::List {
+            GroupDockStage::Addon
+        } else {
+            GroupDockStage::List
+        };
+        tx.follow_edge();
+        if self.group_dock.stage == GroupDockStage::List {
+            self.ensure_group_overview(true);
+        }
+    }
+
+    pub fn open_mini_thread(&mut self, session_id: String, tx: &mut Tx) {
+        self.save_current_draft();
+        self.group_dock.mini_id = Some(session_id.clone());
+        self.group_dock.stage = GroupDockStage::Chat;
+        self.restore_draft(&session_id);
+        tx.follow_edge();
+        if !self.demo_mode {
+            let since = self
+                .mini_threads
+                .get(&session_id)
+                .and_then(|c| c.refresh_from);
+            self.send_cmd(BackendCmd::LoadMiniThread {
+                session: session_id,
+                since,
+            });
+        }
+    }
+
+    pub fn close_mini_to_list(&mut self, tx: &mut Tx) {
+        self.save_current_draft();
+        self.group_dock.stage = GroupDockStage::List;
+        self.group_dock.mini_id = None;
+        if let Some(key) = self.current_draft_key() {
+            self.restore_draft(&key);
+        }
+        tx.follow_edge();
+    }
+
+    pub fn collapse_group_dock(&mut self, tx: &mut Tx) {
+        self.save_current_draft();
+        self.group_dock.stage = GroupDockStage::Addon;
+        self.group_dock.mini_id = None;
+        if let Some(key) = self.current_draft_key() {
+            self.restore_draft(&key);
+        }
+        tx.follow_edge();
+    }
+
+    pub fn step_back_group_dock(&mut self, tx: &mut Tx) -> bool {
+        match self.group_dock.stage {
+            GroupDockStage::Chat => {
+                self.close_mini_to_list(tx);
+                true
+            }
+            GroupDockStage::List => {
+                self.collapse_group_dock(tx);
+                true
+            }
+            GroupDockStage::Addon => false,
+        }
+    }
+
+    pub fn preview_archive_idle(&mut self, group_id: String) {
+        if self.group_dock.archive_busy || self.demo_mode {
+            return;
+        }
+        self.group_dock.archive_busy = true;
+        self.send_cmd(BackendCmd::ArchiveIdleInGroup {
+            group: group_id,
+            dry_run: true,
+        });
+    }
+
+    pub fn confirm_archive_idle(&mut self, group_id: String) {
+        if self.group_dock.archive_busy || self.demo_mode {
+            return;
+        }
+        self.group_dock.archive_busy = true;
+        self.send_cmd(BackendCmd::ArchiveIdleInGroup {
+            group: group_id,
+            dry_run: false,
+        });
     }
 
     fn save_current_draft(&mut self) {
@@ -766,7 +1319,7 @@ impl AppState {
         } else {
             effort
         };
-        self.effort_popover_open = false;
+        self.close_popovers();
         let pick = ModelSelection {
             effort: Some(val),
             ..Default::default()
@@ -780,7 +1333,7 @@ impl AppState {
         } else {
             speed
         };
-        self.speed_popover_open = false;
+        self.close_popovers();
         let pick = ModelSelection {
             speed: Some(val),
             ..Default::default()
@@ -789,7 +1342,7 @@ impl AppState {
     }
 
     pub fn reset_chat_model(&mut self) {
-        self.model_picker_open = false;
+        self.close_popovers();
         match &self.route {
             ActiveRoute::Chat(id) => {
                 self.send_cmd(BackendCmd::SetSessionModel {
@@ -808,7 +1361,7 @@ impl AppState {
     }
 
     fn apply_chat_model_pick(&mut self, pick: ModelSelection) {
-        self.model_picker_open = false;
+        self.close_popovers();
         match &self.route {
             ActiveRoute::Chat(id) => {
                 if self.demo_mode {
@@ -858,7 +1411,7 @@ impl AppState {
     }
 
     pub fn confirm_model_switch(&mut self) {
-        if let Some(mut conf) = self.model_confirm.take() {
+        if let ActiveModal::ModelConfirm(mut conf) = std::mem::take(&mut self.modal) {
             conf.pick.confirm = Some(conf.confirmation);
             self.send_cmd(BackendCmd::SetSessionModel {
                 session: conf.session_id,
@@ -902,13 +1455,56 @@ impl AppState {
         if text.is_empty() && self.attachments.is_empty() {
             return;
         }
-        let files: Vec<PathBuf> = self.attachments.drain(..).map(|a| a.path).collect();
+        let files: Vec<UploadFile> = self
+            .attachments
+            .drain(..)
+            .map(|a| {
+                if let Some(bytes) = a.bytes {
+                    UploadFile::Bytes {
+                        name: a.name,
+                        bytes,
+                    }
+                } else if let Some(handle) = a.handle {
+                    UploadFile::Handle(handle)
+                } else {
+                    UploadFile::Path(a.path)
+                }
+            })
+            .collect();
         self.composer = TextEdit::default();
         self.composer_menu_idx = 0;
         if let Some(key) = self.current_draft_key() {
             self.drafts.remove(&key);
         }
         self.banner_error = None;
+
+        if self.group_dock.stage == GroupDockStage::Chat
+            && let Some(mini_id) = self.group_dock.mini_id.clone()
+            && let Some(group_id) = self.current_session_group().map(|g| g.id.clone())
+        {
+            let entry = self.mini_threads.entry(mini_id.clone()).or_default();
+            entry.loaded = true;
+            entry.messages.push(HistoryMessage::User {
+                text: text.clone(),
+                row_id: None,
+                timestamp: Some(chrono::Utc::now().timestamp() as f64),
+                images: None,
+                steered: Some(entry.running),
+                sender: None,
+                origin: None,
+            });
+            entry.running = true;
+            if !self.demo_mode {
+                self.send_cmd(BackendCmd::SendMiniMessage {
+                    session: mini_id,
+                    group: group_id,
+                    text,
+                    files,
+                });
+            }
+            tx.scroll_to_bottom("group-mini-scroll");
+            return;
+        }
 
         if let ActiveRoute::Chat(ref session_id) = self.route
             && files.is_empty()
@@ -1007,6 +1603,14 @@ impl AppState {
     }
 
     pub fn stop_turn(&mut self) {
+        if self.group_dock.stage == GroupDockStage::Chat
+            && let Some(ref mini_id) = self.group_dock.mini_id
+        {
+            self.send_cmd(BackendCmd::StopTurn {
+                session: mini_id.clone(),
+            });
+            return;
+        }
         if let ActiveRoute::Chat(ref id) = self.route {
             self.send_cmd(BackendCmd::StopTurn {
                 session: id.clone(),
@@ -1025,9 +1629,52 @@ impl AppState {
                 .unwrap_or("file")
                 .to_owned();
             self.attachments.push(PendingAttachment {
+                key: path.to_string_lossy().into_owned(),
                 path: path.clone(),
                 name,
+                handle: None,
+                bytes: None,
             });
+        }
+    }
+
+    pub fn add_attachment_handles(&mut self, handles: &[FileHandle]) {
+        static NEXT_ATTACHMENT_ID: AtomicU64 = AtomicU64::new(1);
+        for handle in handles {
+            if let Some(path) = handle.path() {
+                if self.attachments.iter().any(|a| a.path == path) {
+                    continue;
+                }
+                let name = if handle.name().is_empty() {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_owned()
+                } else {
+                    handle.name().to_owned()
+                };
+                self.attachments.push(PendingAttachment {
+                    key: path.to_string_lossy().into_owned(),
+                    path: path.to_path_buf(),
+                    name,
+                    handle: Some(handle.clone()),
+                    bytes: None,
+                });
+            } else {
+                let seq = NEXT_ATTACHMENT_ID.fetch_add(1, Ordering::Relaxed);
+                let name = if handle.name().is_empty() {
+                    format!("file-{seq}")
+                } else {
+                    handle.name().to_owned()
+                };
+                self.attachments.push(PendingAttachment {
+                    key: format!("handle-{seq}"),
+                    path: PathBuf::new(),
+                    name,
+                    handle: Some(handle.clone()),
+                    bytes: None,
+                });
+            }
         }
     }
 
@@ -1035,6 +1682,54 @@ impl AppState {
         if index < self.attachments.len() {
             self.attachments.remove(index);
         }
+    }
+
+    pub fn can_paste_attachment(&self) -> bool {
+        if self.screen != Screen::Main || !matches!(self.modal, ActiveModal::None) {
+            return false;
+        }
+        if !matches!(self.route, ActiveRoute::Chat(_) | ActiveRoute::NewChat) {
+            return false;
+        }
+        let secret_active = self
+            .current
+            .as_ref()
+            .is_some_and(|cur| cur.requests.iter().any(|r| r.method == "secret"));
+        !secret_active
+    }
+
+    pub fn handle_clipboard_paste(&mut self, content: &ClipboardContent) -> bool {
+        let mut attached = false;
+        if !content.files().is_empty() {
+            self.add_attachments(content.files());
+            attached = true;
+        } else if let Some(img) = content.image() {
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            match save_pasted_png(img.png()) {
+                Ok(path) => {
+                    self.add_attachments(&[path]);
+                    attached = true;
+                }
+                Err(err) => {
+                    self.banner_error = Some(format!("Could not attach pasted image: {err}"));
+                }
+            }
+            #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+            {
+                static NEXT_PASTE_ID: AtomicU64 = AtomicU64::new(1);
+                let seq = NEXT_PASTE_ID.fetch_add(1, Ordering::Relaxed);
+                let name = format!("pasted-image-{seq}.png");
+                self.attachments.push(PendingAttachment {
+                    key: name.clone(),
+                    path: PathBuf::from(&name),
+                    name,
+                    handle: None,
+                    bytes: Some(img.png().to_vec()),
+                });
+                attached = true;
+            }
+        }
+        attached && content.text().is_empty()
     }
 
     pub fn answer_approval(&mut self, request_id: String, choice: String) {
@@ -1091,7 +1786,9 @@ impl AppState {
     }
 
     pub fn open_search(&mut self) {
-        self.search_open = true;
+        self.mobile_drawer_open = false;
+        self.close_popovers();
+        self.modal = ActiveModal::Search;
         self.search_hits.clear();
         self.search_loading = false;
         if !self.demo_mode {
@@ -1134,12 +1831,12 @@ impl AppState {
             .map(|s| s.title.clone())
             .unwrap_or_default();
         self.rename_input = TextEdit::new(title);
-        self.rename_target = Some(session_id);
-        self.actions_menu_session = None;
+        self.close_popovers();
+        self.modal = ActiveModal::RenameChat { session_id };
     }
 
     pub fn commit_rename(&mut self) {
-        let Some(session_id) = self.rename_target.take() else {
+        let ActiveModal::RenameChat { session_id } = std::mem::take(&mut self.modal) else {
             return;
         };
         let title = self.rename_input.text.trim().to_owned();
@@ -1161,22 +1858,24 @@ impl AppState {
     }
 
     pub fn open_group_picker(&mut self, session_id: String) {
-        self.group_picker_session = Some(session_id);
+        self.close_popovers();
+        self.modal = ActiveModal::GroupPicker { session_id };
         self.group_picker_input = TextEdit::default();
-        self.actions_menu_session = None;
         if !self.demo_mode {
             self.send_cmd(BackendCmd::LoadGroups);
         }
     }
 
     pub fn start_group_rename(&mut self, group: &ChatGroup) {
-        self.group_rename_id = Some(group.id.clone());
+        self.close_popovers();
+        self.modal = ActiveModal::RenameGroup {
+            group_id: group.id.clone(),
+        };
         self.group_rename_input = TextEdit::new(group.name.clone());
-        self.group_menu_id = None;
     }
 
     pub fn commit_group_rename(&mut self) {
-        let Some(gid) = self.group_rename_id.take() else {
+        let ActiveModal::RenameGroup { group_id: gid } = std::mem::take(&mut self.modal) else {
             return;
         };
         let name = self.group_rename_input.text.trim().to_owned();
@@ -1218,11 +1917,11 @@ impl AppState {
         self.settings.preset_instructions_input =
             TextEdit::new(base.instructions.clone().unwrap_or_default());
         self.settings.preset_model_filter = TextEdit::default();
-        self.settings.editing_preset = Some(base);
+        self.modal = ActiveModal::EditPreset(base);
     }
 
     pub fn save_editing_preset(&mut self) {
-        let Some(mut preset) = self.settings.editing_preset.clone() else {
+        let ActiveModal::EditPreset(mut preset) = self.modal.clone() else {
             return;
         };
         let name = self.settings.preset_name_input.text.trim().to_owned();
@@ -1234,7 +1933,7 @@ impl AppState {
         preset.icon = self.settings.preset_icon_input.text.trim().to_owned();
         let instr = self.settings.preset_instructions_input.text.trim().to_owned();
         preset.instructions = (!instr.is_empty()).then_some(instr);
-        self.settings.editing_preset = None;
+        self.modal = ActiveModal::None;
         if self.demo_mode {
             if let Some(existing) = self
                 .model_picks
@@ -1284,7 +1983,10 @@ impl AppState {
             }
         }
         for url in urls {
-            if !self.fetched_images.contains_key(&url) && self.inflight_images.insert(url.clone()) {
+            if !self.fetched_images.contains_key(&url)
+                && !self.failed_images.contains(&url)
+                && self.inflight_images.insert(url.clone())
+            {
                 self.send_cmd(BackendCmd::FetchFile { url });
             }
         }
@@ -1321,6 +2023,7 @@ impl AppState {
                 self.linked = false;
                 self.connected = false;
                 self.me = None;
+                self.dictation = DictationUiState::default();
                 self.screen = Screen::SignIn;
             }
             BackendEvent::SignInUrl { url } => {
@@ -1350,19 +2053,19 @@ impl AppState {
             }
             BackendEvent::HubConnected(build) => {
                 self.connected = true;
+                self.connection_settled = true;
                 if build.is_some() {
                     self.agent = build;
                 }
                 self.send_cmd(BackendCmd::RefreshSessions);
                 if let ActiveRoute::Chat(ref id) = self.route {
-                    self.send_cmd(BackendCmd::LoadSession {
-                        id: id.clone(),
-                        refresh: true,
-                    });
+                    self.refresh_session(id.clone());
+                    self.ensure_group_overview(true);
                 }
             }
             BackendEvent::HubDisconnected => {
                 self.connected = false;
+                self.connection_settled = true;
                 self.agent = None;
             }
             BackendEvent::AgentBuild(build) => {
@@ -1371,6 +2074,8 @@ impl AppState {
             BackendEvent::SessionsLoaded(rows) => {
                 self.sessions = rows;
                 self.sessions_loaded = true;
+                self.connection_settled = true;
+                self.ensure_group_overview(false);
             }
             BackendEvent::ArchivedSessionsLoaded(rows) => {
                 self.archived_sessions = rows;
@@ -1384,7 +2089,11 @@ impl AppState {
             BackendEvent::ModelPicksLoaded(picks) => {
                 self.model_picks = picks;
             }
-            BackendEvent::SessionLoaded { session, refresh } => {
+            BackendEvent::SessionLoaded {
+                mut session,
+                refresh,
+                since,
+            } => {
                 let matches_route =
                     matches!(&self.route, ActiveRoute::Chat(id) if id == &session.session);
                 if !matches_route {
@@ -1396,29 +2105,97 @@ impl AppState {
                         self.live = live;
                     } else {
                         self.live = Live::default();
+                        self.clear_live_tool_expansions(&session.session);
                     }
                 } else if !session.running {
                     self.live = Live::default();
+                    self.clear_live_tool_expansions(&session.session);
                 }
                 tx.set_title(format!("{} - Nako", session.title));
-                self.current = Some(session);
-                self.ensure_chat_images();
-                if !refresh {
-                    tx.scroll_to_bottom_instant("chat-scroll");
+                if let Some(from) = since
+                    && let Some(ref mut cur) = self.current
+                    && cur.session == session.session
+                {
+                    cur.messages =
+                        crate::model::merge_session_page(&cur.messages, session.messages, from);
+                    cur.refresh_from = session
+                        .refresh_from
+                        .or_else(|| crate::model::last_row_id(&cur.messages))
+                        .or(Some(from));
+                    cur.title = session.title;
+                    cur.source = session.source;
+                    cur.running = session.running;
+                    cur.status = session.status;
+                    cur.requests = session.requests;
+                    cur.live = session.live;
+                    cur.queued = session.queued;
+                    cur.prs = session.prs;
+                    cur.moved_to = session.moved_to;
+                    let snapshot = cur.clone();
+                    self.cache_session(snapshot);
+                } else {
+                    if session.refresh_from.is_none() {
+                        session.refresh_from = crate::model::last_row_id(&session.messages);
+                    }
+                    let snapshot = session.clone();
+                    self.current = Some(session);
+                    self.cache_session(snapshot);
+                    if !refresh {
+                        self.chat_at_bottom = true;
+                        tx.settle();
+                        tx.scroll_to_bottom_instant("chat-scroll");
+                    }
                 }
+                self.ensure_chat_images();
             }
-            BackendEvent::OlderLoaded { session_id, older } => {
-                self.loading_older = false;
+            BackendEvent::OlderLoaded {
+                session_id,
+                before,
+                older,
+            } => {
+                if matches!(&self.route, ActiveRoute::Chat(id) if id == &session_id) {
+                    self.loading_older = false;
+                }
                 if let Some(ref mut cur) = self.current
                     && cur.session == session_id
+                    && cur.older_cursor() == Some(before)
                 {
+                    if !self.chat_at_bottom {
+                        let notes = self
+                            .command_notes
+                            .get(&session_id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        if let Some(anchor) =
+                            crate::model::first_anchor_block_key(&cur.messages, notes)
+                        {
+                            tx.keep_on_screen(anchor);
+                        }
+                    }
+                    let prepended = older.messages.len();
                     let mut merged = older.messages;
                     merged.append(&mut cur.messages);
                     cur.messages = merged;
-                    cur.start = older.start;
-                    cur.cursor = older.cursor;
+                    if prepended > 0
+                        && let Some(notes) = self.command_notes.get_mut(&session_id)
+                    {
+                        for note in notes {
+                            note.at += prepended;
+                        }
+                    }
+                    cur.start = if older.cursor.is_none() && older.start >= before {
+                        0
+                    } else {
+                        older.start
+                    };
+                    cur.cursor = older.cursor.map(|c| if c >= before { 0 } else { c });
+                    if cur.refresh_from.is_none() {
+                        cur.refresh_from = crate::model::last_row_id(&cur.messages);
+                    }
+                    let snapshot = cur.clone();
+                    self.cache_session(snapshot);
+                    self.ensure_chat_images();
                 }
-                self.ensure_chat_images();
             }
             BackendEvent::ProcessesLoaded {
                 session_id,
@@ -1429,7 +2206,10 @@ impl AppState {
                 }
             }
             BackendEvent::ProcessLogLoaded { process_id, output } => {
-                self.process_log = Some((process_id, output));
+                self.modal = ActiveModal::ProcessLog {
+                    pid: process_id,
+                    output,
+                };
             }
             BackendEvent::SessionModelLoaded { session_id, choice } => {
                 self.session_models.insert(session_id, choice);
@@ -1440,7 +2220,7 @@ impl AppState {
                 confirmation,
                 message,
             } => {
-                self.model_confirm = Some(ModelConfirmState {
+                self.modal = ActiveModal::ModelConfirm(ModelConfirmState {
                     session_id,
                     pick,
                     confirmation,
@@ -1457,10 +2237,7 @@ impl AppState {
                     if let Some(ref cur) = self.current
                         && !cur.running
                     {
-                        self.send_cmd(BackendCmd::LoadSession {
-                            id: cur.session.clone(),
-                            refresh: true,
-                        });
+                        self.refresh_session(cur.session.clone());
                     }
                     return;
                 }
@@ -1485,7 +2262,6 @@ impl AppState {
                     && !cur.requests.iter().any(|r| r.id == request.id)
                 {
                     cur.requests.push(request);
-                    tx.scroll_to_bottom("chat-scroll");
                 }
             }
             BackendEvent::RequestClosed { session, id } => {
@@ -1500,6 +2276,7 @@ impl AppState {
                 title,
                 body,
             } => {
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
                 if self.config.notifications && !rune_notify::app_focused() {
                     let mut note = rune_notify::Notification::new(
                         session.as_deref().unwrap_or("nako-alert"),
@@ -1512,8 +2289,11 @@ impl AppState {
                     }
                     let _ = rune_notify::post(&note);
                 }
+                #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+                let _ = (session, title, body);
             }
             BackendEvent::SessionMoved { from, to } => {
+                self.invalidate_cached_session(&from);
                 if matches!(&self.route, ActiveRoute::Chat(id) if id == &from) {
                     self.open_session(to, tx);
                 }
@@ -1525,10 +2305,10 @@ impl AppState {
                 {
                     cur.running = true;
                     self.live = Live::default();
+                    self.clear_live_tool_expansions(&session);
                     self.send_cmd(BackendCmd::LoadProcesses {
                         session: session.clone(),
                     });
-                    tx.scroll_to_bottom("chat-scroll");
                 }
             }
             BackendEvent::LiveMessageUpdate { session, message } => {
@@ -1548,7 +2328,6 @@ impl AppState {
                             after: Some(after),
                         });
                     }
-                    tx.scroll_to_bottom("chat-scroll");
                 }
             }
             BackendEvent::LiveToolUpdate { session, tool } => {
@@ -1563,7 +2342,6 @@ impl AppState {
                     } else {
                         self.live.tools.push(tool);
                     }
-                    tx.scroll_to_bottom("chat-scroll");
                 }
             }
             BackendEvent::MessageQueued { session, item } => {
@@ -1584,10 +2362,7 @@ impl AppState {
                     if let Some(ref mut q) = cur.queued {
                         q.retain(|item| item.id != id);
                     }
-                    self.send_cmd(BackendCmd::LoadSession {
-                        id: session,
-                        refresh: true,
-                    });
+                    self.refresh_session(session);
                 }
             }
             BackendEvent::TurnSynced {
@@ -1611,12 +2386,27 @@ impl AppState {
                 {
                     cur.running = false;
                     cur.queued = Some(Vec::new());
-                    self.live = Live::default();
-                    self.send_cmd(BackendCmd::LoadSession {
-                        id: session.clone(),
-                        refresh: true,
+                    // Keep `self.live` visible until `SessionLoaded` returns the persisted
+                    // assistant reply (matching portal/web) so the reply never flashes away.
+                    self.refresh_session(session.clone());
+                    self.send_cmd(BackendCmd::LoadProcesses {
+                        session: session.clone(),
                     });
-                    self.send_cmd(BackendCmd::LoadProcesses { session });
+                }
+                if self.group_dock.stage == GroupDockStage::Chat
+                    && self.group_dock.mini_id.as_deref() == Some(session.as_str())
+                {
+                    let since = self
+                        .mini_threads
+                        .get(&session)
+                        .and_then(|c| c.refresh_from);
+                    self.send_cmd(BackendCmd::LoadMiniThread {
+                        session: session.clone(),
+                        since,
+                    });
+                }
+                if self.current_session_group().is_some() {
+                    self.ensure_group_overview(true);
                 }
             }
             BackendEvent::SessionTitleChanged { session, title } => {
@@ -1654,11 +2444,61 @@ impl AppState {
             }
             BackendEvent::FileFetched { url, bytes } => {
                 self.inflight_images.remove(&url);
+                self.failed_images.remove(&url);
                 let img = self.image_cache.load(Arc::<[u8]>::from(bytes));
                 self.fetched_images.insert(url, img);
             }
+            BackendEvent::FileFailed { url } => {
+                self.inflight_images.remove(&url);
+                self.failed_images.insert(url);
+            }
             BackendEvent::GroupsLoaded(groups) => {
                 self.groups = groups;
+            }
+            BackendEvent::GroupOverviewLoaded { group, data } => {
+                self.group_overviews.insert(group, *data);
+            }
+            BackendEvent::GroupOverviewFailed { group, error } => {
+                let _ = (group, error);
+            }
+            BackendEvent::GroupArchiveIdleResult { group, result } => {
+                self.group_dock.archive_busy = false;
+                if self
+                    .current_session_group()
+                    .is_some_and(|g| g.id == group)
+                {
+                    if result.dry_run {
+                        self.group_dock.archive_preview = Some(result);
+                    } else {
+                        self.group_dock.archive_preview = None;
+                    }
+                }
+            }
+            BackendEvent::MiniThreadLoaded {
+                session,
+                opened,
+                since,
+            } => {
+                let entry = self.mini_threads.entry(session).or_default();
+                let merged = if let Some(from) = since {
+                    crate::model::merge_session_page(&entry.messages, opened.messages, from)
+                } else {
+                    opened.messages
+                };
+                entry.messages = latest_mini_messages(merged);
+                entry.refresh_from = opened
+                    .refresh_from
+                    .or_else(|| crate::model::last_row_id(&entry.messages))
+                    .or(since);
+                entry.running = opened.running;
+                entry.live = opened.live;
+                entry.loaded = true;
+                entry.error = None;
+            }
+            BackendEvent::MiniThreadFailed { session, error } => {
+                let entry = self.mini_threads.entry(session).or_default();
+                entry.loaded = true;
+                entry.error = Some(error);
             }
             BackendEvent::RemoteInvalidated(kind) => match kind {
                 "profile" => {
@@ -1670,10 +2510,7 @@ impl AppState {
                 "mcp" => self.send_cmd(BackendCmd::LoadMcp),
                 "prs" => {
                     if let ActiveRoute::Chat(ref id) = self.route {
-                        self.send_cmd(BackendCmd::LoadSession {
-                            id: id.clone(),
-                            refresh: true,
-                        });
+                        self.refresh_session(id.clone());
                     }
                 }
                 _ => {}
@@ -1695,6 +2532,52 @@ impl AppState {
             }
             BackendEvent::VoiceLoaded(v) => {
                 self.settings.voice = v;
+            }
+            BackendEvent::DictationLoaded(state) => {
+                if let Some(st) = state {
+                    if let Some(ref models) = st.models {
+                        self.dictation.models = models.clone();
+                    }
+                    self.dictation.server = Some(st);
+                } else {
+                    self.dictation.server = None;
+                    self.dictation.models.clear();
+                }
+            }
+            BackendEvent::DictationRecordingStarted => {
+                self.dictation.phase = DictationPhase::Recording;
+                self.dictation.elapsed_secs = 0;
+                self.dictation.level = 0.0;
+            }
+            BackendEvent::DictationRecordingTick {
+                elapsed_secs,
+                level,
+            } => {
+                if self.dictation.phase == DictationPhase::Recording {
+                    self.dictation.elapsed_secs = elapsed_secs;
+                    self.dictation.level = level;
+                }
+            }
+            BackendEvent::DictationTranscribing => {
+                self.dictation.phase = DictationPhase::Transcribing;
+                self.dictation.level = 0.0;
+            }
+            BackendEvent::DictationTranscript(text) => {
+                self.dictation.phase = DictationPhase::Idle;
+                self.dictation.elapsed_secs = 0;
+                self.dictation.level = 0.0;
+                self.insert_dictation_transcript(&text, tx);
+            }
+            BackendEvent::DictationCancelled => {
+                self.dictation.phase = DictationPhase::Idle;
+                self.dictation.elapsed_secs = 0;
+                self.dictation.level = 0.0;
+            }
+            BackendEvent::DictationFailed(msg) => {
+                self.dictation.phase = DictationPhase::Idle;
+                self.dictation.elapsed_secs = 0;
+                self.dictation.level = 0.0;
+                self.banner_error = Some(msg);
             }
             BackendEvent::ErrorsLoaded { page, append } => {
                 self.settings.errors_loading = false;
@@ -1785,6 +2668,10 @@ impl AppState {
                 self.docs.content = Some(doc);
             }
 
+            BackendEvent::AppUpdate(update) => {
+                self.app_update = update;
+            }
+
             BackendEvent::Error(msg) => {
                 self.loading_session = false;
                 self.loading_older = false;
@@ -1806,6 +2693,108 @@ impl AppState {
         self.model_picks.favorites.iter().any(|f| f.key() == key)
     }
 
+    pub fn dictation_enabled(&self) -> bool {
+        self.dictation
+            .server
+            .as_ref()
+            .is_some_and(DictationState::is_active)
+    }
+
+    pub fn dictation_preparing(&self) -> bool {
+        self.dictation
+            .server
+            .as_ref()
+            .is_some_and(DictationState::is_preparing)
+    }
+
+    pub fn dictation_is_capturing(&self) -> bool {
+        matches!(
+            self.dictation.phase,
+            DictationPhase::Starting | DictationPhase::Recording
+        )
+    }
+
+    pub fn start_dictation(&mut self) {
+        if self.dictation.phase != DictationPhase::Idle
+            || !self.dictation_enabled()
+            || self.dictation_preparing()
+        {
+            return;
+        }
+        self.banner_error = None;
+        if self.demo_mode {
+            self.dictation.phase = DictationPhase::Recording;
+            self.dictation.elapsed_secs = 0;
+            self.dictation.level = 0.45;
+            return;
+        }
+        self.dictation.phase = DictationPhase::Starting;
+        self.dictation.elapsed_secs = 0;
+        self.dictation.level = 0.0;
+        self.send_cmd(BackendCmd::StartDictation);
+    }
+
+    pub fn cancel_dictation(&mut self) {
+        if self.dictation.phase == DictationPhase::Idle {
+            return;
+        }
+        self.dictation.phase = DictationPhase::Idle;
+        self.dictation.elapsed_secs = 0;
+        self.dictation.level = 0.0;
+        if !self.demo_mode {
+            self.send_cmd(BackendCmd::CancelDictation);
+        }
+    }
+
+    pub fn finish_dictation(&mut self, tx: &mut Tx) {
+        if self.dictation.phase != DictationPhase::Recording {
+            return;
+        }
+        if self.demo_mode {
+            self.dictation.phase = DictationPhase::Idle;
+            self.dictation.elapsed_secs = 0;
+            self.dictation.level = 0.0;
+            self.insert_dictation_transcript("ship the rune dictation update", tx);
+            return;
+        }
+        self.dictation.phase = DictationPhase::Transcribing;
+        self.dictation.level = 0.0;
+        self.send_cmd(BackendCmd::FinishDictation);
+    }
+
+    pub fn update_dictation(&mut self, update: DictationUpdate) {
+        self.banner_error = None;
+        if self.demo_mode {
+            if let Some(ref mut st) = self.dictation.server {
+                if let Some(enabled) = update.enabled {
+                    st.enabled = enabled;
+                }
+                if let Some(model) = update.model {
+                    st.model = model;
+                    st.status = "ready".into();
+                    st.error = None;
+                }
+                if update.prepare == Some(true) {
+                    st.status = "ready".into();
+                    st.error = None;
+                }
+            }
+            return;
+        }
+        self.send_cmd(BackendCmd::UpdateDictation { update });
+    }
+
+    pub fn insert_dictation_transcript(&mut self, transcript: &str, tx: &mut Tx) {
+        if transcript.is_empty() {
+            return;
+        }
+        let next = append_transcript(&self.composer.text, transcript);
+        self.composer = TextEdit::new(next);
+        self.composer.focused = true;
+        self.composer_menu_idx = 0;
+        tx.focus_when_shown("composer-input", false);
+    }
+
     /// Populates realistic fixture data for headless visual verification & interactive tests.
     pub fn load_demo_chat(&mut self, streaming: bool, light: bool) {
         self.demo_mode = true;
@@ -1816,6 +2805,7 @@ impl AppState {
         } else {
             ThemePref::Dark
         };
+        self.kit_theme = crate::theme::nako_theme(self.config.theme);
         self.screen = Screen::Main;
         self.connected = true;
         self.linked = true;
@@ -1834,6 +2824,7 @@ impl AppState {
             version: "0.4.12".into(),
             build: "0.4.12+345d3b3".into(),
             queued: None,
+            retiring: Vec::new(),
         });
         let now = chrono::Utc::now().timestamp() as f64;
         let grp = ChatGroup {
@@ -1844,6 +2835,75 @@ impl AppState {
             lead_session: Some("ses-rune-1".into()),
         };
         self.groups = vec![grp.clone()];
+        self.group_overviews.insert(
+            grp.id.clone(),
+            GroupOverviewData {
+                group: grp.clone(),
+                lead_session: grp.lead_session.clone(),
+                lead: Some(GroupThread {
+                    id: "ses-rune-1".into(),
+                    title: "Rune desktop canary port".into(),
+                    status: if streaming { "working" } else { "idle" }.into(),
+                    activity: "polishing native group dock".into(),
+                    last_active: now - 120.0,
+                    started_at: now - 120.0,
+                    is_lead: Some(true),
+                    ..Default::default()
+                }),
+                children: vec![GroupThread {
+                    id: "ses-rune-2".into(),
+                    title: "Verify tray & notifications".into(),
+                    status: "needs_you".into(),
+                    summary: "waiting for passkey check on windows".into(),
+                    last_active: now - 900.0,
+                    started_at: now - 900.0,
+                    ..Default::default()
+                }],
+                now,
+                read_only: false,
+                counts: GroupCounts {
+                    total: 2,
+                    active: 2,
+                    needs_you: 1,
+                    ..Default::default()
+                },
+                child_counts: GroupCounts {
+                    total: 1,
+                    active: 1,
+                    needs_you: 1,
+                    ..Default::default()
+                },
+                threads: Vec::new(),
+            },
+        );
+        self.mini_threads.insert(
+            "ses-rune-2".into(),
+            MiniThreadCache {
+                messages: vec![
+                    HistoryMessage::User {
+                        text: "can you check tray notifications on windows?".into(),
+                        row_id: Some(Value::from(1)),
+                        timestamp: Some(now - 900.0),
+                        images: None,
+                        steered: None,
+                        sender: None,
+                        origin: None,
+                    },
+                    HistoryMessage::Assistant {
+                        text: "ready for your check on windows toast notifications.".into(),
+                        row_id: Some(Value::from(2)),
+                        timestamp: Some(now - 880.0),
+                        reasoning: None,
+                        label: None,
+                    },
+                ],
+                refresh_from: Some(2),
+                running: false,
+                live: None,
+                loaded: true,
+                error: None,
+            },
+        );
         self.sessions = vec![
             SessionRow {
                 id: "ses-inbox".into(),
@@ -1981,25 +3041,308 @@ impl AppState {
         ]);
         self.settings.providers = Some(vec![
             ProviderInfo {
-                slug: "anthropic".into(),
-                label: "Anthropic".into(),
-                description: "Claude models".into(),
-                kind: "key".into(),
+                slug: "claude-subscription-directsdk-experimental".into(),
+                label: "Claude Subscription".into(),
+                description: "Claude Pro / Max account".into(),
+                kind: "cli".into(),
                 connected: true,
-                source: "vault".into(),
-                env_var: "ANTHROPIC_API_KEY".into(),
+                accounts: Some(vec![ProviderAccount {
+                    id: "claude-1".into(),
+                    label: "Primary".into(),
+                    email: "quill@nako.bot".into(),
+                    plan: "Max".into(),
+                    signed_in: true,
+                    removable: Some(true),
+                }]),
                 ..Default::default()
             },
             ProviderInfo {
-                slug: "openai".into(),
-                label: "OpenAI".into(),
-                description: "GPT and o-series models".into(),
+                slug: "openai-codex".into(),
+                label: "ChatGPT or Codex Subscription".into(),
+                description: "GPT-5 and Codex account".into(),
+                kind: "signin".into(),
+                connected: true,
+                accounts: Some(vec![ProviderAccount {
+                    id: "openai-1".into(),
+                    label: "Work".into(),
+                    email: "quill@tryfragile.com".into(),
+                    plan: "Pro".into(),
+                    signed_in: true,
+                    removable: Some(true),
+                }]),
+                ..Default::default()
+            },
+            ProviderInfo {
+                slug: "antigravity".into(),
+                label: "Google Antigravity".into(),
+                description: "Gemini 4 Neon and Flash".into(),
+                kind: "signin".into(),
+                connected: true,
+                accounts: Some(vec![ProviderAccount {
+                    id: "agy-1".into(),
+                    label: "Personal".into(),
+                    email: "quill@gmail.com".into(),
+                    plan: "Ultra".into(),
+                    signed_in: true,
+                    removable: Some(true),
+                }]),
+                ..Default::default()
+            },
+            ProviderInfo {
+                slug: "openrouter".into(),
+                label: "OpenRouter".into(),
+                description: "Unified API key for open models".into(),
+                kind: "key".into(),
+                connected: true,
+                source: "vault".into(),
+                env_var: "OPENROUTER_API_KEY".into(),
+                signup_url: "https://openrouter.ai/keys".into(),
+                ..Default::default()
+            },
+            ProviderInfo {
+                slug: "elevenlabs".into(),
+                label: "ElevenLabs".into(),
+                description: "Voice synthesis API key".into(),
                 kind: "key".into(),
                 connected: false,
-                env_var: "OPENAI_API_KEY".into(),
+                env_var: "ELEVENLABS_API_KEY".into(),
+                signup_url: "https://elevenlabs.io".into(),
                 ..Default::default()
             },
         ]);
+        let reset_5h = (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339();
+        let reset_wk = (chrono::Utc::now() + chrono::Duration::days(4)).to_rfc3339();
+        self.settings.usage = Some(UsageData {
+            providers: vec![
+                UsageProvider {
+                    provider: "claude-subscription-directsdk-experimental".into(),
+                    label: "Claude".into(),
+                    accounts: vec![UsageAccount {
+                        label: "quill@nako.bot".into(),
+                        note: None,
+                        windows: vec![
+                            UsageWindow {
+                                label: "Current session".into(),
+                                used_percent: 28.0,
+                                resets_at: Some(reset_5h.clone()),
+                                scope: None,
+                            },
+                            UsageWindow {
+                                label: "Current week".into(),
+                                used_percent: 46.0,
+                                resets_at: Some(reset_wk.clone()),
+                                scope: None,
+                            },
+                        ],
+                        resets: Some(UsageResets {
+                            available: 2.0,
+                            usable: true,
+                            account: Some("quill@nako.bot".into()),
+                            options: Some(vec![UsageResetOption {
+                                id: "weekly".into(),
+                                label: "Weekly reset".into(),
+                                available: 2.0,
+                                usable: true,
+                                expires_at: None,
+                            }]),
+                        }),
+                    }],
+                },
+                UsageProvider {
+                    provider: "openai-codex".into(),
+                    label: "ChatGPT / Codex".into(),
+                    accounts: vec![UsageAccount {
+                        label: "quill@tryfragile.com".into(),
+                        note: None,
+                        windows: vec![
+                            UsageWindow {
+                                label: "Current session".into(),
+                                used_percent: 14.0,
+                                resets_at: Some(reset_5h.clone()),
+                                scope: None,
+                            },
+                            UsageWindow {
+                                label: "Current week".into(),
+                                used_percent: 22.0,
+                                resets_at: Some(reset_wk.clone()),
+                                scope: None,
+                            },
+                        ],
+                        resets: None,
+                    }],
+                },
+                UsageProvider {
+                    provider: "antigravity".into(),
+                    label: "Google Antigravity".into(),
+                    accounts: vec![UsageAccount {
+                        label: "quill@gmail.com".into(),
+                        note: None,
+                        windows: vec![
+                            UsageWindow {
+                                label: "Current session".into(),
+                                used_percent: 19.0,
+                                resets_at: Some(reset_5h),
+                                scope: None,
+                            },
+                            UsageWindow {
+                                label: "Current week".into(),
+                                used_percent: 35.0,
+                                resets_at: Some(reset_wk),
+                                scope: None,
+                            },
+                        ],
+                        resets: None,
+                    }],
+                },
+            ],
+        });
+        self.settings.log_rows = vec![
+            GatewayLogRow {
+                key: "log-1".into(),
+                platform: "slack".into(),
+                channel: "C01ENG".into(),
+                channel_name: Some("#engineering".into()),
+                message_id: "1796681000.001".into(),
+                user_name: Some("corey".into()),
+                nako: false,
+                text: "can nako check why wms#785 failed ci?".into(),
+                at: now - 420.0,
+                outcome: Some("answered".into()),
+                session: Some("ses-3".into()),
+                ..Default::default()
+            },
+            GatewayLogRow {
+                key: "log-2".into(),
+                platform: "discord".into(),
+                channel: "D01DM".into(),
+                channel_name: Some("DM · kalen".into()),
+                message_id: "1796680500.002".into(),
+                user_name: Some("kalen".into()),
+                nako: false,
+                text: "desktop rune canary looks way cleaner".into(),
+                at: now - 1100.0,
+                outcome: Some("answered".into()),
+                session: Some("ses-rune-1".into()),
+                ..Default::default()
+            },
+            GatewayLogRow {
+                key: "log-3".into(),
+                platform: "portal".into(),
+                channel: "portal".into(),
+                channel_name: Some("Portal".into()),
+                message_id: "1796679900.003".into(),
+                user_name: Some("Quill".into()),
+                nako: false,
+                text: "port the nako desktop ui onto rune".into(),
+                at: now - 1800.0,
+                outcome: Some("answered".into()),
+                session: Some("ses-rune-1".into()),
+                ..Default::default()
+            },
+        ];
+        self.settings.timings = vec![TurnTimingRow {
+            id: 42,
+            session: "ses-rune-1".into(),
+            title: Some("Rune desktop canary port".into()),
+            source: "portal".into(),
+            at: now - 90.0,
+            ms: 4820.0,
+            model: Some("claude-opus-4-6".into()),
+            rounds: 3,
+            outcome: "ok".into(),
+            phases: HashMap::new(),
+        }];
+        self.settings.timeline = Some(TurnTimeline {
+            id: 42,
+            session: "ses-rune-1".into(),
+            title: Some("Rune desktop canary port".into()),
+            at: now - 90.0,
+            ms: 4820.0,
+            model: Some("claude-opus-4-6".into()),
+            rounds: 3,
+            outcome: "ok".into(),
+            error: None,
+            steps: vec![
+                TurnStep {
+                    round: 1,
+                    phase: "model".into(),
+                    start: 0.0,
+                    ms: 1420.0,
+                    tool: None,
+                    waiting_on: None,
+                    failed: Some(false),
+                    error: None,
+                },
+                TurnStep {
+                    round: 1,
+                    phase: "tool".into(),
+                    start: 1420.0,
+                    ms: 1980.0,
+                    tool: Some("run_command".into()),
+                    waiting_on: None,
+                    failed: Some(false),
+                    error: None,
+                },
+                TurnStep {
+                    round: 2,
+                    phase: "model".into(),
+                    start: 3400.0,
+                    ms: 1420.0,
+                    tool: None,
+                    waiting_on: None,
+                    failed: Some(false),
+                    error: None,
+                },
+            ],
+        });
+        self.settings.errors = vec![AgentErrorRow {
+            id: 7,
+            session: "ses-3".into(),
+            title: Some("Fix WMS kit swap reconciliation".into()),
+            source: "portal".into(),
+            at: now - 3600.0,
+            tool: Some("run_command".into()),
+            kind: "tool_error".into(),
+            detail: "exit status 1: cargo clippy failed on unused import".into(),
+        }];
+        self.settings.desktops_loaded = true;
+        self.settings.environments_loaded = true;
+        let demo_models = vec![
+            DictationModel {
+                id: "parakeet-tdt-0.6b-v2-int8".into(),
+                name: "Parakeet TDT v2 (English)".into(),
+                installed: true,
+                verified: true,
+                download_bytes: 670_000_000,
+                languages: vec!["en".into()],
+                supports_language_detection: false,
+            },
+            DictationModel {
+                id: "whisper-large-v3-turbo".into(),
+                name: "Whisper Large v3 Turbo".into(),
+                installed: false,
+                verified: false,
+                download_bytes: 1_620_000_000,
+                languages: vec!["en".into(), "ja".into(), "es".into()],
+                supports_language_detection: true,
+            },
+        ];
+        self.dictation = DictationUiState {
+            server: Some(DictationState {
+                available: true,
+                enabled: true,
+                model: "parakeet-tdt-0.6b-v2-int8".into(),
+                language: "en".into(),
+                status: "ready".into(),
+                progress: None,
+                error: None,
+                models: Some(demo_models.clone()),
+            }),
+            models: demo_models,
+            phase: DictationPhase::Idle,
+            elapsed_secs: 0,
+            level: 0.0,
+        };
         self.settings.mcp = Some(McpList {
             codex: false,
             servers: vec![crate::model::McpServer {
@@ -2031,14 +3374,20 @@ impl AppState {
                     name: "read_file".into(),
                     context: Some("portal/web/src/hooks/use-portal.ts".into()),
                     tool_call_id: Some("tc-1".into()),
+                    row_id: Some(Value::from(2)),
                 },
                 HistoryMessage::Tool {
                     name: "run_command".into(),
                     context: Some("cargo check --manifest-path portal/desktop-rune/Cargo.toml".into()),
                     tool_call_id: Some("tc-2".into()),
+                    row_id: Some(Value::from(3)),
                 },
                 HistoryMessage::Assistant {
-                    text: "built the native rust client in `portal/desktop-rune` against the existing portal apis and websocket stream.\n\n| layer | electron shell | rune canary |\n| --- | --- | --- |\n| renderer | chromium + react | native gpu (wgpu / metal / d3d12) |\n| markdown | streamdown | rune-kit streaming markdown |\n| auth | loopback pkce | same loopback pkce |\n\n```rust\nlet (kit, colors) = theme::nako_kit(dark);\nMarkdown::new(&msg.text).selectable(true).build(&kit)\n```".into(),
+                    text: if streaming {
+                        "built the native rust client in `portal/desktop-rune` against the existing portal apis and websocket stream.".into()
+                    } else {
+                        "built the native rust client in `portal/desktop-rune` against the existing portal apis and websocket stream.\n\n| layer | electron shell | rune canary |\n| --- | --- | --- |\n| renderer | chromium + react | native gpu (wgpu / metal / d3d12) |\n| markdown | streamdown | rune-kit streaming markdown |\n| auth | loopback pkce | same loopback pkce |\n\n```rust\nlet kit = theme::nako_kit(dark);\nMarkdown::new(&msg.text).selectable(true).build(&kit)\n```".into()
+                    },
                     timestamp: Some(now - 60.0),
                     reasoning: Some("checked portal api routes, csrf origin rules, and rune-kit streaming markdown.".into()),
                     label: None,
@@ -2092,6 +3441,13 @@ impl AppState {
         self.route = ActiveRoute::Settings(page);
     }
 
+    pub fn load_demo_dictation_recording(&mut self) {
+        self.load_demo_chat(false, false);
+        self.dictation.phase = DictationPhase::Recording;
+        self.dictation.elapsed_secs = 14;
+        self.dictation.level = 0.68;
+    }
+
     pub fn load_demo_docs(&mut self) {
         self.load_demo_chat(false, false);
         self.route = ActiveRoute::Docs;
@@ -2123,6 +3479,7 @@ impl AppState {
     pub fn load_demo_connect(&mut self) {
         self.demo_mode = true;
         self.config.theme = ThemePref::Dark;
+        self.kit_theme = crate::theme::nako_theme(ThemePref::Dark);
         self.screen = Screen::Connect;
         self.origin_input = TextEdit::new(DEFAULT_ORIGIN);
     }
@@ -2130,4 +3487,19 @@ impl AppState {
 
 pub fn short_model_name(raw: &str) -> String {
     raw.rsplit('/').next().unwrap_or(raw).to_owned()
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+fn save_pasted_png(png: &[u8]) -> std::io::Result<PathBuf> {
+    static NEXT_PASTE_ID: AtomicU64 = AtomicU64::new(1);
+    let dir = std::env::temp_dir().join("nako-desktop-rune-paste");
+    std::fs::create_dir_all(&dir)?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = NEXT_PASTE_ID.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("pasted-image-{ts}-{seq}.png"));
+    std::fs::write(&path, png)?;
+    Ok(path)
 }

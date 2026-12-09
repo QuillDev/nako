@@ -295,6 +295,14 @@ describe("skills, sessions, todo, cron", () => {
     }
     const workPortal = await sessions.searchPortalSessions("kysely", "work");
     expect(workPortal.map((r) => r.id)).toEqual([other.id]);
+
+    // Portal search shows what was said, around the match, and skips tool output.
+    await sessions.appendMessage({ sessionId: s.id, role: "tool", content: '{"output":"zebra rows: 2"}' });
+    await sessions.appendMessage({ sessionId: other.id, role: "assistant", content: `${"filler words here. ".repeat(40)}the zebra flag was ignored\non renewals.` });
+    expect(await sessions.searchPortalSessions("zebra", "default")).toEqual([]);
+    const [said] = await sessions.searchPortalSessions("zebra", "work");
+    expect(said!.snippet.startsWith("…")).toBe(true);
+    expect(said!.snippet).toContain("the zebra flag was ignored on renewals.");
   });
 
   test("todo_list replaces and merges per session", async () => {

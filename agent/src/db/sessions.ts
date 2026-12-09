@@ -109,6 +109,17 @@ const SearchHitRowSchema = z.object({
   timestamp: z.coerce.number(),
 });
 
+/** Up to 280 characters of `content`, starting just before the first query word when it sits further in. */
+function excerpt(content: string, query: string): string {
+  const lower = content.toLowerCase();
+  const at = query.toLowerCase().split(/\s+/).filter(Boolean)
+    .map((word) => lower.indexOf(word)).filter((i) => i >= 0).toSorted((a, b) => a - b)[0] ?? 0;
+  if (at < 240) return content.slice(0, 280);
+  const space = content.lastIndexOf(" ", at - 40);
+  const start = space > at - 80 ? space + 1 : at - 40;
+  return `…${content.slice(start, start + 280)}`;
+}
+
 function pad2(n: number): string {
   return String(n).padStart(2, "0");
 }
@@ -751,13 +762,15 @@ export class SessionStore {
     return rows.map((r) => SessionUsageRowSchema.parse(r));
   }
 
-  async searchMessages(query: string, options?: { limit?: number; includeArchived?: boolean; profileName?: string; source?: string }): Promise<SearchHit[]> {
+  async searchMessages(query: string, options?: { limit?: number; includeArchived?: boolean; profileName?: string; source?: string; spokenOnly?: boolean }): Promise<SearchHit[]> {
     const trimmed = query.trim();
     if (!trimmed) return [];
     const limit = Math.min(Math.max(options?.limit ?? 20, 1), 100);
     const includeArchived = options?.includeArchived ?? true;
     const profileFilter = options?.profileName ? sql`AND COALESCE(s.profile_name, 'default') = ${options.profileName}` : sql``;
     const sourceFilter = options?.source ? sql`AND s.source = ${options.source}` : sql``;
+    // What someone said, not tool output or injected context.
+    const roleFilter = options?.spokenOnly ? sql`AND m.role IN ('user', 'assistant')` : sql``;
 
     let rows: z.infer<typeof SearchHitRowSchema>[];
     if (this.#appDb.kind === "sqlite") {
@@ -779,6 +792,7 @@ export class SessionStore {
             AND (${includeArchived ? 1 : 0} = 1 OR s.archived = 0)
             ${profileFilter}
             ${sourceFilter}
+            ${roleFilter}
           ORDER BY m.timestamp DESC
           LIMIT ${limit}
         `,
@@ -796,6 +810,7 @@ export class SessionStore {
             AND (${includeArchived ? 1 : 0} = 1 OR s.archived = 0)
             ${profileFilter}
             ${sourceFilter}
+            ${roleFilter}
           ORDER BY m.timestamp DESC
           LIMIT ${limit}
         `,
@@ -809,7 +824,7 @@ export class SessionStore {
       source: r.source,
       archived: r.archived !== 0,
       role: r.role,
-      snippet: (r.content ?? "").slice(0, 280),
+      snippet: excerpt(r.content ?? "", trimmed),
       timestamp: r.timestamp,
     }));
   }
@@ -902,7 +917,7 @@ export class SessionStore {
   ): Promise<Array<{ id: string; title: string; snippet: string; archived: boolean; at: number }>> {
     const trimmed = String(query ?? "").trim();
     if (Array.from(trimmed).length < 2) return [];
-    const portal = await this.searchMessages(trimmed, { limit: 100, profileName, source: "portal" });
+    const portal = await this.searchMessages(trimmed, { limit: 100, profileName, source: "portal", spokenOnly: true });
     const ids = [...new Set(portal.map((h) => h.sessionId))];
     if (ids.length === 0) return [];
     const resolved = await this.liveSessionsOf(ids, {
@@ -925,7 +940,7 @@ export class SessionStore {
       const live = liveById.get(liveId);
       if (!live) continue;
       seen.add(liveId);
-      out.push({ id: liveId, title: live.title || hit.title || "untitled", snippet: hit.snippet, archived: live.archived !== 0, at: hit.timestamp });
+      out.push({ id: liveId, title: live.title || hit.title || "untitled", snippet: hit.snippet.replace(/\s+/g, " ").trim(), archived: live.archived !== 0, at: hit.timestamp });
       if (out.length >= limit) break;
     }
     return out;

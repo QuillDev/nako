@@ -5,7 +5,6 @@ use crate::model::{PortalRequest, source_display_name};
 use crate::state::{
     ActivePopover, ActiveRoute, AppState, DictationPhase, SettingsPage, short_model_name,
 };
-use crate::theme::accent_soft;
 use rune::{
     Color, Cx, El, FileDialogOptions, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, icon, row,
     text,
@@ -981,11 +980,11 @@ fn build_model_popover_body(s: &AppState, k: &Kit) -> El {
                         .py(6.0)
                         .radius(6.0)
                         .fill(if active {
-                            accent_soft(k)
+                            k.c.pressed
                         } else {
                             Color::TRANSPARENT
                         })
-                        .hover_fill(k.c.hover)
+                        .hover_fill(if active { k.c.pressed } else { k.c.hover })
                         .on_press(move |s: &mut AppState| s.pick_preset(&p_clone))
                         .child(
                             col()
@@ -995,11 +994,7 @@ fn build_model_popover_body(s: &AppState, k: &Kit) -> El {
                                 .child(
                                     text(title)
                                         .font(k.ty.text_small)
-                                        .color(if active {
-                                            k.c.text_accent
-                                        } else {
-                                            k.c.text_base
-                                        })
+                                        .color(k.c.text_base)
                                         .truncate(),
                                 )
                                 .child(
@@ -1008,7 +1003,8 @@ fn build_model_popover_body(s: &AppState, k: &Kit) -> El {
                                         .color(k.c.text_muted)
                                         .truncate(),
                                 ),
-                        ),
+                        )
+                        .children(active.then(|| icon(&icons::CHECK, 13.0).color(k.c.icon_base))),
                 );
             }
         }
@@ -1133,28 +1129,26 @@ fn model_row(
         .py(6.0)
         .radius(6.0)
         .fill(if is_active {
-            accent_soft(k)
+            k.c.pressed
         } else {
             Color::TRANSPARENT
         })
-        .hover_fill(k.c.hover)
+        .hover_fill(if is_active { k.c.pressed } else { k.c.hover })
         .on_press(move |s: &mut AppState| s.pick_model(p_pick.clone(), m_pick.clone()));
 
     if let Some(mark) = icons::provider_mark(s, provider, 13.0, k) {
         pick_btn = pick_btn.child(mark);
     }
 
-    pick_btn = pick_btn.child(
-        text(short_model_name(model_name))
-            .font(k.ty.text_small)
-            .color(if is_active {
-                k.c.text_accent
-            } else {
-                k.c.text_base
-            })
-            .grow(1.0)
-            .truncate(),
-    );
+    pick_btn = pick_btn
+        .child(
+            text(short_model_name(model_name))
+                .font(k.ty.text_small)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .truncate(),
+        )
+        .children(is_active.then(|| icon(&icons::CHECK, 13.0).color(k.c.icon_base)));
 
     row()
         .w_full()
@@ -1241,25 +1235,26 @@ fn effort_chip(
                 .label(format!("Effort {opt}"))
                 .focusable(true)
                 .w_full()
+                .center_y()
+                .gap(6.0)
                 .px(8.0)
                 .py(6.0)
                 .radius(6.0)
                 .fill(if active {
-                    accent_soft(k)
+                    k.c.pressed
                 } else {
                     Color::TRANSPARENT
                 })
-                .hover_fill(k.c.hover)
+                .hover_fill(if active { k.c.pressed } else { k.c.hover })
                 .on_press(move |s: &mut AppState| s.pick_effort(val.clone()))
                 .child(
                     text(opt)
                         .font(k.ty.text_small)
-                        .color(if active {
-                            k.c.text_accent
-                        } else {
-                            k.c.text_base
-                        }),
-                ),
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .truncate(),
+                )
+                .children(active.then(|| icon(&icons::CHECK, 13.0).color(k.c.icon_base))),
         );
     }
 
@@ -1321,25 +1316,26 @@ fn speed_chip(
                 .label(format!("Speed {opt}"))
                 .focusable(true)
                 .w_full()
+                .center_y()
+                .gap(6.0)
                 .px(8.0)
                 .py(6.0)
                 .radius(6.0)
                 .fill(if active {
-                    accent_soft(k)
+                    k.c.pressed
                 } else {
                     Color::TRANSPARENT
                 })
-                .hover_fill(k.c.hover)
+                .hover_fill(if active { k.c.pressed } else { k.c.hover })
                 .on_press(move |s: &mut AppState| s.pick_speed(val.clone()))
                 .child(
                     text(opt)
                         .font(k.ty.text_small)
-                        .color(if active {
-                            k.c.text_accent
-                        } else {
-                            k.c.text_base
-                        }),
-                ),
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .truncate(),
+                )
+                .children(active.then(|| icon(&icons::CHECK, 13.0).color(k.c.icon_base))),
         );
     }
 

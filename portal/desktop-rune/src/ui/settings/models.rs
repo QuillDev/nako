@@ -4,7 +4,6 @@ use crate::dictation::{dictation_model_label, dictation_status_text};
 use crate::icons;
 use crate::model::{DictationState, DictationUpdate, ModelSelection};
 use crate::state::{ActivePopover, AppState, short_model_name};
-use crate::theme::accent_soft;
 use rune::{Color, El, ScrollSpec, TextEdit, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Kit, Placement, Popover, SegmentedControl, Switch,
@@ -489,11 +488,20 @@ fn dictation_model_list(s: &AppState, dict: &DictationState, k: &Kit) -> El {
         list = list.child(
             row()
                 .w_full()
+                .center_y()
+                .gap(6.0)
                 .px(8.0)
                 .py(6.0)
                 .radius(6.0)
-                .fill(accent_soft(k))
-                .child(text(id).font(k.ty.text_small).color(k.c.text_accent)),
+                .fill(k.c.pressed)
+                .child(
+                    text(id)
+                        .font(k.ty.text_small)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .truncate(),
+                )
+                .child(icon(&icons::CHECK, 13.0).color(k.c.icon_base)),
         );
     } else {
         for m in models {
@@ -513,15 +521,17 @@ fn dictation_model_list(s: &AppState, dict: &DictationState, k: &Kit) -> El {
                     .label(&label)
                     .focusable(true)
                     .w_full()
+                    .center_y()
+                    .gap(6.0)
                     .px(8.0)
                     .py(6.0)
                     .radius(6.0)
                     .fill(if active {
-                        accent_soft(k)
+                        k.c.pressed
                     } else {
                         Color::TRANSPARENT
                     })
-                    .hover_fill(k.c.hover)
+                    .hover_fill(if active { k.c.pressed } else { k.c.hover })
                     .on_press(move |s: &mut AppState| {
                         s.settings.dictation_model_filter = TextEdit::default();
                         s.close_popovers();
@@ -533,13 +543,11 @@ fn dictation_model_list(s: &AppState, dict: &DictationState, k: &Kit) -> El {
                     .child(
                         text(label)
                             .font(k.ty.text_small)
-                            .color(if active {
-                                k.c.text_accent
-                            } else {
-                                k.c.text_base
-                            })
+                            .color(k.c.text_base)
+                            .grow(1.0)
                             .truncate(),
-                    ),
+                    )
+                    .children(active.then(|| icon(&icons::CHECK, 13.0).color(k.c.icon_base))),
             );
         }
     }
@@ -612,15 +620,17 @@ fn default_model_list(s: &AppState, k: &Kit, for_slack_judge: bool) -> El {
                         .label(m)
                         .focusable(true)
                         .w_full()
+                        .center_y()
+                        .gap(6.0)
                         .px(8.0)
                         .py(6.0)
                         .radius(6.0)
                         .fill(if active {
-                            accent_soft(k)
+                            k.c.pressed
                         } else {
                             Color::TRANSPARENT
                         })
-                        .hover_fill(k.c.hover)
+                        .hover_fill(if active { k.c.pressed } else { k.c.hover })
                         .on_press(move |s: &mut AppState| {
                             let pick = ModelSelection {
                                 provider: Some(p.clone()),
@@ -642,12 +652,11 @@ fn default_model_list(s: &AppState, k: &Kit, for_slack_judge: bool) -> El {
                         .child(
                             text(short_model_name(m))
                                 .font(k.ty.text_small)
-                                .color(if active {
-                                    k.c.text_accent
-                                } else {
-                                    k.c.text_base
-                                }),
-                        ),
+                                .color(k.c.text_base)
+                                .grow(1.0)
+                                .truncate(),
+                        )
+                        .children(active.then(|| icon(&icons::CHECK, 13.0).color(k.c.icon_base))),
                 );
             }
         }

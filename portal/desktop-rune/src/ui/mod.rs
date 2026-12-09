@@ -267,9 +267,28 @@ fn main_shell(
                     s.drop_hover = false;
                     s.add_attachment_handles(handles);
                 })
-                .child(chat::header(s, k, cx, layer))
-                .child(chat::body(s, k, cx, layer))
-                .child(composer::view(s, k, cx, layer));
+                .child(chat::header(s, k, cx, layer));
+            // A new chat on a wide screen puts the greeting and the composer together a little
+            // above the middle, as the web portal does; on a phone the composer stays at the
+            // bottom, under the thumb.
+            let main_col = if matches!(s.route, ActiveRoute::NewChat) && !phone {
+                let (_, vh) = cx.window_size();
+                main_col.child(chat::body(s, k, cx, layer)).child(
+                    col()
+                        .key("new-chat-center")
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .w_full()
+                        .justify_center()
+                        .pb(vh * 0.16)
+                        .child(chat::empty_new_chat(s, k, false, phone))
+                        .child(composer::view(s, k, cx, layer)),
+                )
+            } else {
+                main_col
+                    .child(chat::body(s, k, cx, layer))
+                    .child(composer::view(s, k, cx, layer))
+            };
 
             let mut content = el()
                 .grow(1.0)

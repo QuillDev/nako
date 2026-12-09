@@ -8,7 +8,7 @@ use crate::model::{
 };
 use crate::state::{ActivePopover, ActiveRoute, AppState};
 use crate::theme::{group_color, user_bubble};
-use crate::ui::{avatar_el, page_header, skeleton};
+use crate::ui::{page_header, skeleton};
 use rune::{
     Color, Cx, Easing, El, Link, LinkPaint, LoopSpec, PillStyle, Pixels, ScrollSpec, Span,
     SurfaceFit, TextStyle, col, el, icon, rich, row, text,
@@ -341,7 +341,10 @@ pub fn body(s: &AppState, k: &Kit, cx: &Cx<AppState>, _layer: &mut Vec<El>) -> E
     }
 
     match &s.route {
-        ActiveRoute::NewChat => outer.child(empty_new_chat(s, k)),
+        // On wide screens the shell draws the greeting next to the composer; only the error banner
+        // stays up here.
+        ActiveRoute::NewChat if !phone => outer.grow(0.0),
+        ActiveRoute::NewChat => outer.child(empty_new_chat(s, k, true, phone)),
         ActiveRoute::Chat(id) => {
             if let Some(cur) = s.current.as_ref().filter(|cur| &cur.session == id) {
                 outer.child(transcript_view(
@@ -371,7 +374,7 @@ pub fn body(s: &AppState, k: &Kit, cx: &Cx<AppState>, _layer: &mut Vec<El>) -> E
                         ),
                 )
             } else {
-                outer.child(empty_new_chat(s, k))
+                outer.child(empty_new_chat(s, k, true, phone))
             }
         }
         ActiveRoute::Settings(_) | ActiveRoute::Docs => outer,
@@ -433,23 +436,57 @@ fn chat_find_bar(s: &AppState, k: &Kit) -> El {
         .key("chat-find-bar")
 }
 
-fn empty_new_chat(s: &AppState, k: &Kit) -> El {
-    let greeting =
+fn part_of_day(hour: u32) -> &'static str {
+    match hour {
+        0..=4 => "evening",
+        5..=11 => "morning",
+        12..=17 => "afternoon",
+        _ => "evening",
+    }
+}
+
+/// The new-chat greeting, matching the web portal: "good <part of day>, <name>" in the serif
+/// face, the part of day in pink italics. `grow` lets it fill the space above the composer on
+/// phones; on wide screens it sits right above the composer.
+pub fn empty_new_chat(s: &AppState, k: &Kit, grow: bool, phone: bool) -> El {
+    use chrono::Timelike;
+    let part = part_of_day(chrono::Local::now().hour());
+    let name =
         s.me.as_ref()
             .and_then(|m| m.name.as_deref())
-            .filter(|n| !n.trim().is_empty())
-            .map(|n| format!("Hey {n}, what are we working on?"))
-            .unwrap_or_else(|| "What are we working on?".to_owned());
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+    let greeting = match name {
+        Some(n) => format!("good {part}, {n}"),
+        None => format!("good {part}"),
+    };
+    let start = "good ".len();
+    let size = if phone { 40.0 } else { 46.0 };
+    let font = TextStyle {
+        family: rune::Family::Named("Instrument Serif"),
+        line_height: size * 1.1,
+        tracking: -size * 0.01,
+        ..TextStyle::new(size, 400.0)
+    };
+    let title = rich(
+        greeting,
+        vec![Span::new(start, start + part.len()).italic().color(k.c.bg_accent)],
+    )
+    .font(font)
+    .color(k.c.text_base);
 
-    col()
+    let mut c = col()
         .key("empty-chat")
-        .grow(1.0)
         .w_full()
         .center()
-        .gap(12.0)
-        .padding(24.0)
-        .child(avatar_el(s, 48.0))
-        .child(text(greeting).font(k.ty.body_medium).color(k.c.text_base))
+        .px(16.0)
+        .child(title);
+    if grow {
+        c = c.grow(1.0);
+    } else {
+        c = c.pb(28.0);
+    }
+    c
 }
 
 fn transcript_view(

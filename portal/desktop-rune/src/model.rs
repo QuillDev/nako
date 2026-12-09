@@ -1238,6 +1238,28 @@ pub fn format_datetime(unix_secs: f64) -> String {
         .unwrap_or_default()
 }
 
+/// How long ago, as short as it reads: `12m`, `3h`, `4d`, then the date.
+pub fn format_short_age(unix_secs: f64) -> String {
+    let mins = ((chrono::Utc::now().timestamp() as f64 - unix_secs) / 60.0).floor() as i64;
+    if mins < 1 {
+        "now".to_owned()
+    } else if mins < 60 {
+        format!("{mins}m")
+    } else if mins < 24 * 60 {
+        format!("{}h", mins / 60)
+    } else if mins < 7 * 24 * 60 {
+        format!("{}d", mins / (24 * 60))
+    } else {
+        chrono::DateTime::from_timestamp(unix_secs as i64, 0)
+            .map(|dt| {
+                dt.with_timezone(&chrono::Local)
+                    .format("%b %-d")
+                    .to_string()
+            })
+            .unwrap_or_default()
+    }
+}
+
 pub fn format_day(unix_secs: f64) -> String {
     let secs = unix_secs as i64;
     let Some(dt) = chrono::DateTime::from_timestamp(secs, 0) else {

@@ -1,182 +1,27 @@
 use crate::backend::BackendCmd;
 use crate::icons;
 use crate::model::{
-    AppUpdateState, ProviderInfo, SecretInfo, app_version, format_datetime, short_build_label,
+    AppUpdateState, ProviderInfo, SecretInfo, app_version, format_datetime, format_short_age,
+    short_build_label,
 };
-use crate::state::{ActiveModal, AppState, ModelConfirmState, short_model_name};
+use crate::state::{
+    ActiveModal, AppState, ModelConfirmState, SearchRow, SearchSection, short_model_name,
+};
 use crate::theme::{accent_soft, group_color};
-use crate::ui::skeleton;
-use rune::{Color, Cx, El, ScrollSpec, TextEdit, col, el, icon, row, text};
+use crate::ui::{is_phone, skeleton};
+use rune::{Color, Cx, El, Key, ScrollSpec, Span, TextEdit, col, el, icon, row, text};
+use rune_kit::search::Fold;
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant,
-    Kit, Preview, SegmentedControl, TextArea, TextInput,
+    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Preview,
+    SegmentedControl, TextArea, TextInput,
 };
 
 pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
     match &s.modal {
         ActiveModal::None => {}
 
-        // 1. Chat search + archived chats dialog (Ctrl/Cmd+K)
-        ActiveModal::Search => {
-            let mut results = col()
-                .w_full()
-                .max_h(360.0)
-                .gap(4.0)
-                .scroll(ScrollSpec::default());
-
-            let q = s.search_input.text.trim();
-            if s.search_loading {
-                results = results.child(skeleton::list_rows(4, true, k));
-            } else if q.len() >= 2 {
-                if s.search_hits.is_empty() {
-                    results = results.child(
-                        el().padding(10.0).child(
-                            text("No matching chats")
-                                .font(k.ty.text_small)
-                                .color(k.c.text_muted),
-                        ),
-                    );
-                } else {
-                    for hit in &s.search_hits {
-                        let id = hit.id.clone();
-                        let mut top = row()
-                            .w_full()
-                            .center_y()
-                            .gap(6.0)
-                            .child(
-                                text(&hit.title)
-                                    .font(k.ty.ui_medium)
-                                    .color(k.c.text_base)
-                                    .grow(1.0)
-                                    .truncate(),
-                            );
-                        if hit.archived {
-                            top = top.child(
-                                Badge::new("archived")
-                                    .variant(BadgeVariant::Subtle)
-                                    .build(k),
-                            );
-                        }
-                        results = results.child(
-                            col()
-                                .key(format!("sr-{}", hit.id))
-                                .role("button")
-                                .label(&hit.title)
-                                .focusable(true)
-                                .w_full()
-                                .gap(2.0)
-                                .px(10.0)
-                                .py(8.0)
-                                .radius(8.0)
-                                .hover_fill(k.c.hover)
-                                .on_press_tx(move |s: &mut AppState, tx| {
-                                    s.close_modal();
-                                    s.open_session(id.clone(), tx);
-                                })
-                                .child(top)
-                                .child(
-                                    text(&hit.snippet)
-                                        .font(k.ty.small)
-                                        .color(k.c.text_muted)
-                                        .truncate(),
-                                ),
-                        );
-                    }
-                }
-            } else if !s.archived_sessions.is_empty() {
-                results = results.child(
-                    text("Archived chats")
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_faint)
-                        .px(8.0)
-                        .py(4.0),
-                );
-                for arc in &s.archived_sessions {
-                    let id_open = arc.id.clone();
-                    let id_unarc = arc.id.clone();
-                    results = results.child(
-                        row()
-                            .key(format!("arc-{}", arc.id))
-                            .w_full()
-                            .center_y()
-                            .gap(8.0)
-                            .px(8.0)
-                            .py(6.0)
-                            .radius(8.0)
-                            .hover_fill(k.c.hover)
-                            .child(
-                                col()
-                                    .role("button")
-                                    .label(&arc.title)
-                                    .focusable(true)
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .gap(1.0)
-                                    .on_press_tx(move |s: &mut AppState, tx| {
-                                        s.close_modal();
-                                        s.open_session(id_open.clone(), tx);
-                                    })
-                                    .child(
-                                        text(&arc.title)
-                                            .font(k.ty.ui)
-                                            .color(k.c.text_base)
-                                            .truncate(),
-                                    )
-                                    .child(
-                                        text(format_datetime(arc.started_at))
-                                            .font(k.ty.small)
-                                            .color(k.c.text_faint),
-                                    ),
-                            )
-                            .child(
-                                Button::new("Unarchive")
-                                    .variant(ButtonVariant::Ghost)
-                                    .control_size(ControlSize::Small)
-                                    .on_press(move |s: &mut AppState| {
-                                        s.archived_sessions.retain(|x| x.id != id_unarc);
-                                        s.send_cmd(BackendCmd::ArchiveSession {
-                                            session: id_unarc.clone(),
-                                            archived: false,
-                                        });
-                                    })
-                                    .build(k),
-                            ),
-                    );
-                }
-            } else {
-                results = results.child(
-                    el().padding(10.0).child(
-                        text("Type at least 2 characters to search chats and transcripts.")
-                            .font(k.ty.text_small)
-                            .color(k.c.text_muted),
-                    ),
-                );
-            }
-
-            let content = col()
-                .w_full()
-                .gap(10.0)
-                .child(
-                    TextInput::new(&s.search_input)
-                        .width(None)
-                        .placeholder("Search chats and messages...")
-                        .label("Search chats")
-                        .on_edit(|s: &mut AppState| &mut s.search_input)
-                        .on_change(|s: &mut AppState, _| s.trigger_search())
-                        .on_submit(|s: &mut AppState, _| s.trigger_search())
-                        .build(k)
-                        .key("search-dialog-input"),
-                )
-                .child(results);
-
-            Dialog::new("search-dialog", "Search chats")
-                .open(true)
-                .width(520.0)
-                .fit()
-                .child(content)
-                .on_close(|s: &mut AppState| s.close_modal())
-                .build(k, layer);
-        }
+        // 1. Chat search (Ctrl/Cmd+K): chats by title, archived ones too, then message matches.
+        ActiveModal::Search => search_dialog(s, k, cx, layer),
 
         // 2. Rename chat dialog
         ActiveModal::RenameChat { .. } => {
@@ -1545,4 +1390,220 @@ fn build_secret_detail_dialog(
         .footer(footer)
         .on_close(|s: &mut AppState| s.close_modal())
         .build(k, layer);
+}
+
+/// The words of `query` found in `snippet`, drawn brighter.
+fn match_spans(snippet: &str, query: &str, k: &Kit) -> Vec<Span> {
+    let fold = Fold::default();
+    let mut ranges: Vec<_> = query
+        .split_whitespace()
+        .flat_map(|word| fold.find(snippet, word))
+        .collect();
+    ranges.sort_by_key(|r| r.start);
+    let mut end = 0;
+    ranges
+        .into_iter()
+        .filter(|r| {
+            let fresh = r.start >= end;
+            if fresh {
+                end = r.end;
+            }
+            fresh
+        })
+        .map(|r| Span::new(r.start, r.end).color(k.c.text_base).weight(500.0))
+        .collect()
+}
+
+fn search_row(row: &SearchRow, selected: bool, query: &str, k: &Kit) -> El {
+    let glyph = if row.archived {
+        &icons::ARCHIVE
+    } else if row.notifications {
+        &icons::BELL
+    } else {
+        &icons::MESSAGE_SQUARE
+    };
+    let title = if row.title.trim().is_empty() {
+        "New chat"
+    } else {
+        row.title.as_str()
+    };
+    let mut body = col().grow(1.0).min_w(0.0).gap(1.0).child(
+        text(title)
+            .font(k.ty.ui_medium)
+            .color(if row.archived {
+                k.c.text_muted
+            } else {
+                k.c.text_base
+            })
+            .truncate(),
+    );
+    if let Some(snippet) = &row.snippet {
+        body = body.child(
+            text(snippet)
+                .font(k.ty.small.lh(k.text_size(16.0)))
+                .color(k.c.text_muted)
+                .spans(match_spans(snippet, query, k))
+                .truncate(),
+        );
+    }
+    let picked = row.clone();
+    rune::row()
+        .key(format!("sr-{}", row.id))
+        .role("button")
+        .label(title)
+        .w_full()
+        .items_start()
+        .gap(10.0)
+        .px(10.0)
+        .py(7.0)
+        .radius(6.0)
+        .fill(if selected {
+            k.c.hover
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(k.c.hover)
+        .on_press_tx(move |s: &mut AppState, tx| s.open_search_row(&picked, tx))
+        .child(
+            icon(glyph, 14.0)
+                .color(if row.archived {
+                    k.c.icon_faint
+                } else {
+                    k.c.icon_muted
+                })
+                .mt(2.0),
+        )
+        .child(body)
+        .child(
+            text(format_short_age(row.at))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .mt(2.0),
+        )
+}
+
+fn search_dialog(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
+    let phone = is_phone(cx);
+    let query = s.search_input.text.trim();
+    let rows = s.search_rows();
+
+    let mut results = col()
+        .key("search-results")
+        .w_full()
+        .padding(4.0)
+        .scroll(ScrollSpec::default());
+    results = if phone {
+        results.grow(1.0).min_h(0.0)
+    } else {
+        results.max_h(420.0)
+    };
+    if rows.is_empty() {
+        results = results.child(if s.search_loading {
+            skeleton::list_rows(3, true, k)
+        } else {
+            el().w_full().py(22.0).center().child(
+                text(if s.sessions.is_empty() && query.is_empty() {
+                    "no chats yet"
+                } else {
+                    "no chats match"
+                })
+                .font(k.ty.ui)
+                .color(k.c.text_muted),
+            )
+        });
+    }
+    let mut section = None;
+    for (i, row) in rows.iter().enumerate() {
+        if section != Some(row.section) {
+            section = Some(row.section);
+            results = results.child(
+                text(match row.section {
+                    SearchSection::Chats => "chats",
+                    SearchSection::Archived => "archived",
+                    SearchSection::Messages => "messages",
+                })
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .px(10.0)
+                .pt(8.0)
+                .pb(4.0),
+            );
+        }
+        results = results.child(search_row(row, i == s.search_sel, query, k));
+    }
+
+    let mut input = TextInput::new(&s.search_input)
+        .width(None)
+        .height(44.0)
+        .plain()
+        .leading_icon(&icons::SEARCH)
+        .placeholder("Find")
+        .label("Search chats")
+        .on_edit(|s: &mut AppState| &mut s.search_input)
+        .on_change(|s: &mut AppState, _| s.trigger_search())
+        .on_key(|s: &mut AppState, ev, tx| match ev.key {
+            Key::Down => {
+                s.step_search(1, tx);
+                true
+            }
+            Key::Up => {
+                s.step_search(-1, tx);
+                true
+            }
+            _ => false,
+        })
+        .on_submit(|s: &mut AppState, tx| {
+            if let Some(row) = s.search_rows().get(s.search_sel).cloned() {
+                s.open_search_row(&row, tx);
+            }
+        });
+    if phone {
+        input = input.trailing(
+            IconButton::new(&icons::CLOSE)
+                .variant(IconButtonVariant::Ghost)
+                .label("Close search")
+                .on_press(|s: &mut AppState| s.close_modal())
+                .build(k),
+        );
+    }
+    let bar = el()
+        .w_full()
+        .px(6.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+        .child(input.build(k).key("search-dialog-input"));
+
+    let safe = cx.safe_area();
+    let panel = col()
+        .w_full()
+        .fill(k.c.layer_01)
+        .child(rune_kit::headless::Dialog::focus_shield())
+        .child(bar)
+        .child(results);
+    let (panel, frame) = if phone {
+        (panel.h_full().pt(safe[0]).pb(safe[2]), col().items_center())
+    } else {
+        (
+            k.elevate(
+                panel
+                    .max_w(520.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .radius(12.0)
+                    .token_motion(k.motion.overlay),
+                &k.elevation.overlay,
+            ),
+            col()
+                .padding(16.0)
+                .pt((cx.window_size().1 * 0.14).max(16.0))
+                .items_center(),
+        )
+    };
+    rune_kit::headless::Dialog::new("search-dialog")
+        .open(true)
+        .label("Search chats")
+        .scrim(el().fill(k.c.scrim).token_motion(k.motion.overlay))
+        .layer_box(frame)
+        .content(panel)
+        .on_close(|s: &mut AppState| s.close_modal())
+        .build(layer);
 }

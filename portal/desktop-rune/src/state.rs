@@ -94,6 +94,29 @@ pub struct ModelConfirmState {
     pub message: String,
 }
 
+/// Which list a search row sits under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchSection {
+    Chats,
+    Archived,
+    Messages,
+}
+
+/// One row of the chat search: a chat whose title matches, or one a message matched in.
+#[derive(Clone, Debug)]
+pub struct SearchRow {
+    pub section: SearchSection,
+    pub id: String,
+    pub title: String,
+    pub snippet: Option<String>,
+    pub archived: bool,
+    pub notifications: bool,
+    pub at: f64,
+}
+
+/// Most rows one search section draws.
+const SEARCH_SECTION_ROWS: usize = 50;
+
 #[derive(Clone, Debug, Default)]
 pub enum ActiveModal {
     #[default]
@@ -392,6 +415,7 @@ pub struct AppState {
     pub search_input: TextEdit,
     pub search_hits: Vec<SearchHit>,
     pub search_loading: bool,
+    pub search_sel: usize,
     pub rename_input: TextEdit,
     pub group_picker_input: TextEdit,
     pub group_rename_input: TextEdit,
@@ -507,6 +531,7 @@ impl AppState {
             search_input: TextEdit::default(),
             search_hits: Vec::new(),
             search_loading: false,
+            search_sel: 0,
             rename_input: TextEdit::default(),
             group_picker_input: TextEdit::default(),
             group_rename_input: TextEdit::default(),
@@ -1845,8 +1870,10 @@ impl AppState {
         self.mobile_drawer_open = false;
         self.close_popovers();
         self.modal = ActiveModal::Search;
+        self.search_input = TextEdit::default();
         self.search_hits.clear();
         self.search_loading = false;
+        self.search_sel = 0;
         if !self.demo_mode {
             self.send_cmd(BackendCmd::LoadArchivedSessions);
         }
@@ -1854,29 +1881,105 @@ impl AppState {
 
     pub fn trigger_search(&mut self) {
         let q = self.search_input.text.trim().to_owned();
-        if q.len() < 2 {
+        self.search_sel = 0;
+        if q.chars().count() < 2 {
             self.search_hits.clear();
             self.search_loading = false;
             return;
         }
         if self.demo_mode {
-            let low = q.to_ascii_lowercase();
-            self.search_hits = self
-                .sessions
-                .iter()
-                .filter(|s| s.title.to_ascii_lowercase().contains(&low))
-                .map(|s| SearchHit {
-                    id: s.id.clone(),
-                    title: s.title.clone(),
-                    snippet: format!("Matched in {}", s.title),
-                    archived: false,
-                    at: s.started_at,
-                })
-                .collect();
+            self.search_hits = vec![SearchHit {
+                id: "ses-4".into(),
+                title: "ERP Q4 margin tie-out".into(),
+                snippet: format!("…the {q} numbers tie out against the ledger export"),
+                archived: false,
+                at: chrono::Utc::now().timestamp() as f64 - 86_400.0,
+            }];
             return;
         }
         self.search_loading = true;
         self.send_cmd(BackendCmd::Search { query: q });
+    }
+
+    /// What the chat search lists: chats and archived chats whose title holds the query (all of
+    /// them when it's empty), then chats a message matched in that aren't listed already.
+    pub fn search_rows(&self) -> Vec<SearchRow> {
+        let fold = rune_kit::search::Fold::default();
+        let q = self.search_input.text.trim();
+        let mut rows: Vec<SearchRow> = self
+            .sessions
+            .iter()
+            .filter(|r| fold.contains(&r.title, q))
+            .take(SEARCH_SECTION_ROWS)
+            .map(|r| SearchRow {
+                section: SearchSection::Chats,
+                id: r.id.clone(),
+                title: r.title.clone(),
+                snippet: None,
+                archived: false,
+                notifications: r.is_notifications(),
+                at: r.started_at,
+            })
+            .collect();
+        let mut seen: HashSet<&str> = self.sessions.iter().map(|r| r.id.as_str()).collect();
+        for arc in &self.archived_sessions {
+            if rows.len() >= 2 * SEARCH_SECTION_ROWS {
+                break;
+            }
+            if fold.contains(&arc.title, q) && seen.insert(&arc.id) {
+                rows.push(SearchRow {
+                    section: SearchSection::Archived,
+                    id: arc.id.clone(),
+                    title: arc.title.clone(),
+                    snippet: None,
+                    archived: true,
+                    notifications: false,
+                    at: arc.started_at,
+                });
+            }
+        }
+        let shown: HashSet<String> = rows.iter().map(|r| r.id.clone()).collect();
+        let mut matched = HashSet::new();
+        for hit in &self.search_hits {
+            if !shown.contains(&hit.id) && matched.insert(hit.id.as_str()) {
+                rows.push(SearchRow {
+                    section: SearchSection::Messages,
+                    id: hit.id.clone(),
+                    title: hit.title.clone(),
+                    snippet: Some(hit.snippet.clone()),
+                    archived: hit.archived,
+                    notifications: false,
+                    at: hit.at,
+                });
+            }
+        }
+        rows
+    }
+
+    /// Moves the search selection by `by` rows, stopping at either end, and keeps it in view.
+    pub fn step_search(&mut self, by: isize, tx: &mut Tx) {
+        let rows = self.search_rows();
+        if rows.is_empty() {
+            return;
+        }
+        self.search_sel = self
+            .search_sel
+            .saturating_add_signed(by)
+            .min(rows.len() - 1);
+        tx.scroll_into_view_in("search-results", format!("sr-{}", rows[self.search_sel].id));
+    }
+
+    /// Opens the chat on a search row; an archived one goes back in the list first.
+    pub fn open_search_row(&mut self, row: &SearchRow, tx: &mut Tx) {
+        self.close_modal();
+        if row.archived {
+            self.archived_sessions.retain(|a| a.id != row.id);
+            self.send_cmd(BackendCmd::ArchiveSession {
+                session: row.id.clone(),
+                archived: false,
+            });
+        }
+        self.open_session(row.id.clone(), tx);
     }
 
     pub fn start_rename(&mut self, session_id: String) {

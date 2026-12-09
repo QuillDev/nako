@@ -1,14 +1,16 @@
 use crate::backend::BackendCmd;
 use crate::icons;
+use crate::links::RefLookup;
 use crate::model::{DocContentResponse, DocSummary};
 use crate::state::AppState;
-use crate::ui::{is_phone, page_header, page_header_with_back, skeleton};
+use crate::ui::{chat, is_phone, page_header, page_header_with_back, skeleton};
 use rune::{Color, Cx, El, Icon, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Collapsible, ControlSize, IconButton,
-    IconButtonVariant, Kit, Markdown, SegmentedControl, TextInput, scroll_bar,
+    IconButtonVariant, Kit, SegmentedControl, TextInput, scroll_bar,
 };
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 fn doc_type_icon(doc_type: &str) -> &'static Icon {
     match doc_type {
@@ -393,7 +395,7 @@ fn docs_reader(
     if s.docs.loading_doc {
         inner = inner.child(skeleton::doc_reader(k));
     } else if let Some(ref content) = s.docs.content {
-        inner = render_doc_content(inner, content, k);
+        inner = render_doc_content(s, inner, content, k);
     } else {
         inner = inner.child(
             col()
@@ -431,7 +433,7 @@ fn docs_reader(
     pane
 }
 
-fn render_doc_content(mut col_el: El, content: &DocContentResponse, k: &Kit) -> El {
+fn render_doc_content(s: &AppState, mut col_el: El, content: &DocContentResponse, k: &Kit) -> El {
     let mut meta = row().w_full().flex_wrap().center_y().gap(8.0);
     if !content.doc.folder_path.is_empty() {
         meta = meta.child(
@@ -507,13 +509,9 @@ fn render_doc_content(mut col_el: El, content: &DocContentResponse, k: &Kit) -> 
     if let Some(ref md) = content.markdown
         && !md.trim().is_empty()
     {
+        let refs = Rc::new(RefLookup::from_state(s));
         col_el = col_el.child(
-            Markdown::new(md)
-                .selectable(true)
-                .on_link_tx(|_: &mut AppState, url, tx| {
-                    let _ = tx.open_url(url);
-                })
-                .build(k)
+            chat::portal_markdown(md, false, None, false, &refs, k)
                 .key(format!("doc-md-{}", content.doc.doc_id)),
         );
     } else if let Some(ref rows) = content.rows {

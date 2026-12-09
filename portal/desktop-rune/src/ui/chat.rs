@@ -1,5 +1,6 @@
 use crate::backend::{BackendCmd, file_api_url};
 use crate::icons;
+use crate::links::{self, PortalTarget, RefLookup};
 use crate::model::{
     ChatGroup, HistoryMessage, Live, LiveTail, LiveTailItem, PortalRequest, ToolStep,
     TranscriptBlock, build_live_tail, build_transcript_blocks, format_time, is_image_path,
@@ -8,12 +9,16 @@ use crate::model::{
 use crate::state::{ActivePopover, ActiveRoute, AppState};
 use crate::theme::{group_color, user_bubble};
 use crate::ui::{avatar_el, page_header, skeleton};
-use rune::{Color, Cx, Easing, El, LoopSpec, ScrollSpec, SurfaceFit, TextStyle, col, el, icon, row, text};
+use rune::{
+    Color, Cx, Easing, El, Link, LinkPaint, LoopSpec, ScrollSpec, Span, SurfaceFit, TextStyle,
+    col, el, icon, rich, row, text,
+};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Collapsible, ControlSize, CopyButton, FindBar,
     FindBarAppearance, IconButton, IconButtonVariant, Kit, Markdown, MarkdownStyle, Placement,
     Popover, Skeleton, Spinner, TextInput, scroll_bar,
 };
+use std::rc::Rc;
 
 const APPROVAL_LABELS: &[(&str, &str)] = &[
     ("once", "Allow once"),
@@ -160,9 +165,10 @@ pub(super) fn render_mini_transcript(
     k: &Kit,
 ) -> El {
     let blocks = build_transcript_blocks(messages, &[]);
+    let refs = Rc::new(RefLookup::from_state(s));
     let mut stream = col().w_full().gap(12.0).px(14.0).py(10.0);
     for block in blocks {
-        stream = stream.child(render_block(s, session_id, block, None, k));
+        stream = stream.child(render_block(s, session_id, block, None, &refs, k));
     }
     if let Some(live) = live {
         let live_tail = build_live_tail(messages, live, running);
@@ -173,6 +179,7 @@ pub(super) fn render_mini_transcript(
                 &live_tail,
                 k.c.layer_01,
                 reduced_motion,
+                &refs,
                 k,
             ));
         }
@@ -511,12 +518,15 @@ fn transcript_view(
         );
     }
 
+    let refs = Rc::new(RefLookup::from_state(s));
+
     for block in blocks {
         stream = stream.child(render_block(
             s,
             &cur.session,
             block,
             find_q.as_deref(),
+            &refs,
             k,
         ));
     }
@@ -529,6 +539,7 @@ fn transcript_view(
             &live_tail,
             k.c.bg_base,
             reduced_motion,
+            &refs,
             k,
         ));
     }
@@ -548,7 +559,7 @@ fn transcript_view(
                             .py(10.0)
                             .radius(18.0)
                             .fill(user_bubble(k).alpha(0.75))
-                            .child(text(&q.text).font(k.ty.body).color(k.c.text_base).wrap())
+                            .child(render_user_text(&q.text, &refs, k))
                             .child(text("Queued").font(k.ty.small).color(k.c.text_muted)),
                     ),
             );
@@ -569,7 +580,7 @@ fn transcript_view(
                         .py(10.0)
                         .radius(18.0)
                         .fill(user_bubble(k).alpha(0.75))
-                        .child(text(&item.text).font(k.ty.body).color(k.c.text_base).wrap())
+                        .child(render_user_text(&item.text, &refs, k))
                         .child(text("Sending").font(k.ty.small).color(k.c.text_muted)),
                 ),
         );
@@ -606,6 +617,7 @@ fn render_block(
     session_id: &str,
     block: TranscriptBlock,
     find_q: Option<&str>,
+    refs: &Rc<RefLookup>,
     k: &Kit,
 ) -> El {
     match block {
@@ -645,13 +657,7 @@ fn render_block(
                 );
 
             if !body.is_empty() {
-                bubble = bubble.child(
-                    text(&body)
-                        .font(k.ty.body)
-                        .color(k.c.text_base)
-                        .wrap()
-                        .selectable(true),
-                );
+                bubble = bubble.child(render_user_text(&body, refs, k));
             }
 
             if !images.is_empty() {
@@ -724,15 +730,15 @@ fn render_block(
                     })
                     .child(
                         col().w_full().pt(6.0).pb(4.0).pl(20.0).child(
-                            Markdown::new(&reason)
-                                .style(muted_markdown_style(k))
-                                .selectable(true)
-                                .wrap_anywhere(true)
-                                .on_link_tx(|_: &mut AppState, url, tx| {
-                                    let _ = tx.open_url(url);
-                                })
-                                .build(k)
-                                .key(format!("reason-md-{key}")),
+                            portal_markdown(
+                                &reason,
+                                false,
+                                Some(muted_markdown_style(k)),
+                                true,
+                                refs,
+                                k,
+                            )
+                            .key(format!("reason-md-{key}")),
                         ),
                     )
                     .build(k)
@@ -741,12 +747,7 @@ fn render_block(
             }
 
             if !body.is_empty() {
-                let md = Markdown::new(&body)
-                    .selectable(true)
-                    .on_link_tx(|_: &mut AppState, url, tx| {
-                        let _ = tx.open_url(url);
-                    })
-                    .build(k)
+                let md = portal_markdown(&body, false, None, false, refs, k)
                     .key(format!("md-{key}"));
                 msg = msg.child(md);
             }
@@ -861,15 +862,15 @@ fn render_block(
                                 .pl(12.0)
                                 .border_sides([0.0, 0.0, 0.0, 2.0], k.c.border_base)
                                 .child(
-                                    Markdown::new(&note)
-                                        .style(muted_markdown_style(k))
-                                        .selectable(true)
-                                        .wrap_anywhere(true)
-                                        .on_link_tx(|_: &mut AppState, url, tx| {
-                                            let _ = tx.open_url(url);
-                                        })
-                                        .build(k)
-                                        .key(md_key),
+                                    portal_markdown(
+                                        &note,
+                                        false,
+                                        Some(muted_markdown_style(k)),
+                                        true,
+                                        refs,
+                                        k,
+                                    )
+                                    .key(md_key),
                                 ),
                         )
                         .build(k),
@@ -888,6 +889,163 @@ fn render_block(
                     .selectable(true),
             ),
     }
+}
+
+pub(super) fn portal_markdown(
+    source: &str,
+    streaming: bool,
+    style: Option<MarkdownStyle>,
+    wrap_anywhere: bool,
+    refs: &Rc<RefLookup>,
+    k: &Kit,
+) -> El {
+    let normalized = links::normalize_portal_chat_links(source, &refs.origin);
+    let refs_find = Rc::clone(refs);
+    let refs_style = Rc::clone(refs);
+    let refs_ring = Rc::clone(refs);
+    let refs_help = Rc::clone(refs);
+    let accent = k.c.bg_accent;
+    let text_base = k.c.text_base;
+    let dark = k.dark;
+
+    let mut md = Markdown::new(normalized.as_ref())
+        .streaming(streaming)
+        .selectable(true)
+        .text_links(refs.rev, move |run| links::find_tag_links(run, &refs_find))
+        .link_style(move |url| portal_link_style(url, &refs_style, accent, text_base, dark))
+        .link_ring(move |url| portal_link_ring(url, &refs_ring, accent, dark))
+        .link_help(move |url| portal_link_help(url, &refs_help))
+        .on_link_tx(|s: &mut AppState, url, tx| s.open_link(url, tx));
+    if let Some(st) = style {
+        md = md.style(st);
+    }
+    if wrap_anywhere {
+        md = md.wrap_anywhere(true);
+    }
+    md.build(k)
+}
+
+fn portal_link_style(
+    url: &str,
+    refs: &RefLookup,
+    accent: Color,
+    text_base: Color,
+    dark: bool,
+) -> Option<(Span, LinkPaint)> {
+    match links::parse_portal_target(url, &refs.origin)? {
+        PortalTarget::Chat(_) => Some((
+            Span::new(0, 0)
+                .color(accent)
+                .weight(500.0)
+                .underline(accent.alpha(if dark { 0.45 } else { 0.40 })),
+            LinkPaint::new().color(accent).underline(accent),
+        )),
+        PortalTarget::Group(id) => {
+            let base = refs
+                .group_info(&id)
+                .map(|(_, color)| group_color(color))
+                .unwrap_or(accent);
+            let bg = base.alpha(if dark { 0.18 } else { 0.13 });
+            let hover_bg = base.alpha(if dark { 0.28 } else { 0.20 });
+            let hover_ring = base.alpha(if dark { 0.55 } else { 0.42 });
+            Some((
+                Span::new(0, 0).color(text_base).weight(500.0).bg(bg, 2.0),
+                LinkPaint::new()
+                    .color(text_base)
+                    .bg(hover_bg)
+                    .ring(hover_ring, 1.0),
+            ))
+        }
+        PortalTarget::NewChat | PortalTarget::Docs { .. } | PortalTarget::Settings(_) => None,
+    }
+}
+
+fn portal_link_ring(url: &str, refs: &RefLookup, accent: Color, dark: bool) -> Option<(Color, f32)> {
+    match links::parse_portal_target(url, &refs.origin)? {
+        PortalTarget::Group(id) => {
+            let base = refs
+                .group_info(&id)
+                .map(|(_, color)| group_color(color))
+                .unwrap_or(accent);
+            Some((base.alpha(if dark { 0.36 } else { 0.28 }), 1.0))
+        }
+        PortalTarget::Chat(_)
+        | PortalTarget::NewChat
+        | PortalTarget::Docs { .. }
+        | PortalTarget::Settings(_) => None,
+    }
+}
+
+fn portal_link_help(url: &str, refs: &RefLookup) -> Option<String> {
+    match links::parse_portal_target(url, &refs.origin)? {
+        PortalTarget::Chat(id) => Some(match refs.chat_title(&id) {
+            Some(title) => format!("Open chat · {title} ({id})"),
+            None => format!("Open chat · {id}"),
+        }),
+        PortalTarget::Group(id) => Some(format!("Open group · {}", refs.group_label(&id))),
+        PortalTarget::NewChat => Some("Open new chat".to_owned()),
+        PortalTarget::Docs { .. } => Some("Open docs".to_owned()),
+        PortalTarget::Settings(page) => Some(format!("Open Settings · {}", page.label())),
+    }
+}
+
+fn render_user_text(body: &str, refs: &RefLookup, k: &Kit) -> El {
+    let normalized = links::normalize_portal_chat_links(body, &refs.origin);
+    let matches = links::find_tag_matches(normalized.as_ref(), refs);
+    if matches.is_empty() {
+        return text(body)
+            .font(k.ty.body)
+            .color(k.c.text_base)
+            .wrap()
+            .selectable(true);
+    }
+
+    let src = normalized.as_ref();
+    let mut display = String::with_capacity(src.len());
+    let mut spans = Vec::with_capacity(matches.len());
+    let mut link_entries = Vec::with_capacity(matches.len());
+    let mut rings = Vec::with_capacity(matches.len());
+    let mut last = 0usize;
+
+    for m in matches {
+        display.push_str(&src[last..m.range.start]);
+        let start = display.len();
+        display.push_str(&m.label);
+        let end = display.len();
+        if let Some((span, hover)) =
+            portal_link_style(&m.target, refs, k.c.bg_accent, k.c.text_base, k.dark)
+        {
+            spans.push(Span {
+                start: start as u32,
+                end: end as u32,
+                ..span
+            });
+            let help = portal_link_help(&m.target, refs).unwrap_or_default();
+            link_entries.push(Link::new(start..end, m.target.clone()).hover(hover).help(help));
+        } else {
+            link_entries.push(Link::new(start..end, m.target.clone()));
+        }
+        if let Some((ring_col, ring_w)) = portal_link_ring(&m.target, refs, k.c.bg_accent, k.dark) {
+            rings.push((start, end, ring_col, ring_w));
+        }
+        last = m.range.end;
+    }
+    display.push_str(&src[last..]);
+
+    let mut el = rich(display, spans)
+        .font(k.ty.body)
+        .color(k.c.text_base)
+        .wrap()
+        .selectable(true)
+        .link_menu(false)
+        .on_link(|s: &mut AppState, url, tx| s.open_link(url, tx));
+    for link in link_entries {
+        el = el.link(link);
+    }
+    for (start, end, col, width) in rings {
+        el = el.span_ring(start, end, col, width);
+    }
+    el
 }
 
 fn muted_markdown_style(k: &Kit) -> MarkdownStyle {
@@ -1116,6 +1274,7 @@ fn render_live_turn(
     tail: &LiveTail,
     surface_bg: Color,
     reduced_motion: bool,
+    refs: &Rc<RefLookup>,
     k: &Kit,
 ) -> El {
     let mut live_col = col().key("live-turn").w_full().gap(10.0);
@@ -1132,13 +1291,7 @@ fn render_live_turn(
                 streaming,
             } => {
                 live_col = live_col.child(
-                    Markdown::new(text)
-                        .streaming(*streaming)
-                        .selectable(true)
-                        .on_link_tx(|_: &mut AppState, url, tx| {
-                            let _ = tx.open_url(url);
-                        })
-                        .build(k)
+                    portal_markdown(text, *streaming, None, false, refs, k)
                         .key(format!("live-md-{id}")),
                 );
             }

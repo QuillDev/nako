@@ -67,12 +67,8 @@ export function movedOrigin(origin?: string | null): string | null {
   }
 }
 
-const isAndroidShell = () => /NakoAndroid\//.test(navigator.userAgent)
-
 export function followMovedOrigin(moved: string) {
-  if (!isAndroidShell()) {
-    location.replace(`${moved}${location.pathname}${location.search}${location.hash}`)
-  }
+  location.replace(`${moved}${location.pathname}${location.search}${location.hash}`)
 }
 
 export function applyStatusToRow(row: SessionRow, status: Status | null, finished: boolean): SessionRow {

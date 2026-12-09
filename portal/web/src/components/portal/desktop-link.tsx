@@ -3,7 +3,7 @@ import { AuthButton, AuthScreen } from "@/components/portal/auth-screen"
 import { navigate } from "@/hooks/use-portal"
 import { api } from "@/lib/api"
 
-// The desktop app can't use passkeys in its webview, so it opens this page in the browser.
+// Native apps can't use browser passkeys directly, so they open this page in the browser.
 // Approving hands a one-time code to the app's loopback listener; only the app can redeem it.
 export function DesktopLink({ query }: { query: string }) {
   const params = new URLSearchParams(query)

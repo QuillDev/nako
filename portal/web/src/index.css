@@ -203,11 +203,6 @@
   }
 }
 
-/* The floating panel (Android app): the same page, set a size smaller so more of the chat fits. */
-html.bubble {
-  font-size: 14px;
-}
-
 /* A secret that just saved: the check in its save button draws itself in. */
 .secret-check path {
   stroke-dasharray: 24;

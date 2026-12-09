@@ -3,7 +3,6 @@ import { type DragEvent, memo, useMemo, useRef, useState } from "react";
 import { Button } from "nakomponents";
 import { openChatSearch, SEARCH_KEYS } from "@/components/portal/chat-search";
 import type { Portal } from "@/hooks/use-portal";
-import { inBubble } from "@/lib/bubble";
 import type { GroupColor, SessionRow } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useDrawer } from "./drawer";
@@ -101,7 +100,7 @@ export const Sidebar = memo(function Sidebar({ className, currentSession, curren
     >
       <div className="flex flex-col gap-1 p-3 pt-[max(0.75rem,env(safe-area-inset-top))]">
         <div className="flex items-center gap-2 pl-1">
-          {!inBubble && <img alt="" className="size-6" src="/favicon.png" />}
+          <img alt="" className="size-6" src="/favicon.png" />
           <span className="flex-1 font-medium text-sm">Nako</span>
           <Button
             aria-label="New chat"

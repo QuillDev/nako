@@ -5,7 +5,7 @@ import { BadRequestError, isRecord } from "../errors.ts";
 import { CHALLENGE_TTL, type Ceremonies } from "../login.ts";
 import { cookies, httpError, json, jsonObject as object, readJson, requireLogin, setCookie, type Handler, type Origin } from "../reply.ts";
 import { LOGIN_TTL, type Store } from "../store/store.ts";
-import { androidOrigin, b64url, unb64url } from "../webauthn.ts";
+import { b64url, unb64url } from "../webauthn.ts";
 
 const ES256 = -7;
 const RS256 = -257;
@@ -13,11 +13,10 @@ const LABEL_MAX = 60;
 const HANDOFF_TTL = 120;
 const PKCE_CHALLENGE = /^[A-Za-z0-9_-]{43}$/;
 
-export function signupRoutes(store: Store, origin: Origin, ceremonies: Ceremonies, androidCert?: string): Record<string, Handler> {
+export function signupRoutes(store: Store, origin: Origin, ceremonies: Ceremonies): Record<string, Handler> {
   const secure = origin.scheme === "https";
   const cookie = secure ? "__Host-portal" : "portal";
   const origins = new Set([origin.origin]);
-  if (androidCert) origins.add(androidOrigin(androidCert));
   const signedIn = (request: Request) => store.login(cookies(request).get(cookie));
   const handoffs = new Map<string, { challenge: string; credential: Uint8Array; expires: number }>();
   const clock = store.clock;

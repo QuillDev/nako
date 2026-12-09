@@ -1,55 +1,23 @@
-/** Owner settings routes: passkeys, greeting name, model picks, inbox, push, and app release feeds. */
+/** Owner settings routes: passkeys, greeting name, model picks, inbox, and push. */
 import { createPrivateKey } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { BadRequestError, isRecord, squash } from "../errors.ts";
-import { httpError, json, jsonObject as object, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { json, jsonObject as object, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { StateDbPool } from "../state-db.ts";
 import type { Store } from "../store/store.ts";
 import { b64url } from "../webauthn.ts";
 
-const ANDROID_PACKAGE = "moe.nakode.portal";
-const ANDROID_APK_PATH = "/android/nako.apk";
 const NAME_MAX = 40;
-
-const isInt = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value);
-
-function sized(path: string, size: number) {
-  try {
-    const stat = statSync(path);
-    return stat.isFile() && stat.size === size;
-  } catch {
-    return false;
-  }
-}
-
-function manifest(path: string): Record<string, unknown> | null {
-  try {
-    const value: unknown = JSON.parse(readFileSync(path, "utf8"));
-    return isRecord(value) ? value : null;
-  } catch {
-    return null;
-  }
-}
-
-export function androidRelease(dir: string | undefined) {
-  if (!dir) return null;
-  const found = manifest(join(dir, "android-release.json"));
-  if (!found) return null;
-  const { versionCode: code, versionName: name, sha256: sha, sizeBytes: size } = found;
-  const valid = isInt(code) && code > 0 && typeof name === "string" && name !== ""
-    && typeof sha === "string" && /^[0-9a-f]{64}$/.test(sha) && isInt(size) && sized(join(dir, "nako.apk"), size);
-  return valid ? { versionCode: code, versionName: name, sha256: sha, sizeBytes: size, apkUrl: ANDROID_APK_PATH } : null;
-}
 
 function vapidPublicKey(data: string) {
   const jwk = createPrivateKey(readFileSync(join(data, "vapid.pem"))).export({ format: "jwk" });
   return b64url(Buffer.concat([Buffer.from([4]), Buffer.from(jwk.x!, "base64url"), Buffer.from(jwk.y!, "base64url")]));
 }
 
-export type AccountConfig = { data: string; stateDb: StateDbPool; androidCert?: string; androidReleaseDir?: string };
+export type AccountConfig = { data: string; stateDb: StateDbPool };
 
-export function accountRoutes(store: Store, origin: Origin, { data, stateDb, androidCert, androidReleaseDir }: AccountConfig): Record<string, Handler> {
+export function accountRoutes(store: Store, origin: Origin, { data, stateDb }: AccountConfig): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const signedIn = (request: Request) => requireLogin(store, request, cookie);
   const activeProfile = () => String(store.meta("profile", "default") || "default");
@@ -109,19 +77,6 @@ export function accountRoutes(store: Store, origin: Origin, { data, stateDb, and
       if (scheme !== "https" || !keys.p256dh || !keys.auth) throw new BadRequestError("That isn't a push subscription");
       store.addPush(endpoint, { p256dh: String(keys.p256dh), auth: String(keys.auth) });
       return json({ ok: true });
-    },
-    "GET /api/android/release": (request) => {
-      signedIn(request);
-      const release = androidRelease(androidReleaseDir);
-      if (!release) throw httpError(404);
-      return json(release);
-    },
-    "GET /.well-known/assetlinks.json": () => {
-      if (!androidCert) throw httpError(404);
-      return json([{
-        relation: ["delegate_permission/common.handle_all_urls", "delegate_permission/common.get_login_creds"],
-        target: { namespace: "android_app", package_name: ANDROID_PACKAGE, sha256_cert_fingerprints: [androidCert] },
-      }]);
     },
   };
 }

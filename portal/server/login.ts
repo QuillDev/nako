@@ -3,7 +3,7 @@ import type { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { BadRequestError, isRecord } from "./errors.ts";
 import { httpError, json, jsonObject, portalOrigin, readJson, setCookie, type Handler } from "./reply.ts";
-import { androidOrigin, b64url, unb64url, verifyAssertion } from "./webauthn.ts";
+import { b64url, unb64url, verifyAssertion } from "./webauthn.ts";
 
 export const CHALLENGE_TTL = 300;
 const LOGIN_TTL = 30 * 24 * 3600;
@@ -42,13 +42,11 @@ export class Ceremonies {
 export function loginRoutes(
   db: Database,
   configuredOrigin: string,
-  androidCert?: string,
   clock = () => Date.now() / 1000,
   ceremonies = new Ceremonies(clock),
 ): Record<string, Handler> {
   const origin = portalOrigin(configuredOrigin);
   const origins = new Set([origin.origin]);
-  if (androidCert) origins.add(androidOrigin(androidCert));
   const secure = origin.scheme === "https";
   const cookie = secure ? "__Host-portal" : "portal";
 

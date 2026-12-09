@@ -341,6 +341,20 @@ pub enum BackendCmd {
 }
 
 #[derive(Debug)]
+pub enum MessageDelivery {
+    Queued {
+        id: String,
+        text: String,
+        timestamp: f64,
+    },
+    Started {
+        row_id: Option<Value>,
+        timestamp: Option<f64>,
+    },
+    Stopped,
+}
+
+#[derive(Debug)]
 pub enum BackendEvent {
     MeLoaded {
         origin: String,
@@ -432,9 +446,20 @@ pub enum BackendEvent {
         session: String,
         item: QueuedMessage,
     },
+    MessageDelivered {
+        session: String,
+        client_id: String,
+        delivery: MessageDelivery,
+    },
+    MessageSendFailed {
+        session: String,
+        client_id: String,
+        error: String,
+    },
     MessageSteered {
         session: String,
         id: String,
+        row_id: Option<Value>,
     },
     TurnSynced {
         session: String,
@@ -1187,9 +1212,9 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let mut form = reqwest::multipart::Form::new().text("text", text);
+                        let mut form = reqwest::multipart::Form::new().text("text", text.clone());
                         if session.is_some() {
-                            form = form.text("id", client_id);
+                            form = form.text("id", client_id.clone());
                         }
                         if let Some(pick) = model
                             && let Ok(raw) = serde_json::to_string(&pick)
@@ -1224,10 +1249,19 @@ async fn run_worker(
                                         form = form.part("file", part);
                                     }
                                     Err(e) => {
-                                        emit(BackendEvent::Error(format!(
+                                        let error = format!(
                                             "Could not read attachment {}: {e}",
                                             handle.name()
-                                        )));
+                                        );
+                                        if let Some(session_id) = session {
+                                            emit(BackendEvent::MessageSendFailed {
+                                                session: session_id,
+                                                client_id,
+                                                error,
+                                            });
+                                        } else {
+                                            emit(BackendEvent::Error(error));
+                                        }
                                         return;
                                     }
                                 },
@@ -1260,12 +1294,54 @@ async fn run_worker(
                                 if status.as_u16() == 401 {
                                     emit(BackendEvent::SignedOut);
                                 } else if !status.is_success() {
-                                    emit(BackendEvent::Error(extract_error(
-                                        &body,
-                                        status.as_u16(),
-                                    )));
-                                } else if session.is_none()
-                                    && let Ok(v) = serde_json::from_str::<Value>(&body)
+                                    let error = extract_error(&body, status.as_u16());
+                                    if let Some(session_id) = session {
+                                        emit(BackendEvent::MessageSendFailed {
+                                            session: session_id,
+                                            client_id,
+                                            error,
+                                        });
+                                    } else {
+                                        emit(BackendEvent::Error(error));
+                                    }
+                                } else if let Some(session_id) = session {
+                                    let v =
+                                        serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
+                                    let delivery = match v.get("status").and_then(|s| s.as_str()) {
+                                        Some("stopped") => MessageDelivery::Stopped,
+                                        Some("queued") => {
+                                            let id = v
+                                                .get("id")
+                                                .and_then(|s| s.as_str())
+                                                .filter(|s| !s.is_empty())
+                                                .unwrap_or(&client_id)
+                                                .to_owned();
+                                            let timestamp = v
+                                                .get("timestamp")
+                                                .and_then(|t| t.as_f64())
+                                                .unwrap_or_else(|| {
+                                                    chrono::Utc::now().timestamp() as f64
+                                                });
+                                            MessageDelivery::Queued {
+                                                id,
+                                                text,
+                                                timestamp,
+                                            }
+                                        }
+                                        _ => {
+                                            let row_id =
+                                                v.get("row_id").filter(|r| !r.is_null()).cloned();
+                                            let timestamp =
+                                                v.get("timestamp").and_then(|t| t.as_f64());
+                                            MessageDelivery::Started { row_id, timestamp }
+                                        }
+                                    };
+                                    emit(BackendEvent::MessageDelivered {
+                                        session: session_id,
+                                        client_id,
+                                        delivery,
+                                    });
+                                } else if let Ok(v) = serde_json::from_str::<Value>(&body)
                                     && let Some(new_id) = v.get("session").and_then(|s| s.as_str())
                                 {
                                     emit(BackendEvent::SessionCreated {
@@ -1273,7 +1349,18 @@ async fn run_worker(
                                     });
                                 }
                             }
-                            Err(e) => emit(BackendEvent::Error(format!("Send failed: {e}"))),
+                            Err(e) => {
+                                let error = format!("Send failed: {e}");
+                                if let Some(session_id) = session {
+                                    emit(BackendEvent::MessageSendFailed {
+                                        session: session_id,
+                                        client_id,
+                                        error,
+                                    });
+                                } else {
+                                    emit(BackendEvent::Error(error));
+                                }
+                            }
                         }
                     });
                 }
@@ -3601,7 +3688,12 @@ fn handle_ws_frame(raw: &str, emit: &std::sync::Arc<dyn Fn(BackendEvent) + Send 
                         .and_then(|s| s.as_str())
                         .unwrap_or("")
                         .to_owned();
-                    emit(BackendEvent::MessageSteered { session, id });
+                    let row_id = p.get("row_id").filter(|r| !r.is_null()).cloned();
+                    emit(BackendEvent::MessageSteered {
+                        session,
+                        id,
+                        row_id,
+                    });
                 }
                 "turn.synced" => {
                     let live = p

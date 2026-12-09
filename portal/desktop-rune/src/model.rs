@@ -423,6 +423,213 @@ pub struct QueuedMessage {
     pub images: Option<Vec<String>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutboxDelivery {
+    Sending,
+    Sent,
+}
+
+#[derive(Clone, Debug)]
+pub struct OutboxItem {
+    pub id: String,
+    pub session: String,
+    pub text: String,
+    pub timestamp: f64,
+    pub delivery: OutboxDelivery,
+    pub row_id: Option<Value>,
+}
+
+pub fn upsert_queued(queued: &mut Option<Vec<QueuedMessage>>, item: QueuedMessage) {
+    let list = queued.get_or_insert_with(Vec::new);
+    if let Some(existing) = list.iter_mut().find(|q| q.id == item.id) {
+        let keep_images = item.images.as_ref().is_none_or(Vec::is_empty)
+            && existing
+                .images
+                .as_ref()
+                .is_some_and(|imgs| !imgs.is_empty());
+        if keep_images {
+            let images = existing.images.take();
+            *existing = QueuedMessage { images, ..item };
+        } else {
+            *existing = item;
+        }
+    } else {
+        list.push(item);
+    }
+}
+
+pub fn promote_steered_message(
+    session: &mut OpenSession,
+    id: &str,
+    row_id: Option<Value>,
+    fallback: Option<OutboxItem>,
+) {
+    let promoted = session.queued.as_mut().and_then(|q| {
+        let pos = q.iter().position(|item| item.id == id)?;
+        Some(q.remove(pos))
+    });
+    let (text, timestamp, images) = match promoted {
+        Some(q) => (q.text, q.timestamp, q.images),
+        None => match fallback {
+            Some(item) => (item.text, item.timestamp, None),
+            None => return,
+        },
+    };
+    let already_saved = row_id.as_ref().is_some_and(|rid| {
+        session.messages.iter().any(|m| {
+            matches!(
+                m,
+                HistoryMessage::User {
+                    row_id: Some(existing),
+                    ..
+                } if existing == rid
+            )
+        })
+    });
+    if !already_saved {
+        session.messages.push(HistoryMessage::User {
+            text,
+            row_id,
+            timestamp: Some(timestamp),
+            images,
+            steered: Some(true),
+            sender: None,
+            origin: None,
+        });
+    }
+}
+
+fn first_non_tool_row_id(messages: &[HistoryMessage]) -> Option<i64> {
+    messages.iter().find_map(|m| match m {
+        HistoryMessage::Tool { .. } => None,
+        _ => m.row_id_i64(),
+    })
+}
+
+pub fn prune_outbox(
+    outbox: &mut Vec<OutboxItem>,
+    session_id: &str,
+    messages: &[HistoryMessage],
+    queued: &[QueuedMessage],
+) {
+    let queued_ids: HashSet<&str> = queued.iter().map(|q| q.id.as_str()).collect();
+    let saved_user_rows: HashSet<&Value> = messages
+        .iter()
+        .filter_map(|m| match m {
+            HistoryMessage::User {
+                row_id: Some(rid), ..
+            } => Some(rid),
+            _ => None,
+        })
+        .collect();
+    let first = first_non_tool_row_id(messages);
+    let recent_users: Vec<(&str, Option<f64>)> = messages
+        .iter()
+        .filter_map(|m| match m {
+            HistoryMessage::User {
+                text, timestamp, ..
+            } => Some((text.trim(), *timestamp)),
+            _ => None,
+        })
+        .rev()
+        .take(10)
+        .collect();
+
+    outbox.retain(|item| {
+        if item.session != session_id {
+            return true;
+        }
+        if queued_ids.contains(item.id.as_str()) {
+            return false;
+        }
+        if item.delivery == OutboxDelivery::Sending {
+            return true;
+        }
+        if let Some(ref rid) = item.row_id {
+            if saved_user_rows.contains(rid) {
+                return false;
+            }
+            if let (Some(first_id), Some(item_id)) = (first, row_id_i64(&item.row_id))
+                && item_id <= first_id
+            {
+                return false;
+            }
+            return true;
+        }
+        let trimmed = item.text.trim();
+        !recent_users
+            .iter()
+            .any(|(text, ts)| *text == trimmed && ts.is_none_or(|t| t >= item.timestamp - 5.0))
+    });
+}
+
+pub fn merge_history_with_sent(
+    messages: &[HistoryMessage],
+    outbox: &[OutboxItem],
+    session_id: &str,
+) -> Vec<HistoryMessage> {
+    let sent: Vec<&OutboxItem> = outbox
+        .iter()
+        .filter(|i| i.session == session_id && i.delivery == OutboxDelivery::Sent)
+        .collect();
+    if sent.is_empty() {
+        return messages.to_vec();
+    }
+    let saved_user_rows: HashSet<&Value> = messages
+        .iter()
+        .filter_map(|m| match m {
+            HistoryMessage::User {
+                row_id: Some(rid), ..
+            } => Some(rid),
+            _ => None,
+        })
+        .collect();
+    let first = first_non_tool_row_id(messages);
+    let mut out = messages.to_vec();
+    for item in sent {
+        if let Some(ref rid) = item.row_id {
+            if saved_user_rows.contains(rid) {
+                continue;
+            }
+            if let (Some(first_id), Some(item_id)) = (first, row_id_i64(&item.row_id))
+                && item_id < first_id
+            {
+                continue;
+            }
+        }
+        out.push(HistoryMessage::User {
+            text: item.text.clone(),
+            row_id: item.row_id.clone(),
+            timestamp: Some(item.timestamp),
+            images: None,
+            steered: None,
+            sender: None,
+            origin: None,
+        });
+    }
+    out
+}
+
+pub fn pending_sending<'a>(
+    queued: Option<&[QueuedMessage]>,
+    outbox: &'a [OutboxItem],
+    session_id: &str,
+) -> Vec<&'a OutboxItem> {
+    let queued_ids: HashSet<&str> = queued
+        .unwrap_or(&[])
+        .iter()
+        .map(|q| q.id.as_str())
+        .collect();
+    outbox
+        .iter()
+        .filter(|i| {
+            i.session == session_id
+                && i.delivery == OutboxDelivery::Sending
+                && !queued_ids.contains(i.id.as_str())
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct LiveMessage {

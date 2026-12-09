@@ -1,4 +1,6 @@
-use crate::backend::{BackendBridge, BackendCmd, BackendEvent, UploadFile, file_api_url};
+use crate::backend::{
+    BackendBridge, BackendCmd, BackendEvent, MessageDelivery, UploadFile, file_api_url,
+};
 use crate::config::{AppConfig, DEFAULT_ORIGIN, ThemePref, normalize_origin};
 use crate::dictation::append_transcript;
 use crate::icons::ANTIGRAVITY_SVG;
@@ -8,12 +10,12 @@ use crate::model::{
     DocContentResponse, DocSearchHit, DocsListResponse, EnvironmentsData, GatewayLogRow,
     GroupArchiveIdleResult, GroupCounts, GroupOverviewData, GroupThread, HistoryMessage, Live,
     LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me, ModelChoice, ModelFavorite,
-    ModelPicks, ModelPreset, ModelPresetPick, ModelProvider, ModelSelection, OpenSession, Passkey,
-    PortalRequest, ProfilesState, ProviderAccount, ProviderInfo, ReleaseCheckStatus,
-    RunningServerUpdate, SearchHit, SecretInfo, ServerReleaseState, SessionRow,
-    TurnStep, TurnTimeline, TurnTimingRow, UsageAccount, UsageData, UsageProvider,
-    UsageResetOption, UsageResets, UsageWindow, VoiceSettings, is_image_path, latest_mini_messages,
-    model_provider_key,
+    ModelPicks, ModelPreset, ModelPresetPick, ModelProvider, ModelSelection, OpenSession,
+    OutboxDelivery, OutboxItem, Passkey, PortalRequest, ProfilesState, ProviderAccount,
+    ProviderInfo, QueuedMessage, ReleaseCheckStatus, RunningServerUpdate, SearchHit, SecretInfo,
+    ServerReleaseState, SessionRow, TurnStep, TurnTimeline, TurnTimingRow, UsageAccount, UsageData,
+    UsageProvider, UsageResetOption, UsageResets, UsageWindow, VoiceSettings, is_image_path,
+    latest_mini_messages, model_provider_key, promote_steered_message, prune_outbox, upsert_queued,
 };
 use rune::{ClipboardContent, FileHandle, Image, ImageCache, PointerPress, TextEdit, Tx};
 use rune_kit::{ImageZoom, KitTheme};
@@ -369,6 +371,7 @@ pub struct AppState {
     pub loading_older: bool,
     pub chat_at_bottom: bool,
     pub live: Live,
+    pub outbox: Vec<OutboxItem>,
     pub command_notes: HashMap<String, Vec<CommandNote>>,
     pub expanded_tools: HashSet<String>,
     pub expanded_reasoning: HashSet<String>,
@@ -493,6 +496,7 @@ impl AppState {
             loading_older: false,
             chat_at_bottom: true,
             live: Live::default(),
+            outbox: Vec::new(),
             command_notes: HashMap::new(),
             expanded_tools: HashSet::new(),
             expanded_reasoning: HashSet::new(),
@@ -1645,22 +1649,43 @@ impl AppState {
                 }
             }
             ActiveRoute::Chat(session_id) => {
-                if let Some(ref mut cur) = self.current
-                    && cur.session == session_id
-                {
-                    let was_running = cur.running;
-                    cur.messages.push(HistoryMessage::User {
+                let now = chrono::Utc::now().timestamp() as f64;
+                if self.demo_mode {
+                    if let Some(ref mut cur) = self.current
+                        && cur.session == session_id
+                    {
+                        if cur.running {
+                            upsert_queued(
+                                &mut cur.queued,
+                                QueuedMessage {
+                                    id: client_id,
+                                    text,
+                                    timestamp: now,
+                                    images: None,
+                                },
+                            );
+                        } else {
+                            cur.messages.push(HistoryMessage::User {
+                                text,
+                                row_id: None,
+                                timestamp: Some(now),
+                                images: None,
+                                steered: None,
+                                sender: None,
+                                origin: None,
+                            });
+                            cur.running = true;
+                        }
+                    }
+                } else {
+                    self.outbox.push(OutboxItem {
+                        id: client_id.clone(),
+                        session: session_id.clone(),
                         text: text.clone(),
+                        timestamp: now,
+                        delivery: OutboxDelivery::Sending,
                         row_id: None,
-                        timestamp: Some(chrono::Utc::now().timestamp() as f64),
-                        images: None,
-                        steered: Some(was_running),
-                        sender: None,
-                        origin: None,
                     });
-                    cur.running = true;
-                }
-                if !self.demo_mode {
                     self.send_cmd(BackendCmd::SendMessage {
                         session: Some(session_id),
                         text,
@@ -2187,6 +2212,7 @@ impl AppState {
                 self.server_release_check = ReleaseCheckStatus::Idle;
                 self.server_release_error = None;
                 self.running_server_update = None;
+                self.outbox.clear();
                 self.screen = Screen::SignIn;
             }
             BackendEvent::SignInUrl { url } => {
@@ -2294,12 +2320,24 @@ impl AppState {
                     cur.queued = session.queued;
                     cur.prs = session.prs;
                     cur.moved_to = session.moved_to;
+                    prune_outbox(
+                        &mut self.outbox,
+                        &cur.session,
+                        &cur.messages,
+                        cur.queued.as_deref().unwrap_or(&[]),
+                    );
                     let snapshot = cur.clone();
                     self.cache_session(snapshot);
                 } else {
                     if session.refresh_from.is_none() {
                         session.refresh_from = crate::model::last_row_id(&session.messages);
                     }
+                    prune_outbox(
+                        &mut self.outbox,
+                        &session.session,
+                        &session.messages,
+                        session.queued.as_deref().unwrap_or(&[]),
+                    );
                     let snapshot = session.clone();
                     self.current = Some(session);
                     self.cache_session(snapshot);
@@ -2456,6 +2494,11 @@ impl AppState {
                 let _ = (session, title, body);
             }
             BackendEvent::SessionMoved { from, to } => {
+                for item in &mut self.outbox {
+                    if item.session == from {
+                        item.session = to.clone();
+                    }
+                }
                 self.invalidate_cached_session(&from);
                 if matches!(&self.route, ActiveRoute::Chat(id) if id == &from) {
                     self.open_session(to, tx);
@@ -2508,24 +2551,95 @@ impl AppState {
                 }
             }
             BackendEvent::MessageQueued { session, item } => {
+                self.outbox
+                    .retain(|o| !(o.session == session && o.id == item.id));
                 if let Some(ref mut cur) = self.current
                     && cur.session == session
                 {
                     cur.running = true;
-                    let q = cur.queued.get_or_insert_with(Vec::new);
-                    if !q.iter().any(|existing| existing.id == item.id) {
-                        q.push(item);
-                    }
+                    upsert_queued(&mut cur.queued, item);
                 }
             }
-            BackendEvent::MessageSteered { session, id } => {
-                if let Some(ref mut cur) = self.current
-                    && cur.session == session
-                {
-                    if let Some(ref mut q) = cur.queued {
-                        q.retain(|item| item.id != id);
+            BackendEvent::MessageDelivered {
+                session,
+                client_id,
+                delivery,
+            } => match delivery {
+                MessageDelivery::Stopped => {
+                    self.outbox
+                        .retain(|o| !(o.session == session && o.id == client_id));
+                }
+                MessageDelivery::Queued {
+                    id,
+                    text,
+                    timestamp,
+                } => {
+                    self.outbox
+                        .retain(|o| !(o.session == session && (o.id == client_id || o.id == id)));
+                    if let Some(ref mut cur) = self.current
+                        && cur.session == session
+                    {
+                        cur.running = true;
+                        upsert_queued(
+                            &mut cur.queued,
+                            QueuedMessage {
+                                id,
+                                text,
+                                timestamp,
+                                images: None,
+                            },
+                        );
                     }
-                    self.refresh_session(session);
+                }
+                MessageDelivery::Started { row_id, timestamp } => {
+                    if let Some(item) = self
+                        .outbox
+                        .iter_mut()
+                        .find(|o| o.session == session && o.id == client_id)
+                    {
+                        item.delivery = OutboxDelivery::Sent;
+                        item.row_id = row_id;
+                        if let Some(ts) = timestamp {
+                            item.timestamp = ts;
+                        }
+                    }
+                    if let Some(ref mut cur) = self.current
+                        && cur.session == session
+                    {
+                        cur.running = true;
+                        prune_outbox(
+                            &mut self.outbox,
+                            &cur.session,
+                            &cur.messages,
+                            cur.queued.as_deref().unwrap_or(&[]),
+                        );
+                    }
+                }
+            },
+            BackendEvent::MessageSendFailed {
+                session,
+                client_id,
+                error,
+            } => {
+                self.outbox
+                    .retain(|o| !(o.session == session && o.id == client_id));
+                self.banner_error = Some(error);
+            }
+            BackendEvent::MessageSteered {
+                session,
+                id,
+                row_id,
+            } => {
+                let fallback = self
+                    .outbox
+                    .iter()
+                    .position(|o| o.session == session && o.id == id)
+                    .map(|pos| self.outbox.remove(pos));
+                if self.current.as_ref().is_some_and(|c| c.session == session) {
+                    self.refresh_session(session.clone());
+                    if let Some(ref mut cur) = self.current {
+                        promote_steered_message(cur, &id, row_id, fallback);
+                    }
                 }
             }
             BackendEvent::TurnSynced {
@@ -2533,6 +2647,9 @@ impl AppState {
                 live,
                 queued,
             } => {
+                let queued_ids: HashSet<&str> = queued.iter().map(|q| q.id.as_str()).collect();
+                self.outbox
+                    .retain(|o| !(o.session == session && queued_ids.contains(o.id.as_str())));
                 if let Some(ref mut cur) = self.current
                     && cur.session == session
                 {

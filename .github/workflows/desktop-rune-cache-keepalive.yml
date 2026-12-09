@@ -44,7 +44,7 @@ jobs:
       - name: Touch Windows rust-cache
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: portal/desktop-rune
+          workspaces: portal/desktop
           shared-key: desktop-rune-windows-xwin
           cache-bin: false
           lookup-only: true
@@ -52,7 +52,7 @@ jobs:
       - name: Touch Web rust-cache
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: portal/desktop-rune
+          workspaces: portal/desktop
           shared-key: desktop-rune-web-wasm
           cache-bin: false
           lookup-only: true
@@ -60,7 +60,7 @@ jobs:
       - name: Touch Android rust-cache
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: portal/desktop-rune
+          workspaces: portal/desktop
           shared-key: desktop-rune-android-arm64
           cache-bin: false
           lookup-only: true
@@ -122,7 +122,7 @@ jobs:
       - name: Touch macOS rust-cache
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: portal/desktop-rune
+          workspaces: portal/desktop
           shared-key: desktop-rune-macos-arm64
           cache-bin: false
           lookup-only: true

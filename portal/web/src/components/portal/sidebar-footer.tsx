@@ -2,7 +2,6 @@ import { useRef, useState } from "react";
 import { Popover } from "radix-ui";
 import { ArrowDownToLineIcon, LoaderCircleIcon, MoonIcon, XIcon } from "lucide-react";
 import { Button, Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "nakomponents";
-import { appVersion, canCheck, checkForUpdate, installDesktopUpdate, useDesktopUpdate } from "@/lib/desktop-update";
 import { type CheckState, useReleaseUpdate } from "@/lib/release-update";
 import type { AgentBuild, SessionRow } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -54,45 +53,39 @@ function buildKind(version: string) {
   return /^v?\d+\.\d+\.\d+-/.test(version) ? "Prerelease build" : null;
 }
 
-/** What a check the owner asked for says, across Nako and an app that updates itself; null shows the version. */
-function checkLabel(agent: CheckState | null | undefined, app: string | undefined, found: boolean): CheckState | null {
-  if (agent === "checking" || app === "checking") return "checking";
-  if (agent === "error" || app === "error") return "error";
+/** What a check the owner asked for says; null shows the version. */
+function checkLabel(agent: CheckState | null | undefined, found: boolean): CheckState | null {
+  if (agent === "checking") return "checking";
+  if (agent === "error") return "error";
   if (found) return null;
-  return agent === "latest" || app === "latest" ? "latest" : null;
+  return agent === "latest" ? "latest" : null;
 }
 
 type Release = ReturnType<typeof useReleaseUpdate>;
-type AppStatus = ReturnType<typeof useDesktopUpdate>;
 
-/** One check for Nako's release channel and an app that updates itself, and what it says so far. */
-function useUpdateCheck(release: Release, app: AppStatus) {
-  const state = app?.state;
+/** Check Nako's release channel and report what it says so far. */
+function useUpdateCheck(release: Release) {
   const check = () => {
     if (release && release.checked !== "checking") void release.check();
-    if (canCheck() && state !== "checking" && state !== "installing") checkForUpdate();
   };
-  return { checked: checkLabel(release?.checked, state, Boolean(release?.available)), check };
+  return { checked: checkLabel(release?.checked, Boolean(release?.available)), check };
 }
 
-/** What one Update would install: Nako's newer release and the app's own update, whichever are waiting. */
-function pendingUpdates(release: Release, app: AppStatus) {
+/** What one Update would install: Nako's newer release when waiting. */
+function pendingUpdates(release: Release) {
   const rows: { name: string; from: string; to: string }[] = [];
   if (release?.available && release.latest && !release.updating) rows.push({ name: "Nako", from: release.installed, to: release.latest });
-  if (app?.state === "ready" && app.version) rows.push({ name: "App", from: appVersion ?? "", to: app.version });
   return rows;
 }
 
-/** Every waiting update in one list, confirmed with one button (a slide on phones, so a stray tap can't restart anything). */
+/** Waiting updates in one list, confirmed with one button (a slide on phones, so a stray tap can't restart anything). */
 function UpdateDialog({ open, onOpenChange, release, rows }: {
   open: boolean; onOpenChange: (open: boolean) => void; release: Release; rows: ReturnType<typeof pendingUpdates>;
 }) {
   const { phone } = useDrawer();
-  const restarts = rows.length > 1 ? "Nako and the app restart when they're done." : rows[0]?.name === "App" ? "The app restarts when it's done." : "Nako restarts when it's done.";
   const update = () => {
     onOpenChange(false);
-    if (rows.some(row => row.name === "Nako")) void release?.update();
-    if (rows.some(row => row.name === "App")) installDesktopUpdate();
+    if (rows.length) void release?.update();
   };
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -100,7 +93,7 @@ function UpdateDialog({ open, onOpenChange, release, rows }: {
         <div className="flex items-start gap-2">
           <div className="min-w-0 flex-1">
             <DialogTitle className="font-medium text-base">Updates ready</DialogTitle>
-            <DialogDescription className="text-xs">{restarts}</DialogDescription>
+            <DialogDescription className="text-xs">Nako restarts when it's done.</DialogDescription>
           </div>
           <DialogClose asChild>
             <Button aria-label="Close" className="rounded-full text-muted-foreground" size="icon-sm" variant="ghost"><XIcon /></Button>
@@ -138,14 +131,13 @@ function UpdateDialog({ open, onOpenChange, release, rows }: {
   );
 }
 
-/** The running Nako Agent's version; hover, focus or tap shows the full build. Clicking it checks Nako and the app for updates; once one is waiting, an arrow joins the version and clicking opens the update list. */
+/** The running Nako Agent's version; hover, focus or tap shows the full build. Clicking it checks Nako for updates; once one is waiting, an arrow joins the version and clicking opens the update dialog. */
 export function AgentVersion({ version, sessions }: { version: AgentBuild; sessions: SessionRow[] }) {
   const [open, setOpen] = useState(false);
   const [updating, setUpdating] = useState(false);
   const release = useReleaseUpdate();
-  const app = useDesktopUpdate();
-  const { checked, check } = useUpdateCheck(release, app);
-  const rows = pendingUpdates(release, app);
+  const { checked, check } = useUpdateCheck(release);
+  const rows = pendingUpdates(release);
   const retiring = version.retiring ?? [];
   const kind = buildKind(version.version);
   const leave = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);

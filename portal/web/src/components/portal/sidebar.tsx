@@ -100,10 +100,7 @@ export const Sidebar = memo(function Sidebar({ className, currentSession, curren
       className={cn("flex w-full flex-col border-r bg-sidebar", className)}
     >
       <div className="flex flex-col gap-1 p-3 pt-[max(0.75rem,env(safe-area-inset-top))]">
-        <div
-          className="flex items-center gap-2 pl-1"
-          data-tauri-drag-region="deep"
-        >
+        <div className="flex items-center gap-2 pl-1">
           {!inBubble && <img alt="" className="size-6" src="/favicon.png" />}
           <span className="flex-1 font-medium text-sm">Nako</span>
           <Button

@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { BadRequestError } from "../errors.ts";
 import { bareResponse, httpError, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
-import { androidRelease, desktopRelease } from "./account.ts";
+import { androidRelease } from "./account.ts";
 import mimetypes from "./mimetypes.json";
 
 const IMMUTABLE = "public, max-age=31536000, immutable";
@@ -165,11 +165,11 @@ function safeResolve(root: string, rel: string): string | null {
 
 const pathName = (rel: string) => rel.split("/").filter((part) => part && part !== ".").at(-1) ?? "";
 
-export type StaticOptions = { webRoot: string; androidReleaseDir?: string; desktopReleaseDir?: string };
+export type StaticOptions = { webRoot: string; androidReleaseDir?: string };
 
 export function staticRoutes(store: Store, origin: Origin, options: StaticOptions): Record<string, Handler> {
   const root = realpathSync(options.webRoot);
-  const { androidReleaseDir, desktopReleaseDir } = options;
+  const { androidReleaseDir } = options;
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const noStore = (type: string) => ({ "Content-Type": type, "Cache-Control": "no-store" });
 
@@ -178,12 +178,6 @@ export function staticRoutes(store: Store, origin: Origin, options: StaticOption
       requireLogin(store, request, cookie);
       if (!androidRelease(androidReleaseDir)) throw httpError(404);
       return fileResponse(request, join(androidReleaseDir!, "nako.apk"), noStore("application/vnd.android.package-archive"));
-    },
-    "GET /desktop/{file}": (request, { file }) => {
-      requireLogin(store, request, cookie);
-      const release = desktopRelease(desktopReleaseDir);
-      if (!release || ![...release.files.values()].some(([name]) => name === file)) throw httpError(404);
-      return fileResponse(request, join(desktopReleaseDir!, file!), noStore("application/octet-stream"));
     },
     "GET /{path:.*}": (request, { path: matched }) => {
       const rel = matched || "index.html";

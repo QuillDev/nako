@@ -146,15 +146,11 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
       setBubble(appBubble())
       setLocationSharing(appLocation())
     }
-    // The desktop app says when its floating Nako is turned on or off from its tray menu.
-    const floating = () => setBubble(appBubble())
     const syncLocation = () => setLocationSharing(appLocation())
     document.addEventListener("visibilitychange", reread)
-    window.addEventListener("nako-floating", floating)
     window.addEventListener("nako-location", syncLocation)
     return () => {
       document.removeEventListener("visibilitychange", reread)
-      window.removeEventListener("nako-floating", floating)
       window.removeEventListener("nako-location", syncLocation)
     }
   }, [])

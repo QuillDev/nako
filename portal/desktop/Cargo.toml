@@ -3,7 +3,7 @@ name = "nako-desktop-rune"
 version = "0.1.0-canary.1"
 edition = "2024"
 license = "MIT"
-description = "Canary native desktop client for Nako Portal built with Rune"
+description = "Native desktop client for Nako Portal built with Rune"
 
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "e5e151dadc258a194537bc63138b71a82318764d", default-features = false, features = ["accessibility", "embedded-fonts", "jspi", "metal-backend", "svg"] }

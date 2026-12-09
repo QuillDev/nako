@@ -54,7 +54,6 @@ export type PortalConfig = {
   webRoot?: string | null;
   androidCert?: string | null;
   androidReleaseDir?: string | null;
-  desktopReleaseDir?: string | null;
   environmentsCommand?: string | null;
   environmentsStopCommand?: string | null;
   hexCommand?: string | string[] | null;
@@ -208,7 +207,6 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
       stateDb,
       androidCert: cert,
       androidReleaseDir: config.androidReleaseDir || undefined,
-      desktopReleaseDir: config.desktopReleaseDir || undefined,
     }),
     ...secretsRoutes(store, origin, api),
     ...voiceRoutes(store, origin, config.data, agent, dictation),
@@ -246,7 +244,6 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
     ...staticRoutes(store, origin, {
       webRoot: config.webRoot ?? fileURLToPath(new URL("../web-dist", import.meta.url)),
       androidReleaseDir: config.androidReleaseDir || undefined,
-      desktopReleaseDir: config.desktopReleaseDir || undefined,
     }),
   };
 

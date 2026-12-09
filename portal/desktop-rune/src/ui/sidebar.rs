@@ -1,8 +1,9 @@
 use crate::backend::BackendCmd;
 use crate::icons;
 use crate::model::{
-    AgentBuild, AppUpdateState, ChatGroup, GROUP_COLORS, SessionRow, SidebarEntry, app_version,
-    build_kind, group_target_and_child_count, partition_sidebar_buckets, version_label,
+    AgentBuild, AppUpdateState, ChatGroup, GROUP_COLORS, ReleaseCheckStatus, SessionRow,
+    SidebarEntry, app_version, build_kind, group_target_and_child_count, partition_sidebar_buckets,
+    version_label,
 };
 use crate::state::{ActiveModal, ActivePopover, ActiveRoute, AppState, SettingsPage};
 use crate::theme::group_color;
@@ -548,15 +549,15 @@ fn footer(s: &AppState, k: &Kit, layer: &mut Vec<El>, phone: bool, safe_bottom: 
                 .px(4.0)
                 .truncate(),
         );
-        if matches!(s.app_update, AppUpdateState::Ready { .. }) {
-            bar = bar.child(standalone_update_button(k));
+        if s.any_update_ready() {
+            bar = bar.child(standalone_update_button(s, k));
         }
     } else if (s.linked || s.demo_mode)
         && let Some(ref agent) = s.agent
     {
         bar = bar.child(agent_version(s, agent, k, layer));
-    } else if matches!(s.app_update, AppUpdateState::Ready { .. }) {
-        bar = bar.child(standalone_update_button(k));
+    } else if s.any_update_ready() {
+        bar = bar.child(standalone_update_button(s, k));
     }
 
     bar.child(el().grow(1.0)).child(
@@ -575,7 +576,16 @@ fn footer(s: &AppState, k: &Kit, layer: &mut Vec<El>, phone: bool, safe_bottom: 
     )
 }
 
-fn standalone_update_button(k: &Kit) -> El {
+fn standalone_update_button(s: &AppState, k: &Kit) -> El {
+    let label = if s.app_update_ready() {
+        version_label(app_version())
+    } else {
+        s.server_release
+            .as_ref()
+            .and_then(|r| r.installed.as_deref())
+            .map(version_label)
+            .unwrap_or("Update")
+    };
     row()
         .key("standalone-app-update-btn")
         .role("button")
@@ -591,11 +601,7 @@ fn standalone_update_button(k: &Kit) -> El {
             s.close_popovers();
             s.modal = ActiveModal::UpdateReady;
         })
-        .child(
-            text(version_label(app_version()))
-                .font(k.ty.small)
-                .color(k.c.text_muted),
-        )
+        .child(text(label).font(k.ty.small).color(k.c.text_muted))
         .child(icon(&icons::ARROW_DOWN_TO_LINE, 14.0).color(k.c.bg_accent))
 }
 
@@ -604,22 +610,39 @@ fn agent_version(s: &AppState, agent: &AgentBuild, k: &Kit, layer: &mut Vec<El>)
     let kind = build_kind(&agent.version);
     let pinned = matches!(s.popover, ActivePopover::VersionDetails);
     let open = pinned || s.version_trigger_hovered || s.version_popover_hovered;
-    let update_ready = matches!(s.app_update, AppUpdateState::Ready { .. });
-    let status_label = match &s.app_update {
-        AppUpdateState::Checking => Some("checking…"),
-        AppUpdateState::UpToDate => Some("up to date"),
-        AppUpdateState::Downloading { .. } => Some("downloading…"),
-        AppUpdateState::Error(_) => Some("couldn't check"),
-        AppUpdateState::Idle | AppUpdateState::Ready { .. } | AppUpdateState::Installing { .. } => {
-            None
-        }
+    let update_ready = s.any_update_ready();
+    let server_updating = s.server_release.as_ref().is_some_and(|r| r.updating);
+    let status_label = if s.server_release_check == ReleaseCheckStatus::Checking
+        || matches!(s.app_update, AppUpdateState::Checking)
+    {
+        Some("checking…")
+    } else if matches!(s.app_update, AppUpdateState::Downloading { .. }) {
+        Some("downloading…")
+    } else if s.server_release_check == ReleaseCheckStatus::Error
+        || matches!(s.app_update, AppUpdateState::Error(_))
+    {
+        Some("couldn't check")
+    } else if update_ready {
+        None
+    } else if s.server_release_check == ReleaseCheckStatus::Latest
+        || matches!(s.app_update, AppUpdateState::UpToDate)
+    {
+        Some("up to date")
+    } else {
+        None
     };
 
     let mut trigger = row()
         .key("agent-version-btn")
         .role("button")
         .label(
-            if update_ready {
+            if server_updating {
+                s.server_release
+                    .as_ref()
+                    .and_then(|r| r.latest.as_deref())
+                    .map(|to| format!("Updating to {to}"))
+                    .unwrap_or_else(|| "Updating".to_owned())
+            } else if update_ready {
                 "Updates ready".to_owned()
             } else {
                 agent
@@ -645,12 +668,12 @@ fn agent_version(s: &AppState, agent: &AgentBuild, k: &Kit, layer: &mut Vec<El>)
             s.version_trigger_hovered = over;
         })
         .on_press(|s: &mut AppState| {
-            if matches!(s.app_update, AppUpdateState::Ready { .. }) {
+            if s.any_update_ready() {
                 s.close_popovers();
                 s.modal = ActiveModal::UpdateReady;
                 return;
             }
-            s.check_app_update();
+            s.check_updates();
             let next = !matches!(s.popover, ActivePopover::VersionDetails);
             s.close_popovers();
             if next {
@@ -677,7 +700,12 @@ fn agent_version(s: &AppState, agent: &AgentBuild, k: &Kit, layer: &mut Vec<El>)
         if kind.is_some() {
             trigger = trigger.child(icon(&icons::MOON, 12.0).color(k.c.text_muted));
         }
-        if update_ready {
+        if server_updating {
+            trigger = trigger.child(
+                el().pl(2.0)
+                    .child(icon(&icons::LOADER, 14.0).color(k.c.text_muted)),
+            );
+        } else if update_ready {
             trigger = trigger.child(
                 el().pl(2.0)
                     .child(icon(&icons::ARROW_DOWN_TO_LINE, 14.0).color(k.c.bg_accent)),
@@ -747,6 +775,32 @@ fn agent_version(s: &AppState, agent: &AgentBuild, k: &Kit, layer: &mut Vec<El>)
             text(format!("Restart queued for {queued}"))
                 .font(k.ty.small)
                 .color(k.c.text_base)
+                .pt(6.0)
+                .wrap(),
+        );
+    }
+
+    if server_updating {
+        let msg = s
+            .server_release
+            .as_ref()
+            .and_then(|r| r.latest.as_deref())
+            .map(|to| format!("Updating to {to}"))
+            .unwrap_or_else(|| "Updating…".to_owned());
+        body = body.child(
+            text(msg)
+                .font(k.ty.small)
+                .color(k.c.text_base)
+                .pt(6.0)
+                .wrap(),
+        );
+    }
+
+    if let Some(err) = s.server_release_error_text() {
+        body = body.child(
+            text(err)
+                .font(k.ty.small)
+                .color(k.c.danger.fg)
                 .pt(6.0)
                 .wrap(),
         );

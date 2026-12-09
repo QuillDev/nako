@@ -791,23 +791,61 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
         }
 
         ActiveModal::UpdateReady => {
+            let mut rows: Vec<(&'static str, String, String)> = Vec::new();
+            let mut server_changes: Option<&[String]> = None;
+            if s.server_update_ready()
+                && let Some(ref rel) = s.server_release
+                && let Some(ref latest) = rel.latest
+            {
+                let from = rel
+                    .installed
+                    .as_deref()
+                    .map(short_build_label)
+                    .unwrap_or_default();
+                let to = short_build_label(latest);
+                rows.push(("Nako", from, to));
+                if let Some(ref changes) = rel.changes
+                    && !changes.is_empty()
+                {
+                    server_changes = Some(changes.as_slice());
+                }
+            }
+            let mut app_notes: Option<&str> = None;
             if let AppUpdateState::Ready {
                 ref version,
                 ref notes,
                 ..
             } = s.app_update
             {
-                let from = short_build_label(app_version());
-                let to = short_build_label(version);
-                let mut body = col()
-                    .w_full()
-                    .gap(10.0)
-                    .child(
-                        text("The app restarts when it's done.")
-                            .font(k.ty.text_small)
-                            .color(k.c.text_muted),
-                    )
-                    .child(
+                rows.push((
+                    "App",
+                    short_build_label(app_version()),
+                    short_build_label(version),
+                ));
+                if let Some(note) = notes
+                    && !note.trim().is_empty()
+                {
+                    app_notes = Some(note.trim());
+                }
+            }
+
+            if !rows.is_empty() {
+                let restarts = if rows.len() > 1 {
+                    "Nako and the app restart when they're done."
+                } else if rows[0].0 == "App" {
+                    "The app restarts when it's done."
+                } else {
+                    "Nako restarts when it's done."
+                };
+
+                let mut row_list = col().w_full().gap(6.0);
+                for (name, from, to) in &rows {
+                    let version_text = if from.is_empty() {
+                        to.clone()
+                    } else {
+                        format!("{from} → {to}")
+                    };
+                    row_list = row_list.child(
                         row()
                             .w_full()
                             .center_y()
@@ -817,20 +855,31 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                             .radius(12.0)
                             .border(1.0, k.c.border_base)
                             .child(
-                                text("App")
+                                text(*name)
                                     .font(k.ty.ui_medium)
                                     .color(k.c.text_base)
                                     .grow(1.0),
                             )
                             .child(
-                                text(format!("{from} → {to}"))
+                                text(version_text)
                                     .font(k.ty.small)
                                     .color(k.c.text_muted),
                             ),
                     );
-                if let Some(note) = notes
-                    && !note.trim().is_empty()
-                {
+                }
+
+                let mut body = col().w_full().gap(10.0).child(row_list);
+
+                if let Some(changes) = server_changes {
+                    let mut list = col().w_full().gap(4.0);
+                    for change in changes {
+                        list = list.child(
+                            text(format!("• {change}"))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .wrap(),
+                        );
+                    }
                     body = body.child(
                         col()
                             .w_full()
@@ -840,14 +889,43 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                                     .font(k.ty.small_medium)
                                     .color(k.c.text_base),
                             )
+                            .child(list.max_h(224.0).scroll(ScrollSpec::default())),
+                    );
+                }
+
+                if let Some(note) = app_notes {
+                    let heading = if server_changes.is_some() {
+                        "App release notes"
+                    } else {
+                        "What's new"
+                    };
+                    body = body.child(
+                        col()
+                            .w_full()
+                            .gap(4.0)
                             .child(
-                                text(note.trim())
+                                text(heading)
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base),
+                            )
+                            .child(
+                                text(note)
                                     .font(k.ty.small)
                                     .color(k.c.text_muted)
                                     .wrap(),
                             ),
                     );
                 }
+
+                if let Some(err) = s.server_release_error_text() {
+                    body = body.child(
+                        text(format!("Last try: {err}"))
+                            .font(k.ty.small)
+                            .color(k.c.danger.fg)
+                            .wrap(),
+                    );
+                }
+
                 let footer = row()
                     .w_full()
                     .gap(8.0)
@@ -863,13 +941,15 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                         Button::new("Update")
                             .variant(ButtonVariant::Submit)
                             .control_size(ControlSize::Small)
-                            .on_press(|s: &mut AppState| s.install_app_update())
+                            .on_press(|s: &mut AppState| s.install_pending_updates())
                             .build(k),
                     );
                 Dialog::new("app-update-dialog", "Updates ready")
+                    .description(restarts)
                     .open(true)
                     .width(420.0)
                     .fit()
+                    .body_padded(true)
                     .child(body)
                     .footer(footer)
                     .on_close(|s: &mut AppState| s.close_modal())

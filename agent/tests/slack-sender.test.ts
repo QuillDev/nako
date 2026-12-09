@@ -39,12 +39,14 @@ test("every Slack message the agent sees names its real sender, and so does the 
   const cases: Array<[Record<string, unknown>, string]> = [
     [{ user: "UCOWORKER", channel: "D1", channel_type: "im", text: "hi", ts: "1.0" }, "[Slack: from <@UCOWORKER> (Corey); DM D1; you are <@UBOT>]"],
     [{ user: "UCOWORKER", channel: "D1", channel_type: "im", text: "in a dm thread", ts: "1.1", thread_ts: "1.0" }, "[Slack: from <@UCOWORKER> (Corey); DM D1; you are <@UBOT>]"],
-    [{ user: "UCOWORKER", channel: "G1", channel_type: "mpim", text: "<@UBOT> group dm", ts: "2.0" }, "[Slack: from <@UCOWORKER> (Corey); top-level in channel G1; you are <@UBOT>]"],
-    [{ user: "UCOWORKER", channel: "C1", channel_type: "channel", text: "<@UBOT> did you buy it?", ts: "3.0" }, "[Slack: from <@UCOWORKER> (Corey); top-level in channel C1; you are <@UBOT>]"],
+    [{ user: "UCOWORKER", channel: "G1", channel_type: "mpim", text: "<@UBOT> group dm", ts: "2.0" }, "[Slack: from <@UCOWORKER> (Corey); top-level in channel G1 (mentioned you); you are <@UBOT>]"],
+    [{ user: "UCOWORKER", channel: "C1", channel_type: "channel", text: "<@UBOT> did you buy it?", ts: "3.0" }, "[Slack: from <@UCOWORKER> (Corey); top-level in channel C1 (mentioned you); you are <@UBOT>]"],
     [{ user: "UOWNER", channel: "C1", channel_type: "channel", text: "untagged reply", ts: "3.1", thread_ts: "3.0" }, "[Slack: from <@UOWNER> (Quill); thread 3.0 in channel C1; you are <@UBOT>]"],
     [{ user: "UCOWORKER", channel: "CFREE", channel_type: "channel", text: "chatter", ts: "4.0" }, "[Slack: from <@UCOWORKER> (Corey); top-level in channel CFREE (free-response: reply only if relevant, else NO_REPLY); you are <@UBOT>]"],
-    [{ bot_id: "BSENTRY", username: "Sentry", subtype: "bot_message", channel: "C1", channel_type: "channel", text: "<@UBOT> alert", ts: "5.0" }, "[Slack: from bot BSENTRY (Sentry), a bot; top-level in channel C1; you are <@UBOT>]"],
-    [{ user: "UCOWORKER", channel: "C1", channel_type: "channel", text: "<@UBOT> did you buy it?", ts: "50.3", thread_ts: "50.1" }, "[Slack: from <@UCOWORKER> (Corey); thread 50.1 in channel C1; you are <@UBOT>]"],
+    [{ user: "UCOWORKER", channel: "CFREE", channel_type: "channel", text: "<@UBOT> did you see this?", ts: "4.1" }, "[Slack: from <@UCOWORKER> (Corey); top-level in channel CFREE (mentioned you); you are <@UBOT>]"],
+    [{ user: "UCOWORKER", channel: "CFREE", channel_type: "channel", text: "<@UBOT> all approved", ts: "4.2", thread_ts: "4.0" }, "[Slack: from <@UCOWORKER> (Corey); thread 4.0 in channel CFREE (mentioned you); you are <@UBOT>]"],
+    [{ bot_id: "BSENTRY", username: "Sentry", subtype: "bot_message", channel: "C1", channel_type: "channel", text: "<@UBOT> alert", ts: "5.0" }, "[Slack: from bot BSENTRY (Sentry), a bot; top-level in channel C1 (mentioned you); you are <@UBOT>]"],
+    [{ user: "UCOWORKER", channel: "C1", channel_type: "channel", text: "<@UBOT> did you buy it?", ts: "50.3", thread_ts: "50.1" }, "[Slack: from <@UCOWORKER> (Corey); thread 50.1 in channel C1 (mentioned you); you are <@UBOT>]"],
   ];
   try {
     await slack.start(); await until(() => sockets.length === 1);

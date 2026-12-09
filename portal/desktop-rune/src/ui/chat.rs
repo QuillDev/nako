@@ -3,6 +3,7 @@ use crate::icons;
 use crate::model::{
     ChatGroup, HistoryMessage, Live, LiveTail, LiveTailItem, PortalRequest, ToolStep,
     TranscriptBlock, build_live_tail, build_transcript_blocks, format_time, is_image_path,
+    merge_history_with_sent, pending_sending,
 };
 use crate::state::{ActivePopover, ActiveRoute, AppState};
 use crate::theme::{group_color, user_bubble};
@@ -453,7 +454,8 @@ fn transcript_view(
         .get(&cur.session)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let blocks = build_transcript_blocks(&cur.messages, notes);
+    let shown_messages = merge_history_with_sent(&cur.messages, &s.outbox, &cur.session);
+    let blocks = build_transcript_blocks(&shown_messages, notes);
     let find_q = if s.chat_find_open {
         let q = s.chat_find_input.text.trim().to_ascii_lowercase();
         (!q.is_empty()).then_some(q)
@@ -519,7 +521,7 @@ fn transcript_view(
         ));
     }
 
-    let live_tail = build_live_tail(&cur.messages, &s.live, cur.running);
+    let live_tail = build_live_tail(&shown_messages, &s.live, cur.running);
     if !live_tail.is_empty() {
         stream = stream.child(render_live_turn(
             s,
@@ -534,7 +536,32 @@ fn transcript_view(
     if let Some(ref queued) = cur.queued {
         for q in queued {
             stream = stream.child(
-                row().w_full().justify_end().child(
+                row()
+                    .key(format!("pending-{}", q.id))
+                    .w_full()
+                    .justify_end()
+                    .child(
+                        col()
+                            .max_w(560.0)
+                            .gap(4.0)
+                            .px(14.0)
+                            .py(10.0)
+                            .radius(18.0)
+                            .fill(user_bubble(k).alpha(0.75))
+                            .child(text(&q.text).font(k.ty.body).color(k.c.text_base).wrap())
+                            .child(text("Queued").font(k.ty.small).color(k.c.text_muted)),
+                    ),
+            );
+        }
+    }
+
+    for item in pending_sending(cur.queued.as_deref(), &s.outbox, &cur.session) {
+        stream = stream.child(
+            row()
+                .key(format!("pending-{}", item.id))
+                .w_full()
+                .justify_end()
+                .child(
                     col()
                         .max_w(560.0)
                         .gap(4.0)
@@ -542,11 +569,10 @@ fn transcript_view(
                         .py(10.0)
                         .radius(18.0)
                         .fill(user_bubble(k).alpha(0.75))
-                        .child(text(&q.text).font(k.ty.body).color(k.c.text_base).wrap())
-                        .child(text("Queued").font(k.ty.small).color(k.c.text_muted)),
+                        .child(text(&item.text).font(k.ty.body).color(k.c.text_base).wrap())
+                        .child(text("Sending").font(k.ty.small).color(k.c.text_muted)),
                 ),
-            );
-        }
+        );
     }
 
     for req in &cur.requests {

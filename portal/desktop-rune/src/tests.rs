@@ -2278,3 +2278,253 @@ fn android_audio_bridge_captures_wav_and_handles_permission_errors() {
     });
     cancel_server.join().unwrap();
 }
+
+#[test]
+fn backend_bridge_server_release_check_update_and_restart_recovery() {
+    use crate::model::ReleaseCheckStatus;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Phase 0: initial installed build, up to date
+    // Phase 1: after ?check=1, newer build is available with changes
+    // Phase 2: after POST /api/release/update, updating=true
+    // Phase 3: next GET /api/release returns 502 (portal restarting)
+    // Phase 4: subsequent GET /api/release returns new installed build, updating=false
+    let phase = Arc::new(AtomicUsize::new(0));
+    let sessions_fetches = Arc::new(AtomicUsize::new(0));
+    let post_update_hits = Arc::new(AtomicUsize::new(0));
+
+    let phase_srv = phase.clone();
+    let sessions_srv = sessions_fetches.clone();
+    let post_srv = post_update_hits.clone();
+
+    let (port, server_handle) = rt.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let phase = phase_srv.clone();
+                let sessions_hits = sessions_srv.clone();
+                let post_hits = post_srv.clone();
+                let origin = origin.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+
+                    let (status_line, body) = if first_line.starts_with("GET /api/me ") {
+                        (
+                            "200 OK",
+                            json!({
+                                "signed_in": true,
+                                "has_passkeys": true,
+                                "connected": true,
+                                "origin": origin,
+                                "name": "Quill",
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("GET /api/sessions ") {
+                        sessions_hits.fetch_add(1, Ordering::AcqRel);
+                        ("200 OK", "[]".to_owned())
+                    } else if first_line.starts_with("GET /api/commands ")
+                        || first_line.starts_with("GET /api/groups ")
+                    {
+                        ("200 OK", "[]".to_owned())
+                    } else if first_line.starts_with("GET /api/model ") {
+                        ("200 OK", json!({ "providers": [] }).to_string())
+                    } else if first_line.starts_with("GET /api/model-picks ") {
+                        ("200 OK", json!({ "presets": [], "favorites": [] }).to_string())
+                    } else if first_line.starts_with("GET /api/dictation") {
+                        ("404 Not Found", json!({ "error": "disabled" }).to_string())
+                    } else if first_line.starts_with("GET /api/release?check=1 ") {
+                        phase.store(1, Ordering::Release);
+                        (
+                            "200 OK",
+                            json!({
+                                "installed": "0.1.0-nightly.20261208164753.0271be8",
+                                "latest": "0.1.0-nightly.20261209004500.033841b",
+                                "available": true,
+                                "updating": false,
+                                "error": null,
+                                "changes": ["Mark direct Slack mentions in the origin header (#292)"],
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("POST /api/release/update ") {
+                        post_hits.fetch_add(1, Ordering::AcqRel);
+                        phase.store(3, Ordering::Release);
+                        (
+                            "200 OK",
+                            json!({
+                                "installed": "0.1.0-nightly.20261208164753.0271be8",
+                                "latest": "0.1.0-nightly.20261209004500.033841b",
+                                "available": true,
+                                "updating": true,
+                                "error": null,
+                                "changes": ["Mark direct Slack mentions in the origin header (#292)"],
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("GET /api/release ") {
+                        let p = phase.load(Ordering::Acquire);
+                        if p == 3 {
+                            // Simulate portal restarting once with a transient 502, then coming back upgraded.
+                            phase.store(4, Ordering::Release);
+                            ("502 Bad Gateway", json!({ "error": "restarting" }).to_string())
+                        } else if p >= 4 {
+                            (
+                                "200 OK",
+                                json!({
+                                    "installed": "0.1.0-nightly.20261209004500.033841b",
+                                    "latest": "0.1.0-nightly.20261209004500.033841b",
+                                    "available": false,
+                                    "updating": false,
+                                    "error": null,
+                                    "changes": null,
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                json!({
+                                    "installed": "0.1.0-nightly.20261208164753.0271be8",
+                                    "latest": "0.1.0-nightly.20261208164753.0271be8",
+                                    "available": false,
+                                    "updating": false,
+                                    "error": null,
+                                    "changes": null,
+                                })
+                                .to_string(),
+                            )
+                        }
+                    } else {
+                        ("404 Not Found", json!({ "error": "not found" }).to_string())
+                    };
+
+                    let reply = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (port, handle)
+    });
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<BackendEvent>();
+    let bridge = BackendBridge::spawn(move |ev| {
+        let _ = ev_tx.send(ev);
+    });
+
+    bridge.send(BackendCmd::Connect {
+        origin: format!("http://127.0.0.1:{port}"),
+        cookie: Some("portal=test".into()),
+    });
+
+    rt.block_on(async {
+        // 1. Initial GET /api/release arrives on connect.
+        let mut saw_initial = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !saw_initial {
+            if let Ok(Some(BackendEvent::ServerReleaseLoaded(Some(rel)))) =
+                tokio::time::timeout(Duration::from_millis(500), ev_rx.recv()).await
+            {
+                assert_eq!(
+                    rel.installed.as_deref(),
+                    Some("0.1.0-nightly.20261208164753.0271be8")
+                );
+                assert!(!rel.available);
+                saw_initial = true;
+            }
+        }
+        assert!(saw_initial, "expected initial GET /api/release");
+
+        // 2. Manual check calls GET /api/release?check=1 and surfaces available update + changes.
+        bridge.send(BackendCmd::CheckServerRelease);
+        let mut saw_checking = false;
+        let mut saw_available = false;
+        let mut saw_idle_after_available = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline
+            && !(saw_checking && saw_available && saw_idle_after_available)
+        {
+            match tokio::time::timeout(Duration::from_millis(500), ev_rx.recv()).await {
+                Ok(Some(BackendEvent::ServerReleaseCheckStatus(ReleaseCheckStatus::Checking))) => {
+                    saw_checking = true;
+                }
+                Ok(Some(BackendEvent::ServerReleaseLoaded(Some(rel)))) if rel.available => {
+                    assert_eq!(
+                        rel.latest.as_deref(),
+                        Some("0.1.0-nightly.20261209004500.033841b")
+                    );
+                    assert_eq!(
+                        rel.changes.as_deref(),
+                        Some(&["Mark direct Slack mentions in the origin header (#292)".to_owned()][..])
+                    );
+                    saw_available = true;
+                }
+                Ok(Some(BackendEvent::ServerReleaseCheckStatus(ReleaseCheckStatus::Idle)))
+                    if saw_available =>
+                {
+                    saw_idle_after_available = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_checking && saw_available && saw_idle_after_available);
+
+        let sessions_before_update = sessions_fetches.load(Ordering::Acquire);
+
+        // 3. Starting the server update calls POST /api/release/update, tolerates a 502 while
+        //    restarting, then detects the new installed version and refreshes initial data.
+        bridge.send(BackendCmd::StartServerReleaseUpdate);
+        let mut saw_updating = false;
+        let mut saw_upgraded = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline && !(saw_updating && saw_upgraded) {
+            if let Ok(Some(BackendEvent::ServerReleaseLoaded(Some(rel)))) =
+                tokio::time::timeout(Duration::from_millis(500), ev_rx.recv()).await
+            {
+                if rel.updating {
+                    saw_updating = true;
+                } else if rel.installed.as_deref()
+                    == Some("0.1.0-nightly.20261209004500.033841b")
+                {
+                    saw_upgraded = true;
+                }
+            }
+        }
+        assert_eq!(post_update_hits.load(Ordering::Acquire), 1);
+        assert!(saw_updating, "expected updating=true after POST /api/release/update");
+        assert!(saw_upgraded, "expected poller to recover after 502 and report new release");
+
+        // Wait briefly for the post-upgrade initial loads refresh to hit /api/sessions.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline
+            && sessions_fetches.load(Ordering::Acquire) <= sessions_before_update
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            sessions_fetches.load(Ordering::Acquire) > sessions_before_update,
+            "expected sessions refresh after server finished upgrading"
+        );
+    });
+
+    server_handle.abort();
+}

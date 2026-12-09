@@ -116,8 +116,24 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         let k = cx.kit();
         let mut layer = Vec::new();
 
-        let body = if let AppUpdateState::Installing { ref version } = s.app_update {
-            updating_screen(version, &k, cx)
+        let updating_note = if let AppUpdateState::Installing { ref version } = s.app_update {
+            let label = short_build_label(version);
+            Some(format!("Installing {label}. Nako restarts when it's done."))
+        } else if let Some(ref running) = s.running_server_update {
+            let label = running
+                .to
+                .as_deref()
+                .map(short_build_label)
+                .unwrap_or_else(|| "the update".to_owned());
+            Some(format!(
+                "Installing {label}. Nako comes back when it's done."
+            ))
+        } else {
+            None
+        };
+
+        let body = if let Some(ref note) = updating_note {
+            updating_screen(note, &k, cx)
         } else {
             match s.screen {
                 Screen::Connect => connect::connect_screen(s, &k, cx),
@@ -126,7 +142,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             }
         };
 
-        if !matches!(s.app_update, AppUpdateState::Installing { .. }) {
+        if updating_note.is_none() {
             dialogs::build_dialogs(s, &k, cx, &mut layer);
         }
 
@@ -650,9 +666,8 @@ pub fn needs_custom_window_controls() -> bool {
     !cfg!(target_os = "macos") && !cfg!(target_arch = "wasm32") && !cfg!(target_os = "android")
 }
 
-fn updating_screen(version: &str, k: &Kit, cx: &Cx<AppState>) -> El {
+fn updating_screen(note: &str, k: &Kit, cx: &Cx<AppState>) -> El {
     let reduced = cx.is_reduced_motion() || cx.system_reduced_motion();
-    let label = short_build_label(version);
     let insets = cx.chrome_insets();
     let mut top = WindowTitlebar::from_insets(insets)
         .key("updating-titlebar")
@@ -680,7 +695,7 @@ fn updating_screen(version: &str, k: &Kit, cx: &Cx<AppState>) -> El {
                         .color(k.c.text_base),
                 )
                 .child(
-                    text(format!("Installing {label}. Nako restarts when it's done."))
+                    text(note)
                         .font(k.ty.text_small)
                         .color(k.c.text_muted),
                 )

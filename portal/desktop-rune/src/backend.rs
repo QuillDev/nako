@@ -7,8 +7,9 @@ use crate::model::{
     DocsSearchResponse, EnvironmentsData, ErrorPage, GatewayLogPage, GroupArchiveIdleResult,
     GroupOverviewData, Live, LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me,
     ModelChoice, ModelFavorite, ModelPicks, ModelPreset, ModelSelection, OpenSession, Passkey,
-    PortalRequest, ProfilesState, ProviderInfo, QueuedMessage, SearchHit, SecretInfo, SessionRow,
-    TimingsPage, TranscribeResponse, TurnTimeline, UsageData, VoiceSettings,
+    PortalRequest, ProfilesState, ProviderInfo, QueuedMessage, ReleaseCheckStatus, SearchHit,
+    SecretInfo, ServerReleaseState, SessionRow, TimingsPage, TranscribeResponse, TurnTimeline,
+    UsageData, VoiceSettings,
 };
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use crate::updater;
@@ -331,7 +332,12 @@ pub enum BackendCmd {
     InstallAppUpdate {
         staged_path: String,
         version: String,
+        update_server_first: bool,
     },
+
+    // Server / portal release updater (`/api/release`)
+    CheckServerRelease,
+    StartServerReleaseUpdate,
 }
 
 #[derive(Debug)]
@@ -539,6 +545,11 @@ pub enum BackendEvent {
     // Native app self-updater
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     AppUpdate(AppUpdateState),
+
+    // Server / portal release updater (`/api/release`)
+    ServerReleaseLoaded(Option<ServerReleaseState>),
+    ServerReleaseCheckStatus(ReleaseCheckStatus),
+    ServerReleaseUpdateError(Option<String>),
 
     Error(String),
 }
@@ -757,6 +768,14 @@ enum DictationWorkerMsg {
     },
 }
 
+const RELEASE_POLL_IDLE_MS: u64 = 60_000;
+const RELEASE_POLL_UPDATING_MS: u64 = 3_000;
+const RELEASE_CHECK_SHOW_MS: u64 = 3_000;
+
+enum ReleasePollWake {
+    Updating { from: Option<String> },
+}
+
 async fn run_worker(
     mut rx: mpsc::UnboundedReceiver<BackendCmd>,
     emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
@@ -773,6 +792,10 @@ async fn run_worker(
         std::sync::Arc::new(tokio::sync::Mutex::new(None));
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     let mut auto_updater_started = false;
+    let mut release_poll_stop: Option<tokio::sync::oneshot::Sender<()>> = None;
+    let mut release_poll_wake: Option<mpsc::UnboundedSender<ReleasePollWake>> = None;
+    let release_check_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let release_update_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut watched_session: Option<String> = None;
     let mut is_looking = true;
 
@@ -896,6 +919,12 @@ async fn run_worker(
                     let _ = tx.send(());
                 }
                 dictation_poll_models = false;
+                if let Some(tx) = release_poll_stop.take() {
+                    let _ = tx.send(());
+                }
+                release_poll_wake = None;
+                release_check_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                release_update_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 
                 let c = std::sync::Arc::new(SessionCreds::new(origin.clone(), cookie));
                 creds = Some(c.clone());
@@ -932,7 +961,26 @@ async fn run_worker(
                                 ws_abort = Some(WsStop(stop_tx));
                             }
 
-                            spawn_initial_loads(c, emit.clone(), dict_tx.clone());
+                            spawn_initial_loads(c.clone(), emit.clone(), dict_tx.clone());
+
+                            let (rel_stop_tx, rel_stop_rx) = tokio::sync::oneshot::channel();
+                            let (rel_wake_tx, rel_wake_rx) = mpsc::unbounded_channel();
+                            release_poll_stop = Some(rel_stop_tx);
+                            release_poll_wake = Some(rel_wake_tx);
+                            let rel_emit = emit.clone();
+                            let rel_dict_tx = dict_tx.clone();
+                            let rel_update_gen = release_update_gen.clone();
+                            spawn_task(async move {
+                                run_server_release_poll(
+                                    c,
+                                    rel_emit,
+                                    rel_dict_tx,
+                                    rel_update_gen,
+                                    rel_stop_rx,
+                                    rel_wake_rx,
+                                )
+                                .await;
+                            });
                         }
                     }
                     Err(err) if err == "401" => {
@@ -1494,6 +1542,12 @@ async fn run_worker(
                     let _ = tx.send(());
                 }
                 dictation_poll_models = false;
+                if let Some(tx) = release_poll_stop.take() {
+                    let _ = tx.send(());
+                }
+                release_poll_wake = None;
+                release_check_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                release_update_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 if let Some(c) = creds.take() {
                     let _ = c.post_json::<Value>("/api/logout", json!({})).await;
                 }
@@ -2733,14 +2787,44 @@ async fn run_worker(
             BackendCmd::InstallAppUpdate {
                 staged_path,
                 version,
+                update_server_first,
             } => {
                 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
                 {
                     let emit = emit.clone();
+                    let c = creds.clone();
+                    let wake = release_poll_wake.clone();
+                    let update_gen = release_update_gen.clone();
                     spawn_task(async move {
                         emit(BackendEvent::AppUpdate(AppUpdateState::Installing {
                             version: version.clone(),
                         }));
+                        if update_server_first
+                            && let Some(c) = c
+                        {
+                            update_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                            match c
+                                .post_json::<ServerReleaseState>("/api/release/update", json!({}))
+                                .await
+                            {
+                                Ok(rel) => {
+                                    update_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                    if rel.updating
+                                        && let Some(ref w) = wake
+                                    {
+                                        let _ = w.send(ReleasePollWake::Updating {
+                                            from: rel.installed.clone(),
+                                        });
+                                    }
+                                    emit(BackendEvent::ServerReleaseUpdateError(None));
+                                    emit(BackendEvent::ServerReleaseLoaded(Some(rel)));
+                                }
+                                Err(e) if e != "401" => {
+                                    emit(BackendEvent::ServerReleaseUpdateError(Some(e)));
+                                }
+                                Err(_) => {}
+                            }
+                        }
                         // Give the UI one beat to paint the "Updating" overlay before swap + exit.
                         tokio::time::sleep(Duration::from_millis(80)).await;
                         let path = PathBuf::from(staged_path);
@@ -2757,7 +2841,173 @@ async fn run_worker(
                     });
                 }
                 #[cfg(any(target_arch = "wasm32", target_os = "android"))]
-                let _ = (staged_path, version);
+                let _ = (staged_path, version, update_server_first);
+            }
+            BackendCmd::CheckServerRelease => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    let wake = release_poll_wake.clone();
+                    let check_gen = release_check_gen.clone();
+                    let update_gen = release_update_gen.clone();
+                    let my_gen = check_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                    let start_update_gen = update_gen.load(std::sync::atomic::Ordering::Acquire);
+                    spawn_task(async move {
+                        emit(BackendEvent::ServerReleaseCheckStatus(
+                            ReleaseCheckStatus::Checking,
+                        ));
+                        let result_status = match c
+                            .get_json_status::<ServerReleaseState>("/api/release?check=1")
+                            .await
+                        {
+                            Ok(rel) => {
+                                let available = rel.available;
+                                if update_gen.load(std::sync::atomic::Ordering::Acquire)
+                                    == start_update_gen
+                                {
+                                    if rel.updating
+                                        && let Some(ref w) = wake
+                                    {
+                                        let _ = w.send(ReleasePollWake::Updating {
+                                            from: rel.installed.clone(),
+                                        });
+                                    }
+                                    emit(BackendEvent::ServerReleaseLoaded(Some(rel)));
+                                }
+                                if available {
+                                    ReleaseCheckStatus::Idle
+                                } else {
+                                    ReleaseCheckStatus::Latest
+                                }
+                            }
+                            Err((404, _)) => {
+                                if update_gen.load(std::sync::atomic::Ordering::Acquire)
+                                    == start_update_gen
+                                {
+                                    emit(BackendEvent::ServerReleaseLoaded(None));
+                                }
+                                ReleaseCheckStatus::Idle
+                            }
+                            Err((401, _)) => {
+                                emit(BackendEvent::SignedOut);
+                                ReleaseCheckStatus::Idle
+                            }
+                            Err(_) => ReleaseCheckStatus::Error,
+                        };
+                        emit(BackendEvent::ServerReleaseCheckStatus(result_status));
+                        if result_status != ReleaseCheckStatus::Idle {
+                            let (_tx, mut rx) = tokio::sync::oneshot::channel();
+                            let _ = sleep_or_cancel(RELEASE_CHECK_SHOW_MS, &mut rx).await;
+                            if check_gen.load(std::sync::atomic::Ordering::Acquire) == my_gen {
+                                emit(BackendEvent::ServerReleaseCheckStatus(
+                                    ReleaseCheckStatus::Idle,
+                                ));
+                            }
+                        }
+                    });
+                }
+            }
+            BackendCmd::StartServerReleaseUpdate => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    let wake = release_poll_wake.clone();
+                    let update_gen = release_update_gen.clone();
+                    update_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    spawn_task(async move {
+                        match c
+                            .post_json::<ServerReleaseState>("/api/release/update", json!({}))
+                            .await
+                        {
+                            Ok(rel) => {
+                                update_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                if rel.updating
+                                    && let Some(ref w) = wake
+                                {
+                                    let _ = w.send(ReleasePollWake::Updating {
+                                        from: rel.installed.clone(),
+                                    });
+                                }
+                                emit(BackendEvent::ServerReleaseUpdateError(None));
+                                emit(BackendEvent::ServerReleaseLoaded(Some(rel)));
+                            }
+                            Err(e) if e == "401" => emit(BackendEvent::SignedOut),
+                            Err(e) => emit(BackendEvent::ServerReleaseUpdateError(Some(e))),
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+async fn run_server_release_poll(
+    c: std::sync::Arc<SessionCreds>,
+    emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
+    dict_tx: mpsc::UnboundedSender<DictationWorkerMsg>,
+    update_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    mut stop_rx: tokio::sync::oneshot::Receiver<()>,
+    mut wake_rx: mpsc::UnboundedReceiver<ReleasePollWake>,
+) {
+    let mut running_from: Option<String> = None;
+    let mut updating = false;
+    loop {
+        let seq = update_gen.load(std::sync::atomic::Ordering::Acquire);
+        match c.get_json_status::<ServerReleaseState>("/api/release").await {
+            Ok(rel) => {
+                if update_gen.load(std::sync::atomic::Ordering::Acquire) == seq {
+                    if rel.updating {
+                        updating = true;
+                        if running_from.is_none() {
+                            running_from = Some(rel.installed.clone().unwrap_or_default());
+                        }
+                    } else {
+                        updating = false;
+                        if let Some(from) = running_from.take()
+                            && rel.installed.as_deref() != Some(from.as_str())
+                        {
+                            spawn_initial_loads(c.clone(), emit.clone(), dict_tx.clone());
+                        }
+                    }
+                    emit(BackendEvent::ServerReleaseLoaded(Some(rel)));
+                }
+            }
+            Err((404, _)) => {
+                if update_gen.load(std::sync::atomic::Ordering::Acquire) == seq {
+                    emit(BackendEvent::ServerReleaseLoaded(None));
+                    return;
+                }
+            }
+            Err((401, _)) => {
+                emit(BackendEvent::SignedOut);
+                return;
+            }
+            Err(_) => {
+                // Transient errors are expected while the portal restarts during an update.
+            }
+        }
+
+        let delay_ms = if updating || running_from.is_some() {
+            RELEASE_POLL_UPDATING_MS
+        } else {
+            RELEASE_POLL_IDLE_MS
+        };
+
+        let woke = {
+            let sleep_fut = std::pin::pin!(sleep_or_cancel(delay_ms, &mut stop_rx));
+            let wake_fut = std::pin::pin!(wake_rx.recv());
+            match futures_util::future::select(sleep_fut, wake_fut).await {
+                futures_util::future::Either::Left((true, _)) => return,
+                futures_util::future::Either::Left((false, _)) => None,
+                futures_util::future::Either::Right((Some(wake), _)) => Some(wake),
+                futures_util::future::Either::Right((None, _)) => return,
+            }
+        };
+        if let Some(ReleasePollWake::Updating { from }) = woke {
+            updating = true;
+            if running_from.is_none() {
+                running_from = Some(from.unwrap_or_default());
+            }
+            if sleep_or_cancel(RELEASE_POLL_UPDATING_MS, &mut stop_rx).await {
+                return;
             }
         }
     }

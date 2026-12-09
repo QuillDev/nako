@@ -9,7 +9,8 @@ use crate::model::{
     GroupArchiveIdleResult, GroupCounts, GroupOverviewData, GroupThread, HistoryMessage, Live,
     LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me, ModelChoice, ModelFavorite,
     ModelPicks, ModelPreset, ModelPresetPick, ModelProvider, ModelSelection, OpenSession, Passkey,
-    PortalRequest, ProfilesState, ProviderAccount, ProviderInfo, SearchHit, SecretInfo, SessionRow,
+    PortalRequest, ProfilesState, ProviderAccount, ProviderInfo, ReleaseCheckStatus,
+    RunningServerUpdate, SearchHit, SecretInfo, ServerReleaseState, SessionRow,
     TurnStep, TurnTimeline, TurnTimingRow, UsageAccount, UsageData, UsageProvider,
     UsageResetOption, UsageResets, UsageWindow, VoiceSettings, is_image_path, latest_mini_messages,
     model_provider_key,
@@ -382,6 +383,10 @@ pub struct AppState {
     pub version_trigger_hovered: bool,
     pub version_popover_hovered: bool,
     pub app_update: AppUpdateState,
+    pub server_release: Option<ServerReleaseState>,
+    pub server_release_check: ReleaseCheckStatus,
+    pub server_release_error: Option<String>,
+    pub running_server_update: Option<RunningServerUpdate>,
 
     // Dialog input buffers
     pub search_input: TextEdit,
@@ -495,6 +500,10 @@ impl AppState {
             version_trigger_hovered: false,
             version_popover_hovered: false,
             app_update: AppUpdateState::Idle,
+            server_release: None,
+            server_release_check: ReleaseCheckStatus::Idle,
+            server_release_error: None,
+            running_server_update: None,
             search_input: TextEdit::default(),
             search_hits: Vec::new(),
             search_loading: false,
@@ -674,6 +683,10 @@ impl AppState {
         self.linked = false;
         self.connected = false;
         self.connection_settled = false;
+        self.server_release = None;
+        self.server_release_check = ReleaseCheckStatus::Idle;
+        self.server_release_error = None;
+        self.running_server_update = None;
         self.screen = Screen::SignIn;
         self.send_cmd(BackendCmd::SignOut);
     }
@@ -686,6 +699,26 @@ impl AppState {
 
     pub fn close_modal(&mut self) {
         self.modal = ActiveModal::None;
+    }
+
+    pub fn server_update_ready(&self) -> bool {
+        self.server_release
+            .as_ref()
+            .is_some_and(|r| r.available && r.latest.is_some() && !r.updating)
+    }
+
+    pub fn app_update_ready(&self) -> bool {
+        matches!(self.app_update, AppUpdateState::Ready { .. })
+    }
+
+    pub fn any_update_ready(&self) -> bool {
+        self.server_update_ready() || self.app_update_ready()
+    }
+
+    pub fn server_release_error_text(&self) -> Option<&str> {
+        self.server_release_error
+            .as_deref()
+            .or_else(|| self.server_release.as_ref().and_then(|r| r.error.as_deref()))
     }
 
     pub fn check_app_update(&mut self) {
@@ -703,19 +736,42 @@ impl AppState {
         self.send_cmd(BackendCmd::CheckAppUpdate { manual: true });
     }
 
-    pub fn install_app_update(&mut self) {
-        if let AppUpdateState::Ready {
-            version,
-            staged_path,
-            ..
-        } = self.app_update.clone()
+    pub fn check_updates(&mut self) {
+        if !self.demo_mode
+            && self.server_release.is_some()
+            && self.server_release_check != ReleaseCheckStatus::Checking
         {
-            self.close_popovers();
-            self.close_modal();
+            self.send_cmd(BackendCmd::CheckServerRelease);
+        }
+        self.check_app_update();
+    }
+
+    pub fn install_pending_updates(&mut self) {
+        let install_server = self.server_update_ready();
+        let app_ready = match self.app_update.clone() {
+            AppUpdateState::Ready {
+                version,
+                staged_path,
+                ..
+            } => Some((version, staged_path)),
+            _ => None,
+        };
+        if !install_server && app_ready.is_none() {
+            return;
+        }
+        self.close_popovers();
+        self.close_modal();
+        if install_server {
+            self.server_release_error = None;
+        }
+        if let Some((version, staged_path)) = app_ready {
             self.send_cmd(BackendCmd::InstallAppUpdate {
                 staged_path,
                 version,
+                update_server_first: install_server,
             });
+        } else if install_server {
+            self.send_cmd(BackendCmd::StartServerReleaseUpdate);
         }
     }
 
@@ -2024,6 +2080,10 @@ impl AppState {
                 self.connected = false;
                 self.me = None;
                 self.dictation = DictationUiState::default();
+                self.server_release = None;
+                self.server_release_check = ReleaseCheckStatus::Idle;
+                self.server_release_error = None;
+                self.running_server_update = None;
                 self.screen = Screen::SignIn;
             }
             BackendEvent::SignInUrl { url } => {
@@ -2670,6 +2730,39 @@ impl AppState {
 
             BackendEvent::AppUpdate(update) => {
                 self.app_update = update;
+            }
+            BackendEvent::ServerReleaseLoaded(release) => {
+                match &release {
+                    Some(rel) if rel.updating => {
+                        self.server_release_error = None;
+                        if self.running_server_update.is_none() {
+                            self.running_server_update = Some(RunningServerUpdate {
+                                from: rel.installed.clone().unwrap_or_default(),
+                                to: rel.latest.clone(),
+                            });
+                        }
+                    }
+                    Some(rel) => {
+                        self.running_server_update = None;
+                        if !rel.available {
+                            self.server_release_error = None;
+                        }
+                    }
+                    None => {
+                        self.running_server_update = None;
+                        self.server_release_error = None;
+                    }
+                }
+                self.server_release = release;
+                if matches!(self.modal, ActiveModal::UpdateReady) && !self.any_update_ready() {
+                    self.modal = ActiveModal::None;
+                }
+            }
+            BackendEvent::ServerReleaseCheckStatus(status) => {
+                self.server_release_check = status;
+            }
+            BackendEvent::ServerReleaseUpdateError(err) => {
+                self.server_release_error = err;
             }
 
             BackendEvent::Error(msg) => {

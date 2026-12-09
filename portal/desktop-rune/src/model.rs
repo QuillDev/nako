@@ -137,6 +137,35 @@ pub enum AppUpdateState {
     Error(String),
 }
 
+/// Installed Nako server/portal release state from `GET /api/release`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ServerReleaseState {
+    pub installed: Option<String>,
+    pub latest: Option<String>,
+    pub available: bool,
+    pub updating: bool,
+    pub error: Option<String>,
+    pub changes: Option<Vec<String>>,
+}
+
+/// Short-lived status for a manual server release check (`GET /api/release?check=1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReleaseCheckStatus {
+    #[default]
+    Idle,
+    Checking,
+    Latest,
+    Error,
+}
+
+/// Active server/portal update tracked across the server's restart until the new release answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningServerUpdate {
+    pub from: String,
+    pub to: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ChatGroup {

@@ -1,16 +1,8 @@
 name: Desktop Rune Release
 
 # Builds cached native binaries and publishes signed auto-update releases.
-# Never runs on pull_request so PR CI stays fast.
+# Develop canary pushes are built and published locally; keep manual and tag runs here as backup.
 on:
-  push:
-    branches: [develop]
-    paths:
-      - "portal/desktop/**"
-      - "scripts/release/publish-desktop-rune.sh"
-      - "scripts/release/package-desktop-rune-android.sh"
-      - "scripts/release/package-desktop-rune-macos.sh"
-      - ".github/workflows/desktop-rune-canary.yml"
   workflow_dispatch:
     inputs:
       channel:

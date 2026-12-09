@@ -2,10 +2,10 @@ use crate::backend::BackendCmd;
 use crate::dictation::format_elapsed;
 use crate::icons;
 use crate::model::{PortalRequest, source_display_name};
-use crate::state::{ActivePopover, ActiveRoute, AppState, DictationPhase, SettingsPage};
+use crate::state::{ActivePopover, ActiveRoute, AppState, DictationPhase};
+use crate::ui::preset_picker::{self, PresetPickerConfig, PresetPickerReset};
 use rune::{
-    Color, Cx, El, FileDialogOptions, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, icon, row,
-    text,
+    Color, Cx, El, FileDialogOptions, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text,
 };
 use rune_kit::{
     IconButton, IconButtonVariant, Kit, Placement, Popover, PopupItem, PopupList, TextArea,
@@ -795,9 +795,12 @@ fn secret_dock_view(
 
 fn model_trigger(s: &AppState, k: &Kit, vw: f32, layer: &mut Vec<El>, disabled: bool) -> El {
     let open = matches!(s.popover, ActivePopover::ModelPicker);
-    let label = s.active_model_label();
+    let active_preset = s.active_preset();
+    let label = active_preset
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| s.active_model_label());
 
-    let trigger = row()
+    let mut trigger = row()
         .key("model-picker-trigger")
         .role("button")
         .label("Choose preset")
@@ -807,6 +810,11 @@ fn model_trigger(s: &AppState, k: &Kit, vw: f32, layer: &mut Vec<El>, disabled: 
         .px(10.0)
         .py(5.0)
         .radius(999.0)
+        .fill(if open && !disabled {
+            k.c.hover
+        } else {
+            Color::TRANSPARENT
+        })
         .hover_fill(if disabled {
             Color::TRANSPARENT
         } else {
@@ -825,12 +833,20 @@ fn model_trigger(s: &AppState, k: &Kit, vw: f32, layer: &mut Vec<El>, disabled: 
             }
         })
         .min_w(0.0)
-        .shrink()
+        .shrink();
+
+    if let Some(glyph) = active_preset.and_then(|p| preset_picker::preset_icon_el(&p.icon, k)) {
+        trigger = trigger.child(glyph);
+    }
+
+    trigger = trigger
         .child(
             text(label)
-                .font(k.ty.small_medium)
+                .font(k.ty.text_xsmall_medium)
                 .color(if disabled {
                     k.c.text_faint
+                } else if open {
+                    k.c.text_base
                 } else {
                     k.c.text_muted
                 })
@@ -840,184 +856,39 @@ fn model_trigger(s: &AppState, k: &Kit, vw: f32, layer: &mut Vec<El>, disabled: 
         )
         .child(icon(&icons::CHEVRON_DOWN, 12.0).color(k.c.icon_faint));
 
-    let pop = build_model_popover_body(s, k);
-    let pop_w = (vw - 24.0).clamp(220.0, 320.0);
+    let pop_w = (vw - 24.0).clamp(240.0, 320.0);
+    let choice = s.active_model_choice();
+    let overridden = choice.as_ref().and_then(|m| m.overridden).unwrap_or(false);
+    let pop = preset_picker::body(
+        s,
+        k,
+        PresetPickerConfig {
+            width: pop_w,
+            input_key: "model-filter-input",
+            row_key_prefix: "mp-preset-",
+            filter: &s.model_filter,
+            edit_filter: |s| &mut s.model_filter,
+            active_preset_id: choice.as_ref().and_then(|m| m.preset_id.as_deref()),
+            providers: choice.as_ref().and_then(|m| m.providers.as_deref()),
+            reset: overridden.then(|| PresetPickerReset {
+                key: "model-picker-reset",
+                label: "Use default preset",
+                on_press: Box::new(|s: &mut AppState| s.reset_chat_model()),
+            }),
+            show_manage: true,
+            on_pick: |s, preset| s.pick_preset(preset),
+        },
+    );
 
     Popover::new("model-picker")
         .trigger(trigger)
         .open(open)
         .placement(Placement::TopStart)
+        .gutter(6.0)
         .width(pop_w)
-        .padding(10.0)
+        .padding(0.0)
+        .surface_fill(k.c.surface_float)
         .on_close(|s: &mut AppState| s.close_popovers())
         .child(pop)
         .build(k, layer)
-}
-
-fn build_model_popover_body(s: &AppState, k: &Kit) -> El {
-    let choice = s.active_model_choice();
-    let overridden = choice.as_ref().and_then(|m| m.overridden).unwrap_or(false);
-
-    let mut header = row()
-        .w_full()
-        .center_y()
-        .justify_between()
-        .child(text("This chat").font(k.ty.small_medium).color(k.c.text_muted));
-    if overridden {
-        header = header.child(
-            el().role("button")
-                .label("Use default preset")
-                .focusable(true)
-                .px(6.0)
-                .py(2.0)
-                .radius(5.0)
-                .hover_fill(k.c.hover)
-                .on_press(|s: &mut AppState| s.reset_chat_model())
-                .child(text("use default").font(k.ty.small).color(k.c.text_accent)),
-        );
-    }
-
-    let mut pop = col().w_full().gap(8.0).child(header).child(
-        TextInput::new(&s.model_filter)
-            .width(None)
-            .placeholder("Search presets...")
-            .label("Filter presets")
-            .on_edit(|s: &mut AppState| &mut s.model_filter)
-            .build(k)
-            .key("model-filter-input"),
-    );
-
-    let filter = s.model_filter.text.trim().to_ascii_lowercase();
-    let mut list = col()
-        .w_full()
-        .max_h(260.0)
-        .gap(3.0)
-        .scroll(ScrollSpec::default());
-
-    let matching_presets: Vec<_> = s
-        .model_picks
-        .presets
-        .iter()
-        .filter(|p| {
-            filter.is_empty()
-                || p.name.to_ascii_lowercase().contains(&filter)
-                || p.pick.model.to_ascii_lowercase().contains(&filter)
-                || p.details().to_ascii_lowercase().contains(&filter)
-        })
-        .collect();
-
-    if matching_presets.is_empty() {
-        let empty = if s.model_picks.presets.is_empty() {
-            "No presets yet."
-        } else {
-            "No preset matches."
-        };
-        list = list.child(
-            text(empty)
-                .font(k.ty.text_small)
-                .color(k.c.text_muted)
-                .px(8.0)
-                .py(6.0),
-        );
-    } else {
-        for preset in matching_presets {
-            let active = choice
-                .as_ref()
-                .and_then(|m| m.preset_id.as_deref())
-                == Some(preset.id.as_str());
-            let available = choice
-                .as_ref()
-                .and_then(|m| m.providers.as_ref())
-                .is_none_or(|provs| {
-                    let key = crate::model::model_provider_key(&preset.pick.provider);
-                    provs.iter().any(|prov| {
-                        crate::model::model_provider_key(&prov.provider) == key
-                            && prov.models.iter().any(|m| m == &preset.pick.model)
-                    })
-                });
-            let p_clone = preset.clone();
-            let title = if preset.icon.is_empty() {
-                preset.name.clone()
-            } else {
-                format!("{} {}", preset.icon, preset.name)
-            };
-            let subtitle = if available {
-                preset.details()
-            } else {
-                "Model unavailable".to_owned()
-            };
-            let mut item = row()
-                .key(format!("mp-preset-{}", preset.id))
-                .role("button")
-                .label(&preset.name)
-                .focusable(available)
-                .w_full()
-                .center_y()
-                .gap(6.0)
-                .px(8.0)
-                .py(6.0)
-                .radius(6.0)
-                .fill(if active {
-                    k.c.pressed
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover_fill(if !available {
-                    Color::TRANSPARENT
-                } else if active {
-                    k.c.pressed
-                } else {
-                    k.c.hover
-                })
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(1.0)
-                        .child(
-                            text(title)
-                                .font(k.ty.text_small)
-                                .color(if available {
-                                    k.c.text_base
-                                } else {
-                                    k.c.text_faint
-                                })
-                                .truncate(),
-                        )
-                        .child(
-                            text(subtitle)
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .truncate(),
-                        ),
-                )
-                .children(active.then(|| icon(&icons::CHECK, 13.0).color(k.c.icon_base)));
-            if available {
-                item = item.on_press(move |s: &mut AppState| s.pick_preset(&p_clone));
-            }
-            list = list.child(item);
-        }
-    }
-
-    pop = pop.child(list).child(
-        row()
-            .w_full()
-            .pt(6.0)
-            .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
-            .child(
-                el().role("button")
-                    .label("Manage presets")
-                    .focusable(true)
-                    .px(6.0)
-                    .py(4.0)
-                    .radius(6.0)
-                    .hover_fill(k.c.hover)
-                    .on_press_tx(|s: &mut AppState, tx| {
-                        s.open_settings(SettingsPage::Models, tx);
-                    })
-                    .child(text("Manage presets...").font(k.ty.small).color(k.c.text_muted)),
-            ),
-    );
-
-    pop
 }

@@ -825,6 +825,22 @@ impl ModelPreset {
         }
         parts.join(" · ")
     }
+
+    pub fn compact_details(&self) -> String {
+        let mut parts = vec![compact_model_name(&self.pick.model)];
+        if !self.pick.effort.is_empty() {
+            parts.push(self.pick.effort.clone());
+        }
+        if !self.pick.speed.is_empty() {
+            parts.push(self.pick.speed.clone());
+        }
+        parts.join(" · ")
+    }
+}
+
+pub fn compact_model_name(raw: &str) -> String {
+    let base = raw.rsplit('/').next().unwrap_or(raw);
+    base.strip_prefix("claude-").unwrap_or(base).to_owned()
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

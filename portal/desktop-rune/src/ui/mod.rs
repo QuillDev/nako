@@ -4,6 +4,7 @@ mod connect;
 mod dialogs;
 mod docs;
 mod group_dock;
+mod preset_picker;
 mod settings;
 mod sidebar;
 mod skeleton;

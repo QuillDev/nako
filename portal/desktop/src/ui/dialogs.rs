@@ -13,8 +13,8 @@ use crate::ui::{is_phone, skeleton};
 use rune::{Color, Cx, El, Key, ScrollSpec, Span, TextEdit, col, el, icon, row, text};
 use rune_kit::search::Fold;
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Preview,
-    SegmentedControl, TextArea, TextInput,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl,
+    TextArea, TextInput,
 };
 
 pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
@@ -695,24 +695,9 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .build(k, cx, layer);
         }
 
-        // 12. Fullscreen image lightbox using native rune-kit Preview + ImageZoom
-        ActiveModal::Lightbox { url } => {
-            if let Some(img) = s.fetched_images.get(url) {
-                let nat = img
-                    .size()
-                    .map(|[w, h]| [w as f32, h as f32])
-                    .unwrap_or([800.0, 600.0]);
-                let win = cx.window_size();
-                let preview = Preview::new(
-                    |s: &mut AppState| &mut s.image_zoom,
-                    nat,
-                    el().pixels(img.pixels()),
-                )
-                .on_close(|s: &mut AppState, _| s.close_modal())
-                .build(&s.image_zoom, k, [win.0, win.1], cx.is_reduced_motion())
-                .key("image-lightbox");
-                layer.push(preview);
-            }
+        // 12. Fullscreen image lightbox
+        ActiveModal::Lightbox { items, index } => {
+            crate::ui::lightbox::build_lightbox(s, items, *index, k, cx, layer);
         }
 
         ActiveModal::UpdateReady => {

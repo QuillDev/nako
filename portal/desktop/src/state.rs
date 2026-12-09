@@ -17,8 +17,11 @@ use crate::model::{
     UsageProvider, UsageResetOption, UsageResets, UsageWindow, VoiceProviderInfo, VoiceSettings, is_image_path,
     latest_mini_messages, promote_steered_message, prune_outbox, upsert_queued,
 };
-use rune::{ClipboardContent, FileHandle, Image, ImageCache, PointerPress, TextEdit, Tx};
-use rune_kit::{ImageZoom, KitTheme};
+use crate::ui::lightbox::{LIGHTBOX_KEY, LightboxState};
+use rune::{
+    ClipboardContent, FileDialogOptions, FileHandle, Image, ImageCache, PointerPress, TextEdit, Tx,
+};
+use rune_kit::KitTheme;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -119,6 +122,12 @@ pub struct SearchRow {
 /// Most rows one search section draws.
 const SEARCH_SECTION_ROWS: usize = 50;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LightboxItem {
+    pub url: String,
+    pub name: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub enum ActiveModal {
     #[default]
@@ -155,7 +164,8 @@ pub enum ActiveModal {
         output: String,
     },
     Lightbox {
-        url: String,
+        items: Vec<LightboxItem>,
+        index: usize,
     },
     UpdateReady,
 }
@@ -436,7 +446,7 @@ pub struct AppState {
     pub rename_input: TextEdit,
     pub group_picker_input: TextEdit,
     pub group_rename_input: TextEdit,
-    pub image_zoom: ImageZoom,
+    pub lightbox: LightboxState,
 
     // Settings & Docs
     pub settings: SettingsState,
@@ -447,6 +457,7 @@ pub struct AppState {
     pub avatar_image: Image,
     pub antigravity_image: Image,
     pub fetched_images: HashMap<String, Image>,
+    pub fetched_image_bytes: HashMap<String, Arc<[u8]>>,
     pub inflight_images: HashSet<String>,
     pub failed_images: HashSet<String>,
     pub demo_mode: bool,
@@ -553,7 +564,7 @@ impl AppState {
             rename_input: TextEdit::default(),
             group_picker_input: TextEdit::default(),
             group_rename_input: TextEdit::default(),
-            image_zoom: ImageZoom::new(),
+            lightbox: LightboxState::new(),
             settings: SettingsState {
                 signoff_on: true,
                 ..SettingsState::default()
@@ -563,6 +574,7 @@ impl AppState {
             avatar_image,
             antigravity_image,
             fetched_images: HashMap::new(),
+            fetched_image_bytes: HashMap::new(),
             inflight_images: HashSet::new(),
             failed_images: HashSet::new(),
             demo_mode: false,
@@ -741,6 +753,7 @@ impl AppState {
     }
 
     pub fn close_modal(&mut self) {
+        self.lightbox.reset();
         self.modal = ActiveModal::None;
     }
 
@@ -849,9 +862,72 @@ impl AppState {
         self.modal = ActiveModal::NewSecret;
     }
 
-    pub fn open_lightbox(&mut self, url: String) {
-        self.image_zoom.reset();
-        self.modal = ActiveModal::Lightbox { url };
+    pub fn open_lightbox(&mut self, items: Vec<LightboxItem>, index: usize, tx: &mut Tx) {
+        if items.is_empty() {
+            return;
+        }
+        let clamped = index.min(items.len() - 1);
+        self.lightbox.reset();
+        self.modal = ActiveModal::Lightbox {
+            items,
+            index: clamped,
+        };
+        tx.focus_when_shown(LIGHTBOX_KEY, false);
+    }
+
+    pub fn step_lightbox(&mut self, delta: isize) {
+        let ActiveModal::Lightbox { items, index } = &mut self.modal else {
+            return;
+        };
+        if items.is_empty() {
+            return;
+        }
+        let next = (*index as isize + delta).clamp(0, items.len().saturating_sub(1) as isize)
+            as usize;
+        if next == *index {
+            return;
+        }
+        *index = next;
+        let url = items[next].url.clone();
+        self.lightbox.reset();
+        if !self.fetched_images.contains_key(&url)
+            && !self.failed_images.contains(&url)
+            && self.inflight_images.insert(url.clone())
+        {
+            self.send_cmd(BackendCmd::FetchFile { url });
+        }
+    }
+
+    pub fn download_lightbox_image(&mut self, url: String, name: String, tx: &mut Tx) {
+        let Some(bytes) = self.fetched_image_bytes.get(&url).cloned() else {
+            let full = format!("{}{}&download=1", self.origin_str(), url);
+            let _ = tx.open_url(&full);
+            return;
+        };
+        let mut opts = FileDialogOptions::new();
+        opts.file_name = Some(name);
+        tx.pick_save_file(opts, move |s: &mut AppState, res, _| match res {
+            Ok(Some(handle)) => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = s;
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let _ = handle.write(&bytes).await;
+                    });
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let _ = s;
+                    std::thread::spawn(move || {
+                        let _ = handle.write_bytes(&bytes);
+                    });
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                s.banner_error = Some(format!("Could not save image: {err}"));
+            }
+        });
     }
 
     fn clear_live_tool_expansions(&mut self, session: &str) {
@@ -2827,7 +2903,9 @@ impl AppState {
             BackendEvent::FileFetched { url, bytes } => {
                 self.inflight_images.remove(&url);
                 self.failed_images.remove(&url);
-                let img = self.image_cache.load(Arc::<[u8]>::from(bytes));
+                let shared: Arc<[u8]> = Arc::from(bytes);
+                let img = self.image_cache.load(Arc::clone(&shared));
+                self.fetched_image_bytes.insert(url.clone(), shared);
                 self.fetched_images.insert(url, img);
             }
             BackendEvent::FileFailed { url } => {
@@ -3936,6 +4014,60 @@ impl AppState {
             markdown: Some("# ERP MCP Documentation\n\nAll ledger checks run read-only first.\n\n- Use Snowflake for historical reads\n- Keep the root guide lean".into()),
             ..Default::default()
         });
+    }
+
+    pub fn load_demo_lightbox(&mut self, gallery: bool) {
+        self.load_demo_chat(false, false);
+        let first_url = "/api/file?session=ses-demo-1&path=demo-shot-1.png".to_owned();
+        let second_url = "/api/file?session=ses-demo-1&path=demo-shot-2.png".to_owned();
+        let third_url = "/api/file?session=ses-demo-1&path=demo-shot-3.png".to_owned();
+        let icon_bytes: Arc<[u8]> = Arc::from(&include_bytes!("../icons/icon.png")[..]);
+        let avatar_bytes: Arc<[u8]> = Arc::from(NAKO_AVATAR_PNG);
+        self.fetched_image_bytes
+            .insert(first_url.clone(), Arc::clone(&avatar_bytes));
+        self.fetched_images.insert(
+            first_url.clone(),
+            self.image_cache.load(Arc::clone(&avatar_bytes)),
+        );
+        self.fetched_image_bytes
+            .insert(second_url.clone(), Arc::clone(&icon_bytes));
+        self.fetched_images.insert(
+            second_url.clone(),
+            self.image_cache.load(Arc::clone(&icon_bytes)),
+        );
+        self.fetched_image_bytes
+            .insert(third_url.clone(), Arc::clone(&avatar_bytes));
+        self.fetched_images
+            .insert(third_url.clone(), self.image_cache.load(avatar_bytes));
+        let (items, index) = if gallery {
+            (
+                vec![
+                    LightboxItem {
+                        url: first_url,
+                        name: "demo-shot-1.png".to_owned(),
+                    },
+                    LightboxItem {
+                        url: second_url,
+                        name: "demo-shot-2.png".to_owned(),
+                    },
+                    LightboxItem {
+                        url: third_url,
+                        name: "demo-shot-3.png".to_owned(),
+                    },
+                ],
+                1,
+            )
+        } else {
+            (
+                vec![LightboxItem {
+                    url: second_url,
+                    name: "demo-shot-2.png".to_owned(),
+                }],
+                0,
+            )
+        };
+        self.lightbox.reset();
+        self.modal = ActiveModal::Lightbox { items, index };
     }
 
     pub fn load_demo_connect(&mut self) {

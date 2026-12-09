@@ -2607,3 +2607,76 @@ fn preset_picker_filters_picks_resets_and_opens_settings() {
     rt.click("slack-judge-reset");
     assert!(rt.state.settings.slack_judge.is_none());
 }
+
+#[test]
+fn lightbox_gallery_navigation_zoom_swipe_and_dismiss() {
+    let mut s = test_state();
+    s.load_demo_lightbox(true);
+    let mut rt = new_runtime(s);
+    rt.set_system_reduced_motion(true);
+    rt.frame(1.0 / 60.0);
+
+    // Gallery demo opens on the middle image (index 1 of 3) with both prev and next buttons.
+    assert!(matches!(
+        rt.state.modal,
+        ActiveModal::Lightbox { index: 1, ref items } if items.len() == 3
+    ));
+    assert!(rt.find("lightbox-prev").is_some());
+    assert!(rt.find("lightbox-next").is_some());
+    assert!(rt.find("lightbox-download").is_some());
+    assert!(rt.find("lightbox-close").is_some());
+
+    // Arrow button steps to next image (index 2); next button disappears at the end.
+    rt.click("lightbox-next");
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(rt.state.modal, ActiveModal::Lightbox { index: 2, .. }));
+    assert!(rt.find("lightbox-next").is_none());
+    assert!(rt.find("lightbox-prev").is_some());
+
+    // Keyboard Left steps back to index 1.
+    rt.click("image-lightbox");
+    rt.key(KeyEvent {
+        key: Key::Left,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(rt.state.modal, ActiveModal::Lightbox { index: 1, .. }));
+
+    // Wheel zoom in and keyboard reset to fit.
+    rt.wheel_event(rune::WheelEvent::new(0.0, 120.0).at(590.0, 390.0));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.lightbox.zoomed());
+
+    rt.key(KeyEvent {
+        key: Key::Text("0".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.lightbox.zoomed());
+
+    // Pinch magnify zooms in, and Escape closes immediately even while zoomed.
+    rt.magnify_event(rune::MagnifyEvent::new(0.5).at(590.0, 390.0));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.lightbox.zoomed());
+
+    rt.key(escape_key());
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(rt.state.modal, ActiveModal::None));
+    assert!(!rt.state.lightbox.zoomed());
+
+    // Reopen gallery: swiping right past threshold steps to the previous image (index 0).
+    rt.update(|s, _| s.load_demo_lightbox(true));
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(590.0, 390.0);
+    rt.pointer_move(690.0, 390.0);
+    rt.pointer_up(690.0, 390.0);
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(rt.state.modal, ActiveModal::Lightbox { index: 0, .. }));
+
+    // Clicking the dark backdrop with minor pointer jitter (<= 6px) still closes the lightbox.
+    rt.pointer_down(40.0, 40.0);
+    rt.pointer_move(43.0, 41.0);
+    rt.pointer_up(43.0, 41.0);
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(rt.state.modal, ActiveModal::None));
+}

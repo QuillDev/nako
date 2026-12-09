@@ -6,7 +6,7 @@ use crate::model::{
     TranscriptBlock, build_live_tail, build_transcript_blocks, format_time, is_image_path,
     merge_history_with_sent, pending_sending,
 };
-use crate::state::{ActivePopover, ActiveRoute, AppState};
+use crate::state::{ActivePopover, ActiveRoute, AppState, LightboxItem};
 use crate::theme::{group_color, user_bubble};
 use crate::ui::{page_header, skeleton};
 use rune::{
@@ -1900,6 +1900,19 @@ fn media_strip(
     paths: &[String],
     k: &Kit,
 ) -> El {
+    let gallery: Vec<LightboxItem> = paths
+        .iter()
+        .filter(|path| is_image_path(path))
+        .filter_map(|path| {
+            let api_url = file_api_url(session_id, path, row_id);
+            if s.failed_images.contains(&api_url) {
+                return None;
+            }
+            let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
+            Some(LightboxItem { url: api_url, name })
+        })
+        .collect();
+
     let mut strip = row().w_full().flex_wrap().gap(8.0);
     for path in paths {
         let api_url = file_api_url(session_id, path, row_id);
@@ -1908,7 +1921,11 @@ fn media_strip(
 
         if is_image_path(path) {
             if let Some(img) = s.fetched_images.get(&api_url) {
-                let open_key = api_url.clone();
+                let open_items = gallery.clone();
+                let open_idx = gallery
+                    .iter()
+                    .position(|item| item.url == api_url)
+                    .unwrap_or(0);
                 let thumb = el()
                     .key(format!("img-{api_url}"))
                     .role("button")
@@ -1919,8 +1936,8 @@ fn media_strip(
                     .fill(k.c.layer_01)
                     .border(1.0, k.c.border_base)
                     .pixels_fit(img.pixels(), SurfaceFit::Fit)
-                    .on_press(move |s: &mut AppState| {
-                        s.open_lightbox(open_key.clone());
+                    .on_press_tx(move |s: &mut AppState, tx| {
+                        s.open_lightbox(open_items.clone(), open_idx, tx);
                     });
                 strip = strip.child(thumb);
             } else if s.failed_images.contains(&api_url) {

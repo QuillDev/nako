@@ -70,6 +70,13 @@ pub static MESSAGE_SQUARE: Icon = Icon {
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></g>"#,
 };
 
+/// Muted, optically sized chat icon for inline `@session:` pills.
+pub static CHAT_PILL: Icon = Icon {
+    name: "nako-chat-pill",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-opacity="0.56" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" transform="translate(2.5 2.5) scale(0.8)"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></g>"#,
+};
+
 pub static STOP_SQUARE: Icon = Icon {
     name: "lucide-stop-square",
     view: 24.0,

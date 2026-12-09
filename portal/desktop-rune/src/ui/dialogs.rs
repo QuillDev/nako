@@ -7,7 +7,7 @@ use crate::model::{
 use crate::state::{
     ActiveModal, AppState, ModelConfirmState, SearchRow, SearchSection, short_model_name,
 };
-use crate::theme::{accent_soft, group_color};
+use crate::theme::group_color;
 use crate::ui::{is_phone, skeleton};
 use rune::{Color, Cx, El, Key, ScrollSpec, Span, TextEdit, col, el, icon, row, text};
 use rune_kit::search::Fold;
@@ -93,11 +93,11 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                         .py(7.0)
                         .radius(7.0)
                         .fill(if selected {
-                            accent_soft(k)
+                            k.c.pressed
                         } else {
                             Color::TRANSPARENT
                         })
-                        .hover_fill(k.c.hover)
+                        .hover_fill(if selected { k.c.pressed } else { k.c.hover })
                         .on_press(move |s: &mut AppState| {
                             let gid = grp_clone.id.clone();
                             if let Some(row) = s.sessions.iter_mut().find(|r| r.id == sid_pick) {
@@ -118,7 +118,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                                 .truncate(),
                         )
                         .child(if selected {
-                            icon(&icons::CHECK, 13.0).color(k.c.icon_accent)
+                            icon(&icons::CHECK, 13.0).color(k.c.icon_base)
                         } else {
                             el().w(13.0)
                         }),
@@ -311,11 +311,11 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                             .py(5.0)
                             .radius(6.0)
                             .fill(if active {
-                                accent_soft(k)
+                                k.c.pressed
                             } else {
                                 Color::TRANSPARENT
                             })
-                            .hover_fill(k.c.hover)
+                            .hover_fill(if active { k.c.pressed } else { k.c.hover })
                             .on_press(move |s: &mut AppState| {
                                 if let ActiveModal::EditPreset(ref mut ed) = s.modal {
                                     ed.pick.provider = p.clone();
@@ -329,15 +329,12 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                             .child(
                                 text(short_model_name(m))
                                     .font(k.ty.text_small)
-                                    .color(if active {
-                                        k.c.text_accent
-                                    } else {
-                                        k.c.text_base
-                                    })
+                                    .color(k.c.text_base)
                                     .grow(1.0)
                                     .truncate(),
                             )
-                            .child(text(&prov.label).font(k.ty.small).color(k.c.text_faint));
+                            .child(text(&prov.label).font(k.ty.small).color(k.c.text_faint))
+                            .children(active.then(|| icon(&icons::CHECK, 13.0).color(k.c.icon_base)));
                         model_list = model_list.child(r);
                     }
                 }

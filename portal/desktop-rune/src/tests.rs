@@ -2528,3 +2528,82 @@ fn backend_bridge_server_release_check_update_and_restart_recovery() {
 
     server_handle.abort();
 }
+
+#[test]
+fn preset_picker_filters_picks_resets_and_opens_settings() {
+    let mut s = test_state();
+    s.load_demo_chat(false, false);
+    s.route = ActiveRoute::NewChat;
+    let mut rt = new_runtime(s);
+
+    // Open composer preset picker and verify filtering matches compact model details.
+    rt.click("model-picker-trigger");
+    assert_eq!(rt.state.popover, ActivePopover::ModelPicker);
+    assert!(rt.find("mp-preset-preset-coding").is_some());
+    assert!(rt.find("mp-preset-preset-quick").is_some());
+    assert!(rt.find("model-picker-reset").is_none());
+
+    rt.update(|s, _| s.model_filter = TextEdit::new("gemini-4"));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("mp-preset-preset-coding").is_none());
+    assert!(rt.find("mp-preset-preset-quick").is_some());
+
+    // Picking a different preset overrides the chat model and closes the popover.
+    rt.click("mp-preset-preset-quick");
+    assert_eq!(rt.state.popover, ActivePopover::None);
+    assert_eq!(
+        rt.state
+            .active_preset()
+            .map(|p| p.id.as_str()),
+        Some("preset-quick")
+    );
+
+    // Reopening shows the inline "use default" reset action; clicking it restores the default.
+    rt.click("model-picker-trigger");
+    assert!(rt.find("model-picker-reset").is_some());
+    rt.click("model-picker-reset");
+    assert_eq!(rt.state.popover, ActivePopover::None);
+    assert_eq!(
+        rt.state
+            .active_preset()
+            .map(|p| p.id.as_str()),
+        Some("preset-coding")
+    );
+
+    // Clicking "Manage presets" navigates to Settings -> Models.
+    rt.click("model-picker-trigger");
+    assert!(rt.find("mp-manage-presets").is_some());
+    rt.click("mp-manage-presets");
+    assert_eq!(rt.state.route, ActiveRoute::Settings(SettingsPage::Models));
+
+    // Settings Default model and Slack judge pickers share the preset picker and support reset.
+    rt.click("default-model-trigger");
+    assert_eq!(rt.state.popover, ActivePopover::DefaultModelPicker);
+    assert!(rt.find("dm-preset-preset-quick").is_some());
+    rt.click("dm-preset-preset-quick");
+    assert_eq!(
+        rt.state
+            .default_model
+            .as_ref()
+            .and_then(|m| m.preset_id.as_deref()),
+        Some("preset-quick")
+    );
+
+    rt.click("slack-judge-trigger");
+    assert_eq!(rt.state.popover, ActivePopover::SlackJudgePicker);
+    assert!(rt.find("slack-judge-reset").is_none());
+    rt.click("sj-preset-preset-coding");
+    assert_eq!(
+        rt.state
+            .settings
+            .slack_judge
+            .as_ref()
+            .and_then(|m| m.preset_id.as_deref()),
+        Some("preset-coding")
+    );
+
+    rt.click("slack-judge-trigger");
+    assert!(rt.find("slack-judge-reset").is_some());
+    rt.click("slack-judge-reset");
+    assert!(rt.state.settings.slack_judge.is_none());
+}

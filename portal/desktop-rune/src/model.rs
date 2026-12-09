@@ -825,36 +825,28 @@ impl ModelPreset {
         }
         parts.join(" · ")
     }
-}
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ModelFavorite {
-    pub provider: String,
-    pub model: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub speed: Option<String>,
-}
-
-impl ModelFavorite {
-    pub fn key(&self) -> String {
-        format!(
-            "{}:{}:{}:{}",
-            model_provider_key(&self.provider),
-            self.model,
-            self.effort.as_deref().unwrap_or(""),
-            self.speed.as_deref().unwrap_or("")
-        )
+    pub fn compact_details(&self) -> String {
+        let mut parts = vec![compact_model_name(&self.pick.model)];
+        if !self.pick.effort.is_empty() {
+            parts.push(self.pick.effort.clone());
+        }
+        if !self.pick.speed.is_empty() {
+            parts.push(self.pick.speed.clone());
+        }
+        parts.join(" · ")
     }
+}
+
+pub fn compact_model_name(raw: &str) -> String {
+    let base = raw.rsplit('/').next().unwrap_or(raw);
+    base.strip_prefix("claude-").unwrap_or(base).to_owned()
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct ModelPicks {
     pub presets: Vec<ModelPreset>,
-    pub favorites: Vec<ModelFavorite>,
 }
 
 pub fn model_provider_key(provider: &str) -> &str {

@@ -3804,15 +3804,15 @@ impl AppState {
                 },
                 HistoryMessage::Tool {
                     name: "run_command".into(),
-                    context: Some("cargo check --manifest-path portal/desktop-rune/Cargo.toml".into()),
+                    context: Some("cargo check --manifest-path portal/desktop/Cargo.toml".into()),
                     tool_call_id: Some("tc-2".into()),
                     row_id: Some(Value::from(3)),
                 },
                 HistoryMessage::Assistant {
                     text: if streaming {
-                        "built the native rust client in `portal/desktop-rune` against the existing portal apis and websocket stream.".into()
+                        "built the native rust client in `portal/desktop` against the existing portal apis and websocket stream.".into()
                     } else {
-                        "built the native rust client in `portal/desktop-rune` against the existing portal apis and websocket stream.\n\n| layer | electron shell | rune canary |\n| --- | --- | --- |\n| renderer | chromium + react | native gpu (wgpu / metal / d3d12) |\n| markdown | streamdown | rune-kit streaming markdown |\n| auth | loopback pkce | same loopback pkce |\n\n```rust\nlet kit = theme::nako_kit(dark);\nMarkdown::new(&msg.text).selectable(true).build(&kit)\n```".into()
+                        "built the native rust client in `portal/desktop` against the existing portal apis and websocket stream.\n\n| layer | web portal | rune client |\n| --- | --- | --- |\n| renderer | browser + react | native gpu (wgpu / metal / d3d12) |\n| markdown | streamdown | rune-kit streaming markdown |\n| auth | passkeys | loopback pkce |\n\n```rust\nlet kit = theme::nako_kit(dark);\nMarkdown::new(&msg.text).selectable(true).build(&kit)\n```".into()
                     },
                     timestamp: Some(now - 60.0),
                     reasoning: Some("checked portal api routes, csrf origin rules, and rune-kit streaming markdown.".into()),
@@ -3843,7 +3843,7 @@ impl AppState {
                     LiveTool {
                         id: "lt-1".into(),
                         name: "cargo_test".into(),
-                        context: "portal/desktop-rune".into(),
+                        context: "portal/desktop".into(),
                         state: "done".into(),
                     },
                     LiveTool {

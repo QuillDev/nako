@@ -6,7 +6,6 @@ import { Skullet } from "@/components/ui/skeleton"
 import type { Portal } from "@/hooks/use-portal"
 import { retryMarkdown, useMarkdown, useMarkdownError } from "@/lib/markdown"
 import { sourceName } from "@/lib/outside"
-import { inBubble } from "@/lib/bubble"
 import { useGroupOverview } from "@/lib/group-overview"
 import { mergeHistoryWithSent, pendingMessages } from "@/lib/portal-state"
 import type { ChatGroup } from "@/lib/types"
@@ -41,16 +40,11 @@ const ChatHeader = memo(function ChatHeader({
 }) {
   return (
     <PageHeader title={title}>
-      {/* The floating panel keeps to the chat itself; its full controls are one tap away in the app. */}
-      {!inBubble && (
-        <>
-          {group && leadSession && leadSession !== session && prefetch && (
-            <GroupBackChip group={group} leadSession={leadSession} prefetch={prefetch} />
-          )}
-          {environments && <ChatEnvironments session={session} />}
-          <Processes key={session} running={running} session={session} />
-        </>
+      {group && leadSession && leadSession !== session && prefetch && (
+        <GroupBackChip group={group} leadSession={leadSession} prefetch={prefetch} />
       )}
+      {environments && <ChatEnvironments session={session} />}
+      <Processes key={session} running={running} session={session} />
     </PageHeader>
   )
 })
@@ -355,7 +349,7 @@ function PortalChat({ portal, find }: { portal: Portal; find?: ReactNode }) {
       </Conversation>
       {c.loading && !row ? (
         <ComposerPlaceholder />
-      ) : !inBubble && group && !c.loading && !secret ? (
+      ) : group && !c.loading && !secret ? (
         <GroupComposerDock
           composer={composerControls}
           data={groupOverview.data}

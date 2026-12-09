@@ -11,8 +11,6 @@ if (!configPath || !portArg) throw new Error("Usage: bun portal/server/front-mai
 const config = z.object({
   data: z.string(),
   origin: z.url(),
-  android_cert_sha256: z.string().nullish(),
-  android_release_dir: z.string().nullish(),
   home: z.string().nullish(),
   environments_command: z.string().nullish(),
   environments_stop_command: z.string().nullish(),
@@ -33,8 +31,6 @@ const app = createPortal({
   contact: config.contact ?? "",
   home: config.home,
   webRoot: config.web_root,
-  androidCert: config.android_cert_sha256,
-  androidReleaseDir: config.android_release_dir,
   environmentsCommand: config.environments_command,
   environmentsStopCommand: config.environments_stop_command,
   hexCommand: config.hex_command,

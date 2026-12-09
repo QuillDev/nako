@@ -1,6 +1,6 @@
 # Nako
 
-One repository, two independent services. `agent/` is the Bun runtime; `portal/` contains the Bun portal server, the web app, the Rune desktop client, and the Android shell. Nothing in either service needs Python. The two services communicate over the existing authenticated loopback gateway link.
+One repository, two independent services. `agent/` is the Bun runtime; `portal/` contains the Bun portal server, the web app, and the Rune native client (desktop, web, and Android). Nothing in either service needs Python. The two services communicate over the existing authenticated loopback gateway link.
 
 Generated from [nakokit](https://github.com/QuillDev/nakokit/tree/06a3417) with SQLite. Its example UI and API are replaced by the existing apps, not shipped as a second portal. The agent already uses Elysia, Eden, Zod and Kysely; the web client uses React 19, Vite 8, Tailwind 4 and nakomponents.
 

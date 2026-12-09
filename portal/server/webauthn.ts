@@ -13,13 +13,6 @@ const fail = (message: string): never => {
   throw new BadRequestError(message);
 };
 
-/** The origin Android's Credential Manager signs for an app, from its signing cert's SHA-256 (AA:BB:...). */
-export function androidOrigin(cert: string) {
-  const hex = cert.replaceAll(":", "").replace(/\s+/g, "");
-  if (!/^(?:[0-9a-fA-F]{2})*$/.test(hex)) throw new Error("Invalid Android signing certificate fingerprint");
-  return `android:apk-key-hash:${b64url(Buffer.from(hex, "hex"))}`;
-}
-
 export const b64url = (data: Uint8Array) => Buffer.from(data).toString("base64url");
 
 export function unb64url(text: unknown): Uint8Array {

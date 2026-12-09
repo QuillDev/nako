@@ -52,8 +52,6 @@ export type PortalConfig = {
   contact?: string;
   home?: string | null;
   webRoot?: string | null;
-  androidCert?: string | null;
-  androidReleaseDir?: string | null;
   environmentsCommand?: string | null;
   environmentsStopCommand?: string | null;
   hexCommand?: string | string[] | null;
@@ -123,7 +121,6 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
   const home = config.home || dirname(config.data);
   const clock = options.clock ?? (() => Date.now() / 1000);
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
-  const cert = config.androidCert ?? undefined;
 
   const pusher = new Pusher(undefined, store, new Vapid(join(config.data, "vapid.pem"), config.contact ?? ""));
   const hub = new Hub(async () => null, {
@@ -200,13 +197,11 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
   const dictation = new Dictation(store, { command: config.hexCommand });
 
   const routes: Record<string, Handler> = {
-    ...authLoginRoutes(store.db, config.origin, cert, clock, ceremonies),
-    ...signupRoutes(store, origin, ceremonies, cert),
+    ...authLoginRoutes(store.db, config.origin, clock, ceremonies),
+    ...signupRoutes(store, origin, ceremonies),
     ...accountRoutes(store, origin, {
       data: config.data,
       stateDb,
-      androidCert: cert,
-      androidReleaseDir: config.androidReleaseDir || undefined,
     }),
     ...secretsRoutes(store, origin, api),
     ...voiceRoutes(store, origin, config.data, agent, dictation),
@@ -241,9 +236,8 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
       setThreadMeta: groups.setThreadMeta,
     }),
     ...groupRoutes(groups, (request) => requireLogin(store, request, cookie)),
-    ...staticRoutes(store, origin, {
+    ...staticRoutes({
       webRoot: config.webRoot ?? fileURLToPath(new URL("../web-dist", import.meta.url)),
-      androidReleaseDir: config.androidReleaseDir || undefined,
     }),
   };
 

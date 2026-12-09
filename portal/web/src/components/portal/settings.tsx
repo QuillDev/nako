@@ -5,7 +5,7 @@ import { Skullet } from "@/components/ui/skeleton"
 import { type Portal } from "@/hooks/use-portal"
 import { api, ApiError } from "@/lib/api"
 import { cancelled, register } from "@/lib/passkeys"
-import { appAlerts, appBubble, appLocation, enablePush, openAppNotificationSettings, pushState, setAppBubble, setAppLocation } from "@/lib/push"
+import { enablePush, pushState } from "@/lib/push"
 import { setTheme, type Theme, useTheme } from "@/lib/theme"
 import { useEnvironments } from "@/lib/environments"
 import { useMcp } from "@/lib/mcp"
@@ -135,25 +135,6 @@ function ProfileRow({ state, onPick: pick }: { state: Profiles; onPick: (profile
 export function Settings({ portal, page }: { portal: Portal; page: string | null }) {
   const [passkeys, setPasskeys] = useState<Passkey[] | null>(null)
   const [push, setPush] = useState(pushState())
-  const [app, setApp] = useState(appAlerts())
-  const [bubble, setBubble] = useState(appBubble())
-  const [locationSharing, setLocationSharing] = useState(appLocation())
-  // Coming back from the phone's notification, overlay, or location settings shows what was picked there.
-  useEffect(() => {
-    const reread = () => {
-      if (document.visibilityState !== "visible") return
-      setApp(appAlerts())
-      setBubble(appBubble())
-      setLocationSharing(appLocation())
-    }
-    const syncLocation = () => setLocationSharing(appLocation())
-    document.addEventListener("visibilitychange", reread)
-    window.addEventListener("nako-location", syncLocation)
-    return () => {
-      document.removeEventListener("visibilitychange", reread)
-      window.removeEventListener("nako-location", syncLocation)
-    }
-  }, [])
   const [error, setError] = useState("")
   const theme = useTheme()
   const load = useCallback(() => api<Passkey[]>("/api/passkeys").then(setPasskeys, e => { setPasskeys(previous => previous ?? []); setError(e instanceof Error ? e.message : String(e)) }), [])
@@ -194,60 +175,24 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
       </>
     ),
     notifications: (
-      <>
-        {app ? (
-          <Row label="Alerts">
-            {app === "app" ? (
-              <span className="text-muted-foreground text-xs">handled by the app</span>
-            ) : (
-              <Switch checked={app === "on"} label="Alerts" onCheckedChange={openAppNotificationSettings} />
-            )}
-          </Row>
+      <Row label="Push alerts">
+        {push === "unsupported" || push === "blocked" ? (
+          <span className="text-muted-foreground text-xs">{PUSH_NOTE[push]}</span>
         ) : (
-          <Row label="Push alerts">
-            {push === "unsupported" || push === "blocked" ? (
-              <span className="text-muted-foreground text-xs">{PUSH_NOTE[push]}</span>
-            ) : (
-              <Switch
-                checked={push === "on"}
-                disabled={push === "on"}
-                label="Push alerts"
-                onCheckedChange={attempt(async () => {
-                  try {
-                    await enablePush()
-                  } finally {
-                    setPush(pushState())
-                  }
-                })}
-              />
-            )}
-          </Row>
+          <Switch
+            checked={push === "on"}
+            disabled={push === "on"}
+            label="Push alerts"
+            onCheckedChange={attempt(async () => {
+              try {
+                await enablePush()
+              } finally {
+                setPush(pushState())
+              }
+            })}
+          />
         )}
-        {bubble && (
-          <Row label="Floating Nako">
-            <Switch
-              checked={bubble === "on"}
-              label="Floating Nako"
-              onCheckedChange={on => {
-                setAppBubble(on)
-                setBubble(appBubble())
-              }}
-            />
-          </Row>
-        )}
-        {locationSharing && (
-          <Row label="Share location">
-            <Switch
-              checked={locationSharing === "on"}
-              label="Share location"
-              onCheckedChange={on => {
-                setAppLocation(on)
-                setLocationSharing(appLocation())
-              }}
-            />
-          </Row>
-        )}
-      </>
+      </Row>
     ),
     nako: (
       <>

@@ -33,6 +33,8 @@ export const SessionRowSchema = z.object({
   auto_archived: z.coerce.number().default(0),
   pinned: z.coerce.number(),
   hidden: z.coerce.number(),
+  snoozed_until: z.coerce.number().nullable().default(null),
+  woke_at: z.coerce.number().nullable().default(null),
 });
 
 export type SessionRow = z.infer<typeof SessionRowSchema>;

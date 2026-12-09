@@ -1,8 +1,8 @@
 use crate::backend::BackendCmd;
 use crate::icons;
 use crate::model::{
-    AppUpdateState, ProviderInfo, SecretInfo, format_datetime, format_short_age, note_title,
-    update_label,
+    AppUpdateState, ProviderInfo, SecretInfo, SnoozePresetKind, format_datetime, format_short_age,
+    format_snooze_time, note_title, snooze_presets, update_label,
 };
 use crate::state::{
     ActiveModal, AppState, ModelConfirmState, SearchRow, SearchSection, short_model_name,
@@ -58,6 +58,101 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .width(380.0)
                 .child(body)
                 .footer(footer)
+                .build(k, cx, layer);
+        }
+
+        // 2b. Snooze chat dialog
+        ActiveModal::SnoozeChat { session_id } => {
+            let sid = session_id.clone();
+            let mut presets_col = col().w_full().gap(2.0);
+            for preset in snooze_presets() {
+                let glyph = match preset.kind {
+                    SnoozePresetKind::OneHour => &icons::CLOCK,
+                    SnoozePresetKind::LaterToday => &icons::SUN,
+                    SnoozePresetKind::TomorrowMorning => &icons::SUNRISE,
+                    SnoozePresetKind::NextWeek => &icons::CALENDAR_DAYS,
+                };
+                let sid_pick = sid.clone();
+                let until = preset.until;
+                let when = format_snooze_time(until);
+                presets_col = presets_col.child(
+                    row()
+                        .key(format!("snz-preset-{}", preset.label))
+                        .role("button")
+                        .label(preset.label)
+                        .focusable(true)
+                        .w_full()
+                        .center_y()
+                        .gap(10.0)
+                        .px(10.0)
+                        .py(9.0)
+                        .radius(10.0)
+                        .hover_fill(k.c.hover)
+                        .on_press(move |s: &mut AppState| s.snooze_session(sid_pick.clone(), until))
+                        .child(icon(glyph, 15.0).color(k.c.icon_muted))
+                        .child(
+                            text(preset.label)
+                                .font(k.ty.ui)
+                                .color(k.c.text_base)
+                                .grow(1.0),
+                        )
+                        .child(text(when).font(k.ty.small).color(k.c.text_muted)),
+                );
+            }
+
+            let custom_row = row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    el().grow(1.0).min_w(0.0).child(
+                        TextInput::new(&s.snooze_date_input)
+                            .width(None)
+                            .placeholder("YYYY-MM-DD")
+                            .label("Wake date")
+                            .on_edit(|s: &mut AppState| &mut s.snooze_date_input)
+                            .on_change(|s: &mut AppState, _| s.snooze_error = None)
+                            .on_submit(|s: &mut AppState, _| s.commit_custom_snooze())
+                            .build(k)
+                            .key("snooze-date-input"),
+                    ),
+                )
+                .child(
+                    el().w(96.0).child(
+                        TextInput::new(&s.snooze_time_input)
+                            .width(None)
+                            .placeholder("09:00")
+                            .label("Wake time")
+                            .on_edit(|s: &mut AppState| &mut s.snooze_time_input)
+                            .on_change(|s: &mut AppState, _| s.snooze_error = None)
+                            .on_submit(|s: &mut AppState, _| s.commit_custom_snooze())
+                            .build(k)
+                            .key("snooze-time-input"),
+                    ),
+                )
+                .child(
+                    Button::new("Snooze")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Large)
+                        .on_press(|s: &mut AppState| s.commit_custom_snooze())
+                        .build(k),
+                );
+
+            let mut custom = col()
+                .w_full()
+                .gap(8.0)
+                .pt(10.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
+                .child(text("Pick a time").font(k.ty.small).color(k.c.text_muted))
+                .child(custom_row);
+            if let Some(ref err) = s.snooze_error {
+                custom = custom.child(text(err).font(k.ty.small).color(k.c.danger.fg));
+            }
+
+            let body = col().w_full().gap(10.0).child(presets_col).child(custom);
+            Modal::new("snooze-dialog", "Snooze chat")
+                .width(392.0)
+                .child(body)
                 .build(k, cx, layer);
         }
 
@@ -1416,6 +1511,8 @@ fn match_spans(snippet: &str, query: &str, k: &Kit) -> Vec<Span> {
 fn search_row(row: &SearchRow, selected: bool, query: &str, k: &Kit) -> El {
     let glyph = if row.archived {
         &icons::ARCHIVE
+    } else if row.snoozed_until.is_some() {
+        &icons::CLOCK
     } else if row.notifications {
         &icons::BELL
     } else {
@@ -1474,10 +1571,14 @@ fn search_row(row: &SearchRow, selected: bool, query: &str, k: &Kit) -> El {
         )
         .child(body)
         .child(
-            text(format_short_age(row.at))
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .mt(2.0),
+            text(
+                row.snoozed_until
+                    .map(format_snooze_time)
+                    .unwrap_or_else(|| format_short_age(row.at)),
+            )
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .mt(2.0),
         )
 }
 
@@ -1518,6 +1619,7 @@ fn search_dialog(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) 
             results = results.child(
                 text(match row.section {
                     SearchSection::Chats => "chats",
+                    SearchSection::Snoozed => "snoozed",
                     SearchSection::Archived => "archived",
                     SearchSection::Messages => "messages",
                 })

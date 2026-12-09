@@ -13,9 +13,10 @@ use crate::model::{
     ModelPreset, ModelPresetPick, ModelProvider, ModelSelection, OpenSession, OutboxDelivery,
     OutboxItem, Passkey, PortalRequest, ProfilesState, ProviderAccount, ProviderInfo,
     QueuedMessage, ReleaseCheckStatus, RunningServerUpdate, SearchHit, SecretInfo,
-    ServerReleaseState, SessionRow, TurnStep, TurnTimeline, TurnTimingRow, UsageAccount, UsageData,
-    UsageProvider, UsageResetOption, UsageResets, UsageWindow, VoiceProviderInfo, VoiceSettings, is_image_path,
-    latest_mini_messages, promote_steered_message, prune_outbox, upsert_queued,
+    ServerReleaseState, SessionRow, SnoozedSession, TurnStep, TurnTimeline, TurnTimingRow,
+    UsageAccount, UsageData, UsageProvider, UsageResetOption, UsageResets, UsageWindow,
+    VoiceProviderInfo, VoiceSettings, default_snooze_inputs, is_image_path, latest_mini_messages,
+    parse_custom_snooze, promote_steered_message, prune_outbox, upsert_queued,
 };
 use rune::{ClipboardContent, FileHandle, Image, ImageCache, PointerPress, TextEdit, Tx};
 use rune_kit::{ImageZoom, KitTheme};
@@ -100,6 +101,7 @@ pub struct ModelConfirmState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchSection {
     Chats,
+    Snoozed,
     Archived,
     Messages,
 }
@@ -112,6 +114,7 @@ pub struct SearchRow {
     pub title: String,
     pub snippet: Option<String>,
     pub archived: bool,
+    pub snoozed_until: Option<f64>,
     pub notifications: bool,
     pub at: f64,
 }
@@ -125,6 +128,9 @@ pub enum ActiveModal {
     None,
     Search,
     RenameChat {
+        session_id: String,
+    },
+    SnoozeChat {
         session_id: String,
     },
     GroupPicker {
@@ -165,6 +171,10 @@ pub enum ActivePopover {
     #[default]
     None,
     ChatContext {
+        session_id: String,
+        point: PointerPress,
+    },
+    SnoozedChatContext {
         session_id: String,
         point: PointerPress,
     },
@@ -369,6 +379,8 @@ pub struct AppState {
     pub mobile_drawer_open: bool,
     pub settings_mobile_detail: bool,
     pub sessions: Vec<SessionRow>,
+    pub snoozed_sessions: Vec<SnoozedSession>,
+    pub snoozed_expanded: bool,
     pub archived_sessions: Vec<ArchivedSession>,
     pub sessions_loaded: bool,
     pub groups: Vec<ChatGroup>,
@@ -434,6 +446,9 @@ pub struct AppState {
     pub search_loading: bool,
     pub search_sel: usize,
     pub rename_input: TextEdit,
+    pub snooze_date_input: TextEdit,
+    pub snooze_time_input: TextEdit,
+    pub snooze_error: Option<String>,
     pub group_picker_input: TextEdit,
     pub group_rename_input: TextEdit,
     pub image_zoom: ImageZoom,
@@ -496,6 +511,8 @@ impl AppState {
             auth_error: None,
             banner_error: None,
             sessions: Vec::new(),
+            snoozed_sessions: Vec::new(),
+            snoozed_expanded: false,
             archived_sessions: Vec::new(),
             sessions_loaded: false,
             groups: Vec::new(),
@@ -551,6 +568,9 @@ impl AppState {
             search_loading: false,
             search_sel: 0,
             rename_input: TextEdit::default(),
+            snooze_date_input: TextEdit::default(),
+            snooze_time_input: TextEdit::default(),
+            snooze_error: None,
             group_picker_input: TextEdit::default(),
             group_rename_input: TextEdit::default(),
             image_zoom: ImageZoom::new(),
@@ -2029,13 +2049,31 @@ impl AppState {
                 title: r.title.clone(),
                 snippet: None,
                 archived: false,
+                snoozed_until: None,
                 notifications: r.is_notifications(),
                 at: r.started_at,
             })
             .collect();
         let mut seen: HashSet<&str> = self.sessions.iter().map(|r| r.id.as_str()).collect();
-        for arc in &self.archived_sessions {
+        for sn in &self.snoozed_sessions {
             if rows.len() >= 2 * SEARCH_SECTION_ROWS {
+                break;
+            }
+            if fold.contains(&sn.title, q) && seen.insert(&sn.id) {
+                rows.push(SearchRow {
+                    section: SearchSection::Snoozed,
+                    id: sn.id.clone(),
+                    title: sn.title.clone(),
+                    snippet: None,
+                    archived: false,
+                    snoozed_until: Some(sn.snoozed_until),
+                    notifications: false,
+                    at: sn.started_at,
+                });
+            }
+        }
+        for arc in &self.archived_sessions {
+            if rows.len() >= 3 * SEARCH_SECTION_ROWS {
                 break;
             }
             if fold.contains(&arc.title, q) && seen.insert(&arc.id) {
@@ -2045,6 +2083,7 @@ impl AppState {
                     title: arc.title.clone(),
                     snippet: None,
                     archived: true,
+                    snoozed_until: None,
                     notifications: false,
                     at: arc.started_at,
                 });
@@ -2060,6 +2099,7 @@ impl AppState {
                     title: hit.title.clone(),
                     snippet: Some(hit.snippet.clone()),
                     archived: hit.archived,
+                    snoozed_until: None,
                     notifications: false,
                     at: hit.at,
                 });
@@ -2100,10 +2140,86 @@ impl AppState {
             .iter()
             .find(|s| s.id == session_id)
             .map(|s| s.title.clone())
+            .or_else(|| {
+                self.snoozed_sessions
+                    .iter()
+                    .find(|s| s.id == session_id)
+                    .map(|s| s.title.clone())
+            })
             .unwrap_or_default();
         self.rename_input = TextEdit::new(title);
         self.close_popovers();
         self.modal = ActiveModal::RenameChat { session_id };
+    }
+
+    pub fn start_snooze(&mut self, session_id: String) {
+        let (date, time) = default_snooze_inputs();
+        self.snooze_date_input = TextEdit::new(date);
+        self.snooze_time_input = TextEdit::new(time);
+        self.snooze_error = None;
+        self.close_popovers();
+        self.modal = ActiveModal::SnoozeChat { session_id };
+    }
+
+    pub fn snooze_session(&mut self, session_id: String, until: f64) {
+        let title = self
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .map(|s| s.title.clone())
+            .or_else(|| {
+                self.snoozed_sessions
+                    .iter()
+                    .find(|s| s.id == session_id)
+                    .map(|s| s.title.clone())
+            })
+            .unwrap_or_default();
+        let started_at = self
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .map(|s| s.started_at)
+            .unwrap_or_else(|| chrono::Utc::now().timestamp() as f64);
+        self.sessions.retain(|x| x.id != session_id);
+        self.snoozed_sessions.retain(|x| x.id != session_id);
+        self.snoozed_sessions.push(SnoozedSession {
+            id: session_id.clone(),
+            title,
+            started_at,
+            snoozed_until: until,
+        });
+        self.snoozed_sessions
+            .sort_by(|a, b| a.snoozed_until.total_cmp(&b.snoozed_until));
+        if matches!(&self.route, ActiveRoute::Chat(id) if id == &session_id) {
+            self.route = ActiveRoute::NewChat;
+            self.current = None;
+        }
+        self.close_modal();
+        self.close_popovers();
+        self.send_cmd(BackendCmd::SnoozeSession {
+            session: session_id,
+            until: Some(until),
+        });
+    }
+
+    pub fn commit_custom_snooze(&mut self) {
+        let ActiveModal::SnoozeChat { ref session_id } = self.modal else {
+            return;
+        };
+        let sid = session_id.clone();
+        match parse_custom_snooze(&self.snooze_date_input.text, &self.snooze_time_input.text) {
+            Ok(until) => self.snooze_session(sid, until),
+            Err(msg) => self.snooze_error = Some(msg.to_owned()),
+        }
+    }
+
+    pub fn unsnooze_session(&mut self, session_id: String) {
+        self.close_popovers();
+        self.snoozed_sessions.retain(|x| x.id != session_id);
+        self.send_cmd(BackendCmd::SnoozeSession {
+            session: session_id,
+            until: None,
+        });
     }
 
     pub fn commit_rename(&mut self) {
@@ -2115,6 +2231,9 @@ impl AppState {
             return;
         }
         if let Some(row) = self.sessions.iter_mut().find(|r| r.id == session_id) {
+            row.title = title.clone();
+        }
+        if let Some(row) = self.snoozed_sessions.iter_mut().find(|r| r.id == session_id) {
             row.title = title.clone();
         }
         if let Some(ref mut cur) = self.current
@@ -2367,6 +2486,9 @@ impl AppState {
                 self.sessions_loaded = true;
                 self.connection_settled = true;
                 self.ensure_group_overview(false);
+            }
+            BackendEvent::SnoozedSessionsLoaded(rows) => {
+                self.snoozed_sessions = rows;
             }
             BackendEvent::ArchivedSessionsLoaded(rows) => {
                 self.archived_sessions = rows;

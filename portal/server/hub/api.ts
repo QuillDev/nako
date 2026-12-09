@@ -134,6 +134,7 @@ export interface Hub {
   searchSessions(query: string): Promise<unknown>;
   sessions(): Promise<SessionRow[]>;
   archived(): Promise<{ id: string; title: Json; started_at: Json }[]>;
+  snoozed(): Promise<{ id: string; title: Json; started_at: Json; snoozed_until: number }[]>;
   threadStatus(session: string, last: number, tools: number): Promise<Opened>;
   openPage(session: string, before: number | null, since: number | null): Promise<Opened & { start: number; cursor: number; next?: number }>;
   create(text: unknown, files?: Upload[], title?: string | null, cwd?: string | null, yolo?: boolean, archived?: boolean, sender?: unknown, model?: unknown, profile?: string | null): Promise<{ session: string } & JsonObject>;
@@ -142,6 +143,8 @@ export interface Hub {
   interrupt(session: string): Promise<{ ok: true }>;
   answer(requestId: unknown, result: JsonObject): Promise<{ ok: true }>;
   archive(session: string, archived?: boolean): Promise<{ ok: true }>;
+  snooze(session: string, until: number | null): Promise<{ ok: true }>;
+  snoozeWoke(session: string, title: unknown): Promise<void>;
   rename(session: string, title: unknown): Promise<{ ok: true }>;
   pin(session: string, pinned: unknown): Promise<void>;
   commands(): Promise<unknown>;

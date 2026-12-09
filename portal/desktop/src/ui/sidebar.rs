@@ -2,8 +2,8 @@ use crate::backend::BackendCmd;
 use crate::icons;
 use crate::model::{
     AgentBuild, AppUpdateState, ChatGroup, GROUP_COLORS, ReleaseCheckStatus, SessionRow,
-    SidebarEntry, app_version, build_kind, group_target_and_child_count, partition_sidebar_buckets,
-    version_label,
+    SidebarEntry, SnoozedSession, app_version, build_kind, format_snooze_time,
+    group_target_and_child_count, partition_sidebar_buckets, version_label,
 };
 use crate::state::{ActiveModal, ActivePopover, ActiveRoute, AppState, SettingsPage};
 use crate::theme::group_color;
@@ -130,6 +130,30 @@ pub fn view(
             .build(k)
             .key("sb-docs"),
     );
+
+    if !s.snoozed_sessions.is_empty() {
+        let chev = if s.snoozed_expanded {
+            &icons::CHEVRON_DOWN
+        } else {
+            &icons::CHEVRON_RIGHT
+        };
+        sb = sb.child(
+            SidebarRow::new("Snoozed")
+                .icon(&icons::CLOCK)
+                .trailing(icon(chev, 13.0).color(k.c.icon_muted))
+                .height(32.0)
+                .on_select(|s: &mut AppState, _| {
+                    s.snoozed_expanded = !s.snoozed_expanded;
+                })
+                .build(k)
+                .key("sb-snoozed-toggle"),
+        );
+        if s.snoozed_expanded {
+            for sn in &s.snoozed_sessions {
+                sb = sb.child(snoozed_row(s, sn, open_id == Some(sn.id.as_str()), k, layer));
+            }
+        }
+    }
 
     if !s.sessions_loaded && !s.demo_mode {
         sb = sb.child(skeleton::sidebar_rows(6, k));
@@ -429,6 +453,7 @@ fn chat_row(
     let pinned = r.is_pinned();
     let id_ren = r.id.clone();
     let id_grp = r.id.clone();
+    let id_snz = r.id.clone();
     let id_arc = r.id.clone();
 
     let mut menu = context_menu(format!("sb-ctx-{}", r.id), built, ctx_point)
@@ -476,11 +501,112 @@ fn chat_row(
     }
     menu.separator()
         .item(
+            MenuItem::new("Snooze…")
+                .icon(&icons::CLOCK)
+                .on_select(move |s: &mut AppState| s.start_snooze(id_snz.clone())),
+        )
+        .item(
             MenuItem::new("Archive")
                 .icon(&icons::ARCHIVE)
                 .on_select(move |s: &mut AppState| {
                     s.close_popovers();
                     s.sessions.retain(|x| x.id != id_arc);
+                    s.invalidate_cached_session(&id_arc);
+                    s.send_cmd(BackendCmd::ArchiveSession {
+                        session: id_arc.clone(),
+                        archived: true,
+                    });
+                }),
+        )
+        .on_close(|s: &mut AppState| s.close_popovers())
+        .build(k, layer)
+}
+
+fn snoozed_row(
+    s: &AppState,
+    r: &SnoozedSession,
+    selected: bool,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let id = r.id.clone();
+    let id_ctx = r.id.clone();
+    let title = if r.title.trim().is_empty() {
+        "New chat"
+    } else {
+        r.title.as_str()
+    };
+    let ctx_point = match &s.popover {
+        ActivePopover::SnoozedChatContext { session_id, point } if session_id == &r.id => {
+            Some(*point)
+        }
+        _ => None,
+    };
+
+    let wake = format_snooze_time(r.snoozed_until);
+    let inner = row()
+        .key(format!("sb-snz-row-{}", r.id))
+        .role("button")
+        .label(title)
+        .focusable(true)
+        .w_full()
+        .h(30.0)
+        .center_y()
+        .gap(8.0)
+        .pl(22.0)
+        .pr(8.0)
+        .radius(6.0)
+        .fill(if selected || ctx_point.is_some() {
+            k.c.hover
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(k.c.hover)
+        .on_press_tx(move |s: &mut AppState, tx| s.open_session(id.clone(), tx))
+        .on_secondary_press(move |s: &mut AppState, press, _| {
+            s.popover = ActivePopover::SnoozedChatContext {
+                session_id: id_ctx.clone(),
+                point: press,
+            };
+        })
+        .child(
+            text(title)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(text(wake).font(k.ty.small).color(k.c.text_faint));
+
+    let id_un = r.id.clone();
+    let id_res = r.id.clone();
+    let id_ren = r.id.clone();
+    let id_arc = r.id.clone();
+
+    context_menu(format!("sb-snz-ctx-{}", r.id), inner, ctx_point)
+        .item(
+            MenuItem::new("Unsnooze")
+                .icon(&icons::BELL)
+                .on_select(move |s: &mut AppState| s.unsnooze_session(id_un.clone())),
+        )
+        .item(
+            MenuItem::new("Snooze…")
+                .icon(&icons::CLOCK)
+                .on_select(move |s: &mut AppState| s.start_snooze(id_res.clone())),
+        )
+        .item(
+            MenuItem::new("Rename")
+                .icon(&icons::PENCIL)
+                .on_select(move |s: &mut AppState| s.start_rename(id_ren.clone())),
+        )
+        .separator()
+        .item(
+            MenuItem::new("Archive")
+                .icon(&icons::ARCHIVE)
+                .on_select(move |s: &mut AppState| {
+                    s.close_popovers();
+                    s.snoozed_sessions.retain(|x| x.id != id_arc);
                     s.invalidate_cached_session(&id_arc);
                     s.send_cmd(BackendCmd::ArchiveSession {
                         session: id_arc.clone(),

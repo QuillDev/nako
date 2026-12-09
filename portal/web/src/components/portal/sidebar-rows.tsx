@@ -1,7 +1,8 @@
-import { memo, useEffect, useRef } from "react";
-import { ArchiveIcon, ArrowUpIcon, FolderMinusIcon, MessageSquareIcon, PencilIcon, type LucideIcon } from "lucide-react";
+import { memo, useEffect, useRef, useState } from "react";
+import { ArchiveIcon, ArrowUpIcon, BellIcon, ChevronDownIcon, ChevronRightIcon, ClockIcon, FolderMinusIcon, MessageSquareIcon, PencilIcon, type LucideIcon } from "lucide-react";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "nakomponents";
-import { type ChatGroup, GROUP_COLORS, type GroupColor, type SessionRow, type Status } from "@/lib/types";
+import { formatSnoozeTime } from "@/lib/times";
+import { type ChatGroup, GROUP_COLORS, type GroupColor, type SessionRow, type SnoozedSession, type Status } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { GROUP_HEX, GroupSwatch } from "./groups";
 import { type ChatActions, sessionActions } from "./session-actions";
@@ -356,3 +357,86 @@ export function ChannelRow({
     </button>
   );
 }
+
+export type SnoozedActions = {
+  unsnooze: (session: string) => void;
+  reschedule: (session: string) => void;
+  rename: (session: string) => void;
+  archive: (session: string) => void;
+};
+
+export const SnoozedSection = memo(function SnoozedSection({
+  rows,
+  open,
+  go,
+  prefetch,
+  actions,
+}: {
+  rows: SnoozedSession[];
+  open: string | null;
+  go: (hash: string) => void;
+  prefetch: (session: string) => void;
+  actions: SnoozedActions;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  if (rows.length === 0) return null;
+  const Chevron = expanded ? ChevronDownIcon : ChevronRightIcon;
+  return (
+    <div data-snoozed-section="">
+      <button
+        aria-expanded={expanded}
+        className="flex w-full select-none items-center gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-accent"
+        onClick={() => setExpanded((v) => !v)}
+        type="button"
+      >
+        <ClockIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+        <span className="min-w-0 flex-1 truncate">Snoozed</span>
+        <Chevron aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+      </button>
+      {expanded && (
+        <div className="relative pl-5">
+          <span aria-hidden="true" className="pointer-events-none absolute top-1 bottom-1 left-[15px] w-0.5 rounded-full bg-border" />
+          {rows.map((row) => (
+            <ContextMenu key={row.id}>
+              <ContextMenuTrigger asChild>
+                <button
+                  className={cn(
+                    "flex w-full select-none items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] hover:bg-accent data-[state=open]:bg-accent",
+                    open === row.id && "bg-accent",
+                  )}
+                  onClick={() => go(`#/c/${row.id}`)}
+                  onFocus={() => prefetch(row.id)}
+                  onPointerDown={() => prefetch(row.id)}
+                  type="button"
+                >
+                  <span className="min-w-0 flex-1 truncate text-foreground/80">{row.title}</span>
+                  <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
+                    {formatSnoozeTime(row.snoozed_until)}
+                  </span>
+                </button>
+              </ContextMenuTrigger>
+              <ContextMenuContent>
+                <ContextMenuItem onSelect={() => actions.unsnooze(row.id)}>
+                  <BellIcon className="size-4 text-muted-foreground" />
+                  Unsnooze
+                </ContextMenuItem>
+                <ContextMenuItem onSelect={() => actions.reschedule(row.id)}>
+                  <ClockIcon className="size-4 text-muted-foreground" />
+                  Snooze…
+                </ContextMenuItem>
+                <ContextMenuItem onSelect={() => actions.rename(row.id)}>
+                  <PencilIcon className="size-4 text-muted-foreground" />
+                  Rename
+                </ContextMenuItem>
+                <ContextMenuItem onSelect={() => actions.archive(row.id)}>
+                  <ArchiveIcon className="size-4 text-muted-foreground" />
+                  Archive
+                </ContextMenuItem>
+              </ContextMenuContent>
+            </ContextMenu>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});

@@ -136,7 +136,7 @@ export class TurnTracker {
       }
     }
     if (session === null) return;
-    const quiet = Boolean(await this.host.backend("is_archived", session));
+    const quiet = await this.#isQuiet(session);
     this.running.delete(session);
     this.progress.delete(session);
     this.queued.delete(session);
@@ -293,7 +293,7 @@ export class TurnTracker {
     if (session === null) return;
     this.lastText.set(session, text);
     const shown = splitSignOff(text)[0];
-    const quiet = !this.running.has(session) && Boolean(await this.host.backend("is_archived", session));
+    const quiet = !this.running.has(session) && await this.#isQuiet(session);
     const progress = this.progress.get(session);
     if (this.running.has(session) && progress) {
       const was = progress.messages.get(messageId);
@@ -358,5 +358,15 @@ export class TurnTracker {
     await this.host.backend("resolve", request, answer);
     await this.settle(id);
     return { ok: true as const };
+  }
+
+  async #isQuiet(session: string) {
+    if (await this.host.backend("is_archived", session)) return true;
+    try {
+      return Boolean(await this.host.backend("is_snoozed", session));
+    } catch (error) {
+      if (error instanceof BadRequestError && error.message === "no such call: is_snoozed") return false;
+      throw error;
+    }
   }
 }

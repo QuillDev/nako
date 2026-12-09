@@ -194,6 +194,8 @@ export class SessionStore {
       auto_archived: 0,
       pinned: 0,
       hidden: 0,
+      snoozed_until: null,
+      woke_at: null,
     };
     await this.#appDb.db.insertInto("sessions").values(row).execute();
     return row;
@@ -217,7 +219,7 @@ export class SessionStore {
         title: from.title, model: from.model, provider: from.provider, cwd: from.cwd, profileName: from.profile_name ?? "default",
         parentSessionId: fromId,
       });
-      await trx.updateTable("sessions").set({ pinned: from.pinned }).where("id", "=", created.id).execute();
+      await trx.updateTable("sessions").set({ pinned: from.pinned, snoozed_until: from.snoozed_until, woke_at: from.woke_at }).where("id", "=", created.id).execute();
       for (const key of ["session_effort", "session_speed", "session_preset", "task_origin"]) {
         const row = await trx.selectFrom("kv").select("value").where("key", "=", `${key}:${fromId}`).executeTakeFirst();
         if (row) await trx.insertInto("kv").values({ key: `${key}:${created.id}`, value: row.value }).onConflict((oc) => oc.column("key").doNothing()).execute();
@@ -346,6 +348,8 @@ export class SessionStore {
     source?: string;
     archived?: boolean;
     includeArchived?: boolean;
+    snoozed?: boolean;
+    includeSnoozed?: boolean;
     profileName?: string;
     limit?: number;
   }): Promise<SessionRow[]> {
@@ -366,11 +370,17 @@ export class SessionStore {
     } else if (!options?.includeArchived) {
       q = q.where("archived", "=", 0);
     }
+    if (options?.snoozed === true) {
+      q = q.where("snoozed_until", "is not", null);
+    } else if (!options?.includeSnoozed && options?.archived !== true) {
+      q = q.where("snoozed_until", "is", null);
+    }
 
-    const rows = await q
-      .orderBy("pinned", "desc")
-      .orderBy("last_activity_at", "desc")
-      .orderBy("started_at", "desc")
+    const ordered = options?.snoozed === true
+      ? q.orderBy("snoozed_until", "asc").orderBy("started_at", "desc")
+      : q.orderBy("pinned", "desc").orderBy("last_activity_at", "desc").orderBy("started_at", "desc");
+
+    const rows = await ordered
       .limit(options?.limit ?? 200)
       .execute();
 
@@ -474,9 +484,54 @@ export class SessionStore {
   async setArchived(id: string, archived: boolean): Promise<void> {
     await this.#appDb.db
       .updateTable("sessions")
-      .set({ archived: archived ? 1 : 0 })
+      .set(archived ? { archived: 1, snoozed_until: null } : { archived: 0 })
       .where("id", "=", id)
       .execute();
+  }
+
+  async setSnoozedUntil(id: string, until: number | null): Promise<void> {
+    await this.#appDb.db
+      .updateTable("sessions")
+      .set(until === null ? { snoozed_until: null } : { snoozed_until: until, archived: 0 })
+      .where("id", "=", id)
+      .execute();
+  }
+
+  async nextSnoozeAt(profileName?: string): Promise<number | null> {
+    let q = this.#appDb.db
+      .selectFrom("sessions")
+      .select((eb) => eb.fn.min("snoozed_until").as("next"))
+      .where("source", "=", "portal")
+      .where("ended_at", "is", null)
+      .where("hidden", "=", 0)
+      .where("archived", "=", 0)
+      .where("snoozed_until", "is not", null);
+    if (profileName) q = q.where("profile_name", "=", profileName);
+    const row = await q.executeTakeFirst();
+    const raw = row?.next;
+    return raw === null || raw === undefined ? null : Number(raw);
+  }
+
+  async wakeDueSnoozes(now: number, profileName?: string): Promise<Array<{ id: string; title: string | null; chat_id: string | null }>> {
+    let q = this.#appDb.db
+      .selectFrom("sessions")
+      .select(["id", "title", "chat_id"])
+      .where("source", "=", "portal")
+      .where("ended_at", "is", null)
+      .where("hidden", "=", 0)
+      .where("archived", "=", 0)
+      .where("snoozed_until", "is not", null)
+      .where("snoozed_until", "<=", now);
+    if (profileName) q = q.where("profile_name", "=", profileName);
+    const due = await q.orderBy("snoozed_until", "asc").execute();
+    if (!due.length) return [];
+    const ids = due.map((r) => r.id);
+    await this.#appDb.db
+      .updateTable("sessions")
+      .set({ snoozed_until: null, last_activity_at: now, woke_at: now })
+      .where("id", "in", ids)
+      .execute();
+    return due;
   }
 
   async setPinned(id: string, pinned: boolean): Promise<void> {
@@ -914,7 +969,7 @@ export class SessionStore {
     query: string,
     profileName?: string,
     limit = 20,
-  ): Promise<Array<{ id: string; title: string; snippet: string; archived: boolean; at: number }>> {
+  ): Promise<Array<{ id: string; title: string; snippet: string; archived: boolean; snoozed_until: number | null; at: number }>> {
     const trimmed = String(query ?? "").trim();
     if (Array.from(trimmed).length < 2) return [];
     const portal = await this.searchMessages(trimmed, { limit: 100, profileName, source: "portal", spokenOnly: true });
@@ -928,19 +983,26 @@ export class SessionStore {
     const liveIds = [...new Set(resolved.values())];
     const liveRows = await this.#appDb.db
       .selectFrom("sessions")
-      .select(["id", "title", "archived"])
+      .select(["id", "title", "archived", "snoozed_until"])
       .where("id", "in", liveIds)
       .execute();
     const liveById = new Map(liveRows.map((r) => [r.id, r]));
     const seen = new Set<string>();
-    const out: Array<{ id: string; title: string; snippet: string; archived: boolean; at: number }> = [];
+    const out: Array<{ id: string; title: string; snippet: string; archived: boolean; snoozed_until: number | null; at: number }> = [];
     for (const hit of portal) {
       const liveId = resolved.get(hit.sessionId);
       if (!liveId || seen.has(liveId)) continue;
       const live = liveById.get(liveId);
       if (!live) continue;
       seen.add(liveId);
-      out.push({ id: liveId, title: live.title || hit.title || "untitled", snippet: hit.snippet.replace(/\s+/g, " ").trim(), archived: live.archived !== 0, at: hit.timestamp });
+      out.push({
+        id: liveId,
+        title: live.title || hit.title || "untitled",
+        snippet: hit.snippet.replace(/\s+/g, " ").trim(),
+        archived: live.archived !== 0,
+        snoozed_until: live.snoozed_until ?? null,
+        at: hit.timestamp,
+      });
       if (out.length >= limit) break;
     }
     return out;

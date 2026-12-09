@@ -359,4 +359,52 @@ describe("PortalLink mid-turn delivery", () => {
       ["also check logs", "steer"],
     ]);
   });
+
+  test("snoozing hides a thread, wakes it on schedule, unsnoozes on user reply, and clears on archive", async () => {
+    const { portal, runtime } = await setup();
+
+    const sWake = (await portal.result("new_thread", "chat-wake", "Wake me up")) as string;
+    const sReply = (await portal.result("new_thread", "chat-reply", "Reply early")) as string;
+    const sArch = (await portal.result("new_thread", "chat-arch", "Archive later")) as string;
+
+    // Backdate sWake so we can prove waking bumps its sidebar timestamp to today.
+    const oldTs = Math.floor(Date.now() / 1000) - 5 * 86_400;
+    await runtime.store.db.updateTable("sessions").set({ started_at: oldTs, last_activity_at: oldTs }).where("id", "=", sWake).execute();
+
+    const now = Date.now() / 1000;
+    await portal.result("set_snooze", sWake, now + 0.35);
+    await portal.result("set_snooze", sReply, now + 3600);
+    await portal.result("set_snooze", sArch, now + 3600);
+
+    const activeWhileSnoozed = (await portal.result("sessions")) as Array<{ id: string }>;
+    expect(activeWhileSnoozed.map((r) => r.id)).not.toContain(sWake);
+    expect(activeWhileSnoozed.map((r) => r.id)).not.toContain(sReply);
+    expect(activeWhileSnoozed.map((r) => r.id)).not.toContain(sArch);
+    expect(await portal.result("is_snoozed", sWake)).toBe(true);
+
+    const snoozed = (await portal.result("snoozed_sessions")) as Array<{ id: string; snoozed_until: number }>;
+    expect(snoozed.map((r) => r.id)).toEqual([sWake, sReply, sArch]);
+
+    // Replying into a snoozed thread immediately unsnoozes it.
+    await portal.result("inbound", "chat-reply", "actually do it now", [], "m-unsnooze");
+    await portal.waitFor((c) => c.call === "turn_finished" && c.args[0] === "chat-reply");
+    expect(await portal.result("is_snoozed", sReply)).toBe(false);
+
+    // Archiving a snoozed thread clears its snooze so it never wakes back up.
+    await portal.result("set_archived", sArch, true);
+    expect(await portal.result("is_snoozed", sArch)).toBe(false);
+
+    // Waiting for sWake's timer fires snooze_woke, moves it back to active sessions, and bumps started_at.
+    await portal.waitFor((c) => c.call === "snooze_woke" && c.args[0] === sWake);
+    const wokeCall = portal.hubCalls.find((c) => c.call === "snooze_woke" && c.args[0] === sWake)!;
+    expect(wokeCall.args[1]).toBe("Wake me up");
+    expect(await portal.result("is_snoozed", sWake)).toBe(false);
+
+    const activeAfterWake = (await portal.result("sessions")) as Array<{ id: string; started_at: number }>;
+    const wokeRow = activeAfterWake.find((r) => r.id === sWake);
+    expect(wokeRow).toBeDefined();
+    expect(wokeRow!.started_at).toBeGreaterThanOrEqual(now);
+    const remainingSnoozed = (await portal.result("snoozed_sessions")) as Array<{ id: string }>;
+    expect(remainingSnoozed).toEqual([]);
+  });
 });

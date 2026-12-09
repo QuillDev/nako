@@ -2,7 +2,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react"
 import { api, sessionPath } from "@/lib/api"
 import { rememberGroups, rememberTitles } from "@/lib/session-refs"
-import { ChatGroup, type GroupColor, type SessionRow, type Status } from "@/lib/types"
+import { ChatGroup, type GroupColor, type SessionRow, type SnoozedSession, type Status } from "@/lib/types"
 import { applyStatusToRow, navigate } from "./portal-route"
 
 type UsePortalSessionsOptions = {
@@ -15,6 +15,7 @@ type UsePortalSessionsOptions = {
 export function usePortalSessions({ act, setConnected, onSessionRenamed, onSessionsArchived }: UsePortalSessionsOptions) {
   const [sessionsState, setSessionsState] = useState<"loading" | "ready" | "failed">("loading")
   const [sessions, setSessions] = useState<SessionRow[]>([])
+  const [snoozed, setSnoozed] = useState<SnoozedSession[]>([])
   const sessionsRef = useRef(sessions)
   useLayoutEffect(() => {
     sessionsRef.current = sessions
@@ -25,7 +26,10 @@ export function usePortalSessions({ act, setConnected, onSessionRenamed, onSessi
   const loadSessions = useCallback(async () => {
     const seq = ++sessionsSeqRef.current.next
     try {
-      const fetched = await api<SessionRow[]>("/api/sessions")
+      const [fetched, fetchedSnoozed] = await Promise.all([
+        api<SessionRow[]>("/api/sessions"),
+        api<SnoozedSession[]>("/api/sessions?snoozed=only").catch(() => [] as SnoozedSession[]),
+      ])
       if (seq < sessionsSeqRef.current.applied) return
       sessionsSeqRef.current.applied = seq
       const liveStatus = liveStatusRef.current
@@ -38,8 +42,9 @@ export function usePortalSessions({ act, setConnected, onSessionRenamed, onSessi
       }
       // The same list again (a reconnect, another tab's change elsewhere) leaves the sidebar as it is.
       setSessions(shown => (JSON.stringify(shown) === JSON.stringify(rows) ? shown : rows))
+      setSnoozed(shown => (JSON.stringify(shown) === JSON.stringify(fetchedSnoozed) ? shown : fetchedSnoozed))
       setSessionsState("ready")
-      rememberTitles(rows)
+      rememberTitles([...rows, ...fetchedSnoozed])
       rememberGroups(rows.flatMap(r => (r.group ? [r.group] : [])))
       setConnected(true)
     } catch (e) {
@@ -124,6 +129,25 @@ export function usePortalSessions({ act, setConnected, onSessionRenamed, onSessi
     [act, loadSessions, onSessionsArchived],
   )
 
+  const snooze = useCallback(
+    (session: string, until: number) =>
+      act(async () => {
+        await api(sessionPath(session, "/snooze"), { method: "POST", body: { until } })
+        onSessionsArchived([session])
+        await loadSessions()
+      }),
+    [act, loadSessions, onSessionsArchived],
+  )
+
+  const unsnooze = useCallback(
+    (session: string) =>
+      act(async () => {
+        await api(sessionPath(session, "/snooze"), { method: "POST", body: { until: null } })
+        await loadSessions()
+      }),
+    [act, loadSessions],
+  )
+
   // Every chat still in the list that belongs to the group, archived in one go.
   const archiveGroup = useCallback(
     (group: string) =>
@@ -149,6 +173,7 @@ export function usePortalSessions({ act, setConnected, onSessionRenamed, onSessi
 
   return {
     sessions,
+    snoozed,
     sessionsState,
     sessionsRef,
     loadSessions,
@@ -157,6 +182,8 @@ export function usePortalSessions({ act, setConnected, onSessionRenamed, onSessi
     clearDisconnectedStatuses,
     rename,
     pin,
+    snooze,
+    unsnooze,
     setGroup,
     createGroup,
     updateGroup,

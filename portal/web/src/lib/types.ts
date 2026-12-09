@@ -34,6 +34,13 @@ export type SessionRow = {
   group?: ChatGroup | null
 }
 
+export type SnoozedSession = {
+  id: string
+  title: string
+  started_at: number
+  snoozed_until: number
+}
+
 // A slash command a portal chat can run (`/api/commands`).
 export type Command = { name: string; description: string; skill: boolean }
 

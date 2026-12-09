@@ -23,19 +23,11 @@ import {
   span,
 } from "@/lib/group-overview"
 import { appendPreviewMessage, sendMiniMessage, useMiniThread } from "@/lib/mini-thread"
-import type { ChatGroup, GroupThreadStatus } from "@/lib/types"
+import type { ChatGroup } from "@/lib/types"
 import { cn } from "@/lib/utils"
 import { Composer } from "./composer"
 import { GroupSwatch } from "./groups"
 import { Transcript } from "./transcript"
-
-const STATUS_TEXT: Record<GroupThreadStatus, string> = {
-  needs_you: "text-amber-600 dark:text-amber-400",
-  working: "text-primary",
-  waiting: "text-sky-600 dark:text-sky-400",
-  idle: "text-muted-foreground",
-  done: "text-emerald-600 dark:text-emerald-400",
-}
 
 // Quiet one-click header back-link shown only inside child/worker threads.
 export const GroupBackChip = memo(function GroupBackChip({
@@ -164,12 +156,9 @@ function ThreadListRow({
         />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">{thread.title}</span>
+            <span className="min-w-0 truncate text-xs font-medium text-foreground">{thread.title}</span>
+            {now > 0 && <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">{span(now - thread.last_active)}</span>}
             {thread.is_lead && <span className="shrink-0 text-[11px] text-muted-foreground">Main</span>}
-            <span className={cn("shrink-0 text-[11px] tabular-nums", STATUS_TEXT[thread.status])}>
-              {GROUP_STATUS_LABEL[thread.status]}
-              {now > 0 ? ` · ${span(now - thread.last_active)}` : ""}
-            </span>
           </div>
           {snippet && <p className="mt-0.5 truncate text-xs text-muted-foreground">{snippet}</p>}
         </div>
@@ -372,7 +361,7 @@ function AddonListDrawer({
         inert={!expanded}
       >
         <div className={cn("overflow-hidden", expanded && "border-t border-border/60")}>
-          <div className="max-h-[min(240px,32dvh)] overflow-y-auto divide-y divide-border/50">
+          <div className="max-h-[min(240px,32dvh)] overflow-y-auto">
             {activeThreads.map(thread => (
               <ThreadListRow key={thread.id} now={now} onOpenMini={onOpenMini} prefetch={prefetch} thread={thread} />
             ))}

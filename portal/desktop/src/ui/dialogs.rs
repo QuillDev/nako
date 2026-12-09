@@ -489,7 +489,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                     Button::new("Cancel")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Large)
-                        .on_press(|s: &mut AppState| s.close_modal())
+                        .on_press(|s: &mut AppState| s.close_preset_editor())
                         .build(k),
                 )
                 .child(
@@ -503,6 +503,22 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
             Modal::new("preset-editor-dialog", "Model preset")
                 .width(480.0)
                 .child(body)
+                .footer(footer)
+                .on_close(|s: &mut AppState| s.close_preset_editor())
+                .build(k, cx, layer);
+        }
+
+        // 6b. Manage presets: the full list, so the Models page never grows with it.
+        ActiveModal::ManagePresets => {
+            let footer = Button::new("New preset")
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Large)
+                .on_press(|s: &mut AppState| s.start_edit_preset(None))
+                .build(k)
+                .key("preset-new-btn");
+            Modal::new("presets-dialog", "Presets")
+                .width(480.0)
+                .child(crate::ui::settings::presets_list(s, k))
                 .footer(footer)
                 .build(k, cx, layer);
         }

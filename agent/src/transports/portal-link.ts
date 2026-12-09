@@ -123,6 +123,7 @@ export class PortalLink {
   #running = false;
   #attempt = 0;
   #retryTimer: ReturnType<typeof setTimeout> | null = null;
+  #snoozeTimer: ReturnType<typeof setTimeout> | null = null;
   #connectedWaiters: Array<() => void> = [];
   readonly #chatQueues = new Map<string, Promise<unknown>>();
   #unsubscribe: (() => void) | null = null;
@@ -172,6 +173,8 @@ export class PortalLink {
     this.#unsubscribe = null;
     if (this.#retryTimer) clearTimeout(this.#retryTimer);
     this.#retryTimer = null;
+    if (this.#snoozeTimer) clearTimeout(this.#snoozeTimer);
+    this.#snoozeTimer = null;
     const ws = this.#ws;
     this.#drop();
     if (ws && ws.readyState !== WebSocket.CLOSED) {
@@ -191,6 +194,10 @@ export class PortalLink {
     this.#running = relay === null;
     if (this.#retryTimer) clearTimeout(this.#retryTimer);
     this.#retryTimer = null;
+    if (relay && this.#snoozeTimer) {
+      clearTimeout(this.#snoozeTimer);
+      this.#snoozeTimer = null;
+    }
     // The open link stays up until the portal closes it for the newer one, so the portal never
     // sees the agent leave and keeps showing this Nako's running turns.
     if (!relay && !this.#ws) this.#dial();
@@ -234,6 +241,7 @@ export class PortalLink {
       void this.#syncActiveTurns();
       for (const waiter of this.#connectedWaiters.splice(0)) waiter();
       void this.#openHomeChannels();
+      void this.#checkSnoozes();
     });
     ws.addEventListener("message", (event) => {
       if (this.#ws === ws && typeof event.data === "string") this.#peer?.receive(event.data);
@@ -249,9 +257,40 @@ export class PortalLink {
   }
 
   #drop(): void {
+    if (this.#snoozeTimer) clearTimeout(this.#snoozeTimer);
+    this.#snoozeTimer = null;
     this.#peer?.close();
     this.#peer = null;
     this.#ws = null;
+  }
+
+  async #checkSnoozes(): Promise<void> {
+    if (this.#snoozeTimer) {
+      clearTimeout(this.#snoozeTimer);
+      this.#snoozeTimer = null;
+    }
+    if (!this.connected || this.#relay) return;
+    try {
+      const profile = this.runtime.profile;
+      const woken = await this.runtime.store.wakeDueSnoozes(Date.now() / 1000, profile);
+      if (woken.length) {
+        const missingTitle = woken.filter((r) => !r.title).map((r) => r.id);
+        const previews = missingTitle.length ? await this.#previews(missingTitle) : new Map<string, string>();
+        for (const row of woken) {
+          this.tell("snooze_woke", row.id, row.title || previews.get(row.id) || "untitled");
+        }
+      }
+      const next = await this.runtime.store.nextSnoozeAt(profile);
+      if (next !== null && this.connected && !this.#relay) {
+        const delayMs = Math.min(Math.max(Math.ceil((next - Date.now() / 1000) * 1000), 250), 30_000);
+        this.#snoozeTimer = setTimeout(() => {
+          this.#snoozeTimer = null;
+          void this.#checkSnoozes();
+        }, delayMs);
+      }
+    } catch (error) {
+      console.warn("portal: checking snoozed threads failed:", error);
+    }
   }
 
   #retry(): void {
@@ -445,16 +484,23 @@ export class PortalLink {
       title: r.title,
       preview: previews.get(r.id) ?? "",
       source: r.source,
-      started_at: r.started_at,
+      started_at: Math.max(r.started_at, r.woke_at ?? 0),
       last_active: r.last_activity_at ?? r.started_at,
       message_count: r.message_count,
       pinned: r.pinned !== 0,
       archived: r.archived !== 0,
+      snoozed_until: r.snoozed_until ?? null,
     }));
   }
 
   async #startTurn(chat: string, text: string, files: InboundFile[], id?: string, sender?: MessageSender): Promise<Record<string, unknown>> {
     const profile = await this.#chatProfile(chat);
+    const existing = await this.runtime.findChat("portal", chat, profile);
+    if (existing?.snoozed_until !== null && existing?.snoozed_until !== undefined) {
+      await this.runtime.store.setSnoozedUntil(existing.id, null);
+      this.tell("sessions_changed");
+      void this.#checkSnoozes();
+    }
     const { accepted, done } = await this.runtime.acceptInbound(
       { platform: "portal", chatId: chat, text, id, files, profile, userId: "owner", displayName: "you", sender },
       this.sinkFor(chat),
@@ -503,6 +549,8 @@ export class PortalLink {
         this.#listRows(await store.listSessions({ source: "portal", profileName: rt.profile, limit: 300 })),
       archived_sessions: async () =>
         this.#listRows(await store.listSessions({ source: "portal", archived: true, profileName: rt.profile, limit: 300 })),
+      snoozed_sessions: async () =>
+        this.#listRows(await store.listSessions({ source: "portal", snoozed: true, profileName: rt.profile, limit: 300 })),
       thread_page: async (session: string, before: number | null, since: number | null) => {
         const row = await this.#portalSession(String(session));
         if (!row || row.source === "tool") return null;
@@ -553,6 +601,15 @@ export class PortalLink {
       set_pinned: async (session: string, pinned: boolean) => {
         const live = await this.#livePortalSession(String(session));
         await store.setPinned(live?.id ?? String(session), Boolean(pinned));
+      },
+      set_snooze: async (session: string, until: number | null) => {
+        const live = await this.#addressedSession(String(session));
+        await store.setSnoozedUntil(live?.id ?? String(session), until === null || until === undefined ? null : Number(until));
+        void this.#checkSnoozes();
+      },
+      is_snoozed: async (session: string) => {
+        const row = await this.#addressedSession(String(session));
+        return row?.source === "portal" && row.snoozed_until !== null && row.snoozed_until !== undefined;
       },
       set_yolo: async (chat: string) => {
         await store.setKv(`yolo:portal:${await this.#chatProfile(String(chat))}:${String(chat)}`, "1");
@@ -736,6 +793,7 @@ export class PortalLink {
       use_profile: async (name: string) => {
         await refusing(() => rt.useProfile(String(name)));
         await rt.ensureChat("portal", HOME_CHANNEL, { title: CHANNELS[HOME_CHANNEL] });
+        void this.#checkSnoozes();
         return { profile: rt.profile, profiles: rt.profiles() };
       },
       models: () => rt.facade.models(rt.profile),

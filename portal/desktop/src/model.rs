@@ -330,6 +330,30 @@ pub struct ArchivedSession {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
+pub struct SnoozedSession {
+    pub id: String,
+    pub title: String,
+    pub started_at: f64,
+    pub snoozed_until: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnoozePresetKind {
+    OneHour,
+    LaterToday,
+    TomorrowMorning,
+    NextWeek,
+}
+
+#[derive(Clone, Debug)]
+pub struct SnoozePreset {
+    pub kind: SnoozePresetKind,
+    pub label: &'static str,
+    pub until: f64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct CommandItem {
     pub name: String,
     pub description: String,
@@ -1463,6 +1487,115 @@ pub fn format_datetime(unix_secs: f64) -> String {
                 .to_string()
         })
         .unwrap_or_default()
+}
+
+/// Local-time presets for the snooze modal. Every preset is strictly in the future.
+pub fn snooze_presets() -> Vec<SnoozePreset> {
+    use chrono::{Datelike, Duration, Local, TimeZone, Timelike};
+    let now = Local::now();
+    let in_1h = (now + Duration::hours(1))
+        .with_second(0)
+        .and_then(|d| d.with_nanosecond(0))
+        .unwrap_or(now + Duration::hours(1));
+
+    let before_five = now.hour() < 17;
+    let later = if before_five {
+        Local
+            .with_ymd_and_hms(now.year(), now.month(), now.day(), 18, 0, 0)
+            .single()
+            .unwrap_or(now + Duration::hours(3))
+    } else {
+        (now + Duration::hours(3))
+            .with_second(0)
+            .and_then(|d| d.with_nanosecond(0))
+            .unwrap_or(now + Duration::hours(3))
+    };
+
+    let tom_date = now.date_naive() + Duration::days(1);
+    let tomorrow = Local
+        .with_ymd_and_hms(tom_date.year(), tom_date.month(), tom_date.day(), 9, 0, 0)
+        .single()
+        .unwrap_or(now + Duration::hours(18));
+
+    let weekday = now.weekday().num_days_from_monday() as i64; // 0 = Mon .. 6 = Sun
+    let days_until_mon = if weekday == 0 { 7 } else { 7 - weekday };
+    let mon_date = now.date_naive() + Duration::days(days_until_mon);
+    let next_week = Local
+        .with_ymd_and_hms(mon_date.year(), mon_date.month(), mon_date.day(), 9, 0, 0)
+        .single()
+        .unwrap_or(now + Duration::days(days_until_mon));
+
+    vec![
+        SnoozePreset {
+            kind: SnoozePresetKind::OneHour,
+            label: "In 1 hour",
+            until: in_1h.timestamp() as f64,
+        },
+        SnoozePreset {
+            kind: SnoozePresetKind::LaterToday,
+            label: if before_five { "Later today" } else { "In 3 hours" },
+            until: later.timestamp() as f64,
+        },
+        SnoozePreset {
+            kind: SnoozePresetKind::TomorrowMorning,
+            label: "Tomorrow morning",
+            until: tomorrow.timestamp() as f64,
+        },
+        SnoozePreset {
+            kind: SnoozePresetKind::NextWeek,
+            label: "Next week",
+            until: next_week.timestamp() as f64,
+        },
+    ]
+}
+
+/// Compact local wake-up time for snoozed rows and presets: "4:15 PM", "Thu, 9:00 AM", or "Dec 18, 9:00 AM".
+pub fn format_snooze_time(until: f64) -> String {
+    use chrono::{Datelike, Local};
+    let Some(dt) = chrono::DateTime::from_timestamp(until as i64, 0) else {
+        return String::new();
+    };
+    let target = dt.with_timezone(&Local);
+    let now = Local::now();
+    let ahead = (target.date_naive() - now.date_naive()).num_days();
+    if ahead <= 0 {
+        target.format("%-I:%M %p").to_string()
+    } else if ahead < 7 {
+        target.format("%a, %-I:%M %p").to_string()
+    } else if target.year() == now.year() {
+        target.format("%b %-d, %-I:%M %p").to_string()
+    } else {
+        target.format("%b %-d, %Y, %-I:%M %p").to_string()
+    }
+}
+
+/// Parses custom date ("YYYY-MM-DD") and time ("HH:MM" or "H:MM AM/PM") inputs in local time.
+pub fn parse_custom_snooze(date_str: &str, time_str: &str) -> Result<f64, &'static str> {
+    use chrono::{Local, NaiveDate, NaiveTime, TimeZone};
+    let date = NaiveDate::parse_from_str(date_str.trim(), "%Y-%m-%d")
+        .map_err(|_| "Use YYYY-MM-DD for the date.")?;
+    let t = time_str.trim();
+    let time = NaiveTime::parse_from_str(t, "%H:%M")
+        .or_else(|_| NaiveTime::parse_from_str(t, "%-H:%M"))
+        .or_else(|_| NaiveTime::parse_from_str(&t.to_uppercase(), "%-I:%M %p"))
+        .or_else(|_| NaiveTime::parse_from_str(&t.to_uppercase(), "%-I:%M%p"))
+        .map_err(|_| "Use HH:MM (or 2:00 PM) for the time.")?;
+    let naive = date.and_time(time);
+    let local = Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .ok_or("Could not resolve that local time.")?;
+    let unix = local.timestamp() as f64;
+    if unix <= chrono::Utc::now().timestamp() as f64 {
+        return Err("Pick a time in the future.");
+    }
+    Ok(unix)
+}
+
+pub fn default_snooze_inputs() -> (String, String) {
+    use chrono::{Duration, Local};
+    let tomorrow = Local::now().date_naive() + Duration::days(1);
+    (tomorrow.format("%Y-%m-%d").to_string(), "09:00".to_owned())
 }
 
 /// How long ago, as short as it reads: `12m`, `3h`, `4d`, then the date.

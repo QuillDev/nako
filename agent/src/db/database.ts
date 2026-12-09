@@ -209,7 +209,9 @@ const SQLITE_SCHEMA_STATEMENTS = [
     archived INTEGER NOT NULL DEFAULT 0,
     auto_archived INTEGER NOT NULL DEFAULT 0,
     pinned INTEGER NOT NULL DEFAULT 0,
-    hidden INTEGER NOT NULL DEFAULT 0
+    hidden INTEGER NOT NULL DEFAULT 0,
+    snoozed_until REAL,
+    woke_at REAL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_source_activity ON sessions(source, archived, last_activity_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_chat_id ON sessions(source, chat_id)`,
@@ -382,7 +384,9 @@ const POSTGRES_SCHEMA_STATEMENTS = [
     archived INTEGER NOT NULL DEFAULT 0,
     auto_archived INTEGER NOT NULL DEFAULT 0,
     pinned INTEGER NOT NULL DEFAULT 0,
-    hidden INTEGER NOT NULL DEFAULT 0
+    hidden INTEGER NOT NULL DEFAULT 0,
+    snoozed_until DOUBLE PRECISION,
+    woke_at DOUBLE PRECISION
   )`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_source_activity ON sessions(source, archived, last_activity_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_chat_id ON sessions(source, chat_id)`,
@@ -517,6 +521,8 @@ export function isPostgresUrl(target: string): boolean {
 
 const SQLITE_MIGRATIONS: Array<{ table: string; column: string; ddl: string }> = [
   { table: "sessions", column: "auto_archived", ddl: "ALTER TABLE sessions ADD COLUMN auto_archived INTEGER NOT NULL DEFAULT 0" },
+  { table: "sessions", column: "snoozed_until", ddl: "ALTER TABLE sessions ADD COLUMN snoozed_until REAL" },
+  { table: "sessions", column: "woke_at", ddl: "ALTER TABLE sessions ADD COLUMN woke_at REAL" },
   { table: "sessions", column: "last_activity_description", ddl: "ALTER TABLE sessions ADD COLUMN last_activity_description TEXT" },
   { table: "sessions", column: "git_branch", ddl: "ALTER TABLE sessions ADD COLUMN git_branch TEXT" },
   { table: "messages", column: "observed", ddl: "ALTER TABLE messages ADD COLUMN observed INTEGER NOT NULL DEFAULT 0" },
@@ -531,6 +537,8 @@ const SQLITE_MIGRATIONS: Array<{ table: string; column: string; ddl: string }> =
 
 const POSTGRES_MIGRATIONS = [
   "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS auto_archived INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS snoozed_until DOUBLE PRECISION",
+  "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS woke_at DOUBLE PRECISION",
   "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_activity_description TEXT",
   "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS git_branch TEXT",
   "ALTER TABLE messages ADD COLUMN IF NOT EXISTS observed INTEGER NOT NULL DEFAULT 0",

@@ -20,7 +20,7 @@ export const IDLE_TIMEOUT_S = 30;
 type Fn = (...args: unknown[]) => unknown;
 export type Build = Record<string, unknown>;
 
-export type LinkHub = Pick<Hub, "broadcast" | "turnStarted" | "turnFinished" | "outgoing" | "ask" | "tool" | "messageSteered" | "syncTurns" | "secretsChanged" | "providersChanged" | "mcpChanged"> & {
+export type LinkHub = Pick<Hub, "broadcast" | "turnStarted" | "turnFinished" | "outgoing" | "ask" | "tool" | "messageSteered" | "syncTurns" | "snoozeWoke" | "secretsChanged" | "providersChanged" | "mcpChanged"> & {
   hermesBuild: Json;
   inboxes: Set<string> | null;
   connected: boolean;
@@ -34,6 +34,7 @@ const HUB_METHODS = {
   tool: "tool",
   message_steered: "messageSteered",
   sync_turns: "syncTurns",
+  snooze_woke: "snoozeWoke",
   secrets_changed: "secretsChanged",
   providers_changed: "providersChanged",
   mcp_changed: "mcpChanged",

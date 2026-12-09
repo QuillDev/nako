@@ -5,9 +5,9 @@
  */
 
 export const BACKEND_SYNC = [
-  "agent_errors", "turn_timings", "turn_timeline", "search_sessions", "sessions", "archived_sessions",
+  "agent_errors", "turn_timings", "turn_timeline", "search_sessions", "sessions", "archived_sessions", "snoozed_sessions",
   "thread_page", "thread_status", "last_reply", "chat_of", "chats_of", "title_of", "session_of", "sessions_of",
-  "set_title", "set_archived", "is_archived", "set_pinned", "set_yolo", "commands", "processes", "process_log",
+  "set_title", "set_archived", "is_archived", "set_pinned", "set_snooze", "is_snoozed", "set_yolo", "commands", "processes", "process_log",
   "sign_off", "profiles", "use_profile", "models", "model", "usage", "use_reset",
   "secrets", "secret", "set_secret", "remove_secret",
   "providers", "set_provider_key", "remove_provider_key", "start_provider_signin", "provider_signin",
@@ -42,7 +42,7 @@ export type OfflineReadMethod = (typeof OFFLINE_READS)[number];
 /** Events the agent pushes to the Portal Hub (excluding release_queued, handled on GatewayLink itself). */
 export const HUB_EVENT_CALLS = [
   "turn_started", "turn_finished", "outgoing", "ask", "tool", "message_steered", "sync_turns",
-  "sessions_changed", "secrets_changed", "providers_changed", "mcp_changed",
+  "sessions_changed", "snooze_woke", "secrets_changed", "providers_changed", "mcp_changed",
 ] as const;
 export type HubEventCall = (typeof HUB_EVENT_CALLS)[number];
 
@@ -59,6 +59,7 @@ export type HubCallArgs = {
   message_steered: [chat: string, messageId: string, rowId: number | null];
   sync_turns: [turns: unknown[]];
   sessions_changed: [];
+  snooze_woke: [session: string, title: string];
   secrets_changed: [];
   providers_changed: [];
   mcp_changed: [];

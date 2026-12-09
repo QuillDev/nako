@@ -17,6 +17,7 @@ export type SessionsHub = Pick<Hub, "connected" | "inboxes" | "requests" | "stat
   backend?: Hub["backend"];
   sessions(): Promise<Record<string, unknown>[]>;
   archived(): Promise<unknown>;
+  snoozed(): Promise<unknown>;
   openPage(session: string, before: number | null, since: number | null): Promise<Record<string, unknown>>;
 };
 export type Inspector = Pick<GroupInspector, "available" | "inspectChats" | "sessionPullLinks">;
@@ -109,7 +110,9 @@ export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, s
     "GET /api/sessions": async (request) => {
       signedIn(request);
       const live = online();
-      if (new URL(request.url).searchParams.get("archived") === "only") return json(await live.archived());
+      const query = new URL(request.url).searchParams;
+      if (query.get("archived") === "only") return json(await live.archived());
+      if (query.get("snoozed") === "only") return json(await live.snoozed());
       const portalState = await stateDb.portalState();
       const rows = await live.sessions();
       const known = refs.observe(rows);
@@ -162,6 +165,7 @@ export type WritesHub = Pick<Hub, "connected" | "running" | "backend"> & {
   command(session: string, text: string): Promise<unknown>;
   interrupt(session: string): Promise<unknown>;
   archive(session: string, archived: boolean): Promise<unknown>;
+  snooze(session: string, until: number | null): Promise<unknown>;
   pin(session: string, pinned: boolean): Promise<unknown>;
   rename(session: string, title: string): Promise<unknown>;
   answer(requestId: string, result: unknown): Promise<unknown>;
@@ -234,6 +238,13 @@ export function sessionWriteRoutes(store: Store, origin: Origin, hub: WritesHub)
       const session = target(params);
       const body = object(await readJson(request));
       return json(await hub.archive(session, body.archived !== false));
+    },
+    "POST /api/sessions/{session}/snooze": async (request, params) => {
+      signedIn(request);
+      const session = target(params);
+      const body = object(await readJson(request));
+      const until = body.until === null || body.until === undefined ? null : Number(body.until);
+      return json(await hub.snooze(session, until));
     },
     "POST /api/sessions/{session}/pin": async (request, params) => {
       signedIn(request);

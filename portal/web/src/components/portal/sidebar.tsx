@@ -9,12 +9,12 @@ import { useDrawer } from "./drawer";
 import { LoadingRows } from "./screen-loading";
 import { LoadWarning } from "./load-warning";
 import { useGroupPicker, useGroupRename } from "./groups";
-import { useRenameDialog } from "./session-actions";
+import { useRenameDialog, useSnoozeDialog } from "./session-actions";
 import { CHAT_DRAG, canDrag, type ChatDrag, sections } from "./sidebar-utils";
-import { ChannelRow, ChatRow, GroupBlock } from "./sidebar-rows";
+import { ChannelRow, ChatRow, GroupBlock, SnoozedSection } from "./sidebar-rows";
 import { AgentVersion, ConnectionDot } from "./sidebar-footer";
 
-type SidebarProps = Pick<Portal, "sessions" | "sessionsState" | "pin" | "archive" | "prefetch" | "setGroup" | "createGroup" | "updateGroup" | "deleteGroup" | "archiveGroup" | "setError" | "rename" | "route" | "connected" | "linked" | "agent" | "me"> & {
+type SidebarProps = Pick<Portal, "sessions" | "snoozed" | "sessionsState" | "pin" | "snooze" | "unsnooze" | "archive" | "prefetch" | "setGroup" | "createGroup" | "updateGroup" | "deleteGroup" | "archiveGroup" | "setError" | "rename" | "route" | "connected" | "linked" | "agent" | "me"> & {
   currentSession?: string;
   currentTitle?: string;
   className?: string;
@@ -24,9 +24,10 @@ type SidebarProps = Pick<Portal, "sessions" | "sessionsState" | "pin" | "archive
 export const Sidebar = memo(function Sidebar({ className, currentSession, currentTitle, ...portal }: SidebarProps) {
   const { go, phone, toggle } = useDrawer();
   const rename = useRenameDialog({ ...portal, current: currentSession ? { session: currentSession, title: currentTitle ?? "" } : null });
+  const snoozeDialog = useSnoozeDialog(portal);
   const picker = useGroupPicker(portal);
   const renameGroup = useGroupRename(portal);
-  const { sessions, pin, archive, prefetch, setGroup, updateGroup, deleteGroup, archiveGroup } = portal;
+  const { sessions, snoozed, pin, unsnooze, archive, prefetch, setGroup, updateGroup, deleteGroup, archiveGroup } = portal;
   const listed = useMemo(
     () =>
       sections(sessions.filter((s) => !s.notifications)),
@@ -37,8 +38,12 @@ export const Sidebar = memo(function Sidebar({ className, currentSession, curren
     [updateGroup],
   );
   const actions = useMemo(
-    () => ({ pin, archive, rename: rename.start, group: picker.start, setLead }),
-    [pin, archive, rename.start, picker.start, setLead],
+    () => ({ pin, archive, rename: rename.start, group: picker.start, snooze: snoozeDialog.start, setLead }),
+    [pin, archive, rename.start, picker.start, snoozeDialog.start, setLead],
+  );
+  const snoozedActions = useMemo(
+    () => ({ unsnooze, reschedule: snoozeDialog.start, rename: rename.start, archive }),
+    [unsnooze, snoozeDialog.start, rename.start, archive],
   );
   const groupActions = useMemo(
     () => ({
@@ -166,6 +171,13 @@ export const Sidebar = memo(function Sidebar({ className, currentSession, curren
           <LibraryIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
           <span className="min-w-0 flex-1 truncate">Docs</span>
         </button>
+        <SnoozedSection
+          actions={snoozedActions}
+          go={go}
+          open={open}
+          prefetch={prefetch}
+          rows={snoozed}
+        />
         {portal.sessionsState === "loading" && <LoadingRows label="Loading chats…" />}
         {portal.sessionsState === "failed" && <p role="alert" className="px-2 py-1 text-muted-foreground text-xs">Could not load chats.</p>}
         {portal.sessionsState === "ready" && listed.length === 0 && (
@@ -234,6 +246,7 @@ export const Sidebar = memo(function Sidebar({ className, currentSession, curren
         </div>
       </div>
       {rename.dialog}
+      {snoozeDialog.dialog}
       {picker.dialog}
       {renameGroup.dialog}
     </aside>

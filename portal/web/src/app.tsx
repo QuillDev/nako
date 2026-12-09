@@ -119,8 +119,11 @@ function AppContent() {
         sidebar={
           <Sidebar
             sessions={portal.sessions}
+            snoozed={portal.snoozed}
             sessionsState={portal.sessionsState}
             pin={portal.pin}
+            snooze={portal.snooze}
+            unsnooze={portal.unsnooze}
             archive={portal.archive}
             prefetch={portal.prefetch}
             setGroup={portal.setGroup}
@@ -150,7 +153,7 @@ function AppContent() {
           )}
         </main>
       </DrawerLayout>
-      <ChatSearch sessions={portal.sessions} unarchive={portal.unarchive} />
+      <ChatSearch sessions={portal.sessions} snoozed={portal.snoozed} unarchive={portal.unarchive} />
 
     </TooltipProvider>
   )

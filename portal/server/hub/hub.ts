@@ -146,10 +146,20 @@ export class Hub {
     if (this.status.has(session)) this.spawn(() => this.broadcast(this.statusFrame(session)));
   }
 
+  async #isQuiet(session: string) {
+    if (await this.backend("is_archived", session)) return true;
+    try {
+      return Boolean(await this.backend("is_snoozed", session));
+    } catch (error) {
+      if (error instanceof BadRequestError && error.message === "no such call: is_snoozed") return false;
+      throw error;
+    }
+  }
+
   async setStatus(session: string, status: ChatStatus, archived: boolean | null = null) {
     let unread = false;
     if ((status === DONE || status === FAILED) && !this.seen(session)) {
-      unread = !(archived === null ? Boolean(await this.backend("is_archived", session)) : archived);
+      unread = !(archived === null ? await this.#isQuiet(session) : archived);
     }
     if (this.status.get(session) === status && this.unread.has(session) === unread) return;
     this.status.set(session, status);
@@ -205,6 +215,16 @@ export class Hub {
       id: field(row, "id"),
       title: field(row, "title") || field(row, "preview") || "untitled",
       started_at: field(row, "started_at") || 0,
+    }));
+  }
+
+  async snoozed() {
+    const raw = await this.backend("snoozed_sessions");
+    return (Array.isArray(raw) ? raw : []).map((row) => ({
+      id: field(row, "id"),
+      title: field(row, "title") || field(row, "preview") || "untitled",
+      started_at: field(row, "started_at") || 0,
+      snoozed_until: Number(field(row, "snoozed_until") || 0),
     }));
   }
 
@@ -274,6 +294,37 @@ export class Hub {
     }
     await this.broadcast({ kind: "sessions.changed" });
     return { ok: true as const };
+  }
+
+  async snooze(session: string, until: number | null) {
+    await this.portalOnly(session);
+    if (until !== null) {
+      const chat = await this.backend("chat_of", session);
+      if (chat === INBOX) throw new BadRequestError("The Notifications chat can't be snoozed");
+      const now = this.#now();
+      if (!Number.isFinite(until) || until <= now - 5 || until > now + 10 * 365 * 86400) {
+        throw new BadRequestError("Pick a future time");
+      }
+    }
+    await this.backend("set_snooze", session, until);
+    if (until !== null && this.unread.has(session)) {
+      this.unread.delete(session);
+      if (this.status.has(session)) await this.broadcast(this.statusFrame(session));
+    }
+    await this.broadcast({ kind: "sessions.changed" });
+    return { ok: true as const };
+  }
+
+  async snoozeWoke(session: string, title: unknown = "") {
+    if (title) this.titles.set(session, title);
+    const label = strOr(title || this.titles.get(session), "Nako");
+    if (!this.seen(session)) {
+      if (!this.status.has(session)) this.status.set(session, DONE);
+      this.unread.add(session);
+      await this.broadcast(this.statusFrame(session));
+    }
+    this.notify(session, label, "Snooze ended");
+    await this.broadcast({ kind: "sessions.changed" });
   }
 
   async rename(session: string, title: unknown) {

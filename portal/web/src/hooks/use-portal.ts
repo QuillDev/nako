@@ -110,8 +110,8 @@ export function usePortal() {
   const onSessionsArchivedBridge = useCallback((ids: readonly string[]) => onArchivedRef.current(ids), [])
 
   const {
-    sessions, sessionsState, sessionsRef, loadSessions, markSeen, applyLiveStatus, clearDisconnectedStatuses,
-    rename, pin, setGroup, createGroup, updateGroup, deleteGroup, archive, archiveGroup, unarchive,
+    sessions, snoozed, sessionsState, sessionsRef, loadSessions, markSeen, applyLiveStatus, clearDisconnectedStatuses,
+    rename, pin, snooze, unsnooze, setGroup, createGroup, updateGroup, deleteGroup, archive, archiveGroup, unarchive,
   } = usePortalSessions({ act, setConnected, onSessionRenamed: onSessionRenamedBridge, onSessionsArchived: onSessionsArchivedBridge })
 
   const routedSession = route.view === "chat" ? route.session : null
@@ -207,9 +207,9 @@ export function usePortal() {
   }, [])
 
   return {
-    me, setName, boot, refresh, sessions, sessionsState, route, current, live, outbox,
+    me, setName, boot, refresh, sessions, snoozed, sessionsState, route, current, live, outbox,
     connected, agent, linked, error, setError, send, resend, stop, answer,
-    rename, pin, archive, unarchive, archiveGroup, setGroup, createGroup, updateGroup, deleteGroup,
+    rename, pin, snooze, unsnooze, archive, unarchive, archiveGroup, setGroup, createGroup, updateGroup, deleteGroup,
     loadOlder, prefetch, commands, command, notes,
   }
 }

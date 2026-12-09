@@ -8,8 +8,8 @@ use crate::model::{
     GroupOverviewData, Live, LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me,
     ModelChoice, ModelPicks, ModelPreset, ModelSelection, OpenSession, Passkey,
     PortalRequest, ProfilesState, ProviderInfo, QueuedMessage, ReleaseCheckStatus, SearchHit,
-    SecretInfo, ServerReleaseState, SessionRow, TimingsPage, TranscribeResponse, TurnTimeline,
-    UsageData, VoiceSettings,
+    SecretInfo, ServerReleaseState, SessionRow, SnoozedSession, TimingsPage, TranscribeResponse,
+    TurnTimeline, UsageData, VoiceSettings,
 };
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use crate::updater;
@@ -111,6 +111,10 @@ pub enum BackendCmd {
     ArchiveSession {
         session: String,
         archived: bool,
+    },
+    SnoozeSession {
+        session: String,
+        until: Option<f64>,
     },
     RenameSession {
         session: String,
@@ -377,6 +381,7 @@ pub enum BackendEvent {
     HubDisconnected,
     AgentBuild(AgentBuild),
     SessionsLoaded(Vec<SessionRow>),
+    SnoozedSessionsLoaded(Vec<SnoozedSession>),
     ArchivedSessionsLoaded(Vec<ArchivedSession>),
     CommandsLoaded(Vec<CommandItem>),
     DefaultModelLoaded(ModelChoice),
@@ -1090,6 +1095,12 @@ async fn run_worker(
                             Err(e) if e == "401" => emit(BackendEvent::SignedOut),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
+                        if let Ok(rows) = c
+                            .get_json::<Vec<SnoozedSession>>("/api/sessions?snoozed=only")
+                            .await
+                        {
+                            emit(BackendEvent::SnoozedSessionsLoaded(rows));
+                        }
                     });
                 }
             }
@@ -1462,10 +1473,45 @@ async fn run_worker(
                             .await
                         {
                             emit(BackendEvent::Error(e));
-                        } else if let Ok(rows) =
-                            c.get_json::<Vec<SessionRow>>("/api/sessions").await
+                        } else {
+                            if let Ok(rows) =
+                                c.get_json::<Vec<SessionRow>>("/api/sessions").await
+                            {
+                                emit(BackendEvent::SessionsLoaded(rows));
+                            }
+                            if let Ok(rows) = c
+                                .get_json::<Vec<SnoozedSession>>("/api/sessions?snoozed=only")
+                                .await
+                            {
+                                emit(BackendEvent::SnoozedSessionsLoaded(rows));
+                            }
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::SnoozeSession { session, until } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        let path = format!("/api/sessions/{}/snooze", encode_seg(&session));
+                        if let Err(e) = c
+                            .post_json::<Value>(&path, json!({ "until": until }))
+                            .await
                         {
-                            emit(BackendEvent::SessionsLoaded(rows));
+                            emit(BackendEvent::Error(e));
+                        } else {
+                            if let Ok(rows) =
+                                c.get_json::<Vec<SessionRow>>("/api/sessions").await
+                            {
+                                emit(BackendEvent::SessionsLoaded(rows));
+                            }
+                            if let Ok(rows) = c
+                                .get_json::<Vec<SnoozedSession>>("/api/sessions?snoozed=only")
+                                .await
+                            {
+                                emit(BackendEvent::SnoozedSessionsLoaded(rows));
+                            }
                         }
                     });
                 }
@@ -3199,6 +3245,12 @@ fn spawn_initial_loads(
             Ok(rows) => e1(BackendEvent::SessionsLoaded(rows)),
             Err(e) if e == "401" => e1(BackendEvent::SignedOut),
             Err(e) => e1(BackendEvent::Error(e)),
+        }
+        if let Ok(rows) = c1
+            .get_json::<Vec<SnoozedSession>>("/api/sessions?snoozed=only")
+            .await
+        {
+            e1(BackendEvent::SnoozedSessionsLoaded(rows));
         }
     });
 

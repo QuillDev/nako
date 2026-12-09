@@ -40,3 +40,50 @@ export function age(at: number, now = new Date()) {
   if (days < 30) return "this month"
   return "older"
 }
+
+export type SnoozePreset = {
+  id: "1h" | "later" | "tomorrow" | "next-week"
+  label: string
+  until: number
+}
+
+// Local-time presets for the snooze modal. Every preset is strictly in the future.
+export function snoozePresets(now = new Date()): SnoozePreset[] {
+  const in1h = new Date(now.getTime() + 3_600_000)
+  in1h.setSeconds(0, 0)
+
+  const laterToday = now.getHours() < 17
+    ? new Date(now.getFullYear(), now.getMonth(), now.getDate(), 18, 0, 0, 0)
+    : new Date(now.getTime() + 3 * 3_600_000)
+  if (now.getHours() >= 17) laterToday.setSeconds(0, 0)
+
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 9, 0, 0, 0)
+
+  const day = now.getDay() // 0 = Sun, 1 = Mon, ...
+  const daysUntilMon = day === 1 ? 7 : (8 - day) % 7
+  const nextWeek = new Date(now.getFullYear(), now.getMonth(), now.getDate() + daysUntilMon, 9, 0, 0, 0)
+
+  return [
+    { id: "1h", label: "In 1 hour", until: Math.floor(in1h.getTime() / 1000) },
+    { id: "later", label: now.getHours() < 17 ? "Later today" : "In 3 hours", until: Math.floor(laterToday.getTime() / 1000) },
+    { id: "tomorrow", label: "Tomorrow morning", until: Math.floor(tomorrow.getTime() / 1000) },
+    { id: "next-week", label: "Next week", until: Math.floor(nextWeek.getTime() / 1000) },
+  ]
+}
+
+// Compact local wake-up time for snoozed rows and presets: "4:15 PM", "Thu, 9:00 AM", or "Dec 18, 9:00 AM".
+export function formatSnoozeTime(until: number, now = new Date()) {
+  const target = new Date(until * 1000)
+  const ahead = Math.round((midnight(target) - midnight(now)) / 86_400_000)
+  if (ahead <= 0) return clock(target)
+  if (ahead < 7) {
+    const weekday = target.toLocaleDateString([], { weekday: "short" })
+    return `${weekday}, ${clock(target)}`
+  }
+  const date = target.toLocaleDateString([], {
+    month: "short",
+    day: "numeric",
+    ...(target.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
+  })
+  return `${date}, ${clock(target)}`
+}

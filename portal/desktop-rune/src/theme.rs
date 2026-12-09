@@ -35,6 +35,16 @@ pub fn accent_soft(k: &Kit) -> Color {
     k.c.bg_accent.alpha(if k.dark { 0.16 } else { 0.12 })
 }
 
+/// Variant of `k` whose `ButtonVariant::Submit` paints a solid destructive red fill with white
+/// text (since `rune_kit::ButtonVariant::Danger` uses a neutral surface with red text).
+pub fn danger_submit_kit(k: &Kit) -> Kit {
+    let mut dk = k.clone();
+    dk.c.bg_icon_button_contrast = rgb(0xdc2626);
+    dk.c.submit_fg = rgb(0xffffff);
+    dk.c.submit_icon = rgb(0xffffff);
+    dk
+}
+
 /// Subtle user message bubble fill matching `portal/web`.
 pub fn user_bubble(k: &Kit) -> Color {
     if k.dark {
@@ -146,13 +156,13 @@ pub fn nako_kit(dark: bool) -> Kit {
     kit.c.surface_float = popover;
     kit.c.surface_hover = hover;
 
-    // Borders
+    // Borders (focus outlines stay neutral; no pink rings)
     kit.c.border_muted = border;
     kit.c.border_weak = border;
     kit.c.border_base = border;
     kit.c.border_strong = border_strong;
     kit.c.border_active = primary;
-    kit.c.border_focus = primary.alpha(0.65);
+    kit.c.border_focus = border_strong;
 
     // Text & icons
     kit.c.text_base = fg;
@@ -174,7 +184,7 @@ pub fn nako_kit(dark: bool) -> Kit {
     kit.c.icon_accent = primary;
     kit.c.submit_fg = rgb(0xffffff);
     kit.c.submit_icon = rgb(0xffffff);
-    kit.c.submit_highlight = rgb(0xffffff).alpha(0.16);
+    kit.c.submit_highlight = Color::TRANSPARENT;
     kit.c.submit_hover = rgb(0xffffff).alpha(0.10);
     kit.c.knob = rgb(0xffffff);
     kit.c.knob_on = rgb(0xffffff);
@@ -218,6 +228,91 @@ pub fn nako_kit(dark: bool) -> Kit {
     kit.glyph.eye = &icons::EYE;
     kit.glyph.eye_off = &icons::EYE_OFF;
     kit.glyph.circle_x = &icons::CIRCLE_X;
+
+    // Softer, ERP-inspired corner radii across controls.
+    kit.radius = rune_kit::Radius {
+        xs: 4.0,
+        sm: 6.0,
+        md: 10.0,
+        lg: 12.0,
+        xl: 16.0,
+    };
+
+    // Pill-rounded inputs and buttons across every control (matching ERP's 16px+ rounded-xl feel).
+    kit.metrics.field = Some(rune_kit::FieldMetrics {
+        height: 34.0,
+        large_height: 36.0,
+        padding_x: 14.0,
+        radius: 18.0,
+        ..rune_kit::FieldMetrics::kit(&kit)
+    });
+    kit.metrics.text_area = Some(rune_kit::TextAreaMetrics {
+        padding: 12.0,
+        ..rune_kit::TextAreaMetrics::kit(&kit)
+    });
+    kit.metrics.button = Some(rune_kit::BySize {
+        mini: rune_kit::ButtonMetrics {
+            height: 18.0,
+            padding_x: 8.0,
+            radius: 9.0,
+            icon: 12.0,
+        },
+        small: rune_kit::ButtonMetrics {
+            height: 24.0,
+            padding_x: 11.0,
+            radius: 12.0,
+            icon: 14.0,
+        },
+        regular: rune_kit::ButtonMetrics {
+            height: 28.0,
+            padding_x: 14.0,
+            radius: 14.0,
+            icon: 16.0,
+        },
+        large: rune_kit::ButtonMetrics {
+            height: 34.0,
+            padding_x: 16.0,
+            radius: 17.0,
+            icon: 16.0,
+        },
+        extra_large: rune_kit::ButtonMetrics {
+            height: 40.0,
+            padding_x: 20.0,
+            radius: 20.0,
+            icon: 16.0,
+        },
+    });
+    kit.metrics.icon_button = Some(rune_kit::BySize {
+        mini: rune_kit::IconButtonMetrics {
+            size: 16.0,
+            radius: 8.0,
+            icon: 12.0,
+        },
+        small: rune_kit::IconButtonMetrics {
+            size: 20.0,
+            radius: 10.0,
+            icon: 16.0,
+        },
+        regular: rune_kit::IconButtonMetrics {
+            size: 24.0,
+            radius: 12.0,
+            icon: 16.0,
+        },
+        large: rune_kit::IconButtonMetrics {
+            size: 28.0,
+            radius: 14.0,
+            icon: 16.0,
+        },
+        extra_large: rune_kit::IconButtonMetrics {
+            size: 36.0,
+            radius: 18.0,
+            icon: 18.0,
+        },
+    });
+    kit.metrics.segmented = Some(rune_kit::SegmentedMetrics {
+        radius: 14.0,
+        ..rune_kit::SegmentedMetrics::kit(&kit)
+    });
 
     // Slimmer progress bars matching portal/web usage bars.
     kit.metrics.progress = Some(rune_kit::ProgressMetrics {

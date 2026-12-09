@@ -261,9 +261,10 @@ pub fn parse_portal_target(href: &str, origin: &str) -> Option<PortalTarget> {
     None
 }
 
-fn portal_chat_id_of(href: &str, origin: &str) -> Option<String> {
+fn portal_ref_tag_of(href: &str, origin: &str) -> Option<String> {
     match parse_portal_target(href, origin) {
-        Some(PortalTarget::Chat(id)) => Some(id),
+        Some(PortalTarget::Chat(id)) => Some(format!("@session:{id}")),
+        Some(PortalTarget::Group(id)) => Some(format!("@group:{id}")),
         _ => None,
     }
 }
@@ -276,14 +277,14 @@ fn is_word_or_slash(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'/'
 }
 
-/// Converts bare same-origin portal chat links (`https://portal.nako.bot/#/c/<id>`,
-/// `https://portal.nako.bot/beta/#/c/<id>`, `<url>`, `[url](url)`, bare `#/c/<id>`) outside
-/// fenced code blocks and inline code spans into `@session:<id>` tags.
+/// Converts same-origin portal chat and group links (`https://portal.nako.bot/#/c/<id>`,
+/// `https://portal.nako.bot/#/g/<id>`, `https://portal.nako.bot/beta/#/c/<id>`, `<url>`,
+/// `[label](url)`, bare `#/c/<id>` or `#/g/<id>`) outside fenced code blocks and inline code
+/// spans into `@session:<id>` / `@group:<id>` tags.
 ///
-/// Explicit custom-labeled markdown links (`[custom label](https://portal.nako.bot/#/c/<id>)`)
-/// are kept intact so they keep their custom text while still navigating in-app on click.
+/// Other portal links (docs, settings) and external links stay intact with their custom labels.
 pub fn normalize_portal_chat_links<'a>(text: &'a str, origin: &str) -> Cow<'a, str> {
-    if !text.contains("#/c/") {
+    if !text.contains("#/c/") && !text.contains("#/g/") {
         return Cow::Borrowed(text);
     }
     let expected_origin = normalize_origin(origin);
@@ -372,43 +373,43 @@ pub fn normalize_portal_chat_links<'a>(text: &'a str, origin: &str) -> Cow<'a, s
             continue;
         }
 
-        // Case 1: Markdown link `[label](url)` where label == url and url is a portal chat URL.
+        // Case 1: Markdown link `[label](url)` pointing to a portal chat or group URL.
         if b == b'['
             && (i == 0 || bytes[i - 1] != b'!')
-            && let Some((end, chat_id)) = match_self_labeled_chat_link(text, i, &expected_origin)
+            && let Some((end, tag)) = match_portal_ref_markdown_link(text, i, &expected_origin)
         {
             if out.is_empty() {
                 out.reserve(len);
             }
             out.push_str(&text[copied..i]);
-            out.push_str("@session:");
-            out.push_str(&chat_id);
+            out.push_str(&tag);
             copied = end;
             i = end;
             continue;
         }
 
-        // Case 2: Angle-bracket autolink `<https://portal.nako.bot/#/c/<id>>`.
+        // Case 2: Angle-bracket autolink `<https://portal.nako.bot/#/c/<id>>` or `#/g/<id>`.
         if b == b'<'
-            && let Some((end, chat_id)) = match_angle_chat_link(text, i, &expected_origin)
+            && let Some((end, tag)) = match_angle_portal_ref_link(text, i, &expected_origin)
         {
             if out.is_empty() {
                 out.reserve(len);
             }
             out.push_str(&text[copied..i]);
-            out.push_str("@session:");
-            out.push_str(&chat_id);
+            out.push_str(&tag);
             copied = end;
             i = end;
             continue;
         }
 
-        // Case 3: Bare same-origin URL `https://.../#/c/<id>` or bare relative `#/c/<id>` / `/#/c/<id>`.
+        // Case 3: Bare same-origin URL `https://.../#/c/<id>` / `#/g/<id>` or relative `#/c/<id>` / `#/g/<id>`.
         let is_http =
             bytes[i..].starts_with(b"https://") || bytes[i..].starts_with(b"http://");
-        let is_rel_chat =
-            bytes[i..].starts_with(b"#/c/") || bytes[i..].starts_with(b"/#/c/");
-        if (is_http || is_rel_chat) && !preceded_by_link_open(bytes, i) {
+        let is_rel_ref = bytes[i..].starts_with(b"#/c/")
+            || bytes[i..].starts_with(b"/#/c/")
+            || bytes[i..].starts_with(b"#/g/")
+            || bytes[i..].starts_with(b"/#/g/");
+        if (is_http || is_rel_ref) && !preceded_by_link_open(bytes, i) {
             let prev_ok = i == 0 || (!is_word_or_slash(bytes[i - 1]) && bytes[i - 1] != b'<');
             if prev_ok {
                 let mut end = i;
@@ -424,14 +425,13 @@ pub fn normalize_portal_chat_links<'a>(text: &'a str, origin: &str) -> Cow<'a, s
                     trimmed_end -= 1;
                 }
                 if trimmed_end > i
-                    && let Some(chat_id) = portal_chat_id_of(&text[i..trimmed_end], &expected_origin)
+                    && let Some(tag) = portal_ref_tag_of(&text[i..trimmed_end], &expected_origin)
                 {
                     if out.is_empty() {
                         out.reserve(len);
                     }
                     out.push_str(&text[copied..i]);
-                    out.push_str("@session:");
-                    out.push_str(&chat_id);
+                    out.push_str(&tag);
                     copied = trimmed_end;
                     i = trimmed_end;
                     continue;
@@ -472,35 +472,36 @@ fn find_closing_ticks(bytes: &[u8], mut i: usize, ticks: usize) -> Option<usize>
     None
 }
 
-fn match_angle_chat_link(text: &str, start: usize, origin: &str) -> Option<(usize, String)> {
+fn match_angle_portal_ref_link(text: &str, start: usize, origin: &str) -> Option<(usize, String)> {
     let rest = &text[start + 1..];
     let close = rest.find('>')?;
     let inner = &rest[..close];
     if inner.bytes().any(|b| b.is_ascii_whitespace() || b == b'<') {
         return None;
     }
-    let chat_id = portal_chat_id_of(inner, origin)?;
-    Some((start + 1 + close + 1, chat_id))
+    let tag = portal_ref_tag_of(inner, origin)?;
+    Some((start + 1 + close + 1, tag))
 }
 
-fn match_self_labeled_chat_link(text: &str, start: usize, origin: &str) -> Option<(usize, String)> {
+fn match_portal_ref_markdown_link(text: &str, start: usize, origin: &str) -> Option<(usize, String)> {
     let rest = &text[start + 1..];
     let label_end = rest.find("](")?;
     let label = &rest[..label_end];
-    if label.contains('\n') || label.contains('[') {
+    if label.contains('\n') || label.contains('[') || label.contains(']') {
         return None;
     }
     let after_open = &rest[label_end + 2..];
     let dest_end = after_open.find(')')?;
-    let dest = &after_open[..dest_end];
+    let raw_dest = after_open[..dest_end].trim();
+    let dest = raw_dest
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(raw_dest);
     if dest.bytes().any(|b| b.is_ascii_whitespace()) {
         return None;
     }
-    if label.trim() != dest.trim() {
-        return None;
-    }
-    let chat_id = portal_chat_id_of(dest, origin)?;
-    Some((start + 1 + label_end + 2 + dest_end + 1, chat_id))
+    let tag = portal_ref_tag_of(dest, origin)?;
+    Some((start + 1 + label_end + 2 + dest_end + 1, tag))
 }
 
 /// A resolved `@session:` or `@group:` mention found inside plain text.
@@ -698,9 +699,17 @@ mod tests {
             ),
             "@session:ses-3"
         );
-        // Custom markdown label stays intact.
-        let custom = "[lease thread](https://portal.nako.bot/#/c/ses-4)";
-        assert_eq!(normalize_portal_chat_links(custom, origin), custom);
+        // Custom-labeled portal chat and group links are normalized into tags too.
+        assert_eq!(
+            normalize_portal_chat_links(
+                "see [note] and [lease thread](https://portal.nako.bot/#/c/ses-4) in [rune team](https://portal.nako.bot/#/g/grp-rune) or https://portal.nako.bot/#/g/grp-2",
+                origin
+            ),
+            "see [note] and @session:ses-4 in @group:grp-rune or @group:grp-2"
+        );
+        // Non-chat/group portal links and external links keep their custom labels.
+        let non_ref = "[docs](https://portal.nako.bot/#/docs) and [ext](https://example.com/#/c/ses-8)";
+        assert_eq!(normalize_portal_chat_links(non_ref, origin), non_ref);
         // Inline code and fenced code blocks stay untouched.
         let code = "keep `https://portal.nako.bot/#/c/ses-5` and\n```\nhttps://portal.nako.bot/#/c/ses-6\n```\nbut link https://portal.nako.bot/#/c/ses-7";
         assert_eq!(

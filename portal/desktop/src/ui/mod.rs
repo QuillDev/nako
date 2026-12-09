@@ -142,6 +142,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 Screen::Connect => connect::connect_screen(s, &k, cx),
                 Screen::SignIn => connect::signin_screen(s, &k, cx),
                 Screen::Main => main_shell(s, &k, cx, &mut layer),
+                Screen::ApproveDesktop => connect::approve_desktop_screen(s, &k, cx),
             }
         };
 

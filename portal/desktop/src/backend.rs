@@ -64,6 +64,22 @@ pub enum BackendCmd {
         origin: String,
     },
     CancelSignIn,
+    /// Web: sign in with a passkey, or make one (`setup` is a first-passkey link's token).
+    #[cfg(target_arch = "wasm32")]
+    PasskeySignIn {
+        origin: String,
+    },
+    #[cfg(target_arch = "wasm32")]
+    PasskeyCreate {
+        origin: String,
+        setup: Option<String>,
+    },
+    /// Web: approve the desktop app's sign-in and hand its code to the app's loopback port.
+    #[cfg(target_arch = "wasm32")]
+    ApproveDesktop {
+        origin: String,
+        link: crate::links::DesktopLink,
+    },
     RefreshSessions,
     LoadArchivedSessions,
     LoadSession {
@@ -376,6 +392,9 @@ pub enum BackendEvent {
         cookie: String,
     },
     SignInFailed(String),
+    /// Web: a passkey ceremony finished; the browser now holds the login cookie.
+    #[cfg(target_arch = "wasm32")]
+    PasskeyDone,
     WsLinked(bool),
     HubConnected(Option<AgentBuild>),
     HubDisconnected,
@@ -1092,6 +1111,54 @@ async fn run_worker(
                 if let Some(handle) = signin_abort.take() {
                     handle.abort();
                 }
+            }
+
+            #[cfg(target_arch = "wasm32")]
+            BackendCmd::PasskeySignIn { origin } => {
+                let emit = emit.clone();
+                spawn_task(async move {
+                    let c = SessionCreds::new(origin, None);
+                    match passkey_sign_in(&c).await {
+                        Ok(()) => emit(BackendEvent::PasskeyDone),
+                        Err(e) => emit(BackendEvent::SignInFailed(e)),
+                    }
+                });
+            }
+
+            #[cfg(target_arch = "wasm32")]
+            BackendCmd::PasskeyCreate { origin, setup } => {
+                let emit = emit.clone();
+                spawn_task(async move {
+                    let c = SessionCreds::new(origin, None);
+                    match passkey_create(&c, setup).await {
+                        Ok(()) => emit(BackendEvent::PasskeyDone),
+                        Err(e) => emit(BackendEvent::SignInFailed(e)),
+                    }
+                });
+            }
+
+            #[cfg(target_arch = "wasm32")]
+            BackendCmd::ApproveDesktop { origin, link } => {
+                let emit = emit.clone();
+                spawn_task(async move {
+                    let c = SessionCreds::new(origin, None);
+                    let body = json!({ "challenge": link.challenge });
+                    match c.post_json::<Value>("/api/desktop/link", body).await {
+                        Ok(v) => {
+                            let code = v["code"].as_str().unwrap_or_default();
+                            let query = url::form_urlencoded::Serializer::new(String::new())
+                                .append_pair("code", code)
+                                .append_pair("state", &link.state)
+                                .finish();
+                            let target = format!("http://127.0.0.1:{}/callback?{query}", link.port);
+                            if let Some(w) = web_sys::window() {
+                                let _ = w.location().set_href(&target);
+                            }
+                        }
+                        Err(e) if e == "401" => emit(BackendEvent::SignedOut),
+                        Err(e) => emit(BackendEvent::SignInFailed(e)),
+                    }
+                });
             }
 
             BackendCmd::RefreshSessions => {
@@ -3127,6 +3194,26 @@ async fn run_worker(
             }
         }
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn passkey_sign_in(c: &SessionCreds) -> Result<(), String> {
+    let options: Value = c.post_json("/api/login/options", json!({})).await?;
+    let credential = crate::web_auth::get_credential(&options["publicKey"]).await?;
+    let body = json!({ "challenge_id": options["challenge_id"], "credential": credential });
+    c.post_json::<Value>("/api/login/finish", body).await.map(|_| ())
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn passkey_create(c: &SessionCreds, setup: Option<String>) -> Result<(), String> {
+    let options: Value = c.post_json("/api/register/options", json!({ "setup": setup })).await?;
+    let credential = crate::web_auth::create_credential(&options["publicKey"]).await?;
+    let body = json!({
+        "challenge_id": options["challenge_id"],
+        "label": crate::web_auth::device_label(),
+        "credential": credential,
+    });
+    c.post_json::<Value>("/api/register/finish", body).await.map(|_| ())
 }
 
 async fn run_server_release_poll(

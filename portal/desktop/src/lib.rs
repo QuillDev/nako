@@ -11,6 +11,8 @@ mod model;
 mod state;
 mod theme;
 mod ui;
+#[cfg(target_arch = "wasm32")]
+mod web_auth;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub mod updater;
 #[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android"))))]

@@ -36,6 +36,8 @@ pub enum Screen {
     Connect,
     SignIn,
     Main,
+    /// Web: approve a desktop app's sign-in (`#/desktop?...`).
+    ApproveDesktop,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -382,6 +384,8 @@ pub struct AppState {
     pub agent: Option<AgentBuild>,
     pub signing_in: bool,
     pub auth_error: Option<String>,
+    /// Web: the sign-in address the page opened with (first-passkey setup or desktop approval).
+    pub auth_link: Option<crate::links::AuthLink>,
     pub banner_error: Option<String>,
 
     // Sidebar state
@@ -492,6 +496,15 @@ impl AppState {
         let avatar_image = image_cache.load(Arc::<[u8]>::from(NAKO_AVATAR_PNG));
         let antigravity_image = image_cache.svg(Arc::<[u8]>::from(ANTIGRAVITY_SVG), 48.0, 2.0);
 
+        #[cfg(target_arch = "wasm32")]
+        let auth_link = crate::links::parse_auth_hash(&crate::web_auth::page_hash());
+        #[cfg(not(target_arch = "wasm32"))]
+        let auth_link = None;
+        let mut auth_error = None;
+        if auth_link == Some(crate::links::AuthLink::SignInFailed) {
+            auth_error = Some("That sign-in didn't go through. Try again.".to_owned());
+        }
+
         let screen = if cfg!(target_arch = "wasm32")
             || (config.origin.is_some() && config.cookie.is_some())
         {
@@ -519,7 +532,8 @@ impl AppState {
             connection_settled: false,
             agent: None,
             signing_in: false,
-            auth_error: None,
+            auth_error,
+            auth_link,
             banner_error: None,
             sessions: Vec::new(),
             snoozed_sessions: Vec::new(),
@@ -614,14 +628,40 @@ impl AppState {
         }
     }
 
-    pub fn retry_web_connect(&mut self) {
+    #[cfg(target_arch = "wasm32")]
+    pub fn passkey_sign_in(&mut self) {
+        self.signing_in = true;
         self.auth_error = None;
-        self.screen = Screen::Main;
         let origin = self.origin_str();
-        self.send_cmd(BackendCmd::Connect {
-            origin,
-            cookie: None,
-        });
+        match self.auth_link.clone() {
+            Some(crate::links::AuthLink::Setup(token)) => self.send_cmd(BackendCmd::PasskeyCreate {
+                origin,
+                setup: Some(token),
+            }),
+            _ => self.send_cmd(BackendCmd::PasskeySignIn { origin }),
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn approve_desktop(&mut self) {
+        if let Some(crate::links::AuthLink::Desktop(Some(link))) = self.auth_link.clone() {
+            self.signing_in = true;
+            self.auth_error = None;
+            let origin = self.origin_str();
+            self.send_cmd(BackendCmd::ApproveDesktop { origin, link });
+        }
+    }
+
+    /// Leaves a sign-in address for the normal app.
+    pub fn finish_auth_link(&mut self) {
+        self.auth_link = None;
+        self.signing_in = false;
+        self.auth_error = None;
+        #[cfg(target_arch = "wasm32")]
+        crate::web_auth::clear_page_hash();
+        if self.screen == Screen::ApproveDesktop {
+            self.screen = Screen::Main;
+        }
     }
 
     pub fn send_cmd(&self, cmd: BackendCmd) {
@@ -2517,7 +2557,13 @@ impl AppState {
                     self.settings.name_input = TextEdit::new(name.clone());
                 }
                 self.me = Some(me);
-                if signed_in {
+                if signed_in && matches!(self.auth_link, Some(crate::links::AuthLink::Desktop(_))) {
+                    self.screen = Screen::ApproveDesktop;
+                    self.signing_in = false;
+                } else if signed_in {
+                    if self.auth_link.is_some() {
+                        self.finish_auth_link();
+                    }
                     self.screen = Screen::Main;
                     self.signing_in = false;
                     self.auth_error = None;
@@ -2566,6 +2612,22 @@ impl AppState {
             BackendEvent::SignInFailed(err) => {
                 self.signing_in = false;
                 self.auth_error = Some(err);
+            }
+            #[cfg(target_arch = "wasm32")]
+            BackendEvent::PasskeyDone => {
+                self.signing_in = false;
+                if matches!(
+                    self.auth_link,
+                    Some(crate::links::AuthLink::Setup(_) | crate::links::AuthLink::SignInFailed)
+                ) {
+                    self.finish_auth_link();
+                }
+                self.screen = Screen::Main;
+                let origin = self.origin_str();
+                self.send_cmd(BackendCmd::Connect {
+                    origin,
+                    cookie: None,
+                });
             }
             BackendEvent::WsLinked(linked) => {
                 self.linked = linked;

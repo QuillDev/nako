@@ -14,7 +14,7 @@ use crate::model::{
     OutboxItem, Passkey, PortalRequest, ProfilesState, ProviderAccount, ProviderInfo,
     QueuedMessage, ReleaseCheckStatus, RunningServerUpdate, SearchHit, SecretInfo,
     ServerReleaseState, SessionRow, TurnStep, TurnTimeline, TurnTimingRow, UsageAccount, UsageData,
-    UsageProvider, UsageResetOption, UsageResets, UsageWindow, VoiceSettings, is_image_path,
+    UsageProvider, UsageResetOption, UsageResets, UsageWindow, VoiceProviderInfo, VoiceSettings, is_image_path,
     latest_mini_messages, promote_steered_message, prune_outbox, upsert_queued,
 };
 use rune::{ClipboardContent, FileHandle, Image, ImageCache, PointerPress, TextEdit, Tx};
@@ -138,6 +138,7 @@ pub enum ActiveModal {
     ConfirmPurgeDesktop {
         name: String,
     },
+    ManagePresets,
     EditPreset(ModelPreset),
     ProviderDetail {
         slug: String,
@@ -176,6 +177,9 @@ pub enum ActivePopover {
     DefaultModelPicker,
     SlackJudgePicker,
     DictationModelPicker,
+    ProfilePicker,
+    VoicePicker,
+    VoiceSpeedPicker,
     VersionDetails,
 }
 
@@ -210,6 +214,10 @@ pub struct SettingsState {
     pub profiles: Option<ProfilesState>,
     pub slack_judge: Option<ModelChoice>,
     pub voice: Option<VoiceSettings>,
+    /// The preset whose trash was pressed and now shows Delete / Cancel.
+    pub preset_delete_confirm: Option<String>,
+    /// The preset editor was opened from Manage presets and goes back there when it closes.
+    pub preset_editor_from_manage: bool,
     pub default_model_filter: TextEdit,
     pub dictation_model_filter: TextEdit,
     // Preset editor inputs
@@ -2180,7 +2188,22 @@ impl AppState {
         self.settings.preset_instructions_input =
             TextEdit::new(base.instructions.clone().unwrap_or_default());
         self.settings.preset_model_filter = TextEdit::default();
+        self.settings.preset_editor_from_manage = matches!(self.modal, ActiveModal::ManagePresets);
         self.modal = ActiveModal::EditPreset(base);
+    }
+
+    pub fn open_manage_presets(&mut self) {
+        self.settings.preset_delete_confirm = None;
+        self.modal = ActiveModal::ManagePresets;
+    }
+
+    /// Closes the preset editor, back to Manage presets when it was opened from there.
+    pub fn close_preset_editor(&mut self) {
+        if std::mem::take(&mut self.settings.preset_editor_from_manage) {
+            self.open_manage_presets();
+        } else {
+            self.modal = ActiveModal::None;
+        }
     }
 
     pub fn save_editing_preset(&mut self) {
@@ -2196,7 +2219,7 @@ impl AppState {
         preset.icon = self.settings.preset_icon_input.text.trim().to_owned();
         let instr = self.settings.preset_instructions_input.text.trim().to_owned();
         preset.instructions = (!instr.is_empty()).then_some(instr);
-        self.modal = ActiveModal::None;
+        self.close_preset_editor();
         if self.demo_mode {
             if let Some(existing) = self
                 .model_picks
@@ -3419,6 +3442,19 @@ impl AppState {
         self.settings.profiles = Some(ProfilesState {
             profile: "default".into(),
             profiles: vec!["default".into(), "work".into()],
+        });
+        self.settings.voice = Some(VoiceSettings {
+            active: Some("voice-demo".into()),
+            speed: 1.0,
+            kinds: vec![],
+            providers: vec![VoiceProviderInfo {
+                id: "voice-demo".into(),
+                kind: "elevenlabs".into(),
+                model: "eleven_flash_v2_5".into(),
+                voice: "demo-voice".into(),
+                voice_name: "Aria".into(),
+                has_key: true,
+            }],
         });
         self.settings.passkeys = vec![Passkey {
             id: "pk-1".into(),

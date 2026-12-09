@@ -1,5 +1,6 @@
 mod integrations;
 mod models;
+pub use models::presets_list;
 mod observability;
 
 use crate::backend::BackendCmd;

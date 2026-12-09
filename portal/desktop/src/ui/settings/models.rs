@@ -7,57 +7,42 @@ use crate::state::{ActivePopover, AppState, short_model_name};
 use crate::ui::preset_picker::{self, PresetPickerConfig, PresetPickerReset};
 use rune::{Color, El, ScrollSpec, TextEdit, col, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Kit, Placement, Popover, SegmentedControl, Switch,
-    TextInput,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover,
+    Switch, TextInput,
 };
+
+/// The presets dialog shows five rows and half of a sixth, fading under the edge, so a longer
+/// list reads as one that scrolls.
+const PRESETS_SHOWN: f32 = 5.5;
+const PRESET_ROW_H: f32 = 52.0;
+const PRESET_ROW_GAP: f32 = 2.0;
+const VOICE_SPEEDS: [(f64, &str); 4] = [(0.9, "0.9x"), (1.0, "1.0x"), (1.15, "1.15x"), (1.25, "1.25x")];
 
 pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut out = col().w_full().gap(6.0);
 
-    // 1. Reply signoff
-    out = out.child(setting_row(
-        "Reply signoff",
-        k,
-        Switch::new(s.settings.signoff_on)
-            .label("Reply signoff")
-            .hide_label()
-            .on_toggle(|s: &mut AppState| {
-                let on = !s.settings.signoff_on;
-                s.settings.signoff_on = on;
-                if !s.demo_mode {
-                    s.send_cmd(BackendCmd::SetSignoff { on });
-                }
-            })
-            .build(k),
-    ));
-
-    // 2. Active profile (when multiple profiles exist)
+    // Profile first: every setting below belongs to it.
     if let Some(ref profiles) = s.settings.profiles
         && profiles.profiles.len() > 1
     {
-        let labels = profiles.profiles.clone();
-        let active_idx = labels.iter().position(|p| *p == profiles.profile);
-        let names = labels.clone();
-        let seg = SegmentedControl::new(&labels, active_idx)
-            .label("Profile")
-            .fit()
-            .on_pick(move |s: &mut AppState, idx, _| {
-                if let Some(pname) = names.get(idx) {
-                    if let Some(ref mut pr) = s.settings.profiles {
-                        pr.profile = pname.clone();
-                    }
-                    if !s.demo_mode {
-                        s.send_cmd(BackendCmd::SetProfile {
-                            profile: pname.clone(),
-                        });
-                    }
-                }
-            })
-            .build(k);
-        out = out.child(setting_row("Profile", k, seg));
+        let picker = dropdown(
+            s,
+            k,
+            layer,
+            Dropdown {
+                key: "profile",
+                popover: ActivePopover::ProfilePicker,
+                a11y: "Choose profile",
+                label: profiles.profile.clone(),
+                options: profiles.profiles.iter().map(|p| (p.clone(), p.clone())).collect(),
+                current: profiles.profile.clone(),
+                on_pick: pick_profile,
+            },
+        );
+        out = out.child(setting_row("Profile", k, picker));
     }
 
-    // 3. Default model picker (presets only)
+    // Default model picker (presets only)
     let def_preset = s
         .default_model
         .as_ref()
@@ -77,41 +62,21 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             })
             .unwrap_or_else(|| "Loading...".to_owned())
     };
-
-    let def_open = matches!(s.popover, ActivePopover::DefaultModelPicker);
-    let mut def_trigger = row()
-        .key("default-model-trigger")
-        .role("button")
-        .label("Choose default preset")
-        .focusable(true)
-        .center_y()
-        .gap(6.0)
-        .px(10.0)
-        .py(5.0)
-        .radius(6.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_base)
-        .hover_fill(k.c.hover)
-        .on_press(|s: &mut AppState| {
-            let next = !matches!(s.popover, ActivePopover::DefaultModelPicker);
-            s.close_popovers();
-            if next {
-                s.popover = ActivePopover::DefaultModelPicker;
-                if !s.demo_mode {
-                    s.send_cmd(BackendCmd::RefreshModelPicks);
-                }
-            }
-        });
-    if let Some(glyph) = def_preset.and_then(|p| preset_picker::preset_icon_el(&p.icon, k)) {
-        def_trigger = def_trigger.child(glyph);
-    }
-    def_trigger = def_trigger
-        .child(text(def_label).font(k.ty.text_small).color(k.c.text_base))
-        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(k.c.icon_muted));
-
+    let def_trigger = pill_trigger(
+        "default-model-trigger",
+        "Choose default preset",
+        def_label,
+        def_preset.and_then(|p| preset_picker::preset_icon_el(&p.icon, k)),
+        k,
+    )
+    .on_press(|s: &mut AppState| {
+        if toggle_popover(s, ActivePopover::DefaultModelPicker) && !s.demo_mode {
+            s.send_cmd(BackendCmd::RefreshModelPicks);
+        }
+    });
     let def_picker = Popover::new("default-model-popover")
         .trigger(def_trigger)
-        .open(def_open)
+        .open(matches!(s.popover, ActivePopover::DefaultModelPicker))
         .placement(Placement::BottomEnd)
         .gutter(6.0)
         .width(320.0)
@@ -120,10 +85,9 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_close(|s: &mut AppState| s.close_popovers())
         .child(preset_picker_body(s, k, false))
         .build(k, layer);
-
     out = out.child(setting_row("Default model", k, def_picker));
 
-    // 4. Slack triage judge preset
+    // Slack triage judge preset
     let judge_preset = s
         .settings
         .slack_judge
@@ -133,41 +97,21 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let judge_label = judge_preset
         .map(|p| p.name.clone())
         .unwrap_or_else(|| "Chat's model".to_owned());
-
-    let judge_open = matches!(s.popover, ActivePopover::SlackJudgePicker);
-    let mut judge_trigger = row()
-        .key("slack-judge-trigger")
-        .role("button")
-        .label("Choose Slack judge preset")
-        .focusable(true)
-        .center_y()
-        .gap(6.0)
-        .px(10.0)
-        .py(5.0)
-        .radius(6.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_base)
-        .hover_fill(k.c.hover)
-        .on_press(|s: &mut AppState| {
-            let next = !matches!(s.popover, ActivePopover::SlackJudgePicker);
-            s.close_popovers();
-            if next {
-                s.popover = ActivePopover::SlackJudgePicker;
-                if !s.demo_mode {
-                    s.send_cmd(BackendCmd::RefreshModelPicks);
-                }
-            }
-        });
-    if let Some(glyph) = judge_preset.and_then(|p| preset_picker::preset_icon_el(&p.icon, k)) {
-        judge_trigger = judge_trigger.child(glyph);
-    }
-    judge_trigger = judge_trigger
-        .child(text(judge_label).font(k.ty.text_small).color(k.c.text_base))
-        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(k.c.icon_muted));
-
+    let judge_trigger = pill_trigger(
+        "slack-judge-trigger",
+        "Choose Slack judge preset",
+        judge_label,
+        judge_preset.and_then(|p| preset_picker::preset_icon_el(&p.icon, k)),
+        k,
+    )
+    .on_press(|s: &mut AppState| {
+        if toggle_popover(s, ActivePopover::SlackJudgePicker) && !s.demo_mode {
+            s.send_cmd(BackendCmd::RefreshModelPicks);
+        }
+    });
     let judge_picker = Popover::new("slack-judge-popover")
         .trigger(judge_trigger)
-        .open(judge_open)
+        .open(matches!(s.popover, ActivePopover::SlackJudgePicker))
         .placement(Placement::BottomEnd)
         .gutter(6.0)
         .width(320.0)
@@ -176,177 +120,16 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_close(|s: &mut AppState| s.close_popovers())
         .child(preset_picker_body(s, k, true))
         .build(k, layer);
-
     out = out.child(setting_row("Slack triage judge", k, judge_picker));
 
-    // 5. Presets (flat list, matching portal/web)
-    out = out.child(
-        row()
-            .w_full()
-            .center_y()
-            .justify_between()
-            .pt(14.0)
-            .pb(2.0)
-            .child(text("Presets").font(k.ty.small).color(k.c.text_muted))
-            .child(
-                Button::new("New preset")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut AppState| s.start_edit_preset(None))
-                    .build(k),
-            ),
-    );
+    out = out.child(presets_row(k));
+    out = out.child(replies_section(s, k, layer));
 
-    if s.model_picks.presets.is_empty() {
-        out = out.child(
-            text("No saved presets yet.")
-                .font(k.ty.text_small)
-                .color(k.c.text_muted),
-        );
-    } else {
-        for preset in &s.model_picks.presets {
-            let p_edit = preset.clone();
-            let p_del = preset.id.clone();
-            let is_star_icon = matches!(preset.icon.trim(), "*" | "★" | "star");
-            let title_el = if is_star_icon {
-                row()
-                    .center_y()
-                    .gap(5.0)
-                    .child(icon(&icons::STAR_FILLED, 12.0).color(k.c.warning.fg))
-                    .child(text(&preset.name).font(k.ty.ui).color(k.c.text_base).truncate())
-            } else if preset.icon.is_empty() {
-                row().child(text(&preset.name).font(k.ty.ui).color(k.c.text_base).truncate())
-            } else {
-                row().child(
-                    text(format!("{} {}", preset.icon, preset.name))
-                        .font(k.ty.ui)
-                        .color(k.c.text_base)
-                        .truncate(),
-                )
-            };
-            let mut item = row()
-                .w_full()
-                .center_y()
-                .gap(10.0)
-                .px(6.0)
-                .py(7.0)
-                .radius(6.0)
-                .hover_fill(k.c.hover);
-
-            if let Some(mark) = icons::provider_mark(s, &preset.pick.provider, 16.0, k) {
-                item = item.child(mark);
-            }
-
-            item = item
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(1.0)
-                        .child(title_el)
-                        .child(
-                            text(preset.details())
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .truncate(),
-                        ),
-                )
-                .child(
-                    Button::new("Edit")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut AppState| {
-                            s.start_edit_preset(Some(p_edit.clone()));
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new("Delete")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut AppState| {
-                            s.model_picks.presets.retain(|x| x.id != p_del);
-                            if !s.demo_mode {
-                                s.send_cmd(BackendCmd::RemoveModelPreset {
-                                    id: p_del.clone(),
-                                });
-                            }
-                        })
-                        .build(k),
-                );
-            out = out.child(item);
-        }
-    }
-
-    // 6. Voice (if available)
-    if let Some(ref voice) = s.settings.voice {
-        out = out.child(section_heading("Voice", k));
-
-        let mut providers_row = row().w_full().flex_wrap().gap(6.0);
-        providers_row = providers_row.child(
-            Button::new("Off")
-                .variant(if voice.active.is_none() {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Neutral
-                })
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut AppState| {
-                    s.send_cmd(BackendCmd::SetVoiceActive { id: None });
-                })
-                .build(k),
-        );
-        for vp in &voice.providers {
-            let active = voice.active.as_deref() == Some(vp.id.as_str());
-            let vid = vp.id.clone();
-            let label = if vp.voice_name.is_empty() {
-                format!("{} · {}", vp.kind, vp.voice)
-            } else {
-                format!("{} · {}", vp.kind, vp.voice_name)
-            };
-            providers_row = providers_row.child(
-                Button::new(label)
-                    .variant(if active {
-                        ButtonVariant::Submit
-                    } else {
-                        ButtonVariant::Neutral
-                    })
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut AppState| {
-                        s.send_cmd(BackendCmd::SetVoiceActive {
-                            id: Some(vid.clone()),
-                        });
-                    })
-                    .build(k),
-            );
-        }
-
-        let speeds = [0.9_f64, 1.0, 1.15, 1.25];
-        let speed_labels = ["0.9x", "1.0x", "1.15x", "1.25x"];
-        let active_speed = speeds.iter().position(|sp| (voice.speed - sp).abs() < 0.03);
-        let speed_seg = SegmentedControl::new(&speed_labels, active_speed)
-            .label("Voice speed")
-            .fit()
-            .on_pick(move |s: &mut AppState, i, _| {
-                if let Some(&sp) = speeds.get(i) {
-                    s.send_cmd(BackendCmd::SetVoiceSpeed { speed: sp });
-                }
-            })
-            .build(k);
-
-        out = out
-            .child(providers_row)
-            .child(setting_row("Voice speed", k, speed_seg));
-    }
-
-    // 7. Local Hex dictation (when available on the server)
+    // Local Hex dictation (when available on the server)
     if let Some(ref dict) = s.dictation.server
         && dict.available
     {
-        if s.settings.voice.is_none() {
-            out = out.child(section_heading("Voice", k));
-        }
-
+        out = out.child(section_heading("Dictation", k));
         let enabled = dict.enabled;
         out = out.child(setting_row(
             "Dictation",
@@ -370,6 +153,372 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     }
 
     out
+}
+
+/// One fixed row: the list itself lives in the Manage presets dialog.
+fn presets_row(k: &Kit) -> El {
+    setting_row(
+        "Presets",
+        k,
+        Button::new("Manage")
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut AppState| s.open_manage_presets())
+            .build(k)
+            .key("presets-manage-btn"),
+    )
+}
+
+/// The Manage presets dialog body: click a row to edit, trash asks once before deleting.
+pub fn presets_list(s: &AppState, k: &Kit) -> El {
+    let mut list = col()
+        .key("presets-list")
+        .w_full()
+        .max_h(PRESETS_SHOWN * (PRESET_ROW_H + PRESET_ROW_GAP))
+        .gap(PRESET_ROW_GAP)
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(24.0);
+    if s.model_picks.presets.is_empty() {
+        list = list.child(
+            text("No saved presets yet.")
+                .font(k.ty.text_small)
+                .color(k.c.text_muted)
+                .py(8.0),
+        );
+    }
+    for preset in &s.model_picks.presets {
+        list = list.child(preset_row(s, preset, k));
+    }
+    list
+}
+
+fn preset_row(s: &AppState, preset: &ModelPreset, k: &Kit) -> El {
+    let is_star_icon = matches!(preset.icon.trim(), "*" | "★" | "star");
+    let title_el = if is_star_icon {
+        row()
+            .center_y()
+            .gap(5.0)
+            .child(icon(&icons::STAR_FILLED, 12.0).color(k.c.warning.fg))
+            .child(text(&preset.name).font(k.ty.ui).color(k.c.text_base).truncate())
+    } else if preset.icon.is_empty() {
+        row().child(text(&preset.name).font(k.ty.ui).color(k.c.text_base).truncate())
+    } else {
+        row().child(
+            text(format!("{} {}", preset.icon, preset.name))
+                .font(k.ty.ui)
+                .color(k.c.text_base)
+                .truncate(),
+        )
+    };
+
+    let p_edit = preset.clone();
+    let mut body = row()
+        .key(format!("preset-edit-{}", preset.id))
+        .role("button")
+        .label(format!("Edit {}", preset.name))
+        .focusable(true)
+        .grow(1.0)
+        .min_w(0.0)
+        .center_y()
+        .gap(10.0)
+        .on_press(move |s: &mut AppState| {
+            s.settings.preset_delete_confirm = None;
+            s.start_edit_preset(Some(p_edit.clone()));
+        });
+    if let Some(mark) = icons::provider_mark(s, &preset.pick.provider, 16.0, k) {
+        body = body.child(mark);
+    }
+    body = body.child(
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(1.0)
+            .child(title_el)
+            .child(
+                text(preset.details())
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .truncate(),
+            ),
+    );
+
+    let confirming = s.settings.preset_delete_confirm.as_deref() == Some(preset.id.as_str());
+    let actions = if confirming {
+        let p_del = preset.id.clone();
+        row()
+            .center_y()
+            .gap(4.0)
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| s.settings.preset_delete_confirm = None)
+                    .build(k)
+                    .key(format!("preset-cancel-{}", preset.id)),
+            )
+            .child(
+                Button::new("Delete")
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut AppState| {
+                        s.settings.preset_delete_confirm = None;
+                        s.model_picks.presets.retain(|x| x.id != p_del);
+                        if !s.demo_mode {
+                            s.send_cmd(BackendCmd::RemoveModelPreset { id: p_del.clone() });
+                        }
+                    })
+                    .build(k)
+                    .key(format!("preset-delete-{}", preset.id)),
+            )
+    } else {
+        let p_ask = preset.id.clone();
+        row().child(
+            IconButton::new(&icons::TRASH)
+                .variant(IconButtonVariant::GhostDanger)
+                .control_size(ControlSize::Small)
+                .label(format!("Delete {}", preset.name))
+                .on_press(move |s: &mut AppState| {
+                    s.settings.preset_delete_confirm = Some(p_ask.clone());
+                })
+                .build(k)
+                .key(format!("preset-trash-{}", preset.id)),
+        )
+    };
+
+    row()
+        .w_full()
+        .h(PRESET_ROW_H)
+        .center_y()
+        .gap(10.0)
+        .px(8.0)
+        .radius(8.0)
+        .hover_fill(k.c.hover)
+        .child(body)
+        .child(actions)
+}
+
+/// How replies come out: the signoff, and whether and how fast they're read aloud.
+fn replies_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
+    let mut out = col().w_full().gap(6.0).child(section_heading("Replies", k));
+
+    out = out.child(setting_row(
+        "Reply signoff",
+        k,
+        Switch::new(s.settings.signoff_on)
+            .label("Reply signoff")
+            .hide_label()
+            .on_toggle(|s: &mut AppState| {
+                let on = !s.settings.signoff_on;
+                s.settings.signoff_on = on;
+                if !s.demo_mode {
+                    s.send_cmd(BackendCmd::SetSignoff { on });
+                }
+            })
+            .build(k),
+    ));
+
+    let Some(ref voice) = s.settings.voice else {
+        return out;
+    };
+
+    let mut options = vec![(String::new(), "Off".to_owned())];
+    options.extend(voice.providers.iter().map(|vp| {
+        let name = if vp.voice_name.is_empty() { &vp.voice } else { &vp.voice_name };
+        (vp.id.clone(), format!("{} · {}", vp.kind, name))
+    }));
+    let current = voice.active.clone().unwrap_or_default();
+    let label = options
+        .iter()
+        .find(|(id, _)| *id == current)
+        .map(|(_, l)| l.clone())
+        .unwrap_or_else(|| "Off".to_owned());
+    let voice_picker = dropdown(
+        s,
+        k,
+        layer,
+        Dropdown {
+            key: "voice",
+            popover: ActivePopover::VoicePicker,
+            a11y: "Choose voice",
+            label,
+            options,
+            current,
+            on_pick: pick_voice,
+        },
+    );
+    out = out.child(setting_row("Voice", k, voice_picker));
+
+    if voice.active.is_some() {
+        let current = VOICE_SPEEDS
+            .iter()
+            .find(|(sp, _)| (voice.speed - sp).abs() < 0.03)
+            .map(|(sp, _)| sp.to_string())
+            .unwrap_or_default();
+        let label = VOICE_SPEEDS
+            .iter()
+            .find(|(sp, _)| sp.to_string() == current)
+            .map(|(_, l)| (*l).to_owned())
+            .unwrap_or_else(|| format!("{:.2}x", voice.speed));
+        let speed_picker = dropdown(
+            s,
+            k,
+            layer,
+            Dropdown {
+                key: "voice-speed",
+                popover: ActivePopover::VoiceSpeedPicker,
+                a11y: "Choose voice speed",
+                label,
+                options: VOICE_SPEEDS
+                    .iter()
+                    .map(|(sp, l)| (sp.to_string(), (*l).to_owned()))
+                    .collect(),
+                current,
+                on_pick: pick_voice_speed,
+            },
+        );
+        out = out.child(setting_row("Voice speed", k, speed_picker));
+    }
+
+    out
+}
+
+/// A rounded field trigger with a chevron, shared by every picker on this page.
+fn pill_trigger(key: &str, a11y: &str, label: String, leading: Option<El>, k: &Kit) -> El {
+    let mut t = row()
+        .key(key)
+        .role("button")
+        .label(a11y)
+        .focusable(true)
+        .center_y()
+        .gap(6.0)
+        .h(30.0)
+        .px(12.0)
+        .radius(15.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .hover_fill(k.c.hover);
+    if let Some(glyph) = leading {
+        t = t.child(glyph);
+    }
+    t.child(
+        text(label)
+            .font(k.ty.text_small)
+            .color(k.c.text_base)
+            .max_w(220.0)
+            .truncate(),
+    )
+    .child(icon(&icons::CHEVRON_DOWN, 12.0).color(k.c.icon_muted))
+}
+
+/// Opens `which` unless it's already open; returns whether it's now open.
+fn toggle_popover(s: &mut AppState, which: ActivePopover) -> bool {
+    let next = s.popover != which;
+    s.close_popovers();
+    if next {
+        s.popover = which;
+    }
+    next
+}
+
+struct Dropdown {
+    key: &'static str,
+    popover: ActivePopover,
+    a11y: &'static str,
+    label: String,
+    /// `(value, label)` pairs.
+    options: Vec<(String, String)>,
+    current: String,
+    on_pick: fn(&mut AppState, &str),
+}
+
+fn dropdown(s: &AppState, k: &Kit, layer: &mut Vec<El>, d: Dropdown) -> El {
+    let which = d.popover.clone();
+    let trigger = pill_trigger(&format!("{}-trigger", d.key), d.a11y, d.label, None, k)
+        .on_press(move |s: &mut AppState| {
+            toggle_popover(s, which.clone());
+        });
+
+    let mut list = col().w_full().padding(4.0).gap(2.0);
+    for (value, label) in d.options {
+        let active = value == d.current;
+        let on_pick = d.on_pick;
+        let picked = value.clone();
+        list = list.child(
+            row()
+                .key(format!("{}-opt-{}", d.key, if value.is_empty() { "off" } else { &value }))
+                .role("button")
+                .label(&label)
+                .focusable(true)
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(if active { k.c.pressed } else { Color::TRANSPARENT })
+                .hover_fill(if active { k.c.pressed } else { k.c.hover })
+                .on_press(move |s: &mut AppState| {
+                    s.close_popovers();
+                    on_pick(s, &picked);
+                })
+                .child(
+                    text(label)
+                        .font(k.ty.text_small)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .truncate(),
+                )
+                .children(active.then(|| icon(&icons::CHECK, 13.0).color(k.c.icon_base))),
+        );
+    }
+
+    Popover::new(format!("{}-popover", d.key))
+        .trigger(trigger)
+        .open(s.popover == d.popover)
+        .placement(Placement::BottomEnd)
+        .gutter(6.0)
+        .width(240.0)
+        .padding(0.0)
+        .surface_fill(k.c.surface_float)
+        .on_close(|s: &mut AppState| s.close_popovers())
+        .child(list)
+        .build(k, layer)
+}
+
+fn pick_profile(s: &mut AppState, name: &str) {
+    if let Some(ref mut pr) = s.settings.profiles {
+        pr.profile = name.to_owned();
+    }
+    if !s.demo_mode {
+        s.send_cmd(BackendCmd::SetProfile {
+            profile: name.to_owned(),
+        });
+    }
+}
+
+/// `""` turns reading aloud off.
+fn pick_voice(s: &mut AppState, id: &str) {
+    let id = (!id.is_empty()).then(|| id.to_owned());
+    if s.demo_mode {
+        if let Some(ref mut v) = s.settings.voice {
+            v.active = id;
+        }
+    } else {
+        s.send_cmd(BackendCmd::SetVoiceActive { id });
+    }
+}
+
+fn pick_voice_speed(s: &mut AppState, value: &str) {
+    let Ok(speed) = value.parse::<f64>() else {
+        return;
+    };
+    if s.demo_mode {
+        if let Some(ref mut v) = s.settings.voice {
+            v.speed = speed;
+        }
+    } else {
+        s.send_cmd(BackendCmd::SetVoiceSpeed { speed });
+    }
 }
 
 fn dictation_model_row(
@@ -425,39 +574,23 @@ fn dictation_model_row(
     }
 
     let open = matches!(s.popover, ActivePopover::DictationModelPicker);
-    let trigger = row()
-        .key("dictation-model-trigger")
-        .role("button")
-        .label("Choose dictation model")
-        .focusable(true)
-        .center_y()
-        .gap(6.0)
-        .px(10.0)
-        .py(5.0)
-        .radius(6.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_base)
-        .hover_fill(k.c.hover)
-        .on_press(|s: &mut AppState| {
-            let next = !matches!(s.popover, ActivePopover::DictationModelPicker);
-            s.close_popovers();
-            if next {
-                s.popover = ActivePopover::DictationModelPicker;
-                if !s.demo_mode && s.dictation.models.is_empty() {
-                    s.send_cmd(BackendCmd::LoadDictation {
-                        include_models: true,
-                    });
-                }
-            }
-        })
-        .child(
-            text(current_label)
-                .font(k.ty.text_small)
-                .color(k.c.text_base)
-                .max_w(220.0)
-                .truncate(),
-        )
-        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(k.c.icon_muted));
+    let trigger = pill_trigger(
+        "dictation-model-trigger",
+        "Choose dictation model",
+        current_label,
+        None,
+        k,
+    )
+    .on_press(|s: &mut AppState| {
+        if toggle_popover(s, ActivePopover::DictationModelPicker)
+            && !s.demo_mode
+            && s.dictation.models.is_empty()
+        {
+            s.send_cmd(BackendCmd::LoadDictation {
+                include_models: true,
+            });
+        }
+    });
 
     let picker = Popover::new("dictation-model-popover")
         .trigger(trigger)

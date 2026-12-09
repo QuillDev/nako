@@ -83,6 +83,11 @@ EOF
 if [ "$(uname -s)" = "Darwin" ]; then
   codesign --force --deep --sign - "$APP_DIR"
   codesign --verify --deep --strict "$APP_DIR"
+elif command -v rcodesign >/dev/null 2>&1; then
+  rcodesign sign "$APP_DIR"
+else
+  echo "rcodesign is required to ad-hoc sign Nako.app on $(uname -s)" >&2
+  exit 1
 fi
 
 OUT_ZIP_ABS="$(mkdir -p "$(dirname "$OUT_ZIP")" && cd "$(dirname "$OUT_ZIP")" && pwd)/$(basename "$OUT_ZIP")"

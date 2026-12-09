@@ -69,6 +69,10 @@ pub fn start() {
         ..AppSpec::new("Nako", (1180.0, 780.0), init_state, ui::view)
     };
 
+    // The serif face of the new-chat greeting, as in the web portal.
+    rune::text::add_font(&include_bytes!("../assets/fonts/InstrumentSerif-normal.ttf")[..]);
+    rune::text::add_font(&include_bytes!("../assets/fonts/InstrumentSerif-italic.ttf")[..]);
+
     let app = App::new(spec).on_key_capture(ui::handle_global_keys);
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     let app = app

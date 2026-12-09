@@ -41,10 +41,11 @@ function versionLabel(version: string) {
   return /^v?(\d+\.\d+\.\d+)(?:[-+]|$)/i.exec(version)?.[1] ?? version;
 }
 
-/** A build short enough for one row: the version, plus the commit for builds that share it. */
-function shortBuild(version: string) {
+/** The update dialog's version line: "0.3.12 nightly · ddf9c3c". */
+function updateLabel(version: string) {
   const commit = /[.+]([a-f0-9]{7,40})(?:-dirty)?$/i.exec(version)?.[1];
-  return commit ? `${versionLabel(version)} (${commit.slice(0, 7)})` : versionLabel(version);
+  const nightly = /(?:^|[-+.])nightly(?:$|[-+.])/i.test(version);
+  return [versionLabel(version) + (nightly ? " nightly" : ""), commit?.slice(0, 7)].filter(Boolean).join(" · ");
 }
 
 function buildKind(version: string) {
@@ -92,30 +93,19 @@ function UpdateDialog({ open, onOpenChange, release, rows }: {
       <DialogContent className={phone ? SHEET : PANEL} showCloseButton={false} onOpenAutoFocus={(event) => event.preventDefault()}>
         <div className="flex items-start gap-2">
           <div className="min-w-0 flex-1">
-            <DialogTitle className="font-medium text-base">Updates ready</DialogTitle>
-            <DialogDescription className="text-xs">Nako restarts when it's done.</DialogDescription>
+            <DialogTitle className="font-medium text-base">{rows.length > 1 ? "Updates ready" : "Update ready"}</DialogTitle>
+            <DialogDescription className="truncate text-xs tabular-nums" title={rows.map(row => `${row.name} ${row.from} → ${row.to}`).join("\n")}>
+              {rows.map(row => updateLabel(row.to)).join(" · ")}
+            </DialogDescription>
           </div>
           <DialogClose asChild>
             <Button aria-label="Close" className="rounded-full text-muted-foreground" size="icon-sm" variant="ghost"><XIcon /></Button>
           </DialogClose>
         </div>
-        <div className="space-y-1.5">
-          {rows.map(row => (
-            <div key={row.name} className="flex items-center justify-between gap-3 rounded-2xl border px-3 py-2.5 text-sm">
-              <span>{row.name}</span>
-              <span className="truncate text-muted-foreground text-xs tabular-nums" title={`${row.from} → ${row.to}`}>
-                {row.from && `${shortBuild(row.from)} → `}{shortBuild(row.to)}
-              </span>
-            </div>
-          ))}
-        </div>
         {rows.some(row => row.name === "Nako") && release?.changes && release.changes.length > 0 && (
-          <div className="max-h-56 overflow-y-auto text-xs">
-            <p className="mb-1 font-medium">What's new</p>
-            <ul className="list-disc space-y-1 pl-4 text-muted-foreground">
-              {release.changes.map(change => <li key={change}>{change}</li>)}
-            </ul>
-          </div>
+          <ul className="max-h-56 list-disc space-y-1 overflow-y-auto pl-4 text-muted-foreground text-xs">
+            {release.changes.map(change => <li key={change}>{change}</li>)}
+          </ul>
         )}
         {release?.error && <p className="text-destructive text-xs" role="alert">Last try: {release.error}</p>}
         {phone ? (

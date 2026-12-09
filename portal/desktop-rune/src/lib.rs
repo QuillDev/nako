@@ -41,6 +41,9 @@ fn init_state() -> AppState {
 pub fn start() {
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     let _ = rune_notify::register(&rune_notify::Identity::new("bot.nako.desktop.rune", "Nako"));
+    // The window, taskbar and Alt+Tab icon. macOS takes it from the app bundle instead.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let _ = rune::set_app_icon(&include_bytes!("../../desktop/icons/icon.png")[..]);
 
     let spec = AppSpec::<AppState> {
         scenes: &[

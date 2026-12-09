@@ -594,6 +594,57 @@ pub fn find_tag_matches(run: &str, refs: &RefLookup) -> Vec<TagMatch> {
     out
 }
 
+/// Finds bare `http://` and `https://` addresses in a plain text run, without the sentence
+/// punctuation or unmatched closing bracket that follows them.
+pub fn find_bare_urls(run: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = run.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while let Some(found) = run[i..].find("http") {
+        let start = i + found;
+        let rest = &run[start..];
+        let prefix = if rest.starts_with("https://") {
+            8
+        } else if rest.starts_with("http://") {
+            7
+        } else {
+            i = start + 4;
+            continue;
+        };
+        if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+            i = start + prefix;
+            continue;
+        }
+        let mut end = start
+            + rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"'))
+                .unwrap_or(rest.len());
+        while end > start + prefix {
+            let last = bytes[end - 1];
+            let open = match last {
+                b')' => b'(',
+                b']' => b'[',
+                b'}' => b'{',
+                b'.' | b',' | b';' | b':' | b'!' | b'?' | b'\'' => 0,
+                _ => break,
+            };
+            let url = &bytes[start..end];
+            if open != 0
+                && url.iter().filter(|&&b| b == last).count()
+                    <= url.iter().filter(|&&b| b == open).count()
+            {
+                break;
+            }
+            end -= 1;
+        }
+        if end > start + prefix {
+            out.push(start..end);
+        }
+        i = end.max(start + prefix);
+    }
+    out
+}
+
 pub fn find_tag_links(run: &str, refs: &RefLookup) -> Vec<TextLink> {
     find_tag_matches(run, refs)
         .into_iter()

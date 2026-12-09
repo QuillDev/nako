@@ -1148,7 +1148,6 @@ pub struct DesktopInfo {
     pub state: String,
     pub since: Option<f64>,
     pub viewer: String,
-    pub pinned: bool,
     pub owner_chat: Option<String>,
 }
 

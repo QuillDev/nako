@@ -134,6 +134,10 @@ pub enum ActiveModal {
         group_id: String,
     },
     ModelConfirm(ModelConfirmState),
+    CreateDesktop,
+    ConfirmPurgeDesktop {
+        name: String,
+    },
     EditPreset(ModelPreset),
     ProviderDetail {
         slug: String,
@@ -267,6 +271,10 @@ pub struct SettingsState {
     // Desktops
     pub desktops: Vec<DesktopInfo>,
     pub desktops_loaded: bool,
+    pub desktops_busy: HashSet<String>,
+    pub desktops_creating: HashSet<String>,
+    pub new_desktop_name: TextEdit,
+    pub new_desktop_error: Option<String>,
     // Environments
     pub environments: Option<EnvironmentsData>,
     pub environments_loaded: bool,
@@ -1504,6 +1512,102 @@ impl AppState {
         }
     }
 
+    pub fn open_create_desktop(&mut self) {
+        self.settings.new_desktop_name = TextEdit::default();
+        self.settings.new_desktop_error = None;
+        self.modal = ActiveModal::CreateDesktop;
+    }
+
+    pub fn submit_create_desktop(&mut self) {
+        let name = self
+            .settings
+            .new_desktop_name
+            .text
+            .trim()
+            .to_ascii_lowercase();
+        if !valid_desktop_name(&name) {
+            self.settings.new_desktop_error =
+                Some("Use lowercase letters, numbers, and dashes.".to_owned());
+            return;
+        }
+        if self.settings.desktops.iter().any(|d| d.name == name) {
+            self.settings.new_desktop_error = Some(format!("Desktop \"{name}\" already exists."));
+            return;
+        }
+        self.settings.new_desktop_error = None;
+        self.modal = ActiveModal::None;
+        if self.demo_mode {
+            let now = chrono::Utc::now().timestamp() as f64;
+            self.settings.desktops.push(DesktopInfo {
+                name: name.clone(),
+                state: "running".into(),
+                since: Some(now),
+                viewer: format!("https://desk-{name}.agent.nako.bot/"),
+                owner_chat: None,
+            });
+            self.settings.desktops.sort_by(|a, b| a.name.cmp(&b.name));
+            return;
+        }
+        self.settings.desktops.push(DesktopInfo {
+            name: name.clone(),
+            state: "starting".into(),
+            since: None,
+            viewer: String::new(),
+            owner_chat: None,
+        });
+        self.settings.desktops.sort_by(|a, b| a.name.cmp(&b.name));
+        self.settings.desktops_busy.insert(name.clone());
+        self.settings.desktops_creating.insert(name.clone());
+        self.send_cmd(BackendCmd::CreateDesktop { name });
+    }
+
+    pub fn start_desktop(&mut self, name: String) {
+        if self.demo_mode {
+            if let Some(d) = self.settings.desktops.iter_mut().find(|d| d.name == name) {
+                d.state = "running".into();
+                d.since = Some(chrono::Utc::now().timestamp() as f64);
+            }
+            return;
+        }
+        self.settings.desktops_busy.insert(name.clone());
+        self.send_cmd(BackendCmd::DesktopAction {
+            name,
+            action: "start".to_owned(),
+        });
+    }
+
+    pub fn open_confirm_purge_desktop(&mut self, name: String) {
+        self.modal = ActiveModal::ConfirmPurgeDesktop { name };
+    }
+
+    pub fn stop_desktop(&mut self, name: String) {
+        if self.demo_mode {
+            if let Some(d) = self.settings.desktops.iter_mut().find(|d| d.name == name) {
+                d.state = "stopped".into();
+                d.since = None;
+            }
+            return;
+        }
+        self.settings.desktops_busy.insert(name.clone());
+        self.send_cmd(BackendCmd::DesktopAction {
+            name,
+            action: "stop".to_owned(),
+        });
+    }
+
+    pub fn confirm_purge_desktop(&mut self) {
+        if let ActiveModal::ConfirmPurgeDesktop { name } = std::mem::take(&mut self.modal) {
+            if self.demo_mode {
+                self.settings.desktops.retain(|d| d.name != name);
+            } else {
+                self.settings.desktops_busy.insert(name.clone());
+                self.send_cmd(BackendCmd::DesktopAction {
+                    name,
+                    action: "purge".to_owned(),
+                });
+            }
+        }
+    }
     pub fn send_composer(&mut self, tx: &mut Tx) {
         if !self.connected && !self.demo_mode {
             return;
@@ -2899,6 +3003,8 @@ impl AppState {
             BackendEvent::DesktopsLoaded(rows) => {
                 self.settings.desktops = rows;
                 self.settings.desktops_loaded = true;
+                self.settings.desktops_busy.clear();
+                self.settings.desktops_creating.clear();
             }
             BackendEvent::EnvironmentsLoaded(data) => {
                 self.settings.environments = data;
@@ -2968,6 +3074,11 @@ impl AppState {
                 self.settings.timings_loading = false;
                 self.settings.usage_loading = false;
                 self.settings.log_loading = false;
+                if !self.settings.desktops_creating.is_empty() {
+                    let failed = std::mem::take(&mut self.settings.desktops_creating);
+                    self.settings.desktops.retain(|d| !failed.contains(&d.name));
+                }
+                self.settings.desktops_busy.clear();
                 self.docs.loading_list = false;
                 self.docs.loading_doc = false;
                 self.docs.searching = false;
@@ -3597,6 +3708,29 @@ impl AppState {
             kind: "tool_error".into(),
             detail: "exit status 1: cargo clippy failed on unused import".into(),
         }];
+        self.settings.desktops = vec![
+            DesktopInfo {
+                name: "fedex".into(),
+                state: "running".into(),
+                since: Some(now - 23.0 * 86_400.0),
+                viewer: "https://desk-fedex.agent.nako.bot/".into(),
+                owner_chat: Some("ses-3".into()),
+            },
+            DesktopInfo {
+                name: "main".into(),
+                state: "running".into(),
+                since: Some(now - (26.0 * 3600.0 + 44.0 * 60.0)),
+                viewer: "https://desktop.agent.nako.bot/".into(),
+                owner_chat: None,
+            },
+            DesktopInfo {
+                name: "ramp".into(),
+                state: "stopped".into(),
+                since: None,
+                viewer: "https://desk-ramp.agent.nako.bot/".into(),
+                owner_chat: None,
+            },
+        ];
         self.settings.desktops_loaded = true;
         self.settings.environments_loaded = true;
         let demo_models = vec![
@@ -3779,6 +3913,15 @@ impl AppState {
 
 pub fn short_model_name(raw: &str) -> String {
     raw.rsplit('/').next().unwrap_or(raw).to_owned()
+}
+
+pub fn valid_desktop_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=31).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]

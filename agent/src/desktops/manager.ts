@@ -43,7 +43,6 @@ export type Desktop = {
   viewerPort: number;
   cdpPort: number;
   owner: string | null;
-  pinned: boolean;
   createdAt: number | null;
   lastUsed: number | null;
   target: string;
@@ -221,7 +220,6 @@ export class DesktopManager {
       viewerPort: num(env.NOVNC_PORT) ?? 0,
       cdpPort: num(env.CDP_PORT) ?? 0,
       owner: env.OWNER_SESSION || null,
-      pinned: env.PINNED === "1",
       createdAt: num(env.CREATED_AT),
       lastUsed: num(env.LAST_USED),
       target: env.TARGET || `${this.prefix}@${name}.target`,
@@ -440,11 +438,6 @@ export class DesktopManager {
     if (this.read(name)) this.#update(name, { LAST_USED: String(Math.floor(Date.now() / 1000)) });
   }
 
-  setPinned(name: string, pinned: boolean) {
-    if (!this.read(name)) throw new Error(`no desktop ${name}`);
-    this.#update(name, { PINNED: pinned ? "1" : null });
-  }
-
   setOwner(name: string, owner: string | null) {
     if (!this.read(name)) throw new Error(`no desktop ${name}`);
     this.#update(name, { OWNER_SESSION: owner });
@@ -461,11 +454,10 @@ export class DesktopManager {
     await run(["systemctl", "--user", "reset-failed", ...parts]);
   }
 
-  /** Stops the desktop and deletes its folder, Chrome profile included. Pinned desktops refuse. */
+  /** Stops the desktop and deletes its folder, Chrome profile included. */
   async purge(name: string): Promise<void> {
     const d = this.read(name);
     if (!d) throw new Error(`no desktop ${name}`);
-    if (d.pinned) throw new Error(`${name} is pinned; unpin it before purging`);
     await this.stop(name);
     if (this.config.unexpose_command) await run(fill(this.config.unexpose_command, d).split(/\s+/).filter(Boolean), { timeoutMs: 30_000 }).catch(() => null);
     rmSync(this.#dir(name), { recursive: true, force: true });
@@ -492,12 +484,12 @@ export type ReapResult = { stopped: string[]; purged: string[] };
 
 /**
  * Closes chat-owned desktops: purges ones whose chat ended or was archived, stops ones idle past the
- * limit. Pinned desktops and desktops nobody owns are left alone.
+ * limit. Desktops nobody owns are left alone.
  */
 export async function reapDesktops(manager: DesktopManager, chats: ChatLiveness, now = Date.now() / 1000): Promise<ReapResult> {
   const result: ReapResult = { stopped: [], purged: [] };
   for (const d of manager.list()) {
-    if (d.pinned || !d.owner) continue;
+    if (!d.owner) continue;
     const live = await chats.live(d.owner);
     if (!live) {
       await manager.purge(d.name).then(() => result.purged.push(d.name), (e: unknown) => console.error(`desktops: couldn't purge ${d.name}`, e));

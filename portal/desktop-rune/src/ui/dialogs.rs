@@ -274,6 +274,90 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .build(k, layer);
         }
 
+        // 5a. New desktop dialog
+        ActiveModal::CreateDesktop => {
+            let can_submit = !s.settings.new_desktop_name.text.trim().is_empty();
+            let mut field = col().w_full().gap(6.0).child(
+                TextInput::new(&s.settings.new_desktop_name)
+                    .width(None)
+                    .large()
+                    .placeholder("e.g. billing")
+                    .label("Desktop name")
+                    .invalid(s.settings.new_desktop_error.is_some())
+                    .on_edit(|s: &mut AppState| &mut s.settings.new_desktop_name)
+                    .on_change(|s: &mut AppState, _| s.settings.new_desktop_error = None)
+                    .on_submit(|s: &mut AppState, _| s.submit_create_desktop())
+                    .build(k)
+                    .key("desktop-create-input"),
+            );
+            if let Some(ref err) = s.settings.new_desktop_error {
+                field = field.child(text(err).font(k.ty.small).color(k.c.danger.fg).wrap());
+            }
+            let actions = row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| s.close_modal())
+                        .build(k)
+                        .key("desktop-create-cancel"),
+                )
+                .child(
+                    Button::new("Create")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .disabled(!can_submit)
+                        .on_press(|s: &mut AppState| s.submit_create_desktop())
+                        .build(k)
+                        .key("desktop-create-submit"),
+                );
+            let body = col().w_full().gap(16.0).child(field).child(actions);
+            Dialog::new("desktop-create-dialog", "New desktop")
+                .open(true)
+                .width(380.0)
+                .fit()
+                .body_padded(true)
+                .child(body)
+                .on_close(|s: &mut AppState| s.close_modal())
+                .build(k, layer);
+        }
+
+        // 5b. Desktop delete confirmation dialog
+        ActiveModal::ConfirmPurgeDesktop { name } => {
+            let actions = row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| s.close_modal())
+                        .build(k)
+                        .key("desktop-delete-cancel"),
+                )
+                .child(
+                    Button::new("Delete")
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| s.confirm_purge_desktop())
+                        .build(k)
+                        .key("desktop-delete-confirm"),
+                );
+            Dialog::new("desktop-delete-dialog", format!("Delete {name}?"))
+                .description("Its Chrome profile goes with it.")
+                .open(true)
+                .width(380.0)
+                .fit()
+                .body_padded(true)
+                .child(actions)
+                .on_close(|s: &mut AppState| s.close_modal())
+                .build(k, layer);
+        }
+
         // 6. Preset editor dialog
         ActiveModal::EditPreset(preset) => {
             let filter = s

@@ -6,7 +6,7 @@ use crate::ui::skeleton;
 use rune::{El, TextEdit, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
-    SegmentedControl, Switch, TextInput,
+    Loader, SegmentedControl, Switch, TextInput,
 };
 use std::collections::HashMap;
 
@@ -586,95 +586,215 @@ fn mcp_custom_form(s: &AppState, k: &Kit) -> El {
         )
 }
 
+fn resolve_viewer_url(origin: &str, viewer: &str) -> String {
+    let viewer = viewer.trim();
+    if viewer.starts_with("http://") || viewer.starts_with("https://") {
+        viewer.to_owned()
+    } else if let Ok(base) = url::Url::parse(origin)
+        && let Ok(joined) = base.join(viewer)
+    {
+        joined.into()
+    } else {
+        format!("{origin}{viewer}")
+    }
+}
+
 pub fn desktops_page(s: &AppState, k: &Kit) -> El {
     let mut list = col().w_full().gap(2.0);
     if !s.settings.desktops_loaded && !s.demo_mode {
         list = list.child(skeleton::list_rows(3, true, k));
     } else if s.settings.desktops.is_empty() {
         list = list.child(
-            text("No virtual desktops running.")
+            text("No desktops yet.")
                 .font(k.ty.text_small)
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .py(12.0),
         );
     } else {
         for d in &s.settings.desktops {
-            let n_act = d.name.clone();
-            let n_pin = d.name.clone();
-            let is_running = d.state == "running";
-            let pinned = d.pinned;
-            let mut r = row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .py(10.0)
-                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+            let up = d.state != "stopped";
+            let starting = d.state == "starting";
+            let busy = s.settings.desktops_busy.contains(&d.name);
+            let dot_color = match d.state.as_str() {
+                "running" => k.c.success.fg,
+                "starting" => k.c.warning.fg,
+                _ => k.c.text_faint.alpha(0.65),
+            };
+
+            let status_text = if starting {
+                "starting".to_owned()
+            } else if up {
+                match d.since {
+                    Some(ts) => format!("running · {}", format_uptime(ts)),
+                    None => "running".to_owned(),
+                }
+            } else {
+                "stopped".to_owned()
+            };
+
+            let mut meta_row = row().center_y().gap(5.0).min_w(0.0).child(
+                text(status_text)
+                    .font(k.ty.small)
+                    .color(if starting {
+                        k.c.warning.fg
+                    } else if up {
+                        k.c.text_muted
+                    } else {
+                        k.c.text_faint
+                    }),
+            );
+
+            if let Some(ref sid) = d.owner_chat {
+                let sid_open = sid.clone();
+                let label = s
+                    .sessions
+                    .iter()
+                    .find(|row| row.id == *sid)
+                    .map(|row| row.title.as_str())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("chat");
+                meta_row = meta_row
+                    .child(text("·").font(k.ty.small).color(k.c.text_faint))
+                    .child(
+                        row()
+                            .key(format!("desktop-owner-{}", d.name))
+                            .role("button")
+                            .label(format!("Open chat {label}"))
+                            .help(label)
+                            .focusable(true)
+                            .shrink()
+                            .min_w(0.0)
+                            .center_y()
+                            .gap(4.0)
+                            .px(4.0)
+                            .radius(4.0)
+                            .hover_fill(k.c.hover)
+                            .on_press_tx(move |s: &mut AppState, tx| {
+                                s.open_session(sid_open.clone(), tx);
+                            })
+                            .child(icon(&icons::MESSAGE_SQUARE, 11.0).color(k.c.icon_muted))
+                            .child(
+                                text(label)
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .truncate(),
+                            ),
+                    );
+            }
+
+            let info = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
                 .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            row()
-                                .center_y()
-                                .gap(6.0)
-                                .child(text(&d.name).font(k.ty.ui_medium).color(k.c.text_base))
-                                .child(
-                                    Badge::new(&d.state)
-                                        .variant(if is_running {
-                                            BadgeVariant::Success
-                                        } else {
-                                            BadgeVariant::Subtle
-                                        })
-                                        .build(k),
-                                ),
-                        )
-                        .child(
-                            text(
-                                d.since
-                                    .map(|ts| format!("up {}", format_uptime(ts)))
-                                    .unwrap_or_else(|| "stopped".to_owned()),
-                            )
-                            .font(k.ty.small)
-                            .color(k.c.text_muted),
-                        ),
-                );
-            if !d.viewer.is_empty() && is_running {
-                let viewer_url = format!("{}{}", s.origin_str(), d.viewer);
-                r = r.child(
-                    Button::new("View")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Small)
+                    text(&d.name)
+                        .font(if up { k.ty.ui_medium } else { k.ty.ui })
+                        .color(if up { k.c.text_base } else { k.c.text_muted })
+                        .truncate(),
+                )
+                .child(meta_row);
+
+            let mut actions = row().center_y().gap(4.0);
+
+            if up && !d.viewer.is_empty() {
+                let viewer_url = resolve_viewer_url(&s.origin_str(), &d.viewer);
+                actions = actions.child(
+                    Button::new("Open")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Regular)
+                        .help("Open in browser")
                         .on_press_tx(move |_: &mut AppState, tx| {
                             let _ = tx.open_url(&viewer_url);
                         })
-                        .build(k),
+                        .build(k)
+                        .key(format!("desktop-view-{}", d.name)),
                 );
             }
-            r = r
+
+            if up {
+                let n_stop = d.name.clone();
+                if busy {
+                    actions = actions.child(
+                        Button::new(if starting { "Starting" } else { "Stopping" })
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Regular)
+                            .leading(Loader::new().size(12.0).color(k.c.icon_muted).build(k))
+                            .disabled(true)
+                            .build(k)
+                            .key(format!("desktop-stop-{}", d.name)),
+                    );
+                } else {
+                    actions = actions.child(
+                        Button::new("Stop")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Regular)
+                            .on_press(move |s: &mut AppState| s.stop_desktop(n_stop.clone()))
+                            .build(k)
+                            .key(format!("desktop-stop-{}", d.name)),
+                    );
+                }
+            } else {
+                let n_start = d.name.clone();
+                if busy {
+                    actions = actions.child(
+                        Button::new("Starting")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Regular)
+                            .leading(Loader::new().size(12.0).color(k.c.icon_muted).build(k))
+                            .disabled(true)
+                            .build(k)
+                            .key(format!("desktop-start-{}", d.name)),
+                    );
+                } else {
+                    actions = actions.child(
+                        Button::new("Start")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Regular)
+                            .on_press(move |s: &mut AppState| s.start_desktop(n_start.clone()))
+                            .build(k)
+                            .key(format!("desktop-start-{}", d.name)),
+                    );
+                }
+            }
+
+            let n_del = d.name.clone();
+            actions = actions.child(
+                IconButton::new(&icons::TRASH)
+                    .variant(IconButtonVariant::GhostDanger)
+                    .control_size(ControlSize::Regular)
+                    .disabled(busy)
+                    .label(format!("Delete {}", d.name))
+                    .help("Delete")
+                    .on_press(move |s: &mut AppState| s.open_confirm_purge_desktop(n_del.clone()))
+                    .build(k)
+                    .key(format!("desktop-delete-{}", d.name)),
+            );
+
+            let dot = el()
+                .h(18.0)
+                .center_y()
                 .child(
-                    Button::new(if pinned { "Unpin" } else { "Pin" })
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut AppState| {
-                            s.send_cmd(BackendCmd::DesktopAction {
-                                name: n_pin.clone(),
-                                action: if pinned { "unpin" } else { "pin" }.to_owned(),
-                            });
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new(if is_running { "Stop" } else { "Start" })
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut AppState| {
-                            s.send_cmd(BackendCmd::DesktopAction {
-                                name: n_act.clone(),
-                                action: if is_running { "stop" } else { "open" }.to_owned(),
-                            });
-                        })
-                        .build(k),
+                    el().size(7.0, 7.0)
+                        .radius(3.5)
+                        .fill(dot_color)
+                        .help(d.state.clone()),
                 );
+
+            let r = row()
+                .key(format!("desktop-row-{}", d.name))
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .px(6.0)
+                .py(9.0)
+                .radius(6.0)
+                .hover_fill(k.c.hover)
+                .child(el().self_start().child(dot))
+                .child(info)
+                .child(actions);
+
             list = list.child(r);
         }
     }

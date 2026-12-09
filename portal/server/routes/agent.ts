@@ -35,7 +35,7 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
     }
   }
 
-  async function desktopAction(request: Request, method: "desktop_stop" | "desktop_purge", name: string) {
+  async function desktopAction(request: Request, method: "desktop_open" | "desktop_stop" | "desktop_purge", name: string) {
     signedIn(request);
     if (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(name)) throw httpError(400, "Invalid desktop name");
     return json(await call(method, name));
@@ -163,6 +163,14 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
       signedIn(request);
       return json(await call("desktops"));
     },
+    "POST /api/desktops": async (request) => {
+      signedIn(request);
+      const body = await readJson(request);
+      const name = isRecord(body) && typeof body.name === "string" ? body.name.trim() : "";
+      if (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(name)) throw httpError(400, "Invalid desktop name");
+      return json(await call("desktop_open", name, true));
+    },
+    "POST /api/desktops/{name}/start": async (request, params) => desktopAction(request, "desktop_open", params.name!),
     "POST /api/desktops/{name}/stop": async (request, params) => desktopAction(request, "desktop_stop", params.name!),
     "POST /api/desktops/{name}/purge": async (request, params) => desktopAction(request, "desktop_purge", params.name!),
     "GET /api/docs": async (request) => {

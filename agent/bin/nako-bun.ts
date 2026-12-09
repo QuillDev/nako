@@ -39,7 +39,7 @@ const HELP = `nako-bun: the Nako Bun runtime
   secret list | set <name> [--note <text>] | get <name> | remove <name> | run <name> -- <command...>   [--profile <name>]
   slack post <channel>[:<thread_ts>] [--file <path>]... [--blocks <json file>] [--no-previews] < message   post markdown through the Slack connector; prints the ts
   slack edit <channel> <ts> [--blocks <json file>] < message | delete <channel> <ts> | download <file id or url> [--dir <dir>]   [--profile <name>]
-  desktop setup [--install] [--no-test] | list | open <name> | stop <name> | purge <name> | pin <name> | unpin <name>   [--profile <name>]   virtual desktops with a real Chrome
+  desktop setup [--install] [--no-test] | list | open <name> | stop <name> | purge <name>   [--profile <name>]   virtual desktops with a real Chrome
   access [list] | add <list> <id>... | remove <list> <id>...   [--profile <name>]   who may talk to Nako: ${Object.keys(ACCESS_LISTS).join(", ")}
   config show | get <path> | set <path> [<value>] [--string] | unset <path>   [--profile <name>]   read or edit profile settings in the database
   slack backfill [--channel <id>]... [--dry-run] [--pace <seconds>] [--profile <name>]   rebuild the gateway log from Slack history for chats the bot posted in; safe to rerun; one call every 3s unless --pace says otherwise

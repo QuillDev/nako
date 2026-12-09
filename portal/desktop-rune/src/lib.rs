@@ -62,6 +62,7 @@ pub fn start() {
             ("settings-usage", |s| s.load_demo_settings(SettingsPage::Usage)),
             ("settings-logs", |s| s.load_demo_settings(SettingsPage::Logs)),
             ("settings-mcp", |s| s.load_demo_settings(SettingsPage::Mcp)),
+            ("settings-desktops", |s| s.load_demo_settings(SettingsPage::Desktops)),
             ("docs", |s| s.load_demo_docs()),
         ],
         poll: Some(|s, now, tx| s.image_zoom.gliding() && s.image_zoom.poll(now, tx)),

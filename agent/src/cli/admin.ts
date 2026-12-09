@@ -201,14 +201,13 @@ export async function desktopCommand(argv: string[]): Promise<void> {
   }
   if (sub === "list") {
     const rows = await manager.statuses();
-    printTable([["name", "state", "owner", "since", "viewer", "cdp"], ...rows.map((d) => [d.name + (d.pinned ? " (pinned)" : ""), d.state, d.owner ?? "-", when(d.since), d.viewer, d.cdp])]);
+    printTable([["name", "state", "owner", "since", "viewer", "cdp"], ...rows.map((d) => [d.name, d.state, d.owner ?? "-", when(d.since), d.viewer, d.cdp])]);
     return;
   }
   if (!name) fail(`desktop ${sub} <name>`);
   if (sub === "open") console.log(JSON.stringify(await manager.open(name, null), null, 2));
   else if (sub === "stop") await manager.stop(name);
   else if (sub === "purge") await manager.purge(name);
-  else if (sub === "pin" || sub === "unpin") manager.setPinned(name, sub === "pin");
   else fail(`Unknown desktop command "${sub}"`);
 }
 

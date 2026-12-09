@@ -1,8 +1,8 @@
 use crate::backend::BackendCmd;
 use crate::icons;
 use crate::model::{
-    AppUpdateState, ProviderInfo, SecretInfo, app_version, format_datetime, format_short_age,
-    short_build_label,
+    AppUpdateState, ProviderInfo, SecretInfo, format_datetime, format_short_age, note_title,
+    update_label,
 };
 use crate::state::{
     ActiveModal, AppState, ModelConfirmState, SearchRow, SearchSection, short_model_name,
@@ -700,88 +700,44 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
         }
 
         ActiveModal::UpdateReady => {
-            let mut rows: Vec<(&'static str, String, String)> = Vec::new();
-            let mut server_changes: Option<&[String]> = None;
+            let mut labels: Vec<(&'static str, String)> = Vec::new();
+            let mut changes: Vec<&str> = Vec::new();
             if s.server_update_ready()
                 && let Some(ref rel) = s.server_release
                 && let Some(ref latest) = rel.latest
             {
-                let from = rel
-                    .installed
-                    .as_deref()
-                    .map(short_build_label)
-                    .unwrap_or_default();
-                let to = short_build_label(latest);
-                rows.push(("Nako", from, to));
-                if let Some(ref changes) = rel.changes
-                    && !changes.is_empty()
-                {
-                    server_changes = Some(changes.as_slice());
+                labels.push(("Nako", update_label(latest)));
+                if let Some(ref list) = rel.changes {
+                    changes.extend(list.iter().map(String::as_str));
                 }
             }
-            let mut app_notes: Option<&str> = None;
             if let AppUpdateState::Ready {
                 ref version,
                 ref notes,
                 ..
             } = s.app_update
             {
-                rows.push((
-                    "App",
-                    short_build_label(app_version()),
-                    short_build_label(version),
-                ));
+                labels.push(("App", update_label(version)));
                 if let Some(note) = notes
                     && !note.trim().is_empty()
+                    && !changes.contains(&note_title(note))
                 {
-                    app_notes = Some(note.trim());
+                    changes.push(note.trim());
                 }
             }
 
-            if !rows.is_empty() {
-                let restarts = if rows.len() > 1 {
-                    "Nako and the app restart when they're done."
-                } else if rows[0].0 == "App" {
-                    "The app restarts when it's done."
+            if !labels.is_empty() {
+                let title = if labels.len() > 1 {
+                    "Updates ready"
                 } else {
-                    "Nako restarts when it's done."
+                    "Update ready"
                 };
 
-                let mut row_list = col().w_full().gap(6.0);
-                for (name, from, to) in &rows {
-                    let version_text = if from.is_empty() {
-                        to.clone()
-                    } else {
-                        format!("{from} → {to}")
-                    };
-                    row_list = row_list.child(
-                        row()
-                            .w_full()
-                            .center_y()
-                            .gap(12.0)
-                            .px(12.0)
-                            .py(10.0)
-                            .radius(12.0)
-                            .border(1.0, k.c.border_base)
-                            .child(
-                                text(*name)
-                                    .font(k.ty.ui_medium)
-                                    .color(k.c.text_base)
-                                    .grow(1.0),
-                            )
-                            .child(
-                                text(version_text)
-                                    .font(k.ty.small)
-                                    .color(k.c.text_muted),
-                            ),
-                    );
-                }
+                let mut body = col().w_full().gap(10.0);
 
-                let mut body = col().w_full().gap(10.0).child(row_list);
-
-                if let Some(changes) = server_changes {
+                if !changes.is_empty() {
                     let mut list = col().w_full().gap(4.0);
-                    for change in changes {
+                    for change in &changes {
                         list = list.child(
                             text(format!("• {change}"))
                                 .font(k.ty.small)
@@ -789,41 +745,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                                 .wrap(),
                         );
                     }
-                    body = body.child(
-                        col()
-                            .w_full()
-                            .gap(4.0)
-                            .child(
-                                text("What's new")
-                                    .font(k.ty.small_medium)
-                                    .color(k.c.text_base),
-                            )
-                            .child(list.max_h(224.0).scroll(ScrollSpec::default())),
-                    );
-                }
-
-                if let Some(note) = app_notes {
-                    let heading = if server_changes.is_some() {
-                        "App release notes"
-                    } else {
-                        "What's new"
-                    };
-                    body = body.child(
-                        col()
-                            .w_full()
-                            .gap(4.0)
-                            .child(
-                                text(heading)
-                                    .font(k.ty.small_medium)
-                                    .color(k.c.text_base),
-                            )
-                            .child(
-                                text(note)
-                                    .font(k.ty.small)
-                                    .color(k.c.text_muted)
-                                    .wrap(),
-                            ),
-                    );
+                    body = body.child(list.max_h(224.0).scroll(ScrollSpec::default()));
                 }
 
                 if let Some(err) = s.server_release_error_text() {
@@ -853,8 +775,16 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                             .on_press(|s: &mut AppState| s.install_pending_updates())
                             .build(k),
                     );
-                Modal::new("app-update-dialog", "Updates ready")
-                    .description(restarts)
+                Modal::new("app-update-dialog", title)
+                    .description(if labels.len() > 1 {
+                        labels
+                            .iter()
+                            .map(|(name, label)| format!("{name} {label}"))
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    } else {
+                        labels[0].1.clone()
+                    })
                     .width(420.0)
                     .child(body)
                     .footer(footer)

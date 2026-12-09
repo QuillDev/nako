@@ -115,6 +115,35 @@ pub fn short_build_label(version: &str) -> String {
     base.to_owned()
 }
 
+/// The update dialog's version line (`0.3.12 nightly · ddf9c3c`), matching `portal/web`.
+pub fn update_label(version: &str) -> String {
+    let mut label = version_label(version).to_owned();
+    if version
+        .split(['-', '+', '.'])
+        .any(|seg| seg.eq_ignore_ascii_case("nightly"))
+    {
+        label.push_str(" nightly");
+    }
+    let short = short_build_label(version);
+    if let Some(commit) = short.strip_suffix(')').and_then(|s| s.rsplit_once(" (")) {
+        label = format!("{label} · {}", commit.1);
+    }
+    label
+}
+
+/// A release note without its trailing ` (abc1234)` commit, so it can match a commit title.
+pub fn note_title(note: &str) -> &str {
+    let note = note.trim();
+    if let Some((title, tail)) = note.rsplit_once(" (")
+        && let Some(hex) = tail.strip_suffix(')')
+        && (7..=40).contains(&hex.len())
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return title;
+    }
+    note
+}
+
 /// Native desktop auto-updater state (stays `Idle` on wasm32).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -601,7 +601,7 @@ export class SlackTransport {
    * and lets the home channel know they asked. Chatter the bot only overheard gets nothing.
    */
   async #tellNoAccess(event: SlackMessage, sender: string): Promise<void> {
-    if (event.channel_type !== "im" && !(this.#botUserId && event.text.includes(`<@${this.#botUserId}>`))) return;
+    if (event.channel_type !== "im" && !this.#mentioned(event)) return;
     const key = `slack-no-access:${this.#options.profile ?? this.runtime.profile}:${sender}`;
     const told = Number(await this.runtime.store.getKv(key));
     if (told && Date.now() - told < NO_ACCESS_COOLDOWN_MS) return;
@@ -617,13 +617,17 @@ export class SlackTransport {
     }
   }
 
+  #mentioned(event: Pick<SlackMessage, "text">): boolean {
+    return this.#botUserId !== null && event.text.includes(`<@${this.#botUserId}>`);
+  }
+
   async #freeResponse(event: SlackMessage): Promise<boolean> {
     return ((await this.#settings()).freeResponseChannels ?? []).includes(event.channel);
   }
 
   /** Whether the message was for the bot, rather than chatter it overheard in a free-response channel. */
   async #addressed(event: SlackMessage): Promise<boolean> {
-    return event.channel_type === "im" || !(await this.#freeResponse(event)) || event.text.includes(`<@${this.#botUserId}>`);
+    return event.channel_type === "im" || !(await this.#freeResponse(event)) || this.#mentioned(event);
   }
 
   /** Accept only addressed conversations, and continue the original chat under a bot reply; otherwise why not. */
@@ -641,7 +645,7 @@ export class SlackTransport {
       // Slack identifies the parent author even for replies posted before this mapping existed.
       if (this.#botUserId && event.parent_user_id === this.#botUserId) return { chatId: chat };
     }
-    if (!(settings.requireMention ?? true) || freeResponse || (this.#botUserId && event.text.includes(`<@${this.#botUserId}>`))) return { chatId: chat };
+    if (!(settings.requireMention ?? true) || freeResponse || this.#mentioned(event)) return { chatId: chat };
     if (!event.thread_ts) return { skip: "not addressed" };
     const profile = this.#options.profile ?? this.runtime.profile;
     return await this.runtime.findChat("slack", chat, profile) || await this.#postedIn(event) ? { chatId: chat } : { skip: "not addressed" };
@@ -778,7 +782,7 @@ export class SlackTransport {
   async #origin(event: SlackMessage, name: string | null): Promise<string> {
     const sender = event.user ? `<@${event.user}>` : `bot ${event.bot_id}`;
     const where = event.channel_type === "im" ? `DM ${event.channel}`
-      : `${event.thread_ts ? `thread ${event.thread_ts}` : "top-level"} in channel ${event.channel}${await this.#freeResponse(event) ? " (free-response: reply only if relevant, else NO_REPLY)" : ""}`;
+      : `${event.thread_ts ? `thread ${event.thread_ts}` : "top-level"} in channel ${event.channel}${this.#mentioned(event) ? " (mentioned you)" : await this.#freeResponse(event) ? " (free-response: reply only if relevant, else NO_REPLY)" : ""}`;
     return `[Slack: from ${sender}${name ? ` (${name})` : ""}${event.bot_id ? ", a bot" : ""}; ${where}; you are <@${this.#botUserId ?? "unknown"}>]\n`;
   }
 
@@ -847,7 +851,7 @@ export class SlackTransport {
    * for as long as that turn runs.
    */
   async #settled(event: SlackMessage, message: InboundMessage, sink: TurnSink, command: boolean): Promise<void> {
-    const direct = command || event.channel_type === "im" || (this.#botUserId !== null && event.text.includes(`<@${this.#botUserId}>`));
+    const direct = command || event.channel_type === "im" || this.#mentioned(event);
     if (!direct && !(await this.#judged(event, message))) {
       await this.runtime.recordInbound(message);
       return;

@@ -1,5 +1,4 @@
 /** Pure route parsing, canonical-origin checks, and session cache helpers for Portal. */
-import { desktopApp } from "@/lib/desktop-window"
 import type { Live, OpenSession, SessionRow, Status } from "@/lib/types"
 
 /** Whether this page is on screen and focused, i.e. you'd see a reply land without an alert. */
@@ -68,13 +67,10 @@ export function movedOrigin(origin?: string | null): string | null {
   }
 }
 
-const isDesktopShell = () => /NakoDesktop\//.test(navigator.userAgent)
 const isAndroidShell = () => /NakoAndroid\//.test(navigator.userAgent)
 
 export function followMovedOrigin(moved: string) {
-  if (isDesktopShell()) {
-    void desktopApp()?.invoke("switch_origin").catch(() => {})
-  } else if (!isAndroidShell()) {
+  if (!isAndroidShell()) {
     location.replace(`${moved}${location.pathname}${location.search}${location.hash}`)
   }
 }

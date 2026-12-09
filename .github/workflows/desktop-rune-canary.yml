@@ -6,7 +6,7 @@ on:
   push:
     branches: [develop]
     paths:
-      - "portal/desktop-rune/**"
+      - "portal/desktop/**"
       - "scripts/release/publish-desktop-rune.sh"
       - "scripts/release/package-desktop-rune-android.sh"
       - "scripts/release/package-desktop-rune-macos.sh"
@@ -67,7 +67,7 @@ jobs:
           short_sha=${GITHUB_SHA::7}
           subject=$(git log -1 --format=%s)
           notes="${subject} (${short_sha})"
-          base_ver=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+).*"/\1/p' portal/desktop-rune/Cargo.toml | head -n1)
+          base_ver=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+).*"/\1/p' portal/desktop/Cargo.toml | head -n1)
           base_ver=${base_ver:-0.1.0}
 
           if [[ "$GITHUB_REF" == refs/tags/desktop-rune-v* ]]; then
@@ -126,13 +126,13 @@ jobs:
           key: xwin-crt-sdk-x86_64-v1
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: portal/desktop-rune
+          workspaces: portal/desktop
           shared-key: desktop-rune-windows-xwin
           cache-bin: false
           cache-on-failure: false
           save-if: "true"
       - name: Build Windows x64 release
-        working-directory: portal/desktop-rune
+        working-directory: portal/desktop
         env:
           NAKO_DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
           XWIN_ARCH: x86_64
@@ -145,14 +145,14 @@ jobs:
           path: ~/.cache/cargo-xwin
           key: xwin-crt-sdk-x86_64-v1
       - name: Package zip
-        working-directory: portal/desktop-rune/target/x86_64-pc-windows-msvc/release
+        working-directory: portal/desktop/target/x86_64-pc-windows-msvc/release
         run: |
           mkdir -p dist
           zip -j "dist/nako-desktop-rune-${{ needs.prepare.outputs.version }}-windows-x64.zip" nako-desktop-rune.exe
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-rune-windows-x64
-          path: portal/desktop-rune/target/x86_64-pc-windows-msvc/release/dist/*.zip
+          path: portal/desktop/target/x86_64-pc-windows-msvc/release/dist/*.zip
           retention-days: 1
           compression-level: 0
 
@@ -173,26 +173,26 @@ jobs:
           done
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: portal/desktop-rune
+          workspaces: portal/desktop
           shared-key: desktop-rune-macos-arm64
           cache-bin: false
           cache-on-failure: false
           save-if: "true"
       - name: Build macOS arm64 release
-        working-directory: portal/desktop-rune
+        working-directory: portal/desktop
         env:
           NAKO_DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
         run: cargo build --release --locked --bin nako-desktop-rune
       - name: Package and ad-hoc sign macOS app bundle
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
-          BIN_PATH: portal/desktop-rune/target/release/nako-desktop-rune
-          OUT_ZIP: portal/desktop-rune/target/release/dist/nako-desktop-rune-${{ needs.prepare.outputs.version }}-macos-arm64.zip
+          BIN_PATH: portal/desktop/target/release/nako-desktop-rune
+          OUT_ZIP: portal/desktop/target/release/dist/nako-desktop-rune-${{ needs.prepare.outputs.version }}-macos-arm64.zip
         run: bash scripts/release/package-desktop-rune-macos.sh
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-rune-macos-arm64
-          path: portal/desktop-rune/target/release/dist/*.zip
+          path: portal/desktop/target/release/dist/*.zip
           retention-days: 1
           compression-level: 0
 
@@ -216,25 +216,25 @@ jobs:
       - name: Install wasm-bindgen
         run: |
           set -euo pipefail
-          wbg_ver=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("portal/desktop-rune/Cargo.lock","rb"))["package"] if p["name"]=="wasm-bindgen"))')
+          wbg_ver=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("portal/desktop/Cargo.lock","rb"))["package"] if p["name"]=="wasm-bindgen"))')
           mkdir -p "$RUNNER_TEMP/bin"
           curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${wbg_ver}/wasm-bindgen-${wbg_ver}-x86_64-unknown-linux-musl.tar.gz" \
             | tar -xz -C "$RUNNER_TEMP/bin" --strip-components=1 "wasm-bindgen-${wbg_ver}-x86_64-unknown-linux-musl/wasm-bindgen"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: portal/desktop-rune
+          workspaces: portal/desktop
           shared-key: desktop-rune-web-wasm
           cache-bin: false
           cache-on-failure: false
           save-if: "true"
       - name: Build Web wasm release
-        working-directory: portal/desktop-rune
+        working-directory: portal/desktop
         env:
           NAKO_DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
         run: cargo rustc --release --locked --target wasm32-unknown-unknown --lib --crate-type cdylib
       - name: Bundle and package web zip
-        working-directory: portal/desktop-rune
+        working-directory: portal/desktop
         run: |
           set -euo pipefail
           stage="target/wasm32-unknown-unknown/release/web-dist"
@@ -280,7 +280,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-rune-web
-          path: portal/desktop-rune/target/wasm32-unknown-unknown/release/dist/*.zip
+          path: portal/desktop/target/wasm32-unknown-unknown/release/dist/*.zip
           retention-days: 1
           compression-level: 0
 
@@ -320,13 +320,13 @@ jobs:
           } >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: portal/desktop-rune
+          workspaces: portal/desktop
           shared-key: desktop-rune-android-arm64
           cache-bin: false
           cache-on-failure: false
           save-if: "true"
       - name: Build Android arm64 release library
-        working-directory: portal/desktop-rune
+        working-directory: portal/desktop
         env:
           NAKO_DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
         run: cargo rustc --release --locked --target aarch64-linux-android --lib --crate-type cdylib
@@ -334,15 +334,15 @@ jobs:
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           VERSION_CODE: ${{ needs.prepare.outputs.android_version_code }}
-          SO_PATH: portal/desktop-rune/target/aarch64-linux-android/release/libnako_desktop_rune.so
-          OUT_APK: portal/desktop-rune/target/aarch64-linux-android/release/dist/nako-desktop-rune-${{ needs.prepare.outputs.version }}-android-arm64.apk
+          SO_PATH: portal/desktop/target/aarch64-linux-android/release/libnako_desktop_rune.so
+          OUT_APK: portal/desktop/target/aarch64-linux-android/release/dist/nako-desktop-rune-${{ needs.prepare.outputs.version }}-android-arm64.apk
           NAKO_RUNE_ANDROID_KEYSTORE: ${{ secrets.NAKO_RUNE_ANDROID_KEYSTORE }}
           NAKO_RUNE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.NAKO_RUNE_ANDROID_KEYSTORE_PASSWORD }}
         run: bash scripts/release/package-desktop-rune-android.sh
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-rune-android-arm64
-          path: portal/desktop-rune/target/aarch64-linux-android/release/dist/*.apk
+          path: portal/desktop/target/aarch64-linux-android/release/dist/*.apk
           retention-days: 1
           compression-level: 0
 

@@ -1,14 +1,14 @@
-# Nako Desktop (Rune Canary)
+# Nako Desktop
 
-Native GPU-rendered desktop client for Nako Portal built with [Rune](https://github.com/anomalyco/rune).
-Connects directly to an existing Nako Portal server (`https://portal.nako.bot` or any local/self-hosted origin) over its HTTP + WebSocket APIs using the same RFC 8252 browser PKCE sign-in handoff as the Electron shell.
+Native GPU-rendered client for Nako Portal built with [Rune](https://github.com/anomalyco/rune).
+Connects directly to an existing Nako Portal server (`https://portal.nako.bot` or any local/self-hosted origin) over its HTTP + WebSocket APIs using RFC 8252 browser PKCE sign-in handoff.
 
 ## Run locally
 
 Requires Rust `1.99.1` (matching Rune's toolchain).
 
 ```sh
-cd portal/desktop-rune
+cd portal/desktop
 cargo run --release
 ```
 
@@ -26,7 +26,7 @@ cargo run -- --scene connect --snap /tmp/nako-connect.png --size 1280x820
 cargo run -- --scene search --snap /tmp/nako-search.png --size 1280x820
 ```
 
-## Included in this canary
+## Features
 
 - Server connect + browser passkey handoff (RFC 8252 loopback PKCE)
 - Frameless window chrome (native titlebar inset on macOS, thin caption buttons on Windows/Linux)

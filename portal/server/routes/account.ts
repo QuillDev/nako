@@ -10,9 +10,6 @@ import { b64url } from "../webauthn.ts";
 
 const ANDROID_PACKAGE = "moe.nakode.portal";
 const ANDROID_APK_PATH = "/android/nako.apk";
-const VERSION = /^\d+\.\d+\.\d+$/;
-const DESKTOP_PLATFORM = /^(linux|windows|darwin)-(x86_64|aarch64)$/;
-const DESKTOP_FILE = /^nako[\w.-]*\.(AppImage|exe|tar\.gz)$/;
 const NAME_MAX = 40;
 
 const isInt = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value);
@@ -45,30 +42,14 @@ export function androidRelease(dir: string | undefined) {
   return valid ? { versionCode: code, versionName: name, sha256: sha, sizeBytes: size, apkUrl: ANDROID_APK_PATH } : null;
 }
 
-export function desktopRelease(dir: string | undefined) {
-  if (!dir) return null;
-  const found = manifest(join(dir, "desktop-release.json"));
-  if (!found) return null;
-  const { version, platforms } = found;
-  if (typeof version !== "string" || !VERSION.test(version) || !isRecord(platforms)) return null;
-  const files = new Map<string, [string, string]>();
-  for (const [platform, entry] of Object.entries(platforms)) {
-    if (!DESKTOP_PLATFORM.test(platform) || !isRecord(entry)) continue;
-    const { file: name, signature, sizeBytes: size } = entry;
-    if (typeof name !== "string" || !DESKTOP_FILE.test(name) || typeof signature !== "string" || !signature) continue;
-    if (isInt(size) && sized(join(dir, name), size)) files.set(platform, [name, signature]);
-  }
-  return files.size ? { version, files } : null;
-}
-
 function vapidPublicKey(data: string) {
   const jwk = createPrivateKey(readFileSync(join(data, "vapid.pem"))).export({ format: "jwk" });
   return b64url(Buffer.concat([Buffer.from([4]), Buffer.from(jwk.x!, "base64url"), Buffer.from(jwk.y!, "base64url")]));
 }
 
-export type AccountConfig = { data: string; stateDb: StateDbPool; androidCert?: string; androidReleaseDir?: string; desktopReleaseDir?: string };
+export type AccountConfig = { data: string; stateDb: StateDbPool; androidCert?: string; androidReleaseDir?: string };
 
-export function accountRoutes(store: Store, origin: Origin, { data, stateDb, androidCert, androidReleaseDir, desktopReleaseDir }: AccountConfig): Record<string, Handler> {
+export function accountRoutes(store: Store, origin: Origin, { data, stateDb, androidCert, androidReleaseDir }: AccountConfig): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const signedIn = (request: Request) => requireLogin(store, request, cookie);
   const activeProfile = () => String(store.meta("profile", "default") || "default");
@@ -134,13 +115,6 @@ export function accountRoutes(store: Store, origin: Origin, { data, stateDb, and
       const release = androidRelease(androidReleaseDir);
       if (!release) throw httpError(404);
       return json(release);
-    },
-    "GET /api/desktop/release": (request) => {
-      signedIn(request);
-      const release = desktopRelease(desktopReleaseDir);
-      if (!release) throw httpError(404);
-      const platforms = Object.fromEntries([...release.files].map(([platform, [name, signature]]) => [platform, { url: `${origin.origin}/desktop/${name}`, signature }]));
-      return json({ version: release.version, platforms });
     },
     "GET /.well-known/assetlinks.json": () => {
       if (!androidCert) throw httpError(404);

@@ -54,8 +54,7 @@
     {
       "files": [
         "public/early.js",
-        "src/lib/api.ts",
-        "src/lib/desktop-window.ts"
+        "src/lib/api.ts"
       ],
       "rules": {
         "eslint/no-underscore-dangle": "off"

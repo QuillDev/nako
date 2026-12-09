@@ -43,7 +43,7 @@ pub fn start() {
     let _ = rune_notify::register(&rune_notify::Identity::new("bot.nako.desktop.rune", "Nako"));
     // The window, taskbar and Alt+Tab icon. macOS takes it from the app bundle instead.
     #[cfg(any(target_os = "windows", target_os = "linux"))]
-    let _ = rune::set_app_icon(&include_bytes!("../../desktop/icons/icon.png")[..]);
+    let _ = rune::set_app_icon(&include_bytes!("../icons/icon.png")[..]);
 
     let spec = AppSpec::<AppState> {
         scenes: &[

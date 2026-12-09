@@ -17,7 +17,7 @@ import type { SessionRow } from "../db/schemas.ts";
 import type { MessageSender } from "../db/sessions.ts";
 import type { GatewayState } from "../gateway/handover.ts";
 import type { ActiveTurnSnapshot, InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
-import type { DesktopManager } from "../desktops/manager.ts";
+import { desktopName, type DesktopManager } from "../desktops/manager.ts";
 import { desktopManager } from "../desktops/reaper.ts";
 import { DocNotFoundError, listCachedDocs, readCachedDocContent, resolveCachedDocAsset, searchCachedDocs } from "../docs-view.ts";
 import { startTally } from "../trace.ts";
@@ -662,9 +662,10 @@ export class PortalLink {
           const live = owner ? await this.#livePortalSession(owner) : null;
           return live?.source === "portal" ? live.id : null;
         };
-        return Promise.all(rows.map(async (d) => ({ name: d.name, state: d.state, since: d.since, viewer: d.viewer, cdp: d.cdp, pinned: d.pinned,
+        return Promise.all(rows.map(async (d) => ({ name: d.name, state: d.state, since: d.since, viewer: d.viewer, cdp: d.cdp,
           owner: d.owner, owner_chat: await ownerChat(d.owner) })));
       },
+      desktop_open: (name: string, createOnly?: boolean) => this.#desktopOpen(name, Boolean(createOnly)),
       desktop_stop: (name: string) => this.#desktopAction(name, (m) => m.stop(String(name))),
       desktop_purge: (name: string) => this.#desktopAction(name, (m) => m.purge(String(name))),
       chat_votes: async (session: string) => {
@@ -691,6 +692,25 @@ export class PortalLink {
 
   async #desktops() {
     return desktopManager(await this.runtime.config.get(this.runtime.profile), this.runtime.rootHome);
+  }
+
+  async #desktopOpen(name: string, createOnly: boolean) {
+    const manager = await this.#desktops();
+    let deskName: string;
+    try {
+      deskName = desktopName(String(name ?? ""));
+    } catch (error) {
+      throw new ValueError(error instanceof Error ? error.message : String(error));
+    }
+    const existing = manager.read(deskName);
+    if (createOnly && existing) throw new ValueError(`Desktop "${deskName}" already exists`);
+    if (!createOnly && !existing) throw new ValueError("No desktop with that name");
+    try {
+      const status = await manager.open(deskName, existing ? existing.owner : null);
+      return { name: status.name, state: status.state, since: status.since, viewer: status.viewer, cdp: status.cdp, owner: status.owner };
+    } catch (error) {
+      throw new ValueError(error instanceof Error ? error.message : String(error));
+    }
   }
 
   async #desktopAction(name: string, act: (manager: DesktopManager) => Promise<void>) {

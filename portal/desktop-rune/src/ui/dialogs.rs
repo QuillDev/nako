@@ -7,12 +7,13 @@ use crate::model::{
 use crate::state::{
     ActiveModal, AppState, ModelConfirmState, SearchRow, SearchSection, short_model_name,
 };
-use crate::theme::group_color;
+use crate::theme::{danger_submit_kit, group_color};
+use crate::ui::modal::Modal;
 use crate::ui::{is_phone, skeleton};
 use rune::{Color, Cx, El, Key, ScrollSpec, Span, TextEdit, col, el, icon, row, text};
 use rune_kit::search::Fold;
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Preview,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Preview,
     SegmentedControl, TextArea, TextInput,
 };
 
@@ -41,24 +42,23 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .child(
                     Button::new("Cancel")
                         .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Large)
                         .on_press(|s: &mut AppState| s.close_modal())
                         .build(k),
                 )
                 .child(
                     Button::new("Save")
                         .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Large)
                         .on_press(|s: &mut AppState| s.commit_rename())
                         .build(k),
                 );
 
-            Dialog::new("rename-dialog", "Rename chat")
-                .open(true)
+            Modal::new("rename-dialog", "Rename chat")
                 .width(380.0)
-                .fit()
                 .child(body)
                 .footer(footer)
-                .on_close(|s: &mut AppState| s.close_modal())
-                .build(k, layer);
+                .build(k, cx, layer);
         }
 
         // 3. Assign / create group dialog
@@ -180,7 +180,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                     .child(
                         Button::new("Create")
                             .variant(ButtonVariant::Submit)
-                            .control_size(ControlSize::Small)
+                            .control_size(ControlSize::Large)
                             .on_press(move |s: &mut AppState| {
                                 let name = s.group_picker_input.text.trim().to_owned();
                                 if !name.is_empty() {
@@ -196,13 +196,10 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                     ),
             );
 
-            Dialog::new("group-picker-dialog", "Chat group")
-                .open(true)
+            Modal::new("group-picker-dialog", "Chat group")
                 .width(380.0)
-                .fit()
                 .child(body)
-                .on_close(|s: &mut AppState| s.close_modal())
-                .build(k, layer);
+                .build(k, cx, layer);
         }
 
         // 4. Group rename dialog
@@ -222,24 +219,23 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .child(
                     Button::new("Cancel")
                         .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Large)
                         .on_press(|s: &mut AppState| s.close_modal())
                         .build(k),
                 )
                 .child(
                     Button::new("Save")
                         .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Large)
                         .on_press(|s: &mut AppState| s.commit_group_rename())
                         .build(k),
                 );
 
-            Dialog::new("group-rename-dialog", "Rename group")
-                .open(true)
+            Modal::new("group-rename-dialog", "Rename group")
                 .width(360.0)
-                .fit()
                 .child(body)
                 .footer(footer)
-                .on_close(|s: &mut AppState| s.close_modal())
-                .build(k, layer);
+                .build(k, cx, layer);
         }
 
         // 5. Model switch confirmation dialog
@@ -255,23 +251,98 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .child(
                     Button::new("Cancel")
                         .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Large)
                         .on_press(|s: &mut AppState| s.close_modal())
                         .build(k),
                 )
                 .child(
                     Button::new("Switch model")
                         .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Large)
                         .on_press(|s: &mut AppState| s.confirm_model_switch())
                         .build(k),
                 );
-            Dialog::new("model-confirm-dialog", "Switch model?")
-                .open(true)
+            Modal::new("model-confirm-dialog", "Switch model?")
                 .width(420.0)
-                .fit()
                 .child(body)
                 .footer(footer)
-                .on_close(|s: &mut AppState| s.close_modal())
-                .build(k, layer);
+                .build(k, cx, layer);
+        }
+
+        // 5a. New desktop dialog
+        ActiveModal::CreateDesktop => {
+            let can_submit = !s.settings.new_desktop_name.text.trim().is_empty();
+            let mut field = col().w_full().gap(6.0).child(
+                TextInput::new(&s.settings.new_desktop_name)
+                    .width(None)
+                    .large()
+                    .placeholder("e.g. billing")
+                    .label("Desktop name")
+                    .invalid(s.settings.new_desktop_error.is_some())
+                    .on_edit(|s: &mut AppState| &mut s.settings.new_desktop_name)
+                    .on_change(|s: &mut AppState, _| s.settings.new_desktop_error = None)
+                    .on_submit(|s: &mut AppState, _| s.submit_create_desktop())
+                    .build(k)
+                    .key("desktop-create-input"),
+            );
+            if let Some(ref err) = s.settings.new_desktop_error {
+                field = field.child(text(err).font(k.ty.small).color(k.c.danger.fg).wrap());
+            }
+            let actions = row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Large)
+                        .on_press(|s: &mut AppState| s.close_modal())
+                        .build(k)
+                        .key("desktop-create-cancel"),
+                )
+                .child(
+                    Button::new("Create")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Large)
+                        .disabled(!can_submit)
+                        .on_press(|s: &mut AppState| s.submit_create_desktop())
+                        .build(k)
+                        .key("desktop-create-submit"),
+                );
+            Modal::new("desktop-create-dialog", "New desktop")
+                .width(380.0)
+                .child(field)
+                .footer(actions)
+                .build(k, cx, layer);
+        }
+
+        // 5b. Desktop delete confirmation dialog
+        ActiveModal::ConfirmPurgeDesktop { name } => {
+            let actions = row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Large)
+                        .on_press(|s: &mut AppState| s.close_modal())
+                        .build(k)
+                        .key("desktop-delete-cancel"),
+                )
+                .child(
+                    Button::new("Delete")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Large)
+                        .on_press(|s: &mut AppState| s.confirm_purge_desktop())
+                        .build(&danger_submit_kit(k))
+                        .key("desktop-delete-confirm"),
+                );
+            Modal::new("desktop-delete-dialog", format!("Delete {name}?"))
+                .description("Its Chrome profile goes with it.")
+                .width(380.0)
+                .footer(actions)
+                .build(k, cx, layer);
         }
 
         // 6. Preset editor dialog
@@ -417,24 +488,23 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .child(
                     Button::new("Cancel")
                         .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Large)
                         .on_press(|s: &mut AppState| s.close_modal())
                         .build(k),
                 )
                 .child(
                     Button::new("Save preset")
                         .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Large)
                         .on_press(|s: &mut AppState| s.save_editing_preset())
                         .build(k),
                 );
 
-            Dialog::new("preset-editor-dialog", "Model preset")
-                .open(true)
+            Modal::new("preset-editor-dialog", "Model preset")
                 .width(480.0)
-                .fit()
                 .child(body)
                 .footer(footer)
-                .on_close(|s: &mut AppState| s.close_modal())
-                .build(k, layer);
+                .build(k, cx, layer);
         }
 
         // 7. Provider detail dialog (matching portal/web ProvidersSettings dialogs)
@@ -445,13 +515,13 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .as_ref()
                 .and_then(|list| list.iter().find(|p| p.slug == *slug))
             {
-                build_provider_detail_dialog(s, prov, *replacing, k, layer);
+                build_provider_detail_dialog(s, prov, *replacing, k, cx, layer);
             }
         }
 
         // 8. Add provider picker dialog
         ActiveModal::AddProvider => {
-            build_add_provider_dialog(s, k, layer);
+            build_add_provider_dialog(s, k, cx, layer);
         }
 
         // 9. Secret detail dialog (matching portal/web SecretPanel)
@@ -462,7 +532,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .as_ref()
                 .and_then(|list| list.iter().find(|x| x.name == *name))
             {
-                build_secret_detail_dialog(s, sec, *replacing, k, layer);
+                build_secret_detail_dialog(s, sec, *replacing, k, cx, layer);
             }
         }
 
@@ -526,12 +596,14 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .child(
                     Button::new("Cancel")
                         .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Large)
                         .on_press(|s: &mut AppState| s.close_modal())
                         .build(k),
                 )
                 .child(
                     Button::new("Save secret")
                         .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Large)
                         .on_press(|s: &mut AppState| {
                             let name = s.settings.new_secret_name.text.trim().to_owned();
                             let value = s.settings.new_secret_value.text.clone();
@@ -564,14 +636,11 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                         .build(k),
                 );
 
-            Dialog::new("new-secret-dialog", "Add secret")
-                .open(true)
+            Modal::new("new-secret-dialog", "Add secret")
                 .width(420.0)
-                .fit()
                 .child(body)
                 .footer(footer)
-                .on_close(|s: &mut AppState| s.close_modal())
-                .build(k, layer);
+                .build(k, cx, layer);
         }
 
         // 11. Background process log viewer dialog
@@ -598,18 +667,16 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
             let footer = row().w_full().justify_end().child(
                 Button::new("Close")
                     .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Large)
                     .on_press(|s: &mut AppState| s.close_modal())
                     .build(k),
             );
 
-            Dialog::new("process-log-dialog", format!("Process {pid}"))
-                .open(true)
+            Modal::new("process-log-dialog", format!("Process {pid}"))
                 .width(640.0)
-                .fit()
                 .child(body)
                 .footer(footer)
-                .on_close(|s: &mut AppState| s.close_modal())
-                .build(k, layer);
+                .build(k, cx, layer);
         }
 
         // 12. Fullscreen image lightbox using native rune-kit Preview + ImageZoom
@@ -775,27 +842,23 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                     .child(
                         Button::new("Cancel")
                             .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
+                            .control_size(ControlSize::Large)
                             .on_press(|s: &mut AppState| s.close_modal())
                             .build(k),
                     )
                     .child(
                         Button::new("Update")
                             .variant(ButtonVariant::Submit)
-                            .control_size(ControlSize::Small)
+                            .control_size(ControlSize::Large)
                             .on_press(|s: &mut AppState| s.install_pending_updates())
                             .build(k),
                     );
-                Dialog::new("app-update-dialog", "Updates ready")
+                Modal::new("app-update-dialog", "Updates ready")
                     .description(restarts)
-                    .open(true)
                     .width(420.0)
-                    .fit()
-                    .body_padded(true)
                     .child(body)
                     .footer(footer)
-                    .on_close(|s: &mut AppState| s.close_modal())
-                    .build(k, layer);
+                    .build(k, cx, layer);
             }
         }
     }
@@ -806,6 +869,7 @@ fn build_provider_detail_dialog(
     prov: &ProviderInfo,
     replacing: bool,
     k: &Kit,
+    cx: &Cx<AppState>,
     layer: &mut Vec<El>,
 ) {
     let mut body = col().w_full().gap(12.0);
@@ -908,7 +972,7 @@ fn build_provider_detail_dialog(
         footer_row = footer_row.justify_end().child(
             Button::new("Add an account in browser")
                 .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Large)
                 .leading(icon(&icons::EXTERNAL, 13.0).color(k.c.icon_base))
                 .on_press_tx(move |_: &mut AppState, tx| {
                     let _ = tx.open_url(&url);
@@ -1000,14 +1064,14 @@ fn build_provider_detail_dialog(
                 .child(
                     Button::new("Cancel")
                         .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
+                        .control_size(ControlSize::Large)
                         .on_press(|s: &mut AppState| s.close_modal())
                         .build(k),
                 )
                 .child(
                     Button::new("Save key")
                         .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Small)
+                        .control_size(ControlSize::Large)
                         .on_press(move |s: &mut AppState| {
                             let val = s.settings.provider_key_input.text.trim().to_owned();
                             if !val.is_empty() {
@@ -1035,7 +1099,7 @@ fn build_provider_detail_dialog(
                 .child(
                     Button::new("Remove")
                         .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
+                        .control_size(ControlSize::Large)
                         .on_press(move |s: &mut AppState| {
                             s.close_modal();
                             s.send_cmd(BackendCmd::RemoveProviderKey {
@@ -1048,7 +1112,7 @@ fn build_provider_detail_dialog(
                 .child(
                     Button::new("Replace key")
                         .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Small)
+                        .control_size(ControlSize::Large)
                         .on_press(move |s: &mut AppState| {
                             s.settings.provider_key_input = TextEdit::default();
                             s.modal = ActiveModal::ProviderDetail {
@@ -1070,7 +1134,7 @@ fn build_provider_detail_dialog(
         footer_row = footer_row.justify_end().child(
             Button::new("Open in browser")
                 .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Large)
                 .leading(icon(&icons::EXTERNAL, 13.0).color(k.c.submit_icon))
                 .on_press_tx(move |_: &mut AppState, tx| {
                     let _ = tx.open_url(&url);
@@ -1079,17 +1143,14 @@ fn build_provider_detail_dialog(
         );
     }
 
-    Dialog::new("provider-detail-dialog", &prov.label)
-        .open(true)
+    Modal::new("provider-detail-dialog", &prov.label)
         .width(440.0)
-        .fit()
         .child(body)
         .footer(footer_row)
-        .on_close(|s: &mut AppState| s.close_modal())
-        .build(k, layer);
+        .build(k, cx, layer);
 }
 
-fn build_add_provider_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+fn build_add_provider_dialog(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
     let q = s
         .settings
         .add_provider_filter
@@ -1159,13 +1220,10 @@ fn build_add_provider_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         )
         .child(list);
 
-    Dialog::new("add-provider-dialog", "Add a provider")
-        .open(true)
+    Modal::new("add-provider-dialog", "Add a provider")
         .width(440.0)
-        .fit()
         .child(body)
-        .on_close(|s: &mut AppState| s.close_modal())
-        .build(k, layer);
+        .build(k, cx, layer);
 }
 
 fn build_secret_detail_dialog(
@@ -1173,6 +1231,7 @@ fn build_secret_detail_dialog(
     sec: &SecretInfo,
     replacing: bool,
     k: &Kit,
+    cx: &Cx<AppState>,
     layer: &mut Vec<El>,
 ) {
     let revealed = s.revealed_secrets.get(&sec.name);
@@ -1307,7 +1366,7 @@ fn build_secret_detail_dialog(
         .child(
             Button::new("Delete")
                 .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Large)
                 .leading(icon(&icons::TRASH, 13.0).color(k.c.danger.fg))
                 .on_press(move |s: &mut AppState| {
                     if let Some(ref mut list) = s.settings.secrets {
@@ -1331,7 +1390,7 @@ fn build_secret_detail_dialog(
             .child(
                 Button::new("Cancel")
                     .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
+                    .control_size(ControlSize::Large)
                     .on_press(move |s: &mut AppState| {
                         s.modal = ActiveModal::SecretDetail {
                             name: name_cancel.clone(),
@@ -1343,7 +1402,7 @@ fn build_secret_detail_dialog(
             .child(
                 Button::new("Save")
                     .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
+                    .control_size(ControlSize::Large)
                     .on_press(move |s: &mut AppState| {
                         let val = s.settings.secret_replace_input.text.clone();
                         if !val.is_empty() {
@@ -1367,7 +1426,7 @@ fn build_secret_detail_dialog(
         footer = footer.child(
             Button::new("Replace value")
                 .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Large)
                 .on_press(move |s: &mut AppState| {
                     s.settings.secret_replace_input = TextEdit::default();
                     s.modal = ActiveModal::SecretDetail {
@@ -1379,14 +1438,11 @@ fn build_secret_detail_dialog(
         );
     }
 
-    Dialog::new("secret-detail-dialog", &sec.name)
-        .open(true)
+    Modal::new("secret-detail-dialog", &sec.name)
         .width(440.0)
-        .fit()
         .child(body)
         .footer(footer)
-        .on_close(|s: &mut AppState| s.close_modal())
-        .build(k, layer);
+        .build(k, cx, layer);
 }
 
 /// The words of `query` found in `snippet`, drawn brighter.

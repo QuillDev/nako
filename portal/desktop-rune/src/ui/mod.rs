@@ -4,6 +4,7 @@ mod connect;
 mod dialogs;
 mod docs;
 mod group_dock;
+pub(crate) mod modal;
 mod preset_picker;
 mod settings;
 mod sidebar;

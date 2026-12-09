@@ -299,6 +299,9 @@ pub enum BackendCmd {
         token: Option<String>,
     },
     LoadDesktops,
+    CreateDesktop {
+        name: String,
+    },
     DesktopAction {
         name: String,
         action: String,
@@ -703,9 +706,25 @@ impl SessionCreds {
         path: &str,
         body: Value,
     ) -> Result<T, String> {
-        let resp = self
-            .post(path)
-            .json(&body)
+        self.post_json_timeout(path, body, None).await
+    }
+
+    async fn post_json_timeout<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Value,
+        timeout_secs: Option<u64>,
+    ) -> Result<T, String> {
+        let req = self.post(path).json(&body);
+        #[cfg(not(target_arch = "wasm32"))]
+        let req = if let Some(secs) = timeout_secs {
+            req.timeout(Duration::from_secs(secs))
+        } else {
+            req
+        };
+        #[cfg(target_arch = "wasm32")]
+        let _ = timeout_secs;
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("Network error: {e}"))?;
@@ -2717,17 +2736,43 @@ async fn run_worker(
                 }
             }
 
+            BackendCmd::CreateDesktop { name } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        if let Err(e) = c
+                            .post_json_timeout::<Value>(
+                                "/api/desktops",
+                                json!({ "name": name }),
+                                Some(60),
+                            )
+                            .await
+                        {
+                            emit(BackendEvent::Error(e));
+                        } else {
+                            match c.get_json::<Vec<DesktopInfo>>("/api/desktops").await {
+                                Ok(rows) => emit(BackendEvent::DesktopsLoaded(rows)),
+                                Err(e) => emit(BackendEvent::Error(e)),
+                            }
+                        }
+                    });
+                }
+            }
+
             BackendCmd::DesktopAction { name, action } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
                         let path = format!("/api/desktops/{}/{}", encode_seg(&name), action);
-                        if let Err(e) = c.post_json::<Value>(&path, json!({})).await {
-                            emit(BackendEvent::Error(e));
-                        } else if let Ok(rows) =
-                            c.get_json::<Vec<DesktopInfo>>("/api/desktops").await
+                        let timeout = (action == "start").then_some(60);
+                        if let Err(e) = c.post_json_timeout::<Value>(&path, json!({}), timeout).await
                         {
-                            emit(BackendEvent::DesktopsLoaded(rows));
+                            emit(BackendEvent::Error(e));
+                        } else {
+                            match c.get_json::<Vec<DesktopInfo>>("/api/desktops").await {
+                                Ok(rows) => emit(BackendEvent::DesktopsLoaded(rows)),
+                                Err(e) => emit(BackendEvent::Error(e)),
+                            }
                         }
                     });
                 }

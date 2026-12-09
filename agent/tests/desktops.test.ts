@@ -17,7 +17,6 @@ const cdpUp = (port: number) => fetch(`http://127.0.0.1:${port}/json/version`).t
 
 afterAll(async () => {
   for (const d of manager.list()) {
-    manager.setPinned(d.name, false);
     await manager.purge(d.name).catch(() => undefined);
   }
   for (const f of ["", "-xvfb", "-session", "-chrome", "-vnc", "-novnc"]) rmSync(join(manager.unitDir, `${prefix}${f}@.${f ? "service" : "target"}`), { force: true });
@@ -59,18 +58,15 @@ describe.if(ready)("desktops", () => {
     await db.close();
   }, 90_000);
 
-  test("pinned desktops and desktops nobody owns are never reaped", async () => {
+  test("desktops nobody owns are never reaped, and can still be purged explicitly", async () => {
     const db = await openDatabase(":memory:");
     const store = new SessionStore(db);
-    const chat = await store.createSession({ source: "portal", chatId: "c2", profileName: "default" });
-    await manager.open("pinned", chat.id);
-    manager.setPinned("pinned", true);
     await manager.open("loose", null);
 
     expect(await reapDesktops(manager, chatLiveness(store), Date.now() / 1000 + 86_400)).toEqual({ stopped: [], purged: [] });
-    expect((await manager.status(manager.read("pinned")!)).state).toBe("running");
-    await expect(manager.purge("pinned")).rejects.toThrow("pinned");
-    manager.setPinned("pinned", false);
+    expect((await manager.status(manager.read("loose")!)).state).toBe("running");
+    await manager.purge("loose");
+    expect(manager.read("loose")).toBeNull();
     await db.close();
   }, 90_000);
 });

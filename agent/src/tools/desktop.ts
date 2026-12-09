@@ -14,7 +14,6 @@ const shown = (s: DesktopStatus) => ({
   cdp: s.cdp,
   display: s.display === null ? null : `:${s.display}`,
   owner: s.owner,
-  pinned: s.pinned,
   since: s.since,
 });
 
@@ -24,7 +23,7 @@ export function createDesktopTools(deps: { profileHome: string; rootHome: string
     defineTool({
       name: "desktop",
       description:
-        "Virtual desktops with a real Chrome (for sites that block headless browsers, or when the user must watch or type something live). open: create or start one owned by this chat; returns its viewer link for the user and its CDP url. Drive its Chrome with browser_exec(desktop=name). screenshot: the whole screen, popups included. release: stop and delete it when done. stop: stop but keep its Chrome profile. list / info. A chat's desktops close on their own once the chat ends or sits idle; pinned desktops never do.",
+        "Virtual desktops with a real Chrome (for sites that block headless browsers, or when the user must watch or type something live). open: create or start one owned by this chat; returns its viewer link for the user and its CDP url. Drive its Chrome with browser_exec(desktop=name). screenshot: the whole screen, popups included. release: stop and delete it when done. stop: stop but keep its Chrome profile. list / info. A chat's desktops close on their own once the chat ends or sits idle; desktops nobody owns stay until stopped or deleted.",
       parameters: z.object({
         action: z.enum(["open", "info", "list", "screenshot", "stop", "release"]),
         name: z.string().optional(),
@@ -45,7 +44,7 @@ export function createDesktopTools(deps: { profileHome: string; rootHome: string
           return { stopped: name };
         }
         if (action === "release") {
-          if (existing.pinned) return { error: `${name} is pinned and isn't released by chats` };
+          if (!existing.owner) return { error: `${name} isn't owned by a chat; delete it from settings or the CLI` };
           await m.purge(name);
           return { released: name };
         }

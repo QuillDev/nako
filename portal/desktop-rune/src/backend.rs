@@ -6,7 +6,7 @@ use crate::model::{
     DesktopInfo, DictationState, DictationUpdate, DocContentResponse, DocsListResponse,
     DocsSearchResponse, EnvironmentsData, ErrorPage, GatewayLogPage, GroupArchiveIdleResult,
     GroupOverviewData, Live, LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me,
-    ModelChoice, ModelFavorite, ModelPicks, ModelPreset, ModelSelection, OpenSession, Passkey,
+    ModelChoice, ModelPicks, ModelPreset, ModelSelection, OpenSession, Passkey,
     PortalRequest, ProfilesState, ProviderInfo, QueuedMessage, ReleaseCheckStatus, SearchHit,
     SecretInfo, ServerReleaseState, SessionRow, TimingsPage, TranscribeResponse, TurnTimeline,
     UsageData, VoiceSettings,
@@ -129,9 +129,6 @@ pub enum BackendCmd {
     },
     RemoveModelPreset {
         id: String,
-    },
-    ToggleModelFavorite {
-        favorite: ModelFavorite,
     },
     Search {
         query: String,
@@ -1553,22 +1550,6 @@ async fn run_worker(
                     spawn_task(async move {
                         let path = format!("/api/model-picks/presets/{}/remove", encode_seg(&id));
                         match c.post_json::<ModelPicks>(&path, json!({})).await {
-                            Ok(picks) => emit(BackendEvent::ModelPicksLoaded(picks)),
-                            Err(e) => emit(BackendEvent::Error(e)),
-                        }
-                    });
-                }
-            }
-
-            BackendCmd::ToggleModelFavorite { favorite } => {
-                if let Some(c) = creds.clone() {
-                    let emit = emit.clone();
-                    spawn_task(async move {
-                        let body = serde_json::to_value(&favorite).unwrap_or_else(|_| json!({}));
-                        match c
-                            .post_json::<ModelPicks>("/api/model-picks/favorites", body)
-                            .await
-                        {
                             Ok(picks) => emit(BackendEvent::ModelPicksLoaded(picks)),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }

@@ -9,13 +9,13 @@ use crate::model::{
     CommandItem, CommandNote, DesktopInfo, DictationModel, DictationState, DictationUpdate,
     DocContentResponse, DocSearchHit, DocsListResponse, EnvironmentsData, GatewayLogRow,
     GroupArchiveIdleResult, GroupCounts, GroupOverviewData, GroupThread, HistoryMessage, Live,
-    LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me, ModelChoice, ModelFavorite,
-    ModelPicks, ModelPreset, ModelPresetPick, ModelProvider, ModelSelection, OpenSession,
-    OutboxDelivery, OutboxItem, Passkey, PortalRequest, ProfilesState, ProviderAccount,
-    ProviderInfo, QueuedMessage, ReleaseCheckStatus, RunningServerUpdate, SearchHit, SecretInfo,
+    LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me, ModelChoice, ModelPicks,
+    ModelPreset, ModelPresetPick, ModelProvider, ModelSelection, OpenSession, OutboxDelivery,
+    OutboxItem, Passkey, PortalRequest, ProfilesState, ProviderAccount, ProviderInfo,
+    QueuedMessage, ReleaseCheckStatus, RunningServerUpdate, SearchHit, SecretInfo,
     ServerReleaseState, SessionRow, TurnStep, TurnTimeline, TurnTimingRow, UsageAccount, UsageData,
     UsageProvider, UsageResetOption, UsageResets, UsageWindow, VoiceSettings, is_image_path,
-    latest_mini_messages, model_provider_key, promote_steered_message, prune_outbox, upsert_queued,
+    latest_mini_messages, promote_steered_message, prune_outbox, upsert_queued,
 };
 use rune::{ClipboardContent, FileHandle, Image, ImageCache, PointerPress, TextEdit, Tx};
 use rune_kit::{ImageZoom, KitTheme};
@@ -168,8 +168,6 @@ pub enum ActivePopover {
         point: PointerPress,
     },
     ModelPicker,
-    EffortPicker,
-    SpeedPicker,
     Processes,
     DefaultModelPicker,
     SlackJudgePicker,
@@ -1438,43 +1436,6 @@ impl AppState {
         self.apply_chat_model_pick(pick);
     }
 
-    pub fn pick_model(&mut self, provider: String, model: String) {
-        let pick = ModelSelection {
-            provider: Some(provider),
-            model: Some(model),
-            ..Default::default()
-        };
-        self.apply_chat_model_pick(pick);
-    }
-
-    pub fn pick_effort(&mut self, effort: String) {
-        let val = if effort == "default" {
-            String::new()
-        } else {
-            effort
-        };
-        self.close_popovers();
-        let pick = ModelSelection {
-            effort: Some(val),
-            ..Default::default()
-        };
-        self.apply_chat_model_pick(pick);
-    }
-
-    pub fn pick_speed(&mut self, speed: String) {
-        let val = if speed == "default" {
-            String::new()
-        } else {
-            speed
-        };
-        self.close_popovers();
-        let pick = ModelSelection {
-            speed: Some(val),
-            ..Default::default()
-        };
-        self.apply_chat_model_pick(pick);
-    }
-
     pub fn reset_chat_model(&mut self) {
         self.close_popovers();
         match &self.route {
@@ -1527,18 +1488,7 @@ impl AppState {
                 }
             }
             ActiveRoute::NewChat => {
-                let entry = self.new_chat_model.get_or_insert_with(Default::default);
-                if pick.model.is_some() {
-                    *entry = pick;
-                } else {
-                    if let Some(e) = pick.effort {
-                        entry.effort = Some(e);
-                    }
-                    if let Some(s) = pick.speed {
-                        entry.speed = Some(s);
-                    }
-                    entry.preset_id = None;
-                }
+                self.new_chat_model = Some(pick);
             }
             _ => {}
         }
@@ -1552,30 +1502,6 @@ impl AppState {
                 pick: conf.pick,
             });
         }
-    }
-
-    pub fn toggle_favorite(&mut self, provider: String, model: String) {
-        let fav = ModelFavorite {
-            provider,
-            model,
-            effort: None,
-            speed: None,
-        };
-        if self.demo_mode {
-            let key = fav.key();
-            if let Some(pos) = self
-                .model_picks
-                .favorites
-                .iter()
-                .position(|f| f.key() == key)
-            {
-                self.model_picks.favorites.remove(pos);
-            } else {
-                self.model_picks.favorites.push(fav);
-            }
-            return;
-        }
-        self.send_cmd(BackendCmd::ToggleModelFavorite { favorite: fav });
     }
 
     pub fn send_composer(&mut self, tx: &mut Tx) {
@@ -3050,11 +2976,6 @@ impl AppState {
         }
     }
 
-    pub fn is_favorite(&self, provider: &str, model: &str) -> bool {
-        let key = format!("{}:{model}::", model_provider_key(provider));
-        self.model_picks.favorites.iter().any(|f| f.key() == key)
-    }
-
     pub fn dictation_enabled(&self) -> bool {
         self.dictation
             .server
@@ -3320,6 +3241,7 @@ impl AppState {
         self.default_model = Some(ModelChoice {
             provider: "anthropic".into(),
             model: "claude-opus-4-6".into(),
+            preset_id: Some("preset-coding".into()),
             effort: Some("high".into()),
             speed: Some("fast".into()),
             efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
@@ -3339,24 +3261,32 @@ impl AppState {
             ..Default::default()
         });
         self.model_picks = ModelPicks {
-            presets: vec![ModelPreset {
-                id: "preset-coding".into(),
-                name: "Daily coding".into(),
-                icon: "*".into(),
-                instructions: None,
-                pick: ModelPresetPick {
-                    provider: "anthropic".into(),
-                    model: "claude-opus-4-6".into(),
-                    effort: "high".into(),
-                    speed: "fast".into(),
+            presets: vec![
+                ModelPreset {
+                    id: "preset-coding".into(),
+                    name: "Daily coding".into(),
+                    icon: "*".into(),
+                    instructions: None,
+                    pick: ModelPresetPick {
+                        provider: "anthropic".into(),
+                        model: "claude-opus-4-6".into(),
+                        effort: "high".into(),
+                        speed: "fast".into(),
+                    },
                 },
-            }],
-            favorites: vec![ModelFavorite {
-                provider: "anthropic".into(),
-                model: "claude-opus-4-6".into(),
-                effort: None,
-                speed: None,
-            }],
+                ModelPreset {
+                    id: "preset-quick".into(),
+                    name: "Quick replies".into(),
+                    icon: String::new(),
+                    instructions: None,
+                    pick: ModelPresetPick {
+                        provider: "google".into(),
+                        model: "gemini-4-neon".into(),
+                        effort: String::new(),
+                        speed: "fast".into(),
+                    },
+                },
+            ],
         };
         self.commands = vec![
             CommandItem {

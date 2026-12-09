@@ -2,9 +2,7 @@ use crate::backend::BackendCmd;
 use crate::dictation::format_elapsed;
 use crate::icons;
 use crate::model::{PortalRequest, source_display_name};
-use crate::state::{
-    ActivePopover, ActiveRoute, AppState, DictationPhase, SettingsPage, short_model_name,
-};
+use crate::state::{ActivePopover, ActiveRoute, AppState, DictationPhase, SettingsPage};
 use rune::{
     Color, Cx, El, FileDialogOptions, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, icon, row,
     text,
@@ -407,42 +405,13 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
 
     let model_btn = model_trigger(s, k, vw, layer, running);
 
-    let mut left_controls = row()
+    let left_controls = row()
         .min_w(0.0)
         .shrink()
         .center_y()
         .gap(4.0)
         .child(attach_btn)
         .child(model_btn);
-
-    if s.active_preset().is_none()
-        && let Some(mc) = s.active_model_choice()
-    {
-        if let Some(ref efforts) = mc.efforts
-            && !efforts.is_empty()
-        {
-            left_controls = left_controls.child(effort_chip(
-                s,
-                mc.effort.as_deref().unwrap_or(""),
-                efforts,
-                running,
-                k,
-                layer,
-            ));
-        }
-        if let Some(ref speeds) = mc.speeds
-            && speeds.len() > 1
-        {
-            left_controls = left_controls.child(speed_chip(
-                s,
-                mc.speed.as_deref().unwrap_or(""),
-                speeds,
-                running,
-                k,
-                layer,
-            ));
-        }
-    }
 
     let mut right_btns = row().center_y().gap(6.0);
     if running {
@@ -827,15 +796,11 @@ fn secret_dock_view(
 fn model_trigger(s: &AppState, k: &Kit, vw: f32, layer: &mut Vec<El>, disabled: bool) -> El {
     let open = matches!(s.popover, ActivePopover::ModelPicker);
     let label = s.active_model_label();
-    let active_provider = s
-        .active_model_choice()
-        .map(|c| c.provider)
-        .unwrap_or_default();
 
-    let mut trigger = row()
+    let trigger = row()
         .key("model-picker-trigger")
         .role("button")
-        .label("Choose model")
+        .label("Choose preset")
         .focusable(!disabled)
         .center_y()
         .gap(6.0)
@@ -858,15 +823,7 @@ fn model_trigger(s: &AppState, k: &Kit, vw: f32, layer: &mut Vec<El>, disabled: 
                     }
                 }
             }
-        });
-
-    if s.active_preset().is_none()
-        && let Some(mark) = icons::provider_mark(s, &active_provider, 14.0, k)
-    {
-        trigger = trigger.child(mark);
-    }
-
-    trigger = trigger
+        })
         .min_w(0.0)
         .shrink()
         .child(
@@ -909,7 +866,7 @@ fn build_model_popover_body(s: &AppState, k: &Kit) -> El {
     if overridden {
         header = header.child(
             el().role("button")
-                .label("Use default model")
+                .label("Use default preset")
                 .focusable(true)
                 .px(6.0)
                 .py(2.0)
@@ -923,8 +880,8 @@ fn build_model_popover_body(s: &AppState, k: &Kit) -> El {
     let mut pop = col().w_full().gap(8.0).child(header).child(
         TextInput::new(&s.model_filter)
             .width(None)
-            .placeholder("Search models or presets...")
-            .label("Filter models")
+            .placeholder("Search presets...")
+            .label("Filter presets")
             .on_edit(|s: &mut AppState| &mut s.model_filter)
             .build(k)
             .key("model-filter-input"),
@@ -937,152 +894,112 @@ fn build_model_popover_body(s: &AppState, k: &Kit) -> El {
         .gap(3.0)
         .scroll(ScrollSpec::default());
 
-    if !s.model_picks.presets.is_empty() {
-        let matching_presets: Vec<_> = s
-            .model_picks
-            .presets
-            .iter()
-            .filter(|p| {
-                filter.is_empty()
-                    || p.name.to_ascii_lowercase().contains(&filter)
-                    || p.pick.model.to_ascii_lowercase().contains(&filter)
-            })
-            .collect();
-        if !matching_presets.is_empty() {
-            list = list.child(
-                text("Presets")
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_faint)
-                    .px(6.0)
-                    .py(2.0),
-            );
-            for preset in matching_presets {
-                let active = choice
-                    .as_ref()
-                    .and_then(|m| m.preset_id.as_deref())
-                    == Some(preset.id.as_str());
-                let p_clone = preset.clone();
-                let title = if preset.icon.is_empty() {
-                    preset.name.clone()
-                } else {
-                    format!("{} {}", preset.icon, preset.name)
-                };
-                list = list.child(
-                    row()
-                        .key(format!("mp-preset-{}", preset.id))
-                        .role("button")
-                        .label(&preset.name)
-                        .focusable(true)
-                        .w_full()
-                        .center_y()
-                        .gap(6.0)
-                        .px(8.0)
-                        .py(6.0)
-                        .radius(6.0)
-                        .fill(if active {
-                            k.c.pressed
-                        } else {
-                            Color::TRANSPARENT
-                        })
-                        .hover_fill(if active { k.c.pressed } else { k.c.hover })
-                        .on_press(move |s: &mut AppState| s.pick_preset(&p_clone))
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .gap(1.0)
-                                .child(
-                                    text(title)
-                                        .font(k.ty.text_small)
-                                        .color(k.c.text_base)
-                                        .truncate(),
-                                )
-                                .child(
-                                    text(preset.details())
-                                        .font(k.ty.small)
-                                        .color(k.c.text_muted)
-                                        .truncate(),
-                                ),
-                        )
-                        .children(active.then(|| icon(&icons::CHECK, 13.0).color(k.c.icon_base))),
-                );
-            }
-        }
-    }
+    let matching_presets: Vec<_> = s
+        .model_picks
+        .presets
+        .iter()
+        .filter(|p| {
+            filter.is_empty()
+                || p.name.to_ascii_lowercase().contains(&filter)
+                || p.pick.model.to_ascii_lowercase().contains(&filter)
+                || p.details().to_ascii_lowercase().contains(&filter)
+        })
+        .collect();
 
-    if let Some(ref mc) = choice {
-        let favs: Vec<_> = s
-            .model_picks
-            .favorites
-            .iter()
-            .filter(|f| {
-                filter.is_empty()
-                    || f.model.to_ascii_lowercase().contains(&filter)
-                    || f.provider.to_ascii_lowercase().contains(&filter)
-            })
-            .collect();
-        if !favs.is_empty() {
-            list = list.child(
-                text("Favorites")
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_faint)
-                    .px(6.0)
-                    .py(2.0),
-            );
-            for fav in favs {
-                let is_active = mc.model == fav.model
-                    && crate::model::model_provider_key(&mc.provider)
-                        == crate::model::model_provider_key(&fav.provider);
-                list = list.child(model_row(s, &fav.provider, &fav.model, is_active, true, k));
-            }
-        }
-
-        for prov in mc.providers.iter().flatten() {
-            let matching: Vec<_> = prov
-                .models
-                .iter()
-                .filter(|m| {
-                    filter.is_empty()
-                        || m.to_ascii_lowercase().contains(&filter)
-                        || prov.label.to_ascii_lowercase().contains(&filter)
-                })
-                .collect();
-            if matching.is_empty() {
-                continue;
-            }
-            let mut prov_hdr = row().center_y().gap(6.0).px(6.0).pt(6.0).pb(2.0);
-            if let Some(mark) = icons::provider_mark(s, &prov.provider, 13.0, k) {
-                prov_hdr = prov_hdr.child(mark);
-            }
-            prov_hdr = prov_hdr.child(
-                text(&prov.label)
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_faint),
-            );
-            list = list.child(prov_hdr);
-            for model_name in matching {
-                let is_active = mc.model == *model_name && mc.provider == prov.provider;
-                let starred = s.is_favorite(&prov.provider, model_name);
-                list = list.child(model_row(
-                    s,
-                    &prov.provider,
-                    model_name,
-                    is_active,
-                    starred,
-                    k,
-                ));
-            }
-        }
-        pop = pop.child(list);
-    } else {
-        pop = pop.child(
-            text("Loading models...")
+    if matching_presets.is_empty() {
+        let empty = if s.model_picks.presets.is_empty() {
+            "No presets yet."
+        } else {
+            "No preset matches."
+        };
+        list = list.child(
+            text(empty)
                 .font(k.ty.text_small)
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .px(8.0)
+                .py(6.0),
         );
+    } else {
+        for preset in matching_presets {
+            let active = choice
+                .as_ref()
+                .and_then(|m| m.preset_id.as_deref())
+                == Some(preset.id.as_str());
+            let available = choice
+                .as_ref()
+                .and_then(|m| m.providers.as_ref())
+                .is_none_or(|provs| {
+                    let key = crate::model::model_provider_key(&preset.pick.provider);
+                    provs.iter().any(|prov| {
+                        crate::model::model_provider_key(&prov.provider) == key
+                            && prov.models.iter().any(|m| m == &preset.pick.model)
+                    })
+                });
+            let p_clone = preset.clone();
+            let title = if preset.icon.is_empty() {
+                preset.name.clone()
+            } else {
+                format!("{} {}", preset.icon, preset.name)
+            };
+            let subtitle = if available {
+                preset.details()
+            } else {
+                "Model unavailable".to_owned()
+            };
+            let mut item = row()
+                .key(format!("mp-preset-{}", preset.id))
+                .role("button")
+                .label(&preset.name)
+                .focusable(available)
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(if active {
+                    k.c.pressed
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(if !available {
+                    Color::TRANSPARENT
+                } else if active {
+                    k.c.pressed
+                } else {
+                    k.c.hover
+                })
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text(title)
+                                .font(k.ty.text_small)
+                                .color(if available {
+                                    k.c.text_base
+                                } else {
+                                    k.c.text_faint
+                                })
+                                .truncate(),
+                        )
+                        .child(
+                            text(subtitle)
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .truncate(),
+                        ),
+                )
+                .children(active.then(|| icon(&icons::CHECK, 13.0).color(k.c.icon_base)));
+            if available {
+                item = item.on_press(move |s: &mut AppState| s.pick_preset(&p_clone));
+            }
+            list = list.child(item);
+        }
     }
 
-    pop = pop.child(
+    pop = pop.child(list).child(
         row()
             .w_full()
             .pt(6.0)
@@ -1103,249 +1020,4 @@ fn build_model_popover_body(s: &AppState, k: &Kit) -> El {
     );
 
     pop
-}
-
-fn model_row(
-    s: &AppState,
-    provider: &str,
-    model_name: &str,
-    is_active: bool,
-    starred: bool,
-    k: &Kit,
-) -> El {
-    let p_pick = provider.to_owned();
-    let m_pick = model_name.to_owned();
-    let p_star = provider.to_owned();
-    let m_star = model_name.to_owned();
-    let mut pick_btn = row()
-        .role("button")
-        .label(model_name)
-        .focusable(true)
-        .grow(1.0)
-        .min_w(0.0)
-        .center_y()
-        .gap(6.0)
-        .px(8.0)
-        .py(6.0)
-        .radius(6.0)
-        .fill(if is_active {
-            k.c.pressed
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover_fill(if is_active { k.c.pressed } else { k.c.hover })
-        .on_press(move |s: &mut AppState| s.pick_model(p_pick.clone(), m_pick.clone()));
-
-    if let Some(mark) = icons::provider_mark(s, provider, 13.0, k) {
-        pick_btn = pick_btn.child(mark);
-    }
-
-    pick_btn = pick_btn
-        .child(
-            text(short_model_name(model_name))
-                .font(k.ty.text_small)
-                .color(k.c.text_base)
-                .grow(1.0)
-                .truncate(),
-        )
-        .children(is_active.then(|| icon(&icons::CHECK, 13.0).color(k.c.icon_base)));
-
-    row()
-        .w_full()
-        .center_y()
-        .gap(4.0)
-        .child(pick_btn)
-        .child(
-            el().role("button")
-                .label(if starred {
-                    "Remove favorite"
-                } else {
-                    "Add favorite"
-                })
-                .focusable(true)
-                .size(26.0, 26.0)
-                .radius(6.0)
-                .center()
-                .hover_fill(k.c.hover)
-                .on_press(move |s: &mut AppState| {
-                    s.toggle_favorite(p_star.clone(), m_star.clone());
-                })
-                .child(
-                    icon(
-                        if starred {
-                            &icons::STAR_FILLED
-                        } else {
-                            &icons::STAR
-                        },
-                        13.0,
-                    )
-                    .color(if starred {
-                        k.c.icon_accent
-                    } else {
-                        k.c.icon_faint
-                    }),
-                ),
-        )
-}
-
-fn effort_chip(
-    s: &AppState,
-    current: &str,
-    efforts: &[String],
-    disabled: bool,
-    k: &Kit,
-    layer: &mut Vec<El>,
-) -> El {
-    let open = matches!(s.popover, ActivePopover::EffortPicker);
-    let label = if current.is_empty() {
-        "effort".to_owned()
-    } else {
-        current.to_owned()
-    };
-    let trigger = row()
-        .key("effort-chip-trigger")
-        .role("button")
-        .label("Reasoning effort")
-        .focusable(!disabled)
-        .center_y()
-        .gap(4.0)
-        .px(8.0)
-        .py(5.0)
-        .radius(999.0)
-        .hover_fill(k.c.hover)
-        .on_press(move |s: &mut AppState| {
-            if !disabled {
-                let next = !matches!(s.popover, ActivePopover::EffortPicker);
-                s.close_popovers();
-                if next {
-                    s.popover = ActivePopover::EffortPicker;
-                }
-            }
-        })
-        .child(text(label).font(k.ty.small).color(k.c.text_muted))
-        .child(icon(&icons::CHEVRON_DOWN, 10.0).color(k.c.icon_faint));
-
-    let mut list = col().w_full().gap(2.0);
-    for opt in std::iter::once("default").chain(efforts.iter().map(String::as_str)) {
-        let active = (opt == "default" && current.is_empty()) || opt == current;
-        let val = opt.to_owned();
-        list = list.child(
-            row()
-                .role("button")
-                .label(format!("Effort {opt}"))
-                .focusable(true)
-                .w_full()
-                .center_y()
-                .gap(6.0)
-                .px(8.0)
-                .py(6.0)
-                .radius(6.0)
-                .fill(if active {
-                    k.c.pressed
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover_fill(if active { k.c.pressed } else { k.c.hover })
-                .on_press(move |s: &mut AppState| s.pick_effort(val.clone()))
-                .child(
-                    text(opt)
-                        .font(k.ty.text_small)
-                        .color(k.c.text_base)
-                        .grow(1.0)
-                        .truncate(),
-                )
-                .children(active.then(|| icon(&icons::CHECK, 13.0).color(k.c.icon_base))),
-        );
-    }
-
-    Popover::new("effort-popover")
-        .trigger(trigger)
-        .open(open)
-        .placement(Placement::TopStart)
-        .width(150.0)
-        .padding(6.0)
-        .on_close(|s: &mut AppState| s.close_popovers())
-        .child(list)
-        .build(k, layer)
-}
-
-fn speed_chip(
-    s: &AppState,
-    current: &str,
-    speeds: &[String],
-    disabled: bool,
-    k: &Kit,
-    layer: &mut Vec<El>,
-) -> El {
-    let open = matches!(s.popover, ActivePopover::SpeedPicker);
-    let label = if current.is_empty() {
-        "speed".to_owned()
-    } else {
-        current.to_owned()
-    };
-    let trigger = row()
-        .key("speed-chip-trigger")
-        .role("button")
-        .label("Generation speed")
-        .focusable(!disabled)
-        .center_y()
-        .gap(4.0)
-        .px(8.0)
-        .py(5.0)
-        .radius(999.0)
-        .hover_fill(k.c.hover)
-        .on_press(move |s: &mut AppState| {
-            if !disabled {
-                let next = !matches!(s.popover, ActivePopover::SpeedPicker);
-                s.close_popovers();
-                if next {
-                    s.popover = ActivePopover::SpeedPicker;
-                }
-            }
-        })
-        .child(text(label).font(k.ty.small).color(k.c.text_muted))
-        .child(icon(&icons::CHEVRON_DOWN, 10.0).color(k.c.icon_faint));
-
-    let mut list = col().w_full().gap(2.0);
-    for opt in std::iter::once("default").chain(speeds.iter().map(String::as_str)) {
-        let active = (opt == "default" && current.is_empty()) || opt == current;
-        let val = opt.to_owned();
-        list = list.child(
-            row()
-                .role("button")
-                .label(format!("Speed {opt}"))
-                .focusable(true)
-                .w_full()
-                .center_y()
-                .gap(6.0)
-                .px(8.0)
-                .py(6.0)
-                .radius(6.0)
-                .fill(if active {
-                    k.c.pressed
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover_fill(if active { k.c.pressed } else { k.c.hover })
-                .on_press(move |s: &mut AppState| s.pick_speed(val.clone()))
-                .child(
-                    text(opt)
-                        .font(k.ty.text_small)
-                        .color(k.c.text_base)
-                        .grow(1.0)
-                        .truncate(),
-                )
-                .children(active.then(|| icon(&icons::CHECK, 13.0).color(k.c.icon_base))),
-        );
-    }
-
-    Popover::new("speed-popover")
-        .trigger(trigger)
-        .open(open)
-        .placement(Placement::TopStart)
-        .width(150.0)
-        .padding(6.0)
-        .on_close(|s: &mut AppState| s.close_popovers())
-        .child(list)
-        .build(k, layer)
 }

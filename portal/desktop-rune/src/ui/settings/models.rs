@@ -56,29 +56,32 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         out = out.child(setting_row("Profile", k, seg));
     }
 
-    // 3. Default model picker (with real provider mark)
-    let def_provider = s
+    // 3. Default model picker (presets only)
+    let def_preset = s
         .default_model
         .as_ref()
-        .map(|m| m.provider.as_str())
-        .unwrap_or("");
-    let def_label = s
-        .default_model
-        .as_ref()
-        .map(|m| {
-            if m.model.is_empty() {
-                "automatic".to_owned()
-            } else {
-                short_model_name(&m.model)
-            }
-        })
-        .unwrap_or_else(|| "Loading...".to_owned());
+        .and_then(|m| m.preset_id.as_deref())
+        .and_then(|pid| s.model_picks.presets.iter().find(|p| p.id == pid));
+    let def_label = if let Some(preset) = def_preset {
+        preset_title(preset)
+    } else {
+        s.default_model
+            .as_ref()
+            .map(|m| {
+                if m.model.is_empty() {
+                    "automatic".to_owned()
+                } else {
+                    short_model_name(&m.model)
+                }
+            })
+            .unwrap_or_else(|| "Loading...".to_owned())
+    };
 
     let def_open = matches!(s.popover, ActivePopover::DefaultModelPicker);
-    let mut def_trigger = row()
+    let def_trigger = row()
         .key("default-model-trigger")
         .role("button")
-        .label("Choose default model")
+        .label("Choose default preset")
         .focusable(true)
         .center_y()
         .gap(6.0)
@@ -93,12 +96,11 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             s.close_popovers();
             if next {
                 s.popover = ActivePopover::DefaultModelPicker;
+                if !s.demo_mode {
+                    s.send_cmd(BackendCmd::RefreshModelPicks);
+                }
             }
-        });
-    if let Some(mark) = icons::provider_mark(s, def_provider, 14.0, k) {
-        def_trigger = def_trigger.child(mark);
-    }
-    def_trigger = def_trigger
+        })
         .child(text(def_label).font(k.ty.text_small).color(k.c.text_base))
         .child(icon(&icons::CHEVRON_DOWN, 12.0).color(k.c.icon_muted));
 
@@ -109,36 +111,27 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .width(320.0)
         .padding(10.0)
         .on_close(|s: &mut AppState| s.close_popovers())
-        .child(default_model_list(s, k, false))
+        .child(preset_picker_list(s, k, false))
         .build(k, layer);
 
     out = out.child(setting_row("Default model", k, def_picker));
 
-    // 4. Slack triage judge model
-    let judge_provider = s
+    // 4. Slack triage judge preset
+    let judge_preset = s
         .settings
         .slack_judge
         .as_ref()
-        .map(|m| m.provider.as_str())
-        .unwrap_or("");
-    let judge_label = s
-        .settings
-        .slack_judge
-        .as_ref()
-        .map(|m| {
-            if m.model.is_empty() {
-                "Default model".to_owned()
-            } else {
-                short_model_name(&m.model)
-            }
-        })
-        .unwrap_or_else(|| "Default model".to_owned());
+        .and_then(|m| m.preset_id.as_deref())
+        .and_then(|pid| s.model_picks.presets.iter().find(|p| p.id == pid));
+    let judge_label = judge_preset
+        .map(preset_title)
+        .unwrap_or_else(|| "Chat's model".to_owned());
 
     let judge_open = matches!(s.popover, ActivePopover::SlackJudgePicker);
-    let mut judge_trigger = row()
+    let judge_trigger = row()
         .key("slack-judge-trigger")
         .role("button")
-        .label("Choose Slack judge model")
+        .label("Choose Slack judge preset")
         .focusable(true)
         .center_y()
         .gap(6.0)
@@ -153,12 +146,11 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             s.close_popovers();
             if next {
                 s.popover = ActivePopover::SlackJudgePicker;
+                if !s.demo_mode {
+                    s.send_cmd(BackendCmd::RefreshModelPicks);
+                }
             }
-        });
-    if let Some(mark) = icons::provider_mark(s, judge_provider, 14.0, k) {
-        judge_trigger = judge_trigger.child(mark);
-    }
-    judge_trigger = judge_trigger
+        })
         .child(text(judge_label).font(k.ty.text_small).color(k.c.text_base))
         .child(icon(&icons::CHEVRON_DOWN, 12.0).color(k.c.icon_muted));
 
@@ -169,7 +161,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .width(320.0)
         .padding(10.0)
         .on_close(|s: &mut AppState| s.close_popovers())
-        .child(default_model_list(s, k, true))
+        .child(preset_picker_list(s, k, true))
         .build(k, layer);
 
     out = out.child(setting_row("Slack triage judge", k, judge_picker));
@@ -566,18 +558,35 @@ fn dictation_model_list(s: &AppState, dict: &DictationState, k: &Kit) -> El {
         .child(list)
 }
 
-fn default_model_list(s: &AppState, k: &Kit, for_slack_judge: bool) -> El {
+fn preset_title(preset: &crate::model::ModelPreset) -> String {
+    if preset.icon.is_empty() {
+        preset.name.clone()
+    } else {
+        format!("{} {}", preset.icon, preset.name)
+    }
+}
+
+fn preset_picker_list(s: &AppState, k: &Kit, for_slack_judge: bool) -> El {
     let filter = s
         .settings
         .default_model_filter
         .text
         .trim()
         .to_ascii_lowercase();
-    let active_choice = if for_slack_judge {
-        s.settings.slack_judge.as_ref()
+    let active_preset_id = if for_slack_judge {
+        s.settings
+            .slack_judge
+            .as_ref()
+            .and_then(|m| m.preset_id.as_deref())
     } else {
-        s.default_model.as_ref()
+        s.default_model
+            .as_ref()
+            .and_then(|m| m.preset_id.as_deref())
     };
+    let providers = s
+        .default_model
+        .as_ref()
+        .and_then(|m| m.providers.as_ref());
 
     let mut list = col()
         .w_full()
@@ -585,99 +594,175 @@ fn default_model_list(s: &AppState, k: &Kit, for_slack_judge: bool) -> El {
         .gap(3.0)
         .scroll(ScrollSpec::default());
 
-    if let Some(ref mc) = s.default_model {
-        for prov in mc.providers.iter().flatten() {
-            let matching: Vec<_> = prov
-                .models
-                .iter()
-                .filter(|m| {
-                    filter.is_empty()
-                        || m.to_ascii_lowercase().contains(&filter)
-                        || prov.label.to_ascii_lowercase().contains(&filter)
+    let matching: Vec<_> = s
+        .model_picks
+        .presets
+        .iter()
+        .filter(|p| {
+            filter.is_empty()
+                || p.name.to_ascii_lowercase().contains(&filter)
+                || p.pick.model.to_ascii_lowercase().contains(&filter)
+                || p.details().to_ascii_lowercase().contains(&filter)
+        })
+        .collect();
+
+    if matching.is_empty() {
+        let empty = if s.model_picks.presets.is_empty() {
+            "No presets yet."
+        } else {
+            "No preset matches."
+        };
+        list = list.child(el().padding(8.0).child(
+            text(empty).font(k.ty.small).color(k.c.text_muted),
+        ));
+    } else {
+        for preset in matching {
+            let active = active_preset_id == Some(preset.id.as_str());
+            let available = providers.is_none_or(|provs| {
+                let key = crate::model::model_provider_key(&preset.pick.provider);
+                provs.iter().any(|prov| {
+                    crate::model::model_provider_key(&prov.provider) == key
+                        && prov.models.iter().any(|m| m == &preset.pick.model)
                 })
-                .collect();
-            if matching.is_empty() {
-                continue;
-            }
-            let mut hdr = row().center_y().gap(6.0).px(6.0).pt(4.0).pb(2.0);
-            if let Some(mark) = icons::provider_mark(s, &prov.provider, 13.0, k) {
-                hdr = hdr.child(mark);
-            }
-            hdr = hdr.child(
-                text(&prov.label)
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_faint),
-            );
-            list = list.child(hdr);
-            for m in matching {
-                let active = active_choice
-                    .is_some_and(|a| a.model == *m && a.provider == prov.provider);
-                let p = prov.provider.clone();
-                let mn = m.clone();
-                list = list.child(
-                    row()
-                        .role("button")
-                        .label(m)
-                        .focusable(true)
-                        .w_full()
-                        .center_y()
-                        .gap(6.0)
-                        .px(8.0)
-                        .py(6.0)
-                        .radius(6.0)
-                        .fill(if active {
-                            k.c.pressed
-                        } else {
-                            Color::TRANSPARENT
-                        })
-                        .hover_fill(if active { k.c.pressed } else { k.c.hover })
-                        .on_press(move |s: &mut AppState| {
-                            let pick = ModelSelection {
-                                provider: Some(p.clone()),
-                                model: Some(mn.clone()),
-                                ..Default::default()
-                            };
-                            s.close_popovers();
-                            if for_slack_judge {
-                                s.send_cmd(BackendCmd::SetSlackJudge { pick });
-                            } else if s.demo_mode {
-                                if let Some(ref mut d) = s.default_model {
-                                    d.provider = p.clone();
-                                    d.model = mn.clone();
-                                }
-                            } else {
-                                s.send_cmd(BackendCmd::SetDefaultModel { pick });
-                            }
-                        })
+            });
+            let p_clone = preset.clone();
+            let subtitle = if available {
+                preset.details()
+            } else {
+                "Model unavailable".to_owned()
+            };
+            let key_prefix = if for_slack_judge {
+                "sj-preset-"
+            } else {
+                "dm-preset-"
+            };
+            let mut item = row()
+                .key(format!("{key_prefix}{}", preset.id))
+                .role("button")
+                .label(&preset.name)
+                .focusable(available)
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(if active {
+                    k.c.pressed
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(if !available {
+                    Color::TRANSPARENT
+                } else if active {
+                    k.c.pressed
+                } else {
+                    k.c.hover
+                })
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
                         .child(
-                            text(short_model_name(m))
+                            text(preset_title(preset))
                                 .font(k.ty.text_small)
-                                .color(k.c.text_base)
-                                .grow(1.0)
+                                .color(if available {
+                                    k.c.text_base
+                                } else {
+                                    k.c.text_faint
+                                })
                                 .truncate(),
                         )
-                        .children(active.then(|| icon(&icons::CHECK, 13.0).color(k.c.icon_base))),
-                );
+                        .child(
+                            text(subtitle)
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .truncate(),
+                        ),
+                )
+                .children(active.then(|| icon(&icons::CHECK, 13.0).color(k.c.icon_base)));
+            if available {
+                item = item.on_press(move |s: &mut AppState| {
+                    let pick = ModelSelection {
+                        preset_id: Some(p_clone.id.clone()),
+                        provider: Some(p_clone.pick.provider.clone()),
+                        model: Some(p_clone.pick.model.clone()),
+                        effort: Some(p_clone.pick.effort.clone()),
+                        speed: Some(p_clone.pick.speed.clone()),
+                        ..Default::default()
+                    };
+                    s.close_popovers();
+                    if for_slack_judge {
+                        if s.demo_mode {
+                            s.settings.slack_judge = Some(crate::model::ModelChoice {
+                                preset_id: Some(p_clone.id.clone()),
+                                provider: p_clone.pick.provider.clone(),
+                                model: p_clone.pick.model.clone(),
+                                ..Default::default()
+                            });
+                        } else {
+                            s.send_cmd(BackendCmd::SetSlackJudge { pick });
+                        }
+                    } else if s.demo_mode {
+                        if let Some(ref mut d) = s.default_model {
+                            d.preset_id = Some(p_clone.id.clone());
+                            d.provider = p_clone.pick.provider.clone();
+                            d.model = p_clone.pick.model.clone();
+                            d.effort = Some(p_clone.pick.effort.clone());
+                            d.speed = Some(p_clone.pick.speed.clone());
+                        }
+                    } else {
+                        s.send_cmd(BackendCmd::SetDefaultModel { pick });
+                    }
+                });
             }
+            list = list.child(item);
         }
-    } else {
-        list = list.child(el().padding(8.0).child(
-            text("No providers loaded.")
-                .font(k.ty.small)
-                .color(k.c.text_muted),
-        ));
     }
 
-    col()
-        .w_full()
-        .gap(8.0)
-        .child(
-            TextInput::new(&s.settings.default_model_filter)
-                .width(None)
-                .placeholder("Filter models...")
-                .label("Filter models")
-                .on_edit(|s: &mut AppState| &mut s.settings.default_model_filter)
-                .build(k),
-        )
-        .child(list)
+    let mut out = col().w_full().gap(8.0);
+    if for_slack_judge && active_preset_id.is_some() {
+        out = out.child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(text("Slack judge").font(k.ty.small_medium).color(k.c.text_muted))
+                .child(
+                    el().key("slack-judge-reset")
+                        .role("button")
+                        .label("Use chat's model")
+                        .focusable(true)
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(5.0)
+                        .hover_fill(k.c.hover)
+                        .on_press(|s: &mut AppState| {
+                            s.close_popovers();
+                            if s.demo_mode {
+                                s.settings.slack_judge = None;
+                            } else {
+                                s.send_cmd(BackendCmd::SetSlackJudge {
+                                    pick: ModelSelection {
+                                        reset: Some(true),
+                                        ..Default::default()
+                                    },
+                                });
+                            }
+                        })
+                        .child(text("use default").font(k.ty.small).color(k.c.text_accent)),
+                ),
+        );
+    }
+
+    out.child(
+        TextInput::new(&s.settings.default_model_filter)
+            .width(None)
+            .placeholder("Search presets...")
+            .label("Filter presets")
+            .on_edit(|s: &mut AppState| &mut s.settings.default_model_filter)
+            .build(k),
+    )
+    .child(list)
 }

@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Collapsible, ControlSize, CopyButton, FindBar,
     FindBarAppearance, IconButton, IconButtonVariant, Kit, Markdown, MarkdownStyle, Placement,
-    Popover, Skeleton, Spinner, TextInput, scroll_bar,
+    Popover, Skeleton, Spinner, TextInput, TextRole, scroll_bar,
 };
 use std::rc::Rc;
 
@@ -1536,27 +1536,47 @@ fn portal_link_help(url: &str, refs: &RefLookup) -> Option<String> {
     }
 }
 
+fn push_user_plain(
+    display: &mut String,
+    run: &str,
+    color: Color,
+    spans: &mut Vec<Span>,
+    link_entries: &mut Vec<Link>,
+) {
+    let base = display.len();
+    display.push_str(run);
+    for r in links::find_bare_urls(run) {
+        let (start, end) = (base + r.start, base + r.end);
+        spans.push(
+            Span::new(start, end)
+                .color(color)
+                .underline(color.alpha(0.4)),
+        );
+        link_entries
+            .push(Link::new(start..end, &run[r]).hover(LinkPaint::new().underline(color)));
+    }
+}
+
 fn render_user_text(body: &str, refs: &RefLookup, k: &Kit) -> El {
     let normalized = links::normalize_portal_chat_links(body, &refs.origin);
-    let matches = links::find_tag_matches(normalized.as_ref(), refs);
-    if matches.is_empty() {
-        return text(body)
-            .font(k.ty.body)
-            .color(k.c.text_base)
-            .wrap_anywhere()
-            .selectable(true);
-    }
-
     let src = normalized.as_ref();
+    let matches = links::find_tag_matches(src, refs);
     let mut display = String::with_capacity(src.len());
     let mut spans = Vec::with_capacity(matches.len());
     let mut link_entries = Vec::with_capacity(matches.len());
     let mut pills: Vec<PlacedPill> = Vec::with_capacity(matches.len());
     let mut last = 0usize;
     let pill_bg = k.c.text_base.alpha(if k.dark { 0.11 } else { 0.08 });
+    let link_color = k.role_color(TextRole::Link);
 
     for m in matches {
-        display.push_str(&src[last..m.range.start]);
+        push_user_plain(
+            &mut display,
+            &src[last..m.range.start],
+            link_color,
+            &mut spans,
+            &mut link_entries,
+        );
         let start = display.len();
         display.push_str(&m.label);
         let end = display.len();
@@ -1576,7 +1596,21 @@ fn render_user_text(body: &str, refs: &RefLookup, k: &Kit) -> El {
         }
         last = m.range.end;
     }
-    display.push_str(&src[last..]);
+    push_user_plain(
+        &mut display,
+        &src[last..],
+        link_color,
+        &mut spans,
+        &mut link_entries,
+    );
+
+    if link_entries.is_empty() {
+        return text(body)
+            .font(k.ty.body)
+            .color(k.c.text_base)
+            .wrap_anywhere()
+            .selectable(true);
+    }
 
     let body_font = TextStyle {
         line_height: k.text_size(22.4),

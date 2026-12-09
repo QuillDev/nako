@@ -1543,7 +1543,7 @@ fn render_user_text(body: &str, refs: &RefLookup, k: &Kit) -> El {
         return text(body)
             .font(k.ty.body)
             .color(k.c.text_base)
-            .wrap()
+            .wrap_anywhere()
             .selectable(true);
     }
 
@@ -1586,7 +1586,7 @@ fn render_user_text(body: &str, refs: &RefLookup, k: &Kit) -> El {
         .font(body_font)
         .color(k.c.text_base)
         .exact_lines()
-        .wrap()
+        .wrap_anywhere()
         .selectable(true)
         .link_menu(false)
         .on_link(|s: &mut AppState, url, tx| s.open_link(url, tx));

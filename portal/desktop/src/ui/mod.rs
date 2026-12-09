@@ -4,6 +4,7 @@ mod connect;
 mod dialogs;
 mod docs;
 mod group_dock;
+pub(crate) mod lightbox;
 pub(crate) mod modal;
 mod preset_picker;
 mod settings;
@@ -209,10 +210,6 @@ pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             return true;
         }
         if !matches!(s.modal, ActiveModal::None) {
-            if matches!(s.modal, ActiveModal::Lightbox { .. }) && s.image_zoom.owns_escape() {
-                s.image_zoom.fit(tx);
-                return true;
-            }
             s.close_modal();
             return true;
         }

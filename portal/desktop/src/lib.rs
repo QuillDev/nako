@@ -67,8 +67,10 @@ pub fn start() {
             ("settings-mcp", |s| s.load_demo_settings(SettingsPage::Mcp)),
             ("settings-desktops", |s| s.load_demo_settings(SettingsPage::Desktops)),
             ("docs", |s| s.load_demo_docs()),
+            ("lightbox", |s| s.load_demo_lightbox(false)),
+            ("lightbox-gallery", |s| s.load_demo_lightbox(true)),
         ],
-        poll: Some(|s, now, tx| s.image_zoom.gliding() && s.image_zoom.poll(now, tx)),
+        poll: Some(|s, now, tx| s.lightbox.animating() && s.lightbox.poll(now, tx)),
         ..AppSpec::new("Nako", (1180.0, 780.0), init_state, ui::view)
     };
 

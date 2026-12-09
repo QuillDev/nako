@@ -1042,6 +1042,55 @@ impl AppState {
         }
     }
 
+    pub fn open_group(&mut self, group_id: &str, tx: &mut Tx) {
+        let lead = self
+            .group_overviews
+            .get(group_id)
+            .and_then(|ov| ov.lead_session.as_deref())
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                self.groups
+                    .iter()
+                    .find(|g| g.id == group_id)
+                    .and_then(|g| g.lead_session.as_deref())
+                    .filter(|id| !id.is_empty())
+            })
+            .or_else(|| {
+                self.sessions
+                    .iter()
+                    .find(|r| r.group.as_ref().is_some_and(|g| g.id == group_id))
+                    .map(|r| r.id.as_str())
+            })
+            .map(str::to_owned);
+
+        if let Some(session_id) = lead {
+            self.open_session(session_id, tx);
+        }
+    }
+
+    pub fn open_link(&mut self, url: &str, tx: &mut Tx) {
+        let origin = self.origin_str();
+        match crate::links::parse_portal_target(url, &origin) {
+            Some(crate::links::PortalTarget::Chat(id)) => self.open_session(id, tx),
+            Some(crate::links::PortalTarget::Group(id)) => self.open_group(&id, tx),
+            Some(crate::links::PortalTarget::NewChat) => self.open_new_chat(tx),
+            Some(crate::links::PortalTarget::Settings(page)) => self.open_settings(page, tx),
+            Some(crate::links::PortalTarget::Docs { id, tab }) => {
+                self.open_docs(tx);
+                if let Some(doc_id) = id {
+                    self.docs.active_doc_id = Some(doc_id.clone());
+                    if !self.demo_mode {
+                        self.docs.loading_doc = true;
+                        self.send_cmd(BackendCmd::LoadDocItem { id: doc_id, tab });
+                    }
+                }
+            }
+            None => {
+                let _ = tx.open_url(url);
+            }
+        }
+    }
+
     pub fn load_settings_page(&mut self, page: SettingsPage) {
         match page {
             SettingsPage::General => {

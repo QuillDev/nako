@@ -6,6 +6,7 @@ mod backend;
 mod config;
 mod dictation;
 mod icons;
+mod links;
 mod model;
 mod state;
 mod theme;

@@ -1,0 +1,739 @@
+use crate::config::normalize_origin;
+use crate::state::{AppState, SettingsPage};
+use rune_kit::TextLink;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+pub const CHAT_HREF: &str = "#/c/";
+pub const GROUP_HREF: &str = "#/g/";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PortalTarget {
+    Chat(String),
+    Group(String),
+    NewChat,
+    Docs {
+        id: Option<String>,
+        tab: Option<String>,
+    },
+    Settings(SettingsPage),
+}
+
+/// Snapshot of known chat titles and group metadata for resolving `@session:` and `@group:` tags.
+#[derive(Clone, Debug)]
+pub struct RefLookup {
+    pub origin: String,
+    chat_titles: HashMap<String, String>,
+    groups: HashMap<String, (String, String)>,
+    pub rev: u64,
+}
+
+impl RefLookup {
+    pub fn from_state(s: &AppState) -> Self {
+        let origin = normalize_origin(&s.origin_str());
+        let mut chat_titles = HashMap::new();
+
+        for (id, cached) in &s.session_cache {
+            let t = cached.title.trim();
+            if !t.is_empty() {
+                chat_titles.insert(id.clone(), t.to_owned());
+            }
+        }
+        for ov in s.group_overviews.values() {
+            for th in &ov.threads {
+                let t = th.title.trim();
+                if !t.is_empty() {
+                    chat_titles.insert(th.id.clone(), t.to_owned());
+                }
+            }
+        }
+        for row in &s.sessions {
+            let t = row.title.trim();
+            if !t.is_empty() {
+                chat_titles.insert(row.id.clone(), t.to_owned());
+            }
+        }
+        if let Some(ref cur) = s.current {
+            let t = cur.title.trim();
+            if !t.is_empty() {
+                chat_titles.insert(cur.session.clone(), t.to_owned());
+            }
+        }
+
+        let mut groups = HashMap::new();
+        for g in &s.groups {
+            groups.insert(g.id.clone(), (g.name.clone(), g.color.clone()));
+        }
+
+        // Order-independent digest over origin, chat titles, and groups so Markdown's
+        // text_links cache invalidates only when a known label or color actually changes.
+        let mut rev = hash_tag(&("origin", &origin));
+        for (id, title) in &chat_titles {
+            rev ^= hash_tag(&("chat", id, title));
+        }
+        for (id, (name, color)) in &groups {
+            rev ^= hash_tag(&("group", id, name, color));
+        }
+
+        Self {
+            origin,
+            chat_titles,
+            groups,
+            rev,
+        }
+    }
+
+    pub fn chat_title(&self, id: &str) -> Option<&str> {
+        self.chat_titles.get(id).map(String::as_str)
+    }
+
+    pub fn chat_label(&self, id: &str) -> String {
+        self.chat_title(id)
+            .map(str::to_owned)
+            .unwrap_or_else(|| short_id(id))
+    }
+
+    pub fn group_info(&self, id: &str) -> Option<(&str, &str)> {
+        self.groups
+            .get(id)
+            .map(|(name, color)| (name.as_str(), color.as_str()))
+    }
+
+    pub fn group_label(&self, id: &str) -> String {
+        self.group_info(id)
+            .map(|(name, _)| name)
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| short_id(id))
+    }
+}
+
+fn hash_tag(val: &impl Hash) -> u64 {
+    let mut h = DefaultHasher::new();
+    val.hash(&mut h);
+    h.finish()
+}
+
+/// Valid session / group id (`^[\w.-]+$`), matching `portal/web/src/lib/session-refs.ts`.
+pub fn is_valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Short readable label when the chat/group title isn't loaded yet, matching `portal/web`.
+pub fn short_id(id: &str) -> String {
+    if id.chars().count() > 10 {
+        let prefix: String = id.chars().take(8).collect();
+        format!("{prefix}\u{2026}")
+    } else {
+        id.to_owned()
+    }
+}
+
+/// Extracts a valid id from `@session:<profile>/<id>` or `@session:<id>`.
+pub fn session_id_of(raw: &str) -> Option<&str> {
+    let id = match raw.find('/') {
+        Some(idx) => &raw[idx + 1..],
+        None => raw,
+    }
+    .trim();
+    is_valid_id(id).then_some(id)
+}
+
+fn settings_page_from_slug(slug: &str) -> Option<SettingsPage> {
+    match slug {
+        "" | "general" => Some(SettingsPage::General),
+        "notifications" => Some(SettingsPage::Notifications),
+        "account" => Some(SettingsPage::Account),
+        "models" | "nako" => Some(SettingsPage::Models),
+        "errors" => Some(SettingsPage::Errors),
+        "performance" => Some(SettingsPage::Performance),
+        "usage" => Some(SettingsPage::Usage),
+        "logs" | "gateway-log" => Some(SettingsPage::Logs),
+        "providers" => Some(SettingsPage::Providers),
+        "secrets" => Some(SettingsPage::Secrets),
+        "mcp" => Some(SettingsPage::Mcp),
+        "desktops" => Some(SettingsPage::Desktops),
+        "environments" => Some(SettingsPage::Environments),
+        _ => None,
+    }
+}
+
+fn percent_decode_lossy(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn same_origin_hash(href: &str, origin: &str) -> Option<String> {
+    let trimmed = href.trim();
+    if trimmed.starts_with("#/") {
+        return Some(trimmed.to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix("/#/") {
+        return Some(format!("#/{rest}"));
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    let target_origin = normalize_origin(trimmed);
+    let expected_origin = normalize_origin(origin);
+    if expected_origin.is_empty() || !target_origin.eq_ignore_ascii_case(&expected_origin) {
+        return None;
+    }
+    let frag = parsed.fragment()?;
+    if frag.starts_with('/') {
+        Some(format!("#{frag}"))
+    } else {
+        None
+    }
+}
+
+/// Parses any relative portal hash (`#/c/<id>`, `#/g/<id>`, `#/docs`, `#/settings/...`) or
+/// same-origin full portal URL (`https://portal.nako.bot/#/c/<id>`, `/beta/#/c/<id>`, etc.).
+pub fn parse_portal_target(href: &str, origin: &str) -> Option<PortalTarget> {
+    let hash = same_origin_hash(href, origin)?;
+    if let Some(id) = hash.strip_prefix(CHAT_HREF) {
+        return is_valid_id(id).then(|| PortalTarget::Chat(id.to_owned()));
+    }
+    if let Some(id) = hash.strip_prefix(GROUP_HREF) {
+        return is_valid_id(id).then(|| PortalTarget::Group(id.to_owned()));
+    }
+    if hash == "#/new" {
+        return Some(PortalTarget::NewChat);
+    }
+    if hash == "#/environments" {
+        return Some(PortalTarget::Settings(SettingsPage::Environments));
+    }
+    if hash == "#/settings" {
+        return Some(PortalTarget::Settings(SettingsPage::General));
+    }
+    if let Some(slug) = hash.strip_prefix("#/settings/") {
+        return settings_page_from_slug(slug).map(PortalTarget::Settings);
+    }
+    if hash == "#/docs" {
+        return Some(PortalTarget::Docs {
+            id: None,
+            tab: None,
+        });
+    }
+    if let Some(rest) = hash.strip_prefix("#/docs/") {
+        let (raw_id, raw_query) = match rest.split_once('?') {
+            Some((id, q)) => (id, Some(q)),
+            None => (rest, None),
+        };
+        let id = (!raw_id.is_empty()).then(|| percent_decode_lossy(raw_id));
+        let tab = raw_query.and_then(|q| {
+            q.split('&').find_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                (k == "tab" && !v.is_empty()).then(|| percent_decode_lossy(&v.replace('+', " ")))
+            })
+        });
+        return Some(PortalTarget::Docs { id, tab });
+    }
+    None
+}
+
+fn portal_chat_id_of(href: &str, origin: &str) -> Option<String> {
+    match parse_portal_target(href, origin) {
+        Some(PortalTarget::Chat(id)) => Some(id),
+        _ => None,
+    }
+}
+
+fn is_trailing_punct(b: u8) -> bool {
+    matches!(b, b',' | b'.' | b';' | b':' | b'!' | b'?' | b')' | b']' | b'}')
+}
+
+fn is_word_or_slash(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'/'
+}
+
+/// Converts bare same-origin portal chat links (`https://portal.nako.bot/#/c/<id>`,
+/// `https://portal.nako.bot/beta/#/c/<id>`, `<url>`, `[url](url)`, bare `#/c/<id>`) outside
+/// fenced code blocks and inline code spans into `@session:<id>` tags.
+///
+/// Explicit custom-labeled markdown links (`[custom label](https://portal.nako.bot/#/c/<id>)`)
+/// are kept intact so they keep their custom text while still navigating in-app on click.
+pub fn normalize_portal_chat_links<'a>(text: &'a str, origin: &str) -> Cow<'a, str> {
+    if !text.contains("#/c/") {
+        return Cow::Borrowed(text);
+    }
+    let expected_origin = normalize_origin(origin);
+    if expected_origin.is_empty() {
+        return Cow::Borrowed(text);
+    }
+
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = String::new();
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    let mut fence: Option<(u8, usize)> = None;
+
+    while i < len {
+        // Track fenced code blocks (``` or ~~~) at line starts.
+        if at_line_start {
+            let mut j = i;
+            let mut spaces = 0usize;
+            while j < len && bytes[j] == b' ' && spaces < 3 {
+                j += 1;
+                spaces += 1;
+            }
+            if let Some((fch, flen)) = fence {
+                let mut k = j;
+                while k < len && bytes[k] == fch {
+                    k += 1;
+                }
+                if k - j >= flen {
+                    let mut rest = k;
+                    while rest < len && matches!(bytes[rest], b' ' | b'\t' | b'\r') {
+                        rest += 1;
+                    }
+                    if rest == len || bytes[rest] == b'\n' {
+                        fence = None;
+                        i = if rest < len { rest + 1 } else { len };
+                        at_line_start = true;
+                        continue;
+                    }
+                }
+            } else if j < len && (bytes[j] == b'`' || bytes[j] == b'~') {
+                let fch = bytes[j];
+                let mut k = j;
+                while k < len && bytes[k] == fch {
+                    k += 1;
+                }
+                if k - j >= 3 {
+                    fence = Some((fch, k - j));
+                    while k < len && bytes[k] != b'\n' {
+                        k += 1;
+                    }
+                    i = if k < len { k + 1 } else { len };
+                    at_line_start = true;
+                    continue;
+                }
+            }
+        }
+
+        if fence.is_some() {
+            at_line_start = bytes[i] == b'\n';
+            i += 1;
+            continue;
+        }
+
+        let b = bytes[i];
+        if b == b'\n' {
+            at_line_start = true;
+            i += 1;
+            continue;
+        }
+        at_line_start = false;
+
+        // Skip inline code spans (`...`, ``...``, etc.).
+        if b == b'`' {
+            let mut ticks = 0usize;
+            while i + ticks < len && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            let search_start = i + ticks;
+            if let Some(close_end) = find_closing_ticks(bytes, search_start, ticks) {
+                i = close_end;
+                continue;
+            }
+            i = search_start;
+            continue;
+        }
+
+        // Case 1: Markdown link `[label](url)` where label == url and url is a portal chat URL.
+        if b == b'['
+            && (i == 0 || bytes[i - 1] != b'!')
+            && let Some((end, chat_id)) = match_self_labeled_chat_link(text, i, &expected_origin)
+        {
+            if out.is_empty() {
+                out.reserve(len);
+            }
+            out.push_str(&text[copied..i]);
+            out.push_str("@session:");
+            out.push_str(&chat_id);
+            copied = end;
+            i = end;
+            continue;
+        }
+
+        // Case 2: Angle-bracket autolink `<https://portal.nako.bot/#/c/<id>>`.
+        if b == b'<'
+            && let Some((end, chat_id)) = match_angle_chat_link(text, i, &expected_origin)
+        {
+            if out.is_empty() {
+                out.reserve(len);
+            }
+            out.push_str(&text[copied..i]);
+            out.push_str("@session:");
+            out.push_str(&chat_id);
+            copied = end;
+            i = end;
+            continue;
+        }
+
+        // Case 3: Bare same-origin URL `https://.../#/c/<id>` or bare relative `#/c/<id>` / `/#/c/<id>`.
+        let is_http =
+            bytes[i..].starts_with(b"https://") || bytes[i..].starts_with(b"http://");
+        let is_rel_chat =
+            bytes[i..].starts_with(b"#/c/") || bytes[i..].starts_with(b"/#/c/");
+        if (is_http || is_rel_chat) && !preceded_by_link_open(bytes, i) {
+            let prev_ok = i == 0 || (!is_word_or_slash(bytes[i - 1]) && bytes[i - 1] != b'<');
+            if prev_ok {
+                let mut end = i;
+                while end < len
+                    && bytes[end].is_ascii()
+                    && !bytes[end].is_ascii_whitespace()
+                    && !matches!(bytes[end], b'<' | b'>' | b'"' | b'\'')
+                {
+                    end += 1;
+                }
+                let mut trimmed_end = end;
+                while trimmed_end > i && is_trailing_punct(bytes[trimmed_end - 1]) {
+                    trimmed_end -= 1;
+                }
+                if trimmed_end > i
+                    && let Some(chat_id) = portal_chat_id_of(&text[i..trimmed_end], &expected_origin)
+                {
+                    if out.is_empty() {
+                        out.reserve(len);
+                    }
+                    out.push_str(&text[copied..i]);
+                    out.push_str("@session:");
+                    out.push_str(&chat_id);
+                    copied = trimmed_end;
+                    i = trimmed_end;
+                    continue;
+                }
+            }
+        }
+
+        i += 1;
+    }
+
+    if copied == 0 {
+        Cow::Borrowed(text)
+    } else {
+        out.push_str(&text[copied..]);
+        Cow::Owned(out)
+    }
+}
+
+fn preceded_by_link_open(bytes: &[u8], i: usize) -> bool {
+    i >= 2 && bytes[i - 2] == b']' && bytes[i - 1] == b'('
+}
+
+fn find_closing_ticks(bytes: &[u8], mut i: usize, ticks: usize) -> Option<usize> {
+    let len = bytes.len();
+    while i < len {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < len && bytes[i] == b'`' {
+                i += 1;
+            }
+            if i - start == ticks {
+                return Some(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn match_angle_chat_link(text: &str, start: usize, origin: &str) -> Option<(usize, String)> {
+    let rest = &text[start + 1..];
+    let close = rest.find('>')?;
+    let inner = &rest[..close];
+    if inner.bytes().any(|b| b.is_ascii_whitespace() || b == b'<') {
+        return None;
+    }
+    let chat_id = portal_chat_id_of(inner, origin)?;
+    Some((start + 1 + close + 1, chat_id))
+}
+
+fn match_self_labeled_chat_link(text: &str, start: usize, origin: &str) -> Option<(usize, String)> {
+    let rest = &text[start + 1..];
+    let label_end = rest.find("](")?;
+    let label = &rest[..label_end];
+    if label.contains('\n') || label.contains('[') {
+        return None;
+    }
+    let after_open = &rest[label_end + 2..];
+    let dest_end = after_open.find(')')?;
+    let dest = &after_open[..dest_end];
+    if dest.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    if label.trim() != dest.trim() {
+        return None;
+    }
+    let chat_id = portal_chat_id_of(dest, origin)?;
+    Some((start + 1 + label_end + 2 + dest_end + 1, chat_id))
+}
+
+/// A resolved `@session:` or `@group:` mention found inside plain text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TagMatch {
+    pub range: std::ops::Range<usize>,
+    pub target: String,
+    pub label: String,
+}
+
+/// Finds `@session:<id>`, `@session:<profile>/<id>`, and `@group:<id>` tags in a plain text run.
+/// Matches `portal/web/src/lib/session-refs.ts` (`SESSION_REF`).
+pub fn find_tag_matches(run: &str, refs: &RefLookup) -> Vec<TagMatch> {
+    if !run.contains("@session:") && !run.contains("@group:") {
+        return Vec::new();
+    }
+
+    let bytes = run.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] != b'@' {
+            i += 1;
+            continue;
+        }
+
+        let prev_ok = i == 0 || (!is_word_or_slash(bytes[i - 1]) && !preceded_by_link_open(bytes, i));
+        if !prev_ok {
+            i += 1;
+            continue;
+        }
+
+        let (is_group, prefix_len) = if run[i..].starts_with("@session:") {
+            (false, "@session:".len())
+        } else if run[i..].starts_with("@group:") {
+            (true, "@group:".len())
+        } else {
+            i += 1;
+            continue;
+        };
+
+        let val_start = i + prefix_len;
+        if val_start >= len {
+            break;
+        }
+
+        let (raw_val, match_end) = if matches!(bytes[val_start], b'`' | b'"' | b'\'') {
+            let quote = bytes[val_start];
+            let rest = &run[val_start + 1..];
+            if let Some(close) = rest.find([quote as char, '\n'])
+                && rest.as_bytes()[close] == quote
+                && close > 0
+            {
+                (&rest[..close], val_start + 1 + close + 1)
+            } else {
+                i = val_start;
+                continue;
+            }
+        } else {
+            let mut end = val_start;
+            while end < len && bytes[end].is_ascii() && !bytes[end].is_ascii_whitespace() {
+                end += 1;
+            }
+            let mut trimmed_end = end;
+            while trimmed_end > val_start && is_trailing_punct(bytes[trimmed_end - 1]) {
+                trimmed_end -= 1;
+            }
+            (&run[val_start..trimmed_end], trimmed_end)
+        };
+
+        if let Some(id) = session_id_of(raw_val) {
+            let (target, label) = if is_group {
+                (format!("{GROUP_HREF}{id}"), refs.group_label(id))
+            } else {
+                (format!("{CHAT_HREF}{id}"), refs.chat_label(id))
+            };
+            out.push(TagMatch {
+                range: i..match_end,
+                target,
+                label,
+            });
+            i = match_end;
+        } else {
+            i = val_start;
+        }
+    }
+
+    out
+}
+
+pub fn find_tag_links(run: &str, refs: &RefLookup) -> Vec<TextLink> {
+    find_tag_matches(run, refs)
+        .into_iter()
+        .map(|m| TextLink::new(m.range, m.target).text(m.label))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_lookup() -> RefLookup {
+        let mut chat_titles = HashMap::new();
+        chat_titles.insert(
+            "20261209_005024_7025ca7d".into(),
+            "Indy lease cleanup".into(),
+        );
+        let mut groups = HashMap::new();
+        groups.insert("grp-rune".into(), ("Rune".into(), "rose".into()));
+        RefLookup {
+            origin: "https://portal.nako.bot".into(),
+            chat_titles,
+            groups,
+            rev: 1,
+        }
+    }
+
+    #[test]
+    fn parses_portal_routes_and_ignores_external_urls() {
+        let origin = "https://portal.nako.bot";
+        assert_eq!(
+            parse_portal_target("https://portal.nako.bot/#/c/20261209_005024_7025ca7d", origin),
+            Some(PortalTarget::Chat("20261209_005024_7025ca7d".into()))
+        );
+        assert_eq!(
+            parse_portal_target(
+                "https://portal.nako.bot/beta/#/c/20261209_005024_7025ca7d",
+                origin
+            ),
+            Some(PortalTarget::Chat("20261209_005024_7025ca7d".into()))
+        );
+        assert_eq!(
+            parse_portal_target("#/c/ses-1", origin),
+            Some(PortalTarget::Chat("ses-1".into()))
+        );
+        assert_eq!(
+            parse_portal_target("#/g/grp-rune", origin),
+            Some(PortalTarget::Group("grp-rune".into()))
+        );
+        assert_eq!(
+            parse_portal_target("https://portal.nako.bot/#/new", origin),
+            Some(PortalTarget::NewChat)
+        );
+        assert_eq!(
+            parse_portal_target("https://portal.nako.bot/#/settings/models", origin),
+            Some(PortalTarget::Settings(SettingsPage::Models))
+        );
+        assert_eq!(
+            parse_portal_target("https://portal.nako.bot/#/settings/gateway-log", origin),
+            Some(PortalTarget::Settings(SettingsPage::Logs))
+        );
+        assert_eq!(
+            parse_portal_target(
+                "https://portal.nako.bot/#/docs/erp%20guide?tab=Setup+Guide",
+                origin
+            ),
+            Some(PortalTarget::Docs {
+                id: Some("erp guide".into()),
+                tab: Some("Setup Guide".into()),
+            })
+        );
+        assert_eq!(
+            parse_portal_target("https://example.com/#/c/ses-1", origin),
+            None
+        );
+        assert_eq!(
+            parse_portal_target("https://portal.nako.bot/api/files/foo", origin),
+            None
+        );
+    }
+
+    #[test]
+    fn normalizes_bare_portal_chat_links_to_session_tags_outside_code() {
+        let origin = "https://portal.nako.bot";
+        assert_eq!(
+            normalize_portal_chat_links(
+                "check https://portal.nako.bot/#/c/20261209_005024_7025ca7d.",
+                origin
+            ),
+            "check @session:20261209_005024_7025ca7d."
+        );
+        assert_eq!(
+            normalize_portal_chat_links(
+                "beta (https://portal.nako.bot/beta/#/c/ses-1) and <https://portal.nako.bot/#/c/ses-2>",
+                origin
+            ),
+            "beta (@session:ses-1) and @session:ses-2"
+        );
+        assert_eq!(
+            normalize_portal_chat_links(
+                "[https://portal.nako.bot/#/c/ses-3](https://portal.nako.bot/#/c/ses-3)",
+                origin
+            ),
+            "@session:ses-3"
+        );
+        // Custom markdown label stays intact.
+        let custom = "[lease thread](https://portal.nako.bot/#/c/ses-4)";
+        assert_eq!(normalize_portal_chat_links(custom, origin), custom);
+        // Inline code and fenced code blocks stay untouched.
+        let code = "keep `https://portal.nako.bot/#/c/ses-5` and\n```\nhttps://portal.nako.bot/#/c/ses-6\n```\nbut link https://portal.nako.bot/#/c/ses-7";
+        assert_eq!(
+            normalize_portal_chat_links(code, origin),
+            "keep `https://portal.nako.bot/#/c/ses-5` and\n```\nhttps://portal.nako.bot/#/c/ses-6\n```\nbut link @session:ses-7"
+        );
+        // Different host stays untouched.
+        let external = "see https://other.nako.bot/#/c/ses-8";
+        assert_eq!(normalize_portal_chat_links(external, origin), external);
+        // Multi-byte UTF-8 text and Unicode punctuation adjacent to links must never panic.
+        assert_eq!(
+            normalize_portal_chat_links(
+                "日本語 🎉 https://portal.nako.bot/#/c/ses-9…",
+                origin
+            ),
+            "日本語 🎉 @session:ses-9…"
+        );
+    }
+
+    #[test]
+    fn finds_session_and_group_tags_with_resolved_titles_and_short_ids() {
+        let refs = sample_lookup();
+        let src = "check @session:20261209_005024_7025ca7d, @session:default/20261209_999999_abcdef01, and @group:grp-rune!";
+        let found = find_tag_links(src, &refs);
+        assert_eq!(
+            found,
+            vec![
+                TextLink::new(6..39, "#/c/20261209_005024_7025ca7d").text("Indy lease cleanup"),
+                TextLink::new(41..82, "#/c/20261209_999999_abcdef01").text("20261209\u{2026}"),
+                TextLink::new(88..103, "#/g/grp-rune").text("Rune"),
+            ]
+        );
+        // Must not match inside words/emails/paths.
+        assert!(find_tag_links("foo@session:abc path/@group:grp-rune", &refs).is_empty());
+    }
+}

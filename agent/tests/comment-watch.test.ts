@@ -116,21 +116,23 @@ test("a send the home thread got, but whose answer was lost, isn't sent again", 
 
 test("the inbox hears about each new or edited nako reply with a link to its comment", async () => {
   const w = await world([{ id: "c1", author: { displayName: "Kalen" }, content: "a note", createdTime: "t", replies: [
-    { id: "r0", author: { displayName: "Robert", me: true }, content: "nako here: old reply", createdTime: "t" },
+    { id: "r0", author: { displayName: "Robert", me: true }, content: "nako here: old reply", createdTime: "2020-01-01T00:00:00Z" },
+    { id: "early", author: { displayName: "Robert", me: true }, content: "nako here: reply before the first check", createdTime: "2999-01-01T00:00:00Z" },
   ] }]);
   await w.watcher.tick();
-  expect(w.inbox).toHaveLength(0);
+  expect(w.inbox).toHaveLength(1);
+  expect(w.inbox[0]).toContain("reply before the first check");
 
   w.comments[0]!.replies!.push({ id: "r1", author: { displayName: "Robert", me: true }, content: "nako here: fixed the total", createdTime: "t" });
   await w.watcher.tick();
-  w.comments[0]!.replies![1]!.content = "nako here: fixed the total and the tax line";
+  w.comments[0]!.replies![2]!.content = "nako here: fixed the total and the tax line";
   await w.watcher.tick();
   await w.watcher.tick();
 
-  expect(w.inbox).toHaveLength(2);
-  expect(w.inbox[0]).toContain("nako here: fixed the total");
-  expect(w.inbox[0]).toContain(`https://docs.google.com/spreadsheets/d/${FILE}/edit?disco=c1`);
-  expect(w.inbox[1]).toContain("fixed the total and the tax line");
+  expect(w.inbox).toHaveLength(3);
+  expect(w.inbox[1]).toContain("nako here: fixed the total");
+  expect(w.inbox[1]).toContain(`https://docs.google.com/spreadsheets/d/${FILE}/edit?disco=c1`);
+  expect(w.inbox[2]).toContain("fixed the total and the tax line");
 });
 
 test("an inbox ping that fails is sent on the next check, once", async () => {
@@ -149,16 +151,23 @@ test("an inbox ping that fails is sent on the next check, once", async () => {
   expect(w.inbox[0]).toContain("nako here: added it");
 });
 
-test("comments already on a file when it starts being watched aren't sent", async () => {
-  const w = await world([{ id: "old", author: { displayName: "Kalen" }, content: "nako check row 3", createdTime: "t", replies: [] }]);
+test("comments older than the watch aren't sent, and ones made before its first check are", async () => {
+  const w = await world([
+    { id: "old", author: { displayName: "Kalen" }, content: "nako check row 3", createdTime: "2020-01-01T00:00:00Z", replies: [
+      { id: "late-reply", author: { displayName: "Kalen" }, content: "nako check row 6", createdTime: "2999-01-01T00:00:00Z" },
+    ] },
+    { id: "late", author: { displayName: "Kalen" }, content: "nako check row 5", createdTime: "2999-01-01T00:00:00Z", replies: [] },
+  ]);
 
   w.comments.push({ id: "new", author: { displayName: "Kalen" }, content: "nako check row 9", createdTime: "t", replies: [] });
   await w.watcher.tick();
 
   const sent = await w.homeMessages();
-  expect(sent).toHaveLength(1);
-  expect(sent[0]).toContain("row 9");
-  expect(sent[0]).not.toContain("row 3");
+  expect(sent).toHaveLength(2);
+  expect(sent[0]).toContain("new comment late by Kalen");
+  expect(sent[0]).toContain("new reply late-reply on comment old");
+  expect(sent[0]).not.toContain("new comment old");
+  expect(sent[1]).toContain("row 9");
 });
 
 test("a pending ask goes to the file's new home thread when its old one can't take it", async () => {

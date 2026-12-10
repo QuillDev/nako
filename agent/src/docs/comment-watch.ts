@@ -154,7 +154,7 @@ export class CommentWatchStore {
       await this.#save(rows.filter((r) => r.id !== id));
       return true;
     });
-    // A file added again later starts over: its first check takes stock instead of sending what came in meanwhile.
+    // A file added again later starts over: what came in meanwhile isn't sent.
     if (removed) for (const part of ["outbox", "seen", "posted", "check"]) await this.#store.deleteKv(this.#key(part, id));
     return removed;
   }
@@ -213,6 +213,10 @@ type Candidate = { comment: DriveComment; reply: DriveCommentReply | null; text:
 
 function author(item: DriveCommentReply) {
   return item.author?.displayName ?? "someone";
+}
+
+function madeSinceWatched(file: WatchedFile, item: DriveCommentReply): boolean {
+  return Date.parse(item.createdTime ?? "") / 1000 >= file.added_at;
 }
 
 /** Polls every watched file of one profile; one run at a time. */
@@ -290,10 +294,14 @@ export class CommentWatchService {
     const comments = await backend.listComments(file.id);
     await this.#pingReplies(file, comments);
 
-    const seen = await this.watched.seen(file.id);
-    const { fresh, candidates } = collect(comments, seen ?? new Set());
-    // A file's first check only takes stock: comments made before it was watched aren't sent.
-    if (!seen) return this.watched.markSeen(file.id, fresh);
+    let seen = await this.watched.seen(file.id);
+    if (!seen) {
+      // A file's first check takes stock: comments made before it was watched aren't sent.
+      const items = comments.flatMap((c) => [c, ...(c.replies ?? [])]);
+      seen = new Set(items.filter((item) => !madeSinceWatched(file, item)).map((item) => item.id));
+      await this.watched.markSeen(file.id, seen);
+    }
+    const { fresh, candidates } = collect(comments, seen);
     const items = await this.#judged(file, candidates, candidates.length > 0 ? await backend.accountEmail() : "");
 
     if (items.length > 0) {
@@ -338,7 +346,7 @@ export class CommentWatchService {
     return Boolean(row);
   }
 
-  /** Pings the inbox for each Nako reply that is new or edited since the last check; the first check only takes stock. */
+  /** Pings the inbox for each Nako reply that is new or edited since the last check; the first check skips ones made before the file was watched. */
   async #pingReplies(file: WatchedFile, comments: DriveComment[]) {
     const before = await this.watched.posted(file.id);
     const now: Record<string, string> = {};
@@ -347,10 +355,11 @@ export class CommentWatchService {
       for (const reply of comment.replies ?? []) {
         if (!reply.author?.me || reply.deleted || !isNakoText(reply.content)) continue;
         const text = reply.content ?? "";
-        if (before && before[reply.id] !== text) {
-          const verb = before[reply.id] === undefined ? "replied" : "edited a reply";
+        const told = before?.[reply.id];
+        if (before ? told !== text : madeSinceWatched(file, reply)) {
+          const verb = told === undefined ? "replied" : "edited a reply";
           pings.push({ id: reply.id, text, ping: `nako ${verb} on ${file.name}:\n\n${text}\n\n${commentUrl(file, comment.id)}` });
-          if (before[reply.id] !== undefined) now[reply.id] = before[reply.id]!;
+          if (told !== undefined) now[reply.id] = told;
         } else {
           now[reply.id] = text;
         }

@@ -18,7 +18,7 @@
         android:extractNativeLibs="true"
         android:hasCode="true"
         android:icon="@mipmap/ic_launcher"
-        android:label="Nako Rune"
+        android:label="Nako"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
         <uses-library

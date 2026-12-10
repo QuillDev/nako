@@ -10,7 +10,7 @@ use crate::model::{
     DocContentResponse, DocSearchHit, DocsListResponse, EnvironmentsData, GatewayLogRow,
     GroupArchiveIdleResult, GroupCounts, GroupOverviewData, GroupThread, HistoryMessage, Live,
     LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me, ModelChoice, ModelPicks,
-    ModelPreset, ModelPresetPick, ModelProvider, ModelSelection, OpenSession, OutboxDelivery,
+    ModelPreset, ModelPresetPick, ModelProvider, ModelSelection, ModuleField, ModuleInfo, OpenSession, OutboxDelivery,
     OutboxItem, Passkey, PortalRequest, ProfilesState, ProviderAccount, ProviderInfo,
     QueuedMessage, ReleaseCheckStatus, RunningServerUpdate, SearchHit, SecretInfo,
     ServerReleaseState, SessionRow, SnoozedSession, TurnStep, TurnTimeline, TurnTimingRow,
@@ -22,8 +22,8 @@ use crate::ui::lightbox::{LIGHTBOX_KEY, LightboxState};
 use rune::{
     ClipboardContent, FileDialogOptions, FileHandle, Image, ImageCache, PointerPress, TextEdit, Tx,
 };
-use rune_kit::KitTheme;
-use serde_json::{Value, json};
+use rune_kit::{ComboboxState, KitTheme};
+use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -53,6 +53,7 @@ pub enum SettingsPage {
     Providers,
     Secrets,
     Mcp,
+    Modules,
     Desktops,
     Environments,
 }
@@ -71,6 +72,7 @@ impl SettingsPage {
             Self::Providers => "Providers",
             Self::Secrets => "Secrets",
             Self::Mcp => "MCP servers",
+            Self::Modules => "Modules",
             Self::Desktops => "Desktops",
             Self::Environments => "Environments",
         }
@@ -167,6 +169,9 @@ pub enum ActiveModal {
         replacing: bool,
     },
     NewSecret,
+    ModuleSettings {
+        name: String,
+    },
     ProcessLog {
         pid: String,
         output: String,
@@ -221,6 +226,89 @@ pub struct DictationUiState {
     pub phase: DictationPhase,
     pub elapsed_secs: u32,
     pub level: f32,
+}
+
+/// A module's settings as they're being edited.
+#[derive(Default)]
+pub struct ModuleForm {
+    pub fields: Vec<ModuleField>,
+    /// The saved values, with the switches, lists and picks changed since.
+    pub values: Map<String, Value>,
+    /// What's typed in each text box; for a list, the entry not added yet.
+    pub edits: HashMap<String, TextEdit>,
+    pub pickers: HashMap<String, ComboboxState>,
+    /// Opened because the module can't be turned on yet, so saving turns it on too.
+    pub turn_on: bool,
+    pub saving: bool,
+    pub error: Option<String>,
+}
+
+impl ModuleForm {
+    pub fn new(module: &ModuleInfo, turn_on: bool) -> Self {
+        let mut edits = HashMap::new();
+        for field in &module.fields {
+            let typed = match (field.kind.as_str(), module.settings.get(&field.key)) {
+                ("text" | "longtext", Some(Value::String(v))) => v.clone(),
+                ("number", Some(Value::Number(v))) => v.to_string(),
+                _ => continue,
+            };
+            edits.insert(field.key.clone(), TextEdit::new(typed));
+        }
+        Self {
+            fields: module.fields.clone(),
+            values: module.settings.clone(),
+            edits,
+            turn_on,
+            ..Default::default()
+        }
+    }
+
+    pub fn list(&self, key: &str) -> Vec<String> {
+        let items = self.values.get(key).and_then(Value::as_array);
+        items
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Adds what's typed in a list's box to the list.
+    pub fn add_typed(&mut self, key: &str) {
+        let Some(edit) = self.edits.get_mut(key) else {
+            return;
+        };
+        let typed = edit.text.clone();
+        edit.clear();
+        let mut items = self.list(key);
+        for item in typed.split(|c: char| c == ',' || c.is_whitespace()) {
+            if !item.is_empty() && !items.iter().any(|x| x == item) {
+                items.push(item.to_owned());
+            }
+        }
+        self.values.insert(key.to_owned(), json!(items));
+    }
+
+    /// Every setting that has a value, as the server saves them.
+    pub fn settings(&mut self) -> Map<String, Value> {
+        for field in self.fields.clone() {
+            let typed = self.edits.get(&field.key).map(|e| e.text.clone());
+            match (field.kind.as_str(), typed) {
+                ("list", _) => self.add_typed(&field.key),
+                ("text" | "longtext", Some(typed)) => {
+                    self.values.insert(field.key, Value::String(typed));
+                }
+                ("number", Some(typed)) => {
+                    let number = serde_json::from_str::<serde_json::Number>(typed.trim());
+                    let value = number.map_or(Value::Null, Value::Number);
+                    self.values.insert(field.key, value);
+                }
+                _ => {}
+            }
+        }
+        let set = self.values.iter().filter(|(_, v)| !v.is_null());
+        set.map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
 }
 
 #[derive(Default)]
@@ -285,6 +373,10 @@ pub struct SettingsState {
     pub new_secret_note: TextEdit,
     pub new_secret_value: TextEdit,
     pub new_secret_revealed: bool,
+    // Modules
+    pub modules: Option<Vec<ModuleInfo>>,
+    pub modules_unavailable: bool,
+    pub module_form: ModuleForm,
     // MCP
     pub mcp: Option<McpList>,
     pub mcp_unavailable: bool,
@@ -958,6 +1050,39 @@ impl AppState {
         };
     }
 
+    pub fn open_module_settings(&mut self, name: String, turn_on: bool) {
+        let modules = self.settings.modules.as_deref().unwrap_or_default();
+        let Some(module) = modules.iter().find(|m| m.name == name) else {
+            return;
+        };
+        let has = |kind: &str| module.fields.iter().any(|f| f.kind == kind);
+        if has("secret") {
+            self.send_cmd(BackendCmd::LoadSecrets);
+        }
+        if has("preset") {
+            self.send_cmd(BackendCmd::RefreshModelPicks);
+        }
+        self.settings.module_form = ModuleForm::new(module, turn_on);
+        self.modal = ActiveModal::ModuleSettings { name };
+    }
+
+    pub fn save_module_settings(&mut self, name: String) {
+        let form = &mut self.settings.module_form;
+        form.error = None;
+        form.saving = true;
+        let settings = form.settings();
+        let enabled = form.turn_on.then_some(true);
+        self.send_cmd(BackendCmd::SetModule {
+            name,
+            enabled,
+            settings: Some(settings),
+        });
+    }
+
+    fn editing_module(&self, name: &str) -> bool {
+        matches!(&self.modal, ActiveModal::ModuleSettings { name: open } if open == name)
+    }
+
     pub fn open_new_secret(&mut self, initial_name: String) {
         self.settings.new_secret_name = TextEdit::new(initial_name);
         self.settings.new_secret_note = TextEdit::default();
@@ -1384,6 +1509,9 @@ impl AppState {
                 if self.settings.mcp_catalog.is_empty() {
                     self.send_cmd(BackendCmd::LoadMcpCatalog);
                 }
+            }
+            SettingsPage::Modules => {
+                self.send_cmd(BackendCmd::LoadModules);
             }
             SettingsPage::Desktops => {
                 self.send_cmd(BackendCmd::LoadDesktops);
@@ -3248,6 +3376,9 @@ impl AppState {
                 "profile" => {
                     self.send_cmd(BackendCmd::RefreshSessions);
                     self.send_cmd(BackendCmd::LoadProfiles);
+                    if self.settings.modules.is_some() {
+                        self.send_cmd(BackendCmd::LoadModules);
+                    }
                 }
                 "secrets" => self.send_cmd(BackendCmd::LoadSecrets),
                 "providers" => self.send_cmd(BackendCmd::LoadProviders),
@@ -3369,6 +3500,30 @@ impl AppState {
                     self.settings.notice = Some(format!("Copied {name}"));
                 } else {
                     self.revealed_secrets.insert(name, value);
+                }
+            }
+            BackendEvent::ModulesLoaded(list) => {
+                self.settings.modules_unavailable = list.is_none();
+                self.settings.modules = list;
+            }
+            BackendEvent::ModuleSaved { name, list } => {
+                self.settings.modules = Some(list);
+                if self.editing_module(&name) {
+                    self.close_modal();
+                }
+            }
+            BackendEvent::ModuleSaveFailed {
+                name,
+                turning_on,
+                error,
+            } => {
+                if self.editing_module(&name) {
+                    self.settings.module_form.saving = false;
+                    self.settings.module_form.error = Some(error);
+                } else if turning_on && matches!(self.modal, ActiveModal::None) {
+                    self.open_module_settings(name, true);
+                } else {
+                    self.banner_error = Some(error);
                 }
             }
             BackendEvent::McpLoaded(list) => {
@@ -4173,6 +4328,37 @@ impl AppState {
             elapsed_secs: 0,
             level: 0.0,
         };
+        self.settings.modules = Some(vec![ModuleInfo {
+            name: "review".into(),
+            title: "Pull request reviews".into(),
+            enabled: true,
+            error: None,
+            fields: [
+                ("webhook_secret", "Webhook secret", "secret"),
+                ("preset", "Preset", "preset"),
+                ("repos", "Only these repos", "list"),
+                ("mention", "Tag that asks for a review", "text"),
+                ("slack_replies", "Read Slack replies", "switch"),
+                ("max_age_days", "Stop watching after (days)", "number"),
+                ("brief", "Review brief", "longtext"),
+            ]
+            .map(|(key, label, kind)| ModuleField {
+                key: key.into(),
+                label: label.into(),
+                kind: kind.into(),
+            })
+            .to_vec(),
+            settings: serde_json::from_value(json!({
+                "webhook_secret": "GITHUB_TOKEN",
+                "preset": "preset-coding",
+                "repos": ["example/app", "example/site"],
+                "mention": "@reviewer",
+                "slack_replies": true,
+                "max_age_days": 60,
+                "brief": "Review {repo}#{number} by {author} and post one review on GitHub.",
+            }))
+            .unwrap_or_default(),
+        }]);
         self.settings.mcp = Some(McpList {
             codex: false,
             servers: vec![crate::model::McpServer {
@@ -4269,6 +4455,7 @@ impl AppState {
     pub fn load_demo_settings(&mut self, page: SettingsPage) {
         self.load_demo_chat(false, false);
         self.route = ActiveRoute::Settings(page);
+        self.settings_mobile_detail = true;
     }
 
     pub fn load_demo_dictation_recording(&mut self) {

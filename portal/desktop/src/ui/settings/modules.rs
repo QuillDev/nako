@@ -1,0 +1,329 @@
+use super::models::pill_trigger;
+use super::setting_row;
+use crate::backend::BackendCmd;
+use crate::icons;
+use crate::model::{ModuleField, ModuleInfo};
+use crate::state::AppState;
+use crate::ui::modal::Modal;
+use crate::ui::{is_phone, skeleton};
+use rune::{Cx, El, InputMode, Key, TextEdit, col, el, icon, row, text};
+use rune_kit::headless::TextField;
+use rune_kit::{
+    Button, ButtonVariant, Combobox, ComboboxOption, ControlSize, Kit, Placement, Switch,
+    TextArea, TextInput,
+};
+use serde_json::{Value, json};
+
+/// Settings > Modules: what this profile has turned on; a row opens that module's settings.
+pub fn modules_page(s: &AppState, k: &Kit) -> El {
+    if s.settings.modules_unavailable {
+        return text("Unavailable on this portal.")
+            .font(k.ty.text_small)
+            .color(k.c.text_muted);
+    }
+    let Some(ref modules) = s.settings.modules else {
+        return skeleton::list_rows(3, false, k);
+    };
+
+    let mut list = col().w_full().gap(2.0);
+    for module in modules {
+        let open = module.name.clone();
+        let toggle = module.name.clone();
+        let next = !module.enabled;
+        let mut title = col().grow(1.0).min_w(0.0).gap(2.0).child(
+            text(&module.title)
+                .font(k.ty.ui)
+                .color(if module.enabled { k.c.text_base } else { k.c.text_muted })
+                .truncate(),
+        );
+        if let Some(ref error) = module.error {
+            title = title.child(text(error).font(k.ty.small).color(k.c.danger.fg).wrap());
+        }
+        list = list.child(
+            row()
+                .key(format!("module-row-{}", module.name))
+                .role("button")
+                .label(&module.title)
+                .focusable(true)
+                .w_full()
+                .min_h(40.0)
+                .center_y()
+                .gap(12.0)
+                .px(6.0)
+                .py(9.0)
+                .radius(6.0)
+                .hover_fill(k.c.hover)
+                .on_press(move |s: &mut AppState| s.open_module_settings(open.clone(), false))
+                .child(title)
+                .child(
+                    Switch::new(module.enabled)
+                        .label(format!("Use {}", module.title))
+                        .hide_label()
+                        .on_toggle(move |s: &mut AppState| {
+                            s.send_cmd(BackendCmd::SetModule {
+                                name: toggle.clone(),
+                                enabled: Some(next),
+                                settings: None,
+                            });
+                        })
+                        .build(k),
+                )
+                .child(icon(&icons::CHEVRON_RIGHT, 14.0).color(k.c.icon_muted)),
+        );
+    }
+    list
+}
+
+pub fn module_dialog(
+    s: &AppState,
+    module: &ModuleInfo,
+    k: &Kit,
+    cx: &Cx<AppState>,
+    layer: &mut Vec<El>,
+) {
+    let form = &s.settings.module_form;
+    let mut popovers = Vec::new();
+    let mut body = col().w_full().gap(14.0);
+    for field in &module.fields {
+        body = body.child(field_el(s, field, k, &mut popovers).key(format!("field-{}", field.key)));
+    }
+
+    let name = module.name.clone();
+    let save = Button::new(if form.turn_on { "Turn on" } else { "Save" })
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Large)
+        .disabled(form.saving)
+        .on_press(move |s: &mut AppState| s.save_module_settings(name.clone()))
+        .build(k)
+        .key("module-save-btn");
+    let error = form.error.as_ref().map(|error| {
+        TextField::error_live_region(text(error))
+            .font(k.ty.text_small)
+            .color(k.c.danger.fg)
+            .wrap()
+    });
+    let footer = if is_phone(cx) {
+        col().w_full().gap(10.0).children(error).child(row().w_full().justify_end().child(save))
+    } else {
+        row()
+            .w_full()
+            .center_y()
+            .gap(12.0)
+            .child(el().grow(1.0).min_w(0.0).children(error))
+            .child(save)
+    };
+
+    Modal::new("module-dialog", &module.title)
+        .width(480.0)
+        .child(body)
+        .footer(footer)
+        .build(k, cx, layer);
+    layer.append(&mut popovers);
+}
+
+/// Gives a closure the any-lifetime signature `on_edit` takes.
+fn edit_lens<F: for<'a> Fn(&'a mut AppState) -> &'a mut TextEdit>(f: F) -> F {
+    f
+}
+
+fn field_el(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> El {
+    let form = &s.settings.module_form;
+    let edit = form.edits.get(&field.key).cloned().unwrap_or_default();
+    let key = field.key.clone();
+    let edit_of = edit_lens(move |s| s.settings.module_form.edits.entry(key.clone()).or_default());
+    let key = field.key.clone();
+    match field.kind.as_str() {
+        "switch" => {
+            let on = form.values.get(&field.key) == Some(&Value::Bool(true));
+            let switch = Switch::new(on)
+                .label(&field.label)
+                .hide_label()
+                .on_toggle(move |s: &mut AppState| {
+                    s.settings.module_form.values.insert(key.clone(), json!(!on));
+                })
+                .build(k);
+            setting_row(&field.label, k, switch)
+        }
+        "number" => {
+            let input = TextInput::new(&edit)
+                .width(Some(96.0))
+                .label(&field.label)
+                .input_mode(InputMode::Numeric)
+                .on_edit(edit_of)
+                .on_change(move |s: &mut AppState, _| {
+                    if let Some(edit) = s.settings.module_form.edits.get_mut(&key)
+                        && edit.text.contains(|c: char| !c.is_ascii_digit() && c != '.')
+                    {
+                        let digits: String =
+                            edit.text.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
+                        edit.replace_text(&digits);
+                    }
+                })
+                .build(k);
+            setting_row(&field.label, k, input)
+        }
+        "secret" | "preset" => setting_row(&field.label, k, picker(s, field, k, layer)),
+        "list" => labeled(field, k, list_box(s, field, k)),
+        "longtext" => labeled(
+            field,
+            k,
+            TextArea::new(&edit)
+                .width(None)
+                .label(&field.label)
+                .auto_grow(3, 12)
+                .on_edit(edit_of)
+                .build(k),
+        ),
+        _ => labeled(
+            field,
+            k,
+            TextInput::new(&edit).width(None).label(&field.label).on_edit(edit_of).build(k),
+        ),
+    }
+}
+
+fn labeled(field: &ModuleField, k: &Kit, control: El) -> El {
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(text(&field.label).font(k.ty.ui).color(k.c.text_base))
+        .child(control)
+}
+
+fn picker(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> El {
+    let form = &s.settings.module_form;
+    let options: Vec<ComboboxOption> = if field.kind == "secret" {
+        let secrets = s.settings.secrets.as_deref().unwrap_or_default();
+        secrets.iter().map(|x| ComboboxOption::new(&x.name, &x.name)).collect()
+    } else {
+        let presets = &s.model_picks.presets;
+        presets.iter().map(|p| ComboboxOption::new(&p.id, &p.name)).collect()
+    };
+    let current = form.values.get(&field.key).and_then(Value::as_str);
+    // A pick that's gone still shows what was saved.
+    let shown = options
+        .iter()
+        .find(|o| Some(o.id.as_str()) == current)
+        .map(|o| o.label.clone())
+        .or_else(|| current.map(str::to_owned));
+    let label = shown.unwrap_or_else(|| "Choose".to_owned());
+    let trigger =
+        pill_trigger(&format!("module-pick-trigger-{}", field.key), &field.label, label, None, k);
+    let state = form.pickers.get(&field.key).cloned().unwrap_or_default();
+    let (state_key, pick_key) = (field.key.clone(), field.key.clone());
+    Combobox::new(
+        format!("module-pick-{}", field.key),
+        &state,
+        &options,
+        move |s: &mut AppState| s.settings.module_form.pickers.entry(state_key.clone()).or_default(),
+    )
+    .label(&field.label)
+    .current(current)
+    .trigger(trigger)
+    .filter(|option, query| {
+        option.label.to_ascii_lowercase().contains(&query.trim().to_ascii_lowercase())
+    })
+    .placement(Placement::BottomEnd)
+    .menu_width(260.0)
+    .surface_fill(k.c.surface_float)
+    .on_choose(move |s: &mut AppState, id, _| {
+        s.settings.module_form.values.insert(pick_key.clone(), json!(id));
+    })
+    .build(k, layer)
+}
+
+/// A list's entries as chips inside its box, with the next one typed after them.
+fn list_box(s: &AppState, field: &ModuleField, k: &Kit) -> El {
+    let form = &s.settings.module_form;
+    let items = form.list(&field.key);
+    let edit = form.edits.get(&field.key).cloned().unwrap_or_default();
+    let focused = edit.focused;
+
+    let mut wrap = TextField::textbox_container(row())
+        .w_full()
+        .min_h(36.0)
+        .flex_wrap()
+        .center_y()
+        .gap(4.0)
+        .padding(5.0)
+        .radius(18.0)
+        .fill(k.c.bg_base);
+    for item in &items {
+        let (key, gone) = (field.key.clone(), item.clone());
+        wrap = wrap.child(
+            row()
+                .key(format!("chip-{item}"))
+                .h(24.0)
+                .shrink()
+                .min_w(0.0)
+                .center_y()
+                .gap(2.0)
+                .pl(10.0)
+                .pr(4.0)
+                .radius(12.0)
+                .fill(k.c.layer_03)
+                .child(
+                    text(item)
+                        .font(k.ty.text_small)
+                        .color(k.c.text_base)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    el().role("button")
+                        .label(format!("Remove {item} from {}", field.label))
+                        .focusable(true)
+                        .size(18.0, 18.0)
+                        .center()
+                        .radius(9.0)
+                        .hover_fill(k.c.hover)
+                        .on_press(move |s: &mut AppState| {
+                            let form = &mut s.settings.module_form;
+                            let mut items = form.list(&key);
+                            items.retain(|x| *x != gone);
+                            form.values.insert(key.clone(), json!(items));
+                        })
+                        .child(icon(&icons::CLOSE, 11.0).color(k.c.icon_muted)),
+                ),
+        );
+    }
+
+    let keys = [(); 5].map(|()| field.key.clone());
+    let [edit_key, change_key, submit_key, blur_key, back_key] = keys;
+    let input = TextInput::new(&edit)
+        .plain()
+        .width(None)
+        .height(24.0)
+        .label(&field.label)
+        .placeholder(if items.is_empty() { "Add..." } else { "" })
+        .on_edit(move |s: &mut AppState| {
+            s.settings.module_form.edits.entry(edit_key.clone()).or_default()
+        })
+        .on_change(move |s: &mut AppState, _| {
+            let form = &mut s.settings.module_form;
+            let typed = form.edits.get(&change_key).map_or("", |e| &e.text);
+            if typed.contains(|c: char| c == ',' || c.is_whitespace()) {
+                form.add_typed(&change_key);
+            }
+        })
+        .on_submit(move |s: &mut AppState, _| s.settings.module_form.add_typed(&submit_key))
+        .on_blur(move |s: &mut AppState, _| s.settings.module_form.add_typed(&blur_key))
+        .on_key(move |s: &mut AppState, ev, _| {
+            let form = &mut s.settings.module_form;
+            if ev.key != Key::Backspace || form.edits.get(&back_key).is_some_and(|e| !e.text.is_empty()) {
+                return false;
+            }
+            let mut items = form.list(&back_key);
+            items.pop();
+            form.values.insert(back_key.clone(), json!(items));
+            true
+        })
+        .build(k);
+    wrap = wrap.child(el().grow(1.0).min_w(96.0).child(input.key(format!("module-list-{}", field.key))));
+    if focused {
+        wrap.outline(1.0, -1.0, k.c.border_focus)
+    } else {
+        k.elevate(wrap, k.elevation.input())
+    }
+}

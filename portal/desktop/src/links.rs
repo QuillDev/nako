@@ -229,6 +229,7 @@ fn settings_slug(page: SettingsPage) -> &'static str {
         SettingsPage::Providers => "providers",
         SettingsPage::Secrets => "secrets",
         SettingsPage::Mcp => "mcp",
+        SettingsPage::Modules => "modules",
         SettingsPage::Desktops => "desktops",
         SettingsPage::Environments => "environments",
     }
@@ -247,6 +248,7 @@ fn settings_page_from_slug(slug: &str) -> Option<SettingsPage> {
         "providers" => Some(SettingsPage::Providers),
         "secrets" => Some(SettingsPage::Secrets),
         "mcp" => Some(SettingsPage::Mcp),
+        "modules" => Some(SettingsPage::Modules),
         "desktops" => Some(SettingsPage::Desktops),
         "environments" => Some(SettingsPage::Environments),
         _ => None,

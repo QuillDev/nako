@@ -10,7 +10,7 @@ export const DEFAULT_LANGUAGE = "en";
 export const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 const STARTUP_TIMEOUT_MS = 15_000;
 const TRANSCRIBE_TIMEOUT_MS = 120_000;
-const SHUTDOWN_TIMEOUT_MS = 3_000;
+const SHUTDOWN_TIMEOUT_MS = 1_000;
 
 export type DictationModel = {
   id: string;
@@ -144,6 +144,7 @@ async function readErrorMessage(response: Response): Promise<{ code: string | nu
 export class Dictation {
   private readonly argv: string[] | null;
   private readonly env?: Record<string, string | undefined>;
+  private proc: RunningHex["proc"] | null = null;
   private running: RunningHex | null = null;
   private starting: Promise<RunningHex> | null = null;
   private modelsCache: DictationModel[] | null = null;
@@ -153,6 +154,7 @@ export class Dictation {
   private prepKey: string | null = null;
   private prepTask: Promise<void> | null = null;
   private prepAbort: AbortController | null = null;
+  private closing: Promise<void> | null = null;
 
   constructor(readonly store: Store, options: DictationOptions = {}) {
     this.argv = resolveHexCommand(options.command);
@@ -179,6 +181,7 @@ export class Dictation {
 
   private async ensureRunning(): Promise<RunningHex> {
     if (!this.argv) return fail("Hex is not installed on this server");
+    if (this.closing) return fail("Dictation is shutting down");
     if (this.running && !this.running.closed) return this.running;
     if (this.starting) return this.starting;
     this.starting = this.spawnHex();
@@ -199,6 +202,7 @@ export class Dictation {
       stdout: "pipe",
       stderr: "pipe",
     });
+    this.proc = proc;
     void drain(proc.stderr);
 
     const stdout = proc.stdout;
@@ -515,27 +519,24 @@ export class Dictation {
     return { transcript, durationMs };
   }
 
-  async close(): Promise<void> {
+  /** Stops Hex and waits for it. A stop can signal the portal twice, and every caller has to wait:
+   * Hex hangs if the portal exits and closes its output pipes before it has shut down. */
+  close(): Promise<void> {
+    return (this.closing ??= this.stop());
+  }
+
+  private async stop(): Promise<void> {
     this.prepAbort?.abort();
-    this.prepAbort = null;
-    const handle = this.running;
-    this.running = null;
-    this.modelsCache = null;
-    if (!handle || handle.closed) return;
-    handle.closed = true;
+    const proc = this.proc;
+    if (!proc) return;
     try {
-      const stdin = handle.proc.stdin;
-      if (stdin && typeof stdin !== "number") stdin.end();
+      const stdin = proc.stdin;
+      if (stdin && typeof stdin !== "number") void stdin.end();
     } catch {
       // Ignore stdin close errors.
     }
-    const exited = await Promise.race([
-      handle.proc.exited.then(() => true),
-      Bun.sleep(SHUTDOWN_TIMEOUT_MS).then(() => false),
-    ]);
-    if (!exited) {
-      try { handle.proc.kill(); } catch {}
-      await handle.proc.exited.catch(() => {});
-    }
+    const timer = setTimeout(() => proc.kill("SIGKILL"), SHUTDOWN_TIMEOUT_MS);
+    await proc.exited;
+    clearTimeout(timer);
   }
 }

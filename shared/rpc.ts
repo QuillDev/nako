@@ -16,6 +16,7 @@ export const BACKEND_SYNC = [
   "mcp_set_tools", "mcp_start_signin", "mcp_signin", "mcp_cancel_signin", "mcp_oauth_callback",
   "model_options", "set_model_options", "session_model",
   "slack_judge", "set_slack_judge", "comment_judge", "set_comment_judge",
+  "modules", "set_module",
   "comment_watch_list", "comment_watch_add", "comment_watch_remove",
   "chat_votes", "set_vote",
   "gateway_log", "gateway_filters", "gateway_message", "gateway_context", "active_turns",

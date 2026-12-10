@@ -1,0 +1,253 @@
+import { expect, test } from "bun:test";
+import { createHmac } from "node:crypto";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { z } from "zod";
+import { ensureProfileDirs } from "../src/config/index.ts";
+import { openDatabase } from "../src/db/database.ts";
+import { defineModule, defineTool, type ModuleContext } from "../src/modules/api.ts";
+import { ModuleHost } from "../src/modules/host.ts";
+import { createReview } from "../src/modules/review/index.ts";
+import { checkWatch, type ReviewContext, Watches } from "../src/modules/review/watches.ts";
+import { NakoRuntime } from "../src/runtime.ts";
+import { createApi } from "../src/server/api.ts";
+import type { Check, GitHub, Item, Pull } from "../src/modules/review/github.ts";
+import type { NakoModule } from "../src/modules/api.ts";
+
+const SECRET = "hook-secret";
+
+/** A host over real storage, and a Portal that keeps what it's sent as messages. */
+async function world(modules: NakoModule[]) {
+  const rootHome = mkdtempSync(join(tmpdir(), "nako-modules-"));
+  ensureProfileDirs(rootHome);
+  const runtime = new NakoRuntime({ rootHome, database: await openDatabase(":memory:") });
+  runtime.vault("default").put("HOOK", SECRET);
+  const clock = { now: Date.now() };
+  const portal = { down: false, loseAck: false };
+  const inbox: string[] = [];
+  const started: Array<{ session: string; title: string; text: string }> = [];
+  const call = async (_method: string, path: string, body: unknown) => {
+    if (portal.down) throw new Error("portal is down");
+    const { text, title } = body as { text: string; title?: string };
+    let session = /^\/sessions\/(.+)\/messages$/.exec(path)?.[1];
+    if (!session) {
+      session = (await runtime.store.createSession({ source: "portal", chatId: crypto.randomUUID(), title: title ?? "" })).id;
+      started.push({ session, title: title ?? "", text });
+    }
+    await runtime.store.appendMessage({ sessionId: session, role: "user", content: text });
+    if (portal.loseAck) throw new Error("connection reset");
+    return { session };
+  };
+  const host = new ModuleHost({ runtime, modules, portal: call, notify: async (_profile, text) => void inbox.push(text), now: () => clock.now });
+  host.start();
+  const api = createApi(runtime, { token: "api-token", webhook: (name, path, request) => host.webhook(name, path, request) });
+  const post = (path: string, body: string, headers: Record<string, string> = {}) => api.handle(new Request(`http://localhost${path}`, { method: "POST", body, headers }));
+  const thread = () => runtime.store.createSession({ source: "portal", chatId: crypto.randomUUID(), title: "review" });
+  const messages = async (session: string) => (await runtime.store.getMessages(session)).map((m) => m.content ?? "");
+  const tools = async () => host.tools("default", await runtime.config.get("default"));
+  return { runtime, host, portal, inbox, started, clock, post, thread, messages, tools, rootHome };
+}
+
+/** A module that answers a webhook, has a tool, and hands back its context. */
+function echo() {
+  const got: { ctx?: ModuleContext } = {};
+  const module = defineModule({
+    name: "echo",
+    title: "Echo",
+    settings: z.object({ word: z.string().min(2).default("hello") }),
+    tools: (ctx) => [defineTool({ name: "echo_say", description: "say", parameters: z.object({}), execute: async () => ({ said: ctx.settings.word }) })],
+    start: async (ctx) => {
+      got.ctx = ctx as unknown as ModuleContext;
+      ctx.webhook("in", async () => new Response(ctx.settings.word));
+      return {};
+    },
+  });
+  return { module, got };
+}
+
+test("a module answers its webhook and gives its tools only while it's on, with the settings saved last", async () => {
+  const w = await world([echo().module]);
+  expect((await w.post("/modules/echo/in", "")).status).toBe(404);
+  expect(await w.tools()).toHaveLength(0);
+
+  await w.host.set("default", "echo", { enabled: true });
+  expect(await (await w.post("/modules/echo/in", "")).text()).toBe("hello");
+  await w.host.set("default", "echo", { settings: { word: "howdy" } });
+  expect(await (await w.post("/modules/echo/in", "")).text()).toBe("howdy");
+  const [tool] = await w.tools();
+  expect(tool).toMatchObject({ name: "echo_say", deferred: true });
+
+  await w.host.set("default", "echo", { enabled: false });
+  expect((await w.post("/modules/echo/in", "")).status).toBe(404);
+  expect(await w.tools()).toHaveLength(0);
+  w.host.stop();
+});
+
+test("settings a running module can't use are refused and the old ones stay", async () => {
+  const w = await world([echo().module]);
+  await w.host.set("default", "echo", { enabled: true });
+  expect(w.host.set("default", "echo", { settings: { word: "x" } })).rejects.toThrow();
+  expect(await (await w.post("/modules/echo/in", "")).text()).toBe("hello");
+  w.host.stop();
+});
+
+test("a module's message reaches its thread once, through a failed send and a lost answer", async () => {
+  const { module, got } = echo();
+  const w = await world([module]);
+  await w.host.set("default", "echo", { enabled: true });
+  const session = (await w.thread()).id;
+
+  w.portal.down = true;
+  await got.ctx!.sendToThread(session, "ping", "k1");
+  expect(await w.messages(session)).toHaveLength(0);
+  w.portal.down = false;
+  w.portal.loseAck = true;
+  await w.host.flush();
+  w.portal.loseAck = false;
+  await w.host.flush();
+  await got.ctx!.sendToThread(session, "ping", "k1");
+
+  const sent = await w.messages(session);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toContain("ping");
+  w.host.stop();
+});
+
+test("a message follows a thread that was handed off", async () => {
+  const { module, got } = echo();
+  const w = await world([module]);
+  await w.host.set("default", "echo", { enabled: true });
+  const from = await w.thread();
+  const next = (await w.runtime.store.handOff(from.id))!;
+  await got.ctx!.sendToThread(from.id, "ping", "k1");
+  expect((await w.messages(next.id)).join()).toContain("ping");
+  w.host.stop();
+});
+
+test("a thread that refuses a message past its time loses it to the inbox", async () => {
+  const { module, got } = echo();
+  const w = await world([module]);
+  await w.host.set("default", "echo", { enabled: true });
+  await got.ctx!.sendToThread("gone", "ping", "k1", { giveUpAfterMs: 60_000 });
+  expect(w.inbox).toHaveLength(0);
+  w.clock.now += 61_000;
+  await w.host.flush();
+  await w.host.flush();
+  expect(w.inbox).toHaveLength(1);
+  expect(w.inbox[0]).toContain("ping");
+  w.host.stop();
+});
+
+const pull = (over: Partial<Pull> = {}): Pull => ({
+  number: 7, title: "Add totals", html_url: "https://github.example.test/acme/app/pull/7", state: "open", draft: false, merged: false,
+  user: { login: "sam", type: "User" }, head: { sha: "aaaaaaaaaa", ref: "totals" }, base: { ref: "develop" }, ...over,
+});
+
+async function reviewWorld(prepare?: (home: string) => void) {
+  const pr = { pull: pull(), comments: [] as Item[], reviews: [] as Item[], checks: [] as Check[] };
+  const github: GitHub = { pull: async () => pr.pull, comments: async () => pr.comments, replies: async () => [], reviews: async () => pr.reviews, checks: async () => pr.checks };
+  const review = createReview(github);
+  const got: { ctx?: ModuleContext } = {};
+  const w = await world([{ ...review, start: (ctx) => { got.ctx = ctx; return review.start(ctx); } }]);
+  prepare?.(w.rootHome);
+  await w.host.set("default", "review", { enabled: true, settings: { webhook_secret: "HOOK", preset: "p1", me: ["nako-bot"], mention: "nako-bot" } });
+  const deliver = (event: string, payload: unknown, secret = SECRET) => {
+    const body = JSON.stringify({ repository: { full_name: "acme/app" }, ...(payload as object) });
+    return w.post("/modules/review/github", body, { "x-github-event": event, "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(body).digest("hex")}` });
+  };
+  const tool = async (name: string, args: unknown, sessionId: string) =>
+    (await w.tools()).find((t) => t.name === name)!.execute(args as never, { sessionId, profileName: "default", profileHome: w.rootHome, cwd: "/" });
+  /** Checks every watched PR now, without waiting for the module's timer. */
+  const check = async () => {
+    const ctx = got.ctx as unknown as ReviewContext;
+    for (const watch of await new Watches(ctx).list()) await checkWatch(ctx, github, watch, w.clock.now);
+  };
+  return { ...w, pr, deliver, tool, check };
+}
+
+test("opening a PR starts one review thread, and a bad signature, draft, bot or release starts none", async () => {
+  const w = await reviewWorld();
+  expect((await w.deliver("pull_request", { action: "opened", pull_request: pull() }, "wrong")).status).toBe(401);
+  await w.deliver("pull_request", { action: "opened", pull_request: pull({ draft: true }) });
+  await w.deliver("pull_request", { action: "opened", pull_request: pull({ user: { login: "dep[bot]", type: "Bot" } }) });
+  await w.deliver("pull_request", { action: "opened", pull_request: pull({ head: { sha: "b", ref: "develop" }, base: { ref: "main" } }) });
+  expect(w.started).toHaveLength(0);
+
+  const opened = { action: "opened", pull_request: pull() };
+  await Promise.all([w.deliver("pull_request", opened), w.deliver("pull_request", opened)]);
+  await w.deliver("pull_request", { action: "ready_for_review", pull_request: pull() });
+  expect(w.started).toHaveLength(1);
+  expect(w.started[0]!.title).toBe("auto review acme/app#7 (sam)");
+  expect(w.started[0]!.text).toContain("acme/app#7 \"Add totals\" by sam");
+  w.host.stop();
+});
+
+const comment = (body: string) => ({ action: "created", issue: { number: 7, pull_request: {} }, comment: { id: 1, body, user: { login: "sam", type: "User" } } });
+
+test("tagging nako in a comment starts a review", async () => {
+  const w = await reviewWorld();
+  await w.deliver("issue_comment", comment("ask @nako-bot-two"));
+  expect(w.started).toHaveLength(0);
+  await w.deliver("issue_comment", comment("@nako-bot please look"));
+  expect(w.started).toHaveLength(1);
+  w.host.stop();
+});
+
+test("a watched PR's news reaches its thread once each, CI only when it's really done, and the watch ends with the merge", async () => {
+  const w = await reviewWorld();
+  const session = (await w.thread()).id;
+  await w.tool("review_watch", { repo: "acme/app", pr: 7, ask: "approve on green" }, session);
+  await w.check();
+  expect(await w.messages(session)).toHaveLength(0);
+
+  w.pr.comments.push(
+    { id: 1, user: { login: "sam", type: "User" }, body: "fixed it", html_url: "u", created_at: "2999-01-01T00:00:00Z" },
+    { id: 2, user: { login: "nako-bot", type: "User" }, body: "my own words", html_url: "u", created_at: "2999-01-01T00:00:00Z" },
+    { id: 3, user: { login: "noise[bot]", type: "Bot" }, body: "robot words", html_url: "u", created_at: "2999-01-01T00:00:00Z" },
+  );
+  w.pr.checks = [{ name: "lint", bucket: "pass", at: "t" }, { name: "tests", bucket: "pending", at: "" }];
+  await w.check();
+  await w.check();
+  let sent = await w.messages(session);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toContain("fixed it");
+  expect(sent[0]).toContain("approve on green");
+  expect(sent[0]).not.toContain("my own words");
+  expect(sent[0]).not.toContain("robot words");
+  expect(sent[0]).not.toContain("ci finished");
+
+  w.pr.checks = [{ name: "lint", bucket: "pass", at: "t" }, { name: "tests", bucket: "fail", at: "t" }];
+  await w.check();
+  // A push: the fast check is done before the slow one shows up.
+  w.pr.pull = pull({ head: { sha: "bbbbbbbbbb", ref: "totals" } });
+  w.pr.checks = [{ name: "lint", bucket: "pass", at: "t" }];
+  await w.check();
+  w.pr.pull = pull({ head: { sha: "bbbbbbbbbb", ref: "totals" }, state: "closed", merged: true });
+  await w.check();
+  await w.check();
+  sent = await w.messages(session);
+  expect(sent).toHaveLength(4);
+  expect(sent[1]).toContain("failed: tests");
+  expect(sent[2]).toContain("new head bbbbbbb");
+  expect(sent[2]).not.toContain("ci finished");
+  expect(sent[3]).toContain("now merged");
+  expect(await w.tool("review_list", {}, session)).toEqual({ watching: [] });
+  w.host.stop();
+});
+
+test("the scripts' open watches and first reviews carry over when the module is first turned on", async () => {
+  const w = await reviewWorld((home) => {
+    for (const [dir, state] of [
+      ["review-followups", { open: [{ repo: "acme/app", pr: 9, session: "s9", ask: "wait", head: "h", draft: false, added: 1, since: "t", seen: ["ci:h:pass"], slack_ts: null }] }],
+      ["github-webhook", { deliveries: [], reviewed: { "acme/app#7": { head: "h", at: 1, session: "s7" } } }],
+    ] as const) {
+      mkdirSync(join(home, "state", dir), { recursive: true });
+      writeFileSync(join(home, "state", dir, "state.json"), JSON.stringify(state));
+    }
+  });
+  expect(await w.tool("review_list", {}, "x")).toMatchObject({ watching: [{ pr: "acme/app#9", session: "s9" }] });
+  await w.deliver("pull_request", { action: "opened", pull_request: pull() });
+  expect(w.started).toHaveLength(0);
+  w.host.stop();
+});

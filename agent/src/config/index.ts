@@ -80,6 +80,12 @@ const DesktopsSchema = z.object({
   novnc_dir: z.string().optional(),
 });
 
+/** Which modules a profile runs, and each one's settings; a module checks its own. */
+const ModulesSchema = z.record(z.string(), z.object({
+  enabled: z.boolean().optional(),
+  settings: z.record(z.string(), z.unknown()).optional(),
+}));
+
 const AgentSchema = z.object({
   max_turns: z.number().optional(),
 });
@@ -110,6 +116,7 @@ export const AppConfigSchema = z
     prompt_caching: z.record(z.string(), z.unknown()).optional(),
     compression: z.record(z.string(), z.unknown()).optional(),
     agent: AgentSchema.passthrough().optional(),
+    modules: ModulesSchema.optional(),
     plugins: z.record(z.string(), z.unknown()).optional(),
   })
   .passthrough();
@@ -132,6 +139,7 @@ const ActiveConfigSchema = z.object({
   image_gen: z.record(z.string(), z.unknown()).optional(),
   compression: z.object({ handoff: z.boolean().optional() }).optional(),
   agent: AgentSchema.optional(),
+  modules: ModulesSchema.optional(),
   plugins: z.object({
     entries: z.object({
       "claude-subscription-directsdk-experimental": z.object({

@@ -9,6 +9,7 @@ import { enablePush, pushState } from "@/lib/push"
 import { setTheme, type Theme, useTheme } from "@/lib/theme"
 import { useEnvironments } from "@/lib/environments"
 import { useMcp } from "@/lib/mcp"
+import { useModules } from "@/lib/modules"
 import { useProviders } from "@/lib/providers"
 import { useSecrets } from "@/lib/secrets"
 import type { Passkey } from "@/lib/types"
@@ -21,6 +22,7 @@ const PerformanceSettings = lazy(() => import("./performance").then(m => ({ defa
 const GatewayLog = lazy(() => import("./gateway-log").then(m => ({ default: m.GatewayLog })))
 const AgentErrors = lazy(() => import("./agent-errors").then(m => ({ default: m.AgentErrors })))
 const McpSettings = lazy(() => import("./mcp").then(m => ({ default: m.McpSettings })))
+const ModulesSettings = lazy(() => import("./modules").then(m => ({ default: m.ModulesSettings })))
 const ProvidersSettings = lazy(() => import("./providers").then(m => ({ default: m.ProvidersSettings })))
 const SlackJudgeSettings = lazy(() => import("./slack-judge-settings").then(m => ({ default: m.SlackJudgeSettings })))
 const CommentJudgeSettings = lazy(() => import("./comment-judge-settings").then(m => ({ default: m.CommentJudgeSettings })))
@@ -154,6 +156,7 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
   const secrets = useSecrets()
   const providers = useProviders()
   const mcp = useMcp()
+  const modules = useModules()
   const environments = useEnvironments(Boolean(portal.me?.environments)).data
   const pages: Record<string, React.ReactNode> = {
     general: (
@@ -205,6 +208,7 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
     providers: <ProvidersSettings onError={setError} />,
     secrets: <SecretsSettings onError={setError} />,
     mcp: <McpSettings onError={setError} />,
+    modules: <ModulesSettings onError={setError} />,
     environments: <EnvironmentsSettings />,
     desktops: <DesktopsSettings />,
     account: (
@@ -274,7 +278,7 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
 
   const shown = page ?? "general"
   return <SettingsFrame page={page} hasEnvironments={Boolean(portal.me?.environments)} environmentsTitle={environments?.title}
-    unavailable={{ usage: usage === "unsupported", providers: providers === false, secrets: secrets === false, mcp: mcp === false }}
+    unavailable={{ usage: usage === "unsupported", providers: providers === false, secrets: secrets === false, mcp: mcp === false, modules: modules === false }}
     error={error || portal.error}>
     <Suspense fallback={<SettingsPlaceholder page={page} />}>{pages[shown] ?? pages.general}</Suspense>
   </SettingsFrame>

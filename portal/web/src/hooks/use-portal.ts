@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { api, whenOriginMoved, whenSignedOut } from "@/lib/api"
 import { reloadMcp } from "@/lib/mcp"
+import { reloadModules } from "@/lib/modules"
 import { clearMiniThreads } from "@/lib/mini-thread"
 import { reloadProviders } from "@/lib/providers"
 import { reloadSecrets } from "@/lib/secrets"
@@ -71,6 +72,7 @@ function dispatchPortalFrame(frame: Frame, deps: GlobalFrameDeps) {
       clearMiniThreads()
       void deps.loadSessions()
       void reloadMcp()
+      void reloadModules()
       void reloadVoice()
       return
     case "session.moved":

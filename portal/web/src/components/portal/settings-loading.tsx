@@ -13,6 +13,7 @@ const PAGE_IDS: Record<string, string> = {
   providers: "settings-providers",
   secrets: "settings-secrets",
   mcp: "settings-mcp",
+  modules: "settings-modules",
   environments: "settings-environments",
   profile: "settings-profile",
   presets: "settings-presets",

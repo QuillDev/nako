@@ -26,6 +26,8 @@ import { type GatewayState, Handover } from "../gateway/handover.ts";
 import { startRouter } from "../gateway/router.ts";
 import { type ActiveTurnSnapshot, type AgentRuntimeFacade, NakoRuntime, type TurnSink } from "../runtime.ts";
 import { createApi } from "../server/api.ts";
+import { ModuleHost } from "../modules/host.ts";
+import { MODULES } from "../modules/index.ts";
 import { SkillsStore } from "../skills/store.ts";
 import type { ProcessExit } from "../tools/terminal.ts";
 import { makePortalCaller } from "../tools/groups.ts";
@@ -114,6 +116,7 @@ type TransportOptions = {
   gatewayState: () => GatewayState;
   activeTurns: () => Promise<ActiveTurnSnapshot[]>;
   handoff: () => Promise<GatewayState>;
+  modules: ModuleHost;
 };
 
 /** Builds the configured transports without connecting them; only the newest Nako connects. */
@@ -121,7 +124,7 @@ function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
   const { values, env, profile, portalDir, deliverers } = options;
   let portal: PortalLink | null = null;
   if (!values["no-portal"]) {
-    const link = new PortalLink(runtime, { portalDir, localUrl: env.NAKO_ROUTER_URL, token: env.NAKO_ROUTER_KEY, gatewayState: options.gatewayState, activeTurns: options.activeTurns, handoff: options.handoff });
+    const link = new PortalLink(runtime, { portalDir, localUrl: env.NAKO_ROUTER_URL, token: env.NAKO_ROUTER_KEY, gatewayState: options.gatewayState, activeTurns: options.activeTurns, handoff: options.handoff, modules: options.modules });
     if (link.target()) {
       portal = link;
       deliverers.portal = async (to, text, _job, sender) => {
@@ -239,11 +242,21 @@ function makeCommentWatchers(runtime: NakoRuntime, portalDir: string, sendMessag
   })]));
 }
 
-type BackgroundServices = { schedulers: Map<string, CronScheduler>; docSync: Map<string, DocSyncService>; commentWatchers: Map<string, CommentWatchService> };
+function makeModules(runtime: NakoRuntime, portalDir: string, sendMessage: ReturnType<typeof messageSender>): ModuleHost {
+  return new ModuleHost({
+    runtime,
+    modules: MODULES,
+    portal: makePortalCaller(portalDir),
+    notify: async (profile, text) => { await sendMessage({ target: "portal:inbox", message: text, profile }); },
+  });
+}
 
-function startBackgroundServices({ schedulers, docSync: docSyncServices, commentWatchers }: BackgroundServices): void {
+type BackgroundServices = { schedulers: Map<string, CronScheduler>; docSync: Map<string, DocSyncService>; commentWatchers: Map<string, CommentWatchService>; modules: ModuleHost };
+
+function startBackgroundServices({ schedulers, docSync: docSyncServices, commentWatchers, modules }: BackgroundServices): void {
   for (const scheduler of schedulers.values()) scheduler.start();
   for (const watcher of commentWatchers.values()) watcher.start();
+  modules.start();
   if (schedulers.size) {
     const enabled = [...schedulers.values()].reduce((n, s) => n + s.listJobs().filter((j) => j.enabled !== false).length, 0);
     console.log(`cron: ${enabled} enabled jobs across ${schedulers.size} profile(s)`);
@@ -253,9 +266,10 @@ function startBackgroundServices({ schedulers, docSync: docSyncServices, comment
   if (configuredDocs > 0) console.log(`docs: background sync enabled for ${configuredDocs} profile(s)`);
 }
 
-function stopBackgroundServices({ schedulers, docSync: docSyncServices, commentWatchers }: BackgroundServices): void {
+function stopBackgroundServices({ schedulers, docSync: docSyncServices, commentWatchers, modules }: BackgroundServices): void {
   for (const scheduler of schedulers.values()) scheduler.stop();
   for (const watcher of commentWatchers.values()) watcher.stop();
+  modules.stop();
   for (const docSync of docSyncServices.values()) docSync.stop();
 }
 
@@ -277,7 +291,8 @@ async function serve(argv: string[], agentDir: string) {
   const build = readBuildInfo();
 
   const sendMessage = messageSender(deliverers, () => portal, () => slack);
-  const background = { schedulers, docSync: makeDocSyncServices(runtime, Boolean(values["no-doc-sync"]), sendMessage), commentWatchers: makeCommentWatchers(runtime, portalDir, sendMessage) };
+  const modules = makeModules(runtime, portalDir, sendMessage);
+  const background = { schedulers, docSync: makeDocSyncServices(runtime, Boolean(values["no-doc-sync"]), sendMessage), commentWatchers: makeCommentWatchers(runtime, portalDir, sendMessage), modules };
   const desktopReaper = new DesktopReaper({ profileHome, rootHome: root, store: runtime.store, config: () => runtime.config.get(profile) });
 
   const makeScheduler = (prof: string): CronScheduler => {
@@ -318,7 +333,7 @@ async function serve(argv: string[], agentDir: string) {
   const facade = createAgentFacade(runtime, {
     connectMcp: !values["no-mcp"],
     portalDir,
-    onSendMessage: sendMessage,
+    onSendMessage: sendMessage, moduleTools: (prof, config) => modules.tools(prof, config),
     slackActions: () => slack,
     runCronJob: (job, ctx) => (schedulers.get(ctx.profileName) ?? makeScheduler(ctx.profileName)).runJob(job as unknown as SchedulerCronJob),
     // A retired Nako not running that chat's turn passes the notice to the newest one, so two Nakos never run one chat.
@@ -385,14 +400,14 @@ async function serve(argv: string[], agentDir: string) {
     stop: (code) => void shutdown(code),
   });
   const { portal, discord, slack } = makeTransports(runtime, {
-    values, env, profile, portalDir, deliverers,
+    values, env, profile, portalDir, deliverers, modules,
     gatewayState: () => handover.state(), activeTurns: () => handover.activePortalTurns(), handoff: () => handover.handoff(directory, true),
   });
 
   if (!values["no-cron"]) for (const prof of runtime.profiles()) schedulers.set(prof, makeScheduler(prof));
 
   const apiApp = createApi(runtime, {
-    token: ensureApiToken(root),
+    token: ensureApiToken(root), webhook: (name, path, request) => modules.webhook(name, path, request),
     status: {
       portal: () => portal?.connected ?? false,
       discord: () => discord !== null,

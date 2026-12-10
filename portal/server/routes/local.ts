@@ -8,11 +8,12 @@ import { parsePrRef } from "../pr-ref.ts";
 import { HttpError, compile, find, json, jsonObject as object, readJson, serverError, unquotePath, unrouted, type Handler } from "../reply.ts";
 import type { StateDbPool } from "../state-db.ts";
 import type { Store } from "../store/store.ts";
+import { ringFrom, type WakeAlarm } from "../wake.ts";
 import { connected, sessionParam, type GroupHandlers } from "./groups.ts";
 
 const TOOL_RESULT_CHARS = 600;
 
-export type LocalDeps = { store: Store; stateDb: StateDbPool; hub: Hub; groups: GroupHandlers; chatRefs?: ChatRefs; gateway?: Handler; location?: LocationTracker };
+export type LocalDeps = { store: Store; stateDb: StateDbPool; hub: Hub; groups: GroupHandlers; chatRefs?: ChatRefs; gateway?: Handler; location?: LocationTracker; wake?: WakeAlarm };
 
 async function brief(request: Request) {
   const body = object(await readJson(request));
@@ -153,6 +154,11 @@ function sessionRoutes({ store, stateDb, hub, groups, chatRefs, location }: Loca
 export function localApp(token: string, deps: LocalDeps) {
   const routes = sessionRoutes(deps);
   if (deps.gateway) routes["GET /gateway"] = deps.gateway;
+  const { wake } = deps;
+  if (wake) {
+    routes["GET /wake"] = () => json(wake.status());
+    routes["POST /wake"] = async (request) => json(await wake.answered(ringFrom(wake, await readJson(request)).id));
+  }
   const table = compile(routes);
   const expected = `Bearer ${token}`;
   return async (request: Request) => {

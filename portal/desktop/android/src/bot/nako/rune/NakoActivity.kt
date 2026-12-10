@@ -6,6 +6,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Bundle
+import android.os.FileObserver
 import android.system.Os
 import dev.rune.RuneActivity
 import java.io.IOException
@@ -22,6 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class NakoActivity : RuneActivity() {
     private var audioBridge: AndroidAudioBridge? = null
+    private var settings: FileObserver? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Point Rust config/temp lookups at Android's private app storage before Rune loads the cdylib.
@@ -32,6 +34,26 @@ class NakoActivity : RuneActivity() {
             Os.setenv("NAKO_ANDROID_AUDIO_TOKEN", bridge.token, true)
         }
         super.onCreate(savedInstanceState)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        WakeService.sync(this)
+        // Signing in or out, or flipping the switch, saves the settings file.
+        @Suppress("DEPRECATION")
+        settings = object : FileObserver(WakeAccount.settings(this).parentFile!!.apply { mkdirs() }.path, CLOSE_WRITE) {
+            override fun onEvent(event: Int, path: String?) {
+                runOnUiThread { if (settings === this) WakeService.sync(this@NakoActivity) }
+            }
+        }.apply { startWatching() }
+        if (WakeService.ringing != null) startActivity(WakeActivity.intent(this)) else WakeSetup.ask(this)
+    }
+
+    override fun onPause() {
+        settings?.stopWatching()
+        settings = null
+        WakeService.sync(this)
+        super.onPause()
     }
 
     @Suppress("DEPRECATION")

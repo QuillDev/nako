@@ -204,6 +204,9 @@ pub enum BackendCmd {
     SetName {
         name: String,
     },
+    /// Rings the owner's phone as a wake-up alarm would.
+    #[cfg(target_os = "android")]
+    TestWake,
     LoadPasskeys,
     RemovePasskey {
         id: String,
@@ -2106,6 +2109,18 @@ async fn run_worker(
                                 "Notifications are on".to_owned(),
                             )),
                             Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            #[cfg(target_os = "android")]
+            BackendCmd::TestWake => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        if let Err(e) = c.post_json::<Value>("/api/wake/test", json!({})).await {
+                            emit(BackendEvent::Error(e));
                         }
                     });
                 }

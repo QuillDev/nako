@@ -6,6 +6,7 @@ import type { SkillsStore } from "../skills/store.ts";
 import type { SecretsVault } from "../vault/vault.ts";
 import { createAccessTools } from "./access.ts";
 import { BrowserSessions, createBrowserTools } from "./browser.ts";
+import { createCommentWatchTools } from "./comment-watch.ts";
 import { createComputerUseTools } from "./computer_use.ts";
 import { createDesktopTools } from "./desktop.ts";
 import { DesktopManager } from "../desktops/manager.ts";
@@ -35,6 +36,7 @@ export { ToolRegistry, defineTool, isContentResult, type ContentResult, type Reg
 /** Tools that load on demand through tool_search instead of being sent with every request. */
 const DEFERRED = new Set([
   "access_manage",
+  "comment_watch",
   "browser_vault",
   "computer_use",
   "desktop",
@@ -94,7 +96,7 @@ export type BuiltinTools = {
 function optionalTools(deps: BuiltinToolDeps): RegisteredTool[] {
   const out: RegisteredTool[] = [];
   if (deps.skills) out.push(...createSkillTools(deps.skills));
-  if (deps.sessions) out.push(...createSessionTools(deps.sessions), ...createMessageLogTools(deps.sessions, deps.slackActions));
+  if (deps.sessions) out.push(...createSessionTools(deps.sessions), ...createMessageLogTools(deps.sessions, deps.slackActions), ...createCommentWatchTools({ sessions: deps.sessions }));
   if (deps.access && deps.sessions) out.push(...createAccessTools({ access: deps.access, sessions: deps.sessions }));
   if (deps.vault) out.push(...createSecretTools({ vault: deps.vault, onSecretRequest: deps.onSecretRequest }));
   if (deps.onSendMessage) out.push(...createMessagingTools(deps.onSendMessage, deps.slackActions));

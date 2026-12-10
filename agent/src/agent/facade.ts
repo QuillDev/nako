@@ -22,6 +22,7 @@ import { COMPACTION_THRESHOLD, compactIfNeeded, estimateTokens, rowToMessage, sp
 import { runAgentTurn } from "./loop.ts";
 import { McpService } from "./mcp-service.ts";
 import { ModelService } from "./model-service.ts";
+import { JUDGE_PROMPT as COMMENT_JUDGE_PROMPT } from "../docs/comment-watch.ts";
 import {
   type AgentFacadeOptions,
   BUILTIN_COMMANDS,
@@ -50,6 +51,8 @@ const SLACK_JUDGE_PROMPT = [
   "When unsure, answer RESPOND: Nako can still stay silent after reading it.",
   "Reply with RESPOND or SKIP alone on the first line, then one short line giving the reason.",
 ].join("\n");
+
+type JudgeKey = "slack_judge_preset" | "comment_judge_preset";
 
 /** `/skill:<name>` at the start of the text or after whitespace. */
 const SKILL_REF = /(?:^|\s)\/skill:([a-z0-9][a-z0-9_-]*)/g;
@@ -549,7 +552,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   async judgeSlack(profile: string, input: SlackJudgeInput): Promise<SlackVerdict | null> {
     const ctx = await this.#getContext(profile);
     const slack = slackSettings(ctx.config);
-    const pick = await this.#judgePick(profile, ctx, input.sessionId);
+    const pick = await this.#judgePick(profile, ctx, input.sessionId, "slack_judge_preset");
     const routes = this.#models.resolveRoutes(ctx, pick.provider, pick.model);
     if (routes.length === 0) return null;
     const rules = [slack.append, slack.channelPrompts[input.channel]].filter(Boolean).join("\n\n");
@@ -558,22 +561,35 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       `[Recent messages, oldest first]\n${input.recent || "(none)"}`,
       `[New message]\n${input.message}`,
     ].join("\n\n");
+    return this.#verdict(routes, pick.effort, input.sessionId, "slack", SLACK_JUDGE_PROMPT, prompt);
+  }
+
+  async judgeComment(profile: string, input: { sessionId: string; thread: string; text: string }): Promise<SlackVerdict | null> {
+    const ctx = await this.#getContext(profile);
+    const pick = await this.#judgePick(profile, ctx, input.sessionId, "comment_judge_preset");
+    const routes = this.#models.resolveRoutes(ctx, pick.provider, pick.model);
+    if (routes.length === 0) return null;
+    const prompt = `[comment thread so far]\n${input.thread || "(none)"}\n\n[new text]\n${input.text}`;
+    return this.#verdict(routes, pick.effort, input.sessionId, "drive", COMMENT_JUDGE_PROMPT, prompt);
+  }
+
+  async #verdict(routes: ReturnType<ModelService["resolveRoutes"]>, effort: string | undefined, sessionId: string, source: string, systemPrompt: string, prompt: string): Promise<SlackVerdict | null> {
     let text = "";
     try {
       for await (const { route, event } of streamWithFallback(routes, {
-        sessionId: input.sessionId,
-        source: "slack",
-        systemPrompt: SLACK_JUDGE_PROMPT,
+        sessionId,
+        source,
+        systemPrompt,
         messages: [{ role: "user", content: prompt }],
         maxTokens: 200,
-        reasoningEffort: pick.effort || undefined,
+        reasoningEffort: effort || undefined,
         signal: AbortSignal.timeout(SLACK_JUDGE_TIMEOUT_MS),
       })) {
         if (event.type === "text-delta") text += event.text;
-        else if (event.type === "usage") await this.#runtime.store.recordUsage({ sessionId: input.sessionId, model: route.model, provider: route.provider, ...event.usage, cacheable: false });
+        else if (event.type === "usage") await this.#runtime.store.recordUsage({ sessionId, model: route.model, provider: route.provider, ...event.usage, cacheable: false });
       }
     } catch (error) {
-      console.error("slack judge: couldn't decide", error);
+      console.error(`${source} judge: couldn't decide`, error);
       return null;
     }
     const [first = "", ...rest] = text.trim().split("\n");
@@ -583,12 +599,12 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   /** The judge's model: the preset picked in Settings, else whatever the chat itself runs on. */
-  async #judgePick(profile: string, ctx: ProfileContext, sessionId: string): Promise<{ provider?: string; model?: string; effort?: string }> {
-    const { presetId } = await this.slackJudge(profile);
+  async #judgePick(profile: string, ctx: ProfileContext, sessionId: string, key: JudgeKey): Promise<{ provider?: string; model?: string; effort?: string }> {
+    const { presetId } = await this.#judge(profile, key);
     if (presetId) {
       const preset = (await this.#models.presets(profile)).find(p => p.id === presetId);
       if (preset) return preset.pick;
-      console.error(`slack judge: preset ${presetId} is gone; using the chat's model`);
+      console.error(`judge: preset ${presetId} is gone; using the chat's model`);
     }
     const session = await this.#runtime.store.getSession(sessionId);
     if (!session) return {};
@@ -596,16 +612,21 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     return { provider: pick.provider, model: pick.model, effort: await this.#models.resolveEffort({ session }, ctx, pick.effort) };
   }
 
-  async slackJudge(profile: string): Promise<{ presetId?: string }> {
-    return { presetId: await this.#runtime.store.getKv(`slack_judge_preset:${profile}`) || undefined };
+  async #judge(profile: string, key: JudgeKey): Promise<{ presetId?: string }> {
+    return { presetId: await this.#runtime.store.getKv(`${key}:${profile}`) || undefined };
   }
 
-  async setSlackJudge(profile: string, body: unknown): Promise<void> {
+  async #setJudge(profile: string, key: JudgeKey, body: unknown): Promise<void> {
     const parsed = ModelBodySchema.parse(body ?? {});
     if (!parsed.reset && !parsed.presetId) throw new Error("Pick a preset for the judge");
     if (parsed.presetId && !(await this.#models.presets(profile)).some(p => p.id === parsed.presetId)) throw new Error("No preset with that ID");
-    await this.#runtime.store.setKv(`slack_judge_preset:${profile}`, parsed.reset ? "" : parsed.presetId!);
+    await this.#runtime.store.setKv(`${key}:${profile}`, parsed.reset ? "" : parsed.presetId!);
   }
+
+  slackJudge(profile: string) { return this.#judge(profile, "slack_judge_preset"); }
+  setSlackJudge(profile: string, body: unknown) { return this.#setJudge(profile, "slack_judge_preset", body); }
+  commentJudge(profile: string) { return this.#judge(profile, "comment_judge_preset"); }
+  setCommentJudge(profile: string, body: unknown) { return this.#setJudge(profile, "comment_judge_preset", body); }
 
   // Commands, background processes, and shutdown
 

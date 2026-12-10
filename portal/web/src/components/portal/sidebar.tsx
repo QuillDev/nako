@@ -163,7 +163,7 @@ export const Sidebar = memo(function Sidebar({ className, currentSession, curren
         <button
           className={cn(
             "flex w-full select-none items-center gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-accent",
-            portal.route.view === "docs" && "bg-accent",
+            (portal.route.view === "docs" || portal.route.view === "watched") && "bg-accent",
           )}
           onClick={() => go("#/docs")}
           type="button"

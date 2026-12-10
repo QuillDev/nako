@@ -1,6 +1,7 @@
 import {
   ChevronDownIcon,
   ChevronRightIcon,
+  EyeIcon,
   FileTextIcon,
   PanelLeftIcon,
   PresentationIcon,
@@ -465,6 +466,16 @@ function DocsHeader({
       <div className="flex items-center gap-1">
         <SyncChip list={list} />
         <SectionJump activeAnchor={activeAnchor} headings={headings} onSelectHeading={onSelectHeading} />
+        <Button
+          aria-label="Watched for comments"
+          className="text-muted-foreground"
+          onClick={() => navigate("#/docs/watched")}
+          size="icon"
+          title="Watched for comments"
+          variant="ghost"
+        >
+          <EyeIcon className="size-4" />
+        </Button>
         <Button
           aria-label={railLabel}
           className="hidden text-muted-foreground md:inline-flex"

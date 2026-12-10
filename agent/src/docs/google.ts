@@ -61,6 +61,25 @@ export type ValueRange = {
   values?: unknown[][];
 };
 
+export type DriveCommentAuthor = { displayName?: string; me?: boolean };
+
+export type DriveCommentReply = {
+  id: string;
+  author?: DriveCommentAuthor;
+  content?: string;
+  action?: string;
+  createdTime?: string;
+  modifiedTime?: string;
+  deleted?: boolean;
+};
+
+export type DriveComment = DriveCommentReply & {
+  resolved?: boolean;
+  replies?: DriveCommentReply[];
+};
+
+const COMMENT_FIELDS = "id,author(displayName,me),content,action,createdTime,modifiedTime,deleted";
+
 export interface GoogleBackend {
   apiCalls: number;
   getFileMeta(fileId: string): Promise<DriveFileMeta>;
@@ -472,5 +491,30 @@ export class RealGoogleBackend implements GoogleBackend {
     const params = new URLSearchParams({ alt: "media", supportsAllDrives: "true" });
     const res = await this.#request(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?${params.toString()}`);
     return new Uint8Array(await res.arrayBuffer());
+  }
+
+  /** The signed-in account's email, which a comment @-mention carries as "+email". */
+  async accountEmail(): Promise<string> {
+    const res = await this.#getJson<{ user?: { emailAddress?: string } }>("https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)");
+    return res.user?.emailAddress ?? "";
+  }
+
+  async listComments(fileId: string): Promise<DriveComment[]> {
+    const out: DriveComment[] = [];
+    let pageToken: string | undefined;
+    while (true) {
+      const params = new URLSearchParams({
+        pageSize: "100",
+        fields: `nextPageToken,comments(${COMMENT_FIELDS},resolved,replies(${COMMENT_FIELDS}))`,
+      });
+      if (pageToken) params.set("pageToken", pageToken);
+      const res = await this.#getJson<{ comments?: DriveComment[]; nextPageToken?: string }>(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/comments?${params.toString()}`,
+      );
+      out.push(...(res.comments ?? []));
+      pageToken = res.nextPageToken;
+      if (!pageToken) break;
+    }
+    return out;
   }
 }

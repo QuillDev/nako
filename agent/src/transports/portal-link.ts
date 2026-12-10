@@ -24,6 +24,7 @@ import { startTally } from "../trace.ts";
 import { groupBy, phasesOf, timedTurns, turnSteps } from "../trace-report.ts";
 
 import { LinkConnectionError, Peer, ValueError } from "../../../shared/portal-peer.ts";
+import { CommentWatchStore, watchFile } from "../docs/comment-watch.ts";
 export { CALL_TIMEOUT_MS, LinkConnectionError, Peer, ValueError } from "../../../shared/portal-peer.ts";
 import type { BackendMethod, HubCall, HubCallArgs } from "../../../shared/rpc.ts";
 export { BACKEND_ASYNC, BACKEND_SYNC, HUB_CALLS, type BackendMethod, type HubCall } from "../../../shared/rpc.ts";
@@ -901,6 +902,20 @@ export class PortalLink {
           if (!rt.facade.setSlackJudge) throw new ValueError("The Slack judge isn't available here");
           return rt.facade.setSlackJudge(rt.profile, body);
         }),
+      comment_judge: () => rt.facade.commentJudge?.(rt.profile) ?? null,
+      set_comment_judge: (body: unknown) =>
+        refusing(() => {
+          if (!rt.facade.setCommentJudge) throw new ValueError("The comment judge isn't available here");
+          return rt.facade.setCommentJudge(rt.profile, body);
+        }),
+      comment_watch_list: () => new CommentWatchStore(rt.store, rt.profile).list(),
+      comment_watch_add: (file: unknown, home: unknown) =>
+        refusing(async () => {
+          const session = await rt.store.getSession(String(home ?? ""));
+          if (session?.source !== "portal") throw new ValueError("Pick a portal chat as the home thread");
+          return watchFile(new CommentWatchStore(rt.store, rt.profile), rt.profileHome(rt.profile), String(file ?? ""), session.id);
+        }),
+      comment_watch_remove: (id: unknown) => new CommentWatchStore(rt.store, rt.profile).remove(String(id ?? "")),
     };
   }
 }

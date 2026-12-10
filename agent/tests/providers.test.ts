@@ -435,6 +435,7 @@ describe("OpenAI-protocol streaming", () => {
     const body = JSON.parse(ok.body);
     expect(body).toMatchObject({ model: "gpt-6-luna", stream: true, store: false, instructions: "sys" });
     expect(body.max_output_tokens).toBeUndefined();
+    expect(body.tools[0]).toEqual({ type: "function", name: "get_weather", description: "Weather for a city", parameters: WEATHER_TOOL.inputSchema, strict: false });
     expect(body.input).toEqual([
       { role: "user", content: [{ type: "input_text", text: "weather in Paris?" }] },
       { type: "function_call", call_id: "call_1", name: "get_weather", arguments: '{"city":"Paris"}' },

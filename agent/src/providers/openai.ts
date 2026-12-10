@@ -267,7 +267,8 @@ export class OpenAIResponsesClient implements ProviderClient {
     };
     if (req.sessionId) body.prompt_cache_key = req.sessionId;
     if (req.tools?.length) {
-      body.tools = req.tools.map((t) => ({ type: "function", name: t.name, description: t.description, parameters: t.inputSchema }));
+      // Responses defaults `strict` to true, which forces models to populate every optional parameter.
+      body.tools = req.tools.map((t) => ({ type: "function", name: t.name, description: t.description, parameters: t.inputSchema, strict: false }));
       body.tool_choice = "auto";
       body.parallel_tool_calls = true;
     }

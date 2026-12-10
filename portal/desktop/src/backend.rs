@@ -1203,6 +1203,10 @@ async fn run_worker(
                     spawn_task(async move {
                         let since = since.filter(|&s| s > 0);
                         match fetch_session_page(&c, &id, since).await {
+                            Ok(OpenSession { moved_to: Some(to), .. }) if to != id => {
+                                emit(BackendEvent::SessionMoved { from: id, to });
+                                return;
+                            }
                             Ok(session) => emit(BackendEvent::SessionLoaded {
                                 session,
                                 refresh,

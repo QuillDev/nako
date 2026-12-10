@@ -374,7 +374,7 @@ describe("PortalLink mid-turn delivery", () => {
     const now = Date.now() / 1000;
     await portal.result("set_snooze", sWake, now + 0.35);
     await portal.result("set_snooze", sReply, now + 3600);
-    await portal.result("set_snooze", sArch, now + 3600);
+    await portal.result("set_snooze", sArch, now + 7200);
 
     const activeWhileSnoozed = (await portal.result("sessions")) as Array<{ id: string }>;
     expect(activeWhileSnoozed.map((r) => r.id)).not.toContain(sWake);

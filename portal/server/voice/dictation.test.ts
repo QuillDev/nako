@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPortal } from "../app.ts";
@@ -226,3 +226,71 @@ describe("Hex dictation routes", () => {
     }
   });
 });
+
+// The portal listens on a port and the one after it.
+function freePortPair(): number {
+  const listen = (port: number) => Bun.serve({ hostname: "127.0.0.1", port, fetch: () => new Response() });
+  for (;;) {
+    const first = listen(0);
+    try {
+      void listen(first.port! + 1).stop(true);
+      return first.port!;
+    } catch {
+      // The next port is taken; try another pair.
+    } finally {
+      void first.stop(true);
+    }
+  }
+}
+
+// systemd signals every process in the unit, and serve.ts passes its signal on, so the server gets two.
+test.each([
+  ["is slow to exit", "process.stdin.on('end', () => setTimeout(() => process.exit(0), 300));"],
+  ["never exits", "setInterval(() => {}, 1000);"],
+])("stopping the portal leaves no Hex behind when it %s", async (_, onStop) => {
+  const dir = mkdtempSync(join(tmpdir(), "portal-stop-"));
+  dirs.push(dir);
+  const port = freePortPair();
+  const origin = `http://127.0.0.1:${port}`;
+
+  const store = new Store(join(dir, "portal.db"));
+  store.addCredential(new Uint8Array([1, 2, 3]), new Uint8Array([4, 5, 6]), 0, "test");
+  const token = store.startLogin(new Uint8Array([1, 2, 3]));
+  store.close();
+  writeFileSync(join(dir, "local-token"), "test");
+  const pidFile = join(dir, "hex.pid");
+  const hex = join(dir, "fake-hex.ts");
+  writeFileSync(hex, `
+    process.on("SIGTERM", () => {});
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json([]) });
+    await Bun.write(${JSON.stringify(pidFile)}, String(process.pid));
+    console.log(JSON.stringify({ type: "ready", url: "http://127.0.0.1:" + server.port, token: "t" }));
+    process.stdin.resume();
+    ${onStop}
+  `);
+  const config = join(dir, "server.json");
+  writeFileSync(config, JSON.stringify({ data: dir, home: dir, web_root: dir, origin, port, hex_command: [process.execPath, hex] }));
+
+  const portal = Bun.spawn([process.execPath, join(import.meta.dir, "../serve.ts"), config], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+  const hexRuns = () => {
+    try {
+      return process.kill(Number(readFileSync(pidFile, "utf8")), 0);
+    } catch {
+      return false;
+    }
+  };
+  try {
+    for (let i = 0; i < 100 && !existsSync(pidFile); i++) {
+      await fetch(`${origin}/api/dictation?models=1`, { headers: { Cookie: `portal=${token}` } }).catch(() => Bun.sleep(100));
+    }
+    expect(hexRuns()).toBe(true);
+
+    const stopped = Date.now();
+    process.kill(-portal.pid, "SIGTERM");
+    await portal.exited;
+    expect(hexRuns()).toBe(false);
+    expect(Date.now() - stopped).toBeLessThan(2_500);
+  } finally {
+    try { process.kill(-portal.pid, "SIGKILL"); } catch {}
+  }
+}, 30_000);

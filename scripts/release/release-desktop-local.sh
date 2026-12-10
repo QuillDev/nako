@@ -331,28 +331,7 @@ for p in m["packages"]:
   if [ -n "$RUNE_WEB_ASSETS" ]; then
     cp "$RUNE_WEB_ASSETS"/Inter-Regular.ttf "$RUNE_WEB_ASSETS"/Inter-Medium.ttf "$RUNE_WEB_ASSETS"/Inter-SemiBold.ttf "$WEB_STAGE/"
   fi
-  cat > "$WEB_STAGE/index.html" <<'HTML'
-<!doctype html>
-<html lang="en">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
-<meta name="color-scheme" content="light dark">
-<title>Nako</title>
-<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none;touch-action:none}#status{font:16px system-ui;padding:24px}</style>
-<div id="status">Loading…</div>
-<script type="module" src="./boot.js"></script>
-</html>
-HTML
-  cat > "$WEB_STAGE/boot.js" <<'JS'
-import init from './app.js';
-try {
-    await init();
-    document.querySelector('#status').remove();
-} catch (error) {
-    document.querySelector('#status').textContent = String(error);
-    console.error(error);
-}
-JS
+  cp "$REPO_DIR"/portal/desktop/web/* "$WEB_STAGE/"
   (cd "$WEB_STAGE" && zip -r -q "$WEB_ZIP" .)
   log "Packaged $WEB_ZIP ($(stat -c %s "$WEB_ZIP") bytes)"
 

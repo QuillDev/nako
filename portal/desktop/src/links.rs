@@ -203,6 +203,37 @@ pub fn session_id_of(raw: &str) -> Option<&str> {
     is_valid_id(id).then_some(id)
 }
 
+/// The portal address (`#/c/<id>`, `#/settings/<page>`, `#/docs`, `#/new`) for a route.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn route_hash(route: &crate::state::ActiveRoute) -> String {
+    use crate::state::ActiveRoute;
+    match route {
+        ActiveRoute::NewChat => "#/new".to_owned(),
+        ActiveRoute::Chat(id) => format!("{CHAT_HREF}{id}"),
+        ActiveRoute::Settings(page) => format!("#/settings/{}", settings_slug(*page)),
+        ActiveRoute::Docs => "#/docs".to_owned(),
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn settings_slug(page: SettingsPage) -> &'static str {
+    match page {
+        SettingsPage::General => "general",
+        SettingsPage::Notifications => "notifications",
+        SettingsPage::Account => "account",
+        SettingsPage::Models => "models",
+        SettingsPage::Errors => "errors",
+        SettingsPage::Performance => "performance",
+        SettingsPage::Usage => "usage",
+        SettingsPage::Logs => "logs",
+        SettingsPage::Providers => "providers",
+        SettingsPage::Secrets => "secrets",
+        SettingsPage::Mcp => "mcp",
+        SettingsPage::Desktops => "desktops",
+        SettingsPage::Environments => "environments",
+    }
+}
+
 fn settings_page_from_slug(slug: &str) -> Option<SettingsPage> {
     match slug {
         "" | "general" => Some(SettingsPage::General),

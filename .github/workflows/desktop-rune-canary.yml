@@ -247,27 +247,7 @@ jobs:
           if [ -n "$rune_web_assets" ]; then
             cp "$rune_web_assets"/Inter-Regular.ttf "$rune_web_assets"/Inter-Medium.ttf "$rune_web_assets"/Inter-SemiBold.ttf "$stage/"
           fi
-          cat > "$stage/index.html" <<'HTML'
-          <!doctype html>
-          <html lang="en">
-          <meta charset="utf-8">
-          <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
-          <meta name="color-scheme" content="light dark">
-          <title>Nako</title>
-          <style>html,body{margin:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none;touch-action:none}#status{font:16px system-ui;padding:24px}</style>
-          <div id="status">Loading…</div>
-          <script type="module">
-          import init from './app.js';
-          try {
-              await init();
-              document.querySelector('#status').remove();
-          } catch (error) {
-              document.querySelector('#status').textContent = String(error);
-              console.error(error);
-          }
-          </script>
-          </html>
-          HTML
+          cp web/* "$stage/"
           (cd "$stage" && zip -r -q "../dist/nako-desktop-rune-${{ needs.prepare.outputs.version }}-web.zip" .)
       - uses: actions/upload-artifact@v4
         with:

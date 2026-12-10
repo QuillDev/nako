@@ -386,6 +386,10 @@ pub struct AppState {
     pub auth_error: Option<String>,
     /// Web: the sign-in address the page opened with (first-passkey setup or desktop approval).
     pub auth_link: Option<crate::links::AuthLink>,
+    /// Web: the chat, settings page or docs the page address named at start, opened once signed in.
+    pub start_link: Option<String>,
+    /// Web: set while opening what the address already names, so it isn't rewritten.
+    opening_address: bool,
     pub banner_error: Option<String>,
 
     // Sidebar state
@@ -497,9 +501,11 @@ impl AppState {
         let antigravity_image = image_cache.svg(Arc::<[u8]>::from(ANTIGRAVITY_SVG), 48.0, 2.0);
 
         #[cfg(target_arch = "wasm32")]
-        let auth_link = crate::links::parse_auth_hash(&crate::web_auth::page_hash());
+        let page_hash = crate::web_auth::page_hash();
         #[cfg(not(target_arch = "wasm32"))]
-        let auth_link = None;
+        let page_hash = String::new();
+        let auth_link = crate::links::parse_auth_hash(&page_hash);
+        let start_link = (auth_link.is_none() && page_hash.starts_with("#/")).then_some(page_hash);
         let mut auth_error = None;
         if auth_link == Some(crate::links::AuthLink::SignInFailed) {
             auth_error = Some("That sign-in didn't go through. Try again.".to_owned());
@@ -534,6 +540,8 @@ impl AppState {
             signing_in: false,
             auth_error,
             auth_link,
+            start_link,
+            opening_address: false,
             banner_error: None,
             sessions: Vec::new(),
             snoozed_sessions: Vec::new(),
@@ -664,6 +672,15 @@ impl AppState {
         }
     }
 
+    /// Web: keeps the address bar on the open chat, settings page or docs, so links, reloads and
+    /// the back button land where you were.
+    fn show_route_in_address(&self) {
+        #[cfg(target_arch = "wasm32")]
+        if !self.demo_mode && !self.opening_address && self.screen == Screen::Main {
+            crate::web_auth::show_page_hash(&crate::links::route_hash(&self.route));
+        }
+    }
+
     pub fn send_cmd(&self, cmd: BackendCmd) {
         if let Some(ref b) = self.backend {
             b.send(cmd);
@@ -685,6 +702,7 @@ impl AppState {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn set_notifications(&mut self, enabled: bool) {
         self.config.notifications = enabled;
         if !self.demo_mode {
@@ -1048,6 +1066,7 @@ impl AppState {
         tx.settle();
         tx.set_title("Nako");
         tx.focus_when_shown("composer-input", false);
+        self.show_route_in_address();
     }
 
     pub fn open_session(&mut self, id: String, tx: &mut Tx) {
@@ -1064,6 +1083,7 @@ impl AppState {
             self.cache_session(prev);
         }
         self.route = ActiveRoute::Chat(id.clone());
+        self.show_route_in_address();
         self.last_chat_route = Some(id.clone());
         if !self.demo_mode {
             self.config.last_session = Some(id.clone());
@@ -1201,6 +1221,7 @@ impl AppState {
         self.close_popovers();
         tx.settle();
         tx.set_title(format!("Settings · {} - Nako", page.label()));
+        self.show_route_in_address();
         if !self.demo_mode {
             self.load_settings_page(page);
         }
@@ -1219,6 +1240,7 @@ impl AppState {
         self.close_popovers();
         tx.settle();
         tx.set_title("Docs - Nako");
+        self.show_route_in_address();
         if !self.demo_mode && self.docs.list.is_none() && !self.docs.loading_list {
             self.docs.loading_list = true;
             self.send_cmd(BackendCmd::LoadDocsList);
@@ -1248,6 +1270,15 @@ impl AppState {
 
         if let Some(session_id) = lead {
             self.open_session(session_id, tx);
+        }
+    }
+
+    /// Opens the chat or page the address bar names, leaving the address as it is.
+    pub fn open_address(&mut self, hash: &str, tx: &mut Tx) {
+        if crate::links::parse_portal_target(hash, &self.origin_str()).is_some() {
+            self.opening_address = true;
+            self.open_link(hash, tx);
+            self.opening_address = false;
         }
     }
 
@@ -2342,6 +2373,7 @@ impl AppState {
         if matches!(&self.route, ActiveRoute::Chat(id) if id == &session_id) {
             self.route = ActiveRoute::NewChat;
             self.current = None;
+            self.show_route_in_address();
         }
         self.close_modal();
         self.close_popovers();
@@ -2567,6 +2599,9 @@ impl AppState {
                     self.screen = Screen::Main;
                     self.signing_in = false;
                     self.auth_error = None;
+                    if let Some(link) = self.start_link.take() {
+                        self.open_address(&link, tx);
+                    }
                 } else {
                     self.screen = Screen::SignIn;
                 }

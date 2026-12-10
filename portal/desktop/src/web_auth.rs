@@ -16,6 +16,33 @@ pub fn page_hash() -> String {
         .unwrap_or_default()
 }
 
+/// Shows `hash` in the address bar, as a new history entry unless the page had no address yet.
+pub fn show_page_hash(hash: &str) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let shown = window.location().hash().unwrap_or_default();
+    let Ok(history) = window.history() else {
+        return;
+    };
+    if shown.is_empty() {
+        let _ = history.replace_state_with_url(&JsValue::NULL, "", Some(hash));
+    } else if shown != hash {
+        let _ = history.push_state_with_url(&JsValue::NULL, "", Some(hash));
+    }
+}
+
+/// Runs `f` with the new `#...` part whenever the address changes outside the app
+/// (back and forward, a typed or clicked link).
+pub fn on_page_hash_change(f: impl Fn(String) + 'static) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let cb = wasm_bindgen::closure::Closure::<dyn Fn()>::new(move || f(page_hash()));
+    window.set_onhashchange(Some(cb.as_ref().unchecked_ref()));
+    cb.forget();
+}
+
 /// Drops the `#...` part without a reload or a history entry.
 pub fn clear_page_hash() {
     let Some(window) = web_sys::window() else {
@@ -125,10 +152,10 @@ fn set(target: &JsValue, key: &str, value: &JsValue) -> Result<(), String> {
         .map_err(js_error)
 }
 
-fn bytes(value: &Value) -> Result<JsValue, String> {
+pub fn bytes(value: &Value) -> Result<JsValue, String> {
     let raw = URL_SAFE_NO_PAD
         .decode(value.as_str().unwrap_or_default().trim_end_matches('='))
-        .map_err(|_| "The server sent a malformed passkey request.".to_owned())?;
+        .map_err(|_| "The server sent a malformed key.".to_owned())?;
     Ok(Uint8Array::from(raw.as_slice()).buffer().into())
 }
 
@@ -136,7 +163,7 @@ fn b64(buffer: &ArrayBuffer) -> String {
     URL_SAFE_NO_PAD.encode(Uint8Array::new(buffer).to_vec())
 }
 
-fn js_error(err: JsValue) -> String {
+pub fn js_error(err: JsValue) -> String {
     if let Some(dom) = err.dyn_ref::<web_sys::DomException>() {
         return if dom.name() == "NotAllowedError" {
             "Cancelled.".to_owned()
@@ -148,5 +175,5 @@ fn js_error(err: JsValue) -> String {
         return e.message().into();
     }
     err.as_string()
-        .unwrap_or_else(|| "Passkey sign-in failed.".to_owned())
+        .unwrap_or_else(|| "The browser refused.".to_owned())
 }

@@ -123,6 +123,7 @@ fn interactive_navigation_sidebar_docs_and_all_settings_pages() {
         SettingsPage::Providers,
         SettingsPage::Secrets,
         SettingsPage::Mcp,
+        SettingsPage::Modules,
         SettingsPage::Errors,
         SettingsPage::Performance,
         SettingsPage::Usage,

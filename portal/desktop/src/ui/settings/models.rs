@@ -367,7 +367,7 @@ fn replies_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 /// A rounded field trigger with a chevron, shared by every picker on this page.
-fn pill_trigger(key: &str, a11y: &str, label: String, leading: Option<El>, k: &Kit) -> El {
+pub(super) fn pill_trigger(key: &str, a11y: &str, label: String, leading: Option<El>, k: &Kit) -> El {
     let mut t = row()
         .key(key)
         .role("button")

@@ -245,6 +245,12 @@ pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             s.cancel_dictation();
             return true;
         }
+        if matches!(s.modal, ActiveModal::ModuleSettings { .. })
+            && let Some(open) = s.settings.module_form.pickers.values_mut().find(|p| p.is_open())
+        {
+            open.close();
+            return true;
+        }
         if !matches!(s.modal, ActiveModal::None) {
             s.close_modal();
             return true;

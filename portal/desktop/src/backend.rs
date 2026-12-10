@@ -6,7 +6,7 @@ use crate::model::{
     DesktopInfo, DictationState, DictationUpdate, DocContentResponse, DocsListResponse,
     DocsSearchResponse, EnvironmentsData, ErrorPage, GatewayLogPage, GroupArchiveIdleResult,
     GroupOverviewData, Live, LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me,
-    ModelChoice, ModelPicks, ModelPreset, ModelSelection, OpenSession, Passkey,
+    ModelChoice, ModelPicks, ModelPreset, ModelSelection, ModuleInfo, OpenSession, Passkey,
     PortalRequest, ProfilesState, ProviderInfo, QueuedMessage, ReleaseCheckStatus, SearchHit,
     SecretInfo, ServerReleaseState, SessionRow, SnoozedSession, TimingsPage, TranscribeResponse,
     TurnTimeline, UsageData, VoiceSettings,
@@ -17,7 +17,7 @@ use crate::updater;
 use futures_util::{SinkExt, StreamExt};
 #[cfg(not(target_arch = "wasm32"))]
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue, ORIGIN, USER_AGENT};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
@@ -291,6 +291,13 @@ pub enum BackendCmd {
     },
     RemoveSecret {
         name: String,
+    },
+    LoadModules,
+    /// Turns a module on or off, saves its settings (all of them), or both.
+    SetModule {
+        name: String,
+        enabled: Option<bool>,
+        settings: Option<Map<String, Value>>,
     },
     LoadMcp,
     LoadMcpCatalog,
@@ -576,6 +583,16 @@ pub enum BackendEvent {
         name: String,
         value: String,
         copy: bool,
+    },
+    ModulesLoaded(Option<Vec<ModuleInfo>>),
+    ModuleSaved {
+        name: String,
+        list: Vec<ModuleInfo>,
+    },
+    ModuleSaveFailed {
+        name: String,
+        turning_on: bool,
+        error: String,
     },
     McpLoaded(Option<McpList>),
     McpCatalogLoaded(Vec<McpCatalogEntry>),
@@ -2689,6 +2706,49 @@ async fn run_worker(
                                 }
                             }
                             Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadModules => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        match c.get_json_status::<Vec<ModuleInfo>>("/api/modules").await {
+                            Ok(list) => emit(BackendEvent::ModulesLoaded(Some(list))),
+                            Err((404, _)) => emit(BackendEvent::ModulesLoaded(None)),
+                            Err((_, e)) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::SetModule {
+                name,
+                enabled,
+                settings,
+            } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        let path = format!("/api/modules/{}", encode_seg(&name));
+                        let mut body = Map::new();
+                        if let Some(enabled) = enabled {
+                            body.insert("enabled".into(), json!(enabled));
+                        }
+                        let from_form = settings.is_some();
+                        if let Some(settings) = settings {
+                            body.insert("settings".into(), Value::Object(settings));
+                        }
+                        match c.post_json::<Vec<ModuleInfo>>(&path, Value::Object(body)).await {
+                            Ok(list) if from_form => emit(BackendEvent::ModuleSaved { name, list }),
+                            Ok(list) => emit(BackendEvent::ModulesLoaded(Some(list))),
+                            Err(error) => emit(BackendEvent::ModuleSaveFailed {
+                                name,
+                                turning_on: enabled == Some(true),
+                                error,
+                            }),
                         }
                     });
                 }

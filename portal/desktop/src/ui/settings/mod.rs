@@ -1,6 +1,8 @@
 mod integrations;
 mod models;
 pub use models::presets_list;
+mod modules;
+pub use modules::module_dialog;
 mod observability;
 
 use crate::backend::BackendCmd;
@@ -37,6 +39,7 @@ const NAV_GROUPS: &[(&str, &[(SettingsPage, &Icon)])] = &[
             (SettingsPage::Providers, &icons::PLUG),
             (SettingsPage::Secrets, &icons::KEY_ROUND),
             (SettingsPage::Mcp, &icons::BLOCKS),
+            (SettingsPage::Modules, &icons::PUZZLE),
         ],
     ),
     (
@@ -222,6 +225,7 @@ pub fn view(
         SettingsPage::Providers => integrations::providers_page(s, k),
         SettingsPage::Secrets => integrations::secrets_page(s, k),
         SettingsPage::Mcp => integrations::mcp_page(s, k),
+        SettingsPage::Modules => modules::modules_page(s, k),
         SettingsPage::Desktops => integrations::desktops_page(s, k),
         SettingsPage::Environments => integrations::environments_page(s, k),
     };

@@ -1,6 +1,6 @@
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const GROUP_COLORS: &[&str] = &[
@@ -1124,6 +1124,26 @@ pub struct ProviderInfo {
     pub signup_url: String,
     pub accounts: Option<Vec<ProviderAccount>>,
     pub login: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ModuleField {
+    pub key: String,
+    pub label: String,
+    /// text, longtext, number, switch, list, secret or preset.
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ModuleInfo {
+    pub name: String,
+    pub title: String,
+    pub enabled: bool,
+    pub error: Option<String>,
+    pub fields: Vec<ModuleField>,
+    pub settings: Map<String, Value>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

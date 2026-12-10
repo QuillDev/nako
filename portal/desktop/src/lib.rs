@@ -69,6 +69,11 @@ pub fn start() {
             ("settings-usage", |s| s.load_demo_settings(SettingsPage::Usage)),
             ("settings-logs", |s| s.load_demo_settings(SettingsPage::Logs)),
             ("settings-mcp", |s| s.load_demo_settings(SettingsPage::Mcp)),
+            ("settings-modules", |s| s.load_demo_settings(SettingsPage::Modules)),
+            ("module-settings", |s| {
+                s.load_demo_settings(SettingsPage::Modules);
+                s.open_module_settings("review".into(), false);
+            }),
             ("settings-desktops", |s| s.load_demo_settings(SettingsPage::Desktops)),
             ("docs", |s| s.load_demo_docs()),
             ("lightbox", |s| s.load_demo_lightbox(false)),

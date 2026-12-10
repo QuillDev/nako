@@ -754,6 +754,13 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .build(k, cx, layer);
         }
 
+        ActiveModal::ModuleSettings { name } => {
+            let modules = s.settings.modules.as_deref().unwrap_or_default();
+            if let Some(module) = modules.iter().find(|m| m.name == *name) {
+                crate::ui::settings::module_dialog(s, module, k, cx, layer);
+            }
+        }
+
         // 11. Background process log viewer dialog
         ActiveModal::ProcessLog { pid, output } => {
             let body = col()

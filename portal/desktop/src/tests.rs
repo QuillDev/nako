@@ -2909,3 +2909,75 @@ fn window_placement_last_session_and_update_errors_persist_and_restore() {
     });
     assert_eq!(rt.state.banner_error.as_deref(), Some("disk locked"));
 }
+
+/// Plays one finger across a phone-width window: `points` are `(x, seconds since the previous
+/// point)`, lifted 8 ms after the last one. Returns whether the chat drawer ends up open.
+fn drawer_after_swipe(start_open: bool, points: &[(f32, f64)]) -> bool {
+    let mut state = test_state();
+    state.screen = crate::state::Screen::Main;
+    state.connected = true;
+    state.mobile_drawer_open = start_open;
+    let mut rt = Runtime::new(state, ui::view, (390.0, 800.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(true);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    let y = 300.0;
+    let mut at = 0.0;
+    rt.touch(1, rune::TouchPhase::Started, points[0].0, y, at);
+    for &(x, dt) in &points[1..] {
+        rt.frame(dt);
+        at += dt;
+        rt.touch(1, rune::TouchPhase::Moved, x, y, at);
+    }
+    rt.frame(0.008);
+    rt.touch(
+        1,
+        rune::TouchPhase::Ended,
+        points[points.len() - 1].0,
+        y,
+        at + 0.008,
+    );
+    rt.frame(1.0 / 60.0);
+    rt.state.mobile_drawer_open
+}
+
+#[test]
+fn mobile_drawer_follows_short_flicks_and_ignores_nudges() {
+    // A quick 61 pt flick that slows before the finger lifts, as a thumb does.
+    let flick_right = [
+        (100.0, 0.0),
+        (120.0, 0.016),
+        (140.0, 0.016),
+        (152.0, 0.016),
+        (158.0, 0.016),
+        (160.0, 0.016),
+        (161.0, 0.016),
+    ];
+    assert!(drawer_after_swipe(false, &flick_right));
+    let flick_left = [
+        (300.0, 0.0),
+        (280.0, 0.016),
+        (260.0, 0.016),
+        (248.0, 0.016),
+        (242.0, 0.016),
+        (240.0, 0.016),
+        (239.0, 0.016),
+    ];
+    assert!(!drawer_after_swipe(true, &flick_left));
+
+    // A fast 14 pt nudge is too short to count as a flick.
+    let nudge = [(100.0, 0.0), (112.0, 0.016), (114.0, 0.016)];
+    assert!(!drawer_after_swipe(false, &nudge));
+
+    // Pulling the drawer most of the way out and flicking it back closes it.
+    let pull_then_flick_back = [
+        (50.0, 0.0),
+        (150.0, 0.05),
+        (250.0, 0.05),
+        (230.0, 0.016),
+        (200.0, 0.016),
+        (170.0, 0.016),
+    ];
+    assert!(!drawer_after_swipe(false, &pull_then_flick_back));
+}

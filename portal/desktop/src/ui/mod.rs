@@ -23,21 +23,19 @@ use std::rc::Rc;
 /// Viewport width breakpoint matching `portal/web`'s `(max-width: 767.98px)` mobile drawer layout.
 pub const PHONE_BREAKPOINT: f32 = 768.0;
 
-/// Flick speed in logical pt/s (matching `0.3 px/ms` in `portal/web/src/components/portal/drawer.tsx`).
-const DRAWER_FLICK_SPEED: f32 = 300.0;
-const DRAWER_MIN_VELOCITY_DT: f64 = 0.004;
+/// Flick tuning matching `FLICK`, `FLICK_WINDOW`, `FLICK_DISTANCE` and `COMMIT` in
+/// `portal/web/src/components/portal/drawer.tsx`, in logical pt and seconds.
+const DRAWER_FLICK_SPEED: f32 = 150.0;
+const DRAWER_FLICK_WINDOW_SECS: f64 = 0.15;
+const DRAWER_FLICK_DISTANCE: f32 = 24.0;
 const DRAWER_STALE_FLICK_SECS: f64 = 0.1;
-const DRAWER_VELOCITY_EMA: f32 = 0.65;
+const DRAWER_COMMIT: f32 = 1.0 / 3.0;
 
 #[derive(Clone, Copy, Default)]
 struct DrawerDragState {
     start_open: bool,
     start_offset: f32,
     last_offset: f32,
-    last_at: f64,
-    last_move_at: f64,
-    velocity: f32,
-    has_velocity: bool,
     engaged: bool,
     ignored: bool,
 }
@@ -50,6 +48,7 @@ struct LiveDrawer {
     initialized: Cell<bool>,
     last_width: Cell<f32>,
     drag: Cell<DrawerDragState>,
+    samples: RefCell<Vec<(f32, f64)>>,
 }
 
 impl LiveDrawer {
@@ -62,6 +61,7 @@ impl LiveDrawer {
             initialized: Cell::new(false),
             last_width: Cell::new(0.0),
             drag: Cell::new(DrawerDragState::default()),
+            samples: RefCell::new(Vec::new()),
         }
     }
 
@@ -108,6 +108,38 @@ pub fn is_phone(cx: &Cx<AppState>) -> bool {
 
 pub fn mobile_drawer_width(viewport_w: f32) -> f32 {
     (viewport_w * 0.85).clamp(240.0, 384.0).min(viewport_w.max(1.0))
+}
+
+/// Velocity in pt/s over the last `DRAWER_FLICK_WINDOW_SECS` of `(offset, at)` samples, stopping
+/// at any reversal over 2 pt so a change of direction reflects the final flick.
+fn drawer_flick_speed(samples: &[(f32, f64)], end_at: f64) -> f32 {
+    let Some(&(last_offset, last_at)) = samples.last() else {
+        return 0.0;
+    };
+    if samples.len() < 2 || end_at - last_at > DRAWER_STALE_FLICK_SECS {
+        return 0.0;
+    }
+    let mut first = samples.len() - 1;
+    let mut dir = 0.0;
+    for i in (0..samples.len() - 1).rev() {
+        if last_at - samples[i].1 > DRAWER_FLICK_WINDOW_SECS {
+            break;
+        }
+        let step = samples[i + 1].0 - samples[i].0;
+        if step.abs() > 2.0 {
+            if dir != 0.0 && step.signum() != dir {
+                break;
+            }
+            dir = step.signum();
+        }
+        first = i;
+    }
+    let dt = (last_at - samples[first].1) as f32;
+    if dt > 0.0 {
+        (last_offset - samples[first].0) / dt
+    } else {
+        0.0
+    }
 }
 
 fn rect_contains(r: [f32; 4], x: f32, y: f32) -> bool {
@@ -424,13 +456,12 @@ fn main_shell(
                             start_open,
                             start_offset,
                             last_offset: start_offset,
-                            last_at: now,
-                            last_move_at: now,
-                            velocity: 0.0,
-                            has_velocity: false,
                             engaged: false,
                             ignored,
                         });
+                        let mut samples = drag_slot.samples.borrow_mut();
+                        samples.clear();
+                        samples.push((start_offset, now));
                         tx.live_only();
                     }
                     Phase::Move => {
@@ -452,25 +483,19 @@ fn main_shell(
                             st.engaged = true;
                         }
                         let offset = (st.start_offset + d.dx).clamp(0.0, drawer_w);
-                        let dt = now - st.last_at;
-                        let delta = offset - st.last_offset;
-                        if dt >= DRAWER_MIN_VELOCITY_DT && delta.abs() > f32::EPSILON {
-                            let inst = delta / dt as f32;
-                            st.velocity = if st.has_velocity {
-                                DRAWER_VELOCITY_EMA * inst + (1.0 - DRAWER_VELOCITY_EMA) * st.velocity
-                            } else {
-                                inst
-                            };
-                            st.has_velocity = true;
-                            st.last_move_at = now;
-                        } else if dt >= DRAWER_STALE_FLICK_SECS {
-                            st.has_velocity = false;
-                            st.velocity = 0.0;
+                        st.last_offset = offset;
+                        let mut samples = drag_slot.samples.borrow_mut();
+                        match samples.last_mut() {
+                            Some(last) if last.1 >= now => last.0 = offset,
+                            _ => samples.push((offset, now)),
                         }
-                        if delta.abs() > f32::EPSILON || dt >= DRAWER_MIN_VELOCITY_DT {
-                            st.last_offset = offset;
-                            st.last_at = now;
-                        }
+                        let stale = samples
+                            .iter()
+                            .take_while(|sample| sample.1 < now - DRAWER_FLICK_WINDOW_SECS)
+                            .count()
+                            .min(samples.len().saturating_sub(2));
+                        samples.drain(..stale);
+                        drop(samples);
                         drag_slot.drag.set(st);
                         drag_slot.panel_offset.snap([offset - drawer_w, 0.0]);
                         drag_slot
@@ -490,17 +515,16 @@ fn main_shell(
                             tx.live_only();
                             return;
                         }
-                        let speed = if st.has_velocity && (now - st.last_move_at) <= DRAWER_STALE_FLICK_SECS {
-                            st.velocity
+                        let speed = drawer_flick_speed(&drag_slot.samples.borrow(), now);
+                        let moved = (st.last_offset - st.start_offset).abs();
+                        let next_open = if moved >= DRAWER_FLICK_DISTANCE
+                            && speed.abs() > DRAWER_FLICK_SPEED
+                        {
+                            speed > 0.0
+                        } else if st.start_open {
+                            st.last_offset > drawer_w * (1.0 - DRAWER_COMMIT)
                         } else {
-                            0.0
-                        };
-                        let next_open = if speed > DRAWER_FLICK_SPEED {
-                            true
-                        } else if speed < -DRAWER_FLICK_SPEED {
-                            false
-                        } else {
-                            st.last_offset > drawer_w * 0.5
+                            st.last_offset > drawer_w * DRAWER_COMMIT
                         };
                         drag_slot.set_rest(next_open, drawer_w, reduced);
                         if next_open != s.mobile_drawer_open {

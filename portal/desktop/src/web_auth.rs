@@ -32,6 +32,13 @@ pub fn show_page_hash(hash: &str) {
     }
 }
 
+/// Shows `hash` in the address bar in place of the current history entry.
+pub fn replace_page_hash(hash: &str) {
+    if let Some(history) = web_sys::window().and_then(|w| w.history().ok()) {
+        let _ = history.replace_state_with_url(&JsValue::NULL, "", Some(hash));
+    }
+}
+
 /// Runs `f` with the new `#...` part whenever the address changes outside the app
 /// (back and forward, a typed or clicked link).
 pub fn on_page_hash_change(f: impl Fn(String) + 'static) {

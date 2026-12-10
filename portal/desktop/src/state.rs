@@ -2940,6 +2940,8 @@ impl AppState {
                 }
                 self.invalidate_cached_session(&from);
                 if matches!(&self.route, ActiveRoute::Chat(id) if id == &from) {
+                    #[cfg(target_arch = "wasm32")]
+                    crate::web_auth::replace_page_hash(&format!("{}{to}", crate::links::CHAT_HREF));
                     self.open_session(to, tx);
                 }
                 self.send_cmd(BackendCmd::RefreshSessions);

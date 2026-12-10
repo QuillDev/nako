@@ -2911,8 +2911,10 @@ fn window_placement_last_session_and_update_errors_persist_and_restore() {
 }
 
 /// Plays one finger across a phone-width window: `points` are `(x, seconds since the previous
-/// point)`, lifted 8 ms after the last one. Returns whether the chat drawer ends up open.
-fn drawer_after_swipe(start_open: bool, points: &[(f32, f64)]) -> bool {
+/// point)`, lifted 8 ms after the last one. With `frame_per_touch` off, no frame runs until the
+/// finger lifts, as when a quick swipe is over before the app draws again. Returns whether the
+/// chat drawer ends up open.
+fn drawer_after_swipe(start_open: bool, frame_per_touch: bool, points: &[(f32, f64)]) -> bool {
     let mut state = test_state();
     state.screen = crate::state::Screen::Main;
     state.connected = true;
@@ -2926,11 +2928,15 @@ fn drawer_after_swipe(start_open: bool, points: &[(f32, f64)]) -> bool {
     let mut at = 0.0;
     rt.touch(1, rune::TouchPhase::Started, points[0].0, y, at);
     for &(x, dt) in &points[1..] {
-        rt.frame(dt);
+        if frame_per_touch {
+            rt.frame(dt);
+        }
         at += dt;
         rt.touch(1, rune::TouchPhase::Moved, x, y, at);
     }
-    rt.frame(0.008);
+    if frame_per_touch {
+        rt.frame(0.008);
+    }
     rt.touch(
         1,
         rune::TouchPhase::Ended,
@@ -2954,7 +2960,7 @@ fn mobile_drawer_follows_short_flicks_and_ignores_nudges() {
         (160.0, 0.016),
         (161.0, 0.016),
     ];
-    assert!(drawer_after_swipe(false, &flick_right));
+    assert!(drawer_after_swipe(false, true, &flick_right));
     let flick_left = [
         (300.0, 0.0),
         (280.0, 0.016),
@@ -2964,11 +2970,31 @@ fn mobile_drawer_follows_short_flicks_and_ignores_nudges() {
         (240.0, 0.016),
         (239.0, 0.016),
     ];
-    assert!(!drawer_after_swipe(true, &flick_left));
+    assert!(!drawer_after_swipe(true, true, &flick_left));
 
     // A fast 14 pt nudge is too short to count as a flick.
     let nudge = [(100.0, 0.0), (112.0, 0.016), (114.0, 0.016)];
-    assert!(!drawer_after_swipe(false, &nudge));
+    assert!(!drawer_after_swipe(false, true, &nudge));
+
+    // A hard 100 pt swipe that is over within a single frame.
+    let hard_swipe = [(150.0, 0.0), (210.0, 0.008), (250.0, 0.008)];
+    assert!(drawer_after_swipe(false, false, &hard_swipe));
+    let hard_swipe_back = [(250.0, 0.0), (190.0, 0.008), (150.0, 0.008)];
+    assert!(!drawer_after_swipe(true, false, &hard_swipe_back));
+
+    // A fast swipe whose finger recoils a few points as it lifts still opens.
+    let swipe_with_recoil = [(150.0, 0.0), (200.0, 0.016), (250.0, 0.016), (246.0, 0.016)];
+    assert!(drawer_after_swipe(false, true, &swipe_with_recoil));
+
+    // A slow 60 pt drag that stops before lifting is neither a flick nor far enough to commit.
+    let slow_drag = [
+        (100.0, 0.0),
+        (120.0, 0.15),
+        (140.0, 0.15),
+        (160.0, 0.15),
+        (160.0, 0.15),
+    ];
+    assert!(!drawer_after_swipe(false, true, &slow_drag));
 
     // Pulling the drawer most of the way out and flicking it back closes it.
     let pull_then_flick_back = [
@@ -2979,5 +3005,5 @@ fn mobile_drawer_follows_short_flicks_and_ignores_nudges() {
         (200.0, 0.016),
         (170.0, 0.016),
     ];
-    assert!(!drawer_after_swipe(false, &pull_then_flick_back));
+    assert!(!drawer_after_swipe(false, true, &pull_then_flick_back));
 }

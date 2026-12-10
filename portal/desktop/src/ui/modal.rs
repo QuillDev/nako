@@ -13,7 +13,7 @@ use crate::state::AppState;
 use crate::ui::is_phone;
 
 const DEFAULT_WIDTH: f32 = 420.0;
-const MODAL_PADDING: f32 = 20.0;
+pub const MODAL_PADDING: f32 = 20.0;
 const DESKTOP_RADIUS: f32 = 20.0;
 const DESKTOP_MARGIN: f32 = 16.0;
 const SHEET_TOP_GAP: f32 = 24.0;
@@ -413,7 +413,7 @@ impl Modal {
             },
         );
 
-        let pad = 20.0;
+        let pad = MODAL_PADDING;
         let radius = k.radius.xl.max(SHEET_MIN_RADIUS);
         let has_body = !self.body.is_empty();
         let has_footer = self.footer.is_some();

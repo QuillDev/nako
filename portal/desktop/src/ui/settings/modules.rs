@@ -4,7 +4,8 @@ use crate::backend::BackendCmd;
 use crate::icons;
 use crate::model::{ModuleField, ModuleInfo};
 use crate::state::AppState;
-use crate::ui::modal::Modal;
+use crate::ui::modal::{MODAL_PADDING, Modal};
+use crate::ui::slide_confirm::slide_to_confirm;
 use crate::ui::{is_phone, skeleton};
 use rune::{Cx, El, InputMode, Key, TextEdit, col, el, icon, row, text};
 use rune_kit::headless::TextField;
@@ -89,13 +90,7 @@ pub fn module_dialog(
     }
 
     let name = module.name.clone();
-    let save = Button::new(if form.turn_on { "Turn on" } else { "Save" })
-        .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Large)
-        .disabled(form.saving)
-        .on_press(move |s: &mut AppState| s.save_module_settings(name.clone()))
-        .build(k)
-        .key("module-save-btn");
+    let save = move |s: &mut AppState| s.save_module_settings(name.clone());
     let error = form.error.as_ref().map(|error| {
         TextField::error_live_region(text(error))
             .font(k.ty.text_small)
@@ -103,8 +98,18 @@ pub fn module_dialog(
             .wrap()
     });
     let footer = if is_phone(cx) {
-        col().w_full().gap(10.0).children(error).child(row().w_full().justify_end().child(save))
+        let label = if form.turn_on { "Slide to turn on" } else { "Slide to save" };
+        let width = cx.window_size().0 - MODAL_PADDING * 2.0;
+        let slide = slide_to_confirm("module-save-slide", label, form.saving, width, k, cx, save);
+        col().w_full().gap(10.0).children(error).child(slide)
     } else {
+        let save = Button::new(if form.turn_on { "Turn on" } else { "Save" })
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Large)
+            .disabled(form.saving)
+            .on_press(save)
+            .build(k)
+            .key("module-save-btn");
         row()
             .w_full()
             .center_y()

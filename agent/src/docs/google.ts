@@ -78,7 +78,7 @@ export type DriveComment = DriveCommentReply & {
   replies?: DriveCommentReply[];
 };
 
-const COMMENT_FIELDS = "id,author(displayName,me),content,action,createdTime,modifiedTime,deleted";
+const COMMENT_FIELDS = "id,author(displayName,me),content,createdTime,modifiedTime,deleted";
 
 export interface GoogleBackend {
   apiCalls: number;
@@ -505,7 +505,7 @@ export class RealGoogleBackend implements GoogleBackend {
     while (true) {
       const params = new URLSearchParams({
         pageSize: "100",
-        fields: `nextPageToken,comments(${COMMENT_FIELDS},resolved,replies(${COMMENT_FIELDS}))`,
+        fields: `nextPageToken,comments(${COMMENT_FIELDS},resolved,replies(${COMMENT_FIELDS},action))`,
       });
       if (pageToken) params.set("pageToken", pageToken);
       const res = await this.#getJson<{ comments?: DriveComment[]; nextPageToken?: string }>(

@@ -340,7 +340,10 @@ for p in m["packages"]:
 <title>Nako</title>
 <style>html,body{margin:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none;touch-action:none}#status{font:16px system-ui;padding:24px}</style>
 <div id="status">Loading…</div>
-<script type="module">
+<script type="module" src="./boot.js"></script>
+</html>
+HTML
+  cat > "$WEB_STAGE/boot.js" <<'JS'
 import init from './app.js';
 try {
     await init();
@@ -349,9 +352,7 @@ try {
     document.querySelector('#status').textContent = String(error);
     console.error(error);
 }
-</script>
-</html>
-HTML
+JS
   (cd "$WEB_STAGE" && zip -r -q "$WEB_ZIP" .)
   log "Packaged $WEB_ZIP ($(stat -c %s "$WEB_ZIP") bytes)"
 

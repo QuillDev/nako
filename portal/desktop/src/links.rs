@@ -21,6 +21,65 @@ pub enum PortalTarget {
     Settings(SettingsPage),
 }
 
+/// What a sign-in address asks for: `#setup=<token>` (make the first passkey), `#signin=failed`,
+/// or `#/desktop?port&state&challenge` (approve the desktop app; `None` when the link is broken).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthLink {
+    Setup(String),
+    SignInFailed,
+    Desktop(Option<DesktopLink>),
+}
+
+/// The desktop app's loopback sign-in request, checked the same way the server checks it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopLink {
+    pub port: u16,
+    pub state: String,
+    pub challenge: String,
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn parse_auth_hash(hash: &str) -> Option<AuthLink> {
+    let hash = hash.strip_prefix('#').unwrap_or(hash);
+    if let Some(query) = hash.strip_prefix("/desktop?") {
+        return Some(AuthLink::Desktop(parse_desktop_link(query)));
+    }
+    let mut setup = None;
+    let mut failed = false;
+    for (k, v) in url::form_urlencoded::parse(hash.as_bytes()) {
+        match &*k {
+            "setup" if !v.is_empty() => setup = Some(v.into_owned()),
+            "signin" if v == "failed" => failed = true,
+            _ => {}
+        }
+    }
+    setup
+        .map(AuthLink::Setup)
+        .or(failed.then_some(AuthLink::SignInFailed))
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn parse_desktop_link(query: &str) -> Option<DesktopLink> {
+    let token = |v: &str| v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    let (mut port, mut state, mut challenge) = (None, None, None);
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        match &*k {
+            "port" => port = v.parse::<u16>().ok().filter(|p| *p >= 1024),
+            "state" => {
+                state = Some(v.into_owned()).filter(|v| (16..=128).contains(&v.len()) && token(v))
+            }
+            "challenge" => challenge = Some(v.into_owned()).filter(|v| v.len() == 43 && token(v)),
+            _ => {}
+        }
+    }
+    Some(DesktopLink {
+        port: port?,
+        state: state?,
+        challenge: challenge?,
+    })
+}
+
 /// Snapshot of known chat titles and group metadata for resolving `@session:` and `@group:` tags.
 #[derive(Clone, Debug)]
 pub struct RefLookup {

@@ -1,7 +1,8 @@
 use crate::icons;
+use crate::links::AuthLink;
 use crate::state::AppState;
-use crate::ui::{avatar_el, needs_custom_window_controls, window_controls};
-use rune::{Cx, El, col, icon, row, text};
+use crate::ui::{avatar_el, is_phone, needs_custom_window_controls, window_controls};
+use rune::{Align, Cx, El, Family, Span, TextStyle, col, el, icon, rich, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner, TextInput, WindowTitlebar};
 
 pub fn connect_screen(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
@@ -84,6 +85,9 @@ pub fn connect_screen(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
 }
 
 pub fn signin_screen(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
+    if cfg!(target_arch = "wasm32") {
+        return web_signin_screen(s, k, cx);
+    }
     let safe = cx.safe_area();
     let pad_b = safe[2].max(cx.keyboard_inset());
     let top_bar = auth_titlebar(k, cx);
@@ -107,11 +111,9 @@ pub fn signin_screen(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
                 ),
         )
         .child(
-            text(if cfg!(target_arch = "wasm32") {
-                "Sign in to Nako Portal in this browser using your passkey, then return here and click Retry."
-            } else {
-                "Approve sign-in in your browser using your passkey. Your session will link back to this app automatically."
-            })
+            text(
+                "Approve sign-in in your browser using your passkey. Your session will link back to this app automatically.",
+            )
             .font(k.ty.text_small)
             .color(k.c.text_muted)
             .wrap(),
@@ -121,28 +123,7 @@ pub fn signin_screen(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
         form = form.child(text(err).font(k.ty.text_small).color(k.c.danger.fg).wrap());
     }
 
-    let actions = if cfg!(target_arch = "wasm32") {
-        let sign_in_url = format!("{}/", s.origin_str());
-        row()
-            .center_y()
-            .justify_between()
-            .gap(8.0)
-            .child(
-                Button::new("Retry")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|s: &mut AppState| s.retry_web_connect())
-                    .build(k),
-            )
-            .child(
-                Button::new("Open Portal sign-in")
-                    .variant(ButtonVariant::Submit)
-                    .leading(icon(&icons::EXTERNAL, 14.0).color(k.c.submit_icon))
-                    .on_press_tx(move |_: &mut AppState, tx| {
-                        let _ = tx.open_url(&sign_in_url);
-                    })
-                    .build(k),
-            )
-    } else if s.signing_in {
+    let actions = if s.signing_in {
         row()
             .center_y()
             .justify_between()
@@ -203,6 +184,135 @@ pub fn signin_screen(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
                 .center()
                 .child(form),
         )
+}
+
+/// Web: passkey sign-in, or the first passkey from a setup link.
+fn web_signin_screen(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
+    #[cfg(target_arch = "wasm32")]
+    let press = |s: &mut AppState| s.passkey_sign_in();
+    #[cfg(not(target_arch = "wasm32"))]
+    let press = |_: &mut AppState| {};
+    let setup = matches!(s.auth_link, Some(AuthLink::Setup(_)));
+    let note = setup.then_some("CREATE A PASSKEY ON THIS DEVICE. IT IS THE ONLY WAY IN.");
+    let action = caps_action(if setup { "CREATE PASSKEY" } else { "ENTER" }, true, s.signing_in, k)
+        .on_press(press)
+        .build(k);
+    wordmark_screen("signin-screen", s, note, row().child(action), k, cx)
+}
+
+/// Web: approve the desktop app's sign-in from this signed-in browser.
+pub fn approve_desktop_screen(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
+    let valid = matches!(s.auth_link, Some(AuthLink::Desktop(Some(_))));
+    #[cfg(target_arch = "wasm32")]
+    let approve = |s: &mut AppState| s.approve_desktop();
+    #[cfg(not(target_arch = "wasm32"))]
+    let approve = |_: &mut AppState| {};
+    let note = if valid {
+        "SIGN IN THE DESKTOP APP? ONLY IF YOU JUST ASKED THE APP"
+    } else {
+        "THIS SIGN-IN LINK IS BROKEN. START AGAIN FROM THE APP."
+    };
+    let actions = row()
+        .center_y()
+        .gap(16.0)
+        .child(
+            caps_action("CANCEL", false, false, k)
+                .on_press(|s: &mut AppState| s.finish_auth_link())
+                .build(k),
+        )
+        .child(
+            caps_action("APPROVE", true, !valid || s.signing_in, k)
+                .on_press(approve)
+                .build(k),
+        );
+    wordmark_screen("approve-desktop-screen", s, Some(note), actions, k, cx)
+}
+
+/// The web sign-in layout: an italic serif NAKO (NA pink), an optional note, the actions, any
+/// error, and the server at the foot of the page.
+fn wordmark_screen(
+    key: &'static str,
+    s: &AppState,
+    note: Option<&str>,
+    actions: El,
+    k: &Kit,
+    cx: &mut Cx<AppState>,
+) -> El {
+    let safe = cx.safe_area();
+    let size = if is_phone(cx) { 72.0 } else { 96.0 };
+    let wordmark = rich(
+        "NAKO",
+        vec![
+            Span::new(0, 2).italic().color(k.c.bg_accent),
+            Span::new(2, 4).italic(),
+        ],
+    )
+    .font(TextStyle {
+        family: Family::Named("Instrument Serif"),
+        line_height: size * 1.1,
+        tracking: size * 0.03,
+        ..TextStyle::new(size, 400.0)
+    })
+    .color(k.c.text_base);
+
+    let mut body = col().w_full().max_w(340.0).center().child(wordmark);
+    if let Some(note) = note {
+        body = body.child(el().h(12.0)).child(
+            text(note)
+                .font(caps_font(11.0, 500.0))
+                .color(k.c.text_muted)
+                .wrap()
+                .align(Align::Center),
+        );
+    }
+    body = body.child(el().h(22.0)).child(actions);
+    if let Some(ref err) = s.auth_error {
+        body = body.child(el().h(12.0)).child(
+            text(err)
+                .font(k.ty.text_small)
+                .color(k.c.danger.fg)
+                .wrap()
+                .align(Align::Center),
+        );
+    }
+
+    let origin = s.origin_str();
+    let host = origin.split("://").nth(1).unwrap_or(&origin).to_uppercase();
+    col()
+        .key(key)
+        .w_full()
+        .h_full()
+        .fill(k.c.bg_base)
+        .pt(safe[0])
+        .pr(safe[1].max(24.0))
+        .pb(safe[2].max(28.0))
+        .pl(safe[3].max(24.0))
+        .child(col().w_full().grow(1.0).center().child(body))
+        .child(
+            row()
+                .w_full()
+                .justify_center()
+                .child(text(host).font(caps_font(13.0, 600.0)).color(k.c.text_faint)),
+        )
+}
+
+fn caps_font(size: f32, weight: f32) -> TextStyle {
+    TextStyle {
+        tracking: size * 0.16,
+        ..TextStyle::new(size, weight)
+    }
+}
+
+/// A spaced-caps text action: pink with an arrow when it goes ahead, muted otherwise.
+fn caps_action(label: &'static str, go: bool, disabled: bool, k: &Kit) -> Button {
+    let ink = if go { k.c.bg_accent } else { k.c.text_muted };
+    Button::new(label)
+        .variant(ButtonVariant::Ghost)
+        .disabled(disabled)
+        .label_with(move |_, _| {
+            let label = if go { format!("{label}  \u{2192}") } else { label.to_owned() };
+            text(label).font(caps_font(13.0, 600.0)).color(ink)
+        })
 }
 
 fn auth_titlebar(k: &Kit, cx: &Cx<AppState>) -> El {

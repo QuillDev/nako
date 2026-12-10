@@ -44,6 +44,7 @@ cpal = "0.18"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "e5e151dadc258a194537bc63138b71a82318764d", default-features = false, features = ["webgl"] }
 chrono = { version = "0.4", default-features = false, features = ["wasmbind"] }
+base64 = "0.22"
 js-sys = "0.3"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
@@ -54,14 +55,22 @@ web-sys = { version = "0.3", features = [
     "AudioContext",
     "AudioDestinationNode",
     "AudioNode",
+    "AuthenticatorAssertionResponse",
+    "AuthenticatorAttestationResponse",
+    "AuthenticatorResponse",
     "BaseAudioContext",
     "Blob",
     "BlobEvent",
     "BlobPropertyBag",
     "CloseEvent",
+    "Credential",
+    "CredentialCreationOptions",
+    "CredentialRequestOptions",
+    "CredentialsContainer",
     "DomException",
     "ErrorEvent",
     "Event",
+    "History",
     "Location",
     "MediaDevices",
     "MediaRecorder",
@@ -73,6 +82,7 @@ web-sys = { version = "0.3", features = [
     "MessageEvent",
     "Navigator",
     "OfflineAudioContext",
+    "PublicKeyCredential",
     "RecordingState",
     "Storage",
     "WebSocket",

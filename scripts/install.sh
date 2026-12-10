@@ -100,6 +100,17 @@ if [[ ! -f $portal_config ]]; then
 fi
 # Older releases also hold a .venv and __pycache__ in portal/; they say nothing about whether the portal changed.
 portal_changed() { [[ ! -d $old/portal ]] || ! diff -rq -x .venv -x __pycache__ "$old/portal" "$dest/portal" >/dev/null; }
+# A running portal with a stable front moves its open connections onto the new release's server.
+# It says 200 when it did, 500 when the new server didn't start and the running one kept serving.
+# An older portal, or none, answers otherwise, and the caller restarts it instead.
+portal_handover() {
+  local status
+  systemctl --user -q is-active nako-portal.service && [[ -s $portal_data/local-url && -s $portal_data/local-token ]] || return 1
+  status=$(curl -sS --max-time 180 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(cat "$portal_data/local-token")" \
+    --data-binary "$dest" "$(cat "$portal_data/local-url")/front/handover" 2>/dev/null) || return 1
+  [[ $status == 500 ]] && say "the portal of $version didn't start; the running portal keeps serving until it restarts"
+  [[ $status == 200 || $status == 500 ]]
+}
 refused() {
   ln -sfn "$old" "$root/current"
   die "$version refused the handoff; still on ${old##*/}"
@@ -124,7 +135,7 @@ case $(uname -s) in
     else
       if [[ $old != "$dest" ]]; then
         systemctl --user restart nako-bun.service || refused
-        portal_changed && systemctl --user try-restart nako-portal.service
+        portal_changed && { portal_handover || systemctl --user try-restart nako-portal.service; }
       fi
       if [[ -n $portal_new ]]; then
         systemctl --user start nako-portal.service

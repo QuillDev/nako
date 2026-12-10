@@ -5,9 +5,10 @@ import { createPortal } from "./app.ts";
 import { front } from "./front.ts";
 import { Store } from "./store/store.ts";
 
-const [configPath, portArg] = process.argv.slice(2);
-if (!configPath || !portArg) throw new Error("Usage: bun portal/server/front-main.ts <server.json> <port>");
-
+// The portal server behind serve.ts's stable front: it listens on two free loopback ports and tells
+// the front which, over IPC. Usage: bun portal/server/front-main.ts <server.json>
+const [configPath] = process.argv.slice(2);
+if (!configPath || !process.send) throw new Error("Usage: serve.ts starts portal/server/front-main.ts <server.json>");
 const config = z.object({
   data: z.string(),
   origin: z.url(),
@@ -19,10 +20,8 @@ const config = z.object({
   contact: z.string().nullish(),
   hermes: z.array(z.string()).nullish(),
   agent: z.string().nullish(),
-  local_url: z.string().nullish(),
 }).parse(await Bun.file(configPath).json());
 
-const port = z.coerce.number().int().min(1).max(65534).parse(portArg);
 const store = new Store(join(config.data, "portal.db"));
 
 const app = createPortal({
@@ -38,23 +37,8 @@ const app = createPortal({
   agent: config.agent,
 }, store);
 
-async function listen(start: () => unknown, at: number) {
-  for (let waited = 0; ; waited += 2) {
-    try {
-      return start();
-    } catch (error) {
-      if ((error as { code?: string }).code !== "EADDRINUSE") throw error;
-      if (waited >= 120) throw new Error(`portal: 127.0.0.1:${at} stays taken; another server is running`, { cause: error });
-      console.error(`portal: 127.0.0.1:${at} is taken; waiting`);
-      await Bun.sleep(2000);
-    }
-  }
-}
-
-await listen(() => front(port, app.handler), port);
-await listen(() => app.serveLocal(port + 1), port + 1);
-
-writeFileSync(join(config.data, "local-url"), `${config.local_url || `http://127.0.0.1:${port + 1}`}\n`);
+const publicServer = front(0, app.handler);
+const localServer = app.serveLocal(0);
 if (!store.hasCredentials()) {
   const setupLink = join(config.data, "setup-link");
   writeFileSync(setupLink, `${config.origin}/#setup=${store.newSetupLink()}\n`);
@@ -66,4 +50,4 @@ for (const signal of ["SIGTERM", "SIGINT"] as const) {
     void app.dictation.close().finally(() => process.exit(0));
   });
 }
-console.log(`http://127.0.0.1:${port}`);
+process.send({ port: publicServer.port, local: localServer.port });

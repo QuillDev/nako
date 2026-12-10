@@ -166,10 +166,12 @@ const pathName = (rel: string) => rel.split("/").filter((part) => part && part !
 export type StaticOptions = { webRoot: string };
 
 export function staticRoutes(options: StaticOptions): Record<string, Handler> {
-  const root = realpathSync(options.webRoot);
+  realpathSync(options.webRoot); // a missing web root fails at start
 
   return {
     "GET /{path:.*}": (request, { path: matched }) => {
+      // Looked up per request: web_root may be a symlink a release swaps.
+      const root = realpathSync(options.webRoot);
       const rel = matched || "index.html";
       if (rel.includes("\0")) throw new BadRequestError("invalid path");
       let path = safeResolve(root, rel);

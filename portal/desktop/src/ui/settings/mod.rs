@@ -12,8 +12,10 @@ use crate::ui::{is_phone, page_header, page_header_with_back, skeleton};
 use rune::{Color, Cx, El, Icon, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
-    SegmentedControl, Switch, TextInput, scroll_bar,
+    SegmentedControl, TextInput, scroll_bar,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use rune_kit::Switch;
 
 const NAV_GROUPS: &[(&str, &[(SettingsPage, &Icon)])] = &[
     (
@@ -499,6 +501,26 @@ fn general_page(s: &AppState, k: &Kit) -> El {
         )
 }
 
+#[cfg(target_arch = "wasm32")]
+fn notifications_page(_: &AppState, k: &Kit) -> El {
+    use crate::web_push::{PushState, push_state};
+    let status = |label: &str| text(label).font(k.ty.text_small).color(k.c.text_muted);
+    let control = match push_state() {
+        PushState::On => status("On"),
+        PushState::Blocked => status("Blocked in your browser"),
+        PushState::Unsupported => status("Not available in this browser"),
+        PushState::Off => Button::new("Turn on")
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut AppState| s.send_cmd(BackendCmd::EnablePush))
+            .build(k),
+    };
+    col()
+        .w_full()
+        .child(setting_row("Notifications", k, control))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn notifications_page(s: &AppState, k: &Kit) -> El {
     let toggle = Switch::new(s.config.notifications)
         .label("Desktop alerts")
@@ -511,7 +533,7 @@ fn notifications_page(s: &AppState, k: &Kit) -> El {
         .gap(8.0)
         .child(setting_row("Desktop alerts", k, toggle))
         .child(
-            text(if cfg!(any(target_arch = "wasm32", target_os = "android")) {
+            text(if cfg!(target_os = "android") {
                 "Desktop alerts are only available in the native desktop app."
             } else {
                 "Show OS alerts when a turn finishes or needs approval while unfocused."
@@ -521,7 +543,7 @@ fn notifications_page(s: &AppState, k: &Kit) -> El {
             .wrap(),
         );
 
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(not(target_os = "android"))]
     let base = base.child(
         row().pt(6.0).child(
             Button::new("Send test notification")

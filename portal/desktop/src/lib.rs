@@ -13,6 +13,8 @@ mod theme;
 mod ui;
 #[cfg(target_arch = "wasm32")]
 mod web_auth;
+#[cfg(target_arch = "wasm32")]
+mod web_push;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub mod updater;
 #[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android"))))]
@@ -118,6 +120,19 @@ pub fn start() {
 
     let handle = app.handle();
     let _ = WAKE_SLOT.set(handle.clone());
+
+    // Web: follow the address when it changes outside the app (back, forward, a pasted link).
+    #[cfg(target_arch = "wasm32")]
+    {
+        let hash_handle = handle.clone();
+        web_auth::on_page_hash_change(move |hash| {
+            hash_handle.update(move |s, tx| {
+                if s.screen == crate::state::Screen::Main {
+                    s.open_address(&hash, tx);
+                }
+            });
+        });
+    }
 
     // Wire native notification click -> focus app and open that chat.
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]

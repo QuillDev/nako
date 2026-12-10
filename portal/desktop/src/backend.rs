@@ -74,6 +74,9 @@ pub enum BackendCmd {
         origin: String,
         setup: Option<String>,
     },
+    /// Web: ask the browser for notifications and register it with the server.
+    #[cfg(target_arch = "wasm32")]
+    EnablePush,
     /// Web: approve the desktop app's sign-in and hand its code to the app's loopback port.
     #[cfg(target_arch = "wasm32")]
     ApproveDesktop {
@@ -2089,6 +2092,21 @@ async fn run_worker(
                 }
             }
 
+            #[cfg(target_arch = "wasm32")]
+            BackendCmd::EnablePush => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        match enable_push(&c).await {
+                            Ok(()) => emit(BackendEvent::SettingsNotice(
+                                "Notifications are on".to_owned(),
+                            )),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
             BackendCmd::RemovePasskey { id } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
@@ -3214,6 +3232,16 @@ async fn passkey_create(c: &SessionCreds, setup: Option<String>) -> Result<(), S
         "credential": credential,
     });
     c.post_json::<Value>("/api/register/finish", body).await.map(|_| ())
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn enable_push(c: &SessionCreds) -> Result<(), String> {
+    let key: Value = c.get_json("/api/push/key").await?;
+    if key["key"].is_null() {
+        return Err("Notifications aren't set up on the server.".to_owned());
+    }
+    let subscription = crate::web_push::subscribe(&key["key"]).await?;
+    c.post_json::<Value>("/api/push/subscribe", subscription).await.map(|_| ())
 }
 
 async fn run_server_release_poll(

@@ -10,6 +10,7 @@ mod preset_picker;
 mod settings;
 mod sidebar;
 mod skeleton;
+mod slide_confirm;
 
 use crate::icons;
 use crate::model::{AppUpdateState, short_build_label};

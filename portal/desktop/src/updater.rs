@@ -13,11 +13,28 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
+
+/// Env var Rune reads at event-loop startup (`relaunch::wait_for_previous`) so a
+/// relaunched process waits for this PID to finish exiting before opening its window.
+const RELAUNCH_AFTER_ENV: &str = "RUNE_RELAUNCH_AFTER";
+const INSTANCE_HANDED_ENV: &str = "RUNE_INSTANCE_HANDED";
+
+/// Resolved target stored after swapping an update so Rune's `fast_exit` hook can
+/// spawn the replacement after windows and tray icons have been torn down.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelaunchTarget {
+    pub exe: PathBuf,
+    pub bundle: Option<PathBuf>,
+}
+
+static PENDING_RELAUNCH: Mutex<Option<RelaunchTarget>> = Mutex::new(None);
 
 /// Baked-in minisign public key (`portal/desktop/pubkey.txt`, key ID `557C0343ABD6C900`).
 const DEFAULT_PUBKEY_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU1N0MwMzQzQUJENkM5MDAKUldRQXlkYXJRd044VmRKRFFxQk5teUpjL1VjMXlzTE9XM095c1ZQa1Q3bjNUR3loVUVjL21MT0oK";
@@ -575,7 +592,7 @@ fn check_dir_writable(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn cleanup_dir_artifacts(target: &Path) {
+pub(crate) fn cleanup_dir_artifacts(target: &Path) {
     let old = old_binary_path(target);
     if old.exists() {
         for _ in 0..8 {
@@ -585,13 +602,18 @@ fn cleanup_dir_artifacts(target: &Path) {
             std::thread::sleep(Duration::from_millis(250));
         }
     }
+    let old_prefix = target
+        .file_name()
+        .map(|name| format!("{}.old.", name.to_string_lossy()));
     if let Some(dir) = target.parent()
         && let Ok(entries) = fs::read_dir(dir)
     {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let s = name.to_string_lossy();
-            if s.starts_with(".nako-update-") && s.ends_with(".part") {
+            if (s.starts_with(".nako-update-") && s.ends_with(".part"))
+                || old_prefix.as_deref().is_some_and(|p| s.starts_with(p))
+            {
                 let _ = remove_path(&entry.path());
             }
         }
@@ -805,6 +827,24 @@ pub async fn check_and_stage(
     .await
 }
 
+#[cfg(target_os = "windows")]
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..8 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => last_err = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")
+    }))
+}
+
 /// Swap `staged_path` into `target_exe` atomically (using the rename-out-of-the-way
 /// dance on Windows so a running `.exe` can replace itself with zero installer).
 pub fn swap_binary(staged_path: &Path, target_exe: &Path) -> Result<(), String> {
@@ -817,10 +857,17 @@ pub fn swap_binary(staged_path: &Path, target_exe: &Path) -> Result<(), String> 
         if old.exists() {
             let _ = fs::remove_file(&old);
         }
-        fs::rename(target_exe, &old)
+        let backup = if old.exists() {
+            let mut os = target_exe.as_os_str().to_os_string();
+            os.push(format!(".old.{}", std::process::id()));
+            PathBuf::from(os)
+        } else {
+            old
+        };
+        rename_with_retry(target_exe, &backup)
             .map_err(|e| format!("Couldn't move running executable aside: {e}"))?;
-        if let Err(e) = fs::rename(staged_path, target_exe) {
-            let _ = fs::rename(&old, target_exe);
+        if let Err(e) = rename_with_retry(staged_path, target_exe) {
+            let _ = rename_with_retry(&backup, target_exe);
             return Err(format!("Couldn't move new executable into place: {e}"));
         }
     }
@@ -852,34 +899,129 @@ pub fn swap_app_bundle(staged_bundle: &Path, target_bundle: &Path) -> Result<(),
     Ok(())
 }
 
-/// Replace the running executable (or macOS `.app` bundle) with `staged_path` and
-/// spawn the updated app.
-pub fn apply_and_relaunch(staged_path: &Path) -> Result<(), String> {
-    let target_exe = std::env::current_exe()
-        .map_err(|e| format!("Couldn't resolve running executable path: {e}"))?;
+/// Swap `staged_path` into `target_exe` (or its enclosing macOS `.app` bundle)
+/// and return the pre-swap path to relaunch once this process finishes tearing down.
+pub fn apply_update_for(staged_path: &Path, target_exe: &Path) -> Result<RelaunchTarget, String> {
     if staged_path.is_dir()
-        && let Some(target_bundle) = macos_app_bundle(&target_exe)
+        && let Some(target_bundle) = macos_app_bundle(target_exe)
     {
         swap_app_bundle(staged_path, &target_bundle)?;
-        #[cfg(target_os = "macos")]
+        return Ok(RelaunchTarget {
+            exe: target_exe.to_path_buf(),
+            bundle: Some(target_bundle),
+        });
+    }
+    swap_binary(staged_path, target_exe)?;
+    Ok(RelaunchTarget {
+        exe: target_exe.to_path_buf(),
+        bundle: None,
+    })
+}
+
+/// Apply the staged update to the running installation and queue a relaunch to run
+/// from Rune's exit hook after windows and tray icons are torn down.
+pub fn prepare_update_relaunch(staged_path: &Path) -> Result<(), String> {
+    // Capture the executable path BEFORE swapping: on Linux `/proc/self/exe`
+    // acquires a ` (deleted)` suffix once the binary is replaced.
+    let target_exe = std::env::current_exe()
+        .map_err(|e| format!("Couldn't resolve running executable path: {e}"))?;
+    let target = apply_update_for(staged_path, &target_exe)?;
+    *PENDING_RELAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(target);
+    Ok(())
+}
+
+/// Spawn the replaced app configured to wait for `wait_pid` via Rune's
+/// `RUNE_RELAUNCH_AFTER` handoff before opening its window.
+pub fn spawn_relaunched(
+    target: &RelaunchTarget,
+    args: &[OsString],
+    wait_pid: u32,
+) -> Result<(), String> {
+    let pid = wait_pid.to_string();
+    #[cfg(target_os = "macos")]
+    if let Some(ref bundle) = target.bundle {
+        let mut open = Command::new("/usr/bin/open");
+        open.arg("-n")
+            .arg(bundle)
+            .arg("--env")
+            .arg(format!("{RELAUNCH_AFTER_ENV}={pid}"))
+            .env_remove(RELAUNCH_AFTER_ENV)
+            .env_remove(INSTANCE_HANDED_ENV)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if !args.is_empty() {
+            open.arg("--args").args(args);
+        }
+        if let Ok(status) = open.status()
+            && status.success()
         {
-            if let Ok(status) = Command::new("/usr/bin/open")
-                .arg("-n")
-                .arg(&target_bundle)
-                .status()
-                && status.success()
-            {
+            return Ok(());
+        }
+    }
+
+    let mut cmd = Command::new(&target.exe);
+    cmd.args(args)
+        .env_remove(RELAUNCH_AFTER_ENV)
+        .env_remove(INSTANCE_HANDED_ENV)
+        .env(RELAUNCH_AFTER_ENV, &pid)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Ok(dir) = std::env::current_dir() {
+        cmd.current_dir(dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+        let mut last_err = None;
+        for attempt in 0..8 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            cmd.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB);
+            if cmd.spawn().is_ok() {
                 return Ok(());
             }
+            cmd.creation_flags(flags);
+            match cmd.spawn() {
+                Ok(_) => return Ok(()),
+                Err(e) => last_err = Some(e),
+            }
         }
-        Command::new(&target_exe)
-            .spawn()
-            .map_err(|e| format!("Installed update, but failed to relaunch: {e}"))?;
-        return Ok(());
+        Err(format!(
+            "Installed update, but failed to relaunch: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown error".into())
+        ))
     }
-    swap_binary(staged_path, &target_exe)?;
-    Command::new(&target_exe)
-        .spawn()
-        .map_err(|e| format!("Installed update, but failed to relaunch: {e}"))?;
-    Ok(())
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        cmd.spawn()
+            .map(drop)
+            .map_err(|e| format!("Installed update, but failed to relaunch: {e}"))
+    }
+}
+
+/// Runs from Rune's `fast_exit` hook (and as a fallback after `App::run`) to spawn
+/// a pending updated binary once windows and tray icons are gone.
+pub fn finish_pending_relaunch() {
+    let Some(target) = PENDING_RELAUNCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    else {
+        return;
+    };
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Err(e) = spawn_relaunched(&target, &args, std::process::id()) {
+        eprintln!("nako-desktop-rune: {e}");
+    }
 }

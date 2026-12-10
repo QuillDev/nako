@@ -746,6 +746,7 @@ impl AppState {
 
     pub fn sign_out(&mut self) {
         self.config.cookie = None;
+        self.config.last_session = None;
         self.config.save();
         self.mobile_drawer_open = false;
         self.dictation = DictationUiState::default();
@@ -822,6 +823,28 @@ impl AppState {
         self.check_app_update();
     }
 
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    pub fn record_window_placement(&mut self, placement: rune::WindowPlacement) {
+        if self.demo_mode {
+            return;
+        }
+        let saved = crate::config::SavedWindowPlacement::from(placement);
+        if !saved.has_valid_size() {
+            return;
+        }
+        if placement.minimized && placement.restore.is_none() {
+            return;
+        }
+        self.config.window_placement = Some(saved);
+    }
+
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "android"), allow(dead_code))]
+    pub fn save_session_state(&self) {
+        if !self.demo_mode {
+            self.config.save();
+        }
+    }
+
     pub fn install_pending_updates(&mut self) {
         let install_server = self.server_update_ready();
         let app_ready = match self.app_update.clone() {
@@ -841,6 +864,10 @@ impl AppState {
             self.server_release_error = None;
         }
         if let Some((version, staged_path)) = app_ready {
+            self.save_session_state();
+            self.app_update = AppUpdateState::Installing {
+                version: version.clone(),
+            };
             self.send_cmd(BackendCmd::InstallAppUpdate {
                 staged_path,
                 version,
@@ -962,6 +989,9 @@ impl AppState {
         }
         self.mobile_drawer_open = false;
         self.route = ActiveRoute::NewChat;
+        if !self.demo_mode {
+            self.config.last_session = None;
+        }
         self.live = Live::default();
         self.loading_session = false;
         self.loading_older = false;
@@ -995,6 +1025,9 @@ impl AppState {
         }
         self.route = ActiveRoute::Chat(id.clone());
         self.last_chat_route = Some(id.clone());
+        if !self.demo_mode {
+            self.config.last_session = Some(id.clone());
+        }
         self.loading_older = false;
         self.chat_at_bottom = true;
         self.live = Live::default();
@@ -2558,9 +2591,18 @@ impl AppState {
                 self.agent = Some(build);
             }
             BackendEvent::SessionsLoaded(rows) => {
+                let first_load = !self.sessions_loaded;
                 self.sessions = rows;
                 self.sessions_loaded = true;
                 self.connection_settled = true;
+                if first_load
+                    && !self.demo_mode
+                    && matches!(self.route, ActiveRoute::NewChat)
+                    && let Some(saved_id) = self.config.last_session.clone()
+                    && self.sessions.iter().any(|r| r.id == saved_id)
+                {
+                    self.open_session(saved_id, tx);
+                }
                 self.ensure_group_overview(false);
             }
             BackendEvent::SnoozedSessionsLoaded(rows) => {
@@ -3253,7 +3295,16 @@ impl AppState {
             }
 
             BackendEvent::AppUpdate(update) => {
+                if matches!(self.app_update, AppUpdateState::Installing { .. })
+                    && let AppUpdateState::Error(ref msg) = update
+                {
+                    self.banner_error = Some(msg.clone());
+                }
                 self.app_update = update;
+            }
+            BackendEvent::QuitForUpdate => {
+                self.save_session_state();
+                tx.quit();
             }
             BackendEvent::ServerReleaseLoaded(release) => {
                 match &release {

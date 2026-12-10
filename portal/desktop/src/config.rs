@@ -27,6 +27,63 @@ impl ThemePref {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedWindowPlacement {
+    pub position: (i32, i32),
+    pub content_position: (i32, i32),
+    pub content_size: (u32, u32),
+    pub scale: f64,
+    pub maximized: bool,
+    pub full_screen: bool,
+    pub restore: Option<((i32, i32), (u32, u32))>,
+    pub display: Option<((i32, i32), (u32, u32))>,
+    pub work_area: Option<((i32, i32), (u32, u32))>,
+}
+
+impl SavedWindowPlacement {
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "android"), allow(dead_code))]
+    pub fn has_valid_size(&self) -> bool {
+        let (w, h) = self.restore.map(|(_, s)| s).unwrap_or(self.content_size);
+        w > 0 && h > 0
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+impl From<rune::WindowPlacement> for SavedWindowPlacement {
+    fn from(p: rune::WindowPlacement) -> Self {
+        Self {
+            position: p.position,
+            content_position: p.content_position,
+            content_size: p.content_size,
+            scale: p.scale,
+            maximized: p.maximized,
+            full_screen: p.full_screen,
+            restore: p.restore,
+            display: p.display,
+            work_area: p.work_area,
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+impl From<SavedWindowPlacement> for rune::WindowPlacement {
+    fn from(p: SavedWindowPlacement) -> Self {
+        Self {
+            position: p.position,
+            content_position: p.content_position,
+            content_size: p.content_size,
+            scale: p.scale,
+            maximized: p.maximized,
+            minimized: false,
+            full_screen: p.full_screen,
+            restore: p.restore,
+            display: p.display,
+            work_area: p.work_area,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -35,6 +92,8 @@ pub struct AppConfig {
     pub theme: ThemePref,
     pub sidebar_open: bool,
     pub notifications: bool,
+    pub last_session: Option<String>,
+    pub window_placement: Option<SavedWindowPlacement>,
 }
 
 impl Default for AppConfig {
@@ -45,6 +104,8 @@ impl Default for AppConfig {
             theme: ThemePref::System,
             sidebar_open: true,
             notifications: true,
+            last_session: None,
+            window_placement: None,
         }
     }
 }
@@ -95,6 +156,9 @@ impl AppConfig {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save(&self) {
+        if cfg!(test) && std::env::var_os("NAKO_CONFIG_DIR").is_none() {
+            return;
+        }
         let Some(path) = Self::path() else { return };
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);

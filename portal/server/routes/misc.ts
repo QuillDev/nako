@@ -61,6 +61,12 @@ export function miscRoutes(store: Store, origin: Origin, hub: MiscHub, services:
       return json(await hub.backend("comment_watch_add", file, home));
     }),
     "DELETE /api/comment-watch/{id}": auth(async (_request, params) => json({ removed: await hub.backend("comment_watch_remove", params.id!) })),
+    "GET /api/modules": auth(async () => {
+      const modules = await hub.backend("modules");
+      if (!Array.isArray(modules)) throw httpError(404, "Modules aren't available here");
+      return json(modules);
+    }),
+    "POST /api/modules/{name}": auth(async (request, params) => json(await hub.backend("set_module", params.name!, jsonObject(await readJson(request))))),
     "GET /api/machine-load": auth(() => {
       if (services.machineLoad === null) throw httpError(404, "machine load isn't available here");
       return json(services.machineLoad.read());

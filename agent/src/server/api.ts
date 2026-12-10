@@ -19,6 +19,8 @@ export type ApiStatusSources = {
 export type ApiOptions = {
   token?: string | null;
   status?: ApiStatusSources;
+  /** Answers a module's webhook, which checks its own signature instead of the token. */
+  webhook?: (module: string, path: string, request: Request) => Promise<Response>;
 };
 
 const SessionsQuery = z.object({
@@ -54,6 +56,7 @@ export function createApi(runtime: NakoRuntime, options: ApiOptions = {}) {
       return status(400, { error: error instanceof Error ? error.message : "Request failed" });
     })
     .get("/api/health", () => ({ ok: true as const }))
+    .post("/modules/:module/*", ({ params, request }) => options.webhook?.(params.module, params["*"], request) ?? new Response("Not found", { status: 404 }), { parse: "none" })
     .onBeforeHandle(({ request, status }) => {
       if (token && !sameToken(request.headers.get("authorization"), token)) {
         return status(401, { error: "Unauthorized" });

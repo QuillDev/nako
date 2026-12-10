@@ -25,6 +25,7 @@ import { groupBy, phasesOf, timedTurns, turnSteps } from "../trace-report.ts";
 
 import { LinkConnectionError, Peer, ValueError } from "../../../shared/portal-peer.ts";
 import { CommentWatchStore, watchFile } from "../docs/comment-watch.ts";
+import type { ModuleHost } from "../modules/host.ts";
 export { CALL_TIMEOUT_MS, LinkConnectionError, Peer, ValueError } from "../../../shared/portal-peer.ts";
 import type { BackendMethod, HubCall, HubCallArgs } from "../../../shared/rpc.ts";
 export { BACKEND_ASYNC, BACKEND_SYNC, HUB_CALLS, type BackendMethod, type HubCall } from "../../../shared/rpc.ts";
@@ -58,6 +59,7 @@ export type PortalLinkOptions = {
   gatewayState?: () => GatewayState;
   activeTurns?: () => ActiveTurnSnapshot[] | Promise<ActiveTurnSnapshot[]>;
   handoff?: () => Promise<GatewayState>;
+  modules?: ModuleHost;
   retryMs?: number;
   maxRetryMs?: number;
   callTimeoutMs?: number;
@@ -107,6 +109,8 @@ async function refusing<T>(work: () => T | Promise<T>): Promise<T> {
 function queryValue(v: unknown): string | null {
   return typeof v === "string" && v ? v : null;
 }
+
+const ModuleChangeSchema = z.object({ enabled: z.boolean().optional(), settings: z.record(z.string(), z.unknown()).optional() });
 
 function unsupported(what: string): () => never {
   return () => {
@@ -590,6 +594,7 @@ export class PortalLink {
       set_archived: async (session: string, archived: boolean) => {
         const live = await this.#addressedSession(String(session));
         await store.setArchived(live?.id ?? String(session), Boolean(archived));
+        if (archived && live) rt.emitThread({ event: "session_archived", profile: live.profile_name ?? "default", session: live.id });
       },
       is_archived: async (session: string) => {
         const row = await this.#addressedSession(String(session));
@@ -902,6 +907,12 @@ export class PortalLink {
         refusing(() => {
           if (!rt.facade.setCommentJudge) throw new ValueError("The comment judge isn't available here");
           return rt.facade.setCommentJudge(rt.profile, body);
+        }),
+      modules: () => this.#options.modules?.view(rt.profile) ?? null,
+      set_module: (name: string, change: unknown) =>
+        refusing(() => {
+          if (!this.#options.modules) throw new ValueError("Modules aren't available here");
+          return this.#options.modules.set(rt.profile, String(name), ModuleChangeSchema.parse(change));
         }),
       comment_watch_list: () => new CommentWatchStore(rt.store, rt.profile).list(),
       comment_watch_add: (file: unknown, home: unknown) =>

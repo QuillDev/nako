@@ -22,6 +22,23 @@
   },
   "overrides": [
     {
+      "files": ["src/modules/*/**/*.ts"],
+      "rules": {
+        "eslint/no-restricted-imports": ["error", { "patterns": [
+          { "group": ["../**", "!../api.ts"], "message": "A module imports only modules/api.ts and its own folder." }
+        ] }]
+      }
+    },
+    {
+      "files": ["src/**/*.ts"],
+      "excludeFiles": ["src/modules/**"],
+      "rules": {
+        "eslint/no-restricted-imports": ["error", { "patterns": [
+          { "group": ["**/modules/*/**"], "message": "The core reads modules through modules/index.ts." }
+        ] }]
+      }
+    },
+    {
       "files": ["tests/**/*.ts"],
       "rules": {
         "typescript/no-non-null-assertion": "off"

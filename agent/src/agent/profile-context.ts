@@ -9,6 +9,7 @@ import type { ProviderRegistry } from "../providers/registry.ts";
 import type { ToolContext, ToolSchemaSpec } from "../providers/types.ts";
 import type { CommandInfo } from "../runtime.ts";
 import type { SkillsStore } from "../skills/store.ts";
+import type { RegisteredTool } from "../tools/registry.ts";
 import type { CronJob } from "../tools/cron.ts";
 import type { PortalApiCall } from "../tools/groups.ts";
 import type { BuiltinToolDeps, BuiltinTools } from "../tools/index.ts";
@@ -69,6 +70,8 @@ export type AgentFacadeOptions = {
   slackActions?: () => SlackActions | null;
   runCronJob?: (job: CronJob, ctx: ToolContext) => Promise<unknown>;
   onProcessExit?: BuiltinToolDeps["onProcessExit"];
+  /** The tools of the modules a profile has on. */
+  moduleTools?: (profile: string, config: AppConfig) => RegisteredTool[];
 };
 
 export type ContextAccess = {

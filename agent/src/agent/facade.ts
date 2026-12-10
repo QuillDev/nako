@@ -129,6 +129,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         ctx.config = config;
         ctx.registry.useConfig(config);
       }
+      this.#useModuleTools(ctx);
       return ctx;
     }
 
@@ -204,6 +205,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     });
 
     ctx = { profile, profileHome, config, env, auth, registry, claudeResets: this.#claudeResets, skills, tools, mcp, modelsCache: null };
+    this.#useModuleTools(ctx);
     this.#contexts.set(profile, ctx);
 
     if ((this.#options.connectMcp ?? true) && Object.keys(config.mcp_servers ?? {}).length > 0) {
@@ -214,6 +216,12 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     }
 
     return ctx;
+  }
+
+  /** Gives a profile the tools of the modules its config turns on, and takes back the others. */
+  #useModuleTools({ profile, config, tools: { registry } }: ProfileContext): void {
+    for (const tool of registry.list()) if (tool.source?.startsWith("module:")) registry.unregister(tool.name);
+    registry.registerAll(this.#options.moduleTools?.(profile, config) ?? []);
   }
 
   async #reloadProfile(profile: string): Promise<void> {

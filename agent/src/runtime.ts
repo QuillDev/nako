@@ -184,6 +184,9 @@ export function createStubFacade(): AgentRuntimeFacade {
 
 export type RuntimeEvent = "sessions_changed" | "secrets_changed" | "providers_changed" | "mcp_changed";
 
+/** Something that happened to a thread; `to` is the thread a moved one continues in. */
+export type ThreadSignal = { event: "turn_finished" | "session_archived" | "session_moved"; profile: string; session: string; to?: string; outcome?: string };
+
 export type InboundMessage = {
   platform: string;
   chatId: string;
@@ -297,6 +300,7 @@ export class NakoRuntime {
   #profile: string;
   readonly #vaults = new Map<string, SecretsVault>();
   readonly #listeners = new Set<(event: RuntimeEvent) => void>();
+  readonly #threadListeners = new Set<(signal: ThreadSignal) => void>();
   readonly #openingChats = new Map<string, Promise<SessionRow>>();
   readonly #queues = new Map<string, Promise<unknown>>();
   readonly #asks = new Map<string, PendingAsk>();
@@ -353,6 +357,15 @@ export class NakoRuntime {
 
   emit(event: RuntimeEvent): void {
     for (const listener of this.#listeners) listener(event);
+  }
+
+  onThread(listener: (signal: ThreadSignal) => void): () => void {
+    this.#threadListeners.add(listener);
+    return () => this.#threadListeners.delete(listener);
+  }
+
+  emitThread(signal: ThreadSignal): void {
+    for (const listener of this.#threadListeners) listener(signal);
   }
 
   /** The open session for a chat on a platform, created when there is none. */
@@ -659,6 +672,7 @@ export class NakoRuntime {
       await this.store.recordUsage({ sessionId, ...output.usage });
     }
     await span("tell turn finished", async () => sink.finished?.(session, output));
+    this.emitThread({ event: "turn_finished", profile, session: sessionId, outcome: output.outcome });
     return output;
   }
 
@@ -692,6 +706,7 @@ export class NakoRuntime {
       await this.store.appendMessage({ sessionId: next.id, role: "user", content: message.content, promptImages: message.promptImages, sender: message.sender });
     }
     this.emit("sessions_changed");
+    this.emitThread({ event: "session_moved", profile, session: from.id, to: next.id });
     return this.#enqueue(next.id, () => this.#runTurn(next.id, profile, settings, sink, { text: "", attachments: [] }));
   }
 

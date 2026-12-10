@@ -524,8 +524,8 @@ fn notifications_page(_: &AppState, k: &Kit) -> El {
 fn notifications_page(s: &AppState, k: &Kit) -> El {
     let (label, about) = if cfg!(target_os = "android") {
         (
-            "Wake-up alarms",
-            "Nako can ring this phone like an alarm when something can't wait.",
+            "Notifications",
+            "Alerts when a chat finishes or needs you, and an alarm when something can't wait.",
         )
     } else {
         (

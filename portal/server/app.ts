@@ -10,6 +10,7 @@ import type { SessionRow } from "../../agent/src/db/schemas.ts";
 import type { SessionStore } from "../../agent/src/db/sessions.ts";
 import { LinkConnectionError } from "../../shared/portal-peer.ts";
 import { readThreadPage, readThreadStatus } from "../../agent/src/transports/thread-page.ts";
+import { PhoneAlerts } from "./alerts.ts";
 import { Pusher, Vapid } from "./auth/push.ts";
 import { chatRefsForHub, type ChatRefs } from "./chat-refs.ts";
 import { BadRequestError, GatewayTimeoutError } from "./errors.ts";
@@ -124,8 +125,12 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
 
   const pusher = new Pusher(undefined, store, new Vapid(join(config.data, "vapid.pem"), config.contact ?? ""));
+  const phoneAlerts = new PhoneAlerts(clock);
   const hub = new Hub(async () => null, {
-    alert: (session, title, text) => void pusher.notify(title, text, session).catch((error) => console.warn("portal: background push task failed:", error)),
+    alert: (session, title, text) => {
+      phoneAlerts.send(session, title, text);
+      void pusher.notify(title, text, session).catch((error) => console.warn("portal: background push task failed:", error));
+    },
   });
   hub.signOffOn = store.meta("signoff", "on") !== "off";
 
@@ -220,7 +225,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
     ...fileRoutes(store, origin, hub, shown),
     ...wsLoginRoutes(store, origin, sockets),
     ...locationRoutes(store, origin, location),
-    ...wakeRoutes(store, origin, wake),
+    ...wakeRoutes(store, origin, wake, phoneAlerts),
     ...ownerRoutes(store, origin, {
       hub: api,
       panel,

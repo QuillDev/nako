@@ -29,6 +29,7 @@ import { createSkillTools } from "./skills.ts";
 import { type ProcessExit, TerminalManager, createTerminalTools } from "./terminal.ts";
 import { createTodoTools } from "./todo.ts";
 import { createVisionTools } from "./vision.ts";
+import { createWakeTools } from "./wake.ts";
 import { createWebTools } from "./web.ts";
 
 export { ToolRegistry, defineTool, isContentResult, type ContentResult, type RegisteredTool } from "./registry.ts";
@@ -59,6 +60,7 @@ const DEFERRED = new Set([
   "group_add",
   "group_remove",
   "user_location",
+  "wake_owner",
 ]);
 
 export type BuiltinToolDeps = {
@@ -103,7 +105,7 @@ function optionalTools(deps: BuiltinToolDeps): RegisteredTool[] {
   if (deps.mcpSignIn) out.push(...createMcpSignInTools(deps.mcpSignIn));
   if (deps.portalDir || deps.portalApiCall) {
     const portalDeps = { portalDir: deps.portalDir ?? "", call: deps.portalApiCall, sessions: deps.sessions };
-    out.push(...createGroupTools(portalDeps), ...createLocationTools(portalDeps));
+    out.push(...createGroupTools(portalDeps), ...createLocationTools(portalDeps), ...createWakeTools(portalDeps));
   }
   return out;
 }

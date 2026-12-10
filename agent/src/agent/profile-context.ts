@@ -121,6 +121,7 @@ export const TOOLSET_BY_TOOL: Record<string, string> = {
   group_add: "groups",
   group_remove: "groups",
   user_location: "location",
+  wake_owner: "messaging",
 };
 
 export function filterToolsForToolsets(

@@ -115,7 +115,7 @@ kotlinc \
   -jvm-target 11 \
   -d "$WORK/classes.jar" \
   "$RUNE_CRATE_DIR"/android/src/main/java/dev/rune/*.kt \
-  "$ANDROID_DIR/src/bot/nako/rune/NakoActivity.kt"
+  "$ANDROID_DIR"/src/bot/nako/rune/*.kt
 
 KOTLINC_REAL="$(readlink -f "$(command -v kotlinc)")"
 KOTLIN_HOME="$(cd "$(dirname "$KOTLINC_REAL")/.." && pwd)"

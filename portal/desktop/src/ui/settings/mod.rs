@@ -522,8 +522,19 @@ fn notifications_page(_: &AppState, k: &Kit) -> El {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn notifications_page(s: &AppState, k: &Kit) -> El {
+    let (label, about) = if cfg!(target_os = "android") {
+        (
+            "Wake-up alarms",
+            "Nako can ring this phone like an alarm when something can't wait.",
+        )
+    } else {
+        (
+            "Desktop alerts",
+            "Show OS alerts when a turn finishes or needs approval while unfocused.",
+        )
+    };
     let toggle = Switch::new(s.config.notifications)
-        .label("Desktop alerts")
+        .label(label)
         .hide_label()
         .on_toggle(|s: &mut AppState| s.set_notifications(!s.config.notifications))
         .build(k);
@@ -531,17 +542,28 @@ fn notifications_page(s: &AppState, k: &Kit) -> El {
     let base = col()
         .w_full()
         .gap(8.0)
-        .child(setting_row("Desktop alerts", k, toggle))
+        .child(setting_row(label, k, toggle))
         .child(
-            text(if cfg!(target_os = "android") {
-                "Desktop alerts are only available in the native desktop app."
-            } else {
-                "Show OS alerts when a turn finishes or needs approval while unfocused."
-            })
-            .font(k.ty.small)
-            .color(k.c.text_muted)
-            .wrap(),
+            text(about)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
         );
+
+    #[cfg(target_os = "android")]
+    let base = if s.config.notifications {
+        base.child(
+            row().pt(6.0).child(
+                Button::new("Test alarm")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| s.send_cmd(BackendCmd::TestWake))
+                    .build(k),
+            ),
+        )
+    } else {
+        base
+    };
 
     #[cfg(not(target_os = "android"))]
     let base = base.child(

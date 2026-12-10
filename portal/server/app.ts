@@ -45,6 +45,7 @@ import { StateDbPool } from "./state-db.ts";
 import type { Store } from "./store/store.ts";
 import { Dictation } from "./voice/dictation.ts";
 import { Voice } from "./voice/voice.ts";
+import { WakeAlarm, wakeRoutes } from "./wake.ts";
 
 export type PortalConfig = {
   data: string;
@@ -181,6 +182,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
   const shown = new ShownFiles(clock);
   const sockets = new Sockets(api);
   const location = new LocationTracker(store, api, clock);
+  const wake = new WakeAlarm(store, clock);
   const ops = new MachineOps(config.data, home, config.hermes ?? null, api, { agentName: config.agent ?? null });
   void ops.refresh().catch((error) => console.warn("portal: reading the agent version failed:", error));
   const panel = restartPanel(store, api, ops);
@@ -218,6 +220,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
     ...fileRoutes(store, origin, hub, shown),
     ...wsLoginRoutes(store, origin, sockets),
     ...locationRoutes(store, origin, location),
+    ...wakeRoutes(store, origin, wake),
     ...ownerRoutes(store, origin, {
       hub: api,
       panel,
@@ -247,7 +250,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
     const token = readFileSync(join(config.data, "local-token"), "utf8").trim();
     let server: Server<GatewaySocket> | undefined;
     const gateway: Handler = (request) => link.handle(request, server!) as Response;
-    const app = localApp(token, { store, stateDb, hub: api, groups, chatRefs, gateway, location });
+    const app = localApp(token, { store, stateDb, hub: api, groups, chatRefs, gateway, location, wake });
     server = Bun.serve<GatewaySocket>({
       hostname: "127.0.0.1",
       port,

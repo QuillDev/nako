@@ -26,7 +26,7 @@ import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
 /** The portal this phone is signed in to, read from the settings file the Rust app saves. */
-class WakeAccount private constructor(private val origin: String, private val cookie: String) {
+class WakeAccount private constructor(val origin: String, private val cookie: String) {
     fun request(path: String): HttpURLConnection {
         val connection = URL(origin + path).openConnection() as HttpURLConnection
         connection.setRequestProperty("Cookie", cookie)
@@ -39,7 +39,7 @@ class WakeAccount private constructor(private val origin: String, private val co
     companion object {
         fun settings(context: Context) = File(context.filesDir, "nako-desktop-rune/config.json")
 
-        /** Null when signed out or when alarms are switched off. */
+        /** Null when signed out or when notifications are switched off. */
         fun load(context: Context): WakeAccount? = runCatching {
             val saved = JSONObject(settings(context).readText())
             if (!saved.optBoolean("notifications", true) || saved.isNull("origin") || saved.isNull("cookie")) return null
@@ -50,12 +50,13 @@ class WakeAccount private constructor(private val origin: String, private val co
 
 class Wake(val id: String, val title: String, val body: String)
 
-/** Holds a connection to the portal open and rings the phone when the portal sends an alarm. */
+/** Holds a connection to the portal open for its alarms, which ring the phone, and its chat alerts. */
 class WakeService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private val reports = Executors.newSingleThreadExecutor()
     private val retryNow = Semaphore(0)
     private lateinit var alarm: WakeAlarm
+    private lateinit var alerts: ChatAlerts
     private var network: Network? = null
 
     @Volatile private var closed = false
@@ -79,6 +80,7 @@ class WakeService : Service() {
     override fun onCreate() {
         super.onCreate()
         alarm = WakeAlarm(this)
+        alerts = ChatAlerts(this)
         notifications().createNotificationChannel(
             NotificationChannel(LISTENING_CHANNEL, "Connection", NotificationManager.IMPORTANCE_MIN),
         )
@@ -134,8 +136,8 @@ class WakeService : Service() {
             this, 0, Intent(this, NakoActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
         )
         val notification = Notification.Builder(this, LISTENING_CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-            .setContentTitle("Nako can wake you up")
+            .setSmallIcon(ChatAlerts.icon(this))
+            .setContentTitle("Listening for Nako")
             .setContentIntent(open)
             .setOngoing(true)
             .build()
@@ -174,7 +176,7 @@ class WakeService : Service() {
 
     /** Reads alarms until the connection drops. False when the portal no longer accepts this sign-in. */
     private fun stream(account: WakeAccount): Boolean {
-        val http = account.request("/api/wake/stream")
+        val http = account.request("/api/wake/stream?alerts=${alerts.last}")
         connection = http
         try {
             http.readTimeout = SILENT_MS.toInt()
@@ -186,7 +188,9 @@ class WakeService : Service() {
                 while (!closed) {
                     val line = reader.readLine() ?: break
                     heardAt = SystemClock.elapsedRealtime()
-                    if (line.startsWith("data: ")) onWake(JSONObject(line.substring(6)))
+                    if (!line.startsWith("data: ")) continue
+                    val json = JSONObject(line.substring(6))
+                    if (json.optString("kind") == "alert") onAlert(account, json) else onWake(json)
                 }
             }
             return true
@@ -216,6 +220,11 @@ class WakeService : Service() {
 
     private fun checkIntent(): PendingIntent =
         PendingIntent.getForegroundService(this, 1, Intent(this, WakeService::class.java), PendingIntent.FLAG_IMMUTABLE)
+
+    private fun onAlert(account: WakeAccount, json: JSONObject) {
+        // The switch may have been flipped since connecting.
+        if (WakeAccount.load(this) != null) alerts.show(account.origin, json)
+    }
 
     // Ringing
 

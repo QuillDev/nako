@@ -1,5 +1,6 @@
 /** Wake-up alarms: rings the owner's phone, over a stream it holds open, until the owner stops it. */
 import { randomUUID } from "node:crypto";
+import type { PhoneAlerts } from "./alerts.ts";
 import { BadRequestError } from "./errors.ts";
 import { cookies, httpError, json, jsonObject, readJson, requireLogin, type Handler, type Origin } from "./reply.ts";
 import type { Store } from "./store/store.ts";
@@ -86,11 +87,12 @@ export function ringFrom(alarm: WakeAlarm, raw: unknown): Wake {
   return alarm.ring(title.trim().slice(0, TITLE_MAX), typeof body === "string" ? body.trim().slice(0, BODY_MAX) : "");
 }
 
-export function wakeRoutes(store: Store, origin: Origin, alarm: WakeAlarm): Record<string, Handler> {
+export function wakeRoutes(store: Store, origin: Origin, alarm: WakeAlarm, alerts: PhoneAlerts): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
 
   function stream(request: Request) {
     const token = cookies(request).get(cookie);
+    const after = new URL(request.url).searchParams.get("alerts");
     const encoder = new TextEncoder();
     let disconnect = () => {};
     const body = new ReadableStream<Uint8Array>({
@@ -106,6 +108,9 @@ export function wakeRoutes(store: Store, origin: Origin, alarm: WakeAlarm): Reco
         // The first bytes send the headers, so the phone knows it's connected.
         write(":\n\n");
         const leave = alarm.connect((wake) => write(`data: ${JSON.stringify(wake)}\n\n`));
+        const mute = after === null ? () => {} : alerts.connect((alert) => {
+          if (store.login(token)) write(`data: ${JSON.stringify(alert)}\n\n`);
+        }, Number(after));
         const beat = setInterval(() => {
           if (store.login(token)) return write(":\n\n");
           disconnect();
@@ -114,6 +119,7 @@ export function wakeRoutes(store: Store, origin: Origin, alarm: WakeAlarm): Reco
         disconnect = () => {
           clearInterval(beat);
           leave();
+          mute();
         };
       },
       cancel: () => disconnect(),

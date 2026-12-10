@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PhoneAlerts, type PhoneAlert } from "./alerts.ts";
 import type { Hub as HubApi } from "./hub/api.ts";
 import { portal, portalOrigin } from "./reply.ts";
 import type { GroupHandlers } from "./routes/groups.ts";
@@ -18,9 +19,11 @@ function setup() {
   store.addCredential(passkey, new Uint8Array([4, 5]), 0, "phone");
   const origin = portalOrigin("https://portal.example.test");
   const alarm = new WakeAlarm(store, () => now, 20);
-  const app = portal(origin, wakeRoutes(store, origin, alarm));
+  const alerts = new PhoneAlerts(() => now);
+  const app = portal(origin, wakeRoutes(store, origin, alarm, alerts));
   const local = localApp("local-token", { store, stateDb: {} as StateDbPool, hub: {} as HubApi, groups: {} as GroupHandlers, wake: alarm });
-  const signedIn = { Origin: origin.origin, Cookie: `__Host-portal=${store.startLogin(passkey)}` };
+  const login = store.startLogin(passkey);
+  const signedIn = { Origin: origin.origin, Cookie: `__Host-portal=${login}` };
   const agent = (method: string, body?: unknown) =>
     local(new Request("http://127.0.0.1/wake", { method, headers: { Authorization: "Bearer local-token" }, body: body ? JSON.stringify(body) : undefined }));
 
@@ -29,13 +32,15 @@ function setup() {
     origin,
     signedIn,
     agent,
+    alerts,
+    signOut: () => store.endLogin(login),
     advance(seconds: number) { now += seconds; },
     ring: async (title: string) => (await (await agent("POST", { title, body: "Checkout is down." })).json()) as WakeStatus,
     report: (id: string, state: string) =>
       app(new Request(`http://127.0.0.1/api/wake/${id}`, { method: "POST", headers: signedIn, body: JSON.stringify({ state }) })),
     /** A signed-in phone holding the stream open; it answers each alarm it hears with `answer`. */
-    async phone(answer?: string) {
-      const response = await app(new Request("http://127.0.0.1/api/wake/stream", { headers: signedIn }));
+    async phone(answer?: string, query = "") {
+      const response = await app(new Request(`http://127.0.0.1/api/wake/stream${query}`, { headers: signedIn }));
       const reader = response.body!.getReader();
       const heard: Wake[] = [];
       const listening = (async () => {
@@ -133,6 +138,54 @@ test("only a signed-in owner can listen or ring", async () => {
     expect((await ctx.app(new Request("http://127.0.0.1/api/wake/test", { method: "POST", headers: signedOut }))).status).toBe(401);
     expect((await ctx.agent("POST", { title: " " })).status).toBe(400);
     expect(await (await ctx.agent("GET")).json()).toEqual({ wake: null, phones_connected: 0 });
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("a phone that asks for chat alerts gets them, and the recent ones it missed", async () => {
+  const ctx = setup();
+  try {
+    const alertsOf = (phone: { heard: unknown[] }) => (phone.heard as PhoneAlert[]).map(({ title }) => title);
+    const phone = await ctx.phone(undefined, "?alerts=0");
+    const alarmsOnly = await ctx.phone();
+    ctx.alerts.send("chat-1", "First", "done");
+    await Bun.sleep(5);
+    expect(phone.heard as unknown[]).toMatchObject([{ kind: "alert", session: "chat-1", title: "First", body: "done" }]);
+    expect(alarmsOnly.heard).toEqual([]);
+    const last = (phone.heard as unknown as PhoneAlert[])[0]!.id;
+    await phone.hangUp();
+    await alarmsOnly.hangUp();
+
+    ctx.alerts.send("chat-1", "Second", "done");
+    ctx.alerts.send("chat-2", "Third", "needs your ok");
+    const back = await ctx.phone(undefined, `?alerts=${last}`);
+    expect(alertsOf(back)).toEqual(["Second", "Third"]);
+    await back.hangUp();
+
+    const fresh = await ctx.phone(undefined, "?alerts=0");
+    expect(alertsOf(fresh)).toEqual([]);
+    await fresh.hangUp();
+
+    ctx.advance(31 * 60);
+    const late = await ctx.phone(undefined, `?alerts=${last}`);
+    expect(alertsOf(late)).toEqual([]);
+    await late.hangUp();
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("a phone that signs out while listening gets no more chat alerts", async () => {
+  const ctx = setup();
+  try {
+    const phone = await ctx.phone(undefined, "?alerts=0");
+    ctx.alerts.send("chat-1", "Before", "done");
+    ctx.signOut();
+    ctx.alerts.send("chat-1", "After", "done");
+    await Bun.sleep(5);
+    expect((phone.heard as unknown as PhoneAlert[]).map(({ title }) => title)).toEqual(["Before"]);
+    await phone.hangUp();
   } finally {
     ctx.cleanup();
   }

@@ -118,6 +118,11 @@ pub fn start() {
         app
     };
 
+    #[cfg(target_os = "android")]
+    let app = app
+        .on_open_url(|s, url, tx| s.open_notification(url, tx))
+        .on_visibility(|s, visible, _| s.set_on_screen(visible));
+
     let handle = app.handle();
     let _ = WAKE_SLOT.set(handle.clone());
 

@@ -386,8 +386,10 @@ pub struct AppState {
     pub auth_error: Option<String>,
     /// Web: the sign-in address the page opened with (first-passkey setup or desktop approval).
     pub auth_link: Option<crate::links::AuthLink>,
-    /// Web: the chat, settings page or docs the page address named at start, opened once signed in.
+    /// The chat, settings page or docs to open once signed in: the web page's address, or a tapped notification.
     pub start_link: Option<String>,
+    /// False while the app is in the background, when its chat isn't being read.
+    pub on_screen: bool,
     /// Web: set while opening what the address already names, so it isn't rewritten.
     opening_address: bool,
     pub banner_error: Option<String>,
@@ -541,6 +543,7 @@ impl AppState {
             auth_error,
             auth_link,
             start_link,
+            on_screen: true,
             opening_address: false,
             banner_error: None,
             sessions: Vec::new(),
@@ -1061,7 +1064,7 @@ impl AppState {
         self.restore_draft("new");
         self.send_cmd(BackendCmd::Watch {
             session: None,
-            looking: true,
+            looking: self.on_screen,
         });
         tx.settle();
         tx.set_title("Nako");
@@ -1137,7 +1140,7 @@ impl AppState {
             tx.scroll_to_bottom_instant("chat-scroll");
             self.send_cmd(BackendCmd::Watch {
                 session: Some(id.clone()),
-                looking: true,
+                looking: self.on_screen,
             });
             self.send_cmd(BackendCmd::LoadSession {
                 id,
@@ -1150,7 +1153,7 @@ impl AppState {
             self.loading_session = true;
             self.send_cmd(BackendCmd::Watch {
                 session: Some(id.clone()),
-                looking: true,
+                looking: self.on_screen,
             });
             self.send_cmd(BackendCmd::LoadSession {
                 id,
@@ -1280,6 +1283,29 @@ impl AppState {
             self.open_link(hash, tx);
             self.opening_address = false;
         }
+    }
+
+    /// Opens the chat of a tapped notification, once signed in.
+    #[cfg(target_os = "android")]
+    pub fn open_notification(&mut self, url: &str, tx: &mut Tx) {
+        if self.me.is_some() {
+            self.open_address(url, tx);
+        } else {
+            self.start_link = Some(url.to_owned());
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn set_on_screen(&mut self, on_screen: bool) {
+        self.on_screen = on_screen;
+        let session = match &self.route {
+            ActiveRoute::Chat(id) => Some(id.clone()),
+            _ => None,
+        };
+        self.send_cmd(BackendCmd::Watch {
+            session,
+            looking: on_screen,
+        });
     }
 
     pub fn open_link(&mut self, url: &str, tx: &mut Tx) {

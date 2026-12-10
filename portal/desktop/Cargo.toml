@@ -30,6 +30,7 @@ tokio = { version = "1", features = ["fs", "rt-multi-thread", "macros", "time", 
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 
 [target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))'.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "e5e151dadc258a194537bc63138b71a82318764d", default-features = false, features = ["native-file-dialog"] }
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "e5e151dadc258a194537bc63138b71a82318764d" }
 crc32fast = "1"
 flate2 = "1"

@@ -270,7 +270,6 @@ class TestHub {
 test("the portal keeps streaming and accepting messages through failed and successive cutovers", async () => {
   const { root, portal, serve, release, handoff, newest, listener } = await setup(() => new TestHub(), true);
   const { hub, link } = portal;
-  hub.signOffOn = false;
   serve(release("1.0"));
   await until(() => link.build?.version === "1.0" && existsSync(join(root, "home", "gateway-control.json")));
   const origin = await listener;
@@ -345,7 +344,6 @@ test("the portal keeps streaming and accepting messages through failed and succe
 
 test("retiring and serving turns both stay working after the portal restarts", async () => {
   const { root, portal, serve, release, handoff } = await setup(() => new TestHub(), true);
-  portal.hub.signOffOn = false;
   serve(release("1.0"));
   await until(() => portal.link.build?.version === "1.0" && existsSync(join(root, "home", "gateway-control.json")));
 
@@ -362,7 +360,6 @@ test("retiring and serving turns both stay working after the portal restarts", a
   const port = portal.server.port!;
   await portal.server.stop(true);
   const restarted = new TestHub(port);
-  restarted.hub.signOffOn = false;
   cleanups.push(() => restarted.server.stop(true));
 
   await until(() => restarted.link.connected);

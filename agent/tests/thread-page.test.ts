@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { openDatabase } from "../src/db/database.ts";
 import { SessionStore } from "../src/db/sessions.ts";
-import { lastThreadReply, projectThread, readThreadPage, readThreadStatus } from "../src/transports/thread-page.ts";
+import { projectThread, readThreadPage, readThreadStatus } from "../src/transports/thread-page.ts";
 import { forApp, openedMessages } from "../../shared/transcript.ts";
 
 test("bounded raw pages reconstruct a Notifications transcript across sparse ids and a tool-heavy turn", async () => {
@@ -51,9 +51,6 @@ test("bounded raw pages reconstruct a Notifications transcript across sparse ids
       { name: "read", context: "second", result: "second result" },
     ]);
     expect(status.messages.filter(m => m.role !== "tool").map(m => m.text)).toEqual(["Original question", "Working", "More work", "Done"]);
-    expect(await lastThreadReply(store, session.id)).toBe(""); // Last projected row is the private notice.
-    await append("assistant", "New reply <signoff>new line</signoff>");
-    expect(await lastThreadReply(store, session.id)).toBe("New reply <signoff>new line</signoff>");
   } finally {
     await db.close();
   }

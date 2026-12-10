@@ -188,7 +188,6 @@ test("snooze refuses inbox and past times, stays quiet while snoozed, and notifi
           ? [{ id: "s1", chat_id: "c1", title: "Follow up on billing", started_at: now - 3600, snoozed_until: state.snoozedUntil }]
           : [];
       }
-      if (method === "last_reply" || method === "sign_off") return "";
       return null;
     },
     {

@@ -22,7 +22,6 @@ const GatewayLog = lazy(() => import("./gateway-log").then(m => ({ default: m.Ga
 const AgentErrors = lazy(() => import("./agent-errors").then(m => ({ default: m.AgentErrors })))
 const McpSettings = lazy(() => import("./mcp").then(m => ({ default: m.McpSettings })))
 const ProvidersSettings = lazy(() => import("./providers").then(m => ({ default: m.ProvidersSettings })))
-const SignOffSettings = lazy(() => import("./sign-off-settings").then(m => ({ default: m.SignOffSettings })))
 const SlackJudgeSettings = lazy(() => import("./slack-judge-settings").then(m => ({ default: m.SlackJudgeSettings })))
 const CommentJudgeSettings = lazy(() => import("./comment-judge-settings").then(m => ({ default: m.CommentJudgeSettings })))
 const DesktopsSettings = lazy(() => import("./desktops").then(m => ({ default: m.DesktopsSettings })))
@@ -197,10 +196,7 @@ export function Settings({ portal, page }: { portal: Portal; page: string | null
       </Row>
     ),
     nako: (
-      <>
-        <div className="flex min-h-20 flex-col gap-2"><Suspense fallback={<SettingsLoading page="signoff" rows={2} />}><SignOffSettings onError={setError} /></Suspense></div>
-        <ProfileRows onError={setError} />
-      </>
+      <ProfileRows onError={setError} />
     ),
     errors: <AgentErrors />,
     logs: <GatewayLog />,

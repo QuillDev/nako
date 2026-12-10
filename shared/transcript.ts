@@ -73,7 +73,7 @@ export function forApp(message: unknown): Row {
 }
 
 export const isSilenceMarker = (text: unknown) =>
-  typeof text === "string" && SILENCE_MARKERS.has(text.trim().toUpperCase().split(/\s+/).join(" "));
+  typeof text === "string" && SILENCE_MARKERS.has(splitSignOff(text)[0].toUpperCase().split(/\s+/).join(" "));
 
 export function withoutQuietReplies(messages: unknown): unknown[] {
   if (!Array.isArray(messages)) throw new TypeError("messages must be an array");

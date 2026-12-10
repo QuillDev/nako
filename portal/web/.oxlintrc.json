@@ -160,7 +160,6 @@
         "src/components/portal/processes.tsx",
         "src/components/portal/providers.tsx",
         "src/components/portal/settings.tsx",
-        "src/components/portal/sign-off-settings.tsx",
         "src/components/portal/usage-settings.tsx",
         "src/lib/environments.ts",
         "src/lib/machine-load.ts",

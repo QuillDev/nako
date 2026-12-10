@@ -236,15 +236,3 @@ export async function readThreadStatus(store: SessionStore, session: SessionRow,
   return { title: session.title, source: session.source, last_active: await store.lastShownTimestamp(session.id),
     messages: [...window, ...selected].toSorted((a, b) => Number(a.row_id) - Number(b.row_id)) };
 }
-
-export async function lastThreadReply(store: SessionStore, session: string) {
-  let before: number | null = null;
-  for (;;) {
-    const batch = await store.getMessageWindow(session, { before, after: null, limit: 1, kind: "projected" });
-    const [last] = projectThread(batch.rows, new Map(), false);
-    if (last?.role !== "assistant") return "";
-    if (!await answersPrivateNotice(store, session, last)) return last.text;
-    if (!batch.more) return "";
-    before = batch.rows[0]!.id;
-  }
-}

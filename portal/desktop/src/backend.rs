@@ -211,10 +211,6 @@ pub enum BackendCmd {
     RemovePasskey {
         id: String,
     },
-    LoadSignoff,
-    SetSignoff {
-        on: bool,
-    },
     LoadProfiles,
     SetProfile {
         profile: String,
@@ -547,7 +543,6 @@ pub enum BackendEvent {
 
     // Settings events
     PasskeysLoaded(Vec<Passkey>),
-    SignoffLoaded(bool),
     ProfilesLoaded(ProfilesState),
     SlackJudgeLoaded(Option<ModelChoice>),
     VoiceLoaded(Option<VoiceSettings>),
@@ -2135,36 +2130,6 @@ async fn run_worker(
                             emit(BackendEvent::Error(e));
                         } else if let Ok(keys) = c.get_json::<Vec<Passkey>>("/api/passkeys").await {
                             emit(BackendEvent::PasskeysLoaded(keys));
-                        }
-                    });
-                }
-            }
-
-            BackendCmd::LoadSignoff => {
-                if let Some(c) = creds.clone() {
-                    let emit = emit.clone();
-                    spawn_task(async move {
-                        if let Ok(v) = c.get_json::<Value>("/api/signoff").await {
-                            let on = v.get("on").and_then(|b| b.as_bool()).unwrap_or(true);
-                            emit(BackendEvent::SignoffLoaded(on));
-                        }
-                    });
-                }
-            }
-
-            BackendCmd::SetSignoff { on } => {
-                if let Some(c) = creds.clone() {
-                    let emit = emit.clone();
-                    spawn_task(async move {
-                        match c
-                            .post_json::<Value>("/api/signoff", json!({ "on": on }))
-                            .await
-                        {
-                            Ok(v) => {
-                                let saved = v.get("on").and_then(|b| b.as_bool()).unwrap_or(on);
-                                emit(BackendEvent::SignoffLoaded(saved));
-                            }
-                            Err(e) => emit(BackendEvent::Error(e)),
                         }
                     });
                 }

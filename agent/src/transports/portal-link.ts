@@ -6,7 +6,7 @@
  * the hub what happens in portal threads. Frames are JSON: a call is `{id, call, args}`, its
  * answer `{id, result}` or `{id, error, type}` where `type` is "value", "connection" or "other".
  */
-import { lastThreadReply, readThreadPage, readThreadStatus } from "./thread-page.ts";
+import { readThreadPage, readThreadStatus } from "./thread-page.ts";
 export { projectThread } from "./thread-page.ts";
 import { randomUUID } from "node:crypto";
 import { readBuildInfo } from "../build-info.ts";
@@ -564,10 +564,6 @@ export class PortalLink {
         const row = await this.#addressedSession(String(session));
         return row && row.source !== "tool" ? readThreadStatus(store, row, Math.min(50, Math.max(1, last)), Math.min(50, Math.max(0, tools))) : null;
       },
-      last_reply: async (session: string) => {
-        const row = await this.#addressedSession(String(session));
-        return row && row.source !== "tool" ? lastThreadReply(store, row.id) : "";
-      },
       chat_of: async (session: string) => {
         const row = await rt.store.getSession(String(session));
         return row?.source === "portal" ? row.chat_id : null;
@@ -789,7 +785,6 @@ export class PortalLink {
       return rt.facade.signIns;
     };
     return {
-      sign_off: () => null,
       profiles: () => ({ profile: rt.profile, profiles: rt.profiles() }),
       use_profile: async (name: string) => {
         await refusing(() => rt.useProfile(String(name)));

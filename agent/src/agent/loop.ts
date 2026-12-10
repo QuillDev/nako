@@ -425,8 +425,7 @@ class TurnRunner {
     } finally {
       this.#writingNote = false;
     }
-    // Portal replies end with a sign-off line; a note isn't a reply.
-    const note = output.text.replace(/<signoff>[\s\S]*?<\/signoff>/g, "").trim();
+    const note = output.text.trim();
     if (!note) return false;
     // Kept for the record but not drawn: the next thread shows the note where the two meet.
     await store.appendMessage({ sessionId, role: "user", content: instruction, sender: { type: "agent", id: null }, displayKind: HANDOFF_HIDDEN });

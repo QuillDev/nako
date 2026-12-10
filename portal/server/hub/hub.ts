@@ -37,7 +37,6 @@ export class Hub {
   inboxes: Set<string> | null = null;
   connected = true;
   hermesBuild: Json = null;
-  signOffOn = true;
   shownSticker: StickerFrame | null = null;
   readonly tasks = new Set<Promise<void>>();
   readonly #warn: (message: string, error: unknown) => void;
@@ -60,7 +59,6 @@ export class Hub {
         get backend() { return self.backend; },
         status: this.status,
         titles: this.titles,
-        get signOffOn() { return self.signOffOn; },
         setStatus: (session, status, archived) => this.setStatus(session, status, archived),
         broadcast: (message) => this.broadcast(message),
         publish: (session, message) => this.publish(session, message),
@@ -510,8 +508,6 @@ export class Hub {
   streamingSession(chat: string) { return this.#turns.streamingSession(chat); }
   turnStarted(chat: string) { return this.#turns.turnStarted(chat); }
   turnFinished(chat: string, outcome: unknown) { return this.#turns.turnFinished(chat, outcome); }
-  signOff(session: string, sent: unknown) { return this.#turns.signOff(session, sent); }
-  lastReply(session: string) { return this.#turns.lastReply(session); }
   tool(session: string, callId: unknown, name: unknown, context: unknown, state: unknown) { return this.#turns.tool(session, callId, name, context, state); }
   messageSteered(chat: string, messageId: unknown, rowId: unknown = null) { return this.#turns.messageSteered(chat, messageId, rowId); }
   syncTurns(turns: unknown) { return this.#turns.syncTurns(turns); }

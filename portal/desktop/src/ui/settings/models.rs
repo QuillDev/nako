@@ -297,25 +297,9 @@ fn preset_row(s: &AppState, preset: &ModelPreset, k: &Kit) -> El {
         .child(actions)
 }
 
-/// How replies come out: the signoff, and whether and how fast they're read aloud.
+/// Whether and how fast replies are read aloud.
 fn replies_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut out = col().w_full().gap(6.0).child(section_heading("Replies", k));
-
-    out = out.child(setting_row(
-        "Reply signoff",
-        k,
-        Switch::new(s.settings.signoff_on)
-            .label("Reply signoff")
-            .hide_label()
-            .on_toggle(|s: &mut AppState| {
-                let on = !s.settings.signoff_on;
-                s.settings.signoff_on = on;
-                if !s.demo_mode {
-                    s.send_cmd(BackendCmd::SetSignoff { on });
-                }
-            })
-            .build(k),
-    ));
 
     let Some(ref voice) = s.settings.voice else {
         return out;

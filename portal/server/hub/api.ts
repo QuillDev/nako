@@ -32,7 +32,6 @@ export type EventPayloads = {
   "gateway.message": { id: string; text: string };
   tool: LiveTool;
   "turn.synced": { running: true; live: LiveView; queued: QueuedMessage[] };
-  signoff: { text: string };
 };
 export type EventFrame = { [T in keyof EventPayloads]: { session: string; kind: "event"; type: T; payload: EventPayloads[T] } }[keyof EventPayloads];
 
@@ -116,7 +115,6 @@ export interface Hub {
   readonly queued: Map<string, QueuedMessage[]>;
   connected: boolean;
   hermesBuild: Json;
-  signOffOn: boolean;
   readonly turnSessions: Map<string, [string, number]>;
   readonly commandTurns: Set<string>;
 

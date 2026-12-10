@@ -1,4 +1,4 @@
-/** Profile model and sign-off controls, machine load, and voice generation routes. */
+/** Profile model controls, machine load, and voice generation routes. */
 import { isRecord } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
 import type { MachineLoad } from "../machine/machine_load.ts";
@@ -7,7 +7,7 @@ import type { Store } from "../store/store.ts";
 import type { Voice } from "../voice/voice.ts";
 import { connected, type GroupHandlers } from "./groups.ts";
 
-type MiscHub = Pick<Hub, "backend" | "connected" | "models" | "signOffOn" | "secret">;
+type MiscHub = Pick<Hub, "backend" | "connected" | "models" | "secret">;
 export type MiscServices = {
   machineLoad: MachineLoad | null;
   voice: Voice;
@@ -61,15 +61,6 @@ export function miscRoutes(store: Store, origin: Origin, hub: MiscHub, services:
       return json(await hub.backend("comment_watch_add", file, home));
     }),
     "DELETE /api/comment-watch/{id}": auth(async (_request, params) => json({ removed: await hub.backend("comment_watch_remove", params.id!) })),
-    "GET /api/signoff": auth(() => json({ on: hub.signOffOn })),
-    "POST /api/signoff": auth(async (request) => {
-      const body = jsonObject(await readJson(request));
-      if (Object.hasOwn(body, "on")) {
-        hub.signOffOn = Boolean(body.on);
-        store.setMeta("signoff", hub.signOffOn ? "on" : "off");
-      }
-      return json({ on: hub.signOffOn });
-    }),
     "GET /api/machine-load": auth(() => {
       if (services.machineLoad === null) throw httpError(404, "machine load isn't available here");
       return json(services.machineLoad.read());

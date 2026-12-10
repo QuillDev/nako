@@ -17,7 +17,6 @@ export type TurnHost = {
   readonly backend: AgentCall;
   readonly status: Map<string, ChatStatus>;
   readonly titles: Map<string, unknown>;
-  readonly signOffOn: boolean;
   setStatus(session: string, status: ChatStatus, archived?: boolean | null): Promise<void>;
   broadcast(message: Frame): Promise<void>;
   publish(session: string, message: Record<string, unknown>): Promise<void>;
@@ -152,29 +151,6 @@ export class TurnTracker {
       this.host.notify(session, title, "hit an error");
     } else if (outcome === "success") {
       if (!quiet) this.host.notify(session, title, preview(reply) || "done");
-      if (this.host.signOffOn) this.host.spawn(() => this.signOff(session, reply));
-    }
-  }
-
-  async signOff(session: string, sent: unknown) {
-    let line: unknown;
-    try {
-      const reply = (await this.lastReply(session)) || sent;
-      const [clean, own] = splitSignOff(reply);
-      line = own;
-      if (!line && clean.trim()) line = await this.host.backend("sign_off", clean);
-    } catch {
-      return;
-    }
-    if (line && !this.running.has(session)) await this.host.event(session, "signoff", { text: line });
-  }
-
-  async lastReply(session: string) {
-    try {
-      return await this.host.backend("last_reply", session);
-    } catch (error) {
-      if (error instanceof BadRequestError && error.message === "no such call: last_reply") return "";
-      throw error;
     }
   }
 

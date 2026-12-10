@@ -232,7 +232,6 @@ pub struct SettingsState {
     pub passkeys: Vec<Passkey>,
     pub passkeys_loaded: bool,
     // Nako / Models
-    pub signoff_on: bool,
     pub profiles: Option<ProfilesState>,
     pub slack_judge: Option<ModelChoice>,
     pub voice: Option<VoiceSettings>,
@@ -610,10 +609,7 @@ impl AppState {
             group_picker_input: TextEdit::default(),
             group_rename_input: TextEdit::default(),
             lightbox: LightboxState::new(),
-            settings: SettingsState {
-                signoff_on: true,
-                ..SettingsState::default()
-            },
+            settings: SettingsState::default(),
             docs: DocsState::default(),
             image_cache,
             avatar_image,
@@ -1346,7 +1342,6 @@ impl AppState {
                 self.send_cmd(BackendCmd::LoadPasskeys);
             }
             SettingsPage::Models => {
-                self.send_cmd(BackendCmd::LoadSignoff);
                 self.send_cmd(BackendCmd::LoadProfiles);
                 self.send_cmd(BackendCmd::LoadSlackJudge);
                 self.send_cmd(BackendCmd::RefreshModelPicks);
@@ -3269,9 +3264,6 @@ impl AppState {
             BackendEvent::PasskeysLoaded(keys) => {
                 self.settings.passkeys = keys;
                 self.settings.passkeys_loaded = true;
-            }
-            BackendEvent::SignoffLoaded(on) => {
-                self.settings.signoff_on = on;
             }
             BackendEvent::ProfilesLoaded(p) => {
                 self.settings.profiles = Some(p);

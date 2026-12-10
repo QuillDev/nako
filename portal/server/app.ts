@@ -132,7 +132,6 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
       void pusher.notify(title, text, session).catch((error) => console.warn("portal: background push task failed:", error));
     },
   });
-  hub.signOffOn = store.meta("signoff", "on") !== "off";
 
   const link = new GatewayLink({
     defaultHome: home,

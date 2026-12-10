@@ -551,7 +551,7 @@ fn notifications_page(s: &AppState, k: &Kit) -> El {
                 .control_size(ControlSize::Small)
                 .on_press(|s: &mut AppState| {
                     let note = rune_notify::Notification::new("nako-test", "Nako Desktop")
-                        .body("Native Rune notifications are working.")
+                        .body("Native notifications are working.")
                         .sound(true);
                     if rune_notify::post(&note) {
                         s.settings.notice = Some("Test notification sent".to_owned());

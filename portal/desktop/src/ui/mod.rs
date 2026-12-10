@@ -30,6 +30,8 @@ const DRAWER_FLICK_WINDOW_SECS: f64 = 0.15;
 const DRAWER_FLICK_DISTANCE: f32 = 24.0;
 const DRAWER_STALE_FLICK_SECS: f64 = 0.1;
 const DRAWER_COMMIT: f32 = 1.0 / 3.0;
+/// Touches handled in one frame share its clock, so a swipe is never timed as shorter than this.
+const DRAWER_MIN_FLICK_SECS: f32 = 1.0 / 60.0;
 
 #[derive(Clone, Copy, Default)]
 struct DrawerDragState {
@@ -110,8 +112,9 @@ pub fn mobile_drawer_width(viewport_w: f32) -> f32 {
     (viewport_w * 0.85).clamp(240.0, 384.0).min(viewport_w.max(1.0))
 }
 
-/// Velocity in pt/s over the last `DRAWER_FLICK_WINDOW_SECS` of `(offset, at)` samples, stopping
-/// at any reversal over 2 pt so a change of direction reflects the final flick.
+/// Velocity in pt/s over the last `DRAWER_FLICK_WINDOW_SECS` of `(offset, at)` samples. A change
+/// of direction that then travels `DRAWER_FLICK_DISTANCE` is the flick, so only it is measured; a
+/// shorter one is the finger recoiling as it lifts and counts as part of the swipe before it.
 fn drawer_flick_speed(samples: &[(f32, f64)], end_at: f64) -> f32 {
     let Some(&(last_offset, last_at)) = samples.last() else {
         return 0.0;
@@ -119,27 +122,27 @@ fn drawer_flick_speed(samples: &[(f32, f64)], end_at: f64) -> f32 {
     if samples.len() < 2 || end_at - last_at > DRAWER_STALE_FLICK_SECS {
         return 0.0;
     }
-    let mut first = samples.len() - 1;
+    let mut window_start = samples.len() - 1;
+    let mut turn = None;
     let mut dir = 0.0;
     for i in (0..samples.len() - 1).rev() {
         if last_at - samples[i].1 > DRAWER_FLICK_WINDOW_SECS {
             break;
         }
         let step = samples[i + 1].0 - samples[i].0;
-        if step.abs() > 2.0 {
+        if turn.is_none() && step.abs() > 2.0 {
             if dir != 0.0 && step.signum() != dir {
-                break;
+                turn = Some(i + 1);
             }
             dir = step.signum();
         }
-        first = i;
+        window_start = i;
     }
-    let dt = (last_at - samples[first].1) as f32;
-    if dt > 0.0 {
-        (last_offset - samples[first].0) / dt
-    } else {
-        0.0
-    }
+    let first = turn
+        .filter(|&at| (last_offset - samples[at].0).abs() >= DRAWER_FLICK_DISTANCE)
+        .unwrap_or(window_start);
+    let dt = ((last_at - samples[first].1) as f32).max(DRAWER_MIN_FLICK_SECS);
+    (last_offset - samples[first].0) / dt
 }
 
 fn rect_contains(r: [f32; 4], x: f32, y: f32) -> bool {
@@ -485,10 +488,7 @@ fn main_shell(
                         let offset = (st.start_offset + d.dx).clamp(0.0, drawer_w);
                         st.last_offset = offset;
                         let mut samples = drag_slot.samples.borrow_mut();
-                        match samples.last_mut() {
-                            Some(last) if last.1 >= now => last.0 = offset,
-                            _ => samples.push((offset, now)),
-                        }
+                        samples.push((offset, now));
                         let stale = samples
                             .iter()
                             .take_while(|sample| sample.1 < now - DRAWER_FLICK_WINDOW_SECS)

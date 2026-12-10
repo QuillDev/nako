@@ -575,6 +575,8 @@ pub enum BackendEvent {
     // Native app self-updater
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     AppUpdate(AppUpdateState),
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    QuitForUpdate,
 
     // Server / portal release updater (`/api/release`)
     ServerReleaseLoaded(Option<ServerReleaseState>),
@@ -620,7 +622,7 @@ impl BackendBridge {
     }
 }
 
-struct SessionCreds {
+pub(crate) struct SessionCreds {
     origin: String,
     #[cfg(not(target_arch = "wasm32"))]
     cookie: Option<String>,
@@ -629,7 +631,7 @@ struct SessionCreds {
 
 impl SessionCreds {
     #[cfg(not(target_arch = "wasm32"))]
-    fn new(origin: String, cookie: Option<String>) -> Self {
+    pub(crate) fn new(origin: String, cookie: Option<String>) -> Self {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(UA));
         if let Ok(val) = HeaderValue::from_str(&origin) {
@@ -817,6 +819,10 @@ enum DictationWorkerMsg {
 const RELEASE_POLL_IDLE_MS: u64 = 60_000;
 const RELEASE_POLL_UPDATING_MS: u64 = 3_000;
 const RELEASE_CHECK_SHOW_MS: u64 = 3_000;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+const SERVER_UPDATE_WAIT_POLL_MS: u64 = 1_500;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+const SERVER_UPDATE_WAIT_MAX_SECS: u64 = 90;
 
 enum ReleasePollWake {
     Updating { from: Option<String> },
@@ -833,6 +839,8 @@ async fn run_worker(
     let mut signin_abort: Option<tokio::task::AbortHandle> = None;
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     let update_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    let install_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     let staged_update: std::sync::Arc<tokio::sync::Mutex<Option<(String, PathBuf)>>> =
         std::sync::Arc::new(tokio::sync::Mutex::new(None));
@@ -2914,6 +2922,7 @@ async fn run_worker(
                     auto_updater_started = true;
                     let emit = emit.clone();
                     let busy = update_busy.clone();
+                    let installing = install_in_flight.clone();
                     let staged = staged_update.clone();
                     spawn_task(async move {
                         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -2922,6 +2931,7 @@ async fn run_worker(
                                 false,
                                 emit.clone(),
                                 busy.clone(),
+                                installing.clone(),
                                 staged.clone(),
                             )
                             .await;
@@ -2935,9 +2945,10 @@ async fn run_worker(
                 {
                     let emit = emit.clone();
                     let busy = update_busy.clone();
+                    let installing = install_in_flight.clone();
                     let staged = staged_update.clone();
                     spawn_task(async move {
-                        run_app_update_check(manual, emit, busy, staged).await;
+                        run_app_update_check(manual, emit, busy, installing, staged).await;
                     });
                 }
                 #[cfg(any(target_arch = "wasm32", target_os = "android"))]
@@ -2950,14 +2961,19 @@ async fn run_worker(
             } => {
                 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
                 {
+                    if install_in_flight.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        continue;
+                    }
                     let emit = emit.clone();
                     let c = creds.clone();
                     let wake = release_poll_wake.clone();
                     let update_gen = release_update_gen.clone();
+                    let installing = install_in_flight.clone();
                     spawn_task(async move {
                         emit(BackendEvent::AppUpdate(AppUpdateState::Installing {
                             version: version.clone(),
                         }));
+                        let mut waited_for_server = false;
                         if update_server_first
                             && let Some(c) = c
                         {
@@ -2968,7 +2984,8 @@ async fn run_worker(
                             {
                                 Ok(rel) => {
                                     update_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                                    if rel.updating
+                                    let server_updating = rel.updating;
+                                    if server_updating
                                         && let Some(ref w) = wake
                                     {
                                         let _ = w.send(ReleasePollWake::Updating {
@@ -2977,6 +2994,15 @@ async fn run_worker(
                                     }
                                     emit(BackendEvent::ServerReleaseUpdateError(None));
                                     emit(BackendEvent::ServerReleaseLoaded(Some(rel)));
+                                    if server_updating {
+                                        wait_for_server_release_update(
+                                            &c,
+                                            Duration::from_millis(SERVER_UPDATE_WAIT_POLL_MS),
+                                            Duration::from_secs(SERVER_UPDATE_WAIT_MAX_SECS),
+                                        )
+                                        .await;
+                                        waited_for_server = true;
+                                    }
                                 }
                                 Err(e) if e != "401" => {
                                     emit(BackendEvent::ServerReleaseUpdateError(Some(e)));
@@ -2984,18 +3010,23 @@ async fn run_worker(
                                 Err(_) => {}
                             }
                         }
-                        // Give the UI one beat to paint the "Updating" overlay before swap + exit.
-                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        if !waited_for_server {
+                            // Give the UI one beat to paint the "Updating" overlay before swap + quit.
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                        }
                         let path = PathBuf::from(staged_path);
                         let res = tokio::task::spawn_blocking(move || {
-                            updater::apply_and_relaunch(&path)
+                            updater::prepare_update_relaunch(&path)
                         })
                         .await
                         .map_err(|e| format!("Updater task failed: {e}"))
                         .and_then(|inner| inner);
                         match res {
-                            Ok(()) => std::process::exit(0),
-                            Err(msg) => emit(BackendEvent::AppUpdate(AppUpdateState::Error(msg))),
+                            Ok(()) => emit(BackendEvent::QuitForUpdate),
+                            Err(msg) => {
+                                installing.store(false, std::sync::atomic::Ordering::Release);
+                                emit(BackendEvent::AppUpdate(AppUpdateState::Error(msg)));
+                            }
                         }
                     });
                 }
@@ -3173,14 +3204,38 @@ async fn run_server_release_poll(
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub(crate) async fn wait_for_server_release_update(
+    c: &SessionCreds,
+    poll_interval: Duration,
+    timeout: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        tokio::time::sleep(poll_interval.min(deadline - now)).await;
+        match c.get_json_status::<ServerReleaseState>("/api/release").await {
+            Ok(rel) if !rel.updating => return,
+            Err((401 | 404, _)) => return,
+            Ok(_) | Err(_) => {
+                // Still updating, or portal is restarting mid-swap.
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 async fn run_app_update_check(
     manual: bool,
     emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
     busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    installing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     staged: std::sync::Arc<tokio::sync::Mutex<Option<(String, PathBuf)>>>,
 ) {
     use std::sync::atomic::Ordering;
-    if busy.swap(true, Ordering::AcqRel) {
+    if installing.load(Ordering::Acquire) || busy.swap(true, Ordering::AcqRel) {
         return;
     }
     if manual {
@@ -3188,15 +3243,23 @@ async fn run_app_update_check(
     }
     let already = staged.lock().await.clone();
     let emit_dl = emit.clone();
+    let installing_dl = installing.clone();
     let result = updater::check_and_stage(
         already.as_ref().map(|(v, p)| (v.as_str(), p.as_path())),
         move |version| {
-            emit_dl(BackendEvent::AppUpdate(AppUpdateState::Downloading {
-                version,
-            }));
+            if !installing_dl.load(Ordering::Acquire) {
+                emit_dl(BackendEvent::AppUpdate(AppUpdateState::Downloading {
+                    version,
+                }));
+            }
         },
     )
     .await;
+
+    if installing.load(Ordering::Acquire) {
+        busy.store(false, Ordering::Release);
+        return;
+    }
 
     match result {
         Ok(updater::CheckOutcome::Ready {

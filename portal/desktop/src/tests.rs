@@ -2680,3 +2680,232 @@ fn lightbox_gallery_navigation_zoom_swipe_and_dismiss() {
     rt.frame(1.0 / 60.0);
     assert!(matches!(rt.state.modal, ActiveModal::None));
 }
+
+#[test]
+fn updater_handoff_swaps_and_spawns_with_relaunch_after_pid_and_cleans_backup_artifacts() {
+    use crate::updater::{
+        RelaunchTarget, apply_update_for, cleanup_dir_artifacts, spawn_relaunched,
+    };
+    use std::ffi::OsString;
+
+    let dir = std::env::temp_dir().join(format!("nako-handoff-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let target_exe = dir.join("nako-desktop-rune");
+    let staged = dir.join(".nako-update-0.2.0.new");
+    let marker = dir.join("relaunched.txt");
+
+    std::fs::write(&target_exe, b"#!/bin/sh\necho old\n").expect("write v1");
+    let v2_script = format!(
+        "#!/bin/sh\nprintf '%s|%s\\n' \"$RUNE_RELAUNCH_AFTER\" \"$*\" > \"{}\"\n",
+        marker.display()
+    );
+    std::fs::write(&staged, v2_script.as_bytes()).expect("write v2");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod v2");
+    }
+
+    let target = apply_update_for(&staged, &target_exe).expect("apply_update_for succeeds");
+    assert_eq!(
+        target,
+        RelaunchTarget {
+            exe: target_exe.clone(),
+            bundle: None,
+        }
+    );
+    assert!(!staged.exists(), "staged file should be moved into target");
+
+    #[cfg(unix)]
+    {
+        spawn_relaunched(&target, &[OsString::from("--from-update")], 424_242)
+            .expect("spawn_relaunched succeeds");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let recorded = std::fs::read_to_string(&marker).expect("read relaunch marker");
+        assert_eq!(recorded.trim(), "424242|--from-update");
+    }
+
+    // Leftover `.old`, pid-stamped `.old.<pid>`, and `.part` artifacts are all removed.
+    let old_plain = dir.join("nako-desktop-rune.old");
+    let old_pid = dir.join("nako-desktop-rune.old.9999");
+    let part = dir.join(".nako-update-0.2.0.part");
+    std::fs::write(&old_plain, b"old").expect("write .old");
+    std::fs::write(&old_pid, b"old-pid").expect("write .old.<pid>");
+    std::fs::write(&part, b"part").expect("write .part");
+
+    cleanup_dir_artifacts(&target_exe);
+    assert!(!old_plain.exists(), ".old backup must be cleaned up");
+    assert!(!old_pid.exists(), "pid-stamped .old backup must be cleaned up");
+    assert!(!part.exists(), ".part staging file must be cleaned up");
+    assert!(target_exe.exists(), "active binary must remain intact");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn server_update_wait_polls_across_restart_until_server_finishes() {
+    use crate::backend::{SessionCreds, wait_for_server_release_update};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = calls.clone();
+
+    rt.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            for step in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                calls_srv.fetch_add(1, Ordering::SeqCst);
+                if step == 1 {
+                    // Simulate Portal dropping connections mid-restart.
+                    drop(sock);
+                    continue;
+                }
+                let body = if step == 0 {
+                    json!({ "installed": "0.3.11", "latest": "0.3.12", "available": true, "updating": true })
+                        .to_string()
+                } else {
+                    json!({ "installed": "0.3.12", "latest": "0.3.12", "available": false, "updating": false })
+                        .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let creds = SessionCreds::new(format!("http://{addr}"), Some("portal=test".into()));
+        wait_for_server_release_update(
+            &creds,
+            Duration::from_millis(15),
+            Duration::from_secs(5),
+        )
+        .await;
+        server.await.expect("server finished");
+    });
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "must wait through updating=true and restart disconnect until updating=false"
+    );
+}
+
+#[test]
+fn window_placement_last_session_and_update_errors_persist_and_restore() {
+    use crate::config::{AppConfig, SavedWindowPlacement};
+    use crate::model::{AppUpdateState, SessionRow};
+
+    let placement = rune::WindowPlacement {
+        position: (120, 80),
+        content_position: (120, 110),
+        content_size: (1440, 900),
+        scale: 1.5,
+        maximized: true,
+        minimized: false,
+        full_screen: false,
+        restore: Some(((100, 60), (1280, 820))),
+        display: Some(((0, 0), (2560, 1440))),
+        work_area: Some(((0, 0), (2560, 1400))),
+    };
+
+    let mut s = test_state();
+    s.record_window_placement(placement);
+    assert_eq!(
+        s.config.window_placement,
+        Some(SavedWindowPlacement::from(placement))
+    );
+
+    // Unbacked minimized or zero-size placements must not overwrite a valid saved frame.
+    s.record_window_placement(rune::WindowPlacement {
+        minimized: true,
+        restore: None,
+        content_size: (160, 28),
+        ..Default::default()
+    });
+    assert_eq!(
+        s.config.window_placement,
+        Some(SavedWindowPlacement::from(placement))
+    );
+
+    // Config round-trips both placement and last_session cleanly through JSON.
+    s.config.last_session = Some("ses-2".into());
+    let serialized = serde_json::to_string(&s.config).expect("serialize config");
+    let reloaded: AppConfig = serde_json::from_str(&serialized).expect("deserialize config");
+    assert_eq!(reloaded.last_session.as_deref(), Some("ses-2"));
+    assert_eq!(reloaded.window_placement, s.config.window_placement);
+    let restored: rune::WindowPlacement = reloaded.window_placement.unwrap().into();
+    assert_eq!(restored.position, (120, 80));
+    assert_eq!(restored.restore, Some(((100, 60), (1280, 820))));
+    assert!(restored.maximized);
+    assert!(!restored.minimized);
+
+    // First SessionsLoaded restores saved last_session when it exists; later refreshes do not override user navigation.
+    let mut rt = new_runtime(s);
+    let rows = vec![
+        SessionRow {
+            id: "ses-1".into(),
+            title: "First".into(),
+            ..Default::default()
+        },
+        SessionRow {
+            id: "ses-2".into(),
+            title: "Second".into(),
+            ..Default::default()
+        },
+    ];
+    rt.update({
+        let rows = rows.clone();
+        move |st, tx| st.apply_event(BackendEvent::SessionsLoaded(rows), tx)
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.route, ActiveRoute::Chat("ses-2".into()));
+
+    // Navigating back to NewChat clears last_session and a subsequent refresh stays on NewChat.
+    rt.update(|st, tx| st.open_new_chat(tx));
+    assert_eq!(rt.state.config.last_session, None);
+    rt.update(move |st, tx| st.apply_event(BackendEvent::SessionsLoaded(rows), tx));
+    assert_eq!(rt.state.route, ActiveRoute::NewChat);
+
+    // Install click transitions synchronously to Installing, and an install error surfaces in banner_error.
+    rt.update(|st, _| {
+        st.app_update = AppUpdateState::Ready {
+            version: "0.2.0".into(),
+            notes: None,
+            staged_path: "/tmp/nonexistent-staged".into(),
+        };
+        st.install_pending_updates();
+    });
+    assert_eq!(
+        rt.state.app_update,
+        AppUpdateState::Installing {
+            version: "0.2.0".into(),
+        }
+    );
+    rt.update(|st, tx| {
+        st.apply_event(
+            BackendEvent::AppUpdate(AppUpdateState::Error("disk locked".into())),
+            tx,
+        );
+    });
+    assert_eq!(rt.state.banner_error.as_deref(), Some("disk locked"));
+}

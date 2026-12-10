@@ -78,11 +78,41 @@ pub fn start() {
     rune::text::add_font(&include_bytes!("../assets/fonts/InstrumentSerif-normal.ttf")[..]);
     rune::text::add_font(&include_bytes!("../assets/fonts/InstrumentSerif-italic.ttf")[..]);
 
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    let headless = std::env::args().any(|a| a == "--scene" || a == "--snap");
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    if !headless {
+        rune::fast_exit(updater::finish_pending_relaunch);
+    }
+
     let app = App::new(spec).on_key_capture(ui::handle_global_keys);
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-    let app = app
-        .titlebar(Titlebar::new(46.0).controls(cfg!(target_os = "macos")))
-        .keep_running();
+    let app = {
+        let mut app = app
+            .titlebar(Titlebar::new(46.0).controls(cfg!(target_os = "macos")))
+            .keep_running()
+            .on_placement(|s, placement, _| {
+                s.record_window_placement(placement);
+                false
+            })
+            .on_close(|s, _| s.save_session_state())
+            .on_quit(|s, _| s.save_session_state());
+        if !headless {
+            if let Some(saved) = crate::config::AppConfig::load().window_placement
+                && saved.has_valid_size()
+            {
+                app = app.window_placement(saved.into());
+            }
+            app = app.on_ready(|_| {
+                static CLEANUP_ONCE: std::sync::Once = std::sync::Once::new();
+                CLEANUP_ONCE.call_once(|| {
+                    std::thread::spawn(updater::cleanup_old_binary);
+                });
+            });
+        }
+        app
+    };
 
     let handle = app.handle();
     let _ = WAKE_SLOT.set(handle.clone());
@@ -112,12 +142,8 @@ pub fn start() {
     attach_handle.update(move |s, _| s.attach_backend(attach_bridge));
 
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-    {
-        let headless = std::env::args().any(|a| a == "--scene" || a == "--snap");
-        if !headless {
-            std::thread::spawn(updater::cleanup_old_binary);
-            bridge.send(crate::backend::BackendCmd::StartAutoUpdater);
-        }
+    if !headless {
+        bridge.send(crate::backend::BackendCmd::StartAutoUpdater);
     }
 
     // Native system tray (Linux SNI, macOS NSStatusItem, Windows Shell_NotifyIcon).
@@ -125,6 +151,11 @@ pub fn start() {
     let _tray = setup_tray(handle.clone());
 
     app.run();
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    if !headless {
+        updater::finish_pending_relaunch();
+    }
 }
 
 rune::android_main!(start);

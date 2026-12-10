@@ -157,6 +157,11 @@ export interface AgentRuntimeFacade {
   /** The preset the Slack judge runs on; no preset means it uses each chat's own model. */
   slackJudge?: (profile: string) => Promise<{ presetId?: string }>;
   setSlackJudge?: (profile: string, body: unknown) => Promise<void>;
+  /** Whether Nako should act on a Drive comment; null when the judge couldn't decide. */
+  judgeComment?: (profile: string, input: { sessionId: string; thread: string; text: string }) => Promise<SlackVerdict | null>;
+  /** The preset the Drive comment judge runs on; no preset means it uses the home thread's model. */
+  commentJudge?: (profile: string) => Promise<{ presetId?: string }>;
+  setCommentJudge?: (profile: string, body: unknown) => Promise<void>;
 }
 
 export type SlackJudgeInput = { sessionId: string; channel: string; recent: string; message: string };

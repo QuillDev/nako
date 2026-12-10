@@ -27,11 +27,13 @@ export function miscRoutes(store: Store, origin: Origin, hub: MiscHub, services:
     if (!isRecord(current)) throw httpError(404, "model-controls is not enabled");
     return json({ ...current, providers });
   };
-  const judge = async () => {
-    const [current, providers] = await Promise.all([hub.backend("slack_judge"), hub.models()]);
-    if (!isRecord(current)) throw httpError(404, "The Slack judge isn't available here");
+  const judgeOf = (read: "slack_judge" | "comment_judge", missing: string) => async () => {
+    const [current, providers] = await Promise.all([hub.backend(read), hub.models()]);
+    if (!isRecord(current)) throw httpError(404, missing);
     return json({ ...current, provider: "", model: "", providers });
   };
+  const judge = judgeOf("slack_judge", "The Slack judge isn't available here");
+  const commentJudge = judgeOf("comment_judge", "The comment judge isn't available here");
 
   return {
     "GET /api/model": auth(model),
@@ -45,6 +47,20 @@ export function miscRoutes(store: Store, origin: Origin, hub: MiscHub, services:
       await hub.backend("set_slack_judge", await readJson(request));
       return judge();
     }),
+    "GET /api/comment-judge": auth(commentJudge),
+    "POST /api/comment-judge": auth(async (request) => {
+      await hub.backend("set_comment_judge", await readJson(request));
+      return commentJudge();
+    }),
+    "GET /api/comment-watch": auth(async () => json(await hub.backend("comment_watch_list"))),
+    "POST /api/comment-watch": auth(async (request) => {
+      const body = jsonObject(await readJson(request));
+      const file = typeof body.file === "string" ? body.file.trim() : "";
+      const home = typeof body.home === "string" ? body.home.trim() : "";
+      if (!file || file.length > 500 || !home || home.length > 200) throw httpError(400, "Give a Drive link and a home thread");
+      return json(await hub.backend("comment_watch_add", file, home));
+    }),
+    "DELETE /api/comment-watch/{id}": auth(async (_request, params) => json({ removed: await hub.backend("comment_watch_remove", params.id!) })),
     "GET /api/signoff": auth(() => json({ on: hub.signOffOn })),
     "POST /api/signoff": auth(async (request) => {
       const body = jsonObject(await readJson(request));

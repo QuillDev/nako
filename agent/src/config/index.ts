@@ -57,6 +57,7 @@ const SlackSchema = z.object({
 const DocsSchema = z.object({
   sync_enabled: z.boolean().optional(),
   sync_interval_seconds: z.number().positive().optional(),
+  comment_watch_interval_seconds: z.number().positive().optional(),
   alert_target: z.string().optional(),
   erp_server: z.string().optional(),
   erp_api_url: z.string().optional(),

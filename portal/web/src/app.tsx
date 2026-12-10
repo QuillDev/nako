@@ -76,6 +76,8 @@ const Docs = screen(() => import("@/components/portal/docs").then(m => m.Docs), 
   </>
 ))
 
+const CommentWatch = screen(() => import("@/components/portal/comment-watch").then(m => m.CommentWatch), () => <PageHeader title="Watched for comments" />)
+
 // Settings is one tap away from every chat; fetch it once things are quiet so it opens at once.
 function useWarmSettings(signedIn: boolean) {
   useEffect(() => {
@@ -146,6 +148,8 @@ function AppContent() {
         <main className="relative flex min-w-0 flex-1 flex-col">
           {portal.route.view === "settings" ? (
             <Settings page={portal.route.page} portal={portal} />
+          ) : portal.route.view === "watched" ? (
+            <CommentWatch sessions={portal.sessions} />
           ) : portal.route.view === "docs" ? (
             <Docs docId={portal.route.docId} tab={portal.route.tab} />
           ) : (

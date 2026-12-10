@@ -18,6 +18,7 @@ import {
 import { type CronJob as SchedulerCronJob, CronScheduler, type Deliverer } from "../cron/scheduler.ts";
 import { openDatabase } from "../db/database.ts";
 import { DesktopReaper } from "../desktops/reaper.ts";
+import { CommentWatchService, googleBackendFor } from "../docs/comment-watch.ts";
 import { DocSyncService } from "../docs/service.ts";
 import { hasDocSyncConfigured } from "../docs/sync.ts";
 import { callEndpoint, type Endpoint, lockSupervisor, serveControl } from "../gateway/control.ts";
@@ -27,6 +28,7 @@ import { type ActiveTurnSnapshot, type AgentRuntimeFacade, NakoRuntime, type Tur
 import { createApi } from "../server/api.ts";
 import { SkillsStore } from "../skills/store.ts";
 import type { ProcessExit } from "../tools/terminal.ts";
+import { makePortalCaller } from "../tools/groups.ts";
 import { DiscordTransport, type DiscordSession } from "../transports/discord.ts";
 import { type BackendMethod, type HubCall, PortalLink } from "../transports/portal-link.ts";
 import { SlackTransport } from "../transports/slack.ts";
@@ -222,8 +224,26 @@ function makeDocSyncServices(
   return services;
 }
 
-function startBackgroundServices(schedulers: Map<string, CronScheduler>, docSyncServices: Map<string, DocSyncService>): void {
+/** One Drive comment watcher per profile; each sends new asks to a file's home thread and pings the inbox on Nako's replies. */
+function makeCommentWatchers(runtime: NakoRuntime, portalDir: string, sendMessage: ReturnType<typeof messageSender>): Map<string, CommentWatchService> {
+  const call = makePortalCaller(portalDir);
+  return new Map(runtime.profiles().map((prof) => [prof, new CommentWatchService({
+    profile: prof,
+    profileHome: runtime.profileHome(prof),
+    store: runtime.store,
+    backend: () => googleBackendFor(runtime.profileHome(prof)),
+    judge: async ({ home, thread, text }) => (await runtime.facade.judgeComment?.(prof, { sessionId: home, thread, text })) ?? null,
+    sendToThread: async (session, text) => { await call("POST", `/sessions/${encodeURIComponent(session)}/messages`, { text }); },
+    notify: async (text) => { await sendMessage({ target: "portal:inbox", message: text, profile: prof }); },
+    intervalSeconds: async () => (await runtime.config.get(prof)).docs?.comment_watch_interval_seconds,
+  })]));
+}
+
+type BackgroundServices = { schedulers: Map<string, CronScheduler>; docSync: Map<string, DocSyncService>; commentWatchers: Map<string, CommentWatchService> };
+
+function startBackgroundServices({ schedulers, docSync: docSyncServices, commentWatchers }: BackgroundServices): void {
   for (const scheduler of schedulers.values()) scheduler.start();
+  for (const watcher of commentWatchers.values()) watcher.start();
   if (schedulers.size) {
     const enabled = [...schedulers.values()].reduce((n, s) => n + s.listJobs().filter((j) => j.enabled !== false).length, 0);
     console.log(`cron: ${enabled} enabled jobs across ${schedulers.size} profile(s)`);
@@ -233,8 +253,9 @@ function startBackgroundServices(schedulers: Map<string, CronScheduler>, docSync
   if (configuredDocs > 0) console.log(`docs: background sync enabled for ${configuredDocs} profile(s)`);
 }
 
-function stopBackgroundServices(schedulers: Map<string, CronScheduler>, docSyncServices: Map<string, DocSyncService>): void {
+function stopBackgroundServices({ schedulers, docSync: docSyncServices, commentWatchers }: BackgroundServices): void {
   for (const scheduler of schedulers.values()) scheduler.stop();
+  for (const watcher of commentWatchers.values()) watcher.stop();
   for (const docSync of docSyncServices.values()) docSync.stop();
 }
 
@@ -256,7 +277,7 @@ async function serve(argv: string[], agentDir: string) {
   const build = readBuildInfo();
 
   const sendMessage = messageSender(deliverers, () => portal, () => slack);
-  const docSyncServices = makeDocSyncServices(runtime, Boolean(values["no-doc-sync"]), sendMessage);
+  const background = { schedulers, docSync: makeDocSyncServices(runtime, Boolean(values["no-doc-sync"]), sendMessage), commentWatchers: makeCommentWatchers(runtime, portalDir, sendMessage) };
   const desktopReaper = new DesktopReaper({ profileHome, rootHome: root, store: runtime.store, config: () => runtime.config.get(profile) });
 
   const makeScheduler = (prof: string): CronScheduler => {
@@ -316,7 +337,7 @@ async function serve(argv: string[], agentDir: string) {
     unlock = lockSupervisor(root);
     if (!routed) listen(port);
     console.log(`api: http://127.0.0.1:${apiApp.server?.port}/api (token in ${join(root, "api-token")})`);
-    startBackgroundServices(schedulers, docSyncServices);
+    startBackgroundServices(background);
     desktopReaper.start();
     if (slack) {
       slack.start().catch((error: unknown) => console.error("slack: couldn't start", error));
@@ -334,7 +355,7 @@ async function serve(argv: string[], agentDir: string) {
     }
   };
   const dropIngress = async (relay: NonNullable<PortalLink["relay"]>) => {
-    stopBackgroundServices(schedulers, docSyncServices);
+    stopBackgroundServices(background);
     desktopReaper.stop();
     if (listening && !routed) { await apiApp.stop(); listening = false; }
     slack?.stop();
@@ -421,7 +442,7 @@ async function serve(argv: string[], agentDir: string) {
     if (stopping) return forceStop(runtime);
     stopping = true;
     if (portal && !handover.retired) portal.queueRelease(nextServiceRelease());
-    stopBackgroundServices(schedulers, docSyncServices);
+    stopBackgroundServices(background);
     desktopReaper.stop();
     console.log("shutdown: waiting for running turns to finish their tool calls");
     const [{ paused, forced }] = await Promise.all([runtime.drain(drainMs), handover.stopRetiring()]);

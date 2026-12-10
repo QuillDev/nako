@@ -9,6 +9,7 @@ export type Route =
   | { view: "new" }
   | { view: "settings"; page: string | null; fromChat?: string }
   | { view: "docs"; docId: string | null; tab: string | null }
+  | { view: "watched" }
   | { view: "chat"; session: string }
   | { view: "desktop"; query: string }
 
@@ -41,6 +42,7 @@ export function parseRoute(hash: string): Route {
   if (settings) return { view: "settings", page: settings[1] === "gateway-log" ? "logs" : (settings[1] ?? null) }
   // Environments had its own page before it moved into Settings.
   if (hash === "#/environments") return { view: "settings", page: "environments" }
+  if (hash === "#/docs/watched") return { view: "watched" }
   const docs = hash.match(/^#\/docs(?:\/([^?]+))?(?:\?(.*))?$/)
   if (docs) {
     const docId = docs[1] ? safeDecode(docs[1]) : null

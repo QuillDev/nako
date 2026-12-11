@@ -1242,6 +1242,124 @@ pub struct EnvironmentItem {
     pub links: Vec<EnvLink>,
 }
 
+/// Memory and CPU use of the machine the portal runs on (`/api/machine-load`).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct MachineLoad {
+    pub memory: MemoryLoad,
+    pub cpu: CpuLoad,
+    pub warn_at: f64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct MemoryLoad {
+    pub used: f64,
+    pub total: f64,
+    pub percent: f64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct CpuLoad {
+    pub percent: Option<f64>,
+}
+
+/// Past this, a memory or CPU warning turns from amber to red.
+pub const LOAD_CRITICAL_AT: f64 = 90.0;
+/// Below this share of input tokens served from cache over six hours, a provider gets a warning.
+pub const CACHE_WARN_BELOW: f64 = 0.95;
+
+/// Each provider's cache hit rate over the past six hours, from `/api/model`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct CacheRates {
+    #[serde(rename = "cacheRates6h")]
+    pub rates: Vec<CacheRate>,
+    pub providers: Vec<ModelProvider>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct CacheRate {
+    pub provider: String,
+    pub rate: f64,
+    /// The provider's display name, filled in from `providers`.
+    #[serde(skip)]
+    pub label: String,
+}
+
+impl CacheRates {
+    /// Providers below the warning line, lowest first, with their display names.
+    pub fn warnings(self) -> Vec<CacheRate> {
+        let mut low: Vec<CacheRate> = self
+            .rates
+            .into_iter()
+            .filter(|r| r.rate < CACHE_WARN_BELOW)
+            .map(|mut r| {
+                r.label = self
+                    .providers
+                    .iter()
+                    .find(|p| p.provider == r.provider && !p.label.is_empty())
+                    .map(|p| p.label.clone())
+                    .unwrap_or_else(|| r.provider.clone());
+                r
+            })
+            .collect();
+        low.sort_by(|a, b| a.rate.total_cmp(&b.rate));
+        low
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadAlertKind {
+    Memory,
+    Cpu,
+    Cache,
+}
+
+/// What the footer icon shows: the first thing that needs a look, critical first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadAlert {
+    pub kind: LoadAlertKind,
+    pub critical: bool,
+}
+
+impl MachineLoad {
+    pub fn cpu_percent(&self) -> f64 {
+        self.cpu.percent.unwrap_or(0.0)
+    }
+
+    pub fn memory_high(&self) -> bool {
+        self.memory.percent >= self.warn_at
+    }
+
+    pub fn cpu_high(&self) -> bool {
+        self.cpu.percent.is_some_and(|p| p >= self.warn_at)
+    }
+}
+
+/// The alert the footer icon shows, or none when nothing needs a look.
+pub fn load_alert(load: Option<&MachineLoad>, cache: &[CacheRate]) -> Option<LoadAlert> {
+    let machine = load.and_then(|l| {
+        let (kind, percent) = if l.cpu_percent() > l.memory.percent {
+            (LoadAlertKind::Cpu, l.cpu_percent())
+        } else {
+            (LoadAlertKind::Memory, l.memory.percent)
+        };
+        (percent >= l.warn_at).then_some(LoadAlert {
+            kind,
+            critical: percent >= LOAD_CRITICAL_AT,
+        })
+    });
+    machine.or_else(|| {
+        (!cache.is_empty()).then_some(LoadAlert {
+            kind: LoadAlertKind::Cache,
+            critical: false,
+        })
+    })
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct EnvironmentsData {
@@ -2355,6 +2473,49 @@ pub fn latest_mini_messages(messages: Vec<HistoryMessage>) -> Vec<HistoryMessage
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn load(memory: f64, cpu: Option<f64>) -> MachineLoad {
+        MachineLoad {
+            memory: MemoryLoad {
+                used: 0.0,
+                total: 0.0,
+                percent: memory,
+            },
+            cpu: CpuLoad { percent: cpu },
+            warn_at: 75.0,
+        }
+    }
+
+    #[test]
+    fn cache_warns_only_below_95_percent_with_provider_names() {
+        let raw = r#"{"cacheRates6h":[{"provider":"alpha","rate":0.97},{"provider":"beta","rate":0.92},{"provider":"gamma","rate":0.5}],"providers":[{"provider":"beta","label":"Beta Cloud","models":[]}]}"#;
+        let warnings = serde_json::from_str::<CacheRates>(raw).unwrap().warnings();
+        let shown: Vec<(&str, f64)> = warnings.iter().map(|w| (w.label.as_str(), w.rate)).collect();
+        assert_eq!(shown, vec![("gamma", 0.5), ("Beta Cloud", 0.92)]);
+    }
+
+    #[test]
+    fn footer_alert_picks_machine_load_before_cache_and_goes_red_at_90() {
+        let cache = vec![CacheRate {
+            provider: "beta".into(),
+            rate: 0.9,
+            label: "Beta".into(),
+        }];
+        assert_eq!(load_alert(Some(&load(20.0, Some(10.0))), &[]), None);
+        assert_eq!(
+            load_alert(Some(&load(20.0, Some(10.0))), &cache),
+            Some(LoadAlert { kind: LoadAlertKind::Cache, critical: false })
+        );
+        assert_eq!(
+            load_alert(Some(&load(80.0, Some(10.0))), &cache),
+            Some(LoadAlert { kind: LoadAlertKind::Memory, critical: false })
+        );
+        assert_eq!(
+            load_alert(Some(&load(80.0, Some(93.0))), &cache),
+            Some(LoadAlert { kind: LoadAlertKind::Cpu, critical: true })
+        );
+        assert_eq!(load_alert(None, &[]), None);
+    }
 
     #[test]
     fn splits_media_secrets_and_signoff_out_of_replies() {

@@ -1,16 +1,16 @@
 use crate::backend::BackendCmd;
 use crate::icons;
 use crate::model::{
-    AgentBuild, AppUpdateState, ChatGroup, GROUP_COLORS, ReleaseCheckStatus, SessionRow,
-    SidebarEntry, SnoozedSession, app_version, build_kind, format_snooze_time,
-    group_target_and_child_count, partition_sidebar_buckets, version_label,
+    AgentBuild, AppUpdateState, ChatGroup, GROUP_COLORS, LOAD_CRITICAL_AT, LoadAlertKind,
+    MachineLoad, ReleaseCheckStatus, SessionRow, SidebarEntry, SnoozedSession, app_version, build_kind, format_snooze_time,
+    group_target_and_child_count, load_alert, partition_sidebar_buckets, version_label,
 };
 use crate::state::{ActiveModal, ActivePopover, ActiveRoute, AppState, SettingsPage};
 use crate::theme::group_color;
 use crate::ui::{avatar_el, skeleton};
 use rune::{Color, Cx, El, TextStyle, col, el, icon, row, text};
 use rune_kit::{
-    IconButton, IconButtonVariant, Kit, MenuItem, Placement, Popover, Sidebar, SidebarRow,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, MenuItem, Placement, Popover, Sidebar, SidebarRow,
     context_menu,
 };
 use serde_json::json;
@@ -686,7 +686,11 @@ fn footer(s: &AppState, k: &Kit, layer: &mut Vec<El>, phone: bool, safe_bottom: 
         bar = bar.child(standalone_update_button(s, k));
     }
 
-    bar.child(el().grow(1.0)).child(
+    bar = bar.child(el().grow(1.0));
+    if let Some(alerts) = load_alerts(s, k, layer) {
+        bar = bar.child(alerts);
+    }
+    bar.child(
         IconButton::new(&icons::SETTINGS)
             .variant(IconButtonVariant::Ghost)
             .pressed(settings_active)
@@ -700,6 +704,222 @@ fn footer(s: &AppState, k: &Kit, layer: &mut Vec<El>, phone: bool, safe_bottom: 
             })
             .build(k),
     )
+}
+
+/// How many of the biggest running environments the alert popover lists.
+const BIGGEST_ENVIRONMENTS: usize = 4;
+
+/// One icon by Settings while something needs a look (a low cache hit rate, high memory or
+/// CPU); pressing it lists the details.
+fn load_alerts(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
+    let open = matches!(s.popover, ActivePopover::LoadAlerts);
+    let load = s.machine_load.as_ref();
+    let alert = load_alert(load, &s.cache_warnings);
+    if alert.is_none() && !open {
+        return None;
+    }
+    let (glyph, color) = match alert {
+        Some(a) => (
+            match a.kind {
+                LoadAlertKind::Memory => &icons::MEMORY_STICK,
+                LoadAlertKind::Cpu => &icons::CPU,
+                LoadAlertKind::Cache => &icons::DATABASE_ZAP,
+            },
+            if a.critical { k.c.danger.icon } else { k.c.warning.icon },
+        ),
+        None => (&icons::MEMORY_STICK, k.c.text_muted),
+    };
+    let mut names: Vec<String> = Vec::new();
+    if let Some(l) = load {
+        if l.memory_high() {
+            names.push(format!("RAM {}%", l.memory.percent.round()));
+        }
+        if l.cpu_high() {
+            names.push(format!("CPU {}%", l.cpu_percent().round()));
+        }
+    }
+    names.extend(
+        s.cache_warnings
+            .iter()
+            .map(|c| format!("Cache {}", percent_label(c.rate * 100.0))),
+    );
+    let trigger = IconButton::from_el(icon(glyph, 16.0).color(color))
+        .variant(IconButtonVariant::Ghost)
+        .pressed(open)
+        .label(if names.is_empty() { "Warnings".to_owned() } else { names.join(", ") })
+        .on_press(|s: &mut AppState| {
+            let next = !matches!(s.popover, ActivePopover::LoadAlerts);
+            s.close_popovers();
+            if next {
+                s.popover = ActivePopover::LoadAlerts;
+                if s.me.as_ref().and_then(|m| m.environments).unwrap_or(false) {
+                    s.send_cmd(BackendCmd::LoadEnvironments);
+                }
+            }
+        })
+        .build(k)
+        .key("load-alerts-btn");
+
+    let mut body = col().w_full().gap(12.0);
+    for c in &s.cache_warnings {
+        body = body.child(alert_row(
+            &icons::DATABASE_ZAP,
+            k.c.warning.icon,
+            "Cache hit rate",
+            Some(format!("{} · past 6h", c.label)),
+            percent_label(c.rate * 100.0),
+            k,
+        ));
+    }
+    if let Some(l) = load
+        && (alert.is_some_and(|a| a.kind != LoadAlertKind::Cache) || s.cache_warnings.is_empty())
+    {
+        body = body.child(machine_details(s, l, k));
+    }
+
+    Some(
+        Popover::new("load-alerts")
+            .trigger(trigger)
+            .open(open)
+            .placement(Placement::TopEnd)
+            .gutter(6.0)
+            .width(256.0)
+            .padding(14.0)
+            .on_close(|s: &mut AppState| s.close_popovers())
+            .child(body)
+            .build(k, layer),
+    )
+}
+
+fn machine_details(s: &AppState, l: &MachineLoad, k: &Kit) -> El {
+    let tone = |percent: f64| {
+        if percent >= LOAD_CRITICAL_AT {
+            k.c.danger.icon
+        } else if percent >= l.warn_at {
+            k.c.warning.icon
+        } else {
+            k.c.text_muted
+        }
+    };
+    // Only what's high; if both settled while the list is open, keep both rather than an empty list.
+    let calm = !l.memory_high() && !l.cpu_high();
+    let mut body = col().w_full().gap(12.0);
+    if calm || l.memory_high() {
+        body = body.child(alert_row(
+            &icons::MEMORY_STICK,
+            tone(l.memory.percent),
+            "Memory",
+            Some(format!(
+                "{} / {} GB",
+                (l.memory.used / 1024f64.powi(3)).round(),
+                (l.memory.total / 1024f64.powi(3)).round()
+            )),
+            percent_label(l.memory.percent),
+            k,
+        ));
+    }
+    if let Some(cpu) = l.cpu.percent
+        && (calm || l.cpu_high())
+    {
+        body = body.child(alert_row(&icons::CPU, tone(cpu), "CPU", None, percent_label(cpu), k));
+    }
+    let Some(envs) = s
+        .settings
+        .environments
+        .as_ref()
+        .filter(|_| s.me.as_ref().and_then(|m| m.environments).unwrap_or(false))
+    else {
+        return body;
+    };
+    let mut biggest: Vec<_> = envs
+        .environments
+        .iter()
+        .filter(|e| e.status != "stopped" && e.memory.is_some())
+        .collect();
+    biggest.sort_by(|a, b| b.memory.unwrap_or(0.0).total_cmp(&a.memory.unwrap_or(0.0)));
+    if !biggest.is_empty() {
+        let mut list = col().w_full().child(
+            text("Using the most")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .pb(2.0),
+        );
+        for env in biggest.into_iter().take(BIGGEST_ENVIRONMENTS) {
+            let status = match env.status.as_str() {
+                "running" => k.c.success.icon,
+                "starting" => k.c.warning.icon,
+                _ => k.c.text_faint,
+            };
+            list = list.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .py(4.0)
+                    .child(dot(status))
+                    .child(
+                        text(&env.name)
+                            .font(k.ty.small)
+                            .color(k.c.text_base)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(
+                        text(format!("{:.1} GB", env.memory.unwrap_or(0.0) / 1024f64.powi(3)))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    ),
+            );
+        }
+        body = body.child(list);
+    }
+    let title = if envs.title.is_empty() { "environments".to_owned() } else { envs.title.to_lowercase() };
+    body.child(
+        Button::new(format!("Open {title}"))
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press_tx(|s: &mut AppState, tx| {
+                s.close_popovers();
+                s.open_settings(SettingsPage::Environments, tx);
+            })
+            .build(k)
+            .w_full(),
+    )
+}
+
+fn alert_row(
+    glyph: &'static rune::Icon,
+    color: Color,
+    label: &str,
+    detail: Option<String>,
+    value: String,
+    k: &Kit,
+) -> El {
+    let mut words = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .child(text(label).font(k.ty.small).color(k.c.text_base));
+    if let Some(detail) = detail {
+        words = words.child(text(detail).font(k.ty.small).color(k.c.text_muted).truncate());
+    }
+    row()
+        .w_full()
+        .center_y()
+        .gap(10.0)
+        .child(icon(glyph, 14.0).color(color))
+        .child(words)
+        .child(text(value).font(k.ty.small_medium).color(k.c.text_base))
+}
+
+/// A percentage with at most one decimal, like the web portal's `92.3%`.
+fn percent_label(percent: f64) -> String {
+    let rounded = (percent * 10.0).round() / 10.0;
+    if rounded.fract() == 0.0 {
+        format!("{rounded:.0}%")
+    } else {
+        format!("{rounded:.1}%")
+    }
 }
 
 fn standalone_update_button(s: &AppState, k: &Kit) -> El {

@@ -127,6 +127,28 @@ test("a message saved between a tool call and its result, or a call with no resu
   expect(wire[4]!.content[0]).toMatchObject({ content: "[No result was saved for this call.]" });
 });
 
+test("a job report posted into the chat while a tool runs doesn't end the turn", async () => {
+  const { store, sessionId } = await freshStore();
+  const model = new ScriptedModel([
+    [{ type: "reasoning-delta", text: "Thought." }, { type: "reasoning-signature", signature: "signed" }, call("run", "slow"), done("tool_use")],
+    [text("Done"), done()],
+  ]);
+  const executor = tools({
+    slow: async () => {
+      // A scheduled job delivers its report into this chat mid-call.
+      await store.appendMessage({ sessionId, role: "assistant", content: "finished 2 ramp charges" });
+      return { ok: true };
+    },
+  });
+  const result = await runAgentTurn({ store, sessionId, routes: [route(model)], systemPrompt: "sys", userMessage: "go", executor, toolContext });
+  expect(result).toMatchObject({ status: "completed", text: "Done" });
+  const wire = toAnthropicMessages(model.requests[1]!.messages, false).messages;
+  expect(wire.at(-1)).toMatchObject({ role: "user", content: [{ type: "tool_result", tool_use_id: "run" }] });
+  // With thinking on, the message holding the call must still open with its thinking block.
+  expect(wire.at(-2)?.content.map(block => block.type)).toEqual(["thinking", "text", "tool_use"]);
+  expect(JSON.stringify(wire)).toContain("finished 2 ramp charges");
+});
+
 describe("runAgentTurn: tools, steering, cancellation", () => {
   test("runs several tool rounds, executes one round's calls in parallel, and records messages and usage", async () => {
     const { store, sessionId } = await freshStore();

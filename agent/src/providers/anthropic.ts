@@ -86,8 +86,12 @@ export function toAnthropicMessages(messages: ChatMessage[], oauth: boolean): { 
   const push = (role: "user" | "assistant", blocks: Block[]) => {
     if (blocks.length === 0) return;
     const last = out.at(-1);
-    if (last?.role === role) last.content.push(...blocks);
-    else out.push({ role, content: blocks });
+    if (last?.role !== role) out.push({ role, content: blocks });
+    else {
+      // With thinking on, an assistant message must start with its thinking block.
+      const thinking = blocks.filter(block => block.type === "thinking");
+      last.content = [...thinking, ...last.content, ...blocks.filter(block => block.type !== "thinking")];
+    }
   };
 
   for (const msg of messages) {

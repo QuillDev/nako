@@ -501,6 +501,22 @@ describe("context overflow recovery", () => {
     expect(retry.messages[0]?.content).toContain("Earlier task summarized");
   });
 
+  test("a turn that fell back stays on the model that answered and is not compacted to the first model's limit", async () => {
+    const { store, sessionId } = await freshStore();
+    const down = new ProviderHttpError("antigravity", 500, "Authentication required");
+    // The first model is down, and refuses any prompt over its own small limit before it is even sent.
+    const primary = new ScriptedModel(Array.from({ length: 40 }, () => (req: CompletionRequest) => {
+      const bytes = req.messages.reduce((n, m) => n + String(m.content).length, 0);
+      throw bytes > 180_000 ? new PromptByteLimitError("antigravity", 180_000, bytes) : down;
+    }));
+    const fallback = new ScriptedModel([...["a", "b", "c", "d", "e", "f"].map(id => [call(id, "search_files"), done("tool_use")]), [text("Answered"), done()]]);
+    const result = await runAgentTurn({ store, sessionId, routes: [route(primary, "antigravity"), route(fallback)], toolContext, systemPrompt: "sys",
+      userMessage: "find it", executor: tools({ search_files: async () => "x".repeat(40_000) }) });
+    expect(result.text).toBe("Answered");
+    expect(fallback.requests.at(-1)!.messages.map(m => m.role)).toEqual(["user", ...Array.from({ length: 6 }, () => ["assistant", "tool"] as const).flat()]);
+    expect(primary.requests).toHaveLength(1);
+  });
+
   test("retries a provider context rejection once with smaller history and never reruns a completed tool", async () => {
     const { store, sessionId } = await freshStore();
     const error = new ProviderHttpError("openai-codex", 400, "Your input exceeds the context window of this model");

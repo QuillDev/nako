@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import type { ServerWebSocket } from "bun";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,13 +8,24 @@ import { createStubFacade, NakoRuntime } from "../src/runtime.ts";
 import { createMessagingTools } from "../src/tools/messaging.ts";
 import { SlackTransport } from "../src/transports/slack.ts";
 
+async function until(check: () => boolean) {
+  for (let i = 0; i < 300; i++) { if (check()) return; await Bun.sleep(10); }
+  throw new Error("timed out waiting");
+}
+
 type Stored = { text: string; blocks?: Array<Record<string, unknown>> };
 
 /** A Slack that keeps its messages and files, so a test reads what the channel would show. */
 async function fakeSlack() {
   const messages = new Map<string, Stored>();
-  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(req) {
+  let socket: ServerWebSocket<undefined> | null = null;
+  const server = Bun.serve<undefined>({ port: 0, hostname: "127.0.0.1", websocket: {
+    open(ws) { socket = ws; ws.send(JSON.stringify({ type: "hello" })); }, message() {},
+  }, async fetch(req, local) {
     const url = new URL(req.url);
+    if (url.pathname === "/socket" && local.upgrade(req)) return;
+    if (url.pathname === "/auth.test") return Response.json({ ok: true, user_id: "UBOT" });
+    if (url.pathname === "/apps.connections.open") return Response.json({ ok: true, url: `ws://${url.host}/socket` });
     if (url.pathname === "/chat.postMessage") {
       const body = await req.json() as Stored;
       const ts = `${messages.size + 1}.0`;
@@ -36,7 +48,7 @@ async function fakeSlack() {
     if (url.pathname === "/files.info") {
       const file = new URLSearchParams(await req.text()).get("file");
       return file === "F1"
-        ? Response.json({ ok: true, file: { name: "receipts.png", url_private_download: `http://${url.host}/download/receipts.png` } })
+        ? Response.json({ ok: true, file: { name: "receipts.png", url_private_download: "https://files.slack.com/download/receipts.png" } })
         : Response.json({ ok: false, error: "file_not_found" });
     }
     if (url.pathname === "/download/receipts.png") {
@@ -48,10 +60,21 @@ async function fakeSlack() {
   } });
   const root = mkdtempSync(join(tmpdir(), "nako-slack-actions-"));
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), facade: createStubFacade() });
-  const slack = (token = "test") => new SlackTransport(runtime, { botToken: token, appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
+  const api = `http://127.0.0.1:${server.port}`;
+  /** Requests to anything but Slack. */
+  const outside: string[] = [];
+  const reach = async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input).replace(/^https:\/\/files\.slack\.com(?=\/)/, api);
+    if (url.startsWith(`${api}/`)) return fetch(url, init);
+    outside.push(url);
+    return new Response("not slack");
+  };
+  const slack = (token = "test") => new SlackTransport(runtime, { botToken: token, appToken: "test", apiUrl: api, fetch: reach as typeof fetch });
+  const receive = (event: Record<string, unknown>) =>
+    socket!.send(JSON.stringify({ type: "events_api", envelope_id: "e1", payload: { event: { type: "message", ...event } } }));
   const ctx = { sessionId: "s1", profileName: "default", profileHome: root, cwd: root };
   return {
-    messages, slack, ctx, root,
+    messages, slack, ctx, root, outside, runtime, receive, connected: () => socket !== null,
     close: async () => { server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); },
   };
 }
@@ -100,4 +123,43 @@ test("a Slack file downloads by id with the bot's access, and a sign-in page is 
 
     await expect(download("expired").execute({ file: "F1" }, fake.ctx)).rejects.toThrow("Slack file download failed");
   } finally { await fake.close(); }
+});
+
+test("a file url anywhere but Slack's file host is refused, and the bot's token never goes there", async () => {
+  const fake = await fakeSlack();
+  const download = createMessagingTools(async () => ({ ok: true }), () => fake.slack()).find((t) => t.name === "slack_file_download")!;
+  try {
+    for (const file of [
+      "https://attacker.invalid/receipts.png",
+      "http://files.slack.com/download/receipts.png",
+      "https://files.slack.com:8443/download/receipts.png",
+      "https://files.slack.com@attacker.invalid/receipts.png",
+      "https://files.slack.com.attacker.invalid/receipts.png",
+    ]) {
+      const result = await download.execute({ file }, fake.ctx).then(() => "downloaded", (error: Error) => error.message);
+      expect([file, result]).toEqual([file, "Slack files only download from https://files.slack.com"]);
+    }
+    expect(fake.outside).toEqual([]);
+
+    const got = await download.execute({ file: "https://files.slack.com/download/receipts.png" }, fake.ctx) as { path: string };
+    expect(readFileSync(got.path, "utf8")).toBe("png-bytes");
+  } finally { await fake.close(); }
+});
+
+test("a file on an incoming message is only fetched from Slack's file host", async () => {
+  const fake = await fakeSlack();
+  const got: string[] = [];
+  fake.runtime.facade = { ...createStubFacade(), runTurn: async (req) => { got.push(...req.attachments.map((path) => readFileSync(path, "utf8"))); return { text: "ok", outcome: "success" }; } };
+  const slack = fake.slack();
+  try {
+    await slack.start();
+    await until(fake.connected);
+    fake.receive({ user: "UOWNER", channel: "D1", channel_type: "im", ts: "1.0", text: "two files", files: [
+      { name: "theirs.png", url_private_download: "https://attacker.invalid/theirs.png" },
+      { name: "ours.png", url_private_download: "https://files.slack.com/download/receipts.png" },
+    ] });
+    await until(() => fake.messages.size === 1);
+    expect(got).toEqual(["png-bytes"]);
+    expect(fake.outside).toEqual([]);
+  } finally { slack.stop(); await fake.close(); }
 });

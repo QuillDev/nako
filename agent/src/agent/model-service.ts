@@ -18,7 +18,10 @@ const MODELS_TTL_MS = 60_000;
 export function optionsFor(provider: string, model: string): { efforts: string[]; speeds: string[] } {
   return {
     efforts: EFFORT_PROVIDERS.has(canonicalProviderId(provider)) ? ["low", "medium", "high"] : [],
-    speeds: canonicalProviderId(provider) === "openai-codex" && /^gpt-6\.2-(sol|astra)$/.test(model) ? ["normal", "fast", "ultrafast"] : [],
+    speeds: canonicalProviderId(provider) !== "openai-codex" ? []
+      : /^gpt-6\.2-(sol|astra)$/.test(model) ? ["normal", "fast", "ultrafast"]
+      : model === "gpt-6.3-astra" ? ["normal", "fast"]
+      : [],
   };
 }
 

@@ -33,6 +33,7 @@ const CLAUDE_MODELS = [
 
 const CODEX_MODELS = [
   m("gpt-6.2-sol", "GPT-6.2 Sol", 500_000),
+  m("gpt-6.3-astra", "GPT-6.3 Astra", 272_000),
   m("gpt-6.2-astra", "GPT-6.2 Astra", 272_000),
   m("gpt-6-sol", "GPT-6 Sol", 400_000),
   m("gpt-6-luna", "GPT-6 Luna", 400_000),

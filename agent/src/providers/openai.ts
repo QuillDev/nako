@@ -3,11 +3,17 @@
  * and the Responses API (OpenAI, and the ChatGPT-subscription Codex backend).
  */
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
-import { APICallError, InvalidResponseDataError, type LanguageModelV4Prompt, type LanguageModelV4StreamPart } from "@ai-sdk/provider";
+import {
+  APICallError,
+  InvalidResponseDataError,
+  type LanguageModelV4Prompt,
+  type LanguageModelV4StreamPart,
+  type LanguageModelV4ToolResultOutput,
+} from "@ai-sdk/provider";
 import type { CredentialSource } from "./anthropic.ts";
 import type { Credential } from "./auth.ts";
 import { type FetchLike, ProviderHttpError, messageText, parseJsonObject, postJson, readSse } from "./http.ts";
-import type { ChatMessage, CompletionRequest, ProviderClient, StreamEvent, ToolCall, UsageStats } from "./types.ts";
+import type { ChatMessage, CompletionRequest, ContentPart, ProviderClient, StreamEvent, ToolCall, UsageStats } from "./types.ts";
 
 export const OPENAI_BASE_URL = "https://api.openai.com/v1";
 export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
@@ -53,6 +59,34 @@ async function openWithRefresh(
   }
 }
 
+/**
+ * A tool result as AI SDK output. An image result becomes content parts so the model sees the pixels;
+ * text-only results stay the plain text form, which serializes exactly as before.
+ */
+function toolResultOutput(content: string | ContentPart[]): LanguageModelV4ToolResultOutput {
+  if (typeof content === "string" || !content.some((part) => part.type === "image")) {
+    return { type: "text", value: messageText(content) };
+  }
+  return {
+    type: "content",
+    value: content.map((part) =>
+      part.type === "text"
+        ? { type: "text" as const, text: part.text }
+        : { type: "file" as const, mediaType: part.mimeType, data: { type: "data" as const, data: part.base64 } },
+    ),
+  };
+}
+
+/** Responses takes text, image or file parts in a function output; text-only results stay a plain string. */
+function responsesOutput(content: string | ContentPart[]): string | Json[] {
+  if (typeof content === "string" || !content.some((part) => part.type === "image")) return messageText(content);
+  return content.map((part) =>
+    part.type === "text"
+      ? { type: "input_text", text: part.text }
+      : { type: "input_image", image_url: `data:${part.mimeType};base64,${part.base64}` },
+  );
+}
+
 /** Our history as the AI SDK prompt; reasoning is not replayed, as before. */
 function toPrompt(systemPrompt: string | undefined, messages: ChatMessage[]): LanguageModelV4Prompt {
   const out: LanguageModelV4Prompt = systemPrompt ? [{ role: "system", content: systemPrompt }] : [];
@@ -60,7 +94,7 @@ function toPrompt(systemPrompt: string | undefined, messages: ChatMessage[]): La
     if (msg.role === "system") {
       out.push({ role: "system", content: messageText(msg.content) });
     } else if (msg.role === "tool") {
-      const output = { type: "text" as const, value: messageText(msg.content) };
+      const output = toolResultOutput(msg.content);
       out.push({ role: "tool", content: [{ type: "tool-result", toolCallId: msg.toolCallId ?? "", toolName: msg.toolName ?? "", output }] });
     } else if (msg.role === "assistant") {
       const text = messageText(msg.content);
@@ -153,6 +187,8 @@ export class OpenAIChatClient implements ProviderClient {
       headers: this.#headers,
       fetch: this.#fetch as typeof fetch | undefined,
       includeUsage: true,
+      // Without this the SDK stringifies a multipart tool result and the model never sees the image.
+      supportsMultiPartToolContent: true,
     }).chatModel(req.model);
     return model.doStream({
       prompt: toPrompt(req.systemPrompt, req.messages),
@@ -215,7 +251,7 @@ export function toResponsesInput(messages: ChatMessage[]): { instructions: strin
         input.push({ type: "function_call", call_id: call.id, name: call.name, arguments: JSON.stringify(call.arguments) });
       }
     } else {
-      input.push({ type: "function_call_output", call_id: msg.toolCallId ?? "", output: messageText(msg.content) });
+      input.push({ type: "function_call_output", call_id: msg.toolCallId ?? "", output: responsesOutput(msg.content) });
     }
   }
   return { instructions, input };

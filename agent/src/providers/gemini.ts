@@ -55,7 +55,14 @@ export function toGeminiContents(messages: ChatMessage[]): { system: string[]; c
       push("model", parts);
     } else {
       const name = msg.toolName ?? names.get(msg.toolCallId ?? "") ?? "tool";
-      push("user", [{ functionResponse: { name, response: { content: messageText(msg.content) } } }]);
+      // A functionResponse carries JSON, so an image result follows it as its own inline part.
+      const parts: Json[] = [{ functionResponse: { name, response: { content: messageText(msg.content) } } }];
+      if (typeof msg.content !== "string") {
+        for (const part of msg.content) {
+          if (part.type === "image") parts.push({ inlineData: { mimeType: part.mimeType, data: part.base64 } });
+        }
+      }
+      push("user", parts);
     }
   }
   return { system, contents };

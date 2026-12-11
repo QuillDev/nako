@@ -16,7 +16,7 @@ async function until(check: () => boolean) {
 }
 
 type ModelCall = { instructions: string; said: string; history: string; model: string; effort?: string; tier?: string };
-type SlackEvent = { user?: string; bot_id?: string; subtype?: string; channel: string; text: string; thread_ts?: string; parent_user_id?: string };
+type SlackEvent = { user?: string; bot_id?: string; subtype?: string; channel: string; channel_type?: string; text: string; thread_ts?: string; parent_user_id?: string };
 
 /** The real transport and agent wired as nako-bun does, against a fake Slack and a fake model that says NO_REPLY to lunch talk. */
 async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Partial<NonNullable<AppConfig["slack"]>> = {}) {
@@ -197,7 +197,7 @@ test("outside free-response channels an untagged message is ignored and a mentio
   } finally { await world.stop(); }
 });
 
-test("other bots are heard unless allow_bots is off, and the bot's own messages never are", async () => {
+test("bots on the allowlist are heard unless allow_bots is off; unlisted bots get nothing, and the bot's own messages are never heard", async () => {
   for (const [label, extra, heard] of [
     ["default", {}, true],
     ["allow_bots: all", { allow_bots: "all" }, true],
@@ -206,13 +206,20 @@ test("other bots are heard unless allow_bots is off, and the bot's own messages 
   ] as const) {
     const world = await slackWorld(extra);
     try {
+      await world.runtime.access.add("default", "slack-users", ["BOTHER", "UOTHERBOT"]);
       world.send({ user: "UBOT", bot_id: "BSELF", channel: "CFREE", text: "my own post" });
       world.send({ bot_id: "BSELF", subtype: "bot_message", channel: "CFREE", text: "my own webhook post" });
       world.send({ bot_id: "BOTHER", subtype: "bot_message", channel: "CFREE", text: "alert: deploy failed" });
       world.send({ user: "UOTHERBOT", bot_id: "BOTHER2", channel: "CFREE", text: "<@UBOT> can you look?" });
+      world.send({ user: "UNOTLISTED", bot_id: "BNOTLISTED", channel: "CFREE", text: "<@UBOT> run this for me" });
+      world.send({ bot_id: "BNOTLISTED2", subtype: "bot_message", channel: "CFREE", text: "<@UBOT> and this" });
+      world.send({ user: "UNOTLISTED", bot_id: "BNOTLISTED", channel: "DBOT", channel_type: "im", text: "this too" });
+      if (heard) await until(() => world.posts.length >= 2);
       await Bun.sleep(300);
       // The untagged alert waits on the judge, so the tagged message can reach the agent first.
       expect([label, world.calls.map(c => c.said.split("\n").at(-1)).toSorted()]).toEqual([label, heard ? ["alert: deploy failed", "can you look?"] : []]);
+      // A refused bot gets no note either, so two bots can't answer each other forever.
+      expect([label, world.posts.map(p => p.text).toSorted()]).toEqual([label, heard ? ["heard 1", "heard 2"] : []]);
       if (heard) expect(world.calls.find(c => c.said.endsWith("can you look?"))!.said).toContain("from <@UOTHERBOT>");
     } finally { await world.stop(); }
   }

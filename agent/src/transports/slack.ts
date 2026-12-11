@@ -87,7 +87,7 @@ export type SlackOptions = {
   homeThread?: string | null;
   /** Channels where every message reaches the agent and top-level chatter shares one chat per channel. */
   freeResponseChannels?: string[];
-  /** Accept messages from other bots; the bot's own messages are always dropped. */
+  /** Accept messages from other bots that have access; the bot's own messages are always dropped. */
   allowBots?: boolean;
   /** What someone without access hears when they DM or tag the bot; `{owner}` becomes the first admin's tag. */
   noAccessNote?: string;
@@ -590,8 +590,9 @@ export class SlackTransport {
     if (event.subtype && event.subtype !== "file_share" && event.subtype !== "thread_broadcast" && event.subtype !== "bot_message") return `subtype ${event.subtype}`;
     if (!this.#firstTime(`${event.channel}:${event.ts}`)) return DUPLICATE;
     const allowed = await this.runtime.access.get(this.#options.profile ?? this.runtime.profile, "slack-users");
-    if (!event.bot_id && allowed.length > 0 && !allowed.includes(sender)) {
-      void this.#tellNoAccess(event, sender).catch((error: unknown) => console.error("slack: sending the no-access note failed", error));
+    if (allowed.length > 0 && !allowed.includes(sender)) {
+      // A bot gets no note: two bots answering each other's notes would never stop.
+      if (!event.bot_id) void this.#tellNoAccess(event, sender).catch((error: unknown) => console.error("slack: sending the no-access note failed", error));
       return "no access";
     }
     return null;

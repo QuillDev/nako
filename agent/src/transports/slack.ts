@@ -14,6 +14,7 @@ import { saysName, slackNames } from "./slack-names.ts";
 import { SLACK_NO_REPLY } from "./slack-silence.ts";
 
 const API = "https://slack.com/api";
+const FILES_ORIGIN = "https://files.slack.com";
 // Slack rejects a JSON body on these with invalid_arguments; they only read form fields.
 const FORM_METHODS = new Set(["files.getUploadURLExternal", "files.info"]);
 export const SLACK_LIMIT = 3900;
@@ -391,7 +392,7 @@ export class SlackTransport {
   /** Saves a Slack file (by id, or its `url_private_download`) into `dir` and returns the path. */
   async downloadFile(file: string, dir: string): Promise<string> {
     let url = file;
-    let name = basename(new URL(file, "https://files.slack.com").pathname) || "file";
+    let name = basename(new URL(file, FILES_ORIGIN).pathname) || "file";
     if (!/^https?:/.test(file)) {
       // files.info rejects a JSON body.
       const res = await this.#fetch(`${this.#api}/files.info`, {
@@ -405,6 +406,8 @@ export class SlackTransport {
       url = info.file.url_private_download;
       name = info.file.name ?? name;
     }
+    if (new URL(url).origin !== FILES_ORIGIN) throw new Error(`Slack files only download from ${FILES_ORIGIN}`);
+    // fetch drops the token when a redirect leaves this origin.
     const res = await this.#fetch(url, { headers: { Authorization: `Bearer ${this.#options.botToken}` } });
     // Slack answers a bad token or a missing scope with its sign-in page, not an error status.
     if (!res.ok || (res.headers.get("content-type") ?? "").startsWith("text/html")) throw new Error(`Slack file download failed: HTTP ${res.status}`);
@@ -679,7 +682,7 @@ export class SlackTransport {
   async #download(files: SlackMessage["files"]) {
     return Promise.all(
       files
-        .filter((f) => f.url_private_download)
+        .filter((f) => f.url_private_download && new URL(f.url_private_download).origin === FILES_ORIGIN)
         .map(async (f) => {
           const res = await this.#fetch(f.url_private_download!, { headers: { Authorization: `Bearer ${this.#options.botToken}` } });
           return { filename: f.name ?? "file", content_type: f.mimetype, data: new Uint8Array(await res.arrayBuffer()) };

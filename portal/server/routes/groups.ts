@@ -98,7 +98,7 @@ export function groupHandlers({ store, stateDb, hub, inspector, chatRefs, readOn
       const meta = metaMap.get(chat);
       const status = fallbackStatus(row, meta?.task_state ?? null, true);
       threads.push({
-        id: row.id, chat, title: row.title || row.preview || "untitled", status, task_state: meta?.task_state ?? null,
+        id: row.id, chat, title: row.title || row.preview || "Untitled", status, task_state: meta?.task_state ?? null,
         reason: status === STATUS_DONE ? "Archived" : "", activity: "",
         summary: meta?.summary || cleanSnippet(row.preview || ""),
         last_active: row.started_at || 0, started_at: row.started_at || 0,

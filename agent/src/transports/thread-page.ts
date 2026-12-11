@@ -201,7 +201,7 @@ async function ownPage(store: SessionStore, session: SessionRow, batch: { rows: 
   const messages = selected as Record<string, unknown>[];
   await fillTools(store, session.id, messages);
   return {
-    title: session.title ?? "", source: session.source,
+    title: await store.displayTitle(session), source: session.source,
     cursor: from ? Number(messages[0]!.row_id) : moreBefore || continues ? first : 0,
     next: forward && batch.more ? last! + 1 : undefined,
     refreshFrom: messages.at(-1)?.row_id ?? last,
@@ -233,6 +233,6 @@ export async function readThreadStatus(store: SessionStore, session: SessionRow,
   const calls = tools ? await store.recentTools(session.id, Number(window[0]?.row_id ?? 0), tools) : [];
   const selected = projectThread(calls);
   await fillTools(store, session.id, selected);
-  return { title: session.title, source: session.source, last_active: await store.lastShownTimestamp(session.id),
+  return { title: await store.displayTitle(session), source: session.source, last_active: await store.lastShownTimestamp(session.id),
     messages: [...window, ...selected].toSorted((a, b) => Number(a.row_id) - Number(b.row_id)) };
 }

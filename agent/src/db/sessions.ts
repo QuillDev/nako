@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { sql } from "kysely";
+import { FROM_THREAD_PREVIEW } from "../../../shared/transcript.ts";
 import { toolFailure } from "../tools/failure.ts";
 import { storedToolCalls } from "./tool-calls.ts";
 import { z } from "zod";
@@ -108,6 +109,13 @@ const SearchHitRowSchema = z.object({
   content: z.string().nullable(),
   timestamp: z.coerce.number(),
 });
+
+/** What a chat with no name and no first message is called. */
+export const UNTITLED = "Untitled";
+type TitledRow = Pick<SessionRow, "id" | "title" | "parent_session_id">;
+/** The line Slack and Discord put above a message, and the thread Slack quotes under it. */
+const TRANSPORT_HEADER = /^\[(?:Slack|Discord): from <@[^\n]*\]\n(?:\[Thread context: [^\n]*\]\n[\s\S]*?\n\[End of thread context\]\n+)?/;
+const ATTACHMENT_LINE = /^\[(?:Image attached at|attached): [^\n\]]*\]$/gm;
 
 /** Up to 280 characters of `content`, starting just before the first query word when it sits further in. */
 function excerpt(content: string, query: string): string {
@@ -481,6 +489,49 @@ export class SessionStore {
     await this.#appDb.db.updateTable("sessions").set({ title }).where("id", "=", id).execute();
   }
 
+  /** Names an unnamed chat on every thread it has run through, so a handoff meanwhile keeps the name. */
+  async nameChat(session: SessionRow, title: string): Promise<void> {
+    await this.#appDb.db.updateTable("sessions").set({ title })
+      .where("source", "=", session.source).where("chat_id", "=", session.chat_id)
+      .where(sql<string>`coalesce(profile_name, 'default')`, "=", session.profile_name ?? "default")
+      .where(sql<string>`coalesce(title, '')`, "=", "")
+      .execute();
+  }
+
+  /** Each chat's first message on one line, read from the thread the chat started in. */
+  async firstMessages(rows: readonly TitledRow[]): Promise<Map<string, string>> {
+    if (rows.length === 0) return new Map();
+    const firsts = new Map(await Promise.all(rows.map(async (r) => [r.id, await this.#firstThread(r)] as const)));
+    const ids = [...new Set(firsts.values())];
+    const messages = await this.#appDb.db.selectFrom("messages").select(["session_id", "content"])
+      .where("id", "in", this.#appDb.db.selectFrom("messages").select((eb) => eb.fn.min("id").as("id"))
+        .where("session_id", "in", ids).where("role", "=", "user").groupBy("session_id"))
+      .execute();
+    const text = new Map(messages.map((m) => [m.session_id, (m.content ?? "").replace(FROM_THREAD_PREVIEW, "").replace(TRANSPORT_HEADER, "")
+      .replace(ATTACHMENT_LINE, "").replace(/\s+/g, " ").trim().slice(0, 120)]));
+    return new Map(rows.map((r) => [r.id, text.get(firsts.get(r.id)!) ?? ""]));
+  }
+
+  /** What each chat is called: its name, else its first message. */
+  async displayTitles(rows: readonly TitledRow[]): Promise<Map<string, string>> {
+    const firsts = await this.firstMessages(rows.filter((r) => !r.title));
+    return new Map(rows.map((r) => [r.id, r.title || firsts.get(r.id) || UNTITLED]));
+  }
+
+  async displayTitle(row: TitledRow): Promise<string> {
+    return (await this.displayTitles([row])).get(row.id)!;
+  }
+
+  async #firstThread(row: TitledRow): Promise<string> {
+    let current = row;
+    for (let hops = 0; current.parent_session_id && hops < 100; hops++) {
+      const parent = await this.getSession(current.parent_session_id);
+      if (parent?.end_reason !== "handoff") break;
+      current = parent;
+    }
+    return current.id;
+  }
+
   async setArchived(id: string, archived: boolean): Promise<void> {
     await this.#appDb.db
       .updateTable("sessions")
@@ -512,10 +563,10 @@ export class SessionStore {
     return raw === null || raw === undefined ? null : Number(raw);
   }
 
-  async wakeDueSnoozes(now: number, profileName?: string): Promise<Array<{ id: string; title: string | null; chat_id: string | null }>> {
+  async wakeDueSnoozes(now: number, profileName?: string): Promise<Array<{ id: string; title: string | null; chat_id: string | null; parent_session_id: string | null }>> {
     let q = this.#appDb.db
       .selectFrom("sessions")
-      .select(["id", "title", "chat_id"])
+      .select(["id", "title", "chat_id", "parent_session_id"])
       .where("source", "=", "portal")
       .where("ended_at", "is", null)
       .where("hidden", "=", 0)
@@ -983,10 +1034,11 @@ export class SessionStore {
     const liveIds = [...new Set(resolved.values())];
     const liveRows = await this.#appDb.db
       .selectFrom("sessions")
-      .select(["id", "title", "archived", "snoozed_until"])
+      .select(["id", "title", "parent_session_id", "archived", "snoozed_until"])
       .where("id", "in", liveIds)
       .execute();
     const liveById = new Map(liveRows.map((r) => [r.id, r]));
+    const titles = await this.displayTitles(liveRows);
     const seen = new Set<string>();
     const out: Array<{ id: string; title: string; snippet: string; archived: boolean; snoozed_until: number | null; at: number }> = [];
     for (const hit of portal) {
@@ -997,7 +1049,7 @@ export class SessionStore {
       seen.add(liveId);
       out.push({
         id: liveId,
-        title: live.title || hit.title || "untitled",
+        title: titles.get(liveId)!,
         snippet: hit.snippet.replace(/\s+/g, " ").trim(),
         archived: live.archived !== 0,
         snoozed_until: live.snoozed_until ?? null,

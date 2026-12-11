@@ -26,6 +26,9 @@ export type HubOptions = {
   warn?: (message: string, error: unknown) => void;
 };
 
+/** A chat tagged as `@session:<id>` or linked as `#/c/<id>`. */
+const CHAT_TAG = /(?:@session:["'`]?(?:[\w.-]+\/)?|#\/c\/)([\w.-]*[\w-])/g;
+
 export class Hub {
   backend: AgentCall;
   alert: Alert;
@@ -186,7 +189,7 @@ export class Hub {
       rows.push({
         id: session,
         chat,
-        title: field(row, "title") || previewText || "untitled",
+        title: field(row, "title") || previewText || "Untitled",
         preview: previewText.replace(FROM_THREAD_PREVIEW, ""),
         started_at: field(row, "started_at") || 0,
         message_count: field(row, "message_count") || 0,
@@ -211,7 +214,7 @@ export class Hub {
     const raw = await this.backend("archived_sessions");
     return (Array.isArray(raw) ? raw : []).map((row) => ({
       id: field(row, "id"),
-      title: field(row, "title") || field(row, "preview") || "untitled",
+      title: field(row, "title") || field(row, "preview") || "Untitled",
       started_at: field(row, "started_at") || 0,
     }));
   }
@@ -220,7 +223,7 @@ export class Hub {
     const raw = await this.backend("snoozed_sessions");
     return (Array.isArray(raw) ? raw : []).map((row) => ({
       id: field(row, "id"),
-      title: field(row, "title") || field(row, "preview") || "untitled",
+      title: field(row, "title") || field(row, "preview") || "Untitled",
       started_at: field(row, "started_at") || 0,
       snoozed_until: Number(field(row, "snoozed_until") || 0),
     }));
@@ -239,14 +242,28 @@ export class Hub {
     );
     const next = thread.next;
     const refreshFrom = thread.refreshFrom;
+    const chatTitles = await this.taggedTitles(opened.messages);
     return {
       ...opened,
       start: 0,
       cursor: Number(thread.cursor ?? 0),
+      ...(chatTitles ? { chat_titles: chatTitles } : {}),
       ...(next ? { next: Number(next) } : {}),
       ...(refreshFrom ? { refreshFrom: Number(refreshFrom) } : {}),
       ...(movedTo ? { moved_to: String(movedTo) } : {}),
     };
+  }
+
+  /** Names of the chats these messages tag or link, which the sidebar's list may not hold. */
+  private async taggedTitles(messages: unknown[]) {
+    const ids = new Set<string>();
+    for (const message of messages) {
+      const text = field(message, "text");
+      if (typeof text === "string") for (const [, id] of text.matchAll(CHAT_TAG)) ids.add(id!);
+    }
+    if (!ids.size) return null;
+    const named = await Promise.all([...ids].map(async (id) => [id, await this.backend("title_of", id).catch(() => null)] as const));
+    return Object.fromEntries(named.filter(([, title]) => typeof title === "string" && title));
   }
 
   async threadStatus(session: string, last: number, tools: number) {

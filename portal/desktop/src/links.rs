@@ -94,6 +94,9 @@ impl RefLookup {
         let origin = normalize_origin(&s.origin_str());
         let mut chat_titles = HashMap::new();
 
+        for open in s.session_cache.values().chain(&s.current) {
+            chat_titles.extend(open.chat_titles.clone());
+        }
         for (id, cached) in &s.session_cache {
             let t = cached.title.trim();
             if !t.is_empty() {

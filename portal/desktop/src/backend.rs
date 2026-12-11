@@ -4147,6 +4147,7 @@ async fn fetch_session_page(
         match c.get_json::<OpenSession>(&p).await {
             Ok(page) => {
                 session.messages.extend(page.messages);
+                session.chat_titles.extend(page.chat_titles);
                 session.title = page.title;
                 session.running = page.running;
                 session.status = page.status;

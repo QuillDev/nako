@@ -727,6 +727,8 @@ pub struct OpenSession {
     pub live: Option<Live>,
     pub queued: Option<Vec<QueuedMessage>>,
     pub moved_to: Option<String>,
+    /// Names of the chats its messages tag or link, by session id.
+    pub chat_titles: std::collections::HashMap<String, String>,
 }
 
 impl OpenSession {

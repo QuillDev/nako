@@ -95,11 +95,11 @@ test("a restart lets a running tool finish, then the next start continues the tu
   const model = fakeModel({ "run the slow job": `sleep 0.5; echo slow-job-output > ${marker}; cat ${marker}`, "say hi": "echo hi" });
 
   const first = await start(model.fetch);
-  const running = first.handleInbound({ platform: "portal", chatId: "chat-a", text: "run the slow job" });
+  const running = first.handleInbound({ platform: "portal", chatId: "chat-a", title: "named", text: "run the slow job" });
   await until(() => model.requests.length === 1);
   const drained = first.drain(10_000);
   // A message that arrives while Nako is stopping is kept and answered after the restart.
-  const late = await first.handleInbound({ platform: "portal", chatId: "chat-b", text: "say hi" });
+  const late = await first.handleInbound({ platform: "portal", chatId: "chat-b", title: "named", text: "say hi" });
   expect(late.paused).toBe(true);
   expect(await drained).toEqual({ paused: 2, forced: 0 });
   expect((await running).paused).toBe(true);
@@ -133,7 +133,7 @@ test("a tool still running at the time limit is stopped, and the turn continues 
   const model = fakeModel({ "run forever": "sleep 30" });
 
   const first = await start(model.fetch);
-  const running = first.handleInbound({ platform: "portal", chatId: "chat-c", text: "run forever" });
+  const running = first.handleInbound({ platform: "portal", chatId: "chat-c", title: "named", text: "run forever" });
   await until(() => model.requests.length === 1);
   await Bun.sleep(100);
   expect(await first.drain(300)).toEqual({ paused: 1, forced: 1 });

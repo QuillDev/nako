@@ -44,7 +44,8 @@ export class Offline {
 
   async titleOf(session: unknown): Promise<string | null> {
     if (typeof session !== "string" || !session) return null;
-    const row = await (await this.stateDb.sessions()).getSession(session);
-    return row ? (row.title ?? "") : null;
+    const sessions = await this.stateDb.sessions();
+    const row = await sessions.getSession(session);
+    return row ? sessions.displayTitle(row) : null;
   }
 }

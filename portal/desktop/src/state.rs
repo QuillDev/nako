@@ -1,5 +1,5 @@
 use crate::backend::{
-    BackendBridge, BackendCmd, BackendEvent, MessageDelivery, UploadFile, file_api_url,
+    BackendBridge, BackendCmd, BackendEvent, MessageDelivery, UploadFile, file_api_url, sent_image_url,
 };
 use crate::config::{AppConfig, DEFAULT_ORIGIN, ThemePref, normalize_origin};
 use crate::dictation::append_transcript;
@@ -510,6 +510,8 @@ pub struct AppState {
     pub chat_at_bottom: bool,
     pub live: Live,
     pub outbox: Vec<OutboxItem>,
+    /// Local previews of images sent from this app, by client message id.
+    pub sent_images: HashMap<String, Vec<String>>,
     pub command_notes: HashMap<String, Vec<CommandNote>>,
     pub expanded_tools: HashSet<String>,
     pub expanded_reasoning: HashSet<String>,
@@ -660,6 +662,7 @@ impl AppState {
             chat_at_bottom: true,
             live: Live::default(),
             outbox: Vec::new(),
+            sent_images: HashMap::new(),
             command_notes: HashMap::new(),
             expanded_tools: HashSet::new(),
             expanded_reasoning: HashSet::new(),
@@ -2045,7 +2048,11 @@ impl AppState {
             return;
         }
 
-        let client_id = format!("rune-{}", self.next_client_id);
+        let client_id = format!(
+            "rune-{}-{}",
+            chrono::Utc::now().timestamp_millis(),
+            self.next_client_id
+        );
         self.next_client_id += 1;
 
         match self.route.clone() {
@@ -2121,6 +2128,15 @@ impl AppState {
                         }
                     }
                 } else {
+                    let images: Vec<String> = files
+                        .iter()
+                        .enumerate()
+                        .map(|(i, file)| sent_image_url(&client_id, i, &file.name()))
+                        .filter(|url| is_image_path(url))
+                        .collect();
+                    if !images.is_empty() {
+                        self.sent_images.insert(client_id.clone(), images);
+                    }
                     self.outbox.push(OutboxItem {
                         id: client_id.clone(),
                         session: session_id.clone(),
@@ -2782,6 +2798,7 @@ impl AppState {
                 self.server_release_error = None;
                 self.running_server_update = None;
                 self.outbox.clear();
+                self.sent_images.clear();
                 self.screen = Screen::SignIn;
             }
             BackendEvent::SignInUrl { url } => {

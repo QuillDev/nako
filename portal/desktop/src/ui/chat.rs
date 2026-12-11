@@ -4,7 +4,7 @@ use crate::links::{self, PortalTarget, RefLookup};
 use crate::model::{
     ChatGroup, HistoryMessage, Live, LiveTail, LiveTailItem, PortalRequest, ToolStep,
     TranscriptBlock, build_live_tail, build_transcript_blocks, format_time, is_image_path,
-    merge_history_with_sent, pending_sending,
+    merge_history_with_sent, pending_sending, split_user_media,
 };
 use crate::state::{ActivePopover, ActiveRoute, AppState, LightboxItem};
 use crate::theme::{group_color, user_bubble};
@@ -501,7 +501,7 @@ fn transcript_view(
         .get(&cur.session)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let shown_messages = merge_history_with_sent(&cur.messages, &s.outbox, &cur.session);
+    let shown_messages = merge_history_with_sent(&cur.messages, &s.outbox, &s.sent_images, &cur.session);
     let blocks = build_transcript_blocks(&shown_messages, notes);
     let find_q = if s.chat_find_open {
         let q = s.chat_find_input.text.trim().to_ascii_lowercase();
@@ -599,7 +599,7 @@ fn transcript_view(
                             .py(10.0)
                             .radius(18.0)
                             .fill(user_bubble(k).alpha(0.75))
-                            .child(render_user_text(&q.text, &refs, k))
+                            .child(render_pending_body(s, &cur.session, &q.id, &q.text, &refs, k))
                             .child(text("Queued").font(k.ty.small).color(k.c.text_muted)),
                     ),
             );
@@ -620,7 +620,7 @@ fn transcript_view(
                         .py(10.0)
                         .radius(18.0)
                         .fill(user_bubble(k).alpha(0.75))
-                        .child(render_user_text(&item.text, &refs, k))
+                        .child(render_pending_body(s, &cur.session, &item.id, &item.text, &refs, k))
                         .child(text("Sending").font(k.ty.small).color(k.c.text_muted)),
                 ),
         );
@@ -1893,6 +1893,26 @@ fn render_live_turn(
     live_col
 }
 
+/// Text and local image previews of a message that isn't in the saved transcript yet.
+fn render_pending_body(
+    s: &AppState,
+    session_id: &str,
+    id: &str,
+    body: &str,
+    refs: &RefLookup,
+    k: &Kit,
+) -> El {
+    let Some(images) = s.sent_images.get(id) else {
+        return render_user_text(body, refs, k);
+    };
+    let (body, _) = split_user_media(body);
+    let mut out = col().gap(8.0);
+    if !body.is_empty() {
+        out = out.child(render_user_text(&body, refs, k));
+    }
+    out.child(media_strip(s, session_id, None, images, k))
+}
+
 fn media_strip(
     s: &AppState,
     session_id: &str,
@@ -1900,11 +1920,18 @@ fn media_strip(
     paths: &[String],
     k: &Kit,
 ) -> El {
+    let media_url = |path: &String| {
+        if path.starts_with("blob:") {
+            path.clone()
+        } else {
+            file_api_url(session_id, path, row_id)
+        }
+    };
     let gallery: Vec<LightboxItem> = paths
         .iter()
         .filter(|path| is_image_path(path))
         .filter_map(|path| {
-            let api_url = file_api_url(session_id, path, row_id);
+            let api_url = media_url(path);
             if s.failed_images.contains(&api_url) {
                 return None;
             }
@@ -1915,7 +1942,7 @@ fn media_strip(
 
     let mut strip = row().w_full().flex_wrap().gap(8.0);
     for path in paths {
-        let api_url = file_api_url(session_id, path, row_id);
+        let api_url = media_url(path);
         let full_url = format!("{}{}", s.origin_str(), api_url);
         let filename = path.rsplit(['/', '\\']).next().unwrap_or(path);
 

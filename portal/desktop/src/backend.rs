@@ -38,6 +38,21 @@ pub enum UploadFile {
     Bytes { name: String, bytes: Vec<u8> },
 }
 
+impl UploadFile {
+    pub fn name(&self) -> String {
+        match self {
+            Self::Path(path) => path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("attachment")
+                .to_owned(),
+            Self::Handle(handle) if handle.name().is_empty() => "attachment".to_owned(),
+            Self::Handle(handle) => handle.name().to_owned(),
+            Self::Bytes { name, .. } => name.clone(),
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_task<F>(fut: F)
 where
@@ -1369,15 +1384,26 @@ async fn run_worker(
                         {
                             form = form.text("model", raw);
                         }
-                        for file in files {
+                        for (i, file) in files.into_iter().enumerate() {
+                            let preview = sent_image_url(&client_id, i, &file.name());
+                            let show = |bytes: &[u8]| {
+                                if session.is_some() && crate::model::is_image_path(&preview) {
+                                    emit(BackendEvent::FileFetched {
+                                        url: preview.clone(),
+                                        bytes: bytes.to_vec(),
+                                    });
+                                }
+                            };
                             match file {
                                 UploadFile::Bytes { name, bytes } => {
+                                    show(&bytes);
                                     let part =
                                         reqwest::multipart::Part::bytes(bytes).file_name(name);
                                     form = form.part("file", part);
                                 }
                                 UploadFile::Handle(handle) => match handle.read().await {
                                     Ok(bytes) => {
+                                        show(&bytes);
                                         let name = if handle.name().is_empty() {
                                             "attachment".to_owned()
                                         } else {
@@ -1416,6 +1442,7 @@ async fn run_worker(
                                 UploadFile::Path(path) => {
                                     #[cfg(not(target_arch = "wasm32"))]
                                     if let Ok(bytes) = tokio::fs::read(&path).await {
+                                        show(&bytes);
                                         let name = path
                                             .file_name()
                                             .and_then(|n| n.to_str())
@@ -4137,6 +4164,11 @@ async fn fetch_session_page(
 
 pub fn encode_seg(raw: &str) -> String {
     url::form_urlencoded::byte_serialize(raw.as_bytes()).collect()
+}
+
+/// Key for the local preview of a sent image, used until its saved message loads.
+pub fn sent_image_url(client_id: &str, index: usize, name: &str) -> String {
+    format!("blob:{client_id}-{index}/{name}")
 }
 
 pub fn file_api_url(session: &str, path: &str, row_id: Option<i64>) -> String {

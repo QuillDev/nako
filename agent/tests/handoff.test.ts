@@ -47,8 +47,8 @@ async function setup(config: AppConfig = {}, fill = "", answers = ["NOTE: finish
   return { runtime, first, wires };
 }
 
-// Past the 400k-token cap compaction uses (about 4 chars a token), whatever the model's window.
-const FULL = " x".repeat(850_000);
+// Past 80% of the model's 1M window, the line compaction uses (about 4 chars a token).
+const FULL = " x".repeat(1_700_000);
 
 test("a full chat hands off to a linked thread that starts from Nako's note and answers the new message", async () => {
   const { runtime, first, wires } = await setup({}, FULL);
@@ -131,9 +131,9 @@ test("switching away and back before the next message keeps the chat where it is
 });
 
 test("a turn the provider measured near the line hands off on the next message's first check, though the stored text is short", async () => {
-  // The line is 400k (the cap, under 80% of this 1M window). The first turn came back measured at 390k:
+  // The line is 800k (80% of this 1M window). The first turn came back measured at 790k:
   // under the line by itself, but with room for the reply the next request would pass it.
-  const { runtime, first, wires } = await setup({}, "", ["sure", "NOTE: finish the importer, next step is the CSV parser", "picking up the CSV parser"], [390_000]);
+  const { runtime, first, wires } = await setup({}, "", ["sure", "NOTE: finish the importer, next step is the CSV parser", "picking up the CSV parser"], [790_000]);
   await runtime.handleInbound({ platform: "portal", chatId: "chat-1", text: "short question" });
   expect((await runtime.findChat("portal", "chat-1"))?.id).toBe(first.id);
 
@@ -142,6 +142,17 @@ test("a turn the provider measured near the line hands off on the next message's
   expect(out.text).toBe("picking up the CSV parser");
   expect((await runtime.store.getSession(first.id))?.end_reason).toBe("handoff");
   expect(wires).toHaveLength(3);
+});
+
+test("a chat measured at half of its model's 1M window is not handed off", async () => {
+  const { runtime, first, wires } = await setup({}, "", ["sure", "still here"], [500_000, 500_000]);
+  await runtime.handleInbound({ platform: "portal", chatId: "chat-1", text: "short question" });
+
+  const out = await runtime.handleInbound({ platform: "portal", chatId: "chat-1", text: "and the next one" });
+
+  expect(out.text).toBe("still here");
+  expect((await runtime.findChat("portal", "chat-1"))?.id).toBe(first.id);
+  expect(wires).toHaveLength(2);
 });
 
 test("a thread that was already handed off is not continued a second time", async () => {

@@ -3,6 +3,8 @@ import type { z } from "zod";
 import type { PlatformEvent } from "../db/platform-log.ts";
 import type { RegisteredTool } from "../tools/registry.ts";
 
+export { DOC_MIME, type DriveComment, type DriveCommentReply, type DriveFileMeta, googleBackendFor, SHEET_MIME, SLIDES_MIME } from "../docs/google.ts";
+export { hasDocSyncConfigured, runDocSyncCycle } from "../docs/sync.ts";
 export { defineTool, type RegisteredTool } from "../tools/registry.ts";
 
 /** How Portal shows a setting; set with `.meta({ label, kind })` as the last call on the field. */
@@ -41,8 +43,12 @@ export type ModuleActions<S = Record<string, unknown>> = {
   sendToThread(session: string, text: string, key: string, options?: { giveUpAfterMs?: number }): Promise<void>;
   /** Starts a thread and returns its session id; the same key returns the thread it already started. */
   startThread(thread: { key: string; title: string; text: string; preset: string; archived?: boolean }): Promise<string>;
+  /** Asks the comment judge picked in Settings, else the session's own model, whether to act on something; null when it couldn't decide. */
+  judge(ask: { session: string; instructions: string; text: string }): Promise<{ respond: boolean; reason: string } | null>;
   /** Posts to the profile's inbox. */
   notify(text: string): Promise<void>;
+  /** Posts to a send_message target, like slack:C123 or portal:inbox. */
+  post(target: string, text: string): Promise<void>;
   /** Adds a row to the gateway log, which context search reads too. A message already logged isn't logged again. */
   log(event: LogEvent): Promise<void>;
 };
@@ -60,7 +66,11 @@ export type NakoModule<T extends z.ZodObject = z.ZodObject> = {
   name: string;
   title: string;
   settings: T;
+  /** Where its data already was before it was a module. */
+  storePrefix?: string;
   tools?: (ctx: ModuleActions<z.output<T>>) => RegisteredTool[];
+  /** What Portal's own pages can ask of it. */
+  methods?: (ctx: ModuleActions<z.output<T>>) => Record<string, (...args: unknown[]) => Promise<unknown>>;
   /** Runs once per profile with the module on, in the newest process only. */
   start: (ctx: ModuleContext<z.output<T>>) => Promise<{ stop?: () => void }>;
 };

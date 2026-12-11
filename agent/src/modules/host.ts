@@ -31,6 +31,8 @@ export type ModuleHostDeps = {
   /** Portal's loopback API. */
   portal: PortalApiCall;
   notify: (profile: string, text: string) => Promise<void>;
+  post: (profile: string, target: string, text: string) => Promise<void>;
+  judge: (profile: string, ask: Parameters<ModuleActions["judge"]>[0]) => ReturnType<ModuleActions["judge"]>;
   now?: () => number;
 };
 
@@ -189,6 +191,18 @@ export class ModuleHost {
     });
   }
 
+  /** Answers one of Portal's own pages from a module that's on. */
+  async call(profile: string, name: string, method: string, ...args: unknown[]): Promise<unknown> {
+    const module = this.#deps.modules.find((m) => m.name === name);
+    const config = await this.#deps.runtime.config.get(profile);
+    if (!module || !config.modules?.[name]?.enabled) throw new Error(`${module?.title ?? name} is off`);
+    const { settings, error } = this.#check(profile, module, config);
+    if (error) throw new Error(error);
+    const run = module.methods?.(this.#actions(profile, module, settings))[method];
+    if (!run) throw new Error(`${module.title} has no ${method}`);
+    return run(...args);
+  }
+
   /** Hands a webhook to the module. With several profiles on, the one whose signature check passes takes it. */
   async webhook(name: string, path: string, request: Request): Promise<Response> {
     const handlers = [...this.#running].flatMap(([id, running]) => {
@@ -241,7 +255,7 @@ export class ModuleHost {
       profile,
       profileHome,
       settings,
-      store: this.#store(`module:${module.name}:${profile}:`),
+      store: this.#store(`${module.storePrefix ?? `module:${module.name}:`}${profile}:`),
       secret: (name) => {
         if (!secrets.has(name)) throw new Error(`Module ${module.name} has no setting naming the secret ${name}`);
         return runtime.vault(profile).get(name);
@@ -253,7 +267,9 @@ export class ModuleHost {
       },
       sendToThread: (session, text, key, options) => this.#send(module.name, profile, session, text, key, options?.giveUpAfterMs ?? GIVE_UP_MS),
       startThread: (thread) => this.#startThread(module.name, profile, thread),
+      judge: (ask) => this.#deps.judge(profile, ask),
       notify: (text) => this.#deps.notify(profile, text),
+      post: (target, text) => this.#deps.post(profile, target, text),
       log: async (event) => {
         const { messageId, platform, channel } = event;
         if (messageId && (event.kind === "message" || event.kind === "sent")) {

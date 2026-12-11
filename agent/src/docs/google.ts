@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { resolveDocStoreRoot } from "./index-reader.ts";
 
 export const FOLDER_MIME = "application/vnd.google-apps.folder";
 export const DOC_MIME = "application/vnd.google-apps.document";
@@ -517,4 +518,21 @@ export class RealGoogleBackend implements GoogleBackend {
     }
     return out;
   }
+}
+
+/** The Google account the doc sync reads Drive with: the first one in its config, else the default token. */
+function driveAccount(profileHome: string): string | null {
+  try {
+    const cfg = JSON.parse(readFileSync(join(resolveDocStoreRoot(profileHome), "config.json"), "utf8")) as { accounts?: Record<string, unknown> };
+    const first = Object.keys(cfg.accounts ?? {})[0];
+    return first && first !== "default" ? first : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Reads a profile's Drive, or null when it isn't signed in. */
+export function googleBackendFor(profileHome: string): RealGoogleBackend | null {
+  const account = driveAccount(profileHome);
+  return existsSync(googleTokenPath(profileHome, account)) ? new RealGoogleBackend(profileHome, account) : null;
 }

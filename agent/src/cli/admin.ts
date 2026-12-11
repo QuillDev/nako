@@ -438,7 +438,7 @@ export async function docsCommand(argv: string[]): Promise<void> {
   const profile = validateProfileName(values.profile ?? "default");
   const home = getProfileHome(profile, root);
   const env: Record<string, string | undefined> = { ...loadProfileEnv(home), ...process.env };
-  const cfg = (await withRuntime(profile, (runtime) => runtime.config.get(profile))).docs;
+  const cfg = (await withRuntime(profile, (runtime) => runtime.config.get(profile))).modules?.drive_sync?.settings;
 
   if (sub === "status") {
     const storeRoot = resolveDocStoreRoot(home, env);
@@ -460,8 +460,8 @@ export async function docsCommand(argv: string[]): Promise<void> {
       account: values.account,
       driveOnly: values["drive-only"] ?? false,
       erpOnly: values["erp-only"] ?? false,
-      erpServerName: cfg?.erp_server,
-      erpApiUrl: cfg?.erp_api_url,
+      erpServerName: cfg?.erp_server as string | undefined,
+      erpApiUrl: cfg?.erp_api_url as string | undefined,
     });
     console.log(JSON.stringify(res, null, 2));
     if (res.errors.length > 0) process.exitCode = 1;

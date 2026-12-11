@@ -5,7 +5,6 @@ import { DesktopManager } from "../desktops/manager.ts";
 import { desktopsConfig } from "../desktops/reaper.ts";
 import { createAccessTools } from "../tools/access.ts";
 import { BrowserSessions, createBrowserTools } from "../tools/browser.ts";
-import { createCommentWatchTools } from "../tools/comment-watch.ts";
 import { createComputerUseTools } from "../tools/computer_use.ts";
 import { type BuiltinTools, type CoreToolDeps, createCoreTools, registerBuiltinTools } from "../tools/core.ts";
 import { type CronJob, createCronTools } from "../tools/cron.ts";
@@ -26,7 +25,6 @@ const DEFERRED = new Set([
   "desktop",
   "image_generate",
   "access_manage",
-  "comment_watch",
   "message_log",
   "send_message",
   "slack_message",
@@ -91,7 +89,7 @@ function integrationTools(core: CoreToolDeps, browserSessions: BrowserSessions):
 function portalTools(portal: PortalToolDeps, core: CoreToolDeps): RegisteredTool[] {
   const out: RegisteredTool[] = [...createCronTools({ profileHome: core.profileHome, runJob: portal.runCronJob, listPresets: core.listPresets })];
   const { sessions } = core;
-  if (sessions) out.push(...createMessageLogTools(sessions, portal.slackActions), ...createCommentWatchTools({ sessions }));
+  if (sessions) out.push(...createMessageLogTools(sessions, portal.slackActions));
   if (portal.access && sessions) out.push(...createAccessTools({ access: portal.access, sessions }));
   if (portal.onSendMessage) out.push(...createMessagingTools(portal.onSendMessage, portal.slackActions));
   if (portal.portalDir || portal.portalApiCall) {

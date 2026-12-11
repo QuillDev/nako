@@ -39,7 +39,7 @@ async function world(modules: NakoModule[]) {
     if (portal.loseAck) throw new Error("connection reset");
     return { session };
   };
-  const host = new ModuleHost({ runtime, modules, portal: call, notify: async (_profile, text) => void inbox.push(text), now: () => clock.now });
+  const host = new ModuleHost({ runtime, modules, portal: call, notify: async (_profile, text) => void inbox.push(text), post: async () => {}, judge: async () => null, now: () => clock.now });
   host.start();
   const api = createApi(runtime, { token: "api-token", webhook: (name, path, request) => host.webhook(name, path, request) });
   const post = (path: string, body: string, headers: Record<string, string> = {}) => api.handle(new Request(`http://localhost${path}`, { method: "POST", body, headers }));

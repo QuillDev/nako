@@ -25,7 +25,6 @@ import { startTally } from "../trace.ts";
 import { groupBy, phasesOf, timedTurns, turnSteps } from "../trace-report.ts";
 
 import { LinkConnectionError, Peer, ValueError } from "../../../shared/portal-peer.ts";
-import { CommentWatchStore, watchFile } from "../docs/comment-watch.ts";
 import type { ModuleHost } from "../modules/host.ts";
 export { CALL_TIMEOUT_MS, LinkConnectionError, Peer, ValueError } from "../../../shared/portal-peer.ts";
 import type { BackendMethod, HubCall, HubCallArgs } from "../../../shared/rpc.ts";
@@ -882,14 +881,16 @@ export class PortalLink {
           if (!this.#options.modules) throw new ValueError("Modules aren't available here");
           return this.#options.modules.set(rt.profile, String(name), ModuleChangeSchema.parse(change));
         }),
-      comment_watch_list: () => new CommentWatchStore(rt.store, rt.profile).list(),
-      comment_watch_add: (file: unknown, home: unknown) =>
-        refusing(async () => {
-          const session = await rt.store.getSession(String(home ?? ""));
-          if (session?.source !== "portal") throw new ValueError("Pick a portal chat as the home thread");
-          return watchFile(new CommentWatchStore(rt.store, rt.profile), rt.profileHome(rt.profile), String(file ?? ""), session.id);
-        }),
-      comment_watch_remove: (id: unknown) => new CommentWatchStore(rt.store, rt.profile).remove(String(id ?? "")),
+      comment_watch_list: () => this.#driveComments("list"),
+      comment_watch_add: (file: unknown, home: unknown) => this.#driveComments("add", file, home),
+      comment_watch_remove: (id: unknown) => this.#driveComments("remove", id),
     };
+  }
+
+  #driveComments(method: string, ...args: unknown[]) {
+    return refusing(() => {
+      if (!this.#options.modules) throw new ValueError("Modules aren't available here");
+      return this.#options.modules.call(this.runtime.profile, "drive_comments", method, ...args);
+    });
   }
 }

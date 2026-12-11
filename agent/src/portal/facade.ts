@@ -5,7 +5,6 @@ import type { ModelService } from "../agent/model-service.ts";
 import { ModelBodySchema, type ProfileContext } from "../agent/profile-context.ts";
 import { slackSettings } from "../config/index.ts";
 import { PortalStateStore } from "../db/portal-state.ts";
-import { JUDGE_PROMPT as COMMENT_JUDGE_PROMPT } from "../docs/comment-watch.ts";
 import { streamWithFallback } from "../providers/registry.ts";
 import type { AgentRuntimeFacade, NakoRuntime, SlackJudgeInput, SlackVerdict } from "../runtime.ts";
 import { createPortalToolsFactory, type PortalToolDeps } from "./tools.ts";
@@ -83,13 +82,12 @@ class PortalAgent extends CoreAgent {
     return this.#verdict(routes, pick.effort, input.sessionId, "slack", SLACK_JUDGE_PROMPT, prompt);
   }
 
-  async judgeComment(profile: string, input: { sessionId: string; thread: string; text: string }): Promise<SlackVerdict | null> {
+  async judgeComment(profile: string, input: { sessionId: string; instructions: string; text: string }): Promise<SlackVerdict | null> {
     const ctx = await this.getContext(profile);
     const pick = await this.#judgePick(profile, ctx, input.sessionId, "comment_judge_preset");
     const routes = this.modelsService.resolveRoutes(ctx, pick.provider, pick.model);
     if (routes.length === 0) return null;
-    const prompt = `[comment thread so far]\n${input.thread || "(none)"}\n\n[new text]\n${input.text}`;
-    return this.#verdict(routes, pick.effort, input.sessionId, "drive", COMMENT_JUDGE_PROMPT, prompt);
+    return this.#verdict(routes, pick.effort, input.sessionId, "drive", input.instructions, input.text);
   }
 
   async #verdict(routes: ReturnType<ModelService["resolveRoutes"]>, effort: string | undefined, sessionId: string | null, source: string, systemPrompt: string, prompt: string): Promise<SlackVerdict | null> {

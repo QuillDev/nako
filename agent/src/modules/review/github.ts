@@ -8,14 +8,16 @@ const RETRY_MS = 5_000;
 export class RateLimited extends Error {}
 
 const Login = z.object({ login: z.string(), type: z.string().optional() }).nullish();
+/** What its author is to the repo. A webhook calls a private org member a CONTRIBUTOR; the API tells another member the truth. */
+const Association = z.string().optional();
 export const PullSchema = z.object({
   number: z.number(), title: z.string(), html_url: z.string(), state: z.string(), draft: z.boolean().default(false), merged: z.boolean().optional(),
   mergeable_state: z.string().optional(),
-  user: Login, head: z.object({ sha: z.string(), ref: z.string() }), base: z.object({ ref: z.string() }),
+  user: Login, author_association: Association, head: z.object({ sha: z.string(), ref: z.string() }), base: z.object({ ref: z.string() }),
 });
 export type Pull = z.infer<typeof PullSchema>;
 export const ItemSchema = z.object({
-  id: z.number(), user: Login, body: z.string().nullish(), html_url: z.string().default(""), state: z.string().optional(),
+  id: z.number(), user: Login, author_association: Association, body: z.string().nullish(), html_url: z.string().default(""), state: z.string().optional(),
   created_at: z.string().optional(), submitted_at: z.string().nullish(), commit_id: z.string().nullish(),
 });
 export type Item = z.infer<typeof ItemSchema>;

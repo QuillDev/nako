@@ -114,17 +114,31 @@ export function rowToMessage(row: MessageRow): ChatMessage {
 
 /**
  * Puts each tool result right after the message that called it, as providers require. A message
- * saved between a call and its result moves after the results, and a call whose result never
- * got saved gets one saying so.
+ * saved between a call and its result moves after the results, except an assistant message (a
+ * job report posted into the chat), which moves before the call so the history still ends on the
+ * results. A call whose result never got saved gets one saying so.
  */
 export function pairToolResults(messages: ChatMessage[]): ChatMessage[] {
   const results = new Map<string, ChatMessage>();
   for (const msg of messages) if (msg.role === "tool" && msg.toolCallId && !results.has(msg.toolCallId)) results.set(msg.toolCallId, msg);
   const out: ChatMessage[] = [];
+  const waiting = new Set<string>();
+  let callAt = -1;
   for (const msg of messages) {
-    if (msg.role === "tool") continue;
+    if (msg.role === "tool") {
+      waiting.delete(msg.toolCallId ?? "");
+      continue;
+    }
+    if (msg.role === "assistant" && !msg.toolCalls?.length && waiting.size) {
+      out.splice(callAt++, 0, msg);
+      continue;
+    }
     out.push(msg);
-    for (const call of msg.toolCalls ?? []) {
+    if (!msg.toolCalls?.length) continue;
+    waiting.clear();
+    callAt = out.length - 1;
+    for (const call of msg.toolCalls) {
+      if (results.has(call.id)) waiting.add(call.id);
       out.push(results.get(call.id) ?? { role: "tool", toolCallId: call.id, toolName: call.name, content: "[No result was saved for this call.]" });
     }
   }

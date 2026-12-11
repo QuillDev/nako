@@ -152,10 +152,10 @@ export interface AgentRuntimeFacade {
   processes?: (profile: string, sessionId: string) => Promise<unknown[]>;
   processLog?: (profile: string, sessionId: string, procId: string, lines?: number) => Promise<unknown>;
   shutdown?: () => Promise<void>;
-  /** Whether Nako should answer an untagged Slack message; null when the judge couldn't decide. */
+  /** Whether Nako should answer a Slack message; null when the judge couldn't decide. */
   judgeSlack?: (profile: string, input: SlackJudgeInput) => Promise<SlackVerdict | null>;
-  /** The preset the Slack judge runs on; no preset means it uses each chat's own model. */
-  slackJudge?: (profile: string) => Promise<{ presetId?: string }>;
+  /** The preset the Slack judge runs on (none means each chat's own model) and the names Nako goes by in Slack. */
+  slackJudge?: (profile: string) => Promise<{ presetId?: string; names: string[] }>;
   setSlackJudge?: (profile: string, body: unknown) => Promise<void>;
   /** Whether Nako should act on a Drive comment; null when the judge couldn't decide. */
   judgeComment?: (profile: string, input: { sessionId: string; thread: string; text: string }) => Promise<SlackVerdict | null>;
@@ -164,7 +164,8 @@ export interface AgentRuntimeFacade {
   setCommentJudge?: (profile: string, body: unknown) => Promise<void>;
 }
 
-export type SlackJudgeInput = { sessionId: string; channel: string; recent: string; message: string };
+/** `sessionId` is null while the message has no chat yet; `chatId` is the one it would get. */
+export type SlackJudgeInput = { sessionId: string | null; chatId: string; channel: string; recent: string; message: string; tagged: boolean };
 export type SlackVerdict = { respond: boolean; reason: string };
 
 export const NO_AGENT_REPLY = "nako-bun has no model provider wired in yet, so this message wasn't answered.";

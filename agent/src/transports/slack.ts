@@ -10,6 +10,7 @@ import { chunkText, extractMediaLines, TURN_FAILED_NOTE } from "./discord.ts";
 
 import type { PlatformEvent } from "../db/platform-log.ts";
 import { voteOf } from "../db/votes.ts";
+import { saysName, slackNames } from "./slack-names.ts";
 import { SLACK_NO_REPLY } from "./slack-silence.ts";
 
 const API = "https://slack.com/api";
@@ -80,7 +81,7 @@ const ReactionEventSchema = z.looseObject({
 export type SlackOptions = {
   botToken: string;
   appToken: string;
-  /** In channels, answer only when mentioned or inside a thread the bot is already in. */
+  /** In channels, hear only messages that tag or name the bot, or are inside a thread the bot is already in. */
   requireMention?: boolean;
   homeChannel?: string | null;
   homeThread?: string | null;
@@ -621,6 +622,11 @@ export class SlackTransport {
     return this.#botUserId !== null && event.text.includes(`<@${this.#botUserId}>`);
   }
 
+  /** Whether the message tags the bot or says one of the names it goes by. */
+  async #named(event: Pick<SlackMessage, "text">): Promise<boolean> {
+    return this.#mentioned(event) || saysName(event.text, await slackNames(this.runtime.store, this.#options.profile ?? this.runtime.profile));
+  }
+
   async #freeResponse(event: SlackMessage): Promise<boolean> {
     return ((await this.#settings()).freeResponseChannels ?? []).includes(event.channel);
   }
@@ -645,7 +651,7 @@ export class SlackTransport {
       // Slack identifies the parent author even for replies posted before this mapping existed.
       if (this.#botUserId && event.parent_user_id === this.#botUserId) return { chatId: chat };
     }
-    if (!(settings.requireMention ?? true) || freeResponse || this.#mentioned(event)) return { chatId: chat };
+    if (!(settings.requireMention ?? true) || freeResponse || await this.#named(event)) return { chatId: chat };
     if (!event.thread_ts) return { skip: "not addressed" };
     const profile = this.#options.profile ?? this.runtime.profile;
     return await this.runtime.findChat("slack", chat, profile) || await this.#postedIn(event) ? { chatId: chat } : { skip: "not addressed" };
@@ -732,7 +738,7 @@ export class SlackTransport {
   }
 
   /**
-   * Asks the judge whether an untagged message is worth a turn. Anything it can't decide (no model,
+   * Asks the judge whether a message is worth a turn. Anything it can't decide (no model,
    * an error, a reply it can't read) goes through, so a broken judge never makes the bot go quiet.
    */
   async #judged(event: SlackMessage, message: InboundMessage): Promise<boolean> {
@@ -740,12 +746,14 @@ export class SlackTransport {
     if (!judge) return true;
     try {
       const profile = message.profile ?? this.runtime.profile;
-      const session = await this.runtime.ensureChat("slack", message.chatId, { profile, chatType: message.chatType });
+      const session = await this.#overheard(event, message)
+        ? await this.runtime.ensureChat("slack", message.chatId, { profile, chatType: message.chatType })
+        : null;
       const recent = await this.#earlier(event, JUDGE_CONTEXT_MESSAGES).catch((error: unknown) => {
         console.error("slack judge: couldn't read recent messages", error);
         return [];
       });
-      const verdict = await judge.call(this.runtime.facade, profile, { sessionId: session.id, channel: event.channel, recent: recent.join("\n"), message: message.text });
+      const verdict = await judge.call(this.runtime.facade, profile, { sessionId: session?.id ?? null, chatId: message.chatId, channel: event.channel, recent: recent.join("\n"), message: message.text, tagged: this.#mentioned(event) });
       console.log(`slack judge: ${verdict ? (verdict.respond ? "respond" : "skip") : "undecided, passing through"} ${event.channel}/${event.ts}${verdict?.reason ? `: ${verdict.reason}` : ""}`);
       await this.#decided(event, verdict ? (verdict.respond ? "judge respond" : "judge skip") : "judge undecided", verdict?.reason);
       return verdict?.respond ?? true;
@@ -754,6 +762,15 @@ export class SlackTransport {
       await this.#decided(event, "judge failed", String(error));
       return true;
     }
+  }
+
+  /**
+   * Whether the chat hears a message even when the judge skips it. A passing mention in a channel or
+   * thread the bot isn't in opens no chat, since having one would make it follow that thread.
+   */
+  async #overheard(event: SlackMessage, message: InboundMessage): Promise<boolean> {
+    return await this.#freeResponse(event) || !(await this.#named(event))
+      || !!(await this.runtime.findChat("slack", message.chatId, message.profile ?? this.runtime.profile));
   }
 
   async #displayName(event: Pick<SlackMessage, "user" | "username">): Promise<string | null> {
@@ -846,14 +863,14 @@ export class SlackTransport {
 
   /**
    * Hands a message to the runtime and waits for the turn that answers it, whether it started that
-   * turn or joined it. A DM, a tag or a command goes straight through; anything else asks the judge
-   * first, and a message it skips is only saved to the chat. A message that gets a turn wears :eyes:
+   * turn or joined it. A DM or a command goes straight through; anything else asks the judge first,
+   * and a message it skips is at most saved to the chat. A message that gets a turn wears :eyes:
    * for as long as that turn runs.
    */
   async #settled(event: SlackMessage, message: InboundMessage, sink: TurnSink, command: boolean): Promise<void> {
-    const direct = command || event.channel_type === "im" || this.#mentioned(event);
+    const direct = command || event.channel_type === "im";
     if (!direct && !(await this.#judged(event, message))) {
-      await this.runtime.recordInbound(message);
+      if (await this.#overheard(event, message)) await this.runtime.recordInbound(message);
       return;
     }
     const clearSeen = this.#markSeen(event);

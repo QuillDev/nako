@@ -141,17 +141,43 @@ test("in a free-response channel the judge picks which untagged messages get a t
   } finally { await world.stop(); }
 });
 
-test("a tag skips the judge and gets eyes, and a judge that can't answer lets the message through", async () => {
+test("a tag goes through the judge, and a judge that can't answer lets the message through", async () => {
   const world = await slackWorld();
   try {
     world.send({ user: "UQUILL", channel: "CFREE", text: "<@UBOT> lunch plans?" });
+    await until(() => world.judged.length === 1);
+    world.send({ user: "UQUILL", channel: "CFREE", text: "<@UBOT> is prod up?" });
     await until(() => world.posts.length === 1);
-    expect(world.judged).toEqual([]);
-    expect(world.eyes).toEqual(["100.1"]);
+    expect(world.eyes).toEqual(["100.2"]);
 
     world.send({ user: "UQUILL", channel: "CFREE", text: "JUDGE-DOWN is staging up?" });
     await until(() => world.posts.length === 2);
-    expect(world.eyes).toEqual(["100.1", "100.2"]);
+    expect(world.eyes).toEqual(["100.2", "100.3"]);
+  } finally { await world.stop(); }
+});
+
+test("a name the bot goes by reaches the judge in any channel, a skip leaves the bot out of that thread, and the names can be changed", async () => {
+  const world = await slackWorld();
+  try {
+    world.send({ user: "UQUILL", channel: "COTHER", text: "Nako, is the deploy green?" });
+    await until(() => world.posts.length === 1);
+    world.send({ user: "UQUILL", channel: "COTHER", text: "nakotoba and hanako are green" });
+    world.send({ user: "UQUILL", channel: "COTHER", text: "nako came up at lunch", thread_ts: "50.1" });
+    world.send({ user: "UQUILL", channel: "COTHER", text: "<@UBOT> came up at lunch", thread_ts: "50.2" });
+    await until(() => world.judged.length === 3);
+    await Bun.sleep(100);
+    world.send({ user: "UQUILL", channel: "COTHER", text: "sounds good", thread_ts: "50.1" });
+    world.send({ user: "UQUILL", channel: "COTHER", text: "sounds good", thread_ts: "50.2" });
+    await Bun.sleep(150);
+    expect(world.judged).toHaveLength(3);
+    expect(world.eyes).toEqual(["100.1"]);
+
+    await world.runtime.facade.setSlackJudge!("default", { names: ["@Beep Boop"] });
+    expect((await world.runtime.facade.slackJudge!("default")).names).toEqual(["beep boop"]);
+    world.send({ user: "UQUILL", channel: "COTHER", text: "nako, is prod up?" });
+    world.send({ user: "UQUILL", channel: "COTHER", text: "hey beep boop, is prod up?" });
+    await until(() => world.posts.length === 2);
+    expect(world.eyes).toEqual(["100.1", "100.8"]);
   } finally { await world.stop(); }
 });
 
@@ -223,7 +249,7 @@ test("the judge runs on the chat's own model unless a judge preset is picked", a
   const set = await slackWorld({}, { channel_models: { CFREE: { provider: "openai", model: "gpt-6.2-astra" } } });
   try {
     await set.runtime.facade.setSlackJudge!("default", { presetId: "quick" });
-    expect(await set.runtime.facade.slackJudge!("default")).toEqual({ presetId: "quick" });
+    expect(await set.runtime.facade.slackJudge!("default")).toMatchObject({ presetId: "quick" });
     set.send({ user: "UQUILL", channel: "CFREE", text: "is the deploy green?" });
     await until(() => set.posts.length === 1);
     expect(set.judgeModels).toEqual(["gpt-5.4-mini"]);

@@ -1,12 +1,12 @@
 # Nako
 
-One repository, two independent services. `agent/` is the Bun runtime; `portal/` contains the Bun portal server, the web app, and the Rune native client (desktop, web, and Android). Nothing in either service needs Python. The two services communicate over the existing authenticated loopback gateway link.
+One repository, two independent services. `agent/` is the Bun runtime; `portal/` contains the Bun portal server and the Rune client (desktop, web, and Android). Nothing in either service needs Python. The two services communicate over the existing authenticated loopback gateway link.
 
-Generated from [nakokit](https://github.com/QuillDev/nakokit/tree/06a3417) with SQLite. Its example UI and API are replaced by the existing apps, not shipped as a second portal. The agent already uses Elysia, Eden, Zod and Kysely; the web client uses React 19, Vite 8, Tailwind 4 and nakomponents.
+Generated from [nakokit](https://github.com/QuillDev/nakokit/tree/06a3417) with SQLite. Its example UI and API are replaced by the existing apps, not shipped as a second portal. The agent already uses Elysia, Eden, Zod and Kysely.
 
 ## Development
 
-From the repository root on Linux or macOS, install Bun 1.4.2 and Node 26/npm. Run `bun run setup`, then `bun run check`. The root check runs agent checks, runs the portal server checks, and builds the Portal web bundle. Set `NAKO_TEST_POSTGRES_URL` to a disposable test database to include Postgres integration tests. CI runs no tests; whoever changes the code runs the checks that cover it before merging.
+From the repository root on Linux or macOS, install Bun 1.4.2. Run `bun run setup`, then `bun run check`. The root check runs the agent and portal server checks. Set `NAKO_TEST_POSTGRES_URL` to a disposable test database to include Postgres integration tests. CI runs no tests; whoever changes the code runs the checks that cover it before merging.
 
 ## Branches
 
@@ -14,7 +14,7 @@ Every change goes through a pull request. Feature PRs target `develop` and are s
 
 ## Releases
 
-CI only builds releases ([release.yml](../.github/workflows/release.yml)). Every push to `develop` replaces the rolling `nightly` prerelease. Pushing a `v*` tag on a `main` commit publishes that stable release; a tag that isn't on `main` fails. Each release carries the source archive, `install.sh` (from [scripts/release/install.sh](../scripts/release/install.sh)) and `SHA256SUMS`. Installed releases are never edited in place: a fix goes live by merging it, letting the release publish, and installing that release.
+CI only builds releases ([release.yml](../.github/workflows/release.yml)). Every push to `develop` replaces the rolling `nightly` prerelease. Pushing a `v*` tag on a `main` commit publishes that stable release; a tag that isn't on `main` fails. Each release carries the source archive (with the newest Rune web build in `portal/web-dist`), `install.sh` (from [scripts/release/install.sh](../scripts/release/install.sh)) and `SHA256SUMS`. Installed releases are never edited in place: a fix goes live by merging it, letting the release publish, and installing that release.
 
 [scripts/install.sh](../scripts/install.sh) installs and updates from a channel (`--stable` by default, or `--nightly`; a rerun keeps the channel saved in `~/.config/nako/gateway.env`). It installs the newest release under `~/.local/share/nako/releases/`, points `~/.local/share/nako/current` at it and hands Nako over to it with `systemctl --user restart nako-bun.service`. If the new release refuses the handover, `current` goes back to the old release. The Portal restarts only when the release changed its files. It keeps the three newest releases; to roll back, point `current` at an older one and restart `nako-bun.service`. It sets up the same background services on every platform: systemd user units on Linux ([scripts/systemd](../scripts/systemd/)), launchd agents on macOS ([scripts/launchd](../scripts/launchd/)), and scheduled tasks on Windows ([scripts/install.ps1](../scripts/install.ps1)). Each runs the agent, the Portal when `~/.nako/nako-portal/server.json` exists, and an update job that reruns the installer. Nothing schedules that job: the Portal checks the channel once a minute while it is open (`install.sh --check`), and when a newer release is out, an update button beside Nako's version starts the job. An installer run removes the 15-minute timer older installers set up. launchd and Windows scheduled tasks track one process, so on macOS and Windows an update restarts the agent on the new release: running turns pause after their current tool calls and continue after the restart.
 

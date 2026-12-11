@@ -16,7 +16,7 @@ pub fn rgb(hex: u32) -> Color {
     }
 }
 
-/// Group swatch colors matching `portal/web/src/components/portal/groups.tsx`.
+/// Group swatch colors.
 pub fn group_color(name: &str) -> Color {
     match name {
         "blue" => rgb(0x3b82f6),
@@ -45,7 +45,7 @@ pub fn danger_submit_kit(k: &Kit) -> Kit {
     dk
 }
 
-/// Subtle user message bubble fill matching `portal/web`.
+/// Subtle user message bubble fill.
 pub fn user_bubble(k: &Kit) -> Color {
     if k.dark {
         rgb(0x1c1c22)
@@ -314,7 +314,7 @@ pub fn nako_kit(dark: bool) -> Kit {
         ..rune_kit::SegmentedMetrics::kit(&kit)
     });
 
-    // Slimmer progress bars matching portal/web usage bars.
+    // Slimmer progress bars for usage.
     kit.metrics.progress = Some(rune_kit::ProgressMetrics {
         height: 5.0,
         border_width: 0.0,

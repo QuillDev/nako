@@ -4,8 +4,7 @@ use rune_kit::{Kit, Skeleton};
 const TURN_USER_WIDTHS: &[f32] = &[240.0, 290.0, 210.0];
 const TURN_REPLY_LINES: &[usize] = &[3, 2, 3];
 
-/// Pulsing stand-ins for chat turns (a right-aligned prompt bubble and a left-aligned reply),
-/// matching `TurnSkeletons` in `portal/web/src/components/portal/chat.tsx`.
+/// Pulsing stand-ins for chat turns (a right-aligned prompt bubble and a left-aligned reply).
 pub fn turn_skeletons(count: usize, k: &Kit) -> El {
     let mut stack = col().w_full().gap(16.0).a11y_hidden();
     for i in 0..count {
@@ -41,8 +40,7 @@ pub fn turn_skeletons(count: usize, k: &Kit) -> El {
 
 const SIDEBAR_FRACS: &[f32] = &[0.74, 0.58, 0.82, 0.64, 0.50, 0.70];
 
-/// Pulsing 32pt rows for the sidebar chat list while sessions load,
-/// matching `LoadingRows` in `portal/web/src/components/portal/screen-loading.tsx`.
+/// Pulsing 32pt rows for the sidebar chat list while sessions load.
 pub fn sidebar_rows(count: usize, k: &Kit) -> El {
     let mut stack = col().key("sidebar-loading-skeleton").w_full().gap(2.0).a11y_hidden();
     for i in 0..count {
@@ -94,7 +92,7 @@ pub fn list_rows(count: usize, detail: bool, k: &Kit) -> El {
     stack
 }
 
-/// Pulsing skeleton for Settings > Usage, matching `UsageSkeleton` in `portal/web`.
+/// Pulsing skeleton for Settings > Usage.
 pub fn usage_page(k: &Kit) -> El {
     let mut out = col().key("usage-loading-skeleton").w_full().gap(18.0).a11y_hidden();
     for p in 0..2 {
@@ -145,7 +143,7 @@ pub fn usage_page(k: &Kit) -> El {
     out
 }
 
-/// Pulsing skeleton rows for Settings > Logs, matching `GatewayRowSkeletons` in `portal/web`.
+/// Pulsing skeleton rows for Settings > Logs.
 pub fn gateway_log_rows(count: usize, k: &Kit) -> El {
     let mut stack = col().key("logs-loading-skeleton").w_full().a11y_hidden();
     for i in 0..count {

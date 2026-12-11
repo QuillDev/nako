@@ -83,7 +83,7 @@ pub fn start() {
         ..AppSpec::new("Nako", (1180.0, 780.0), init_state, ui::view)
     };
 
-    // The serif face of the new-chat greeting, as in the web portal.
+    // The serif face of the new-chat greeting.
     rune::text::add_font(&include_bytes!("../assets/fonts/InstrumentSerif-normal.ttf")[..]);
     rune::text::add_font(&include_bytes!("../assets/fonts/InstrumentSerif-italic.ttf")[..]);
 

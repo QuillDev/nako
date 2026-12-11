@@ -66,7 +66,7 @@ pub fn view(
         );
     }
 
-    // Full-width quiet Find button row matching portal/web.
+    // Full-width quiet Find button row.
     let shortcut_hint = if cfg!(target_os = "macos") {
         "⌘K"
     } else {
@@ -115,7 +115,7 @@ pub fn view(
         .header(top_bar)
         .header(find_row);
 
-    // Notifications & Docs always sit quietly at the top of the list (matching portal/web).
+    // Notifications & Docs always sit quietly at the top of the list.
     if let Some(inbox) = buckets.inbox {
         sb = sb.child(inbox_row(inbox, open_id == Some(inbox.id.as_str()), k));
     }
@@ -912,7 +912,7 @@ fn alert_row(
         .child(text(value).font(k.ty.small_medium).color(k.c.text_base))
 }
 
-/// A percentage with at most one decimal, like the web portal's `92.3%`.
+/// A percentage with at most one decimal, like `92.3%`.
 fn percent_label(percent: f64) -> String {
     let rounded = (percent * 10.0).round() / 10.0;
     if rounded.fract() == 0.0 {

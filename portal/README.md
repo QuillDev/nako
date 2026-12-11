@@ -5,8 +5,7 @@ A private, passkey-protected portal for Nako. Create and continue portal-native 
 ## Architecture
 
 - `server/serve.ts` starts the standalone portal server on Bun (systemd/launchd run it from the installed release through `scripts/portal.sh`). It holds the HTTP/WebSocket routes, authentication, storage and the gateway link the Bun agent in `../agent` dials on loopback.
-- `web/` contains the React/TypeScript UI; its production build is served from `web-dist/`.
-- `desktop/` is the native Rune client (desktop, web WASM, and Android APK) with browser passkey sign-in, native notifications, and signed self-updates.
+- `desktop/` is the native Rune client (desktop, web WASM, and Android APK; each release ships the newest web build in `web-dist/`) with browser passkey sign-in, native notifications, and signed self-updates.
 
 ## Local development
 
@@ -18,8 +17,6 @@ For native Rune development, install Rust `1.99.1` (see `desktop/README.md`):
 cd desktop
 cargo run --release
 ```
-
-Web UI changes can be built with `bun --cwd web install && bun --cwd web run build`.
 
 ## Tests
 

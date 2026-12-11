@@ -24,11 +24,15 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
-      - name: Build portal from release source
-        working-directory: portal/web
+      - name: Add the newest Rune web build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAKO_PORTAL_WEB_DIR: ${{ runner.temp }}/portal-web
         run: |
-          bun install --frozen-lockfile
-          bun run build
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq minisign
+          scripts/release/install-portal-web.sh
+          cp -r "$NAKO_PORTAL_WEB_DIR/current/." portal/web-dist
       - name: Package and publish
         env:
           GH_TOKEN: ${{ github.token }}

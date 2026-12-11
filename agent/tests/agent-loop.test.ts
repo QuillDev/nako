@@ -467,6 +467,18 @@ describe("runAgentTurn: fallback, compaction, guardrails", () => {
   });
 });
 
+test("a round measured at half of a 1M model's window is followed by the full history, not a summary", async () => {
+  const { store, sessionId } = await freshStore();
+  for (let i = 0; i < 6; i++) await store.appendMessage({ sessionId, role: i % 2 ? "assistant" : "user", content: `earlier ${i}` });
+  const model = new ScriptedModel([[usage(500_000, 5), call("a", "search_files"), done("tool_use")], [text("Answered"), done()]]);
+
+  const result = await runAgentTurn({ store, sessionId, routes: [route(model, "scripted", "claude-opus-5-5")], toolContext, systemPrompt: "sys",
+    userMessage: "find it", executor: tools({ search_files: async () => "match" }) });
+
+  expect(result.text).toBe("Answered");
+  expect(model.requests[1]!.messages[0]).toEqual({ role: "user", content: "earlier 0" });
+});
+
 describe("context overflow recovery", () => {
   test("compacts a single user's oversized tool round before sending either provider request", async () => {
     const { store, sessionId } = await freshStore();

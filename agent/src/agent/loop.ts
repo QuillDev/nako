@@ -11,7 +11,7 @@ import type { MessageRow } from "../db/schemas.ts";
 import { z } from "zod";
 import { contextWindowFor, type ModelRoute, streamWithFallback } from "../providers/registry.ts";
 import type { AgentToolHost, ChatMessage, StreamEvent, ToolCall, ToolContext, ToolSchemaSpec, UsageStats } from "../providers/types.ts";
-import { COMPACTION_THRESHOLD, COMPACTION_TOKEN_CAP, compactIfNeeded, generousTokens, hydrateUserImages, pairToolResults, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
+import { COMPACTION_THRESHOLD, compactIfNeeded, generousTokens, hydrateUserImages, pairToolResults, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
 import { annotate, endedSpan, setRound, span, startSpan } from "../trace.ts";
 import { deliveryCheck, postedTo, readTaskOrigin } from "./task-origin.ts";
 
@@ -407,7 +407,7 @@ class TurnRunner {
     const tokens = await this.#nextRequestTokens(rows);
     if (reason === undefined) {
       // The same line compaction uses. Handing off a chat that is one huge message frees nothing.
-      const line = Math.min(modelWindow * (compaction.thresholdRatio ?? COMPACTION_THRESHOLD), COMPACTION_TOKEN_CAP);
+      const line = modelWindow * (compaction.thresholdRatio ?? COMPACTION_THRESHOLD);
       annotate({ handoffEstimate: tokens, handoffLine: Math.round(line) });
       if (conversation.length < 4 || tokens <= line) return false;
       reason = "its context is getting full";

@@ -14,7 +14,7 @@ use crate::model::{
     OutboxItem, Passkey, PortalRequest, ProfilesState, ProviderAccount, ProviderInfo,
     QueuedMessage, ReleaseCheckStatus, RunningServerUpdate, SearchHit, SecretInfo,
     ServerReleaseState, SessionRow, SnoozedSession, TurnStep, TurnTimeline, TurnTimingRow,
-    UsageAccount, UsageData, UsageProvider, UsageResetOption, UsageResets, UsageWindow,
+    UsageAccount, UsageCredits, UsageData, UsageProvider, UsageResetOption, UsageResets, UsageWindow,
     VoiceProviderInfo, VoiceSettings, default_snooze_inputs, is_image_path, latest_mini_messages,
     parse_custom_snooze, promote_steered_message, prune_outbox, upsert_queued,
 };
@@ -4163,6 +4163,7 @@ impl AppState {
                                 scope: None,
                             },
                         ],
+                        credits: None,
                         resets: Some(UsageResets {
                             available: 2.0,
                             usable: true,
@@ -4197,6 +4198,10 @@ impl AppState {
                                 scope: None,
                             },
                         ],
+                        credits: Some(UsageCredits {
+                            balance: 12345.67,
+                            in_use: false,
+                        }),
                         resets: None,
                     }],
                 },
@@ -4220,6 +4225,7 @@ impl AppState {
                                 scope: None,
                             },
                         ],
+                        credits: None,
                         resets: None,
                     }],
                 },

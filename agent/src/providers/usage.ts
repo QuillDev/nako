@@ -58,6 +58,16 @@ function codexHeaders(credential: Credential): Record<string, string> {
   return headers;
 }
 
+function codexCredits(body: Json) {
+  const credits = object(body.credits);
+  const raw = credits.balance;
+  const balance = number(typeof raw === "string" && raw.trim() ? Number(raw) : raw);
+  if (balance === null || balance < 0 || credits.unlimited === true) return undefined;
+  const in_use = object(body.rate_limit).limit_reached === true && balance > 0 && credits.has_credits !== false
+    && credits.overage_limit_reached !== true && object(body.spend_control).reached !== true;
+  return { balance, in_use };
+}
+
 export async function codexUsage(credential: Credential, fetchImpl: FetchLike, baseUrl = CODEX_BASE_URL) {
   const res = await fetchImpl(codexUrl(baseUrl, "usage"), { headers: codexHeaders(credential), signal: AbortSignal.timeout(15_000) });
   if (!res.ok) throw new Error(`ChatGPT usage request failed (HTTP ${res.status})`);
@@ -65,6 +75,7 @@ export async function codexUsage(credential: Credential, fetchImpl: FetchLike, b
   const available = number(object(body.rate_limit_reset_credits).available_count);
   return {
     windows: codexWindows(body),
+    credits: codexCredits(body),
     ...(available !== null && Number.isSafeInteger(available) && available >= 0
       ? { resets: { available, usable: available > 0, account: codexResetAccount(credential) } } : {}),
   };

@@ -233,3 +233,17 @@ test("a release that can't start leaves the running one serving", async () => {
   expect(client.closed()).toBe(false);
   expect(running(join(portal.root, "broken"))).toBe(false);
 }, 60_000);
+
+test("clients dropping their event streams leave the portal running", async () => {
+  const portal = await start();
+  for (let i = 0; i < 20; i++) {
+    const dropped = new AbortController();
+    const response = await fetch(`${portal.url}/api/wake/stream`, { headers: { Cookie: portal.cookie }, signal: dropped.signal });
+    expect(response.status).toBe(200);
+    await response.body!.getReader().read();
+    dropped.abort();
+    await Bun.sleep(25);
+  }
+  expect(portal.portal.exitCode).toBe(null);
+  expect((await portal.get("/build")).status).toBe(200);
+}, 60_000);

@@ -190,6 +190,21 @@ pub fn performance_page(s: &AppState, k: &Kit) -> El {
         );
     }
 
+    if s.last_chat_route.is_some() {
+        out = out.child(
+            row().child(
+                SegmentedControl::new(
+                    &["This chat", "All chats"],
+                    Some(usize::from(s.settings.timings_all)),
+                )
+                .label("Turns from")
+                .fit()
+                .on_pick(|s: &mut AppState, idx, _| s.show_all_timings(idx == 1))
+                .build(k),
+            ),
+        );
+    }
+
     let mut list = col().w_full().gap(2.0);
     if s.settings.timings_loading && s.settings.timings.is_empty() {
         list = list.child(skeleton::list_rows(6, false, k));
@@ -247,11 +262,7 @@ pub fn performance_page(s: &AppState, k: &Kit) -> El {
                         .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| {
-                            s.settings.timings_loading = true;
-                            s.send_cmd(BackendCmd::LoadTimings {
-                                session: s.last_chat_route.clone(),
-                                before: Some(before),
-                            });
+                            s.load_timings(Some(before));
                         })
                         .build(k),
                 ),

@@ -344,6 +344,7 @@ pub struct SettingsState {
     pub timings: Vec<TurnTimingRow>,
     pub timings_before: Option<f64>,
     pub timings_loading: bool,
+    pub timings_all: bool,
     pub timeline: Option<TurnTimeline>,
     // Usage
     pub usage: Option<UsageData>,
@@ -1332,6 +1333,28 @@ impl AppState {
         self.open_settings_inner(page, true, tx);
     }
 
+    /// The chat the Performance page shows, or None for every chat.
+    fn timings_session(&self) -> Option<String> {
+        self.last_chat_route
+            .clone()
+            .filter(|_| !self.settings.timings_all)
+    }
+
+    pub fn load_timings(&mut self, before: Option<f64>) {
+        self.settings.timings_loading = true;
+        self.send_cmd(BackendCmd::LoadTimings {
+            session: self.timings_session(),
+            before,
+        });
+    }
+
+    pub fn show_all_timings(&mut self, all: bool) {
+        self.settings.timings_all = all;
+        self.settings.timings.clear();
+        self.settings.timings_before = None;
+        self.load_timings(None);
+    }
+
     pub fn open_settings_menu(&mut self, tx: &mut Tx) {
         let page = match self.route {
             ActiveRoute::Settings(p) => p,
@@ -1493,12 +1516,8 @@ impl AppState {
                 });
             }
             SettingsPage::Performance => {
-                self.settings.timings_loading = true;
                 self.settings.timeline = None;
-                self.send_cmd(BackendCmd::LoadTimings {
-                    session: self.last_chat_route.clone(),
-                    before: None,
-                });
+                self.load_timings(None);
             }
             SettingsPage::Usage => {
                 self.settings.usage_loading = true;
@@ -3492,7 +3511,14 @@ impl AppState {
                 }
                 self.settings.errors_before = page.before;
             }
-            BackendEvent::TimingsLoaded { page, append } => {
+            BackendEvent::TimingsLoaded {
+                session,
+                page,
+                append,
+            } => {
+                if session != self.timings_session() {
+                    return;
+                }
                 self.settings.timings_loading = false;
                 if append {
                     self.settings.timings.extend(page.turns);

@@ -46,7 +46,8 @@ export function createMessageLogTools(store: SessionStore, slack?: () => SlackAc
           if (!args.platform || !args.channel) return { error: "message_id needs platform and channel" };
           return { source: "log", rows: (await log.message(ctx.profileName, args.platform, args.channel, args.message_id)).map(readable) };
         }
-        const rows = await log.query(ctx.profileName, args);
+        // Slack guests can call this, so it never reaches another platform's rows.
+        const rows = await log.query(ctx.profileName, { ...args, platform: args.platform ?? ["slack", "discord"] });
         const result: Record<string, unknown> = { source: "log", rows: rows.map(readable) };
         if (rows.length === args.limit) result.before = rows.at(-1)!.id;
         if (rows.length > 0 || args.platform !== "slack" || !args.channel) return result;

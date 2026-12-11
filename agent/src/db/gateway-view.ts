@@ -301,7 +301,7 @@ export class GatewayView {
 
   /**
    * The conversation a message sits in, a page at a time: `around` it, or `older` / `newer` than it.
-   * A Slack thread reply's conversation is its thread; any other Slack message's is the channel's
+   * A GitHub row's conversation is its PR. A Slack thread reply's is its thread; any other Slack message's is the channel's
    * top-level messages. A Discord channel and a portal chat are one conversation each.
    */
   async context(profile: string, platform: string, channel: string, messageId: string, dir: ContextDirection = "around"): Promise<ContextPage | null> {
@@ -314,7 +314,7 @@ export class GatewayView {
     const base = () => {
       let q = this.#db.selectFrom("platform_events").selectAll().where("profile", "=", profile).where("platform", "=", platform)
         .where("channel", "=", channel).where("kind", "in", ["message", "sent"]);
-      if (platform === "slack") {
+      if (platform === "slack" || platform === "github") {
         q = thread
           ? q.where((eb) => eb.or([eb("thread_id", "=", thread), eb("message_id", "=", thread)]))
           : q.where((eb) => eb.or([eb("thread_id", "is", null), eb("thread_id", "=", eb.ref("message_id"))]));

@@ -1,5 +1,6 @@
 /** What a module is and the only way it reaches the core. Modules import from here and their own folder, nothing else. */
 import type { z } from "zod";
+import type { PlatformEvent } from "../db/platform-log.ts";
 import type { RegisteredTool } from "../tools/registry.ts";
 
 export { defineTool, type RegisteredTool } from "../tools/registry.ts";
@@ -10,6 +11,8 @@ export type FieldKind = "text" | "longtext" | "number" | "switch" | "list" | "se
 export type ThreadEvent = "turn_finished" | "session_archived" | "session_moved";
 /** `to` is the thread a moved one continues in. */
 export type ThreadEventInfo = { session: string; to?: string; outcome?: string };
+
+export type LogEvent = Omit<PlatformEvent, "profile">;
 
 export type ModuleStore = {
   get<T>(key: string): Promise<T | null>;
@@ -40,6 +43,8 @@ export type ModuleActions<S = Record<string, unknown>> = {
   startThread(thread: { key: string; title: string; text: string; preset: string; archived?: boolean }): Promise<string>;
   /** Posts to the profile's inbox. */
   notify(text: string): Promise<void>;
+  /** Adds a row to the gateway log, which context search reads too. A message already logged isn't logged again. */
+  log(event: LogEvent): Promise<void>;
 };
 
 export type ModuleContext<S = Record<string, unknown>> = ModuleActions<S> & {

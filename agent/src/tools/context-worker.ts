@@ -7,7 +7,7 @@ import { escapeDocFtsQuery } from "../docs/index-reader.ts";
 declare const self: Worker;
 
 export type ContextJob = {
-  /** The SQLite file chats and Slack/Discord traffic are kept in; none means docs only. */
+  /** The SQLite file chats and Slack, Discord and GitHub traffic are kept in; none means docs only. */
   path?: string;
   /** The active profile; every chat and platform event read is scoped to it. */
   profile: string;
@@ -123,7 +123,7 @@ function defineViews(db: Database, history: boolean, docs: boolean, schema: stri
       SELECT e.id AS rid, e.platform AS channel, e.at AS at,
         CASE WHEN e.kind = 'sent' THEN 'nako' ELSE COALESCE(e.user_name, e.user_id) END AS who,
         COALESCE('#' || ltrim(n.value, '#'), e.channel) AS place, e.channel AS place_id, e.thread_id AS thread, e.text AS text,
-        e.platform || ':' || e.channel || COALESCE('/' || e.message_id, '') AS link, e.platform || ':' || e.id AS id, e.kind AS detail
+        CASE WHEN e.platform = 'github' THEN json_extract(e.raw, '$.url') ELSE e.platform || ':' || e.channel || COALESCE('/' || e.message_id, '') END AS link, e.platform || ':' || e.id AS id, e.kind AS detail
       FROM ${schema}.platform_events e LEFT JOIN ${schema}.kv n ON n.key = 'gateway-channel:' || e.profile || ':' || e.platform || ':' || e.channel
       WHERE e.profile = ${prof} AND e.kind IN ('message', 'sent', 'edited') AND COALESCE(e.text, '') <> ''`);
     parts.push(`SELECT ${LIST} FROM context_chat`, `SELECT ${LIST} FROM context_event`);
@@ -176,7 +176,7 @@ function search(db: Database, job: ContextJob, history: boolean, docs: boolean, 
       FROM ${schema}.messages_fts JOIN context_chat v ON v.rid = messages_fts.rowid
       WHERE messages_fts MATCH ?1 AND ${time} ORDER BY bm25(messages_fts) LIMIT ?4`).all(...bounds) as Row[]);
   }
-  const platforms = job.channels.filter((c) => c === "slack" || c === "discord");
+  const platforms = job.channels.filter((c) => c === "slack" || c === "discord" || c === "github");
   if (history && platforms.length > 0) {
     db.run("CREATE VIRTUAL TABLE temp.event_fts USING fts5(text, tokenize='porter unicode61')");
     db.query(`INSERT INTO event_fts(rowid, text) SELECT rid, text FROM context_event WHERE channel IN (${platforms.map(() => "?").join(", ")})`).run(...platforms);

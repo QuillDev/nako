@@ -481,15 +481,17 @@ pub fn logs_page(s: &AppState, k: &Kit) -> El {
     let plat_idx = match s.settings.log_platform.as_str() {
         "slack" => 1,
         "discord" => 2,
+        "github" => 3,
         _ => 0,
     };
-    let plat_seg = SegmentedControl::new(&["All", "Slack", "Discord"], Some(plat_idx))
+    let plat_seg = SegmentedControl::new(&["All", "Slack", "Discord", "GitHub"], Some(plat_idx))
         .label("Platform filter")
         .fit()
         .on_pick(|s: &mut AppState, idx, _| {
             s.settings.log_platform = match idx {
                 1 => "slack".into(),
                 2 => "discord".into(),
+                3 => "github".into(),
                 _ => String::new(),
             };
             if !s.demo_mode {
@@ -505,6 +507,7 @@ pub fn logs_page(s: &AppState, k: &Kit) -> El {
         .child(
             row()
                 .w_full()
+                .flex_wrap()
                 .center_y()
                 .justify_between()
                 .gap(8.0)
@@ -635,6 +638,12 @@ pub fn logs_page(s: &AppState, k: &Kit) -> El {
                     el().fill(Color::TRANSPARENT)
                 });
 
+            let body = |shown: &str| {
+                text(shown)
+                    .font(k.ty.text_small)
+                    .color(k.c.text_base)
+                    .wrap()
+            };
             let mut item_col = col()
                 .w_full()
                 .gap(4.0)
@@ -648,12 +657,17 @@ pub fn logs_page(s: &AppState, k: &Kit) -> El {
                 })
                 .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
                 .child(hdr)
-                .child(
-                    text(&row_item.text)
-                        .font(k.ty.text_small)
-                        .color(k.c.text_base)
-                        .wrap(),
-                );
+                .child(if selected {
+                    body(&row_item.text)
+                } else {
+                    // Blank lines would use up the few lines a folded row gets.
+                    let lines: Vec<&str> = row_item
+                        .text
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .collect();
+                    body(&lines.join("\n")).max_lines(4)
+                });
 
             if selected
                 && let Some(ref sid) = row_item.session

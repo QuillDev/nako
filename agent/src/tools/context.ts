@@ -1,4 +1,4 @@
-/** search_context: one search over everything Nako keeps locally (chats, Slack, Discord, cached docs), read through one row shape. */
+/** search_context: one search over everything Nako keeps locally (chats, Slack, Discord, GitHub, cached docs), read through one row shape. */
 import { existsSync } from "node:fs";
 import { z } from "zod";
 import type { AccessStore } from "../db/access.ts";
@@ -11,15 +11,15 @@ import { defineTool, type RegisteredTool } from "./registry.ts";
 
 const TIMEOUT_MS = 30_000;
 
-export const CONTEXT_CHANNELS = ["chat", "slack", "discord", "doc"] as const;
+export const CONTEXT_CHANNELS = ["chat", "slack", "discord", "github", "doc"] as const;
 export type ContextChannel = (typeof CONTEXT_CHANNELS)[number];
 
-const DESCRIPTION = `Search everything you keep locally in one place: your chats in every app, all Slack and Discord traffic (including messages you never answered), and cached Google Drive and ERP context docs. Use it before answering about earlier work, a decision, a person, a doc or anything someone said.
-Every source reads as the same row: channel (chat, slack, discord, doc), at (unix seconds, UTC), who (sender, 'nako' for you, or a doc's last editor), place (chat title, #channel or doc name), place_id (session id, channel id or doc id), thread (Slack/Discord thread ts, or the doc section), text, link (session:<id>, slack:<channel>/<ts>, or the doc URL), id, detail (chat app, event kind, or doc type and folder).
+const DESCRIPTION = `Search everything you keep locally in one place: your chats in every app, all Slack and Discord traffic (including messages you never answered), pull requests on GitHub (opened, commented on, reviewed, merged), and cached Google Drive and ERP context docs. Use it before answering about earlier work, a decision, a person, a doc or anything someone said.
+Every source reads as the same row: channel (chat, slack, discord, github, doc), at (unix seconds, UTC), who (sender, 'nako' for you, or a doc's last editor), place (chat title, #channel, repo or doc name), place_id (session id, channel id, repo or doc id), thread (Slack/Discord thread ts, PR number, or the doc section), text, link (session:<id>, slack:<channel>/<ts>, or the GitHub or doc URL), id, detail (chat app, event kind, or doc type and folder).
 - query: plain words, searched across every channel at once and returned as one ranked list. "quoted phrase" matches exactly; uppercase OR/AND/NOT are operators. Narrow with channels, after and before (ISO dates).
 - sql: one read-only SQLite query over the view \`context\` (the columns above) for anything freeform: filters by person, place or time, LIKE, GROUP BY. With a query, the ranked matches are also in table \`hits\` (rank plus the same columns, snippet instead of text). Per-source views context_chat, context_event and context_doc add rid, the row id in messages_fts, the event log or docs.chunks_fts. The raw tables (sessions, messages, platform_events, docs.docs, docs.chunks) stay readable for anything the view leaves out.
 - doc_id: read one cached doc in full. log_outcome (hit or miss) with doc_id records whether a doc search found the right doc.
-Not here: Gmail, Calendar, GitHub and live data; search those with their own tools.`;
+Not here: Gmail, Calendar, GitHub code and CI, GitHub from before logging began, and live data; search those with their own tools.`;
 
 /** Who asked: the owner reads every chat and the docs; anyone else only the chats they opened or wrote in. */
 async function readerOf(ctx: ToolContext, sessions: SessionStore, access: AccessStore): Promise<{ all: true } | { all: false; userId: string | null }> {

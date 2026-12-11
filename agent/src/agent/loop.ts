@@ -284,6 +284,8 @@ class TurnRunner {
   #rounds = 0;
   #lastText = "";
   #lastRoute: ModelRoute | undefined;
+  /** The routes still tried this turn: once a later route answers, the ones before it are left alone, limits included. */
+  #routes: ModelRoute[];
   #errorKey = "";
   #errorCount = 0;
   #error: string | undefined;
@@ -309,6 +311,7 @@ class TurnRunner {
 
   constructor(opts: RunTurnOptions) {
     this.#opts = opts;
+    this.#routes = opts.routes;
     this.#callbacks = opts.callbacks ?? {};
     if (opts.handoff) this.#handoffReason = opts.handoff.now;
   }
@@ -393,13 +396,14 @@ class TurnRunner {
    * has room. False when it isn't time or the note failed; compaction then stays the fallback.
    */
   async #handOffIfNeeded(): Promise<boolean> {
-    const { handoff, routes, store, sessionId } = this.#opts;
+    const { handoff, store, sessionId } = this.#opts;
+    const routes = this.#routes;
     if (!handoff || !routes[0] || this.#handoffTried) return false;
     const rows = await store.getMessages(sessionId, { activeOnly: true });
     const { conversation } = splitHistory(rows);
     let reason = this.#handoffReason;
     const compaction = this.#opts.compaction || {};
-    const modelWindow = compaction.contextWindow ?? Math.min(...routes.map(route => contextWindowFor(route.model)));
+    const modelWindow = compaction.contextWindow ?? contextWindowFor(routes[0].model);
     const tokens = await this.#nextRequestTokens(rows);
     if (reason === undefined) {
       // The same line compaction uses. Handing off a chat that is one huge message frees nothing.
@@ -456,10 +460,11 @@ class TurnRunner {
 
   /** True only when history was reduced. Never retry the same rejected request unchanged. */
   async #compact(force = false, byteLimit?: number): Promise<boolean> {
-    const { compaction, routes } = this.#opts;
+    const { compaction } = this.#opts;
+    const routes = this.#routes;
     if (compaction === false || !routes[0]) return false;
     const settings = compaction ?? {};
-    const modelWindow = settings.contextWindow ?? Math.min(...routes.map(route => contextWindowFor(route.model)));
+    const modelWindow = settings.contextWindow ?? contextWindowFor(routes[0].model);
     try {
       const result = await span("check compaction", () => compactIfNeeded({
         store: this.#opts.store,
@@ -532,7 +537,7 @@ class TurnRunner {
     };
   }
 
-  async #stream(extra: ChatMessage[] = [], routes = this.#opts.routes, trim = false): Promise<RoundOutput> {
+  async #stream(extra: ChatMessage[] = [], routes = this.#routes, trim = false): Promise<RoundOutput> {
     const request = await this.#request(extra, trim);
     const { messages, systemPrompt: system } = request;
     const out: RoundOutput = { text: "", reasoning: "", signature: "", finishReason: "stop", calls: [] };
@@ -553,8 +558,10 @@ class TurnRunner {
     const usageBefore = { ...this.#usage };
     let error = "";
     try {
-      for await (const { route, event } of streamWithFallback(routes, request, onFallback, this.#opts.presetInstructions)) {
+      // Preset instructions belong to the chat's own model, so a turn that left it sends none.
+      for await (const { route, event } of streamWithFallback(routes, request, onFallback, routes[0] === this.#opts.routes[0] ? this.#opts.presetInstructions : undefined)) {
         this.#lastRoute = route;
+        if (routes === this.#routes && route !== routes[0]) this.#routes = routes.slice(routes.indexOf(route));
         if (parts.saw(event)) continue;
         if (event.type === "text-delta" || event.type === "reasoning-delta" || event.type === "tool-call" || event.type === "provider-tool-start") firstToken();
         await this.#onEvent(route, event, out);

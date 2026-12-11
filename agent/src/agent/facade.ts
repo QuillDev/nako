@@ -265,7 +265,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         sessionId: request.session.id,
         routes,
         systemPrompt: await this.#sessionPrompt(request, ctx),
-        contextWindow: Math.min(...routes.map(route => contextWindowFor(route.model))),
+        contextWindow: contextWindowFor(routes[0]!.model),
         force: true,
         keepRatio: 0.25,
         signal: request.signal,
@@ -394,7 +394,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     if (!session || MACHINE_SOURCES.has(session.source) || this.#handoffSettings(ctx, session.source, false)) return;
     const routes = this.#models.resolveRoutes(ctx, session.provider, session.model);
     if (routes.length === 0) return;
-    const contextWindow = Math.min(...routes.map(route => contextWindowFor(route.model)));
+    const contextWindow = contextWindowFor(routes[0]!.model);
     const systemPrompt = await this.#runtime.store.getKv(`nako_prompt:${JSON.stringify([profile, sessionId])}`) ?? "";
     const { summaries, conversation } = splitHistory(await this.#runtime.store.getMessages(sessionId, { activeOnly: true }));
     const tokens = estimateTokens([...summaryMessages(summaries), ...conversation.map(row => rowToMessage(row))], systemPrompt);

@@ -3071,3 +3071,44 @@ fn mobile_drawer_follows_short_flicks_and_ignores_nudges() {
     ];
     assert!(!drawer_after_swipe(false, true, &pull_then_flick_back));
 }
+
+#[test]
+fn long_link_in_reply_wraps_inside_the_window() {
+    use crate::model::{HistoryMessage, OpenSession};
+
+    let url = "https://signin.example.test/authorize?request_uri=".to_owned() + &"AbCdEf0123456789".repeat(30);
+    let mut state = test_state();
+    state.screen = crate::state::Screen::Main;
+    state.connected = true;
+    state.linked = true;
+    state.sessions_loaded = true;
+    state.route = ActiveRoute::Chat("ses-link".into());
+    state.current = Some(OpenSession {
+        session: "ses-link".into(),
+        title: "Link".into(),
+        messages: vec![HistoryMessage::Assistant {
+            text: format!("open this and approve it: {url}"),
+            timestamp: Some(1_796_697_000.0),
+            reasoning: None,
+            label: None,
+            row_id: Some(Value::from(600)),
+        }],
+        ..Default::default()
+    });
+
+    let mut rt = new_runtime(state);
+    rt.frame(1.0 / 60.0);
+    let reply: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.text.as_deref().is_some_and(|t| t.contains("AbCdEf0123456789")))
+        .collect();
+    assert!(!reply.is_empty(), "reply text should render");
+    for e in reply {
+        assert!(
+            e.rect[0] + e.rect[2] <= 1180.0,
+            "reply text runs past the window edge: {:?}",
+            e.rect
+        );
+    }
+}

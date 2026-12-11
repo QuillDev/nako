@@ -79,7 +79,9 @@ pub fn start() {
             ("lightbox", |s| s.load_demo_lightbox(false)),
             ("lightbox-gallery", |s| s.load_demo_lightbox(true)),
         ],
-        poll: Some(|s, now, tx| s.lightbox.animating() && s.lightbox.poll(now, tx)),
+        poll: Some(|s, now, tx| {
+            s.finish_preview_decode(tx) || (s.lightbox.animating() && s.lightbox.poll(now, tx))
+        }),
         ..AppSpec::new("Nako", (1180.0, 780.0), init_state, ui::view)
     };
 

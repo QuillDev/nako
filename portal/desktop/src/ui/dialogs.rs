@@ -797,10 +797,8 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .build(k, cx, layer);
         }
 
-        // 12. Fullscreen image lightbox
-        ActiveModal::Lightbox { items, index } => {
-            crate::ui::lightbox::build_lightbox(s, items, *index, k, cx, layer);
-        }
+        ActiveModal::Attachment(preview) => preview.build(s, k, cx, layer),
+        ActiveModal::Lightbox { .. } => crate::ui::lightbox::build_lightbox(s, k, cx, layer),
 
         ActiveModal::UpdateReady => {
             let mut labels: Vec<(&'static str, String)> = Vec::new();

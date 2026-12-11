@@ -1,0 +1,425 @@
+use std::io::Cursor;
+use std::sync::Arc;
+
+use calamine::{Data, Reader, Xlsx};
+use hayro::{PixmapSettings, hayro_syntax::Pdf, vello_cpu::color::palette::css::WHITE};
+use rune::{Cx, El, FileHandle, Image, col, row, text};
+use rune_kit::{IconButton, IconButtonVariant, Kit};
+
+use super::{lightbox, modal::Modal};
+use crate::icons;
+use crate::model::{is_image_path, is_text_path};
+use crate::state::{ActiveModal, AppState};
+
+const MAX_BYTES: u64 = 32 * 1024 * 1024;
+const ROWS: usize = 100;
+const COLS: usize = 20;
+const UNAVAILABLE: &str = "Couldn’t preview this file.";
+const TOO_LARGE: &str = "Preview is limited to files up to 32 MB.";
+
+#[derive(Clone, Debug)]
+pub struct Preview {
+    pub name: String,
+    loading: bool,
+    decoding: Option<Image>,
+    request: Arc<()>,
+    bytes: Option<Arc<Vec<u8>>>,
+    pub index: usize,
+    pub count: usize,
+    content: Content,
+}
+
+#[derive(Clone, Debug)]
+enum Content {
+    Loading,
+    Image(Image),
+    Table(Table),
+    Text(String),
+    Error(&'static str),
+}
+
+#[derive(Clone, Debug, Default)]
+struct Table {
+    sheet: Option<String>,
+    rows: Vec<Vec<String>>,
+    clipped: bool,
+}
+
+enum Page {
+    Image(Vec<u8>),
+    Pdf(hayro::vello_cpu::Pixmap, usize),
+    Table(Table, usize),
+    Text(String),
+}
+
+impl AppState {
+    pub fn preview_attachment(&mut self, idx: usize) {
+        let Some(item) = self.attachments.get(idx) else {
+            return;
+        };
+        let file = item.handle.clone().unwrap_or_else(|| match &item.bytes {
+            Some(bytes) => FileHandle::from_bytes(&item.name, bytes.clone()),
+            None => FileHandle::from_path(&item.path),
+        });
+        let mut preview = Preview {
+            name: item.name.clone(),
+            loading: true,
+            decoding: None,
+            request: Arc::new(()),
+            bytes: None,
+            index: 0,
+            count: 1,
+            content: Content::Loading,
+        };
+        preview.load(Some(file), 0);
+        self.lightbox.reset();
+        self.modal = ActiveModal::Attachment(Box::new(preview));
+    }
+
+    // Decoding wakes the app, but a layout pass is needed to fit the actual dimensions.
+    pub fn finish_preview_decode(&mut self, tx: &mut rune::Tx) -> bool {
+        let ActiveModal::Attachment(p) = &mut self.modal else {
+            return false;
+        };
+        let Some(img) = p.decoding.take_if(|img| img.is_ready()) else {
+            return false;
+        };
+        p.loading = false;
+        p.content = Content::Image(img);
+        self.lightbox.reset();
+        tx.focus_when_shown(lightbox::LIGHTBOX_KEY, false);
+        true
+    }
+
+    pub fn step_preview(&mut self, delta: isize) {
+        let ActiveModal::Attachment(p) = &mut self.modal else {
+            return;
+        };
+        let next = p.index.saturating_add_signed(delta);
+        if next != p.index && next < p.count && !p.loading {
+            p.load(None, next);
+        }
+    }
+}
+
+impl Preview {
+    fn load(&mut self, file: Option<FileHandle>, index: usize) {
+        self.loading = true;
+        let request = self.request.clone();
+        let name = self.name.to_ascii_lowercase();
+        let cached = self.bytes.clone();
+        let finish = move |data: Result<Arc<Vec<u8>>, &'static str>| {
+            let mut cache = None;
+            let page = data.and_then(|bytes| {
+                if bytes.len() as u64 > MAX_BYTES {
+                    return Err(TOO_LARGE);
+                }
+                if is_image_path(&name) {
+                    return Ok(Page::Image(Arc::unwrap_or_clone(bytes)));
+                }
+                let page = std::panic::catch_unwind(|| parse(&name, &bytes, index))
+                    .unwrap_or(Err(UNAVAILABLE))?;
+                if matches!(page, Page::Pdf(_, 2..) | Page::Table(_, 2..)) {
+                    cache = Some(bytes);
+                }
+                Ok(page)
+            });
+            if let Some(app) = crate::WAKE_SLOT.get() {
+                app.update(move |s, tx| {
+                    let ActiveModal::Attachment(p) = &mut s.modal else {
+                        return;
+                    };
+                    // Closing and reopening even the same file invalidates the old result.
+                    if !Arc::ptr_eq(&p.request, &request) {
+                        return;
+                    }
+                    p.index = index;
+                    p.bytes = cache;
+                    match page {
+                        Ok(Page::Image(bytes)) => {
+                            p.decoding = Some(if name.ends_with(".svg") {
+                                s.image_cache.svg(bytes, 2048.0, 1.0)
+                            } else {
+                                s.image_cache.load(bytes)
+                            });
+                        }
+                        Ok(Page::Pdf(page, count)) => {
+                            p.count = count;
+                            p.decoding = Some(s.image_cache.rgba(
+                                page.width().into(),
+                                page.height().into(),
+                                page.data_as_u8_slice().to_vec(),
+                            ));
+                        }
+                        Ok(Page::Table(table, count)) => {
+                            p.count = count;
+                            p.content = Content::Table(table);
+                        }
+                        Ok(Page::Text(body)) => p.content = Content::Text(body),
+                        Err(err) => p.content = Content::Error(err),
+                    }
+                    p.loading = p.decoding.is_some();
+                    s.finish_preview_decode(tx);
+                });
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if rune::task::spawn("attachment-preview", move || {
+            use std::io::Read;
+            finish(if let Some(file) = file {
+                let mut data = Vec::new();
+                match file
+                    .reader()
+                    .and_then(|r| r.take(MAX_BYTES + 1).read_to_end(&mut data))
+                {
+                    Ok(_) => Ok(Arc::new(data)),
+                    Err(_) => Err(UNAVAILABLE),
+                }
+            } else {
+                cached.ok_or(UNAVAILABLE)
+            });
+        })
+        .is_err()
+        {
+            self.loading = false;
+            self.content = Content::Error(UNAVAILABLE);
+        }
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            finish(match file {
+                Some(f) if f.size().is_some_and(|n| n > MAX_BYTES) => Err(TOO_LARGE),
+                Some(f) => f.read().await.map(Arc::new).map_err(|_| UNAVAILABLE),
+                None => cached.ok_or(UNAVAILABLE),
+            });
+        });
+    }
+
+    pub fn image(&self) -> Option<&Image> {
+        if let Content::Image(img) = &self.content {
+            Some(img)
+        } else {
+            None
+        }
+    }
+
+    pub fn build(&self, s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
+        let mut dialog = Modal::new("attachment-preview", &self.name);
+        let body = match &self.content {
+            Content::Image(_) => {
+                return lightbox::build_lightbox(s, k, cx, layer);
+            }
+            Content::Loading => text("Loading preview…").font(k.ty.ui).color(k.c.text_muted),
+            Content::Error(err) => text(*err).font(k.ty.ui).color(k.c.text_muted).wrap(),
+            Content::Text(body) => {
+                dialog = dialog.width(780.0);
+                text(body)
+                    .font(k.ty.mono)
+                    .color(k.c.text_base)
+                    .wrap()
+                    .w_full()
+            }
+            Content::Table(table) => {
+                let (grid, width) = table.grid(k);
+                dialog = dialog.width((width + 40.0).clamp(400.0, 980.0));
+                if let Some(sheet) = &table.sheet {
+                    let mut footer = row().w_full().center_y().gap(8.0).child(
+                        text(sheet)
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0),
+                    );
+                    if self.count > 1 {
+                        footer = footer
+                            .child(
+                                IconButton::new(&icons::CHEVRON_LEFT)
+                                    .variant(IconButtonVariant::Ghost)
+                                    .label("Previous sheet")
+                                    .disabled(self.index == 0)
+                                    .on_press(|s: &mut AppState| s.step_preview(-1))
+                                    .build(k)
+                                    .key("prev-sheet"),
+                            )
+                            .child(
+                                text(format!("{} / {}", self.index + 1, self.count))
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted),
+                            )
+                            .child(
+                                IconButton::new(&icons::CHEVRON_RIGHT)
+                                    .variant(IconButtonVariant::Ghost)
+                                    .label("Next sheet")
+                                    .disabled(self.index + 1 == self.count)
+                                    .on_press(|s: &mut AppState| s.step_preview(1))
+                                    .build(k)
+                                    .key("next-sheet"),
+                            );
+                    }
+                    dialog = dialog.footer(footer);
+                }
+                grid
+            }
+        };
+        dialog.child(body).build(k, cx, layer);
+    }
+}
+
+fn parse(name: &str, bytes: &Arc<Vec<u8>>, index: usize) -> Result<Page, &'static str> {
+    if name.ends_with(".pdf") {
+        let pdf = Pdf::new(bytes.clone()).map_err(|_| UNAVAILABLE)?;
+        let page = pdf.pages().get(index).ok_or(UNAVAILABLE)?;
+        let (w, h) = page.render_dimensions();
+        let scale = 2048.0 / w.max(h);
+        if !scale.is_finite() || !(w * scale >= 1.0 && h * scale >= 1.0) {
+            return Err(UNAVAILABLE);
+        }
+        let settings = PixmapSettings {
+            x_scale: scale,
+            y_scale: scale,
+            bg_color: WHITE,
+        };
+        let bitmap = hayro::render(
+            page,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &settings,
+        );
+        return Ok(Page::Pdf(bitmap, pdf.pages().len()));
+    }
+    let mut table = Table::default();
+    if name.ends_with(".xlsx") {
+        let mut book = Xlsx::new(Cursor::new(bytes.as_slice())).map_err(|_| UNAVAILABLE)?;
+        let sheets = book.sheet_names();
+        let sheet = sheets.get(index).ok_or(UNAVAILABLE)?;
+        table.sheet = Some(sheet.clone());
+        // Stream cells instead of allocating a rectangle up to the last formatted cell.
+        let mut cells = book
+            .worksheet_cells_reader(sheet)
+            .map_err(|_| UNAVAILABLE)?;
+        while let Some(cell) = cells.next_cell().map_err(|_| UNAVAILABLE)? {
+            let (r, c) = cell.get_position();
+            if r as usize >= ROWS {
+                table.clipped = true;
+                break;
+            }
+            if (c as usize) < COLS {
+                table.set(
+                    r as usize,
+                    c as usize,
+                    &Data::from(cell.get_value().clone()).to_string(),
+                );
+            } else {
+                table.clipped = true;
+            }
+        }
+        return Ok(Page::Table(table, sheets.len()));
+    }
+    if name.ends_with(".csv") || name.ends_with(".tsv") {
+        let mut reader = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .flexible(true)
+            .delimiter(if name.ends_with(".tsv") { b'\t' } else { b',' })
+            .from_reader(bytes.as_slice());
+        for (r, record) in reader.records().enumerate() {
+            if r == ROWS {
+                table.clipped = true;
+                break;
+            }
+            let record = record.map_err(|_| UNAVAILABLE)?;
+            table.clipped |= record.len() > COLS;
+            for (c, value) in record.iter().take(COLS).enumerate() {
+                table.set(r, c, value);
+            }
+        }
+        return Ok(Page::Table(table, 1));
+    }
+    if is_text_path(name) {
+        let end = bytes.len().min(32768);
+        let mut body = String::from_utf8_lossy(&bytes[..end]).into_owned();
+        if end < bytes.len() {
+            body.push_str("\n…");
+        }
+        return Ok(Page::Text(body));
+    }
+    Err("No preview for this file type.")
+}
+
+impl Table {
+    fn set(&mut self, r: usize, c: usize, value: &str) {
+        if r >= self.rows.len() {
+            self.rows.resize_with(r + 1, Vec::new);
+        }
+        let row = &mut self.rows[r];
+        if c >= row.len() {
+            row.resize(c + 1, String::new());
+        }
+        row[c] = value.chars().take(256).collect();
+    }
+
+    fn grid(&self, k: &Kit) -> (El, f32) {
+        if self.rows.is_empty() {
+            return (
+                text("No data to preview")
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted),
+                0.0,
+            );
+        }
+        let cols = self.rows.iter().map(Vec::len).max().unwrap_or(0);
+        let widths: Vec<f32> = (0..cols)
+            .map(|c| {
+                let chars = self
+                    .rows
+                    .iter()
+                    .filter_map(|r| r.get(c))
+                    .map(|v| v.chars().count())
+                    .max()
+                    .unwrap_or(0);
+                (chars as f32 * 8.0 + 28.0).clamp(88.0, 280.0)
+            })
+            .collect();
+        let width = widths.iter().sum();
+        let mut grid = col().w(width);
+        for (r, cells) in self.rows.iter().enumerate() {
+            let mut line = row().w(width).h(34.0).center_y();
+            if r == 0 {
+                line = line.fill(k.c.layer_02);
+            } else if r % 2 == 0 {
+                line = line.fill(k.c.layer_02.alpha(0.4));
+            }
+            for (c, w) in widths.iter().enumerate() {
+                let value = cells.get(c).map(String::as_str).unwrap_or("");
+                line = line.child(
+                    text(value)
+                        .w(*w)
+                        .px(12.0)
+                        .font(if r == 0 { k.ty.ui_medium } else { k.ty.ui })
+                        .color(k.c.text_base)
+                        .truncate(),
+                );
+            }
+            grid = grid.child(line);
+        }
+        let scroll = row()
+            .key("preview-grid")
+            .w_full()
+            .scroll_x()
+            .scroll_edge_fade(12.0)
+            .radius(8.0)
+            .clip_rounded(8.0)
+            .border(1.0, k.c.border_base)
+            .child(grid);
+        let mut body = col().w_full().gap(8.0).child(scroll);
+        if self.clipped {
+            body = body.child(
+                text(format!(
+                    "Preview limited to {ROWS} rows and {COLS} columns."
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+            );
+        }
+        (body, width)
+    }
+}

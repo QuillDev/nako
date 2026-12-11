@@ -8,7 +8,7 @@ use rune::{
 use rune_kit::{Kit, Skeleton};
 
 use crate::icons;
-use crate::state::{AppState, LightboxItem};
+use crate::state::{ActiveModal, AppState};
 use crate::ui::is_phone;
 
 pub const LIGHTBOX_KEY: &str = "image-lightbox";
@@ -453,17 +453,23 @@ fn floating_circle(
         .child(icon(glyph, icon_size).color(Color::WHITE.alpha(0.92)))
 }
 
-pub fn build_lightbox(
-    s: &AppState,
-    items: &[LightboxItem],
-    index: usize,
-    k: &Kit,
-    cx: &Cx<AppState>,
-    layer: &mut Vec<El>,
-) {
-    let Some(item) = items.get(index) else {
-        return;
+pub fn build_lightbox(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
+    let (image, key, index, count, item) = match &s.modal {
+        ActiveModal::Lightbox { items, index } => {
+            let Some(item) = items.get(*index) else { return };
+            (
+                s.fetched_images.get(&item.url),
+                &item.url,
+                *index,
+                items.len(),
+                Some(item),
+            )
+        }
+        ActiveModal::Attachment(p) => (p.image(), &p.name, p.index, p.count, None),
+        _ => return,
     };
+    let failed = item.is_some_and(|i| s.failed_images.contains(&i.url));
+    let pdf = item.is_none() && count > 1;
 
     let win = cx.window_size();
     let window = [win.0.max(1.0), win.1.max(1.0)];
@@ -473,7 +479,7 @@ pub fn build_lightbox(
     s.lightbox.reduced_motion.set(reduced);
 
     let has_prev = index > 0;
-    let has_next = index + 1 < items.len();
+    let has_next = index + 1 < count;
 
     let mut scrim = el()
         .key("lightbox-scrim")
@@ -485,7 +491,7 @@ pub fn build_lightbox(
         scrim = scrim.transition(Transition::opacity()).token_motion(k.motion.overlay);
     }
 
-    let content = if let Some(img) = s.fetched_images.get(&item.url) {
+    let content = if let Some(img) = image.filter(|img| img.error().is_none()) {
         let nat = img
             .size()
             .map(|[w, h]| [w as f32, h as f32])
@@ -494,7 +500,7 @@ pub fn build_lightbox(
         let scale = s.lightbox.view().scale;
         let radius = (6.0 * scale).min(18.0);
         let mut pic = el()
-            .key(format!("lightbox-image-{}", item.url))
+            .key(format!("lightbox-image-{key}"))
             .absolute(x, y)
             .size(w, h)
             .radius(radius)
@@ -506,7 +512,7 @@ pub fn build_lightbox(
             pic = pic.cursor(Cursor::ZoomIn);
         }
         pic
-    } else if s.failed_images.contains(&item.url) {
+    } else if failed || image.is_some() {
         s.lightbox.layout.set(Layout {
             viewport: window,
             fitted: [0.0, 0.0],
@@ -567,8 +573,6 @@ pub fn build_lightbox(
         });
     }
 
-    let dl_url = item.url.clone();
-    let dl_name = item.name.clone();
     let top_inset = EDGE_INSET + safe[0];
     let right_inset = EDGE_INSET + safe[1];
 
@@ -578,7 +582,9 @@ pub fn build_lightbox(
         .gap(8.0)
         .center_y();
 
-    if !s.failed_images.contains(&item.url) {
+    if let Some(item) = item.filter(|_| !failed) {
+        let dl_url = item.url.clone();
+        let dl_name = item.name.clone();
         top_right = top_right.child(
             floating_circle(
                 "lightbox-download",
@@ -655,8 +661,28 @@ pub fn build_lightbox(
         .child(scrim)
         .child(stage);
 
-    if !phone && items.len() > 1 {
-        let mid_y = ((window[1] - ARROW_SIZE) / 2.0).max(top_inset + CORNER_SIZE + 8.0);
+    if pdf {
+        root = root.child(
+            row()
+                .pin(Some(EDGE_INSET + safe[3]), Some(top_inset), None, None)
+                .h(CORNER_SIZE)
+                .px(14.0)
+                .center_y()
+                .radius(CORNER_SIZE / 2.0)
+                .fill(Color::BLACK.alpha(0.78))
+                .child(
+                    text(format!("{} / {count}", index + 1))
+                        .font(k.ty.ui)
+                        .color(Color::WHITE),
+                ),
+        );
+    }
+    if (!phone || pdf) && count > 1 {
+        let mid_y = if phone {
+            window[1] - safe[2] - ARROW_SIZE - EDGE_INSET
+        } else {
+            ((window[1] - ARROW_SIZE) / 2.0).max(top_inset + CORNER_SIZE + 8.0)
+        };
         if has_prev {
             root = root.child(
                 floating_circle(
@@ -664,7 +690,7 @@ pub fn build_lightbox(
                     ARROW_SIZE,
                     &icons::CHEVRON_LEFT,
                     20.0,
-                    "Previous image",
+                    if pdf { "Previous page" } else { "Previous image" },
                 )
                 .absolute(EDGE_INSET + safe[3], mid_y)
                 .on_press(|s: &mut AppState| s.step_lightbox(-1)),
@@ -677,7 +703,7 @@ pub fn build_lightbox(
                     ARROW_SIZE,
                     &icons::CHEVRON_RIGHT,
                     20.0,
-                    "Next image",
+                    if pdf { "Next page" } else { "Next image" },
                 )
                 .pin(None, Some(mid_y), Some(EDGE_INSET + safe[1]), None)
                 .on_press(|s: &mut AppState| s.step_lightbox(1)),

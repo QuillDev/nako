@@ -1849,6 +1849,18 @@ pub fn is_image_path(path: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
+/// Plain-text files whose first lines make a readable preview.
+pub fn is_text_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [
+        ".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".jsonl", ".yaml", ".yml", ".toml",
+        ".log", ".xml", ".sql", ".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".go", ".sh", ".css",
+        ".ini", ".env",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
 /// Extracts `MEDIA:` file paths and `SECRET:` names from an assistant reply while respecting fences.
 pub fn split_reply_media_and_secrets(text: &str) -> (String, Vec<String>, Vec<String>) {
     let mut out_lines = Vec::new();

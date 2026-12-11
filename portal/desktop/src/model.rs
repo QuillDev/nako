@@ -619,6 +619,7 @@ pub fn prune_outbox(
 pub fn merge_history_with_sent(
     messages: &[HistoryMessage],
     outbox: &[OutboxItem],
+    sent_images: &HashMap<String, Vec<String>>,
     session_id: &str,
 ) -> Vec<HistoryMessage> {
     let sent: Vec<&OutboxItem> = outbox
@@ -654,7 +655,7 @@ pub fn merge_history_with_sent(
             text: item.text.clone(),
             row_id: item.row_id.clone(),
             timestamp: Some(item.timestamp),
-            images: None,
+            images: sent_images.get(&item.id).cloned(),
             steered: None,
             sender: None,
             origin: None,

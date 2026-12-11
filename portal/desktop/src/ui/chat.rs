@@ -43,6 +43,7 @@ pub fn header(
             .as_ref()
             .filter(|cur| &cur.session == id)
             .map(|cur| cur.title.clone())
+            .filter(|t| !t.is_empty())
             .or_else(|| {
                 s.sessions
                     .iter()

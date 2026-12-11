@@ -583,6 +583,7 @@ pub enum BackendEvent {
         append: bool,
     },
     TimingsLoaded {
+        session: Option<String>,
         page: TimingsPage,
         append: bool,
     },
@@ -2500,7 +2501,11 @@ async fn run_worker(
                             }
                         };
                         match c.get_json::<TimingsPage>(&path).await {
-                            Ok(page) => emit(BackendEvent::TimingsLoaded { page, append }),
+                            Ok(page) => emit(BackendEvent::TimingsLoaded {
+                                session,
+                                page,
+                                append,
+                            }),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
                     });

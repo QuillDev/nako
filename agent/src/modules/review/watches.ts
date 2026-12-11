@@ -18,7 +18,8 @@ export const WatchSchema = z.object({
   read_fails: z.number().default(0),
 });
 export type Watch = z.infer<typeof WatchSchema>;
-export type News = { key: string; line: string; checks?: string[] };
+/** `stranger` caused it, so the thread must not hear it. */
+export type News = { key: string; line: string; checks?: string[]; stranger?: string };
 
 export const prKey = (repo: string, pr: number) => `${repo}#${pr}`;
 
@@ -53,6 +54,15 @@ export class Watches {
     await this.put(live);
   }
 }
+
+const TRUSTED = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+
+/** Who wrote a PR, comment or review, when they may not start or steer a review. Settings decide which bots count. */
+export function stranger({ user, author_association: association }: Pick<Item, "user" | "author_association">): string | undefined {
+  return user?.type === "Bot" || TRUSTED.has(association ?? "") ? undefined : user?.login ?? "someone";
+}
+
+export const logStranger = (what: string, who: string) => console.log(`modules: review ignored ${what}: ${who} isn't trusted on that repo`);
 
 function heard(item: Item, settings: ReviewSettings) {
   const login = item.user?.login ?? "";
@@ -96,7 +106,7 @@ function itemNews(kind: "comment" | "reply" | "review", item: Item, since: strin
   if ((item.created_at ?? item.submitted_at ?? "") <= since || !(heard(item, settings) || verdict)) return [];
   if (kind === "review" && !text && item.state === "COMMENTED") return [];
   const state = kind === "review" ? ` [${item.state}]` : "";
-  return [{ key: `${kind}:${item.id}`, line: `github ${kind}${state} by ${login} (${item.html_url}):\n${text.slice(0, 1500)}` }];
+  return [{ key: `${kind}:${item.id}`, stranger: stranger(item), line: `github ${kind}${state} by ${login} (${item.html_url}):\n${text.slice(0, 1500)}` }];
 }
 
 /** Everything the thread should hear about, and any source that couldn't be read. */
@@ -105,14 +115,15 @@ export async function newsFor(ctx: ReviewContext, github: GitHub, watch: Watch):
   const { repo, pr } = watch;
   const pull = await github.pull(repo, pr);
   const closed = pull.merged === true || pull.state === "closed";
+  const author = stranger(pull);
   const news: News[] = [];
   if (closed) news.push({ key: "closed", line: `the PR is now ${pull.merged ? "merged" : "closed"}.` });
-  if (pull.head.sha !== watch.head) news.push({ key: `head:${pull.head.sha}`, line: `new head ${pull.head.sha.slice(0, 7)} (reviewed ${watch.head.slice(0, 7)}).` });
-  if (watch.draft && !pull.draft) news.push({ key: "ready", line: "the PR is out of draft." });
+  if (pull.head.sha !== watch.head) news.push({ key: `head:${pull.head.sha}`, stranger: author, line: `new head ${pull.head.sha.slice(0, 7)} (reviewed ${watch.head.slice(0, 7)}).` });
+  if (watch.draft && !pull.draft) news.push({ key: "ready", stranger: author, line: "the PR is out of draft." });
   for (const [kind, items] of [["comment", await github.comments(repo, pr)], ["reply", await github.replies(repo, pr)], ["review", await github.reviews(repo, pr)]] as const) {
     news.push(...items.flatMap((item) => itemNews(kind, item, watch.since, settings)));
   }
-  if (!closed) news.push(...ciNews(pull, await github.checks(repo, pr), watch.checks, settings));
+  if (!closed) for (const item of ciNews(pull, await github.checks(repo, pr), watch.checks, settings)) news.push({ ...item, stranger: author });
   let problem: string | null = null;
   const token = ctx.env("SLACK_BOT_TOKEN");
   if (settings.slack_replies && token && watch.slack_channel && watch.slack_user && watch.slack_ts) {
@@ -143,7 +154,9 @@ const DAY_MS = 24 * 60 * 60_000;
 export async function checkWatch(ctx: ReviewContext, github: GitHub, watch: Watch, now: number): Promise<string | null> {
   const watches = new Watches(ctx);
   const { news, problem } = await newsFor(ctx, github, watch);
-  const fresh = news.filter((n) => !watch.seen.includes(n.key));
+  const unseen = news.filter((n) => !watch.seen.includes(n.key));
+  for (const n of unseen) if (n.stranger) logStranger(`${n.key} on ${prKey(watch.repo, watch.pr)}`, n.stranger);
+  const fresh = unseen.filter((n) => !n.stranger);
   const checks = news.find((n) => n.checks)?.checks;
   const expired = now - watch.added * 1000 > ctx.settings.max_age_days * DAY_MS;
   if (expired && fresh.length === 0) fresh.push({ key: "expired", line: `it's been watched for ${ctx.settings.max_age_days} days, so it won't be any more. tell the owner.` });
@@ -157,9 +170,9 @@ export async function checkWatch(ctx: ReviewContext, github: GitHub, watch: Watc
       return problem;
     }
   }
-  if (fresh.length > 0 || checks) {
+  if (unseen.length > 0 || checks) {
     await watches.update(watch, (live) => {
-      live.seen = [...new Set([...live.seen, ...fresh.map((n) => n.key)])].toSorted();
+      live.seen = [...new Set([...live.seen, ...unseen.map((n) => n.key)])].toSorted();
       if (checks) live.checks = checks;
     });
   }

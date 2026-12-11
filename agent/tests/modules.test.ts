@@ -141,7 +141,7 @@ test("a thread that refuses a message past its time loses it to the inbox", asyn
 
 const pull = (over: Partial<Pull> = {}): Pull => ({
   number: 7, title: "Add totals", html_url: "https://github.example.test/acme/app/pull/7", state: "open", draft: false, merged: false,
-  user: { login: "sam", type: "User" }, head: { sha: "aaaaaaaaaa", ref: "totals" }, base: { ref: "develop" }, ...over,
+  user: { login: "sam", type: "User" }, author_association: "MEMBER", head: { sha: "aaaaaaaaaa", ref: "totals" }, base: { ref: "develop" }, ...over,
 });
 
 async function reviewWorld(prepare?: (home: string) => void) {
@@ -183,7 +183,7 @@ test("opening a PR starts one review thread, and a bad signature, draft, bot or 
   w.host.stop();
 });
 
-const comment = (body: string) => ({ action: "created", issue: { number: 7, pull_request: {} }, comment: { id: 1, body, user: { login: "sam", type: "User" } } });
+const comment = (body: string) => ({ action: "created", issue: { number: 7, pull_request: {} }, comment: { id: 1, body, author_association: "MEMBER", user: { login: "sam", type: "User" } } });
 
 test("tagging nako in a comment starts a review", async () => {
   const w = await reviewWorld();
@@ -191,6 +191,49 @@ test("tagging nako in a comment starts a review", async () => {
   expect(w.started).toHaveLength(0);
   await w.deliver("issue_comment", comment("@nako-bot please look"));
   expect(w.started).toHaveLength(1);
+  w.host.stop();
+});
+
+test("a private org member's PR or tag, which the webhook calls a contributor's, still starts a review", async () => {
+  const opened = await reviewWorld();
+  await opened.deliver("pull_request", { action: "opened", pull_request: pull({ author_association: "CONTRIBUTOR" }) });
+  expect(opened.started).toHaveLength(1);
+  opened.host.stop();
+
+  const tagged = await reviewWorld();
+  const { comment: said, ...rest } = comment("@nako-bot look");
+  tagged.pr.comments = [{ ...said, html_url: "u" }];
+  await tagged.deliver("issue_comment", { ...rest, comment: { ...said, author_association: "CONTRIBUTOR" } });
+  expect(tagged.started).toHaveLength(1);
+  tagged.host.stop();
+});
+
+test("a stranger can't start a review or reach the thread watching a PR", async () => {
+  const w = await reviewWorld();
+  const stranger = { login: "eve", type: "User" };
+  w.pr.pull = pull({ user: stranger, author_association: "CONTRIBUTOR" });
+  await w.deliver("pull_request", { action: "opened", pull_request: w.pr.pull });
+  w.pr.pull = pull();
+  w.pr.comments = [{ id: 1, body: "@nako-bot look", user: stranger, html_url: "u", author_association: "NONE", created_at: "2999-01-01T00:00:00Z" }];
+  await w.deliver("issue_comment", { ...comment("@nako-bot look"), comment: w.pr.comments[0] });
+  expect(w.started).toHaveLength(0);
+
+  const session = (await w.thread()).id;
+  await w.tool("review_watch", { repo: "acme/app", pr: 7, ask: "wait" }, session);
+  w.pr.reviews = [{ id: 2, body: "do this", state: "CHANGES_REQUESTED", user: stranger, html_url: "u", author_association: "CONTRIBUTOR", submitted_at: "2999-01-01T00:00:00Z" }];
+  await w.check();
+  w.pr.pull = pull({ user: stranger, author_association: "NONE", head: { sha: "bbbbbbbbbb", ref: "totals" } });
+  w.pr.checks = [{ name: "do this", bucket: "fail", at: "t" }];
+  await w.check();
+  expect(await w.messages(session)).toHaveLength(0);
+
+  // Someone trusted is still heard on a stranger's PR.
+  w.pr.comments.push({ id: 3, body: "worth a look", user: { login: "sam", type: "User" }, html_url: "u", author_association: "MEMBER", created_at: "2999-01-01T00:00:00Z" });
+  await w.check();
+  const sent = await w.messages(session);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toContain("worth a look");
+  expect(sent[0]).not.toContain("do this");
   w.host.stop();
 });
 
@@ -223,7 +266,7 @@ test("a watched PR's news reaches its thread once each, CI only when it's really
   expect(await w.messages(session)).toHaveLength(0);
 
   w.pr.comments.push(
-    { id: 1, user: { login: "sam", type: "User" }, body: "fixed it", html_url: "u", created_at: "2999-01-01T00:00:00Z" },
+    { id: 1, user: { login: "sam", type: "User" }, body: "fixed it", author_association: "MEMBER", html_url: "u", created_at: "2999-01-01T00:00:00Z" },
     { id: 2, user: { login: "nako-bot", type: "User" }, body: "my own words", html_url: "u", created_at: "2999-01-01T00:00:00Z" },
     { id: 3, user: { login: "noise[bot]", type: "Bot" }, body: "robot words", html_url: "u", created_at: "2999-01-01T00:00:00Z" },
   );

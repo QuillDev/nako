@@ -14,6 +14,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import type { SessionRow } from "../db/schemas.ts";
+import { UNTITLED } from "../db/sessions.ts";
 import type { MessageSender } from "../db/sessions.ts";
 import type { GatewayState } from "../gateway/handover.ts";
 import type { ActiveTurnSnapshot, InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
@@ -279,10 +280,9 @@ export class PortalLink {
       const profile = this.runtime.profile;
       const woken = await this.runtime.store.wakeDueSnoozes(Date.now() / 1000, profile);
       if (woken.length) {
-        const missingTitle = woken.filter((r) => !r.title).map((r) => r.id);
-        const previews = missingTitle.length ? await this.#previews(missingTitle) : new Map<string, string>();
+        const titles = await this.runtime.store.displayTitles(woken);
         for (const row of woken) {
-          this.tell("snooze_woke", row.id, row.title || previews.get(row.id) || "untitled");
+          this.tell("snooze_woke", row.id, titles.get(row.id)!);
         }
       }
       const next = await this.runtime.store.nextSnoozeAt(profile);
@@ -449,44 +449,12 @@ export class PortalLink {
     return this.runtime.profile;
   }
 
-  async #previews(ids: readonly string[]): Promise<Map<string, string>> {
-    if (ids.length === 0) return new Map();
-    const rows = await this.runtime.store.db
-      .selectFrom("messages")
-      .select(["session_id", "content"])
-      .where(
-        "id",
-        "in",
-        this.runtime.store.db
-          .selectFrom("messages")
-          .select((eb) => eb.fn.min("id").as("id"))
-          .where("session_id", "in", ids)
-          .where("role", "=", "user")
-          .groupBy("session_id"),
-      )
-      .execute();
-    return new Map(rows.map((r) => [r.session_id, (r.content ?? "").replace(/\s+/g, " ").trim().slice(0, 120)]));
-  }
-
-  /** The thread a chat started in: a handed-off thread previews as the chat's first message, not its note. */
-  async #firstThread(row: SessionRow): Promise<string> {
-    let current = row;
-    for (let hops = 0; current.parent_session_id && hops < 100; hops++) {
-      const parent = await this.runtime.store.getSession(current.parent_session_id);
-      if (parent?.end_reason !== "handoff") break;
-      current = parent;
-    }
-    return current.id;
-  }
-
   async #listRows(rows: readonly SessionRow[]): Promise<Record<string, unknown>[]> {
-    const firsts = new Map(await Promise.all(rows.map(async (r) => [r.id, await this.#firstThread(r)] as const)));
-    const byFirst = await this.#previews([...new Set(firsts.values())]);
-    const previews = new Map(rows.map((r) => [r.id, byFirst.get(firsts.get(r.id)!) ?? ""]));
+    const previews = await this.runtime.store.firstMessages(rows);
     return rows.map((r) => ({
       id: r.id,
       chat_id: r.chat_id,
-      title: r.title,
+      title: r.title || previews.get(r.id) || UNTITLED,
       preview: previews.get(r.id) ?? "",
       source: r.source,
       started_at: Math.max(r.started_at, r.woke_at ?? 0),
@@ -575,7 +543,7 @@ export class PortalLink {
       chats_of: async (sessions: unknown) => Object.fromEntries(await store.chatsOf(strs(sessions), { source: "portal" })),
       title_of: async (session: string) => {
         const row = await this.#addressedSession(String(session));
-        return row ? (row.title ?? "") : null;
+        return row ? store.displayTitle(row) : null;
       },
       session_of: async (chat: string) => {
         const own = await rt.findChat("portal", String(chat), rt.profile);

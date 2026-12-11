@@ -197,3 +197,19 @@ test("migrating legacy session ids to chat ids is idempotent, merges duplicate P
   expect(groups.find((g) => g.id === activeGroup.id)?.lead_session).toBe(lead2.id);
   expect(groups.find((g) => g.id === archivedGroup.id)?.lead_session).toBe(arch2.id);
 });
+
+test("opening a chat names the archived chats its messages tag, which the chat list leaves out", async () => {
+  const { runtime, pub } = await harness();
+  const named = await runtime.ensureChat("portal", "archivednamed001", { title: "Gateway logs" });
+  const unnamed = await runtime.ensureChat("portal", "archivedunnamed1");
+  await runtime.store.appendMessage({ sessionId: unnamed.id, role: "user", content: "why is the label blank" });
+  for (const chat of [named, unnamed]) await runtime.store.setArchived(chat.id, true);
+  const reader = await runtime.ensureChat("portal", "readerchat000001", { title: "Reader" });
+  await runtime.store.appendMessage({ sessionId: reader.id, role: "user", content: "find those chats" });
+  await runtime.store.appendMessage({ sessionId: reader.id, role: "assistant", content: `it's @session:${named.id}. also @session:default/${unnamed.id}, not @session:missing` });
+
+  const listed = (await pub("GET", "/api/sessions")).data as unknown as Array<{ id: string }>;
+  expect(listed.map((row) => row.id)).toEqual([reader.id]);
+  const opened = (await pub("GET", `/api/sessions/${reader.id}`)).data;
+  expect(opened.chat_titles).toEqual({ [named.id]: "Gateway logs", [unnamed.id]: "why is the label blank" });
+});

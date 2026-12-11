@@ -126,6 +126,8 @@ export type CommandInfo = { name: string; description: string; skill: boolean };
  */
 export interface AgentRuntimeFacade {
   runTurn: (request: TurnRequest, callbacks: TurnCallbacks) => Promise<TurnOutput>;
+  /** A short name for a new chat, or null when `text` doesn't say what it's about. */
+  nameChat?: (profile: string, session: SessionRow, text: string) => Promise<string | null>;
   providers: (profile: string) => Promise<unknown[]>;
   usage?: (profile: string) => Promise<unknown[]>;
   useReset?: (profile: string, provider: string, account: string, force: boolean, grant: string) => Promise<unknown>;
@@ -482,10 +484,28 @@ export class NakoRuntime {
         );
       }),
     );
+    const command = message.text.startsWith("/") && !message.text.startsWith("/skill:");
+    if (message.platform === "portal" && !session.title && session.message_count === 0 && !command) void this.#nameChat(session, profile, message.text, done);
     return {
       accepted: { sessionId: session.id, delivery: "started", id: message.id || String(saved.row.id), rowId: saved.row.id, timestamp: saved.row.timestamp },
       done,
     };
+  }
+
+  /** Names a new chat from its first message, or from the reply too when the message alone says too little. */
+  async #nameChat(session: SessionRow, profile: string, text: string, done: Promise<TurnOutput>): Promise<void> {
+    try {
+      let name = await this.facade.nameChat?.(profile, session, text);
+      if (!name) {
+        const output = await done;
+        if (output.outcome === "success" && output.text) name = await this.facade.nameChat?.(profile, session, `${text}\n\n[Nako's reply]\n${output.text}`);
+      }
+      if (!name) return;
+      await this.store.nameChat(session, name);
+      this.emit("sessions_changed");
+    } catch (error) {
+      console.warn(`naming chat ${session.id} failed:`, error);
+    }
   }
 
   /** A stop, or a message for the turn already running in this chat; null when it starts a turn. */
@@ -694,7 +714,7 @@ export class NakoRuntime {
       await sink.finished?.(live, output);
       return output;
     }
-    const name = (from.title ?? "").replace(/\s+/g, " ").replaceAll('"', "'").slice(0, 80) || "untitled";
+    const name = (await this.store.displayTitle(from)).replace(/\s+/g, " ").replaceAll('"', "'").slice(0, 80);
     await this.store.appendMessage({
       sessionId: next.id, role: "user", sender: { type: "agent", id: from.id }, displayKind: HANDOFF_KIND,
       content: `[Handed off from the previous thread "${name}" (session ${from.id}). Your note is below. For anything it leaves out, query the old thread with search_context, e.g. sql: SELECT who, text FROM context_chat WHERE place_id = '${from.id}' ORDER BY at DESC LIMIT 20, or search it by adding AND text LIKE '%word%'.]\n\n${handoff.note}`,

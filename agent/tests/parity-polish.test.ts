@@ -462,7 +462,7 @@ test("Portal replays the first system prompt and original upload after a restart
     return runtime;
   }
   let runtime = await start();
-  const message = { platform: "portal", chatId: "existing", provider: "openai", model: "gpt-5.4" };
+  const message = { platform: "portal", chatId: "existing", title: "named", provider: "openai", model: "gpt-5.4" };
   try {
     await runtime.handleInbound({ ...message, text: "Describe the upload", files: [{ filename: "photo.png", data: PNG_1X1 }] });
     await runtime.close();

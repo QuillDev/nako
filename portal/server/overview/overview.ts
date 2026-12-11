@@ -432,6 +432,7 @@ export class GroupInspector {
     const { portalState } = handle;
     const sessions = await portalState.portalSessionsForChats(unique);
 
+    const titles = statusOnly ? new Map<string, string>() : await (await this.stateDb.sessions()).displayTitles(sessions);
     const out = new Map<string, Thread>();
     for (const row of sessions) {
       const sid = row.id;
@@ -468,7 +469,7 @@ export class GroupInspector {
       const branch = this.branch(scan, row.git_branch, row.cwd);
       const links = isRecord(meta) && Array.isArray(meta.links) ? meta.links : [];
       out.set(sid, {
-        id: sid, chat: chatId, title: row.title || "untitled", status, task_state: explicitState, reason, activity, summary,
+        id: sid, chat: chatId, title: titles.get(sid)!, status, task_state: explicitState, reason, activity, summary,
         last_active: active || started || 0, started_at: started || 0,
         message_count: Number(row.message_count ?? 0), pinned: Boolean(row.pinned), archived,
         background: isBackgroundThread({ archived, title: row.title || "", parent: scan.parent, chat_id: chatId }),

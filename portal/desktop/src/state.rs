@@ -2884,6 +2884,13 @@ impl AppState {
             BackendEvent::SessionsLoaded(rows) => {
                 let first_load = !self.sessions_loaded;
                 self.sessions = rows;
+                if let Some(cur) = self.current.as_mut()
+                    && matches!(&self.route, ActiveRoute::Chat(id) if id == &cur.session)
+                    && let Some(row) = self.sessions.iter().find(|r| r.id == cur.session)
+                {
+                    cur.title = row.title.clone();
+                    tx.set_title(format!("{} - Nako", row.title));
+                }
                 self.sessions_loaded = true;
                 self.connection_settled = true;
                 if first_load
@@ -2950,6 +2957,7 @@ impl AppState {
                         .refresh_from
                         .or_else(|| crate::model::last_row_id(&cur.messages))
                         .or(Some(from));
+                    cur.chat_titles.extend(session.chat_titles);
                     cur.title = session.title;
                     cur.source = session.source;
                     cur.running = session.running;
@@ -3013,6 +3021,7 @@ impl AppState {
                         }
                     }
                     let prepended = older.messages.len();
+                    cur.chat_titles.extend(older.chat_titles);
                     let mut merged = older.messages;
                     merged.append(&mut cur.messages);
                     cur.messages = merged;

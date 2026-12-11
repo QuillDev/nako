@@ -110,7 +110,7 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
     // Run a real tool-calling turn through NakoRuntime
     const seenEvents: string[] = [];
     const output = await runtime.handleInbound(
-      { platform: "portal", chatId: "chat-wired", text: "write hello.txt" },
+      { platform: "portal", chatId: "chat-wired", title: "named", text: "write hello.txt" },
       {
         started: () => {
           seenEvents.push("started");
@@ -218,7 +218,7 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
     runtime.on((ev) => events.push(ev));
 
     const out = await runtime.handleInbound(
-      { platform: "portal", chatId: "chat-sec", text: "ask for DEMO_API_KEY" },
+      { platform: "portal", chatId: "chat-sec", title: "named", text: "ask for DEMO_API_KEY" },
       {
         ask: (_s, req) => {
           expect(req.method).toBe("secret");
@@ -398,7 +398,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (!closed) await runtime.close();
   });
 
-  const first = await runtime.handleInbound({ platform: "portal", chatId: "chat-agy", text: "first question", workdir });
+  const first = await runtime.handleInbound({ platform: "portal", chatId: "chat-agy", title: "named", text: "first question", workdir });
   expect(first).toMatchObject({ outcome: "success", text: "reply 1" });
 
   const second = await runtime.handleInbound({ platform: "portal", chatId: "chat-agy", text: "second question", workdir });
@@ -478,8 +478,8 @@ test("shares model auth across profiles while keeping prompts, settings, and vau
   expect(await bySlug("default", "anthropic")).toMatchObject({ connected: true });
   expect(await bySlug("work", "anthropic")).toMatchObject({ connected: true });
 
-  await runtime.handleInbound({ platform: "portal", chatId: "c-def", text: "hi", profile: "default" });
-  await runtime.handleInbound({ platform: "portal", chatId: "c-work", text: "hi", profile: "work" });
+  await runtime.handleInbound({ platform: "portal", chatId: "c-def", title: "named", text: "hi", profile: "default" });
+  await runtime.handleInbound({ platform: "portal", chatId: "c-work", title: "named", text: "hi", profile: "work" });
   expect(seenRequests.map((r) => r.key)).toEqual(["sk-ant-shared-key", "sk-ant-shared-key"]);
   expect(seenRequests[0]!.system).toContain("You are Default Nako.");
   expect(seenRequests[1]!.system).toContain("You are Work Nako.");

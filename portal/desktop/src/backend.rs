@@ -5,11 +5,11 @@ use crate::model::{
     AgentBuild, AppUpdateState, ArchivedSession, BackgroundProcess, ChatGroup, CommandItem,
     DesktopInfo, DictationState, DictationUpdate, DocContentResponse, DocsListResponse,
     DocsSearchResponse, EnvironmentsData, ErrorPage, GatewayLogPage, GroupArchiveIdleResult,
-    GroupOverviewData, Live, LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me,
+    CacheRate, CacheRates, GroupOverviewData, Live, LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me,
     ModelChoice, ModelPicks, ModelPreset, ModelSelection, ModuleInfo, OpenSession, Passkey,
     PortalRequest, ProfilesState, ProviderInfo, QueuedMessage, ReleaseCheckStatus, SearchHit,
     SecretInfo, ServerReleaseState, SessionRow, SnoozedSession, TimingsPage, TranscribeResponse,
-    TurnTimeline, UsageData, VoiceSettings,
+    MachineLoad, TurnTimeline, UsageData, VoiceSettings,
 };
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use crate::updater;
@@ -602,6 +602,10 @@ pub enum BackendEvent {
     },
     DesktopsLoaded(Vec<DesktopInfo>),
     EnvironmentsLoaded(Option<EnvironmentsData>),
+    /// The server's memory and CPU use; `None` when the install doesn't report it.
+    MachineLoadLoaded(Option<MachineLoad>),
+    /// Providers whose cache hit rate over six hours is under the warning line.
+    CacheWarningsLoaded(Vec<CacheRate>),
     SettingsNotice(String),
 
     // Docs events
@@ -854,6 +858,9 @@ enum DictationWorkerMsg {
 }
 
 const RELEASE_POLL_IDLE_MS: u64 = 60_000;
+/// Memory and CPU refresh every tick; cache hit rates every `LOAD_POLL_CACHE_EVERY` ticks.
+const LOAD_POLL_MS: u64 = 15_000;
+const LOAD_POLL_CACHE_EVERY: u32 = 4;
 const RELEASE_POLL_UPDATING_MS: u64 = 3_000;
 const RELEASE_CHECK_SHOW_MS: u64 = 3_000;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
@@ -889,6 +896,8 @@ async fn run_worker(
     let release_update_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut watched_session: Option<String> = None;
     let mut is_looking = true;
+    let looking_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut load_poll_stop: Option<tokio::sync::oneshot::Sender<()>> = None;
 
     let (dict_tx, mut dict_rx) = mpsc::unbounded_channel::<DictationWorkerMsg>();
     let mut dictation_recorder: Option<ActiveRecorder> = None;
@@ -1014,6 +1023,9 @@ async fn run_worker(
                     let _ = tx.send(());
                 }
                 release_poll_wake = None;
+                if let Some(tx) = load_poll_stop.take() {
+                    let _ = tx.send(());
+                }
                 release_check_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 release_update_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 
@@ -1023,6 +1035,7 @@ async fn run_worker(
                 match c.get_json::<Me>("/api/me").await {
                     Ok(me) => {
                         let signed_in = me.signed_in;
+                        let machine_load = me.machine_load.unwrap_or(false);
                         emit(BackendEvent::MeLoaded {
                             origin: origin.clone(),
                             me,
@@ -1053,6 +1066,16 @@ async fn run_worker(
                             }
 
                             spawn_initial_loads(c.clone(), emit.clone(), dict_tx.clone());
+
+                            let (load_stop_tx, load_stop_rx) = tokio::sync::oneshot::channel();
+                            load_poll_stop = Some(load_stop_tx);
+                            spawn_task(run_load_poll(
+                                c.clone(),
+                                emit.clone(),
+                                machine_load,
+                                looking_flag.clone(),
+                                load_stop_rx,
+                            ));
 
                             let (rel_stop_tx, rel_stop_rx) = tokio::sync::oneshot::channel();
                             let (rel_wake_tx, rel_wake_rx) = mpsc::unbounded_channel();
@@ -1321,6 +1344,7 @@ async fn run_worker(
             BackendCmd::Watch { session, looking } => {
                 watched_session = session.clone();
                 is_looking = looking;
+                looking_flag.store(looking, std::sync::atomic::Ordering::Release);
                 if let Some(ref tx) = ws_out {
                     let _ = tx.send(json!({ "watch": session, "looking": looking }).to_string());
                 }
@@ -1776,6 +1800,9 @@ async fn run_worker(
                     let _ = tx.send(());
                 }
                 release_poll_wake = None;
+                if let Some(tx) = load_poll_stop.take() {
+                    let _ = tx.send(());
+                }
                 release_check_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 release_update_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 if let Some(c) = creds.take() {
@@ -3286,6 +3313,41 @@ async fn enable_push(c: &SessionCreds) -> Result<(), String> {
     }
     let subscription = crate::web_push::subscribe(&key["key"]).await?;
     c.post_json::<Value>("/api/push/subscribe", subscription).await.map(|_| ())
+}
+
+/// Keeps the footer's load alerts current while the app is on screen: memory and CPU every
+/// 15 seconds when the install reports them, cache hit rates every minute.
+async fn run_load_poll(
+    c: std::sync::Arc<SessionCreds>,
+    emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
+    mut machine_load: bool,
+    looking: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mut stop_rx: tokio::sync::oneshot::Receiver<()>,
+) {
+    let mut tick: u32 = 0;
+    loop {
+        if tick == 0 || looking.load(std::sync::atomic::Ordering::Acquire) {
+            if machine_load {
+                match c.get_json_status::<MachineLoad>("/api/machine-load").await {
+                    Ok(load) => emit(BackendEvent::MachineLoadLoaded(Some(load))),
+                    Err((404, _)) => {
+                        machine_load = false;
+                        emit(BackendEvent::MachineLoadLoaded(None));
+                    }
+                    Err(_) => {}
+                }
+            }
+            if tick % LOAD_POLL_CACHE_EVERY == 0
+                && let Ok(rates) = c.get_json::<CacheRates>("/api/model").await
+            {
+                emit(BackendEvent::CacheWarningsLoaded(rates.warnings()));
+            }
+            tick = tick.wrapping_add(1);
+        }
+        if sleep_or_cancel(LOAD_POLL_MS, &mut stop_rx).await {
+            return;
+        }
+    }
 }
 
 async fn run_server_release_poll(

@@ -5,7 +5,7 @@ use crate::config::{AppConfig, DEFAULT_ORIGIN, ThemePref, normalize_origin};
 use crate::dictation::append_transcript;
 use crate::icons::ANTIGRAVITY_SVG;
 use crate::model::{
-    AgentBuild, AgentErrorRow, AppUpdateState, ArchivedSession, BackgroundProcess, ChatGroup,
+    AgentBuild, AgentErrorRow, CacheRate, MachineLoad, AppUpdateState, ArchivedSession, BackgroundProcess, ChatGroup,
     CommandItem, CommandNote, DesktopInfo, DictationModel, DictationState, DictationUpdate,
     DocContentResponse, DocSearchHit, DocsListResponse, EnvironmentsData, GatewayLogRow,
     GroupArchiveIdleResult, GroupCounts, GroupOverviewData, GroupThread, HistoryMessage, Live,
@@ -208,6 +208,7 @@ pub enum ActivePopover {
     VoicePicker,
     VoiceSpeedPicker,
     VersionDetails,
+    LoadAlerts,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -531,6 +532,10 @@ pub struct AppState {
     pub drop_hover: bool,
     pub commands: Vec<CommandItem>,
     pub default_model: Option<ModelChoice>,
+    /// The server's latest memory and CPU reading, when the install reports it.
+    pub machine_load: Option<MachineLoad>,
+    /// Providers whose cache hit rate over six hours is under the warning line.
+    pub cache_warnings: Vec<CacheRate>,
     pub session_models: HashMap<String, ModelChoice>,
     pub model_picks: ModelPicks,
     pub new_chat_model: Option<ModelSelection>,
@@ -673,6 +678,8 @@ impl AppState {
             drop_hover: false,
             commands: Vec::new(),
             default_model: None,
+            machine_load: None,
+            cache_warnings: Vec::new(),
             session_models: HashMap::new(),
             model_picks: ModelPicks::default(),
             new_chat_model: None,
@@ -2767,6 +2774,8 @@ impl AppState {
                 self.linked = false;
                 self.connected = false;
                 self.me = None;
+                self.machine_load = None;
+                self.cache_warnings.clear();
                 self.dictation = DictationUiState::default();
                 self.server_release = None;
                 self.server_release_check = ReleaseCheckStatus::Idle;
@@ -2859,6 +2868,12 @@ impl AppState {
             }
             BackendEvent::CommandsLoaded(cmds) => {
                 self.commands = cmds;
+            }
+            BackendEvent::MachineLoadLoaded(load) => {
+                self.machine_load = load;
+            }
+            BackendEvent::CacheWarningsLoaded(warnings) => {
+                self.cache_warnings = warnings;
             }
             BackendEvent::DefaultModelLoaded(choice) => {
                 self.default_model = Some(choice);

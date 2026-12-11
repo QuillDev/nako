@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BadRequestError } from "./errors.ts";
@@ -7,6 +7,7 @@ import { Hub } from "./hub/hub.ts";
 import { portal, portalOrigin } from "./reply.ts";
 import { messageRoutes } from "./routes/messages.ts";
 import { secretsRoutes } from "./routes/secrets.ts";
+import { fileRoutes, ShownFiles } from "./routes/sessions.ts";
 import { Store } from "./store/store.ts";
 import { mediaPaths } from "../../shared/media.ts";
 import { openedMessages, preview, splitSignOff } from "../../shared/transcript.ts";
@@ -91,5 +92,40 @@ test("portal origin guard, message uploads, and secret redaction on write failur
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("chat files serve a shown upload but not other profiles, examples, unlisted files or symlinks", async () => {
+  const root = mkdtempSync(join(tmpdir(), "portal-files-"));
+  const store = new Store(join(root, "portal.db"));
+  try {
+    const dir = join(root, "attachments");
+    const other = join(root, "profiles", "other", "attachments");
+    mkdirSync(dir);
+    mkdirSync(other, { recursive: true });
+    const upload = join(dir, "1234abcd-trip notes.txt");
+    const example = join(dir, "aaaaaaaa-example.txt");
+    const unlisted = join(dir, "bbbbbbbb-unlisted.txt");
+    const link = join(dir, "cccccccc-link.txt");
+    const outside = join(other, "dddddddd-notes.txt");
+    const traversal = `${dir}/../profiles/other/attachments/dddddddd-notes.txt`;
+    const raw = join(dir, "notes.txt");
+    writeFileSync(upload, "trail notes");
+    for (const path of [outside, example, unlisted, raw]) writeFileSync(path, "private");
+    symlinkSync(outside, link);
+    const text = ["```", `[attached: ${example}]`, "```", ...[upload, outside, traversal, link, raw].map((p) => `[attached: ${p}]`)].join("\n");
+    const hub = { connected: true, openPage: async () => ({ messages: [{ role: "user", text }] }) };
+    const origin = portalOrigin("https://portal.example.test");
+    const app = portal(origin, fileRoutes(store, origin, hub, new ShownFiles(() => 100, () => dir)));
+    const key = new Uint8Array([1]);
+    store.addCredential(key, new Uint8Array([2]), 0, "dev");
+    const headers = { Host: "portal.example.test", Cookie: `__Host-portal=${store.startLogin(key)}` };
+    const get = (path: string) => app(new Request(`${origin.origin}/api/file?session=chat&path=${encodeURIComponent(path)}`, { headers }));
+    const response = await get(upload);
+    expect(await response.text()).toBe("trail notes");
+    for (const path of [outside, traversal, link, example, unlisted, raw]) expect((await get(path)).status).toBe(404);
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });

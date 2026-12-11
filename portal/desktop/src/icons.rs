@@ -492,3 +492,15 @@ pub static DATABASE_ZAP: Icon = Icon {
     view: 24.0,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 12 2.84"/><path d="M21 5v3"/><path d="m21 12-3 5h4l-3 5"/><path d="M3 12a9 3 0 0 0 11.59 2.87"/></g>"#,
 };
+
+pub static MORE: Icon = Icon {
+    name: "chat-more",
+    view: 24.0,
+    body: r#"<path d="M4 12h.01M12 12h.01M20 12h.01" stroke="currentColor" stroke-width="3.6" stroke-linecap="round"/>"#,
+};
+
+pub static FOLDER_FRONT: Icon = Icon {
+    name: "folder-front",
+    view: 32.0,
+    body: r#"<path d="M2 17Q2 15 4 15H12Q13 15 14 16L15 17Q16 18 17 18H28Q30 18 30 20L29 26Q29 29 26 29H6Q3 29 3 26Z" fill="currentColor"/>"#,
+};

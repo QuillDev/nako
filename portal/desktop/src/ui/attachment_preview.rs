@@ -21,6 +21,7 @@ const TOO_LARGE: &str = "Preview is limited to files up to 32 MB.";
 pub struct Preview {
     pub name: String,
     loading: bool,
+    pub(super) url: Option<String>,
     decoding: Option<Image>,
     request: Arc<()>,
     bytes: Option<Arc<Vec<u8>>>,
@@ -61,19 +62,46 @@ impl AppState {
             Some(bytes) => FileHandle::from_bytes(&item.name, bytes.clone()),
             None => FileHandle::from_path(&item.path),
         });
-        let mut preview = Preview {
-            name: item.name.clone(),
-            loading: true,
-            decoding: None,
-            request: Arc::new(()),
-            bytes: None,
-            index: 0,
-            count: 1,
-            content: Content::Loading,
-        };
+        let mut preview = Preview::new(item.name.clone(), None);
         preview.load(Some(file), 0);
         self.lightbox.reset();
         self.modal = ActiveModal::Attachment(Box::new(preview));
+    }
+
+    pub fn preview_chat_file(&mut self, url: String, name: String) {
+        let preview = Preview::new(name, Some(url.clone()));
+        self.send_cmd(crate::backend::BackendCmd::FetchPreview {
+            url,
+            thumbnail: false,
+            request: preview.request.clone(),
+        });
+        self.lightbox.reset();
+        self.modal = ActiveModal::Attachment(Box::new(preview));
+    }
+
+    pub fn receive_preview(&mut self, request: Arc<()>, bytes: Option<Vec<u8>>) {
+        let ActiveModal::Attachment(p) = &mut self.modal else {
+            return;
+        };
+        if !Arc::ptr_eq(&p.request, &request) {
+            return;
+        }
+        if let Some(bytes) = bytes {
+            p.bytes = Some(Arc::new(bytes));
+            p.load(None, 0);
+        } else {
+            p.loading = false;
+            p.content =
+                Content::Error("This file is no longer available or is too large to preview.");
+        }
+    }
+
+    pub fn save_preview(&mut self, tx: &mut rune::Tx) {
+        if let ActiveModal::Attachment(p) = &self.modal
+            && let Some(bytes) = &p.bytes
+        {
+            Self::save_file(bytes.clone(), p.name.clone(), tx);
+        }
     }
 
     // Decoding wakes the app, but a layout pass is needed to fit the actual dimensions.
@@ -103,6 +131,24 @@ impl AppState {
 }
 
 impl Preview {
+    fn new(name: String, url: Option<String>) -> Self {
+        Self {
+            name,
+            url,
+            loading: true,
+            decoding: None,
+            request: Arc::new(()),
+            bytes: None,
+            index: 0,
+            count: 1,
+            content: Content::Loading,
+        }
+    }
+
+    pub fn downloadable(&self) -> bool {
+        self.url.is_some() && self.bytes.is_some() && !matches!(self.content, Content::Loading)
+    }
+
     fn load(&mut self, file: Option<FileHandle>, index: usize) {
         self.loading = true;
         let request = self.request.clone();
@@ -117,7 +163,7 @@ impl Preview {
                 if is_image_path(&name) {
                     return Ok(Page::Image(Arc::unwrap_or_clone(bytes)));
                 }
-                let page = std::panic::catch_unwind(|| parse(&name, &bytes, index))
+                let page = std::panic::catch_unwind(|| parse(&name, &bytes, index, 2048.0))
                     .unwrap_or(Err(UNAVAILABLE))?;
                 if matches!(page, Page::Pdf(_, 2..) | Page::Table(_, 2..)) {
                     cache = Some(bytes);
@@ -134,7 +180,9 @@ impl Preview {
                         return;
                     }
                     p.index = index;
-                    p.bytes = cache;
+                    if p.url.is_none() {
+                        p.bytes = cache;
+                    }
                     match page {
                         Ok(Page::Image(bytes)) => {
                             p.decoding = Some(if name.ends_with(".svg") {
@@ -204,6 +252,8 @@ impl Preview {
 
     pub fn build(&self, s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
         let mut dialog = Modal::new("attachment-preview", &self.name);
+        let mut footer = row().w_full().center_y().gap(8.0);
+        let mut has_footer = false;
         let body = match &self.content {
             Content::Image(_) => {
                 return lightbox::build_lightbox(s, k, cx, layer);
@@ -222,7 +272,8 @@ impl Preview {
                 let (grid, width) = table.grid(k);
                 dialog = dialog.width((width + 40.0).clamp(400.0, 980.0));
                 if let Some(sheet) = &table.sheet {
-                    let mut footer = row().w_full().center_y().gap(8.0).child(
+                    has_footer = true;
+                    footer = footer.child(
                         text(sheet)
                             .font(k.ty.ui_medium)
                             .color(k.c.text_base)
@@ -255,21 +306,47 @@ impl Preview {
                                     .key("next-sheet"),
                             );
                     }
-                    dialog = dialog.footer(footer);
                 }
                 grid
             }
         };
+        if let Some(url) = &self.url
+            && s.chat_files.has(url)
+        {
+            has_footer = true;
+            footer = footer.justify_end().child(
+                IconButton::new(&icons::MESSAGE_SQUARE)
+                    .variant(IconButtonVariant::Ghost)
+                    .label("Show in chat")
+                    .on_press_tx(AppState::show_in_chat)
+                    .build(k)
+                    .key("show-in-chat"),
+            );
+        }
+        if self.downloadable() {
+            has_footer = true;
+            footer = footer.justify_end().child(
+                IconButton::new(&icons::ARROW_DOWN_TO_LINE)
+                    .variant(IconButtonVariant::Ghost)
+                    .label("Download")
+                    .on_press_tx(|s: &mut AppState, tx| s.save_preview(tx))
+                    .build(k)
+                    .key("download-preview"),
+            );
+        }
+        if has_footer {
+            dialog = dialog.footer(footer);
+        }
         dialog.child(body).build(k, cx, layer);
     }
 }
 
-fn parse(name: &str, bytes: &Arc<Vec<u8>>, index: usize) -> Result<Page, &'static str> {
+fn parse(name: &str, bytes: &Arc<Vec<u8>>, index: usize, edge: f32) -> Result<Page, &'static str> {
     if name.ends_with(".pdf") {
         let pdf = Pdf::new(bytes.clone()).map_err(|_| UNAVAILABLE)?;
         let page = pdf.pages().get(index).ok_or(UNAVAILABLE)?;
         let (w, h) = page.render_dimensions();
-        let scale = 2048.0 / w.max(h);
+        let scale = edge / w.max(h);
         if !scale.is_finite() || !(w * scale >= 1.0 && h * scale >= 1.0) {
             return Err(UNAVAILABLE);
         }
@@ -289,6 +366,17 @@ fn parse(name: &str, bytes: &Arc<Vec<u8>>, index: usize) -> Result<Page, &'stati
     }
     let mut table = Table::default();
     if name.ends_with(".xlsx") {
+        // A small workbook on disk can still expand into a huge shared string table.
+        let archive =
+            zip::ZipArchive::new(Cursor::new(bytes.as_slice())).map_err(|_| UNAVAILABLE)?;
+        let mut total = 0u64;
+        for i in 0..archive.len() {
+            let entry = archive.by_index_data(i).map_err(|_| UNAVAILABLE)?;
+            total = total.saturating_add(entry.size());
+            if total > 64 * 1024 * 1024 {
+                return Err("Workbook is too large to preview.");
+            }
+        }
         let mut book = Xlsx::new(Cursor::new(bytes.as_slice())).map_err(|_| UNAVAILABLE)?;
         let sheets = book.sheet_names();
         let sheet = sheets.get(index).ok_or(UNAVAILABLE)?;
@@ -421,5 +509,107 @@ impl Table {
             );
         }
         (body, width)
+    }
+}
+
+pub(super) enum Thumbnail {
+    Page(Image, f32),
+    Lines(Vec<Vec<String>>),
+    Unavailable,
+}
+
+impl Thumbnail {
+    pub(super) fn render(&self, k: &Kit, w: f32, h: f32) -> El {
+        let base = col().size(w, h).clip_rounded(8.0).fill(k.c.layer_01);
+        match self {
+            Self::Page(page, ratio) => base.child(
+                rune::el()
+                    .size(w, w * ratio)
+                    .pixels_fit(page.pixels(), rune::SurfaceFit::Fit),
+            ),
+            Self::Lines(rows) => {
+                let cols = rows.iter().map(Vec::len).max().unwrap_or(1).clamp(1, 3);
+                let line = h / 8.0;
+                let mut grid = base;
+                for (i, cells) in rows.iter().take(8).enumerate() {
+                    let mut strip = row().size(w, line).center_y();
+                    if i % 2 == 0 {
+                        strip = strip.fill(k.c.layer_02);
+                    }
+                    for cell in cells.iter().take(cols) {
+                        strip = strip.child(
+                            text(cell)
+                                .font(rune::TextStyle::new(line * 0.53, 400.0))
+                                .color(k.c.text_base)
+                                .w(w / cols as f32)
+                                .px(2.0)
+                                .truncate(),
+                        );
+                    }
+                    grid = grid.child(strip);
+                }
+                grid
+            }
+            Self::Unavailable => base
+                .center()
+                .child(rune::icon(&icons::FILE_TEXT, 22.0).color(k.c.icon_muted)),
+        }
+    }
+}
+
+impl AppState {
+    pub(crate) fn receive_thumbnail(&mut self, request: Arc<()>, bytes: Option<Vec<u8>>) {
+        let Some((url, name)) = self.chat_files.thumbnail_target() else {
+            return;
+        };
+        let Some(bytes) = bytes else {
+            self.finish_thumbnail(request, url, Thumbnail::Unavailable);
+            return;
+        };
+        let done = request.clone();
+        let target = url.clone();
+        let decode = move || {
+            let page = std::panic::catch_unwind(|| parse(&name, &Arc::new(bytes), 0, 320.0));
+            if let Some(app) = crate::WAKE_SLOT.get() {
+                app.update(move |s, _| {
+                    let thumb = match page {
+                        Ok(Ok(Page::Pdf(page, _))) => Thumbnail::Page(
+                            s.image_cache.rgba(
+                                page.width().into(),
+                                page.height().into(),
+                                page.data_as_u8_slice().to_vec(),
+                            ),
+                            page.height() as f32 / page.width() as f32,
+                        ),
+                        Ok(Ok(Page::Table(t, _))) => Thumbnail::Lines(
+                            t.rows
+                                .into_iter()
+                                .take(8)
+                                .map(|mut r| {
+                                    r.truncate(3);
+                                    r
+                                })
+                                .collect(),
+                        ),
+                        Ok(Ok(Page::Text(t))) => Thumbnail::Lines(
+                            t.lines()
+                                .take(8)
+                                .map(|l| vec![l.chars().take(80).collect()])
+                                .collect(),
+                        ),
+                        _ => Thumbnail::Unavailable,
+                    };
+                    s.finish_thumbnail(done, target, thumb);
+                });
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if rune::task::spawn("file-thumbnail", decode).is_err() {
+            self.finish_thumbnail(request, url, Thumbnail::Unavailable);
+        }
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            decode();
+        });
     }
 }

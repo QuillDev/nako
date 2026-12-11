@@ -1,5 +1,6 @@
 pub(crate) mod attachment_preview;
 mod chat;
+pub(crate) mod chat_files;
 mod composer;
 mod connect;
 mod dialogs;

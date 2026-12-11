@@ -1,5 +1,6 @@
 /** Public chat routes: session list, paged transcripts, chat edits, and transcript-shown files. */
-import { statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
+import { dirname } from "node:path";
 import type { PortalStateStore } from "../../../agent/src/db/portal-state.ts";
 import { LinkConnectionError } from "../../../shared/portal-peer.ts";
 import { ChatRefs } from "../chat-refs.ts";
@@ -30,9 +31,24 @@ function parseIndex(raw: string): number {
   return Math.min(Number.MAX_SAFE_INTEGER, Number(raw));
 }
 
+// User text alone cannot authorize a path. Only accept the agent's upload markers,
+// and check the file against the active profile again on each read, even on cache hits.
+function uploadedFiles(text: unknown): string[] {
+  if (typeof text !== "string" || !text.includes("[attached: ")) return [];
+  const uploads: string[] = [];
+  let fenced = false;
+  for (const line of text.split(/\r?\n/)) {
+    if (line.trimStart().startsWith("```")) fenced = !fenced;
+    if (fenced) continue;
+    const path = /^\[attached: (\/.*\/attachments\/[a-f0-9]{8}-[^/]+)\]$/.exec(line)?.[1];
+    if (path) uploads.push(path);
+  }
+  return uploads;
+}
+
 export class ShownFiles {
-  #shown = new Map<string, Map<number, { files: Set<string>; until: number }>>();
-  constructor(private readonly clock: () => number) {}
+  #shown = new Map<string, Map<number, { files: Set<string>; uploads: Set<string>; until: number }>>();
+  constructor(private readonly clock: () => number, private readonly uploadDir?: () => string) {}
 
   async page(hub: FileHub, session: string, before: number | null, since: number | null) {
     const cache = this.#shown;
@@ -50,10 +66,12 @@ export class ShownFiles {
     const grants = cache.get(target) ?? new Map();
     for (const message of page.messages as Record<string, unknown>[]) {
       const files = shownFiles([message]);
-      if (!files.size) continue;
+      const uploads = message.role === "user" ? uploadedFiles(message.text) : [];
+      if (!files.size && !uploads.length) continue;
       const row = Number(message.row_id ?? 0);
-      const grant = grants.get(row) ?? { files: new Set<string>(), until: now + SHOWN_FILES_TTL };
+      const grant = grants.get(row) ?? { files: new Set<string>(), uploads: new Set<string>(), until: now + SHOWN_FILES_TTL };
       for (const path of files) grant.files.add(path);
+      for (const path of uploads) grant.uploads.add(path);
       grants.set(row, grant);
     }
     if (grants.size) cache.set(target, grants);
@@ -63,7 +81,15 @@ export class ShownFiles {
   has(session: string, path: string) {
     const now = this.clock();
     for (const grant of this.#shown.get(session)?.values() ?? []) {
-      if (grant.until >= now && grant.files.has(path)) return true;
+      if (grant.until < now) continue;
+      if (grant.files.has(path)) return true;
+      if (grant.uploads.has(path) && this.uploadDir && dirname(path) === this.uploadDir()) {
+        try {
+          if (realpathSync(path) === path) return true;
+        } catch {
+          // Deleted or inaccessible upload.
+        }
+      }
     }
     return false;
   }

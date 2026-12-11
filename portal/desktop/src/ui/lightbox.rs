@@ -582,6 +582,18 @@ pub fn build_lightbox(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<
         .gap(8.0)
         .center_y();
 
+    if s.viewed_file_url().is_some_and(|url| s.chat_files.has(url)) {
+        top_right = top_right.child(
+            floating_circle(
+                "show-in-chat",
+                CORNER_SIZE,
+                &icons::MESSAGE_SQUARE,
+                16.0,
+                "Show in chat",
+            )
+            .on_press_tx(AppState::show_in_chat),
+        );
+    }
     if let Some(item) = item.filter(|_| !failed) {
         let dl_url = item.url.clone();
         let dl_name = item.name.clone();
@@ -599,6 +611,18 @@ pub fn build_lightbox(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<
         );
     }
 
+    if matches!(&s.modal, ActiveModal::Attachment(p) if p.downloadable()) {
+        top_right = top_right.child(
+            floating_circle(
+                "lightbox-download",
+                CORNER_SIZE,
+                &icons::ARROW_DOWN_TO_LINE,
+                16.0,
+                "Download",
+            )
+            .on_press_tx(|s: &mut AppState, tx| s.save_preview(tx)),
+        );
+    }
     top_right = top_right.child(
         floating_circle("lightbox-close", CORNER_SIZE, &icons::CLOSE, 16.0, "Close")
             .on_press(|s: &mut AppState| s.close_modal()),

@@ -1,5 +1,5 @@
 use crate::backend::{
-    BackendBridge, BackendCmd, BackendEvent, MessageDelivery, UploadFile, file_api_url, sent_image_url,
+    BackendBridge, BackendCmd, BackendEvent, MessageDelivery, UploadFile, sent_image_url,
 };
 use crate::config::{AppConfig, DEFAULT_ORIGIN, ThemePref, normalize_origin};
 use crate::dictation::append_transcript;
@@ -182,6 +182,7 @@ pub enum ActiveModal {
         pid: String,
         output: String,
     },
+    ChatFiles,
     Attachment(Box<crate::ui::attachment_preview::Preview>),
     Lightbox {
         items: Vec<LightboxItem>,
@@ -207,6 +208,7 @@ pub enum ActivePopover {
         point: PointerPress,
     },
     ModelPicker,
+    ChatActions,
     Processes,
     DefaultModelPicker,
     SlackJudgePicker,
@@ -556,6 +558,7 @@ pub struct AppState {
     pub next_client_id: u64,
 
     // Explicit modal & popover state machines
+    pub chat_files: crate::ui::chat_files::ChatFiles,
     pub modal: ActiveModal,
     pub popover: ActivePopover,
     pub version_trigger_hovered: bool,
@@ -699,6 +702,7 @@ impl AppState {
             secret_dock_revealed: false,
             dictation: DictationUiState::default(),
             next_client_id: 1,
+            chat_files: Default::default(),
             modal: ActiveModal::None,
             popover: ActivePopover::None,
             version_trigger_hovered: false,
@@ -919,6 +923,11 @@ impl AppState {
         self.dictation = DictationUiState::default();
         self.sessions.clear();
         self.current = None;
+        self.chat_files = Default::default();
+        self.modal = ActiveModal::None;
+        self.fetched_images.clear();
+        self.fetched_image_bytes.clear();
+        self.inflight_images.clear();
         self.session_cache.clear();
         self.session_cache_order.clear();
         self.failed_images.clear();
@@ -942,7 +951,16 @@ impl AppState {
 
     pub fn close_modal(&mut self) {
         self.lightbox.reset();
-        self.modal = ActiveModal::None;
+        self.modal = if self.chat_files.return_to_grid
+            && matches!(
+                self.modal,
+                ActiveModal::Lightbox { .. } | ActiveModal::Attachment(_)
+            ) {
+            ActiveModal::ChatFiles
+        } else {
+            ActiveModal::None
+        };
+        self.chat_files.return_to_grid = false;
     }
 
     pub fn server_update_ready(&self) -> bool {
@@ -1155,6 +1173,14 @@ impl AppState {
             let _ = tx.open_url(&full);
             return;
         };
+        Self::save_file(bytes, name, tx);
+    }
+
+    pub fn save_file<T: AsRef<[u8]> + Send + Sync + ?Sized + 'static>(
+        bytes: Arc<T>,
+        name: String,
+        tx: &mut Tx,
+    ) {
         let mut opts = FileDialogOptions::new();
         opts.file_name = Some(name);
         tx.pick_save_file(opts, move |s: &mut AppState, res, _| match res {
@@ -1163,20 +1189,20 @@ impl AppState {
                 {
                     let _ = s;
                     wasm_bindgen_futures::spawn_local(async move {
-                        let _ = handle.write(&bytes).await;
+                        let _ = handle.write(bytes.as_ref().as_ref()).await;
                     });
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     let _ = s;
                     std::thread::spawn(move || {
-                        let _ = handle.write_bytes(&bytes);
+                        let _ = handle.write_bytes(bytes.as_ref().as_ref());
                     });
                 }
             }
             Ok(None) => {}
             Err(err) => {
-                s.banner_error = Some(format!("Could not save image: {err}"));
+                s.banner_error = Some(format!("Could not save file: {err}"));
             }
         });
     }
@@ -1192,6 +1218,7 @@ impl AppState {
             self.cache_session(prev);
         }
         self.mobile_drawer_open = false;
+        self.reset_chat_files();
         self.route = ActiveRoute::NewChat;
         if !self.demo_mode {
             self.config.last_session = None;
@@ -1228,6 +1255,7 @@ impl AppState {
         {
             self.cache_session(prev);
         }
+        self.reset_chat_files();
         self.route = ActiveRoute::Chat(id.clone());
         self.show_route_in_address();
         self.last_chat_route = Some(id.clone());
@@ -1279,7 +1307,7 @@ impl AppState {
             }
             self.current = Some(cached);
             self.loading_session = false;
-            self.ensure_chat_images();
+            self.sync_chat_files();
             tx.scroll_to_bottom_instant("chat-scroll");
             self.send_cmd(BackendCmd::Watch {
                 session: Some(id.clone()),
@@ -1384,6 +1412,7 @@ impl AppState {
         self.save_current_draft();
         self.mobile_drawer_open = false;
         self.settings_mobile_detail = mobile_detail;
+        self.reset_chat_files();
         self.route = ActiveRoute::Settings(page);
         self.settings.notice = None;
         self.close_popovers();
@@ -1404,6 +1433,7 @@ impl AppState {
         }
         self.save_current_draft();
         self.mobile_drawer_open = false;
+        self.reset_chat_files();
         self.route = ActiveRoute::Docs;
         self.close_popovers();
         tx.settle();
@@ -1475,6 +1505,10 @@ impl AppState {
 
     pub fn open_link(&mut self, url: &str, tx: &mut Tx) {
         let origin = self.origin_str();
+        if let Some((path, name)) = crate::links::preview_link(url, &origin) {
+            self.preview_chat_file(path, name);
+            return;
+        }
         match crate::links::parse_portal_target(url, &origin) {
             Some(crate::links::PortalTarget::Chat(id)) => self.open_session(id, tx),
             Some(crate::links::PortalTarget::Group(id)) => self.open_group(&id, tx),
@@ -2607,6 +2641,7 @@ impl AppState {
         self.snoozed_sessions
             .sort_by(|a, b| a.snoozed_until.total_cmp(&b.snoozed_until));
         if matches!(&self.route, ActiveRoute::Chat(id) if id == &session_id) {
+            self.reset_chat_files();
             self.route = ActiveRoute::NewChat;
             self.current = None;
             self.show_route_in_address();
@@ -2770,48 +2805,6 @@ impl AppState {
             return;
         }
         self.send_cmd(BackendCmd::SaveModelPreset { preset });
-    }
-
-    pub fn ensure_chat_images(&mut self) {
-        let Some(ref cur) = self.current else { return };
-        let session = cur.session.clone();
-        let mut urls = Vec::new();
-        for msg in &cur.messages {
-            match msg {
-                HistoryMessage::Assistant { text, row_id, .. } => {
-                    let (_, files) = crate::model::split_reply_media(text);
-                    let rid = crate::model::row_id_i64(row_id);
-                    for f in files {
-                        if is_image_path(&f) {
-                            urls.push(file_api_url(&session, &f, rid));
-                        }
-                    }
-                }
-                HistoryMessage::User {
-                    text,
-                    images,
-                    row_id,
-                    ..
-                } => {
-                    let (_, parsed) = crate::model::split_user_media(text);
-                    let rid = crate::model::row_id_i64(row_id);
-                    for f in images.iter().flatten().chain(parsed.iter()) {
-                        if is_image_path(f) && !f.starts_with("blob:") && !f.starts_with("data:") {
-                            urls.push(file_api_url(&session, f, rid));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        for url in urls {
-            if !self.fetched_images.contains_key(&url)
-                && !self.failed_images.contains(&url)
-                && self.inflight_images.insert(url.clone())
-            {
-                self.send_cmd(BackendCmd::FetchFile { url });
-            }
-        }
     }
 
     pub fn apply_event(&mut self, event: BackendEvent, tx: &mut Tx) {
@@ -3039,7 +3032,7 @@ impl AppState {
                         tx.scroll_to_bottom_instant("chat-scroll");
                     }
                 }
-                self.ensure_chat_images();
+                self.sync_chat_files();
             }
             BackendEvent::OlderLoaded {
                 session_id,
@@ -3088,7 +3081,7 @@ impl AppState {
                     }
                     let snapshot = cur.clone();
                     self.cache_session(snapshot);
-                    self.ensure_chat_images();
+                    self.sync_chat_files();
                 }
             }
             BackendEvent::ProcessesLoaded {
@@ -3415,6 +3408,13 @@ impl AppState {
                 if self.search_input.text.trim() == query {
                     self.search_hits = hits;
                     self.search_loading = false;
+                }
+            }
+            BackendEvent::PreviewFetched { request, bytes } => {
+                if self.chat_files.is_thumbnail(&request) {
+                    self.receive_thumbnail(request, bytes);
+                } else {
+                    self.receive_preview(request, bytes);
                 }
             }
             BackendEvent::FileFetched { url, bytes } => {

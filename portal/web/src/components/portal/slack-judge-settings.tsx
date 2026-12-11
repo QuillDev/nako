@@ -50,7 +50,7 @@ export function SlackJudgeSettings({ onError }: { onError: (message: string) => 
               <Input
                 aria-label="Slack names"
                 autoCapitalize="off"
-                className="h-8 w-40"
+                className="h-8 w-40 rounded-full"
                 defaultValue={data.names.join(", ")}
                 key={data.names.join(", ")}
                 onBlur={e => saveNames(e.currentTarget.value)}

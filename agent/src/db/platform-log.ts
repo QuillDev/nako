@@ -1,5 +1,5 @@
 /**
- * Everything Nako sees and does on Slack and Discord, kept for later analysis: each incoming message
+ * Everything Nako sees and does on Slack, Discord and GitHub, kept for later analysis: each incoming message
  * and later edit or delete, what Nako decided about it and why, every message Nako posted, edited or
  * deleted, and every reaction added or taken off. Rows are only ever added, so the log keeps the
  * order things happened in.
@@ -59,7 +59,7 @@ export class PlatformLog {
   /** Rows matching every filter given, newest first by when they happened; `before` pages back from a row id. */
   async query(profile: string, filters: LogFilters = {}): Promise<LogRow[]> {
     let q = this.#store.db.selectFrom("platform_events").selectAll().where("profile", "=", profile);
-    if (filters.platform) q = q.where("platform", "=", filters.platform);
+    if (filters.platform) q = q.where("platform", "in", [filters.platform].flat());
     if (filters.channel) q = q.where("channel", "=", filters.channel);
     if (filters.thread) q = q.where((eb) => eb.or([eb("thread_id", "=", filters.thread!), eb("message_id", "=", filters.thread!)]));
     if (filters.user) q = q.where("user_id", "=", filters.user);
@@ -96,7 +96,7 @@ function logRow(row: Omit<Database["platform_events"], "id" | "backfilled"> & { 
 }
 
 export type LogFilters = {
-  platform?: string; channel?: string; thread?: string; user?: string; kinds?: PlatformEventKind[]; text?: string;
+  platform?: string | string[]; channel?: string; thread?: string; user?: string; kinds?: PlatformEventKind[]; text?: string;
   since?: number; until?: number; before?: number; limit?: number;
 };
 

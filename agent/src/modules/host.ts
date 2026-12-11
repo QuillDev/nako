@@ -254,6 +254,14 @@ export class ModuleHost {
       sendToThread: (session, text, key, options) => this.#send(module.name, profile, session, text, key, options?.giveUpAfterMs ?? GIVE_UP_MS),
       startThread: (thread) => this.#startThread(module.name, profile, thread),
       notify: (text) => this.#deps.notify(profile, text),
+      log: async (event) => {
+        const { messageId, platform, channel } = event;
+        if (messageId && (event.kind === "message" || event.kind === "sent")) {
+          const known = await runtime.platformLog.message(profile, platform, channel, messageId);
+          if (known.some((row) => row.message_id === messageId && row.kind === event.kind)) return;
+        }
+        await runtime.platformLog.record({ ...event, profile });
+      },
     };
   }
 

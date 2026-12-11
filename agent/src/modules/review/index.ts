@@ -4,10 +4,11 @@ import { join } from "node:path";
 import { z } from "zod";
 import { defineModule, type ModuleContext } from "../api.ts";
 import { type GitHub, GitHubClient, RateLimited } from "./github.ts";
+import { logDelivery } from "./log.ts";
 import { ReviewSettings } from "./settings.ts";
 import { reviewTools } from "./tools.ts";
 import { checkWatch, prKey, type Watch, Watches, WatchSchema } from "./watches.ts";
-import { handleDelivery, type Reviewed, signed } from "./webhook.ts";
+import { handleDelivery, type Reviewed, signed, type Touched } from "./webhook.ts";
 
 const SWEEP_MS = 15 * 60_000;
 const DUE_MS = 10_000;
@@ -79,7 +80,13 @@ export function createReview(github: GitHub) {
         const body = await request.text();
         const secret = ctx.secret(ctx.settings.webhook_secret);
         if (!secret || !signed(secret, body, request.headers.get("x-hub-signature-256"))) return new Response("Bad signature", { status: 401 });
-        const touched = await handleDelivery(ctx, github, request.headers.get("x-github-event") ?? "", body);
+        const event = request.headers.get("x-github-event") ?? "";
+        let touched: Touched[];
+        try {
+          touched = await handleDelivery(ctx, github, event, body);
+        } finally { // last, so the row for a PR that just opened knows its review thread
+          await logDelivery(ctx, event, request.headers.get("x-github-delivery") ?? crypto.randomUUID(), body).catch((error: unknown) => console.error("modules: couldn't log a GitHub event:", error));
+        }
         if (touched.length > 0) {
           for (const watch of await watches.list()) {
             if (!touched.some((t) => t.repo === watch.repo && (t.pr === watch.pr || t.head === watch.head))) continue;

@@ -194,6 +194,27 @@ test("tagging nako in a comment starts a review", async () => {
   w.host.stop();
 });
 
+test("what happens on a PR lands in the gateway log once each, without CI noise", async () => {
+  const w = await reviewWorld();
+  const pr = { ...pull(), body: "Sums the cart" };
+  const sam = { login: "sam", type: "User" }, bot = { login: "nako-bot", type: "Bot" };
+  const review = { id: 5, state: "approved", body: '<img alt="nit:" src="x"> ship the zebra<!-- meta -->', html_url: "https://github.example.test/r5", user: bot };
+  await w.deliver("pull_request", { action: "opened", pull_request: pr, sender: sam });
+  await w.deliver("check_run", { action: "completed", check_run: { head_sha: "a" }, sender: bot });
+  await w.deliver("pull_request_review", { action: "submitted", pull_request: pr, review, sender: bot });
+  await w.deliver("pull_request_review", { action: "submitted", pull_request: pr, review, sender: bot });
+  await w.deliver("pull_request_review", { action: "submitted", pull_request: pr, review: { ...review, id: 6, state: "commented", body: null }, sender: bot });
+  await w.deliver("pull_request", { action: "closed", pull_request: { ...pr, merged: true, state: "closed" }, sender: sam });
+
+  const { rows } = await w.runtime.gatewayView.stream("default", { platform: "github" });
+  expect(rows.map((r) => [r.user_name, r.text])).toEqual([
+    ["sam", "merged #7: Add totals"], ["Nako", "approved #7: Add totals\n\nnit: ship the zebra"], ["sam", "opened #7: Add totals\n\nSums the cart"],
+  ]);
+  expect(new Set(rows.map((r) => r.session))).toEqual(new Set([w.started[0]!.session]));
+  expect((await w.runtime.gatewayView.context("default", "github", "acme/app", "review:5"))?.rows).toHaveLength(3);
+  w.host.stop();
+});
+
 test("a watched PR's news reaches its thread once each, CI only when it's really done, and the watch ends with the merge", async () => {
   const w = await reviewWorld();
   const session = (await w.thread()).id;

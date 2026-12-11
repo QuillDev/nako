@@ -598,6 +598,70 @@ fn backend_bridge_talks_to_stub_portal_http_api() {
 }
 
 #[test]
+fn image_fetch_never_sends_the_session_cookie_to_another_host() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (origin, _shared, _ws_tx) = rt.block_on(start_stub_portal_server());
+    let (other_port, other_requests) = rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8 * 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                seen_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        (port, seen)
+    });
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<BackendEvent>();
+    let bridge = BackendBridge::spawn(move |ev| {
+        let _ = ev_tx.send(ev);
+    });
+    bridge.send(BackendCmd::Connect {
+        origin,
+        cookie: Some("portal_session=stub-cookie".into()),
+    });
+    // An image path from a message's text that names another host once joined to the origin.
+    let planted = format!("blob:x@127.0.0.1:{other_port}/a.png");
+    bridge.send(BackendCmd::FetchFile {
+        url: planted.clone(),
+    });
+
+    let settled = rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, ev_rx.recv()).await {
+            match ev {
+                BackendEvent::FileFetched { url, .. } | BackendEvent::FileFailed { url }
+                    if url == planted =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    });
+
+    assert!(settled, "the fetch should finish");
+    assert!(
+        other_requests.lock().unwrap().is_empty(),
+        "no request may reach a host other than the portal"
+    );
+}
+
+#[test]
 fn backend_bridge_streams_live_websocket_events() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (origin, ws_received_watch) = rt.block_on(async {

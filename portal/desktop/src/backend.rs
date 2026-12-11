@@ -1792,7 +1792,9 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        if let Ok(resp) = c.get(&url).send().await
+                        // Only paths on the portal: anything else joined to the origin can name another host.
+                        if url.starts_with('/')
+                            && let Ok(resp) = c.get(&url).send().await
                             && resp.status().is_success()
                             && let Ok(bytes) = resp.bytes().await
                         {

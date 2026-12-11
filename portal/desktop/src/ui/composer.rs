@@ -2,10 +2,12 @@ use crate::backend::BackendCmd;
 use crate::dictation::format_elapsed;
 use crate::icons;
 use crate::model::{PortalRequest, source_display_name};
-use crate::state::{ActivePopover, ActiveRoute, AppState, DictationPhase};
+use crate::state::{ATTACHMENT_THUMB_PT, ActivePopover, ActiveRoute, AppState, DictationPhase};
 use crate::ui::preset_picker::{self, PresetPickerConfig, PresetPickerReset};
 use rune::{
-    Color, Cx, El, FileDialogOptions, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text,
+    Color, Cx, El, FileDialogOptions, Key, KeyEvent, SurfaceFit, TextEdit, TextStyle, Tx, col, el,
+    icon, row,
+    text,
 };
 use rune_kit::{
     IconButton, IconButtonVariant, Kit, Placement, Popover, PopupItem, PopupList, TextArea,
@@ -324,35 +326,82 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         let mut strip = row()
             .key("composer-attachments-strip")
             .w_full()
-            .flex_wrap()
+            .scroll_x()
+            .scroll_edge_fade(16.0)
             .gap(6.0)
             .px(10.0)
             .pt(6.0)
             .pb(2.0);
         for (idx, item) in s.attachments.iter().enumerate() {
-            strip = strip.child(
-                row()
-                    .key(format!("att-{}", item.key))
-                    .center_y()
-                    .gap(6.0)
-                    .px(8.0)
-                    .py(4.0)
-                    .radius(8.0)
-                    .fill(k.c.layer_02)
-                    .border(1.0, k.c.border_base)
-                    .child(icon(&icons::PAPERCLIP, 12.0).color(k.c.icon_muted))
-                    .child(text(&item.name).font(k.ty.small).color(k.c.text_base))
-                    .child(
-                        el().role("button")
-                            .label(format!("Remove {}", item.name))
-                            .size(16.0, 16.0)
-                            .radius(4.0)
-                            .center()
-                            .hover_fill(k.c.hover)
-                            .on_press(move |s: &mut AppState| s.remove_attachment(idx))
-                            .child(icon(&icons::CLOSE, 10.0).color(k.c.icon_muted)),
+            let remove = el()
+                .role("button")
+                .label(format!("Remove {}", item.name))
+                .on_press(move |s: &mut AppState| s.remove_attachment(idx));
+            let close = remove
+                .absolute(ATTACHMENT_THUMB_PT - 26.0, 6.0)
+                .size(20.0, 20.0)
+                .radius(10.0)
+                .center()
+                .fill(Color::BLACK.alpha(0.6))
+                .hover_fill(Color::BLACK.alpha(0.8))
+                .child(icon(&icons::CLOSE, 10.0).color(Color::WHITE.alpha(0.92)));
+            let tile = el()
+                .key(format!("att-{}", item.key))
+                .size(ATTACHMENT_THUMB_PT, ATTACHMENT_THUMB_PT)
+                .radius(12.0)
+                .clip_rounded(12.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_base);
+            let chip = if let Some(img) = &item.preview {
+                tile.pixels_fit(img.pixels(), SurfaceFit::Fill).child(close)
+            } else {
+                let body = match &item.snippet {
+                    Some(snippet) => el()
+                        .w_full()
+                        .h(ATTACHMENT_THUMB_PT - 30.0)
+                        .px(8.0)
+                        .pt(8.0)
+                        .clip_soft(0.0)
+                        .child(
+                        text(snippet)
+                            .font(TextStyle {
+                                size: 7.0,
+                                line_height: 0.0,
+                                ..k.ty.mono
+                            })
+                            .color(k.c.text_muted)
+                            .wrap(),
                     ),
-            );
+                    None => el()
+                        .w_full()
+                        .h(ATTACHMENT_THUMB_PT - 30.0)
+                        .center()
+                        .child(icon(attachment_icon(&item.name), 28.0).color(k.c.icon_faint)),
+                };
+                tile.child(
+                    col()
+                        .w_full().h_full()
+                        .child(body)
+                        .child(
+                            row()
+                                .w_full()
+                                .h(30.0)
+                                .center_y()
+                                .gap(6.0)
+                                .px(8.0)
+                                .fill(k.c.layer_02)
+                                .child(icon(attachment_icon(&item.name), 12.0).color(k.c.icon_muted))
+                                .child(
+                                    text(&item.name)
+                                        .font(k.ty.small)
+                                        .color(k.c.text_base)
+                                        .truncate(),
+                                ),
+                        ),
+                )
+                .child(close)
+            };
+            strip = strip.child(chip);
         }
         attach_slot = attach_slot.child(strip);
     }
@@ -791,6 +840,18 @@ fn secret_dock_view(
                 .child(top)
                 .child(bottom),
         )
+}
+
+/// The type icon for a non-image attachment tile.
+fn attachment_icon(name: &str) -> &'static rune::Icon {
+    let lower = name.to_ascii_lowercase();
+    if [".csv", ".tsv", ".xlsx", ".xls"].iter().any(|ext| lower.ends_with(ext)) {
+        &icons::TABLE_2
+    } else if [".pptx", ".ppt", ".key"].iter().any(|ext| lower.ends_with(ext)) {
+        &icons::PRESENTATION
+    } else {
+        &icons::FILE_TEXT
+    }
 }
 
 fn model_trigger(s: &AppState, k: &Kit, vw: f32, layer: &mut Vec<El>, disabled: bool) -> El {

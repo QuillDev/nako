@@ -15,7 +15,7 @@ use crate::model::{
     QueuedMessage, ReleaseCheckStatus, RunningServerUpdate, SearchHit, SecretInfo,
     ServerReleaseState, SessionRow, SnoozedSession, TurnStep, TurnTimeline, TurnTimingRow,
     UsageAccount, UsageCredits, UsageData, UsageProvider, UsageResetOption, UsageResets, UsageWindow,
-    VoiceProviderInfo, VoiceSettings, default_snooze_inputs, is_image_path, latest_mini_messages,
+    VoiceProviderInfo, VoiceSettings, default_snooze_inputs, is_image_path, is_text_path, latest_mini_messages,
     parse_custom_snooze, promote_steered_message, prune_outbox, upsert_queued,
 };
 use crate::ui::lightbox::{LIGHTBOX_KEY, LightboxState};
@@ -25,7 +25,7 @@ use rune::{
 use rune_kit::{ComboboxState, KitTheme};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -87,6 +87,9 @@ pub enum ActiveRoute {
     Docs,
 }
 
+/// Thumbnail edge for image attachments waiting in the composer, in points.
+pub const ATTACHMENT_THUMB_PT: f32 = 120.0;
+
 #[derive(Clone, Debug)]
 pub struct PendingAttachment {
     pub key: String,
@@ -94,6 +97,9 @@ pub struct PendingAttachment {
     pub name: String,
     pub handle: Option<FileHandle>,
     pub bytes: Option<Vec<u8>>,
+    pub preview: Option<Image>,
+    /// First lines of a text attachment, shown in its composer tile.
+    pub snippet: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -2202,6 +2208,28 @@ impl AppState {
         }
     }
 
+    fn attachment_preview_file(&self, path: &Path, name: &str) -> Option<Image> {
+        is_image_path(name).then(|| self.image_cache.file_scaled(path, ATTACHMENT_THUMB_PT, 2.0))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn attachment_snippet(path: &Path, name: &str) -> Option<String> {
+        use std::io::Read;
+        if !is_text_path(name) {
+            return None;
+        }
+        let mut buf = vec![0u8; 2048];
+        let n = std::fs::File::open(path).ok()?.read(&mut buf).ok()?;
+        let text = String::from_utf8_lossy(&buf[..n]);
+        let lines: Vec<&str> = text.lines().take(14).collect();
+        Some(lines.join("\n")).filter(|t| !t.trim().is_empty())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn attachment_snippet(_path: &Path, _name: &str) -> Option<String> {
+        None
+    }
+
     pub fn add_attachments(&mut self, paths: &[PathBuf]) {
         for path in paths {
             if self.attachments.iter().any(|a| &a.path == path) {
@@ -2215,6 +2243,8 @@ impl AppState {
             self.attachments.push(PendingAttachment {
                 key: path.to_string_lossy().into_owned(),
                 path: path.clone(),
+                preview: self.attachment_preview_file(path, &name),
+                snippet: Self::attachment_snippet(path, &name),
                 name,
                 handle: None,
                 bytes: None,
@@ -2240,6 +2270,8 @@ impl AppState {
                 self.attachments.push(PendingAttachment {
                     key: path.to_string_lossy().into_owned(),
                     path: path.to_path_buf(),
+                    preview: self.attachment_preview_file(path, &name),
+                    snippet: Self::attachment_snippet(path, &name),
                     name,
                     handle: Some(handle.clone()),
                     bytes: None,
@@ -2257,6 +2289,8 @@ impl AppState {
                     name,
                     handle: Some(handle.clone()),
                     bytes: None,
+                    preview: None,
+                    snippet: None,
                 });
             }
         }
@@ -2309,6 +2343,12 @@ impl AppState {
                     name,
                     handle: None,
                     bytes: Some(img.png().to_vec()),
+                    preview: Some(self.image_cache.load_scaled(
+                        Arc::<[u8]>::from(img.png()),
+                        ATTACHMENT_THUMB_PT,
+                        2.0,
+                    )),
+                    snippet: None,
                 });
                 attached = true;
             }

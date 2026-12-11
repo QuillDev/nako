@@ -347,6 +347,11 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
                 .child(icon(&icons::CLOSE, 10.0).color(Color::WHITE.alpha(0.92)));
             let tile = el()
                 .key(format!("att-{}", item.key))
+                .role("button")
+                .label(format!("Preview {}", item.name))
+                .focusable(true)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut AppState| s.preview_attachment(idx))
                 .size(ATTACHMENT_THUMB_PT, ATTACHMENT_THUMB_PT)
                 .radius(12.0)
                 .clip_rounded(12.0)

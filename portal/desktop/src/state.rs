@@ -182,6 +182,7 @@ pub enum ActiveModal {
         pid: String,
         output: String,
     },
+    Attachment(Box<crate::ui::attachment_preview::Preview>),
     Lightbox {
         items: Vec<LightboxItem>,
         index: usize,
@@ -1122,6 +1123,10 @@ impl AppState {
     }
 
     pub fn step_lightbox(&mut self, delta: isize) {
+        if matches!(self.modal, ActiveModal::Attachment(_)) {
+            self.step_preview(delta);
+            return;
+        }
         let ActiveModal::Lightbox { items, index } = &mut self.modal else {
             return;
         };

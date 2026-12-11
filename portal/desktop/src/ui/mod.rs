@@ -1,3 +1,4 @@
+pub(crate) mod attachment_preview;
 mod chat;
 mod composer;
 mod connect;

@@ -153,7 +153,7 @@ function newJob(args: CronArgs, schedule: CronSchedule, created: Date, ctx: Tool
     deliver: "origin",
     failure_deliver: null,
     attach_to_session: false,
-    enabled_toolsets: [],
+    enabled_toolsets: null,
     workdir: null,
   };
   for (const [k, v] of Object.entries(args)) {

@@ -344,7 +344,7 @@ export class Front {
     let moving = false;
     const move = () => {
       moving = true;
-      void reader.cancel();
+      void reader.cancel().catch(() => {});
     };
     if (stream) {
       // A stream never ends on its own, so it doesn't hold its server open.
@@ -370,7 +370,7 @@ export class Front {
           const again = await this.#fetch(new Request(stream.request.url, { headers: stream.request.headers }), from, stream.local);
           if (again) this.#done(from);
           if (!again?.ok || !again.body) {
-            void again?.body?.cancel();
+            void again?.body?.cancel().catch(() => {});
             return controller.close();
           }
           reader = again.body.getReader();
@@ -379,7 +379,8 @@ export class Front {
       },
       cancel: () => {
         finish();
-        void reader.cancel();
+        // Rejects when the client dropped the connection; unhandled, that would exit the portal.
+        void reader.cancel().catch(() => {});
       },
     });
   }

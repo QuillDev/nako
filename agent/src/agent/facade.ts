@@ -17,6 +17,7 @@ import { SkillsStore } from "../skills/store.ts";
 import { createBuiltinTools, ToolRegistry } from "../tools/index.ts";
 import { span } from "../trace.ts";
 import { discordGuest, discordGuestHint, discordSenderHint } from "../transports/discord.ts";
+import { setSlackNames, slackNames } from "../transports/slack-names.ts";
 import { slackSenderHint, slackSilenceHint } from "../transports/slack-silence.ts";
 import { COMPACTION_THRESHOLD, compactIfNeeded, estimateTokens, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
 import { runAgentTurn } from "./loop.ts";
@@ -46,8 +47,7 @@ const CACHE_EDGE_CONTEXT_SHARE = 0.5;
 const SLACK_JUDGE_TIMEOUT_MS = 20_000;
 const SLACK_JUDGE_PROMPT = [
   "You are the judge who decides whether Nako, an AI assistant in a Slack workspace, should respond to or take action on a message.",
-  "The message didn't tag Nako; it reached Nako because it was posted in a channel Nako watches or in a thread Nako is part of.",
-  "You see the instructions Nako follows in this channel, the recent messages, and the new message. Answer RESPOND when the message asks Nako something, follows up on Nako's work or reply, needs an action Nako owns, or the channel instructions say Nako should speak up. Answer SKIP for acknowledgments, people talking to each other, and anything Nako would only echo.",
+  "You see how the message reached Nako, the instructions Nako follows in this channel, the recent messages, and the new message. Answer RESPOND when the message asks Nako something, follows up on Nako's work or reply, needs an action Nako owns, or the channel instructions say Nako should speak up. Answer SKIP for acknowledgments, people talking to each other or about Nako without wanting anything from it, and anything Nako would only echo.",
   "When unsure, answer RESPOND: Nako can still stay silent after reading it.",
   "Reply with RESPOND or SKIP alone on the first line, then one short line giving the reason.",
 ].join("\n");
@@ -560,11 +560,13 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   async judgeSlack(profile: string, input: SlackJudgeInput): Promise<SlackVerdict | null> {
     const ctx = await this.#getContext(profile);
     const slack = slackSettings(ctx.config);
-    const pick = await this.#judgePick(profile, ctx, input.sessionId, "slack_judge_preset");
+    const pick = await this.#judgePick(profile, ctx, input.sessionId, "slack_judge_preset", input.chatId);
+    const names = await slackNames(this.#runtime.store, profile);
     const routes = this.#models.resolveRoutes(ctx, pick.provider, pick.model);
     if (routes.length === 0) return null;
     const rules = [slack.append, slack.channelPrompts[input.channel]].filter(Boolean).join("\n\n");
     const prompt = [
+      `[How it reached Nako]\n${input.tagged ? "It tagged Nako." : `It didn't tag Nako. It says one of Nako's names (${names.join(", ") || "none set"}), or it's in a channel Nako watches or a thread Nako is part of.`}`,
       `[Channel instructions Nako follows here]\n${rules || "(none)"}`,
       `[Recent messages, oldest first]\n${input.recent || "(none)"}`,
       `[New message]\n${input.message}`,
@@ -581,11 +583,11 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     return this.#verdict(routes, pick.effort, input.sessionId, "drive", COMMENT_JUDGE_PROMPT, prompt);
   }
 
-  async #verdict(routes: ReturnType<ModelService["resolveRoutes"]>, effort: string | undefined, sessionId: string, source: string, systemPrompt: string, prompt: string): Promise<SlackVerdict | null> {
+  async #verdict(routes: ReturnType<ModelService["resolveRoutes"]>, effort: string | undefined, sessionId: string | null, source: string, systemPrompt: string, prompt: string): Promise<SlackVerdict | null> {
     let text = "";
     try {
       for await (const { route, event } of streamWithFallback(routes, {
-        sessionId,
+        sessionId: sessionId ?? crypto.randomUUID(),
         source,
         systemPrompt,
         messages: [{ role: "user", content: prompt }],
@@ -594,7 +596,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         signal: AbortSignal.timeout(SLACK_JUDGE_TIMEOUT_MS),
       })) {
         if (event.type === "text-delta") text += event.text;
-        else if (event.type === "usage") await this.#runtime.store.recordUsage({ sessionId, model: route.model, provider: route.provider, ...event.usage, cacheable: false });
+        else if (event.type === "usage" && sessionId) await this.#runtime.store.recordUsage({ sessionId, model: route.model, provider: route.provider, ...event.usage, cacheable: false });
       }
     } catch (error) {
       console.error(`${source} judge: couldn't decide`, error);
@@ -607,15 +609,15 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   /** The judge's model: the preset picked in Settings, else whatever the chat itself runs on. */
-  async #judgePick(profile: string, ctx: ProfileContext, sessionId: string, key: JudgeKey): Promise<{ provider?: string; model?: string; effort?: string }> {
+  async #judgePick(profile: string, ctx: ProfileContext, sessionId: string | null, key: JudgeKey, chatId?: string): Promise<{ provider?: string; model?: string; effort?: string }> {
     const { presetId } = await this.#judge(profile, key);
     if (presetId) {
       const preset = (await this.#models.presets(profile)).find(p => p.id === presetId);
       if (preset) return preset.pick;
       console.error(`judge: preset ${presetId} is gone; using the chat's model`);
     }
-    const session = await this.#runtime.store.getSession(sessionId);
-    if (!session) return {};
+    const session = sessionId ? await this.#runtime.store.getSession(sessionId) : null;
+    if (!session) return chatId ? this.#models.turnModel({ session: { source: "slack", chat_id: chatId, provider: null, model: null } }, ctx) : {};
     const pick = this.#models.turnModel({ session }, ctx);
     return { provider: pick.provider, model: pick.model, effort: await this.#models.resolveEffort({ session }, ctx, pick.effort) };
   }
@@ -631,8 +633,14 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     await this.#runtime.store.setKv(`${key}:${profile}`, parsed.reset ? "" : parsed.presetId!);
   }
 
-  slackJudge(profile: string) { return this.#judge(profile, "slack_judge_preset"); }
-  setSlackJudge(profile: string, body: unknown) { return this.#setJudge(profile, "slack_judge_preset", body); }
+  async slackJudge(profile: string) {
+    return { ...await this.#judge(profile, "slack_judge_preset"), names: await slackNames(this.#runtime.store, profile) };
+  }
+  async setSlackJudge(profile: string, body: unknown) {
+    const { names } = z.looseObject({ names: z.unknown().optional() }).parse(body ?? {});
+    if (names !== undefined) return setSlackNames(this.#runtime.store, profile, names);
+    return this.#setJudge(profile, "slack_judge_preset", body);
+  }
   commentJudge(profile: string) { return this.#judge(profile, "comment_judge_preset"); }
   setCommentJudge(profile: string, body: unknown) { return this.#setJudge(profile, "comment_judge_preset", body); }
 

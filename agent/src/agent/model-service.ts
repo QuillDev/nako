@@ -72,7 +72,7 @@ export class ModelService {
   }
 
   /** The turn's model: the request's, else the chat's, else the one `slack.channel_models` pins for its channel. */
-  turnModel(request: Pick<TurnRequest, "session" | "provider" | "model">, ctx: ProfileContext) {
+  turnModel(request: Pick<TurnRequest, "provider" | "model"> & { session: Pick<TurnRequest["session"], "source" | "chat_id" | "provider" | "model"> }, ctx: ProfileContext) {
     const { session } = request;
     const pinned = session.source === "slack" && !session.model && !session.provider
       ? slackSettings(ctx.config).channelModels[(session.chat_id ?? "").split(":")[0]!]

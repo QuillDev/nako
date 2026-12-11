@@ -788,7 +788,7 @@ fn render_block(
             }
 
             if !body.is_empty() {
-                let md = portal_markdown(&body, false, None, false, refs, k)
+                let md = portal_markdown(&body, false, None, true, refs, k)
                     .key(format!("md-{key}"));
                 msg = msg.child(md);
             }
@@ -1875,7 +1875,7 @@ fn render_live_turn(
                 streaming,
             } => {
                 live_col = live_col.child(
-                    portal_markdown(text, *streaming, None, false, refs, k)
+                    portal_markdown(text, *streaming, None, true, refs, k)
                         .key(format!("live-md-{id}")),
                 );
             }

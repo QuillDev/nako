@@ -446,7 +446,7 @@ fn part_of_day(hour: u32) -> &'static str {
     }
 }
 
-/// The new-chat greeting, matching the web portal: "good <part of day>, <name>" in the serif
+/// The new-chat greeting: "good <part of day>, <name>" in the serif
 /// face, the part of day in pink italics. `grow` lets it fill the space above the composer on
 /// phones; on wide screens it sits right above the composer.
 pub fn empty_new_chat(s: &AppState, k: &Kit, grow: bool, phone: bool) -> El {
@@ -750,7 +750,7 @@ fn render_block(
                 );
             }
 
-            // Quiet borderless Reasoning disclosure matching portal/web ai-elements/reasoning.tsx
+            // Quiet borderless Reasoning disclosure
             if let Some(reason) = reasoning {
                 let rkey = format!("reason-{key}");
                 let open = s.expanded_reasoning.contains(&rkey);
@@ -1753,7 +1753,7 @@ fn secret_share_card(s: &AppState, name: &str, k: &Kit) -> El {
     card
 }
 
-/// Quiet borderless tool call disclosure matching `ChainOfThought` in portal/web.
+/// Quiet borderless tool call disclosure.
 fn render_tools_group(s: &AppState, key: String, steps: &[ToolStep], k: &Kit) -> El {
     let open = s.expanded_tools.contains(&key);
     let tkey = key.clone();
@@ -1825,7 +1825,7 @@ pub(super) fn working_shimmer(status: &str, surface_bg: Color, reduced_motion: b
         .child(text(status).font(k.ty.body).color(k.c.text_muted));
 
     if !reduced_motion {
-        // Matches portal/web <Shimmer>: 250%-wide strip sweeping left-to-right over 2s
+        // Shimmer: 250%-wide strip sweeping left-to-right over 2s
         // (CSS background-position 100% -> 0%, i.e. -0.6..=0.0 of strip width), with a
         // linear background-colored band centered at 50% ± ~10.5% over muted text.
         let clear = surface_bg.alpha(0.0);

@@ -29,7 +29,7 @@ pub(super) fn active_mini_thread(s: &AppState) -> Option<(&ChatGroup, &GroupThre
 }
 
 /// Renders the group top-addon / thread list drawer / mini-chat section fused onto the top of
-/// the composer pill, matching `portal/web/src/components/portal/group-dock.tsx`.
+/// the composer pill.
 pub(super) fn top_section(s: &AppState, reduced_motion: bool, k: &Kit) -> Option<El> {
     let ActiveRoute::Chat(ref session_id) = s.route else {
         return None;

@@ -3308,7 +3308,7 @@ impl AppState {
                     cur.running = false;
                     cur.queued = Some(Vec::new());
                     // Keep `self.live` visible until `SessionLoaded` returns the persisted
-                    // assistant reply (matching portal/web) so the reply never flashes away.
+                    // assistant reply so the reply never flashes away.
                     self.refresh_session(session.clone());
                     self.send_cmd(BackendCmd::LoadProcesses {
                         session: session.clone(),
@@ -4446,7 +4446,7 @@ impl AppState {
                 },
                 HistoryMessage::Tool {
                     name: "read_file".into(),
-                    context: Some("portal/web/src/hooks/use-portal.ts".into()),
+                    context: Some("portal/desktop/src/backend.rs".into()),
                     tool_call_id: Some("tc-1".into()),
                     row_id: Some(Value::from(2)),
                 },

@@ -1578,8 +1578,7 @@ fn live_tools_render_collapsed_by_default_and_preserve_toggle_across_updates() {
 
     let mut rt = new_runtime(state);
 
-    // Live tool calls must be collapsed behind a single disclosure by default,
-    // matching portal/web (<Steps defaultOpen={false}>).
+    // Live tool calls must be collapsed behind a single disclosure by default.
     assert!(
         rt.find("live-tools-ses-live-0").is_some(),
         "expected collapsed live tools disclosure"

@@ -175,7 +175,7 @@ fn hash_tag(val: &impl Hash) -> u64 {
     h.finish()
 }
 
-/// Valid session / group id (`^[\w.-]+$`), matching `portal/web/src/lib/session-refs.ts`.
+/// Valid session / group id (`^[\w.-]+$`).
 pub fn is_valid_id(id: &str) -> bool {
     !id.is_empty()
         && id
@@ -183,7 +183,7 @@ pub fn is_valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
-/// Short readable label when the chat/group title isn't loaded yet, matching `portal/web`.
+/// Short readable label when the chat/group title isn't loaded yet.
 pub fn short_id(id: &str) -> String {
     if id.chars().count() > 10 {
         let prefix: String = id.chars().take(8).collect();
@@ -605,7 +605,6 @@ pub struct TagMatch {
 }
 
 /// Finds `@session:<id>`, `@session:<profile>/<id>`, and `@group:<id>` tags in a plain text run.
-/// Matches `portal/web/src/lib/session-refs.ts` (`SESSION_REF`).
 pub fn find_tag_matches(run: &str, refs: &RefLookup) -> Vec<TagMatch> {
     if !run.contains("@session:") && !run.contains("@group:") {
         return Vec::new();

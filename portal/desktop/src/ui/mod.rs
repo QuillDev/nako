@@ -21,11 +21,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-/// Viewport width breakpoint matching `portal/web`'s `(max-width: 767.98px)` mobile drawer layout.
+/// Viewport width breakpoint of the mobile drawer layout.
 pub const PHONE_BREAKPOINT: f32 = 768.0;
 
-/// Flick tuning matching `FLICK`, `FLICK_WINDOW`, `FLICK_DISTANCE` and `COMMIT` in
-/// `portal/web/src/components/portal/drawer.tsx`, in logical pt and seconds.
+/// Drawer flick tuning, in logical pt and seconds.
 const DRAWER_FLICK_SPEED: f32 = 150.0;
 const DRAWER_FLICK_WINDOW_SECS: f64 = 0.15;
 const DRAWER_FLICK_DISTANCE: f32 = 24.0;
@@ -309,7 +308,7 @@ fn main_shell(
                 })
                 .child(chat::header(s, k, cx, layer));
             // A new chat on a wide screen puts the greeting and the composer together a little
-            // above the middle, as the web portal does; on a phone the composer stays at the
+            // above the middle; on a phone the composer stays at the
             // bottom, under the thumb.
             let main_col = if matches!(s.route, ActiveRoute::NewChat) && !phone {
                 let (_, vh) = cx.window_size();
@@ -558,7 +557,7 @@ pub fn avatar_el(s: &AppState, size: f32) -> El {
         .pixels_fit(s.avatar_image.pixels(), SurfaceFit::Fit)
 }
 
-/// Borderless page header matching `PageHeader` in `portal/web/src/components/portal/header.tsx`,
+/// Borderless page header,
 /// built on `rune_kit::WindowTitlebar` on desktop and a safe-area-aware bar on mobile.
 pub fn page_header(
     key: &'static str,

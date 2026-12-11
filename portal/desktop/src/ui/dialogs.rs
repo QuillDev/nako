@@ -618,7 +618,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .build(k, cx, layer);
         }
 
-        // 7. Provider detail dialog (matching portal/web ProvidersSettings dialogs)
+        // 7. Provider detail dialog
         ActiveModal::ProviderDetail { slug, replacing } => {
             if let Some(prov) = s
                 .settings
@@ -635,7 +635,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
             build_add_provider_dialog(s, k, cx, layer);
         }
 
-        // 9. Secret detail dialog (matching portal/web SecretPanel)
+        // 9. Secret detail dialog
         ActiveModal::SecretDetail { name, replacing } => {
             if let Some(sec) = s
                 .settings

@@ -350,7 +350,7 @@ fn nav_rail(
         .scroll(ScrollSpec::default())
         .child(rail);
 
-    // Transparent flat nav rail matching portal/web SettingsMenu (divider is on content section).
+    // Transparent flat nav rail (divider is on content section).
     let nav = col()
         .key("settings-nav")
         .min_h(0.0)
@@ -362,7 +362,7 @@ fn nav_rail(
     }
 }
 
-/// Quiet flat section label matching `portal/web/src/components/portal/settings.tsx`.
+/// Quiet flat section label.
 pub(super) fn section_heading(title: &str, k: &Kit) -> El {
     text(title)
         .font(k.ty.small)
@@ -371,7 +371,7 @@ pub(super) fn section_heading(title: &str, k: &Kit) -> El {
         .pb(2.0)
 }
 
-/// Flat label-left, control-right row (`min-h-9`), matching `Row` in `portal/web`.
+/// Flat label-left, control-right row (36pt minimum height).
 pub(super) fn setting_row(label: &str, k: &Kit, control: El) -> El {
     row()
         .w_full()

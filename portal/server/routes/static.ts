@@ -5,9 +5,6 @@ import { BadRequestError } from "../errors.ts";
 import { bareResponse, httpError, type Handler } from "../reply.ts";
 import mimetypes from "./mimetypes.json";
 
-const IMMUTABLE = "public, max-age=31536000, immutable";
-const HEAD_SCRIPTS = new Set(["theme.js", "early.js"]);
-const CHECK_IN_BACKGROUND = "max-age=0, stale-while-revalidate=604800";
 const TYPES: Record<string, string> = mimetypes.types;
 const SUFFIXES: Record<string, string> = mimetypes.suffixes;
 
@@ -179,11 +176,8 @@ export function staticRoutes(options: StaticOptions): Record<string, Handler> {
         if (pathName(rel).includes(".")) throw httpError(404);
         path = `${root}/index.html`;
       }
-      const parent = path.slice(0, path.lastIndexOf("/")) || "/", name = path.slice(path.lastIndexOf("/") + 1);
-      const headers: Record<string, string> = {
-        "Cache-Control": parent === `${root}/assets` ? IMMUTABLE : parent === root && HEAD_SCRIPTS.has(name) ? CHECK_IN_BACKGROUND : "no-cache",
-      };
-      if (name === "sw.js") headers["Service-Worker-Allowed"] = "/";
+      const headers: Record<string, string> = { "Cache-Control": "no-cache" };
+      if (path.slice(path.lastIndexOf("/") + 1) === "sw.js") headers["Service-Worker-Allowed"] = "/";
       return fileResponse(request, path, headers);
     },
   };

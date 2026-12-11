@@ -363,7 +363,7 @@ fn docs_rail(s: &AppState, k: &Kit, phone: bool, safe_bottom: f32) -> El {
         .min_h(0.0)
         .w_full();
 
-    // Flat transparent rail matching portal/web (border sits on the reader pane's left side).
+    // Flat transparent rail (border sits on the reader pane's left side).
     let rail = col()
         .key("docs-rail")
         .min_h(0.0)

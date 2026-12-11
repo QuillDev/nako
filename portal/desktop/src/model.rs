@@ -56,7 +56,7 @@ fn is_semver_core(s: &str) -> bool {
     ok && parts.next().is_none()
 }
 
-/// Short `X.Y.Z` version label matching `portal/web` `sidebar-footer.tsx`.
+/// Short `X.Y.Z` version label.
 pub fn version_label(version: &str) -> &str {
     let rest = version
         .strip_prefix('v')
@@ -66,7 +66,7 @@ pub fn version_label(version: &str) -> &str {
     if is_semver_core(core) { core } else { version }
 }
 
-/// Build channel label (`Nightly build`, `Local build`, `Prerelease build`) matching `portal/web`.
+/// Build channel label (`Nightly build`, `Local build`, `Prerelease build`).
 pub fn build_kind(version: &str) -> Option<&'static str> {
     if version
         .split(['-', '+', '.'])
@@ -100,7 +100,7 @@ pub fn app_version() -> &'static str {
     option_env!("NAKO_DESKTOP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
-/// Compact build label (`0.1.0 (8496984)` when a commit hash suffix is present), matching `portal/web`.
+/// Compact build label (`0.1.0 (8496984)` when a commit hash suffix is present).
 pub fn short_build_label(version: &str) -> String {
     let base = version_label(version);
     if let Some(tail) = version.rsplit(['.', '+']).next() {
@@ -115,7 +115,7 @@ pub fn short_build_label(version: &str) -> String {
     base.to_owned()
 }
 
-/// The update dialog's version line (`0.3.12 nightly · ddf9c3c`), matching `portal/web`.
+/// The update dialog's version line (`0.3.12 nightly · ddf9c3c`).
 pub fn update_label(version: &str) -> String {
     let mut label = version_label(version).to_owned();
     if version
@@ -2355,7 +2355,7 @@ pub fn source_display_name(source: &str) -> &str {
 }
 
 /// Computes the target session to open on click and the trailing child count for a collapsed
-/// sidebar group row, matching `portal/web/src/components/portal/sidebar-rows.tsx`.
+/// sidebar group row.
 pub fn group_target_and_child_count<'a>(
     group: &'a ChatGroup,
     rows: &[&'a SessionRow],
@@ -2453,8 +2453,7 @@ pub fn group_status_label(status: &str) -> &'static str {
     }
 }
 
-/// Keeps the tail window of a mini-thread (up to 30 non-tool messages and 96 total rows),
-/// matching `portal/web/src/lib/mini-thread.ts`.
+/// Keeps the tail window of a mini-thread (up to 30 non-tool messages and 96 total rows).
 pub fn latest_mini_messages(messages: Vec<HistoryMessage>) -> Vec<HistoryMessage> {
     let mut start = messages.len();
     let mut spoken = 0usize;

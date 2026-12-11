@@ -131,7 +131,7 @@ export class ProvidersService {
     }));
     const codex = ctx.auth.peek("openai-codex") ? ctx.auth.resolve("openai-codex")
       .then(credential => codexUsage(credential, this.#options.fetch ?? fetch, this.#options.baseUrls?.["openai-codex"]))
-      .catch(() => ({ windows: [] })) : Promise.resolve(null);
+      .catch(() => ({ windows: [], credits: undefined })) : Promise.resolve(null);
     const agy = ctx.auth.peek("antigravity");
     const antigravity = agy?.kind === "cli" ? agyUsage(agy.command) : Promise.resolve(null);
     const routerKey = ctx.auth.peek("openrouter");
@@ -142,7 +142,7 @@ export class ProvidersService {
     const rows = [];
     if (claudeAccounts.length) rows.push({ provider: "claude-subscription", label: "Claude subscription", accounts: claudeAccounts });
     if (codexAccount) rows.push({ provider: "openai-codex", label: "ChatGPT (Codex)", accounts: [{ label: "", ...codexAccount,
-      note: codexAccount.windows.length ? null : "Usage could not be read from ChatGPT" }] });
+      note: codexAccount.windows.length || codexAccount.credits ? null : "Usage could not be read from ChatGPT" }] });
     if (agyWindows?.length) rows.push({ provider: "antigravity", label: "Antigravity", accounts: [{ label: "", windows: agyWindows, note: null }] });
     if (routerAccount) rows.push({ provider: "openrouter", label: "OpenRouter", accounts: [routerAccount] });
     if (voiceAccount) rows.push({ provider: "elevenlabs", label: "ElevenLabs", accounts: [voiceAccount] });

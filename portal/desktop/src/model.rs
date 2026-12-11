@@ -1052,10 +1052,18 @@ pub struct UsageWindow {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
+pub struct UsageCredits {
+    pub balance: f64,
+    pub in_use: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct UsageAccount {
     pub label: String,
     pub windows: Vec<UsageWindow>,
     pub note: Option<String>,
+    pub credits: Option<UsageCredits>,
     pub resets: Option<UsageResets>,
 }
 

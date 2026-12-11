@@ -401,6 +401,32 @@ pub fn usage_page(s: &AppState, k: &Kit) -> El {
                 acol = acol.child(wcol);
             }
 
+            if let Some(credits) = &acct.credits {
+                let mut balance = credits.balance.round().to_string();
+                let digits = balance.len();
+                for offset in (3..digits).step_by(3) {
+                    balance.insert(digits - offset, ',');
+                }
+                acol = acol.child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(12.0)
+                        .child(text("Credits").font(k.ty.ui).color(k.c.text_base).w(56.0))
+                        .child(
+                            text(if credits.in_use { "In use" } else { "Standby" })
+                                .font(k.ty.text_small)
+                                .color(k.c.text_muted)
+                                .grow(1.0),
+                        )
+                        .child(
+                            text(format!("{balance} left"))
+                                .font(k.ty.text_small)
+                                .color(k.c.text_base),
+                        ),
+                );
+            }
+
             if let Some(ref resets) = acct.resets
                 && resets.usable
             {

@@ -16,7 +16,7 @@ export const VoiceSettings = z.object({
 export const VoiceProviderPut = z.object({
   kind: text, id: text.optional(), secret: text.optional(), model: text.optional(), voice: text.optional(), voice_name: text.optional(),
 });
-export const VoiceActive = z.object({ active: text.nullable() });
+export const VoiceActive = z.strictObject({ active: text.nullable() });
 export const VoiceSpeed = z.object({ speed: z.number() });
 export const SpeakText = z.object({ text });
 export const WordTiming = z.tuple([text, seconds, seconds]);

@@ -24,7 +24,7 @@ export const LocationFix = z.object({
 });
 export const LocationSnapshot = z.object({ location: LocationFix.nullable(), age_seconds: z.int().nullable() });
 /** `captured_at` is unix seconds; milliseconds are accepted too. */
-export const ReportLocation = z.object({
+export const ReportLocation = z.strictObject({
   lat: z.number(), lon: z.number(), accuracy: z.number().nullish(), captured_at: z.number().nullish(), provider: text.nullish(),
 });
 

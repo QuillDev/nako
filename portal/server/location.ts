@@ -30,8 +30,7 @@ const REPORT_ERRORS = {
 
 /** Reads a phone's report, naming the first field it got wrong. */
 function readReport(raw: unknown): z.infer<typeof ReportLocation> {
-  const body = jsonObject(raw);
-  const parsed = ReportLocation.safeParse({ ...body, captured_at: body.captured_at ?? body.capturedAt });
+  const parsed = ReportLocation.safeParse(jsonObject(raw));
   if (parsed.success) return parsed.data;
   const field = parsed.error.issues[0]?.path[0];
   throw new BadRequestError(typeof field === "string" && field in REPORT_ERRORS ? REPORT_ERRORS[field as keyof typeof REPORT_ERRORS] : "Invalid location");

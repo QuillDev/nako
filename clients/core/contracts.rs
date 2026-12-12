@@ -2358,6 +2358,7 @@ pub struct ReplyVote {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ReportLocation {
     pub lat: f64,
     pub lon: f64,
@@ -3037,6 +3038,7 @@ pub struct UseProfile {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct VoiceActive {
     #[serde(deserialize_with = "required")]
     pub active: Option<String>,

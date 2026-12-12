@@ -37,7 +37,9 @@ for (const [, schema] of contracts) {
 function checkShape(schema: unknown, field = false) {
   if (!(schema instanceof z.ZodType)) throw Error("Expected a Zod schema");
   if ("coerce" in schema.def && schema.def.coerce) throw Error("Unsupported coercion");
-  if (schema instanceof z.ZodObject && schema.def.catchall) throw Error("Unsupported object key policy");
+  if (schema instanceof z.ZodObject && schema.def.catchall && !(schema.def.catchall instanceof z.ZodNever)) {
+    throw Error("Unsupported object key policy");
+  }
   if (schema instanceof z.ZodString && schema.format) throw Error(`Unsupported string format: ${schema.format}`);
   const checks = schema.def.checks ?? [];
   if (field && schema instanceof z.ZodString && schema.minLength === 1 && checks.length === 1) return;
@@ -103,6 +105,7 @@ function fieldType(schema: unknown, attrs: string[]) {
 
 function fields(object: z.ZodObject, tag?: string, outer?: string) {
   checkShape(object);
+  if (tag && object.def.catchall) throw Error("Unsupported strict union variant");
   const lines: string[] = [];
   const indent = tag ? "        " : "    ";
   for (const [key, schema] of Object.entries(object.shape)) {
@@ -149,7 +152,8 @@ ${arms.join("\n")}
   if (schema instanceof z.ZodObject) {
     if (defaults.has(schema) || schema.meta()?.rustDefault) derives.push("Default");
     if (schema === chat.ChatGroup || schema.meta()?.rustEq) derives.push("Eq");
-    return `#[derive(${derives.join(", ")})]\npub struct ${name} {\n${fields(schema)}\n}`;
+    const policy = schema.def.catchall instanceof z.ZodNever ? "#[serde(deny_unknown_fields)]\n" : "";
+    return `#[derive(${derives.join(", ")})]\n${policy}pub struct ${name} {\n${fields(schema)}\n}`;
   }
   if (schema instanceof z.ZodUnion && !(schema instanceof z.ZodDiscriminatedUnion)) {
     const variants = schema.options.map((item: unknown) => {

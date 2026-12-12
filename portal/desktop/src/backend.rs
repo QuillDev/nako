@@ -162,6 +162,10 @@ pub enum BackendCmd {
         pick: ModelSelection,
     },
     RefreshModelPicks,
+    LoadPresetSpeeds {
+        provider: String,
+        model: String,
+    },
     SaveModelPreset {
         preset: ModelPreset,
     },
@@ -434,6 +438,11 @@ pub enum BackendEvent {
     CommandsLoaded(Vec<CommandItem>),
     DefaultModelLoaded(ModelChoice),
     ModelPicksLoaded(ModelPicks),
+    PresetSpeedsLoaded {
+        provider: String,
+        model: String,
+        speeds: Result<Vec<String>, String>,
+    },
     SessionLoaded {
         session: OpenSession,
         refresh: bool,
@@ -1766,6 +1775,28 @@ async fn run_worker(
                         if let Ok(picks) = c.get_json::<ModelPicks>("/api/model-picks").await {
                             emit(BackendEvent::ModelPicksLoaded(picks));
                         }
+                    });
+                }
+            }
+
+            BackendCmd::LoadPresetSpeeds { provider, model } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        let path = format!(
+                            "/api/model/options?provider={}&model={}",
+                            encode_seg(&provider),
+                            encode_seg(&model),
+                        );
+                        let speeds = c
+                            .get_json::<ModelChoice>(&path)
+                            .await
+                            .map(|options| options.speeds.unwrap_or_default());
+                        emit(BackendEvent::PresetSpeedsLoaded {
+                            provider,
+                            model,
+                            speeds,
+                        });
                     });
                 }
             }

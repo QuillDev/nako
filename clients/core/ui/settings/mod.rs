@@ -607,7 +607,7 @@ fn account_page(s: &AppState, k: &Kit) -> El {
     } else {
         for pk in &s.settings.passkeys {
             let pid = pk.id.clone();
-            let is_current = pk.current.unwrap_or(false);
+            let is_current = pk.current;
             let mut left = row()
                 .center_y()
                 .gap(8.0)

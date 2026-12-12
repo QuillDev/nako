@@ -3,9 +3,10 @@ import type { Group, PortalState } from "../../../agent/src/state.ts";
 import { LinkConnectionError } from "../../protocol/portal-peer.ts";
 import { ChatRefs, chatRefsForHub } from "../chat-refs.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
+import { CreateGroup, GroupArchiveIdle, GroupBroadcast, GroupSpawn, SetSessionGroup, ThreadMetaUpdate, UpdateGroup } from "../contracts/threads.ts";
 import type { Hub } from "../hub/api.ts";
 import { STATUS_DONE, STATUS_IDLE, STATUS_NEEDS_YOU, STATUS_WAITING, STATUS_WORKING, cleanSnippet, fallbackThreadStatus, isBackgroundThread, sortThreads, summarizeCounts, type GroupInspector } from "../overview/overview.ts";
-import { json, jsonObject as object, readJson, type Handler } from "../reply.ts";
+import { json, readBody, readJson, type Handler } from "../reply.ts";
 import type { StateDbPool } from "../state-db.ts";
 import type { Store } from "../store/store.ts";
 import { SESSION_ID } from "../../../agent/src/transcript/transcript.ts";
@@ -126,11 +127,8 @@ export function groupHandlers({ store, stateDb, hub, inspector, chatRefs, readOn
 
   const active = async (group: Group, portalState: PortalState) => (await groupThreads(group, portalState)).filter((t) => !t.archived);
   const summary = (targets: Thread[]) => targets.map((t) => ({ id: t.id, title: t.title, status: t.status }));
-  function selection(body: Record<string, unknown>) {
-    const selected = body.sessions ?? null;
-    if (selected !== null && !Array.isArray(selected)) throw new BadRequestError("sessions must be a list of session ids");
-    return selected === null ? null : new Set(selected.map(String));
-  }
+  const SESSIONS_LIST = "sessions must be a list of session ids";
+  const selection = (body: { sessions?: string[] | null }) => (body.sessions ? new Set(body.sessions) : null);
 
   const groups: Handler = async () => {
     const portalState = await stateDb.portalState();
@@ -174,7 +172,7 @@ export function groupHandlers({ store, stateDb, hub, inspector, chatRefs, readOn
 
   const createGroup: Handler = async (request) => {
     const portalState = await stateDb.portalState();
-    const body = object(await readJson(request));
+    const body = await readBody(request, CreateGroup, "Give the group a name");
     let group = await portalState.createGroup(body.name, body.color || null, body.goal || "", body.lead_session);
     group = await ensureLeadMember(group, portalState);
     await changed();
@@ -183,7 +181,7 @@ export function groupHandlers({ store, stateDb, hub, inspector, chatRefs, readOn
 
   const updateGroup: Handler = async (request, params) => {
     const portalState = await stateDb.portalState();
-    const body = object(await readJson(request));
+    const body = await readBody(request, UpdateGroup);
     const changes: Parameters<PortalState["updateGroup"]>[1] = { name: body.name, color: body.color || null };
     if (Object.hasOwn(body, "goal")) changes.goal = body.goal;
     if (Object.hasOwn(body, "lead_session")) changes.lead_session = body.lead_session;
@@ -204,7 +202,7 @@ export function groupHandlers({ store, stateDb, hub, inspector, chatRefs, readOn
   const setGroup: Handler = async (request, params) => {
     const portalState = await stateDb.portalState();
     const session = sessionParam(params);
-    const body = object(await readJson(request));
+    const body = await readBody(request, SetSessionGroup, "Pick a group");
     const live = connected(hub);
     const chat = await live.backend("chat_of", session);
     if (typeof chat !== "string" || !chat) throw new BadRequestError("Only portal chats can be grouped");
@@ -219,8 +217,7 @@ export function groupHandlers({ store, stateDb, hub, inspector, chatRefs, readOn
   const setThreadMeta: Handler = async (request, params) => {
     const portalState = await stateDb.portalState();
     const session = sessionParam(params);
-    const body = await readJson(request);
-    if (!isRecord(body)) throw new BadRequestError("Send a JSON object");
+    const body = await readBody(request, ThreadMetaUpdate, "Send a JSON object");
     const live = connected(hub);
     const chat = await live.backend("chat_of", session);
     if (typeof chat !== "string" || !chat) throw new BadRequestError("Only portal chats support group thread metadata");
@@ -248,10 +245,10 @@ export function groupHandlers({ store, stateDb, hub, inspector, chatRefs, readOn
   const groupSpawn: Handler = async (request, params) => {
     const portalState = await stateDb.portalState();
     const raw = await portalState.group(params.group);
-    const body = object(await readJson(request));
-    const text = (body.text ? String(body.text) : "").trim();
+    const body = await readBody(request, GroupSpawn, "Write a prompt first");
+    const text = body.text.trim();
     if (!text) throw new BadRequestError("Write a prompt first");
-    const title = Array.from((body.title ? String(body.title) : "").trim()).slice(0, 200).join("") || null;
+    const title = Array.from((body.title ?? "").trim()).slice(0, 200).join("") || null;
     const inheritGoal = body.inherit_goal !== false;
     const dryRun = Boolean(body.dry_run) || readOnly;
     const composed = inheritGoal && raw.goal ? `[Group goal: ${raw.name}]\n${raw.goal}\n\n${text}` : text;
@@ -268,10 +265,16 @@ export function groupHandlers({ store, stateDb, hub, inspector, chatRefs, readOn
   const groupBroadcast: Handler = async (request, params) => {
     const portalState = await stateDb.portalState();
     const raw = await portalState.group(params.group);
-    const body = object(await readJson(request));
-    const text = (body.text ? String(body.text) : "").trim();
+    const input = await readJson(request);
+    const parsed = GroupBroadcast.safeParse(input);
+    if (!parsed.success) {
+      const sessions = isRecord(input) ? input.sessions ?? null : null;
+      throw new BadRequestError(sessions !== null && !Array.isArray(sessions) ? SESSIONS_LIST : "Write a follow-up message first");
+    }
+    const body = parsed.data;
+    const text = body.text.trim();
     if (!text) throw new BadRequestError("Write a follow-up message first");
-    const scope = body.scope ? String(body.scope) : "active";
+    const scope = body.scope || "active";
     const wanted = selection(body);
     const threads = await active(raw, portalState);
     const group = await refs.resolveGroup(raw, refs.observe(threads));
@@ -302,7 +305,7 @@ export function groupHandlers({ store, stateDb, hub, inspector, chatRefs, readOn
     const portalState = await stateDb.portalState();
     const raw = await portalState.group(params.group);
     const empty = (await request.clone().arrayBuffer()).byteLength === 0;
-    const body = empty ? {} : object(await readJson(request));
+    const body = empty ? {} : await readBody(request, GroupArchiveIdle, SESSIONS_LIST);
     const wanted = selection(body);
     const threads = await active(raw, portalState);
     const group = await refs.resolveGroup(raw, refs.observe(threads));

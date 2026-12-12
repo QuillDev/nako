@@ -260,7 +260,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
 
     let mini_target = super::group_dock::active_mini_thread(s);
     let running = if let Some((_, mt)) = mini_target {
-        mt.status == "working" || s.mini_threads.get(&mt.id).is_some_and(|c| c.running)
+        mt.status == crate::contracts::GroupStatus::Working || s.mini_threads.get(&mt.id).is_some_and(|c| c.running)
     } else {
         matching_current.is_some_and(|cur| cur.running)
     };

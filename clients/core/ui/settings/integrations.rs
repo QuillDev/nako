@@ -1,6 +1,7 @@
 use crate::backend::BackendCmd;
+use crate::contracts::ProviderKind;
 use crate::icons;
-use crate::model::{format_datetime, format_uptime};
+use crate::model::{DesktopState, McpStatus, format_datetime, format_uptime};
 use crate::state::AppState;
 use crate::ui::skeleton;
 use rune::{El, TextEdit, col, el, icon, row, text};
@@ -62,9 +63,9 @@ pub fn providers_page(s: &AppState, k: &Kit) -> El {
     } else {
         for prov in connected {
             let slug = prov.slug.clone();
-            let subtitle = if prov.kind == "custom" {
+            let subtitle = if prov.kind == ProviderKind::Custom {
                 "OpenAI-compatible"
-            } else if prov.kind == "key" {
+            } else if prov.kind == ProviderKind::Key {
                 "API key"
             } else if prov
                 .accounts
@@ -321,8 +322,8 @@ fn mcp_installed(s: &AppState, k: &Kit) -> El {
                                     .gap(6.0)
                                     .child(text(&srv.name).font(k.ty.ui_medium).color(k.c.text_base))
                                     .child(
-                                        Badge::new(&srv.status)
-                                            .variant(if srv.status == "connected" {
+                                        Badge::new(srv.status.as_str())
+                                            .variant(if srv.status == McpStatus::Connected {
                                                 BadgeVariant::Success
                                             } else {
                                                 BadgeVariant::Subtle
@@ -620,12 +621,12 @@ pub fn desktops_page(s: &AppState, k: &Kit) -> El {
         );
     } else {
         for d in &s.settings.desktops {
-            let up = d.state != "stopped";
-            let starting = d.state == "starting";
+            let up = d.state != DesktopState::Stopped;
+            let starting = d.state == DesktopState::Starting;
             let busy = s.settings.desktops_busy.contains(&d.name);
-            let dot_color = match d.state.as_str() {
-                "running" => k.c.success.fg,
-                "starting" => k.c.warning.fg,
+            let dot_color = match d.state {
+                DesktopState::Running => k.c.success.fg,
+                DesktopState::Starting => k.c.warning.fg,
                 _ => k.c.text_faint.alpha(0.65),
             };
 
@@ -787,7 +788,7 @@ pub fn desktops_page(s: &AppState, k: &Kit) -> El {
                     el().size(7.0, 7.0)
                         .radius(3.5)
                         .fill(dot_color)
-                        .help(d.state.clone()),
+                        .help(d.state.as_str()),
                 );
 
             let r = row()
@@ -852,7 +853,7 @@ pub fn environments_page(s: &AppState, k: &Kit) -> El {
                                     .gap(6.0)
                                     .child(text(&env.name).font(k.ty.ui_medium).color(k.c.text_base))
                                     .child(
-                                        Badge::new(&env.status)
+                                        Badge::new(env.status.as_str())
                                             .variant(BadgeVariant::Subtle)
                                             .build(k),
                                     ),

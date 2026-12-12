@@ -1,8 +1,9 @@
 /** Settings > Providers: list, API keys, OAuth/account sign-in, and removal routes. */
 import { LinkConnectionError } from "../../protocol/portal-peer.ts";
-import { BadRequestError, isRecord, privateWrite, scrubSecretMessage } from "../errors.ts";
+import { AccountSigninCode, AccountSigninStart, CustomProviderInput, ProviderKey } from "../contracts/providers.ts";
+import { BadRequestError, privateWrite, scrubSecretMessage } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
-import { json, jsonObject, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { json, readBody, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
 
 type ProvidersHub = Pick<Hub, "connected" | "backend" | "providersChanged" | "setProviderKey" | "removeProviderKey"
@@ -45,14 +46,14 @@ export function providersRoutes(store: Store, origin: Origin, hub: ProvidersHub)
     "GET /api/providers": auth(async () => json(await hub.backend("providers"))),
     "POST /api/providers/custom": auth(async request => {
       const active = online();
-      const body = jsonObject(await readJson(request));
+      const body = await readBody(request, CustomProviderInput, "Check the provider name, HTTP(S) base URL, API key, model IDs and PNG icon.");
       await privateWrite(() => active.backend("set_custom_provider", body), body.api_key);
       await active.providersChanged();
       return json({ ok: true });
     }),
     "POST /api/providers/{slug}/key": auth(async (request, { slug }) => {
       const active = online();
-      const value = jsonObject(await readJson(request)).value;
+      const { value } = await readBody(request, ProviderKey, "API key cannot be empty");
       await privateWrite(() => active.setProviderKey(slug, value), value);
       return json({ ok: true });
     }),
@@ -69,8 +70,8 @@ export function providersRoutes(store: Store, origin: Origin, hub: ProvidersHub)
       return poll(() => active.providerSignin(slug, session));
     }),
     "POST /api/providers/{slug}/accounts/signin": auth(async (request, { slug }) => {
-      const body = hasBody(request) ? await readJson(request) : null;
-      const target = isRecord(body) ? (body.target ?? null) : null;
+      const body = hasBody(request) ? await readBody(request, AccountSigninStart) : null;
+      const target = body?.target ?? null;
       return signin(() => hub.backend("start_account_signin", slug!, target), "account sign-in failed to start", "That sign-in didn't start");
     }),
     "GET /api/providers/{slug}/accounts/signin/{attempt}": auth((_request, { slug, attempt }) => {
@@ -79,8 +80,7 @@ export function providersRoutes(store: Store, origin: Origin, hub: ProvidersHub)
     }),
     "POST /api/providers/{slug}/accounts/signin/{attempt}/code": auth(async (request, { slug, attempt }) => {
       const active = online();
-      const body = jsonObject(await readJson(request));
-      const code = body.code ?? null;
+      const { code } = await readBody(request, AccountSigninCode, "Paste the code from Claude");
       return signin(() => active.finishAccountSignin(slug, attempt, code), "account sign-in failed", "That sign-in failed", [code]);
     }),
     "POST /api/providers/{slug}/accounts/signin/{attempt}/cancel": auth(async (_request, { slug, attempt }) => {

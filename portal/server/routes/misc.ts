@@ -2,7 +2,10 @@
 import { isRecord } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
 import type { MachineLoad } from "../machine/machine_load.ts";
-import { httpError, json, jsonObject, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { SpeakText } from "../contracts/voice.ts";
+import { httpError, json, readBody, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { AddCommentWatch, ModelSelection, SlackJudgeUpdate } from "../contracts/models.ts";
+import { ModuleChange } from "../contracts/settings.ts";
 import type { Store } from "../store/store.ts";
 import type { Voice } from "../voice/voice.ts";
 import { connected, type GroupHandlers } from "./groups.ts";
@@ -41,25 +44,26 @@ export function miscRoutes(store: Store, origin: Origin, hub: MiscHub, services:
     "POST /api/model/refresh": auth(() => model(true)),
     "POST /api/model": auth(async (request) => {
       await model();
-      await hub.backend("set_model_options", await readJson(request));
+      await hub.backend("set_model_options", await readBody(request, ModelSelection));
       return model();
     }),
     "GET /api/slack-judge": auth(judge),
     "POST /api/slack-judge": auth(async (request) => {
-      await hub.backend("set_slack_judge", await readJson(request));
+      await hub.backend("set_slack_judge", await readBody(request, SlackJudgeUpdate));
       return judge();
     }),
     "GET /api/comment-judge": auth(commentJudge),
     "POST /api/comment-judge": auth(async (request) => {
-      await hub.backend("set_comment_judge", await readJson(request));
+      await hub.backend("set_comment_judge", await readBody(request, ModelSelection));
       return commentJudge();
     }),
     "GET /api/comment-watch": auth(async () => json(await hub.backend("comment_watch_list"))),
     "POST /api/comment-watch": auth(async (request) => {
-      const body = jsonObject(await readJson(request));
-      const file = typeof body.file === "string" ? body.file.trim() : "";
-      const home = typeof body.home === "string" ? body.home.trim() : "";
-      if (!file || file.length > 500 || !home || home.length > 200) throw httpError(400, "Give a Drive link and a home thread");
+      const message = "Give a Drive link and a home thread";
+      const body = AddCommentWatch.safeParse(await readJson(request));
+      const file = body.success ? body.data.file.trim() : "";
+      const home = body.success ? body.data.home.trim() : "";
+      if (!file || file.length > 500 || !home || home.length > 200) throw httpError(400, message);
       return json(await hub.backend("comment_watch_add", file, home));
     }),
     "DELETE /api/comment-watch/{id}": auth(async (_request, params) => json({ removed: await hub.backend("comment_watch_remove", params.id!) })),
@@ -68,14 +72,14 @@ export function miscRoutes(store: Store, origin: Origin, hub: MiscHub, services:
       if (!Array.isArray(modules)) throw httpError(404, "Modules aren't available here");
       return json(modules);
     }),
-    "POST /api/modules/{name}": auth(async (request, params) => json(await hub.backend("set_module", params.name!, jsonObject(await readJson(request))))),
+    "POST /api/modules/{name}": auth(async (request, params) => json(await hub.backend("set_module", params.name!, await readBody(request, ModuleChange)))),
     "GET /api/machine-load": auth(() => {
       if (services.machineLoad === null) throw httpError(404, "machine load isn't available here");
       return json(services.machineLoad.read());
     }),
     "POST /api/voice/speak": auth(async (request) => {
-      const body = jsonObject(await readJson(request));
-      const [clip, words] = await services.voice.speak(typeof body.text === "string" ? body.text : "", secret);
+      const { text } = await readBody(request, SpeakText, "Nothing in that reply to read aloud");
+      const [clip, words] = await services.voice.speak(text, secret);
       return json({ clip, words });
     }),
     "GET /api/voice/providers/{provider}/options": auth(async (_request, { provider }) => json(await services.voice.options(provider!, secret))),

@@ -397,10 +397,18 @@ async fn start_stub_portal_server() -> (String, Arc<Mutex<StubServerState>>, mps
                         "model": "claude-opus-4-6",
                         "effort": "high",
                         "speed": "fast",
+                        "efforts": ["low", "medium", "high"],
+                        "speeds": ["normal", "fast"],
+                        "contextWindow": 200000,
+                        "cacheRates6h": [],
                         "providers": [{
                             "provider": "anthropic",
                             "label": "Anthropic",
-                            "models": ["claude-opus-4-6"]
+                            "models": ["claude-opus-4-6"],
+                            "catalog": [{
+                                "id": "claude-opus-4-6", "name": "Claude Opus 4.6", "contextWindow": 200000,
+                                "efforts": ["low", "medium", "high"], "speeds": ["normal", "fast"]
+                            }]
                         }]
                     }),
                     ("GET", "/api/models/picks") => json!({
@@ -408,7 +416,10 @@ async fn start_stub_portal_server() -> (String, Arc<Mutex<StubServerState>>, mps
                         "favorites": []
                     }),
                     ("GET", "/api/groups") => json!([
-                        { "id": "grp-1", "name": "Alpha", "color": "blue" }
+                        {
+                            "id": "grp-1", "name": "Alpha", "color": "blue", "goal": "", "lead_session": null, "chats": [],
+                            "counts": { "total": 0, "needs_you": 0, "working": 0, "waiting": 0, "idle": 0, "done": 0 }
+                        }
                     ]),
                     ("GET", p) if p.starts_with("/api/sessions/ses-1") && !p.contains("/model") && !p.contains("/processes") => json!({
                         "session": "ses-1",
@@ -430,6 +441,7 @@ async fn start_stub_portal_server() -> (String, Arc<Mutex<StubServerState>>, mps
                         { "name": "DEMO_KEY", "note": "test secret", "origin": "you", "created_at": 1.0, "updated_at": 1.0 }
                     ]),
                     ("GET", "/api/secrets/DEMO_KEY") => json!({
+                        "name": "DEMO_KEY",
                         "value": "super-secret-42"
                     }),
                     ("GET", "/api/docs") => json!({
@@ -443,6 +455,7 @@ async fn start_stub_portal_server() -> (String, Arc<Mutex<StubServerState>>, mps
                             "last_synced_at": "2026-12-07",
                             "remotes": []
                         }],
+                        "synced_at": null,
                         "healthy": true,
                         "sync_error": ""
                     }),
@@ -560,8 +573,12 @@ fn backend_bridge_talks_to_stub_portal_http_api() {
                         got_docs = true;
                     }
                     BackendEvent::DocContentLoaded(doc) => {
-                        assert_eq!(doc.doc.doc_id, "d-1");
-                        assert!(doc.markdown.unwrap_or_default().contains("All systems go."));
+                        assert_eq!(doc.doc().doc_id, "d-1");
+                        assert!(matches!(
+                            doc,
+                            crate::contracts::DocContentResponse::Markdown { ref markdown, .. }
+                                if markdown.contains("All systems go.")
+                        ));
                         got_doc_item = true;
                     }
                     _ => {}
@@ -1447,6 +1464,7 @@ fn unloaded_inline_image_reserves_thumbnail_height_without_layout_jump() {
 
 #[test]
 fn group_dock_and_readonly_composer_stay_stable_while_switching_chats() {
+    use crate::contracts::GroupStatus;
     use crate::model::{ChatGroup, GroupOverviewData, GroupThread, OpenSession, SessionRow};
 
     let grp = ChatGroup {
@@ -1492,15 +1510,44 @@ fn group_dock_and_readonly_composer_stay_stable_while_switching_chats() {
             lead: Some(GroupThread {
                 id: "ses-g1".into(),
                 title: "Lead".into(),
-                status: "idle".into(),
-                is_lead: Some(true),
-                ..Default::default()
+                status: GroupStatus::Idle,
+                task_state: None,
+                reason: String::new(),
+                activity: String::new(),
+                summary: String::new(),
+                last_active: 0.0,
+                started_at: 0.0,
+                message_count: 0,
+                pinned: false,
+                archived: false,
+                background: false,
+                is_lead: true,
+                prs: Vec::new(),
+                previews: Vec::new(),
+                branch: None,
+                links: Vec::new(),
+                parent: None,
             }),
             children: vec![GroupThread {
                 id: "ses-g2".into(),
                 title: "Child".into(),
-                status: "done".into(),
-                ..Default::default()
+                status: GroupStatus::Done,
+                task_state: None,
+                reason: String::new(),
+                activity: String::new(),
+                summary: String::new(),
+                last_active: 0.0,
+                started_at: 0.0,
+                message_count: 0,
+                pinned: false,
+                archived: false,
+                background: false,
+                is_lead: false,
+                prs: Vec::new(),
+                previews: Vec::new(),
+                branch: None,
+                links: Vec::new(),
+                parent: None,
             }],
             now: 1_796_697_100.0,
             ..Default::default()
@@ -2068,7 +2115,11 @@ fn backend_bridge_dictation_settings_and_wav_transcription() {
                     {
                         "[]".to_owned()
                     } else if first_line.starts_with("GET /api/model ") {
-                        json!({ "provider": "anthropic", "model": "claude-opus-4-6" }).to_string()
+                        json!({
+                            "provider": "anthropic", "model": "claude-opus-4-6", "speed": "", "efforts": [], "speeds": [],
+                            "contextWindow": 200000, "cacheRates6h": [], "providers": []
+                        })
+                        .to_string()
                     } else if first_line.starts_with("GET /api/model-picks ") {
                         json!({ "presets": [], "favorites": [] }).to_string()
                     } else if first_line.starts_with("GET /api/dictation?models=1 ") {
@@ -2419,7 +2470,14 @@ fn backend_bridge_server_release_check_update_and_restart_recovery() {
                     {
                         ("200 OK", "[]".to_owned())
                     } else if first_line.starts_with("GET /api/model ") {
-                        ("200 OK", json!({ "providers": [] }).to_string())
+                        (
+                            "200 OK",
+                            json!({
+                                "provider": "anthropic", "model": "claude-opus-4-6", "speed": "", "efforts": [], "speeds": [],
+                                "contextWindow": 200000, "cacheRates6h": [], "providers": []
+                            })
+                            .to_string(),
+                        )
                     } else if first_line.starts_with("GET /api/model-picks ") {
                         ("200 OK", json!({ "presets": [], "favorites": [] }).to_string())
                     } else if first_line.starts_with("GET /api/dictation") {

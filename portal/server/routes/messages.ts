@@ -1,8 +1,8 @@
 /** Sending messages and creating threads (`POST /api/sessions`, `POST /api/sessions/{session}/messages`). */
-import { CreatedSession, Delivery } from "../contracts.ts";
 import { basename } from "node:path";
 import { LinkConnectionError } from "../../protocol/portal-peer.ts";
-import { BadRequestError, isRecord } from "../errors.ts";
+import { CreateMessage, SendMessage, endpoints } from "../contracts/chat.ts";
+import { BadRequestError } from "../errors.ts";
 import type { Hub, Upload } from "../hub/api.ts";
 import { HttpError, MAX_BODY, json, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
@@ -10,6 +10,7 @@ import { SESSION_ID } from "../../../agent/src/transcript/transcript.ts";
 import { guessType } from "./static.ts";
 
 export const MAX_FILE = 25 * 1024 * 1024;
+const fields = { ...CreateMessage.keyof().enum, ...SendMessage.keyof().enum };
 const TEXT_TYPE = "text/plain; charset=utf-8";
 
 const tooLarge = (text: string) => new HttpError(new Response(text, { status: 413, headers: { "Content-Type": TEXT_TYPE } }));
@@ -27,15 +28,15 @@ async function readMessageForm(request: Request): Promise<{ text: string; files:
   } catch (error) {
     throw new BadRequestError(error instanceof Error ? error.message : "Invalid form body");
   }
-  const rawText = form.get("text");
+  const rawText = form.get(fields.text);
   const text = (typeof rawText === "string" ? rawText : "").replaceAll("\r\n", "\n");
-  const rawId = form.get("id");
+  const rawId = form.get(fields.id);
   const clientId = typeof rawId === "string" ? rawId.trim() || null : null;
-  const rawModel = form.get("model");
+  const rawModel = form.get(fields.model);
   const modelRaw = typeof rawModel === "string" ? rawModel : null;
   const files: Upload[] = [];
   let totalBytes = Buffer.byteLength(text);
-  for (const entry of form.getAll("file")) {
+  for (const entry of form.getAll(endpoints["POST /api/sessions"].body.file)) {
     if (typeof entry === "string" || !entry.name) continue;
     const data = new Uint8Array(await entry.arrayBuffer());
     totalBytes += data.length;
@@ -72,12 +73,10 @@ export function messageRoutes(store: Store, origin: Origin, hub: MessagesHub): R
         } catch {
           throw new BadRequestError("Invalid model JSON");
         }
-        if (model !== null && !isRecord(model)) throw new BadRequestError("Pick model settings");
       }
-      const created = await hub.create(text, files, null, null, false, false, null, model);
-      CreatedSession.parse(created);
-      // A new chat can also carry a model confirmation instead of a delivery.
-      if (!created.confirmation) Delivery.parse(created);
+      const parsed = CreateMessage.safeParse({ text, model: model ?? undefined });
+      if (!parsed.success) throw new BadRequestError("Pick model settings");
+      const created = await hub.create(text, files, null, null, false, false, null, parsed.data.model ?? null);
       return json(created);
     },
     "POST /api/sessions/{session}/messages": async (request, params) => {
@@ -86,8 +85,10 @@ export function messageRoutes(store: Store, origin: Origin, hub: MessagesHub): R
       if (!SESSION_ID.test(session)) throw new BadRequestError("bad session id");
       online();
       const { text, files, clientId } = await readMessageForm(request);
-      const sent = clientId ? await hub.send(session, text, files, null, clientId) : await hub.send(session, text, files);
-      return json(Delivery.parse(sent));
+      const body = SendMessage.safeParse({ text, id: clientId ?? undefined });
+      if (!body.success) throw new BadRequestError("Invalid message");
+      const sent = body.data.id ? await hub.send(session, body.data.text, files, null, body.data.id) : await hub.send(session, body.data.text, files);
+      return json(sent);
     },
   };
 }

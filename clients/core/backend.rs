@@ -1,7 +1,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 use crate::auth;
+use crate::{api, contracts};
 use crate::contracts::{
-    Acknowledged, ApiError, ArchiveSession, ChatStatus, CreatedSession, Delivery, Frame,
+    ApiError, ArchiveSession, ChatStatus, Delivery, Frame,
     PinSession, RenameSession, SessionEvent, SnoozeSession, Watch,
 };
 use crate::dictation::ActiveRecorder;
@@ -9,10 +10,10 @@ use crate::model::{
     AgentBuild, AppUpdateState, ArchivedSession, BackgroundProcess, ChatGroup, CommandItem,
     DesktopInfo, DictationState, DictationUpdate, DocContentResponse, DocsListResponse,
     DocsSearchResponse, EnvironmentsData, ErrorPage, GatewayLogPage, GroupArchiveIdleResult,
-    CacheRate, CacheRates, GroupOverviewData, Live, LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me,
-    ModelChoice, ModelPicks, ModelPreset, ModelSelection, ModuleInfo, OpenSession, Passkey,
+    CacheRate, GroupOverviewData, Live, LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me,
+    ModelChoice, ModelPicks, ModelPreset, ModelSelection, ModuleInfo, ModuleValue, OpenSession, Passkey,
     PortalRequest, ProfilesState, ProviderInfo, QueuedMessage, ReleaseCheckStatus, SearchHit,
-    SecretInfo, ServerReleaseState, SessionRow, SnoozedSession, TimingsPage, TranscribeResponse,
+    SecretInfo, ServerReleaseState, SessionRow, SnoozedSession, TimingsPage,
     MachineLoad, TurnTimeline, UsageData, VoiceSettings,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -21,7 +22,6 @@ use crate::updater;
 use futures_util::{SinkExt, StreamExt};
 #[cfg(not(target_arch = "wasm32"))]
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue, ORIGIN, USER_AGENT};
-use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
@@ -140,7 +140,7 @@ pub enum BackendCmd {
     },
     AnswerRequest {
         request_id: String,
-        result: Value,
+        result: contracts::RequestAnswer,
     },
     PinSession {
         session: String,
@@ -217,7 +217,7 @@ pub enum BackendCmd {
     },
     UpdateGroup {
         group: String,
-        body: Value,
+        body: contracts::UpdateGroup,
     },
     DeleteGroup {
         group: String,
@@ -308,7 +308,7 @@ pub enum BackendCmd {
     },
     SaveCustomProvider {
         form: u64,
-        body: Value,
+        body: contracts::CustomProviderInput,
     },
     LoadProviderIcon {
         form: u64,
@@ -332,7 +332,7 @@ pub enum BackendCmd {
     SetModule {
         name: String,
         enabled: Option<bool>,
-        settings: Option<Map<String, Value>>,
+        settings: Option<HashMap<String, ModuleValue>>,
     },
     LoadMcp,
     LoadMcpCatalog,
@@ -721,10 +721,9 @@ async fn fetch_chat_file(
     thumbnail: bool,
 ) -> Option<Vec<u8>> {
     // Never send credentials to a URL supplied by message text.
-    if !url.starts_with("/api/file?") {
-        return None;
-    }
-    let resp = creds?.get(url).send().await.ok()?.error_for_status().ok()?;
+    let creds = creds?;
+    let req = api::file_link(url)?.request(&creds.http, &creds.origin).ok()?;
+    let resp = req.send().await.ok()?.error_for_status().ok()?;
     const THUMBNAIL_LIMIT: u64 = 2 * 1024 * 1024;
     if thumbnail
         && resp
@@ -772,37 +771,52 @@ impl SessionCreds {
         }
     }
 
-    fn url(&self, path: &str) -> String {
-        if path.starts_with("http://") || path.starts_with("https://") {
-            path.to_owned()
+    fn socket_url(&self) -> String {
+        let path = api::SOCKET;
+        if let Some(rest) = self.origin.strip_prefix("https://") {
+            format!("wss://{rest}{path}")
+        } else if let Some(rest) = self.origin.strip_prefix("http://") {
+            format!("ws://{rest}{path}")
         } else {
-            format!("{}{}", self.origin, path)
+            format!("wss://{}{path}", self.origin)
         }
     }
 
-    fn get(&self, path: &str) -> reqwest::RequestBuilder {
-        let req = self.http.get(self.url(path));
-        #[cfg(target_arch = "wasm32")]
-        let req = req.fetch_credentials_include();
-        req
+    async fn call<T: serde::de::DeserializeOwned>(&self, call: api::Call<T>) -> Result<T, String> {
+        self.call_status(call).await.map_err(|(_, msg)| msg)
     }
 
-    fn post(&self, path: &str) -> reqwest::RequestBuilder {
-        let req = self.http.post(self.url(path));
-        #[cfg(target_arch = "wasm32")]
-        let req = req.fetch_credentials_include();
-        req
-    }
-
-    async fn get_json_status<T: serde::de::DeserializeOwned>(
+    async fn call_timeout<T: serde::de::DeserializeOwned>(
         &self,
-        path: &str,
+        call: api::Call<T>,
+        timeout_secs: Option<u64>,
+    ) -> Result<T, String> {
+        self.execute(call, timeout_secs).await.map_err(|(_, msg)| msg)
+    }
+
+    async fn call_status<T: serde::de::DeserializeOwned>(
+        &self,
+        call: api::Call<T>,
     ) -> Result<T, (u16, String)> {
-        let resp = self
-            .get(path)
-            .send()
-            .await
-            .map_err(|e| (0, format!("Network error: {e}")))?;
+        self.execute(call, None).await
+    }
+
+    async fn execute<T: serde::de::DeserializeOwned>(
+        &self,
+        call: api::Call<T>,
+        timeout_secs: Option<u64>,
+    ) -> Result<T, (u16, String)> {
+        let path = call.path().split('?').next().unwrap_or_default().to_owned();
+        let req = call.request(&self.http, &self.origin).map_err(|e| (0, e))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let req = if let Some(secs) = timeout_secs {
+            req.timeout(Duration::from_secs(secs))
+        } else {
+            req
+        };
+        #[cfg(target_arch = "wasm32")]
+        let _ = timeout_secs;
+        let resp = req.send().await.map_err(|e| (0, format!("Network error: {e}")))?;
         let status = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
         if status == 401 {
@@ -812,74 +826,6 @@ impl SessionCreds {
             return Err((status, extract_error(&text, status)));
         }
         serde_json::from_str(&text).map_err(|e| (status, format!("Decode error on {path}: {e}")))
-    }
-
-    async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, String> {
-        self.get_json_status(path).await.map_err(|(_, msg)| msg)
-    }
-
-    async fn post_json<T: serde::de::DeserializeOwned>(
-        &self,
-        path: &str,
-        body: impl serde::Serialize,
-    ) -> Result<T, String> {
-        self.post_json_timeout(path, body, None).await
-    }
-
-    async fn post_json_timeout<T: serde::de::DeserializeOwned>(
-        &self,
-        path: &str,
-        body: impl serde::Serialize,
-        timeout_secs: Option<u64>,
-    ) -> Result<T, String> {
-        let req = self.post(path).json(&body);
-        #[cfg(not(target_arch = "wasm32"))]
-        let req = if let Some(secs) = timeout_secs {
-            req.timeout(Duration::from_secs(secs))
-        } else {
-            req
-        };
-        #[cfg(target_arch = "wasm32")]
-        let _ = timeout_secs;
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("Network error: {e}"))?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if status.as_u16() == 401 {
-            return Err("401".to_owned());
-        }
-        if !status.is_success() {
-            return Err(extract_error(&text, status.as_u16()));
-        }
-        if text.trim().is_empty() {
-            serde_json::from_str("null").map_err(|e| format!("Decode error: {e}"))
-        } else {
-            serde_json::from_str(&text).map_err(|e| format!("Decode error on {path}: {e}"))
-        }
-    }
-
-    async fn post_wav(&self, path: &str, wav: Vec<u8>) -> Result<TranscribeResponse, String> {
-        let req = self
-            .post(path)
-            .header("Content-Type", "audio/wav")
-            .body(wav);
-        #[cfg(not(target_arch = "wasm32"))]
-        let req = req.timeout(Duration::from_secs(120));
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("Network error: {e}"))?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if status.as_u16() == 401 {
-            return Err("401".to_owned());
-        }
-        if !status.is_success() {
-            return Err(extract_error(&text, status.as_u16()));
-        }
-        serde_json::from_str(&text).map_err(|e| format!("Decode error on {path}: {e}"))
     }
 }
 
@@ -1023,12 +969,10 @@ async fn run_worker(
                                             if sleep_or_cancel(800, &mut cancel_rx).await {
                                                 return;
                                             }
-                                            let path = if with_models {
-                                                "/api/dictation?models=1"
-                                            } else {
-                                                "/api/dictation"
+                                            let query = contracts::DictationQuery {
+                                                models: with_models.then(|| "1".to_owned()),
                                             };
-                                            match c.get_json_status::<DictationState>(path).await {
+                                            match c.call_status(api::get_dictation(query)).await {
                                                 Ok(st) => {
                                                     let still = st.is_preparing();
                                                     emit_poll(BackendEvent::DictationLoaded(Some(
@@ -1101,7 +1045,7 @@ async fn run_worker(
                 let c = std::sync::Arc::new(SessionCreds::new(origin.clone(), cookie));
                 creds = Some(c.clone());
 
-                match c.get_json::<Me>("/api/me").await {
+                match c.call(api::get_me()).await {
                     Ok(me) => {
                         let signed_in = me.signed_in;
                         let machine_load = me.machine_load.unwrap_or(false);
@@ -1251,12 +1195,13 @@ async fn run_worker(
                 let emit = emit.clone();
                 spawn_task(async move {
                     let c = SessionCreds::new(origin, None);
-                    let body = json!({ "challenge": link.challenge });
-                    match c.post_json::<Value>("/api/desktop/link", body).await {
+                    let body = contracts::DesktopLinkRequest {
+                        challenge: link.challenge.clone(),
+                    };
+                    match c.call(api::link_desktop(body)).await {
                         Ok(v) => {
-                            let code = v["code"].as_str().unwrap_or_default();
                             let query = url::form_urlencoded::Serializer::new(String::new())
-                                .append_pair("code", code)
+                                .append_pair("code", &v.code)
                                 .append_pair("state", &link.state)
                                 .finish();
                             let target = format!("http://127.0.0.1:{}/callback?{query}", link.port);
@@ -1274,13 +1219,13 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        match c.get_json::<Vec<SessionRow>>("/api/sessions").await {
+                        match c.call(api::sessions()).await {
                             Ok(rows) => emit(BackendEvent::SessionsLoaded(rows)),
                             Err(e) if e == "401" => emit(BackendEvent::SignedOut),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
                         if let Ok(rows) = c
-                            .get_json::<Vec<SnoozedSession>>("/api/sessions?snoozed=only")
+                            .call(api::snoozed_sessions())
                             .await
                         {
                             emit(BackendEvent::SnoozedSessionsLoaded(rows));
@@ -1294,7 +1239,7 @@ async fn run_worker(
                     let emit = emit.clone();
                     spawn_task(async move {
                         if let Ok(rows) = c
-                            .get_json::<Vec<ArchivedSession>>("/api/sessions?archived=only")
+                            .call(api::archived_sessions())
                             .await
                         {
                             emit(BackendEvent::ArchivedSessionsLoaded(rows));
@@ -1322,16 +1267,13 @@ async fn run_worker(
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
                         if !refresh {
-                            let model_path = format!("/api/sessions/{}/model", encode_seg(&id));
-                            if let Ok(choice) = c.get_json::<ModelChoice>(&model_path).await {
+                            if let Ok(choice) = c.call(api::get_session_model(&id)).await {
                                 emit(BackendEvent::SessionModelLoaded {
                                     session_id: id.clone(),
-                                    choice,
+                                    choice: choice.into(),
                                 });
                             }
-                            let proc_path = format!("/api/sessions/{}/processes", encode_seg(&id));
-                            if let Ok(procs) = c.get_json::<Vec<BackgroundProcess>>(&proc_path).await
-                            {
+                            if let Ok(procs) = c.call(api::list_processes(&id)).await {
                                 emit(BackendEvent::ProcessesLoaded {
                                     session_id: id,
                                     processes: procs,
@@ -1346,11 +1288,10 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!(
-                            "/api/sessions/{}?paging=row&before={before}",
-                            encode_seg(&id)
-                        );
-                        match c.get_json::<OpenSession>(&path).await {
+                        let query = contracts::PageQuery {
+                            paging: Some("row".into()), since: None, before: Some(before.to_string()),
+                        };
+                        match c.call(api::open_session(&id, query)).await {
                             Ok(older) => emit(BackendEvent::OlderLoaded {
                                 session_id: id,
                                 before,
@@ -1366,8 +1307,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/sessions/{}/processes", encode_seg(&session));
-                        if let Ok(processes) = c.get_json::<Vec<BackgroundProcess>>(&path).await {
+                        if let Ok(processes) = c.call(api::list_processes(&session)).await {
                             emit(BackendEvent::ProcessesLoaded {
                                 session_id: session,
                                 processes,
@@ -1384,23 +1324,11 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!(
-                            "/api/sessions/{}/processes/{}/log",
-                            encode_seg(&session),
-                            encode_seg(&process_id)
-                        );
-                        match c.get_json::<Value>(&path).await {
-                            Ok(val) => {
-                                let out = val
-                                    .get("output")
-                                    .or_else(|| val.get("log"))
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_owned)
-                                    .or_else(|| val.as_str().map(str::to_owned))
-                                    .unwrap_or_else(|| val.to_string());
+                        match c.call(api::get_process_log(&session, &process_id)).await {
+                            Ok(log) => {
                                 emit(BackendEvent::ProcessLogLoaded {
                                     process_id,
-                                    output: out,
+                                    output: log.lines,
                                 });
                             }
                             Err(e) => emit(BackendEvent::Error(e)),
@@ -1428,15 +1356,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let mut form = reqwest::multipart::Form::new().text("text", text.clone());
-                        if session.is_some() {
-                            form = form.text("id", client_id.clone());
-                        }
-                        if let Some(pick) = model
-                            && let Ok(raw) = serde_json::to_string(&pick)
-                        {
-                            form = form.text("model", raw);
-                        }
+                        let mut parts = Vec::new();
                         for (i, file) in files.into_iter().enumerate() {
                             let preview = sent_image_url(&client_id, i, &file.name());
                             let show = |bytes: &[u8]| {
@@ -1452,7 +1372,7 @@ async fn run_worker(
                                     show(&bytes);
                                     let part =
                                         reqwest::multipart::Part::bytes(bytes).file_name(name);
-                                    form = form.part("file", part);
+                                    parts.push(part);
                                 }
                                 UploadFile::Handle(handle) => match handle.read().await {
                                     Ok(bytes) => {
@@ -1473,7 +1393,7 @@ async fn run_worker(
                                         } else {
                                             part
                                         };
-                                        form = form.part("file", part);
+                                        parts.push(part);
                                     }
                                     Err(e) => {
                                         let error = format!(
@@ -1503,84 +1423,45 @@ async fn run_worker(
                                             .to_owned();
                                         let part =
                                             reqwest::multipart::Part::bytes(bytes).file_name(name);
-                                        form = form.part("file", part);
+                                        parts.push(part);
                                     }
                                     #[cfg(target_arch = "wasm32")]
                                     let _ = path;
                                 }
                             }
                         }
-                        let endpoint = match &session {
-                            Some(id) => format!("/api/sessions/{}/messages", encode_seg(id)),
-                            None => "/api/sessions".to_owned(),
-                        };
-                        let resp = c.post(&endpoint).multipart(form).send().await;
-                        match resp {
-                            Ok(r) => {
-                                let status = r.status();
-                                let body = r.text().await.unwrap_or_default();
-                                if status.as_u16() == 401 {
-                                    emit(BackendEvent::SignedOut);
-                                } else if !status.is_success() {
-                                    let error = extract_error(&body, status.as_u16());
-                                    if let Some(session_id) = session {
-                                        emit(BackendEvent::MessageSendFailed {
-                                            session: session_id,
-                                            client_id,
-                                            error,
-                                        });
-                                    } else {
-                                        emit(BackendEvent::Error(error));
-                                    }
-                                } else if let Some(session_id) = session {
-                                    let delivery = match serde_json::from_str::<Delivery>(&body) {
-                                        Ok(Delivery::Stopped) => MessageDelivery::Stopped,
-                                        Ok(Delivery::Queued { id, timestamp }) => {
+                        if let Some(session) = session {
+                            let body = contracts::SendMessage { text: text.clone(), id: Some(client_id.clone()) };
+                            match c.call_status(api::send_message(&session, body, parts)).await {
+                                Ok(ack) => {
+                                    let delivery = match ack {
+                                        Delivery::Stopped => MessageDelivery::Stopped,
+                                        Delivery::Queued { id, timestamp } => {
                                             MessageDelivery::Queued { id, text, timestamp }
                                         }
-                                        Ok(Delivery::Started { row_id, timestamp, .. }) => {
+                                        Delivery::Started { row_id, timestamp, .. } => {
                                             MessageDelivery::Started { row_id, timestamp }
                                         }
-                                        Ok(Delivery::Sent) => MessageDelivery::Started {
+                                        Delivery::Sent => MessageDelivery::Started {
                                             row_id: None,
                                             timestamp: None,
                                         },
-                                        Err(_) => {
-                                            emit(BackendEvent::MessageSendFailed {
-                                                session: session_id,
-                                                client_id,
-                                                error: "Could not confirm message delivery".into(),
-                                            });
-                                            return;
-                                        }
                                     };
-                                    emit(BackendEvent::MessageDelivered {
-                                        session: session_id,
-                                        client_id,
-                                        delivery,
-                                    });
-                                } else {
-                                    match serde_json::from_str::<CreatedSession>(&body) {
-                                        Ok(created) => emit(BackendEvent::SessionCreated {
-                                            session: created.session,
-                                        }),
-                                        Err(_) => emit(BackendEvent::Error(
-                                            "Could not confirm chat creation".into(),
-                                        )),
-                                    }
+                                    emit(BackendEvent::MessageDelivered { session, client_id, delivery });
                                 }
+                                Err((401, _)) => emit(BackendEvent::SignedOut),
+                                Err((_, error)) => emit(BackendEvent::MessageSendFailed {
+                                    session, client_id, error,
+                                }),
                             }
-                            Err(e) => {
-                                let error = format!("Send failed: {e}");
-                                if let Some(session_id) = session {
-                                    emit(BackendEvent::MessageSendFailed {
-                                        session: session_id,
-                                        client_id,
-                                        error,
-                                    });
-                                } else {
-                                    emit(BackendEvent::Error(error));
-                                }
+                        } else {
+                            let body = contracts::CreateMessage { text, model };
+                            match c.call_status(api::create_session(body, parts)).await {
+                                Ok(created) => emit(BackendEvent::SessionCreated {
+                                    session: created.into_session(),
+                                }),
+                                Err((401, _)) => emit(BackendEvent::SignedOut),
+                                Err((_, error)) => emit(BackendEvent::Error(error)),
                             }
                         }
                     });
@@ -1591,16 +1472,10 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/sessions/{}/command", encode_seg(&session));
-                        match c.post_json::<Value>(&path, json!({ "text": text })).await {
-                            Ok(v) => {
-                                let out = v
-                                    .get("output")
-                                    .or_else(|| v.get("text"))
-                                    .or_else(|| v.get("message"))
-                                    .and_then(|s| s.as_str())
-                                    .unwrap_or("")
-                                    .to_owned();
+                        let body = contracts::SessionCommand { text };
+                        match c.call(api::run_command(&session, body)).await {
+                            Ok(result) => {
+                                let out = result.output.unwrap_or_default();
                                 if !out.is_empty() {
                                     emit(BackendEvent::CommandOutput { session, text: out });
                                 }
@@ -1615,8 +1490,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/sessions/{}/stop", encode_seg(&session));
-                        if let Err(e) = c.post_json::<Acknowledged>(&path, json!({})).await {
+                        if let Err(e) = c.call(api::stop_session(&session)).await {
                             emit(BackendEvent::Error(e));
                         }
                     });
@@ -1627,11 +1501,8 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/requests/{}", encode_seg(&request_id));
-                        if let Err(e) = c
-                            .post_json::<Value>(&path, json!({ "result": result }))
-                            .await
-                        {
+                        let body = contracts::AnswerRequest { result };
+                        if let Err(e) = c.call(api::answer_request(&request_id, body)).await {
                             emit(BackendEvent::Error(e));
                         }
                     });
@@ -1642,14 +1513,13 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/sessions/{}/pin", encode_seg(&session));
                         if let Err(e) = c
-                            .post_json::<Acknowledged>(&path, PinSession { pinned })
+                            .call(api::pin_session(&session, PinSession { pinned }))
                             .await
                         {
                             emit(BackendEvent::Error(e));
                         } else if let Ok(rows) =
-                            c.get_json::<Vec<SessionRow>>("/api/sessions").await
+                            c.call(api::sessions()).await
                         {
                             emit(BackendEvent::SessionsLoaded(rows));
                         }
@@ -1661,20 +1531,19 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/sessions/{}/archive", encode_seg(&session));
                         if let Err(e) = c
-                            .post_json::<Acknowledged>(&path, ArchiveSession { archived })
+                            .call(api::archive_session(&session, ArchiveSession { archived }))
                             .await
                         {
                             emit(BackendEvent::Error(e));
                         } else {
                             if let Ok(rows) =
-                                c.get_json::<Vec<SessionRow>>("/api/sessions").await
+                                c.call(api::sessions()).await
                             {
                                 emit(BackendEvent::SessionsLoaded(rows));
                             }
                             if let Ok(rows) = c
-                                .get_json::<Vec<SnoozedSession>>("/api/sessions?snoozed=only")
+                                .call(api::snoozed_sessions())
                                 .await
                             {
                                 emit(BackendEvent::SnoozedSessionsLoaded(rows));
@@ -1688,20 +1557,19 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/sessions/{}/snooze", encode_seg(&session));
                         if let Err(e) = c
-                            .post_json::<Acknowledged>(&path, SnoozeSession { until })
+                            .call(api::snooze_session(&session, SnoozeSession { until }))
                             .await
                         {
                             emit(BackendEvent::Error(e));
                         } else {
                             if let Ok(rows) =
-                                c.get_json::<Vec<SessionRow>>("/api/sessions").await
+                                c.call(api::sessions()).await
                             {
                                 emit(BackendEvent::SessionsLoaded(rows));
                             }
                             if let Ok(rows) = c
-                                .get_json::<Vec<SnoozedSession>>("/api/sessions?snoozed=only")
+                                .call(api::snoozed_sessions())
                                 .await
                             {
                                 emit(BackendEvent::SnoozedSessionsLoaded(rows));
@@ -1715,12 +1583,11 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/sessions/{}/title", encode_seg(&session));
-                        if let Err(e) = c.post_json::<Acknowledged>(&path, RenameSession { title }).await
+                        if let Err(e) = c.call(api::rename_session(&session, RenameSession { title })).await
                         {
                             emit(BackendEvent::Error(e));
                         } else if let Ok(rows) =
-                            c.get_json::<Vec<SessionRow>>("/api/sessions").await
+                            c.call(api::sessions()).await
                         {
                             emit(BackendEvent::SessionsLoaded(rows));
                         }
@@ -1732,28 +1599,19 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/sessions/{}/model", encode_seg(&session));
-                        let body = serde_json::to_value(&pick).unwrap_or_else(|_| json!({}));
-                        match c.post_json::<Value>(&path, body).await {
-                            Ok(raw) => {
-                                if let (Some(conf), Some(msg)) = (
-                                    raw.get("confirmation").and_then(|v| v.as_str()),
-                                    raw.get("message").and_then(|v| v.as_str()),
-                                ) {
-                                    emit(BackendEvent::ModelConfirmationNeeded {
-                                        session_id: session,
-                                        pick,
-                                        confirmation: conf.to_owned(),
-                                        message: msg.to_owned(),
-                                    });
-                                } else if let Ok(choice) = serde_json::from_value::<ModelChoice>(raw)
-                                {
-                                    emit(BackendEvent::SessionModelLoaded {
-                                        session_id: session,
-                                        choice,
-                                    });
-                                }
+                        match c.call(api::set_session_model(&session, pick.clone())).await {
+                            Ok(contracts::SessionModelResult::ModelConfirmation(prompt)) => {
+                                emit(BackendEvent::ModelConfirmationNeeded {
+                                    session_id: session,
+                                    pick,
+                                    confirmation: prompt.confirmation,
+                                    message: prompt.message,
+                                });
                             }
+                            Ok(contracts::SessionModelResult::SessionModel(choice)) => emit(BackendEvent::SessionModelLoaded {
+                                session_id: session,
+                                choice: choice.into(),
+                            }),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
                     });
@@ -1770,10 +1628,9 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let body = serde_json::to_value(&pick).unwrap_or_else(|_| json!({}));
                         let _guard = c.default_model_lock.lock().await;
-                        match c.post_json::<ModelChoice>("/api/model", body).await {
-                            Ok(choice) => emit(BackendEvent::DefaultModelLoaded(choice)),
+                        match c.call(api::set_model(pick)).await {
+                            Ok(choice) => emit(BackendEvent::DefaultModelLoaded(choice.into())),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
                     });
@@ -1784,7 +1641,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        if let Ok(picks) = c.get_json::<ModelPicks>("/api/model-picks").await {
+                        if let Ok(picks) = c.call(api::get_model_picks()).await {
                             emit(BackendEvent::ModelPicksLoaded(picks));
                         }
                     });
@@ -1795,11 +1652,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let body = serde_json::to_value(&preset).unwrap_or_else(|_| json!({}));
-                        match c
-                            .post_json::<ModelPicks>("/api/model-picks/presets", body)
-                            .await
-                        {
+                        match c.call(api::save_model_preset(preset.into())).await {
                             Ok(picks) => {
                                 emit(BackendEvent::ModelPicksLoaded(picks));
                                 emit(BackendEvent::SettingsNotice("Preset saved".to_owned()));
@@ -1814,8 +1667,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/model-picks/presets/{}/remove", encode_seg(&id));
-                        match c.post_json::<ModelPicks>(&path, json!({})).await {
+                        match c.call(api::remove_model_preset(&id)).await {
                             Ok(picks) => emit(BackendEvent::ModelPicksLoaded(picks)),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
@@ -1826,13 +1678,11 @@ async fn run_worker(
             BackendCmd::Search { query } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    let path = {
-                        let mut ser = url::form_urlencoded::Serializer::new(String::new());
-                        ser.append_pair("q", &query);
-                        format!("/api/search?{}", ser.finish())
-                    };
+                    let call = api::search_chats(contracts::SearchQuery {
+                        q: Some(query.clone()),
+                    });
                     spawn_task(async move {
-                        match c.get_json::<Vec<SearchHit>>(&path).await {
+                        match c.call(call).await {
                             Ok(hits) => emit(BackendEvent::SearchResults { query, hits }),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
@@ -1892,7 +1742,7 @@ async fn run_worker(
                 release_check_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 release_update_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 if let Some(c) = creds.take() {
-                    let _ = c.post_json::<Value>("/api/logout", json!({})).await;
+                    let _ = c.call(api::logout()).await;
                 }
                 emit(BackendEvent::SignedOut);
             }
@@ -1902,8 +1752,10 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        match c.get_json::<Vec<ChatGroup>>("/api/groups").await {
-                            Ok(groups) => emit(BackendEvent::GroupsLoaded(groups)),
+                        match c.call(api::list_groups()).await {
+                            Ok(groups) => emit(BackendEvent::GroupsLoaded(
+                                groups.into_iter().map(ChatGroup::from).collect(),
+                            )),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
                     });
@@ -1914,8 +1766,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/groups/{}", encode_seg(&group));
-                        match c.get_json::<GroupOverviewData>(&path).await {
+                        match c.call(api::get_group(&group)).await {
                             Ok(data) => emit(BackendEvent::GroupOverviewLoaded {
                                 group,
                                 data: Box::new(data),
@@ -1931,28 +1782,25 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/groups/{}/archive-idle", encode_seg(&group));
-                        match c
-                            .post_json::<GroupArchiveIdleResult>(&path, json!({ "dry_run": dry_run }))
-                            .await
-                        {
+                        let body = contracts::GroupArchiveIdle {
+                            sessions: None,
+                            dry_run: Some(dry_run),
+                        };
+                        match c.call(api::archive_idle_in_group(&group, body)).await {
                             Ok(result) => {
                                 emit(BackendEvent::GroupArchiveIdleResult {
                                     group: group.clone(),
                                     result,
                                 });
                                 if !dry_run {
-                                    let ov_path = format!("/api/groups/{}", encode_seg(&group));
-                                    if let Ok(data) =
-                                        c.get_json::<GroupOverviewData>(&ov_path).await
-                                    {
+                                    if let Ok(data) = c.call(api::get_group(&group)).await {
                                         emit(BackendEvent::GroupOverviewLoaded {
                                             group,
                                             data: Box::new(data),
                                         });
                                     }
                                     if let Ok(rows) =
-                                        c.get_json::<Vec<SessionRow>>("/api/sessions").await
+                                        c.call(api::sessions()).await
                                     {
                                         emit(BackendEvent::SessionsLoaded(rows));
                                     }
@@ -1991,13 +1839,13 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let mut form = reqwest::multipart::Form::new().text("text", text);
+                        let mut parts = Vec::new();
                         for file in files {
                             match file {
                                 UploadFile::Bytes { name, bytes } => {
                                     let part =
                                         reqwest::multipart::Part::bytes(bytes).file_name(name);
-                                    form = form.part("file", part);
+                                    parts.push(part);
                                 }
                                 UploadFile::Handle(handle) => match handle.read().await {
                                     Ok(bytes) => {
@@ -2008,7 +1856,7 @@ async fn run_worker(
                                         };
                                         let part = reqwest::multipart::Part::bytes(bytes)
                                             .file_name(name);
-                                        form = form.part("file", part);
+                                        parts.push(part);
                                     }
                                     Err(e) => {
                                         emit(BackendEvent::Error(format!(
@@ -2028,48 +1876,34 @@ async fn run_worker(
                                             .to_owned();
                                         let part =
                                             reqwest::multipart::Part::bytes(bytes).file_name(name);
-                                        form = form.part("file", part);
+                                        parts.push(part);
                                     }
                                     #[cfg(target_arch = "wasm32")]
                                     let _ = path;
                                 }
                             }
                         }
-                        let endpoint =
-                            format!("/api/sessions/{}/messages", encode_seg(&session));
-                        match c.post(&endpoint).multipart(form).send().await {
-                            Ok(r) => {
-                                let status = r.status();
-                                let body = r.text().await.unwrap_or_default();
-                                if status.as_u16() == 401 {
-                                    emit(BackendEvent::SignedOut);
-                                } else if !status.is_success() {
-                                    emit(BackendEvent::Error(extract_error(
-                                        &body,
-                                        status.as_u16(),
-                                    )));
-                                } else {
-                                    if let Ok(opened) =
-                                        fetch_session_page(&c, &session, None).await
-                                    {
-                                        emit(BackendEvent::MiniThreadLoaded {
-                                            session,
-                                            opened: Box::new(opened),
-                                            since: None,
-                                        });
-                                    }
-                                    let ov_path = format!("/api/groups/{}", encode_seg(&group));
-                                    if let Ok(data) =
-                                        c.get_json::<GroupOverviewData>(&ov_path).await
-                                    {
-                                        emit(BackendEvent::GroupOverviewLoaded {
-                                            group,
-                                            data: Box::new(data),
-                                        });
-                                    }
+                        let body = contracts::SendMessage { text, id: None };
+                        match c.call_status(api::send_message(&session, body, parts)).await {
+                            Ok(_) => {
+                                if let Ok(opened) =
+                                    fetch_session_page(&c, &session, None).await
+                                {
+                                    emit(BackendEvent::MiniThreadLoaded {
+                                        session,
+                                        opened: Box::new(opened),
+                                        since: None,
+                                    });
+                                }
+                                if let Ok(data) = c.call(api::get_group(&group)).await {
+                                    emit(BackendEvent::GroupOverviewLoaded {
+                                        group,
+                                        data: Box::new(data),
+                                    });
                                 }
                             }
-                            Err(e) => emit(BackendEvent::Error(format!("Send failed: {e}"))),
+                            Err((401, _)) => emit(BackendEvent::SignedOut),
+                            Err((_, error)) => emit(BackendEvent::Error(error)),
                         }
                     });
                 }
@@ -2082,30 +1916,31 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        match c
-                            .post_json::<ChatGroup>("/api/groups", json!({ "name": name }))
-                            .await
-                        {
+                        let body = contracts::CreateGroup {
+                            name,
+                            ..Default::default()
+                        };
+                        match c.call(api::create_group(body)).await {
                             Ok(made) => {
                                 if let Some(session) = assign_session {
-                                    let path =
-                                        format!("/api/sessions/{}/group", encode_seg(&session));
-                                    if let Err(e) = c
-                                        .post_json::<Value>(&path, json!({ "group": made.id }))
-                                        .await
+                                    let body = contracts::SetSessionGroup {
+                                        group: Some(made.id),
+                                    };
+                                    if let Err(e) =
+                                        c.call(api::set_session_group(&session, body)).await
                                     {
                                         emit(BackendEvent::Error(e));
                                     }
                                 }
                                 if let Ok(rows) =
-                                    c.get_json::<Vec<SessionRow>>("/api/sessions").await
+                                    c.call(api::sessions()).await
                                 {
                                     emit(BackendEvent::SessionsLoaded(rows));
                                 }
-                                if let Ok(groups) =
-                                    c.get_json::<Vec<ChatGroup>>("/api/groups").await
-                                {
-                                    emit(BackendEvent::GroupsLoaded(groups));
+                                if let Ok(groups) = c.call(api::list_groups()).await {
+                                    emit(BackendEvent::GroupsLoaded(
+                                        groups.into_iter().map(ChatGroup::from).collect(),
+                                    ));
                                 }
                             }
                             Err(e) => emit(BackendEvent::Error(e)),
@@ -2118,12 +1953,11 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/sessions/{}/group", encode_seg(&session));
-                        if let Err(e) = c.post_json::<Value>(&path, json!({ "group": group })).await
-                        {
+                        let body = contracts::SetSessionGroup { group };
+                        if let Err(e) = c.call(api::set_session_group(&session, body)).await {
                             emit(BackendEvent::Error(e));
                         } else if let Ok(rows) =
-                            c.get_json::<Vec<SessionRow>>("/api/sessions").await
+                            c.call(api::sessions()).await
                         {
                             emit(BackendEvent::SessionsLoaded(rows));
                         }
@@ -2135,14 +1969,13 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/groups/{}", encode_seg(&group));
-                        if let Err(e) = c.post_json::<Value>(&path, body).await {
+                        if let Err(e) = c.call(api::update_group(&group, body)).await {
                             emit(BackendEvent::Error(e));
                         } else {
-                            if let Ok(rows) = c.get_json::<Vec<SessionRow>>("/api/sessions").await {
+                            if let Ok(rows) = c.call(api::sessions()).await {
                                 emit(BackendEvent::SessionsLoaded(rows));
                             }
-                            if let Ok(data) = c.get_json::<GroupOverviewData>(&path).await {
+                            if let Ok(data) = c.call(api::get_group(&group)).await {
                                 emit(BackendEvent::GroupOverviewLoaded {
                                     group,
                                     data: Box::new(data),
@@ -2157,11 +1990,10 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/groups/{}/remove", encode_seg(&group));
-                        if let Err(e) = c.post_json::<Value>(&path, json!({})).await {
+                        if let Err(e) = c.call(api::remove_group(&group)).await {
                             emit(BackendEvent::Error(e));
                         } else if let Ok(rows) =
-                            c.get_json::<Vec<SessionRow>>("/api/sessions").await
+                            c.call(api::sessions()).await
                         {
                             emit(BackendEvent::SessionsLoaded(rows));
                         }
@@ -2174,14 +2006,12 @@ async fn run_worker(
                     let emit = emit.clone();
                     spawn_task(async move {
                         for session in sessions {
-                            let path = format!("/api/sessions/{}/archive", encode_seg(&session));
                             let _ = c
-                                .post_json::<Acknowledged>(&path, ArchiveSession { archived: true })
+                                .call(api::archive_session(&session, ArchiveSession { archived: true }))
                                 .await;
                         }
-                        let del = format!("/api/groups/{}/remove", encode_seg(&group));
-                        let _ = c.post_json::<Value>(&del, json!({})).await;
-                        if let Ok(rows) = c.get_json::<Vec<SessionRow>>("/api/sessions").await {
+                        let _ = c.call(api::remove_group(&group)).await;
+                        if let Ok(rows) = c.call(api::sessions()).await {
                             emit(BackendEvent::SessionsLoaded(rows));
                         }
                     });
@@ -2194,16 +2024,11 @@ async fn run_worker(
                     let emit = emit.clone();
                     spawn_task(async move {
                         match c
-                            .post_json::<Value>("/api/me/name", json!({ "name": name }))
+                            .call(api::set_owner_name(contracts::SetOwnerName { name }))
                             .await
                         {
                             Ok(v) => {
-                                let saved = v
-                                    .get("name")
-                                    .and_then(|s| s.as_str())
-                                    .unwrap_or(&name)
-                                    .to_owned();
-                                emit(BackendEvent::NameSaved(saved));
+                                emit(BackendEvent::NameSaved(v.name));
                                 emit(BackendEvent::SettingsNotice("Name saved".to_owned()));
                             }
                             Err(e) => emit(BackendEvent::Error(e)),
@@ -2216,7 +2041,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        match c.get_json::<Vec<Passkey>>("/api/passkeys").await {
+                        match c.call(api::list_passkeys()).await {
                             Ok(keys) => emit(BackendEvent::PasskeysLoaded(keys)),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
@@ -2244,7 +2069,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        if let Err(e) = c.post_json::<Value>("/api/wake/test", json!({})).await {
+                        if let Err(e) = c.call(api::test_wake()).await {
                             emit(BackendEvent::Error(e));
                         }
                     });
@@ -2255,10 +2080,9 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/passkeys/{}/remove", encode_seg(&id));
-                        if let Err(e) = c.post_json::<Value>(&path, json!({})).await {
+                        if let Err(e) = c.call(api::remove_passkey(&id)).await {
                             emit(BackendEvent::Error(e));
-                        } else if let Ok(keys) = c.get_json::<Vec<Passkey>>("/api/passkeys").await {
+                        } else if let Ok(keys) = c.call(api::list_passkeys()).await {
                             emit(BackendEvent::PasskeysLoaded(keys));
                         }
                     });
@@ -2269,7 +2093,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        match c.get_json::<ProfilesState>("/api/profile").await {
+                        match c.call(api::get_profiles()).await {
                             Ok(p) => emit(BackendEvent::ProfilesLoaded(p)),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
@@ -2282,10 +2106,7 @@ async fn run_worker(
                     let emit = emit.clone();
                     let dict_tx = dict_tx.clone();
                     spawn_task(async move {
-                        match c
-                            .post_json::<ProfilesState>("/api/profile", json!({ "profile": profile }))
-                            .await
-                        {
+                        match c.call(api::use_profile(contracts::UseProfile { profile })).await {
                             Ok(p) => {
                                 emit(BackendEvent::ProfilesLoaded(p));
                                 spawn_initial_loads(c, emit, dict_tx);
@@ -2300,8 +2121,8 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        match c.get_json_status::<ModelChoice>("/api/slack-judge").await {
-                            Ok(choice) => emit(BackendEvent::SlackJudgeLoaded(Some(choice))),
+                        match c.call_status(api::get_slack_judge()).await {
+                            Ok(choice) => emit(BackendEvent::SlackJudgeLoaded(Some(choice.into()))),
                             Err((404, _)) => emit(BackendEvent::SlackJudgeLoaded(None)),
                             Err((_, e)) => emit(BackendEvent::Error(e)),
                         }
@@ -2313,9 +2134,9 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let body = serde_json::to_value(&pick).unwrap_or_else(|_| json!({}));
-                        match c.post_json::<ModelChoice>("/api/slack-judge", body).await {
-                            Ok(choice) => emit(BackendEvent::SlackJudgeLoaded(Some(choice))),
+                        let body = contracts::SlackJudgeUpdate::ModelSelection(pick);
+                        match c.call(api::set_slack_judge(body)).await {
+                            Ok(choice) => emit(BackendEvent::SlackJudgeLoaded(Some(choice.into()))),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
                     });
@@ -2326,7 +2147,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        match c.get_json_status::<VoiceSettings>("/api/voice").await {
+                        match c.call_status(api::get_voice()).await {
                             Ok(v) => emit(BackendEvent::VoiceLoaded(Some(v))),
                             Err((404, _)) => emit(BackendEvent::VoiceLoaded(None)),
                             Err((_, _)) => emit(BackendEvent::VoiceLoaded(None)),
@@ -2340,7 +2161,7 @@ async fn run_worker(
                     let emit = emit.clone();
                     spawn_task(async move {
                         match c
-                            .post_json::<VoiceSettings>("/api/voice/active", json!({ "id": id }))
+                            .call(api::set_voice_active(contracts::VoiceActive { active: id }))
                             .await
                         {
                             Ok(v) => emit(BackendEvent::VoiceLoaded(Some(v))),
@@ -2355,10 +2176,7 @@ async fn run_worker(
                     let emit = emit.clone();
                     spawn_task(async move {
                         match c
-                            .post_json::<VoiceSettings>(
-                                "/api/voice/speed",
-                                json!({ "speed": speed }),
-                            )
+                            .call(api::set_voice_speed(contracts::VoiceSpeed { speed }))
                             .await
                         {
                             Ok(v) => emit(BackendEvent::VoiceLoaded(Some(v))),
@@ -2373,12 +2191,10 @@ async fn run_worker(
                     let emit = emit.clone();
                     let dict_tx = dict_tx.clone();
                     spawn_task(async move {
-                        let path = if include_models {
-                            "/api/dictation?models=1"
-                        } else {
-                            "/api/dictation"
+                        let query = contracts::DictationQuery {
+                            models: include_models.then(|| "1".to_owned()),
                         };
-                        match c.get_json_status::<DictationState>(path).await {
+                        match c.call_status(api::get_dictation(query)).await {
                             Ok(st) => {
                                 let preparing = st.is_preparing();
                                 emit(BackendEvent::DictationLoaded(Some(st)));
@@ -2399,8 +2215,7 @@ async fn run_worker(
                     let emit = emit.clone();
                     let dict_tx = dict_tx.clone();
                     spawn_task(async move {
-                        let body = serde_json::to_value(&update).unwrap_or_else(|_| json!({}));
-                        match c.post_json::<DictationState>("/api/dictation", body).await {
+                        match c.call(api::update_dictation(update)).await {
                             Ok(st) => {
                                 let preparing = st.is_preparing();
                                 emit(BackendEvent::DictationLoaded(Some(st)));
@@ -2478,7 +2293,7 @@ async fn run_worker(
                 spawn_task(async move {
                     let work = async move {
                         let wav = rec.finish().await?;
-                        c.post_wav("/api/dictation/transcribe", wav).await
+                        c.call_timeout(api::transcribe(wav), Some(120)).await
                     };
                     let work = std::pin::pin!(work);
                     let cancel = std::pin::pin!(cancel_rx);
@@ -2500,7 +2315,7 @@ async fn run_worker(
                     let emit = emit.clone();
                     spawn_task(async move {
                         emit(BackendEvent::DictationTranscribing);
-                        match c.post_wav("/api/dictation/transcribe", wav).await {
+                        match c.call_timeout(api::transcribe(wav), Some(120)).await {
                             Ok(done) => emit(BackendEvent::DictationTranscript(done.transcript)),
                             Err(e) if e == "401" => emit(BackendEvent::SignedOut),
                             Err(e) => emit(BackendEvent::DictationFailed(e)),
@@ -2515,22 +2330,11 @@ async fn run_worker(
                     let emit = emit.clone();
                     let append = before.is_some();
                     spawn_task(async move {
-                        let path = {
-                            let mut ser = url::form_urlencoded::Serializer::new(String::new());
-                            if let Some(b) = before {
-                                ser.append_pair("before", &b.to_string());
-                            }
-                            if !shell {
-                                ser.append_pair("shell", "0");
-                            }
-                            let q = ser.finish();
-                            if q.is_empty() {
-                                "/api/errors".to_owned()
-                            } else {
-                                format!("/api/errors?{q}")
-                            }
+                        let query = contracts::ErrorsQuery {
+                            before: before.map(|b| b.to_string()),
+                            shell: (!shell).then(|| "0".to_owned()),
                         };
-                        match c.get_json::<ErrorPage>(&path).await {
+                        match c.call(api::list_errors(query)).await {
                             Ok(page) => emit(BackendEvent::ErrorsLoaded { page, append }),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
@@ -2543,22 +2347,11 @@ async fn run_worker(
                     let emit = emit.clone();
                     let append = before.is_some();
                     spawn_task(async move {
-                        let path = {
-                            let mut ser = url::form_urlencoded::Serializer::new(String::new());
-                            if let Some(ref s) = session {
-                                ser.append_pair("session", s);
-                            }
-                            if let Some(b) = before {
-                                ser.append_pair("before", &b.to_string());
-                            }
-                            let q = ser.finish();
-                            if q.is_empty() {
-                                "/api/timings".to_owned()
-                            } else {
-                                format!("/api/timings?{q}")
-                            }
+                        let query = contracts::TimingsQuery {
+                            session: session.clone(),
+                            before: before.map(|b| b.to_string()),
                         };
-                        match c.get_json::<TimingsPage>(&path).await {
+                        match c.call(api::list_timings(query)).await {
                             Ok(page) => emit(BackendEvent::TimingsLoaded {
                                 session,
                                 page,
@@ -2574,8 +2367,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/timings/{turn_id}");
-                        match c.get_json::<TurnTimeline>(&path).await {
+                        match c.call(api::get_turn_timeline(&turn_id.to_string())).await {
                             Ok(tl) => emit(BackendEvent::TurnTimelineLoaded(tl)),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
@@ -2587,7 +2379,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        match c.get_json_status::<UsageData>("/api/usage").await {
+                        match c.call_status(api::get_usage()).await {
                             Ok(u) => emit(BackendEvent::UsageLoaded(Some(u))),
                             Err((404, _)) => emit(BackendEvent::UsageLoaded(None)),
                             Err((_, e)) => emit(BackendEvent::Error(e)),
@@ -2604,17 +2396,17 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let mut body = json!({
-                            "provider": provider,
-                            "account": account,
-                            "force": true,
-                        });
-                        if !grant.is_empty() {
-                            body["grant"] = json!(grant);
-                        }
-                        match c.post_json::<UsageData>("/api/usage/reset", body).await {
-                            Ok(u) => {
-                                emit(BackendEvent::UsageLoaded(Some(u)));
+                        let body = contracts::UsageResetRequest {
+                            provider,
+                            account: Some(account),
+                            force: Some(true),
+                            grant: (!grant.is_empty()).then_some(grant),
+                        };
+                        match c.call(api::reset_usage(body)).await {
+                            Ok(reset) => {
+                                emit(BackendEvent::UsageLoaded(Some(UsageData {
+                                    providers: reset.providers,
+                                })));
                                 emit(BackendEvent::SettingsNotice("Usage reset applied".to_owned()));
                             }
                             Err(e) => emit(BackendEvent::Error(e)),
@@ -2634,37 +2426,19 @@ async fn run_worker(
                     let emit = emit.clone();
                     let append = before.is_some();
                     spawn_task(async move {
-                        let path = {
-                            let mut ser = url::form_urlencoded::Serializer::new(String::new());
-                            if let Some(ref p) = platform
-                                && !p.is_empty()
-                            {
-                                ser.append_pair("platform", p);
-                            }
-                            if let Some(ref k) = kind
-                                && !k.is_empty()
-                            {
-                                ser.append_pair("kind", k);
-                            }
-                            if let Some(ref t) = text
-                                && !t.trim().is_empty()
-                            {
-                                ser.append_pair("text", t.trim());
-                            }
-                            if to_nako {
-                                ser.append_pair("to", "nako");
-                            }
-                            if let Some(b) = before {
-                                ser.append_pair("before", &b.to_string());
-                            }
-                            let q = ser.finish();
-                            if q.is_empty() {
-                                "/api/gateway/log".to_owned()
-                            } else {
-                                format!("/api/gateway/log?{q}")
-                            }
+                        let query = contracts::GatewayLogQuery {
+                            platform: platform.filter(|p| !p.is_empty()).map(|p| vec![p]),
+                            channel: None,
+                            user: None,
+                            kind: kind.filter(|k| !k.is_empty()).map(|k| vec![k]),
+                            text: text
+                                .map(|t| t.trim().to_owned())
+                                .filter(|t| !t.is_empty())
+                                .map(|t| vec![t]),
+                            to: to_nako.then(|| "nako".to_owned()),
+                            before: before.map(|b| b.to_string()),
                         };
-                        match c.get_json::<GatewayLogPage>(&path).await {
+                        match c.call(api::get_gateway_log(query)).await {
                             Ok(page) => emit(BackendEvent::GatewayLogLoaded { page, append }),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
@@ -2677,7 +2451,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        match c.get_json_status::<Vec<ProviderInfo>>("/api/providers").await {
+                        match c.call_status(api::get_providers()).await {
                             Ok(list) => emit(BackendEvent::ProvidersLoaded(Some(list))),
                             Err((404, _)) => emit(BackendEvent::ProvidersLoaded(None)),
                             Err((_, e)) => emit(BackendEvent::Error(e)),
@@ -2690,16 +2464,13 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/providers/{}/key", encode_seg(&slug));
                         match c
-                            .post_json::<Value>(&path, json!({ "value": value }))
+                            .call(api::set_provider_key(&slug, contracts::ProviderKey { value }))
                             .await
                         {
                             Ok(_) => {
                                 emit(BackendEvent::SettingsNotice("API key saved".to_owned()));
-                                if let Ok(list) =
-                                    c.get_json::<Vec<ProviderInfo>>("/api/providers").await
-                                {
+                                if let Ok(list) = c.call(api::get_providers()).await {
                                     emit(BackendEvent::ProvidersLoaded(Some(list)));
                                 }
                             }
@@ -2713,15 +2484,12 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/providers/{}/remove", encode_seg(&slug));
-                        match c.post_json::<Value>(&path, json!({})).await {
+                        match c.call(api::remove_provider_key(&slug)).await {
                             Ok(_) => {
                                 if slug.starts_with("custom-") {
                                     spawn_default_model_load(c.clone(), emit.clone(), false);
                                 }
-                                if let Ok(list) =
-                                    c.get_json::<Vec<ProviderInfo>>("/api/providers").await
-                                {
+                                if let Ok(list) = c.call(api::get_providers()).await {
                                     emit(BackendEvent::ProvidersLoaded(Some(list)));
                                 }
                             }
@@ -2735,12 +2503,10 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        match c.post_json::<Value>("/api/providers/custom", body).await {
+                        match c.call(api::save_custom_provider(body)).await {
                             Ok(_) => {
                                 emit(BackendEvent::CustomProviderSaved(form, Ok(())));
-                                if let Ok(list) =
-                                    c.get_json::<Vec<ProviderInfo>>("/api/providers").await
-                                {
+                                if let Ok(list) = c.call(api::get_providers()).await {
                                     emit(BackendEvent::ProvidersLoaded(Some(list)));
                                 }
                             }
@@ -2765,16 +2531,9 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!(
-                            "/api/providers/{}/accounts/{}/remove",
-                            encode_seg(&slug),
-                            encode_seg(&account)
-                        );
-                        match c.post_json::<Value>(&path, json!({})).await {
+                        match c.call(api::remove_provider_account(&slug, &account)).await {
                             Ok(_) => {
-                                if let Ok(list) =
-                                    c.get_json::<Vec<ProviderInfo>>("/api/providers").await
-                                {
+                                if let Ok(list) = c.call(api::get_providers()).await {
                                     emit(BackendEvent::ProvidersLoaded(Some(list)));
                                 }
                             }
@@ -2788,7 +2547,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        match c.get_json_status::<Vec<SecretInfo>>("/api/secrets").await {
+                        match c.call_status(api::list_secrets()).await {
                             Ok(list) => emit(BackendEvent::SecretsLoaded(Some(list))),
                             Err((404, _)) => emit(BackendEvent::SecretsLoaded(None)),
                             Err((_, e)) => emit(BackendEvent::Error(e)),
@@ -2801,16 +2560,12 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/secrets/{}", encode_seg(&name));
-                        match c.get_json::<Value>(&path).await {
-                            Ok(v) => {
-                                let value = v
-                                    .get("value")
-                                    .and_then(|s| s.as_str())
-                                    .unwrap_or("")
-                                    .to_owned();
-                                emit(BackendEvent::SecretRevealed { name, value, copy });
-                            }
+                        match c.call(api::get_secret(&name)).await {
+                            Ok(secret) => emit(BackendEvent::SecretRevealed {
+                                name,
+                                value: secret.value,
+                                copy,
+                            }),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
                     });
@@ -2821,18 +2576,12 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/secrets/{}", encode_seg(&name));
-                        let body = if note.is_empty() {
-                            json!({ "value": value })
-                        } else {
-                            json!({ "value": value, "note": note })
-                        };
-                        match c.post_json::<Value>(&path, body).await {
+                        let note = (!note.is_empty()).then_some(note);
+                        let body = contracts::SecretWrite { value, note };
+                        match c.call(api::set_secret(&name, body)).await {
                             Ok(_) => {
                                 emit(BackendEvent::SettingsNotice(format!("{name} saved")));
-                                if let Ok(list) =
-                                    c.get_json::<Vec<SecretInfo>>("/api/secrets").await
-                                {
+                                if let Ok(list) = c.call(api::list_secrets()).await {
                                     emit(BackendEvent::SecretsLoaded(Some(list)));
                                 }
                             }
@@ -2846,12 +2595,9 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/secrets/{}/remove", encode_seg(&name));
-                        match c.post_json::<Value>(&path, json!({})).await {
+                        match c.call(api::remove_secret(&name)).await {
                             Ok(_) => {
-                                if let Ok(list) =
-                                    c.get_json::<Vec<SecretInfo>>("/api/secrets").await
-                                {
+                                if let Ok(list) = c.call(api::list_secrets()).await {
                                     emit(BackendEvent::SecretsLoaded(Some(list)));
                                 }
                             }
@@ -2865,7 +2611,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        match c.get_json_status::<Vec<ModuleInfo>>("/api/modules").await {
+                        match c.call_status(api::list_modules()).await {
                             Ok(list) => emit(BackendEvent::ModulesLoaded(Some(list))),
                             Err((404, _)) => emit(BackendEvent::ModulesLoaded(None)),
                             Err((_, e)) => emit(BackendEvent::Error(e)),
@@ -2882,16 +2628,9 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/modules/{}", encode_seg(&name));
-                        let mut body = Map::new();
-                        if let Some(enabled) = enabled {
-                            body.insert("enabled".into(), json!(enabled));
-                        }
                         let from_form = settings.is_some();
-                        if let Some(settings) = settings {
-                            body.insert("settings".into(), Value::Object(settings));
-                        }
-                        match c.post_json::<Vec<ModuleInfo>>(&path, Value::Object(body)).await {
+                        let body = contracts::ModuleChange { enabled, settings };
+                        match c.call(api::set_module(&name, body)).await {
                             Ok(list) if from_form => emit(BackendEvent::ModuleSaved { name, list }),
                             Ok(list) => emit(BackendEvent::ModulesLoaded(Some(list))),
                             Err(error) => emit(BackendEvent::ModuleSaveFailed {
@@ -2908,7 +2647,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        match c.get_json_status::<McpList>("/api/mcp").await {
+                        match c.call_status(api::list_mcp_servers()).await {
                             Ok(list) => emit(BackendEvent::McpLoaded(Some(list))),
                             Err((404, _)) => emit(BackendEvent::McpLoaded(None)),
                             Err((_, e)) => emit(BackendEvent::Error(e)),
@@ -2921,7 +2660,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        match c.get_json::<Vec<McpCatalogEntry>>("/api/mcp/catalog").await {
+                        match c.call(api::list_mcp_catalog()).await {
                             Ok(entries) => emit(BackendEvent::McpCatalogLoaded(entries)),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
@@ -2933,13 +2672,10 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/mcp/servers/{}/enabled", encode_seg(&name));
-                        if let Err(e) = c
-                            .post_json::<Value>(&path, json!({ "enabled": enabled }))
-                            .await
-                        {
+                        let body = contracts::McpEnabled { enabled };
+                        if let Err(e) = c.call(api::set_mcp_server_enabled(&name, body)).await {
                             emit(BackendEvent::Error(e));
-                        } else if let Ok(list) = c.get_json::<McpList>("/api/mcp").await {
+                        } else if let Ok(list) = c.call(api::list_mcp_servers()).await {
                             emit(BackendEvent::McpLoaded(Some(list)));
                         }
                     });
@@ -2950,8 +2686,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/mcp/servers/{}/test", encode_seg(&name));
-                        match c.post_json::<McpTestResult>(&path, json!({})).await {
+                        match c.call(api::test_mcp_server(&name)).await {
                             Ok(result) => emit(BackendEvent::McpTested { name, result }),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
@@ -2963,11 +2698,8 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/mcp/servers/{}/tools", encode_seg(&name));
-                        if let Err(e) = c
-                            .post_json::<Value>(&path, json!({ "tools": tools, "on": on }))
-                            .await
-                        {
+                        let body = contracts::McpToolSelection { tools, on };
+                        if let Err(e) = c.call(api::set_mcp_server_tools(&name, body)).await {
                             emit(BackendEvent::Error(e));
                         } else {
                             emit(BackendEvent::SettingsNotice(format!(
@@ -2982,10 +2714,9 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/mcp/servers/{}/remove", encode_seg(&name));
-                        if let Err(e) = c.post_json::<Value>(&path, json!({})).await {
+                        if let Err(e) = c.call(api::remove_mcp_server(&name)).await {
                             emit(BackendEvent::Error(e));
-                        } else if let Ok(list) = c.get_json::<McpList>("/api/mcp").await {
+                        } else if let Ok(list) = c.call(api::list_mcp_servers()).await {
                             emit(BackendEvent::McpLoaded(Some(list)));
                         }
                     });
@@ -2996,16 +2727,14 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/mcp/catalog/{}/install", encode_seg(&name));
-                        match c.post_json::<Value>(&path, json!({ "env": env })).await {
+                        let body = contracts::McpInstall { env: Some(env) };
+                        match c.call(api::install_mcp_catalog(&name, body)).await {
                             Ok(_) => {
                                 emit(BackendEvent::SettingsNotice(format!("Installed {name}")));
-                                if let Ok(list) = c.get_json::<McpList>("/api/mcp").await {
+                                if let Ok(list) = c.call(api::list_mcp_servers()).await {
                                     emit(BackendEvent::McpLoaded(Some(list)));
                                 }
-                                if let Ok(cat) =
-                                    c.get_json::<Vec<McpCatalogEntry>>("/api/mcp/catalog").await
-                                {
+                                if let Ok(cat) = c.call(api::list_mcp_catalog()).await {
                                     emit(BackendEvent::McpCatalogLoaded(cat));
                                 }
                             }
@@ -3025,29 +2754,24 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let mut body = json!({ "name": name });
-                        if let Some(u) = url
-                            && !u.trim().is_empty()
-                        {
-                            body["url"] = json!(u.trim());
-                        }
-                        if let Some(cmd) = command
-                            && !cmd.trim().is_empty()
-                        {
-                            body["command"] = json!(cmd.trim());
-                            if !args.is_empty() {
-                                body["args"] = json!(args);
-                            }
-                        }
-                        if let Some(t) = token
-                            && !t.trim().is_empty()
-                        {
-                            body["token"] = json!(t.trim());
-                        }
-                        match c.post_json::<Value>("/api/mcp/servers", body).await {
+                        let filled = |v: Option<String>| {
+                            v.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+                        };
+                        let command = filled(command);
+                        let args = (command.is_some() && !args.is_empty()).then_some(args);
+                        let body = contracts::McpServerSpec {
+                            name: name.clone(),
+                            url: filled(url),
+                            command,
+                            args,
+                            env: None,
+                            auth: None,
+                            token: filled(token),
+                        };
+                        match c.call(api::add_mcp_server(body)).await {
                             Ok(_) => {
                                 emit(BackendEvent::SettingsNotice(format!("Added {name}")));
-                                if let Ok(list) = c.get_json::<McpList>("/api/mcp").await {
+                                if let Ok(list) = c.call(api::list_mcp_servers()).await {
                                     emit(BackendEvent::McpLoaded(Some(list)));
                                 }
                             }
@@ -3061,7 +2785,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        match c.get_json::<Vec<DesktopInfo>>("/api/desktops").await {
+                        match c.call(api::list_desktops()).await {
                             Ok(rows) => emit(BackendEvent::DesktopsLoaded(rows)),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
@@ -3074,16 +2798,15 @@ async fn run_worker(
                     let emit = emit.clone();
                     spawn_task(async move {
                         if let Err(e) = c
-                            .post_json_timeout::<Value>(
-                                "/api/desktops",
-                                json!({ "name": name }),
+                            .call_timeout(
+                                api::create_desktop(contracts::CreateDesktop { name }),
                                 Some(60),
                             )
                             .await
                         {
                             emit(BackendEvent::Error(e));
                         } else {
-                            match c.get_json::<Vec<DesktopInfo>>("/api/desktops").await {
+                            match c.call(api::list_desktops()).await {
                                 Ok(rows) => emit(BackendEvent::DesktopsLoaded(rows)),
                                 Err(e) => emit(BackendEvent::Error(e)),
                             }
@@ -3096,13 +2819,19 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/desktops/{}/{}", encode_seg(&name), action);
-                        let timeout = (action == "start").then_some(60);
-                        if let Err(e) = c.post_json_timeout::<Value>(&path, json!({}), timeout).await
-                        {
+                        let done = match action.as_str() {
+                            "start" => c
+                                .call_timeout(api::start_desktop(&name), Some(60))
+                                .await
+                                .map(|_| ()),
+                            "stop" => c.call(api::stop_desktop(&name)).await,
+                            "purge" => c.call(api::purge_desktop(&name)).await,
+                            other => Err(format!("Unknown desktop action: {other}")),
+                        };
+                        if let Err(e) = done {
                             emit(BackendEvent::Error(e));
                         } else {
-                            match c.get_json::<Vec<DesktopInfo>>("/api/desktops").await {
+                            match c.call(api::list_desktops()).await {
                                 Ok(rows) => emit(BackendEvent::DesktopsLoaded(rows)),
                                 Err(e) => emit(BackendEvent::Error(e)),
                             }
@@ -3115,10 +2844,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        match c
-                            .get_json_status::<EnvironmentsData>("/api/environments")
-                            .await
-                        {
+                        match c.call_status(api::list_environments()).await {
                             Ok(data) => emit(BackendEvent::EnvironmentsLoaded(Some(data))),
                             Err((404, _)) => emit(BackendEvent::EnvironmentsLoaded(None)),
                             Err((_, e)) => emit(BackendEvent::Error(e)),
@@ -3131,12 +2857,9 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = format!("/api/environments/{}/stop", encode_seg(&name));
-                        if let Err(e) = c.post_json::<Value>(&path, json!({})).await {
+                        if let Err(e) = c.call(api::stop_environment(&name)).await {
                             emit(BackendEvent::Error(e));
-                        } else if let Ok(data) =
-                            c.get_json::<EnvironmentsData>("/api/environments").await
-                        {
+                        } else if let Ok(data) = c.call(api::list_environments()).await {
                             emit(BackendEvent::EnvironmentsLoaded(Some(data)));
                         }
                     });
@@ -3148,7 +2871,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        match c.get_json::<DocsListResponse>("/api/docs").await {
+                        match c.call(api::list_docs()).await {
                             Ok(list) => emit(BackendEvent::DocsListLoaded(list)),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
@@ -3160,13 +2883,11 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = {
-                            let mut ser = url::form_urlencoded::Serializer::new(String::new());
-                            ser.append_pair("q", &query);
-                            ser.append_pair("limit", "30");
-                            format!("/api/docs/search?{}", ser.finish())
-                        };
-                        match c.get_json::<DocsSearchResponse>(&path).await {
+                        let call = api::search_docs(contracts::DocsSearchQuery {
+                            q: Some(query),
+                            limit: Some("30".to_owned()),
+                        });
+                        match c.call(call).await {
                             Ok(res) => emit(BackendEvent::DocsSearchLoaded(res)),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
@@ -3178,17 +2899,11 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let path = {
-                            let mut ser = url::form_urlencoded::Serializer::new(String::new());
-                            ser.append_pair("id", &id);
-                            if let Some(ref t) = tab
-                                && !t.is_empty()
-                            {
-                                ser.append_pair("tab", t);
-                            }
-                            format!("/api/docs/item?{}", ser.finish())
-                        };
-                        match c.get_json::<DocContentResponse>(&path).await {
+                        let call = api::get_doc(contracts::DocItemQuery {
+                            id: Some(id),
+                            tab: tab.filter(|t| !t.is_empty()),
+                        });
+                        match c.call(call).await {
                             Ok(doc) => emit(BackendEvent::DocContentLoaded(doc)),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
@@ -3257,10 +2972,7 @@ async fn run_worker(
                             && let Some(c) = c
                         {
                             update_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                            match c
-                                .post_json::<ServerReleaseState>("/api/release/update", json!({}))
-                                .await
-                            {
+                            match c.call(api::start_release_update()).await {
                                 Ok(rel) => {
                                     update_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                                     let server_updating = rel.updating;
@@ -3325,7 +3037,9 @@ async fn run_worker(
                             ReleaseCheckStatus::Checking,
                         ));
                         let result_status = match c
-                            .get_json_status::<ServerReleaseState>("/api/release?check=1")
+                            .call_status(api::get_release(contracts::ReleaseQuery {
+                                check: Some("1".to_owned()),
+                            }))
                             .await
                         {
                             Ok(rel) => {
@@ -3382,10 +3096,7 @@ async fn run_worker(
                     let update_gen = release_update_gen.clone();
                     update_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     spawn_task(async move {
-                        match c
-                            .post_json::<ServerReleaseState>("/api/release/update", json!({}))
-                            .await
-                        {
+                        match c.call(api::start_release_update()).await {
                             Ok(rel) => {
                                 update_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                                 if rel.updating
@@ -3410,32 +3121,34 @@ async fn run_worker(
 
 #[cfg(target_arch = "wasm32")]
 async fn passkey_sign_in(c: &SessionCreds) -> Result<(), String> {
-    let options: Value = c.post_json("/api/login/options", json!({})).await?;
-    let credential = crate::web_auth::get_credential(&options["publicKey"]).await?;
-    let body = json!({ "challenge_id": options["challenge_id"], "credential": credential });
-    c.post_json::<Value>("/api/login/finish", body).await.map(|_| ())
+    let options = c.call(api::login_options()).await?;
+    let credential = crate::web_auth::get_credential(&options.public_key).await?;
+    let body = contracts::LoginFinish {
+        challenge_id: options.challenge_id,
+        credential,
+    };
+    c.call(api::finish_login(body)).await.map(|_| ())
 }
 
 #[cfg(target_arch = "wasm32")]
 async fn passkey_create(c: &SessionCreds, setup: Option<String>) -> Result<(), String> {
-    let options: Value = c.post_json("/api/register/options", json!({ "setup": setup })).await?;
-    let credential = crate::web_auth::create_credential(&options["publicKey"]).await?;
-    let body = json!({
-        "challenge_id": options["challenge_id"],
-        "label": crate::web_auth::device_label(),
-        "credential": credential,
-    });
-    c.post_json::<Value>("/api/register/finish", body).await.map(|_| ())
+    let options = c
+        .call(api::register_options(contracts::RegisterOptionsRequest { setup }))
+        .await?;
+    let credential = crate::web_auth::create_credential(&options.public_key).await?;
+    let body = contracts::RegisterFinish {
+        challenge_id: options.challenge_id,
+        label: Some(crate::web_auth::device_label().to_owned()),
+        credential,
+    };
+    c.call(api::finish_register(body)).await.map(|_| ())
 }
 
 #[cfg(target_arch = "wasm32")]
 async fn enable_push(c: &SessionCreds) -> Result<(), String> {
-    let key: Value = c.get_json("/api/push/key").await?;
-    if key["key"].is_null() {
-        return Err("Notifications aren't set up on the server.".to_owned());
-    }
-    let subscription = crate::web_push::subscribe(&key["key"]).await?;
-    c.post_json::<Value>("/api/push/subscribe", subscription).await.map(|_| ())
+    let key = c.call(api::get_push_key()).await?;
+    let subscription = crate::web_push::subscribe(&key.key).await?;
+    c.call(api::subscribe_push(subscription)).await.map(|_| ())
 }
 
 /// Keeps the footer's load alerts current while the app is on screen: memory and CPU every
@@ -3451,7 +3164,7 @@ async fn run_load_poll(
     loop {
         if tick == 0 || looking.load(std::sync::atomic::Ordering::Acquire) {
             if machine_load {
-                match c.get_json_status::<MachineLoad>("/api/machine-load").await {
+                match c.call_status(api::get_machine_load()).await {
                     Ok(load) => emit(BackendEvent::MachineLoadLoaded(Some(load))),
                     Err((404, _)) => {
                         machine_load = false;
@@ -3461,9 +3174,9 @@ async fn run_load_poll(
                 }
             }
             if tick % LOAD_POLL_CACHE_EVERY == 0
-                && let Ok(rates) = c.get_json::<CacheRates>("/api/model").await
+                && let Ok(model) = c.call(api::get_model()).await
             {
-                emit(BackendEvent::CacheWarningsLoaded(rates.warnings()));
+                emit(BackendEvent::CacheWarningsLoaded(model.cache_warnings()));
             }
             tick = tick.wrapping_add(1);
         }
@@ -3485,7 +3198,10 @@ async fn run_server_release_poll(
     let mut updating = false;
     loop {
         let seq = update_gen.load(std::sync::atomic::Ordering::Acquire);
-        match c.get_json_status::<ServerReleaseState>("/api/release").await {
+        match c
+            .call_status(api::get_release(contracts::ReleaseQuery { check: None }))
+            .await
+        {
             Ok(rel) => {
                 if update_gen.load(std::sync::atomic::Ordering::Acquire) == seq {
                     if rel.updating {
@@ -3560,7 +3276,10 @@ pub(crate) async fn wait_for_server_release_update(
             return;
         }
         tokio::time::sleep(poll_interval.min(deadline - now)).await;
-        match c.get_json_status::<ServerReleaseState>("/api/release").await {
+        match c
+            .call_status(api::get_release(contracts::ReleaseQuery { check: None }))
+            .await
+        {
             Ok(rel) if !rel.updating => return,
             Err((401 | 404, _)) => return,
             Ok(_) | Err(_) => {
@@ -3650,12 +3369,12 @@ fn spawn_default_model_load(
     spawn_task(async move {
         let _guard = c.default_model_lock.lock().await;
         let result = if force_refresh {
-            c.post_json("/api/model/refresh", json!({})).await
+            c.call(api::refresh_model()).await
         } else {
-            c.get_json("/api/model").await
+            c.call(api::get_model()).await
         };
         match result {
-            Ok(choice) => emit(BackendEvent::DefaultModelLoaded(choice)),
+            Ok(choice) => emit(BackendEvent::DefaultModelLoaded(choice.into())),
             Err(e) if force_refresh => emit(BackendEvent::Error(e)),
             Err(_) => {}
         }
@@ -3670,13 +3389,13 @@ fn spawn_initial_loads(
     let c1 = c.clone();
     let e1 = emit.clone();
     spawn_task(async move {
-        match c1.get_json::<Vec<SessionRow>>("/api/sessions").await {
+        match c1.call(api::sessions()).await {
             Ok(rows) => e1(BackendEvent::SessionsLoaded(rows)),
             Err(e) if e == "401" => e1(BackendEvent::SignedOut),
             Err(e) => e1(BackendEvent::Error(e)),
         }
         if let Ok(rows) = c1
-            .get_json::<Vec<SnoozedSession>>("/api/sessions?snoozed=only")
+            .call(api::snoozed_sessions())
             .await
         {
             e1(BackendEvent::SnoozedSessionsLoaded(rows));
@@ -3686,7 +3405,7 @@ fn spawn_initial_loads(
     let c2 = c.clone();
     let e2 = emit.clone();
     spawn_task(async move {
-        if let Ok(cmds) = c2.get_json::<Vec<CommandItem>>("/api/commands").await {
+        if let Ok(cmds) = c2.call(api::list_commands()).await {
             e2(BackendEvent::CommandsLoaded(cmds));
         }
     });
@@ -3696,7 +3415,7 @@ fn spawn_initial_loads(
     let c4 = c.clone();
     let e4 = emit.clone();
     spawn_task(async move {
-        if let Ok(picks) = c4.get_json::<ModelPicks>("/api/model-picks").await {
+        if let Ok(picks) = c4.call(api::get_model_picks()).await {
             e4(BackendEvent::ModelPicksLoaded(picks));
         }
     });
@@ -3704,13 +3423,13 @@ fn spawn_initial_loads(
     let c5 = c.clone();
     let e5 = emit.clone();
     spawn_task(async move {
-        if let Ok(groups) = c5.get_json::<Vec<ChatGroup>>("/api/groups").await {
-            e5(BackendEvent::GroupsLoaded(groups));
+        if let Ok(groups) = c5.call(api::list_groups()).await {
+            e5(BackendEvent::GroupsLoaded(groups.into_iter().map(ChatGroup::from).collect()));
         }
     });
 
     spawn_task(async move {
-        match c.get_json_status::<DictationState>("/api/dictation").await {
+        match c.call_status(api::get_dictation(contracts::DictationQuery { models: None })).await {
             Ok(st) => {
                 let preparing = st.is_preparing();
                 emit(BackendEvent::DictationLoaded(Some(st)));
@@ -3747,13 +3466,7 @@ async fn run_ws_loop(
             last_watch = Some(msg);
         }
 
-        let ws_url = if let Some(rest) = creds.origin.strip_prefix("https://") {
-            format!("wss://{rest}/ws")
-        } else if let Some(rest) = creds.origin.strip_prefix("http://") {
-            format!("ws://{rest}/ws")
-        } else {
-            format!("wss://{}/ws", creds.origin)
-        };
+        let ws_url = creds.socket_url();
 
         let mut req = match ws_url.into_client_request() {
             Ok(r) => r,
@@ -3898,13 +3611,7 @@ async fn run_ws_loop(
             last_watch = Some(msg);
         }
 
-        let ws_url = if let Some(rest) = creds.origin.strip_prefix("https://") {
-            format!("wss://{rest}/ws")
-        } else if let Some(rest) = creds.origin.strip_prefix("http://") {
-            format!("ws://{rest}/ws")
-        } else {
-            format!("wss://{}/ws", creds.origin)
-        };
+        let ws_url = creds.socket_url();
 
         let Ok(ws) = web_sys::WebSocket::new(&ws_url) else {
             emit(BackendEvent::WsLinked(false));
@@ -4085,17 +3792,15 @@ async fn fetch_session_page(
     id: &str,
     since: Option<i64>,
 ) -> Result<OpenSession, String> {
-    let path = match since {
-        Some(from) => format!("/api/sessions/{}?paging=row&since={from}", encode_seg(id)),
-        None => format!("/api/sessions/{}?paging=row", encode_seg(id)),
-    };
-    let mut session = c.get_json::<OpenSession>(&path).await?;
+    let page = |cursor: Option<i64>| api::open_session(id, contracts::PageQuery {
+        paging: Some("row".into()), since: cursor.map(|v| v.to_string()), before: None,
+    });
+    let mut session = c.call(page(since)).await?;
     let mut from_cursor = since.unwrap_or(0);
     let mut next = session.next.filter(|&n| n > from_cursor);
     while let Some(from) = next {
         from_cursor = from;
-        let p = format!("/api/sessions/{}?paging=row&since={from}", encode_seg(id));
-        match c.get_json::<OpenSession>(&p).await {
+        match c.call(page(Some(from))).await {
             Ok(page) => {
                 session.messages.extend(page.messages);
                 session.merge_chat_titles(page.chat_titles);
@@ -4121,21 +3826,16 @@ async fn fetch_session_page(
     Ok(session)
 }
 
-pub fn encode_seg(raw: &str) -> String {
-    url::form_urlencoded::byte_serialize(raw.as_bytes()).collect()
-}
-
 /// Key for the local preview of a sent image, used until its saved message loads.
 pub fn sent_image_url(client_id: &str, index: usize, name: &str) -> String {
     format!("blob:{client_id}-{index}/{name}")
 }
 
 pub fn file_api_url(session: &str, path: &str, row_id: Option<i64>) -> String {
-    let mut ser = url::form_urlencoded::Serializer::new(String::new());
-    ser.append_pair("session", session);
-    ser.append_pair("path", path);
-    if let Some(row) = row_id {
-        ser.append_pair("row", &row.to_string());
-    }
-    format!("/api/file?{}", ser.finish())
+    api::file(contracts::FileQuery {
+        session: session.to_owned(),
+        path: path.to_owned(),
+        row: row_id.map(|id| id.to_string()),
+        download: None,
+    }).path().to_owned()
 }

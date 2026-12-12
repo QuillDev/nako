@@ -2,7 +2,8 @@
 import { LinkConnectionError } from "../../protocol/portal-peer.ts";
 import { privateWrite } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
-import { httpError, json, jsonObject, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { SecretWrite } from "../contracts/settings.ts";
+import { httpError, json, readBody, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
 
 export const MISSING_SECRETS = "The agent-secrets plugin isn't installed";
@@ -32,7 +33,7 @@ export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Re
     }),
     "POST /api/secrets/{name}": auth(async (request, { name }) => {
       await available();
-      const body = jsonObject(await readJson(request));
+      const body = await readBody(request, SecretWrite);
       await privateWrite(() => hub.setSecret(name, body.value, body.note ?? null), body.value);
       return json({ ok: true });
     }),

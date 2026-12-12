@@ -1,8 +1,9 @@
 /** Passkey sign-in (`POST /api/login/options`, `POST /api/login/finish`). */
 import type { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
-import { BadRequestError, isRecord } from "./errors.ts";
-import { httpError, json, jsonObject, portalOrigin, readJson, setCookie, type Handler } from "./reply.ts";
+import { LoginFinish } from "./contracts/identity.ts";
+import { BadRequestError } from "./errors.ts";
+import { httpError, json, portalOrigin, readBody, setCookie, type Handler } from "./reply.ts";
 import { b64url, unb64url, verifyAssertion } from "./webauthn.ts";
 
 export const CHALLENGE_TTL = 300;
@@ -70,17 +71,16 @@ export function loginRoutes(
       });
     },
     "POST /api/login/finish": async (request) => {
-      const body = jsonObject(await readJson(request));
+      const body = await readBody(request, LoginFinish);
       const entry = ceremonies.take(body.challenge_id, "login");
-      const given = body.credential ?? {};
-      if (!isRecord(given)) throw new BadRequestError("credential is not an object");
-      const id = unb64url(given.id ?? "");
+      const given = body.credential;
+      const id = unb64url(given.id);
       const stored = credential.get(id);
       if (!stored) throw httpError(403, "This passkey isn't registered here.");
       const count = verifyAssertion({
-        clientDataJSON: unb64url(given.clientDataJSON ?? ""),
-        authenticatorData: unb64url(given.authenticatorData ?? ""),
-        signature: unb64url(given.signature ?? ""),
+        clientDataJSON: unb64url(given.clientDataJSON),
+        authenticatorData: unb64url(given.authenticatorData),
+        signature: unb64url(given.signature),
         challenge: entry.challenge,
         origins,
         rpId: origin.hostname,

@@ -1,8 +1,9 @@
 /** Settings > MCP servers: read, write, test, and OAuth callback routes. */
 import { LinkConnectionError } from "../../protocol/portal-peer.ts";
-import { BadRequestError, isRecord, privateWrite } from "../errors.ts";
+import { McpEnabled, McpInstall, McpOauthCallbackQuery, McpServerSpec, McpToolSelection } from "../contracts/settings.ts";
+import { privateWrite } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
-import { json, jsonObject, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { json, readBody, readQuery, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
 
 type McpHub = Pick<Hub, "connected" | "backend" | "mcpChange" | "mcpSignin">;
@@ -37,16 +38,15 @@ export function mcpRoutes(store: Store, origin: Origin, hub: McpHub): Record<str
     }),
     "GET /api/mcp/catalog": auth(async () => json(await hub.backend("mcp_catalog"))),
     "POST /api/mcp/catalog/{name}/install": auth(async (request, { name }) => {
-      const env = jsonObject(await readJson(request)).env;
-      return json(await privateWrite(() => online().mcpChange("mcp_install", name, isRecord(env) ? env : {}), isRecord(env) ? env : null));
+      const { env } = await readBody(request, McpInstall);
+      return json(await privateWrite(() => online().mcpChange("mcp_install", name, env ?? {}), env ?? null));
     }),
     "POST /api/mcp/servers": auth(async (request) => {
-      const body = await readJson(request);
-      if (!isRecord(body)) throw new BadRequestError("bad server");
+      const body = await readBody(request, McpServerSpec, "bad server");
       return json(await privateWrite(() => online().mcpChange("mcp_add", body), body.token, body.env));
     }),
     "POST /api/mcp/servers/{name}/enabled": auth(async (request, { name }) => {
-      const enabled = Boolean(jsonObject(await readJson(request)).enabled);
+      const { enabled } = await readBody(request, McpEnabled);
       await online().mcpChange("mcp_set_enabled", name, enabled);
       return json({ ok: true });
     }),
@@ -55,9 +55,8 @@ export function mcpRoutes(store: Store, origin: Origin, hub: McpHub): Record<str
       return json({ ok: true });
     }),
     "POST /api/mcp/servers/{name}/tools": auth(async (request, { name }) => {
-      const body = jsonObject(await readJson(request));
-      if (!Array.isArray(body.tools) || !Array.isArray(body.on)) throw new BadRequestError("bad tool list");
-      await online().mcpChange("mcp_set_tools", name, body.tools.map(String), body.on.map(String));
+      const { tools, on } = await readBody(request, McpToolSelection, "bad tool list");
+      await online().mcpChange("mcp_set_tools", name, tools, on);
       return json({ ok: true });
     }),
     "POST /api/mcp/servers/{name}/test": auth(async (_request, { name }) => json(await hub.backend("mcp_test", name))),
@@ -72,8 +71,8 @@ export function mcpRoutes(store: Store, origin: Origin, hub: McpHub): Record<str
     }),
     // OAuth redirect returns from an external IdP, so the one-time flow state is the check (no session cookie).
     "GET /api/mcp/oauth/callback/{name}": async (request, params) => {
-      const query = new URL(request.url).searchParams;
-      const outcome = await hub.backend("mcp_oauth_callback", params.name, ...["code", "state", "error", "iss"].map((key) => query.get(key)));
+      const { code, state, error, iss } = readQuery(request, McpOauthCallbackQuery);
+      const outcome = await hub.backend("mcp_oauth_callback", params.name, code ?? null, state ?? null, error ?? null, iss ?? null);
       const [title, line, status] = (typeof outcome === "string" && Object.hasOwn(CALLBACK_PAGES, outcome) ? CALLBACK_PAGES[outcome] : CALLBACK_PAGES.expired)!;
       const html = `<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'><title>${title}</title><body style='font:15px system-ui;margin:3rem auto;max-width:28rem;padding:0 1rem'><h1 style='font-size:20px'>${title}</h1><p>${line}</p>`;
       return new Response(html, { status, headers: { "Content-Type": "text/html; charset=utf-8" } });

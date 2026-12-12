@@ -51,6 +51,7 @@ test("docs routes require sign-in", async () => {
 });
 
 test("docs routes forward valid requests, validate inputs, and map not-found errors to 404", async () => {
+  const summary = { name: "Detail", doc_type: "sheet", folder_path: "", modified_time: "", last_synced_at: "", remotes: [] };
   const calls: unknown[][] = [];
   const { req, cleanup } = setup(async (method, ...args) => {
     calls.push([method, ...args]);
@@ -58,7 +59,7 @@ test("docs routes forward valid requests, validate inputs, and map not-found err
     if (method === "docs_search") return { query: args[0], results: [] };
     if (method === "docs_read") {
       if (args[0] === "missing") throw new BadRequestError("No cached document with that id");
-      return { kind: "text", doc: { doc_id: args[0] }, text: "hello" };
+      return { kind: "text", doc: { ...summary, doc_id: args[0] }, text: "hello" };
     }
     throw new Error(`unexpected call ${method}`);
   });
@@ -81,7 +82,7 @@ test("docs routes forward valid requests, validate inputs, and map not-found err
 
     const itemRes = await req("/api/docs/item?id=gdrive%3Awork%3Asheet1&tab=%20Detail%20");
     expect(itemRes.status).toBe(200);
-    expect(await itemRes.json()).toEqual({ kind: "text", doc: { doc_id: "gdrive:work:sheet1" }, text: "hello" });
+    expect(await itemRes.json()).toEqual({ kind: "text", doc: { ...summary, doc_id: "gdrive:work:sheet1" }, text: "hello" });
 
     const noTabRes = await req("/api/docs/item?id=doc1");
     expect(noTabRes.status).toBe(200);

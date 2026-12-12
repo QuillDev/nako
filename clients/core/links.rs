@@ -86,7 +86,7 @@ pub fn preview_link(href: &str, origin: &str) -> Option<(String, String)> {
     let base = url::Url::parse(origin).ok()?;
     let url = base.join(href).ok()?;
     if url.origin() != base.origin()
-        || url.path() != "/api/file"
+        || url.path() != crate::api::FILE_PATH
         || url.query_pairs().any(|(k, v)| k == "download" && v == "1")
     {
         return None;
@@ -94,7 +94,7 @@ pub fn preview_link(href: &str, origin: &str) -> Option<(String, String)> {
     let (_, path) = url.query_pairs().find(|(k, _)| k == "path")?;
     let name = chat_filename(&path);
     let query = url.query()?;
-    previewable_file(name).then(|| (format!("/api/file?{query}"), name.to_owned()))
+    previewable_file(name).then(|| (format!("{}?{query}", crate::api::FILE_PATH), name.to_owned()))
 }
 
 /// Known chats, groups and files for resolving references in a transcript.

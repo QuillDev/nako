@@ -2,8 +2,11 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod auth;
+#[path = "transport.rs"]
+mod api;
 mod backend;
 mod config;
+#[allow(dead_code)]
 mod contracts;
 mod dictation;
 mod icons;

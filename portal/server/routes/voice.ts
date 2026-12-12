@@ -3,7 +3,8 @@ import { join } from "node:path";
 import type { AgentLink } from "../agent-link.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 import { fileReply } from "../file-reply.ts";
-import { httpError, json, jsonObject, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { DictationQuery, DictationUpdate, VoiceActive, VoiceProviderPut, VoiceSpeed } from "../contracts/voice.ts";
+import { httpError, json, jsonObject, readBody, readJson, readQuery, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
 import { Dictation, MAX_AUDIO_BYTES } from "../voice/dictation.ts";
 import { ClipMissing, kinds, Voice } from "../voice/voice.ts";
@@ -34,12 +35,11 @@ export function voiceRoutes(
     });
     return json({ ...saved, providers: saved.providers.map(withPresence), kinds: kinds().map(withPresence) });
   };
-  const body = async (request: Request) => jsonObject(await readJson(request));
   return {
     "GET /api/voice": settings,
     "POST /api/voice/providers": async (request, params) => {
       signedIn(request);
-      voice.putProvider(await body(request));
+      voice.putProvider(await readBody(request, VoiceProviderPut, "Unknown voice provider"));
       return settings(request, params);
     },
     "POST /api/voice/providers/{provider}/remove": (request, params) => {
@@ -49,14 +49,17 @@ export function voiceRoutes(
     },
     "POST /api/voice/active": async (request, params) => {
       signedIn(request);
-      const data = await body(request);
-      voice.setActive(data.active === null || data.active === undefined ? null : String(data.active));
+      const body = jsonObject(await readJson(request));
+      // Earlier Rune builds called this field id.
+      const parsed = VoiceActive.safeParse({ active: "active" in body ? body.active : body.id ?? null });
+      if (!parsed.success) throw new BadRequestError("Unknown voice provider");
+      voice.setActive(parsed.data.active);
       return settings(request, params);
     },
     "POST /api/voice/speed": async (request, params) => {
       signedIn(request);
-      const data = await body(request);
-      voice.setSpeed(data.speed ?? 0);
+      const { speed } = await readBody(request, VoiceSpeed, "Pick one of the listed speeds");
+      voice.setSpeed(speed);
       return settings(request, params);
     },
     "GET /api/voice/clips/{clip}": (request, { clip }) => {
@@ -72,13 +75,12 @@ export function voiceRoutes(
     },
     "GET /api/dictation": async (request) => {
       signedIn(request);
-      const url = new URL(request.url);
-      const includeModels = url.searchParams.get("models") === "1";
+      const includeModels = readQuery(request, DictationQuery).models === "1";
       return json(await stt.state({ includeModels }));
     },
     "POST /api/dictation": async (request) => {
       signedIn(request);
-      return json(await stt.update(await body(request)));
+      return json(await stt.update(await readBody(request, DictationUpdate, "Invalid dictation settings")));
     },
     "POST /api/dictation/transcribe": async (request) => {
       signedIn(request);

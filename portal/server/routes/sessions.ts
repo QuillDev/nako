@@ -1,6 +1,9 @@
 /** Public chat routes: session list, paged transcripts, chat edits, and transcript-shown files. */
 import type { z } from "zod";
+import { AnswerRequest, ReplyVote, SessionCommand } from "../contracts/threads.ts";
 import { Acknowledged, ArchiveSession, ArchivedSession, OpenSession, PinSession, RenameSession, SessionRow, SnoozeSession, SnoozedSession } from "../contracts.ts";
+import { FileQuery, PageQuery } from "../contracts/chat.ts";
+import { ModelSelection } from "../contracts/models.ts";
 import { realpathSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import type { PortalState } from "../../../agent/src/state.ts";
@@ -9,7 +12,7 @@ import { ChatRefs } from "../chat-refs.ts";
 import { BadRequestError } from "../errors.ts";
 import type { Hub, ListedSession, SessionPage } from "../hub/api.ts";
 import { fallbackThreadStatus, type GroupInspector, type Thread } from "../overview/overview.ts";
-import { httpError, json, jsonObject as object, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { httpError, json, readBody, readQuery, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { StateDbPool } from "../state-db.ts";
 import type { Store } from "../store/store.ts";
 import { shownFiles } from "../../../agent/src/transcript/media.ts";
@@ -27,12 +30,6 @@ export type Inspector = Pick<GroupInspector, "available" | "inspectChats" | "ses
 export type SessionsOptions = { stateDb: StateDbPool; inspector?: Inspector | null; chatRefs?: ChatRefs | null; clock?: () => number };
 
 export const SHOWN_FILES_TTL = 30;
-
-async function bodyFor<T>(request: Request, schema: z.ZodType<T>) {
-  const result = schema.safeParse(await readJson(request));
-  if (!result.success) throw new BadRequestError("Invalid session update");
-  return result.data;
-}
 
 function parseIndex(raw: string): number {
   if (!/^\d+$/.test(raw)) throw new BadRequestError("bad transcript position");
@@ -168,9 +165,9 @@ export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, s
       signedIn(request);
       const session = params.session!;
       if (!SESSION_ID.test(session)) throw new BadRequestError("bad session id");
-      const query = new URL(request.url).searchParams;
-      const position = (key: string) => (query.has(key) ? parseIndex(query.get(key)!) : null);
-      const before = position("before"), since = position("since");
+      const query = readQuery(request, PageQuery);
+      const before = query.before === undefined ? null : parseIndex(query.before);
+      const since = query.since === undefined ? null : parseIndex(query.since);
       const opened = await shown.page(hub, session, since === null ? before : null, since || null);
       const liveSession = typeof opened.moved_to === "string" ? opened.moved_to : session;
       if (hub.connected && (hub.inboxes === null || hub.inboxes.has(liveSession))) {
@@ -238,7 +235,7 @@ export function sessionWriteRoutes(store: Store, origin: Origin, hub: WritesHub)
       const session = target(params);
       await sessionModel(session);
       if (hub.running.has(session)) throw httpError(409, "Wait for this turn to finish");
-      return json(await hub.setSessionModel(session, await readJson(request)));
+      return json(await hub.setSessionModel(session, await readBody(request, ModelSelection)));
     },
     "GET /api/sessions/{session}/processes": async (request, params) => {
       signedIn(request);
@@ -255,8 +252,8 @@ export function sessionWriteRoutes(store: Store, origin: Origin, hub: WritesHub)
     "POST /api/sessions/{session}/command": async (request, params) => {
       signedIn(request);
       const session = target(params);
-      const body = object(await readJson(request));
-      return json(await hub.command(session, typeof body.text === "string" ? body.text : ""));
+      const { text } = await readBody(request, SessionCommand, "Write a command");
+      return json(await hub.command(session, text));
     },
     "POST /api/sessions/{session}/stop": async (request, params) => {
       signedIn(request);
@@ -265,26 +262,26 @@ export function sessionWriteRoutes(store: Store, origin: Origin, hub: WritesHub)
     "POST /api/sessions/{session}/archive": async (request, params) => {
       signedIn(request);
       const session = target(params);
-      const { archived } = await bodyFor(request, ArchiveSession);
+      const { archived } = await readBody(request, ArchiveSession, "Invalid session update");
       return json(Acknowledged.parse(await hub.archive(session, archived)));
     },
     "POST /api/sessions/{session}/snooze": async (request, params) => {
       signedIn(request);
       const session = target(params);
-      const { until } = await bodyFor(request, SnoozeSession);
+      const { until } = await readBody(request, SnoozeSession, "Invalid session update");
       return json(Acknowledged.parse(await hub.snooze(session, until)));
     },
     "POST /api/sessions/{session}/pin": async (request, params) => {
       signedIn(request);
       const session = target(params);
-      const { pinned } = await bodyFor(request, PinSession);
+      const { pinned } = await readBody(request, PinSession, "Invalid session update");
       await hub.pin(session, pinned);
       return json(Acknowledged.parse({ ok: true }));
     },
     "POST /api/sessions/{session}/title": async (request, params) => {
       signedIn(request);
       const session = target(params);
-      const body = await bodyFor(request, RenameSession);
+      const body = await readBody(request, RenameSession, "Invalid session update");
       const title = Array.from(body.title.trim()).slice(0, TITLE_MAX).join("");
       if (!title) throw new BadRequestError("Give it a title");
       return json(Acknowledged.parse(await hub.rename(session, title)));
@@ -299,19 +296,16 @@ export function sessionWriteRoutes(store: Store, origin: Origin, hub: WritesHub)
       signedIn(request);
       const session = params.session!;
       if (!SESSION_ID.test(session)) throw new BadRequestError("bad session id");
-      const body = object(await readJson(request));
-      const row = body.row_id, vote = body.vote;
-      if (typeof row !== "number" || !Number.isInteger(row) || (vote !== 1 && vote !== -1 && vote !== 0)) {
-        throw new BadRequestError("Give a reply and a vote");
-      }
+      const { row_id: row, vote } = await readBody(request, ReplyVote, "Give a reply and a vote");
+      if (vote !== 1 && vote !== -1 && vote !== 0) throw new BadRequestError("Give a reply and a vote");
       await votes("set_vote", session, row, vote);
       return json({ ok: true });
     },
     "POST /api/requests/{request}": async (request, params) => {
       signedIn(request);
-      const body = object(await readJson(request));
+      const { result } = await readBody(request, AnswerRequest, "Answer the request first");
       if (!hub.connected) throw new LinkConnectionError("offline");
-      return json(await hub.answer(params.request!, body.result ?? {}));
+      return json(await hub.answer(params.request!, result));
     },
   };
 }
@@ -382,20 +376,20 @@ export function fileRoutes(store: Store, origin: Origin, hub: FileHub, shown: Sh
   return {
     "GET /api/file": async (request) => {
       requireLogin(store, request, cookie);
-      const query = new URL(request.url).searchParams;
-      const session = query.get("session") ?? "", raw = query.get("path") ?? "";
+      const query = readQuery(request, FileQuery, () => httpError(404));
+      const { session, path: raw } = query;
       if (!SESSION_ID.test(session)) throw httpError(404);
       if (!hub.connected) throw new LinkConnectionError("offline");
       if (!raw.startsWith("/") && !raw.startsWith("~/")) throw httpError(404);
       const path = expandedPath(raw);
-      const row = query.get("row");
+      const row = query.row ?? null;
       const before = row === null ? null : Math.min(Number.MAX_SAFE_INTEGER, parseIndex(row) + 1);
       if (!shown.has(session, raw)) {
         await shown.page(hub, session, before, null);
         if (!shown.has(session, raw)) throw httpError(404);
       }
       if (!readable(path)) throw httpError(404);
-      return shownFileResponse(request, path, raw, query.get("download") === "1");
+      return shownFileResponse(request, path, raw, query.download === "1");
     },
   };
 }

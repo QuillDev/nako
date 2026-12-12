@@ -89,7 +89,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
         .docs
         .content
         .as_ref()
-        .map(|c| c.doc.name.as_str())
+        .map(|c| c.doc().name.as_str())
         .or_else(|| {
             let id = s.docs.active_doc_id.as_deref()?;
             s.docs
@@ -434,29 +434,30 @@ fn docs_reader(
 }
 
 fn render_doc_content(s: &AppState, mut col_el: El, content: &DocContentResponse, k: &Kit) -> El {
+    let doc = content.doc();
     let mut meta = row().w_full().flex_wrap().center_y().gap(8.0);
-    if !content.doc.folder_path.is_empty() {
+    if !doc.folder_path.is_empty() {
         meta = meta.child(
-            Badge::new(&content.doc.folder_path)
+            Badge::new(&doc.folder_path)
                 .variant(BadgeVariant::Subtle)
                 .build(k),
         );
     }
-    if !content.doc.doc_type.is_empty() {
+    if !doc.doc_type.is_empty() {
         meta = meta.child(
-            Badge::new(&content.doc.doc_type)
+            Badge::new(&doc.doc_type)
                 .variant(BadgeVariant::Subtle)
                 .build(k),
         );
     }
-    if !content.doc.modified_time.is_empty() {
+    if !doc.modified_time.is_empty() {
         meta = meta.child(
-            text(format!("Updated {}", content.doc.modified_time))
+            text(format!("Updated {}", doc.modified_time))
                 .font(k.ty.small)
                 .color(k.c.text_faint),
         );
     }
-    for remote in &content.doc.remotes {
+    for remote in &doc.remotes {
         let url = remote.url.clone();
         meta = meta.child(
             Button::new(&remote.label)
@@ -471,23 +472,24 @@ fn render_doc_content(s: &AppState, mut col_el: El, content: &DocContentResponse
 
     col_el = col_el
         .child(
-            text(&content.doc.name)
+            text(&doc.name)
                 .font(k.ty.body_medium)
                 .color(k.c.text_base)
                 .wrap(),
         )
         .child(meta);
 
-    if let Some(ref tabs) = content.tabs
+    if let DocContentResponse::Sheet {
+        tabs, active_tab, ..
+    } = content
         && !tabs.is_empty()
     {
         let labels: Vec<String> = tabs.iter().map(|t| t.title.clone()).collect();
-        let active_idx = content
-            .active_tab
-            .as_deref()
-            .and_then(|at| tabs.iter().position(|t| t.title == at))
+        let active_idx = tabs
+            .iter()
+            .position(|t| t.title == *active_tab)
             .or(Some(0));
-        let doc_id = content.doc.doc_id.clone();
+        let doc_id = doc.doc_id.clone();
         let tab_titles = labels.clone();
         col_el = col_el.child(
             SegmentedControl::new(&labels, active_idx)
@@ -506,15 +508,19 @@ fn render_doc_content(s: &AppState, mut col_el: El, content: &DocContentResponse
         );
     }
 
-    if let Some(ref md) = content.markdown
+    if let DocContentResponse::Markdown { markdown: md, .. }
+    | DocContentResponse::Slides { markdown: md, .. } = content
         && !md.trim().is_empty()
     {
         let refs = Rc::new(RefLookup::from_state(s));
         col_el = col_el.child(
             chat::portal_markdown(md, false, None, false, &refs, k)
-                .key(format!("doc-md-{}", content.doc.doc_id)),
+                .key(format!("doc-md-{}", doc.doc_id)),
         );
-    } else if let Some(ref rows) = content.rows {
+    } else if let DocContentResponse::Sheet {
+        rows, truncated, ..
+    } = content
+    {
         let mut table = col()
             .w_full()
             .gap(4.0)
@@ -541,7 +547,7 @@ fn render_doc_content(s: &AppState, mut col_el: El, content: &DocContentResponse
                     ),
             );
         }
-        if content.truncated.unwrap_or(false) {
+        if *truncated {
             table = table.child(
                 text("(table truncated)")
                     .font(k.ty.small)
@@ -549,7 +555,7 @@ fn render_doc_content(s: &AppState, mut col_el: El, content: &DocContentResponse
             );
         }
         col_el = col_el.child(table);
-    } else if let Some(ref plain) = content.text {
+    } else if let DocContentResponse::Text { text: plain, .. } = content {
         col_el = col_el.child(
             text(plain)
                 .font(k.ty.body)
@@ -557,7 +563,7 @@ fn render_doc_content(s: &AppState, mut col_el: El, content: &DocContentResponse
                 .wrap()
                 .selectable(true),
         );
-    } else if let Some(ref slides) = content.slides {
+    } else if let DocContentResponse::Slides { slides, .. } = content {
         for slide in slides {
             col_el = col_el.child(
                 col()

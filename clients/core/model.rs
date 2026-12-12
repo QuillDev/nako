@@ -1,12 +1,23 @@
 pub use crate::contracts::{
     AgentBuild, ArchivedSession, ChatGroup, HistoryMessage, Live, LiveMessage, LiveTool, Me,
-    OpenSession, PortalRequest, PullLink, QueuedMessage, SessionRow, SnoozedSession,
+    OpenSession, PortalRequest, QueuedMessage, SessionRow, SnoozedSession,
 };
-use crate::contracts::ToolState;
+pub use crate::contracts::{ModelPicks, ModelPreset, ModelPresetPick, ModelProvider, ModelSelection};
+use crate::contracts::{DefaultModel, GroupStatus, ModelRoute, SaveModelPreset, SessionModel, SlackJudge, ToolState};
 use chrono::Datelike;
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+impl crate::contracts::CreatedSession {
+    pub fn into_session(self) -> String {
+        use crate::contracts::CreatedDelivery::*;
+        match self {
+            Self::CreatedConfirmation(confirmation) => confirmation.session,
+            Self::CreatedDelivery(
+                Queued { session, .. } | Started { session, .. } | Stopped { session } | Sent { session },
+            ) => session,
+        }
+    }
+}
 
 pub const GROUP_COLORS: &[&str] = &[
     "blue", "green", "yellow", "orange", "red", "teal", "purple", "grey",
@@ -133,16 +144,7 @@ pub enum AppUpdateState {
 }
 
 /// Installed Nako server/portal release state from `GET /api/release`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(default)]
-pub struct ServerReleaseState {
-    pub installed: Option<String>,
-    pub latest: Option<String>,
-    pub available: bool,
-    pub updating: bool,
-    pub error: Option<String>,
-    pub changes: Option<Vec<String>>,
-}
+pub use crate::contracts::ServerReleaseState;
 
 /// Short-lived status for a manual server release check (`GET /api/release?check=1`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -161,94 +163,20 @@ pub struct RunningServerUpdate {
     pub to: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct PreviewLink {
-    pub label: String,
-    pub url: String,
-}
+pub use crate::contracts::{
+    BackgroundProcess, GroupArchiveIdleResult, GroupCounts, GroupOverviewData, GroupThread,
+};
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct AttachedLink {
-    pub label: String,
-    pub url: String,
-    pub kind: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct ThreadParent {
-    pub id: String,
-    pub title: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct GroupThread {
-    pub id: String,
-    pub title: String,
-    pub status: String,
-    pub task_state: Option<String>,
-    pub reason: String,
-    pub activity: String,
-    pub summary: String,
-    pub last_active: f64,
-    pub started_at: f64,
-    pub message_count: usize,
-    pub pinned: bool,
-    pub archived: bool,
-    pub background: bool,
-    pub is_lead: Option<bool>,
-    pub prs: Vec<PullLink>,
-    pub previews: Vec<PreviewLink>,
-    pub branch: Option<String>,
-    pub links: Vec<AttachedLink>,
-    pub parent: Option<ThreadParent>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct GroupCounts {
-    pub total: usize,
-    pub active: usize,
-    pub background: usize,
-    pub needs_you: usize,
-    pub working: usize,
-    pub waiting: usize,
-    pub idle: usize,
-    pub done: usize,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct GroupOverviewData {
-    pub group: ChatGroup,
-    pub lead_session: Option<String>,
-    pub lead: Option<GroupThread>,
-    pub children: Vec<GroupThread>,
-    pub now: f64,
-    pub read_only: bool,
-    pub counts: GroupCounts,
-    pub child_counts: GroupCounts,
-    pub threads: Vec<GroupThread>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct GroupArchiveTarget {
-    pub id: String,
-    pub title: String,
-    pub status: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct GroupArchiveIdleResult {
-    pub dry_run: bool,
-    pub read_only: bool,
-    pub targets: Vec<GroupArchiveTarget>,
-    pub archived: Vec<String>,
+impl From<crate::contracts::GroupSummary> for ChatGroup {
+    fn from(group: crate::contracts::GroupSummary) -> Self {
+        ChatGroup {
+            id: group.id,
+            name: group.name,
+            color: group.color,
+            goal: group.goal,
+            lead_session: group.lead_session,
+        }
+    }
 }
 
 impl SessionRow {
@@ -276,13 +204,7 @@ pub struct SnoozePreset {
     pub until: f64,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct CommandItem {
-    pub name: String,
-    pub description: String,
-    pub skill: bool,
-}
+pub use crate::contracts::CommandItem;
 
 impl PortalRequest {
     pub fn id(&self) -> &str {
@@ -583,81 +505,72 @@ pub fn merge_session_page(
     prefix
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct BackgroundProcess {
-    pub id: String,
-    pub command: String,
-    pub label: String,
-    pub cwd: Option<String>,
-    pub running: bool,
-    pub ended: Option<String>,
-    pub started_at: f64,
-    pub exited_at: Option<f64>,
-    pub exit_code: Option<i32>,
-    pub notify: bool,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct ModelProvider {
-    pub provider: String,
-    pub label: String,
-    pub models: Vec<String>,
-    pub icon: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, Default)]
 pub struct ModelChoice {
     pub provider: String,
     pub model: String,
-    #[serde(rename = "presetId")]
     pub preset_id: Option<String>,
     pub providers: Option<Vec<ModelProvider>>,
     pub effort: Option<String>,
     pub speed: Option<String>,
-    pub efforts: Option<Vec<String>>,
-    pub speeds: Option<Vec<String>>,
     pub overridden: Option<bool>,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct ModelSelection {
-    #[serde(rename = "presetId", skip_serializing_if = "Option::is_none")]
-    pub preset_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub speed: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reset: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub confirm: Option<String>,
+impl From<DefaultModel> for ModelChoice {
+    fn from(m: DefaultModel) -> Self {
+        Self {
+            provider: m.provider,
+            model: m.model,
+            preset_id: m.preset_id,
+            providers: Some(m.providers),
+            effort: m.effort,
+            speed: Some(m.speed),
+            overridden: None,
+        }
+    }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ModelPresetPick {
-    pub provider: String,
-    pub model: String,
-    pub effort: String,
-    pub speed: String,
+impl From<SessionModel> for ModelChoice {
+    fn from(m: SessionModel) -> Self {
+        Self {
+            provider: m.provider,
+            model: m.model,
+            preset_id: m.preset_id,
+            providers: None,
+            effort: m.effort,
+            speed: Some(m.speed),
+            overridden: Some(m.overridden),
+        }
+    }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ModelPreset {
-    pub id: String,
-    pub name: String,
-    pub icon: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<String>,
-    pub pick: ModelPresetPick,
+impl From<SlackJudge> for ModelChoice {
+    fn from(j: SlackJudge) -> Self {
+        Self {
+            provider: j.provider,
+            model: j.model,
+            preset_id: j.preset_id,
+            providers: Some(j.providers),
+            ..Default::default()
+        }
+    }
+}
+
+impl From<ModelPreset> for SaveModelPreset {
+    fn from(p: ModelPreset) -> Self {
+        Self {
+            id: p.id,
+            name: p.name,
+            icon: Some(p.icon),
+            instructions: p.instructions,
+            pick: ModelRoute {
+                provider: p.pick.provider,
+                model: p.pick.model,
+                effort: Some(p.pick.effort),
+                speed: Some(p.pick.speed),
+            },
+        }
+    }
 }
 
 impl ModelPreset {
@@ -689,12 +602,6 @@ pub fn compact_model_name(raw: &str) -> String {
     base.strip_prefix("claude-").unwrap_or(base).to_owned()
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct ModelPicks {
-    pub presets: Vec<ModelPreset>,
-}
-
 pub fn model_provider_key(provider: &str) -> &str {
     match provider {
         "claude-subscription-directsdk-experimental" | "claude-code" => "claude-subscription",
@@ -704,232 +611,23 @@ pub fn model_provider_key(provider: &str) -> &str {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct SearchHit {
-    pub id: String,
-    pub title: String,
-    pub snippet: String,
-    pub archived: bool,
-    pub at: f64,
-}
+pub use crate::contracts::SearchHit;
 
 // ── Settings data models ─────────────────────────────────────────────────────
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct ProfilesState {
-    pub profile: String,
-    pub profiles: Vec<String>,
-}
+pub use crate::contracts::ProfilesState;
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct Passkey {
-    pub id: String,
-    pub label: String,
-    pub current: Option<bool>,
-}
+pub use crate::contracts::Passkey;
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct SecretInfo {
-    pub name: String,
-    pub note: String,
-    pub origin: String,
-    pub created_at: f64,
-    pub updated_at: f64,
-}
+pub use crate::contracts::SecretInfo;
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct AgentErrorRow {
-    pub id: i64,
-    pub session: String,
-    pub title: Option<String>,
-    pub source: String,
-    pub at: f64,
-    pub tool: Option<String>,
-    pub kind: String,
-    pub detail: String,
-}
+pub use crate::contracts::{
+    AgentErrorRow, ErrorPage, GatewayLogPage, GatewayLogRow, TimingsPage, TurnStep, TurnTimeline,
+    TurnTimingRow, UsageAccount, UsageCredits, UsageData, UsageProvider, UsageResetOption,
+    UsageResets, UsageWindow,
+};
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct ErrorPage {
-    pub errors: Vec<AgentErrorRow>,
-    pub before: Option<i64>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct TurnTimingRow {
-    pub id: i64,
-    pub session: String,
-    pub title: Option<String>,
-    pub source: String,
-    pub at: f64,
-    pub ms: f64,
-    pub model: Option<String>,
-    pub rounds: i64,
-    pub outcome: String,
-    pub phases: HashMap<String, f64>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct TimingsPage {
-    pub turns: Vec<TurnTimingRow>,
-    pub before: Option<f64>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct TurnStep {
-    pub round: i64,
-    pub phase: String,
-    pub start: f64,
-    pub ms: f64,
-    pub tool: Option<String>,
-    #[serde(rename = "waitingOn")]
-    pub waiting_on: Option<String>,
-    pub failed: Option<bool>,
-    pub error: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct TurnTimeline {
-    pub id: i64,
-    pub session: String,
-    pub title: Option<String>,
-    pub at: f64,
-    pub ms: f64,
-    pub model: Option<String>,
-    pub rounds: i64,
-    pub outcome: String,
-    pub error: Option<String>,
-    pub steps: Vec<TurnStep>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct UsageResetOption {
-    pub id: String,
-    pub label: String,
-    pub available: f64,
-    pub usable: bool,
-    pub expires_at: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct UsageResets {
-    pub available: f64,
-    pub usable: bool,
-    pub account: Option<String>,
-    pub options: Option<Vec<UsageResetOption>>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct UsageWindow {
-    pub label: String,
-    pub used_percent: f64,
-    pub resets_at: Option<String>,
-    pub scope: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct UsageCredits {
-    pub balance: f64,
-    pub in_use: bool,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct UsageAccount {
-    pub label: String,
-    pub windows: Vec<UsageWindow>,
-    pub note: Option<String>,
-    pub credits: Option<UsageCredits>,
-    pub resets: Option<UsageResets>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct UsageProvider {
-    pub provider: String,
-    pub label: String,
-    pub accounts: Vec<UsageAccount>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct UsageData {
-    pub providers: Vec<UsageProvider>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct GatewayLogRow {
-    pub key: String,
-    pub platform: String,
-    pub channel: String,
-    pub channel_name: Option<String>,
-    pub message_id: String,
-    pub user_id: Option<String>,
-    pub user_name: Option<String>,
-    pub nako: bool,
-    pub text: String,
-    pub at: f64,
-    pub outcome: Option<String>,
-    pub reactions: Vec<String>,
-    pub edited: bool,
-    pub deleted: bool,
-    pub session: Option<String>,
-    pub backfilled: bool,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct GatewayLogPage {
-    pub rows: Vec<GatewayLogRow>,
-    pub before: Option<f64>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct ProviderAccount {
-    pub id: String,
-    pub label: String,
-    pub email: String,
-    pub plan: String,
-    pub signed_in: bool,
-    pub removable: Option<bool>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct ProviderInfo {
-    pub slug: String,
-    pub label: String,
-    pub description: String,
-    pub kind: String,
-    pub command: String,
-    pub connected: bool,
-    pub source: String,
-    pub env_var: String,
-    pub env_vars: Vec<String>,
-    pub signup_url: String,
-    pub accounts: Option<Vec<ProviderAccount>>,
-    pub login: Option<String>,
-    pub base_url: String,
-    pub models: Vec<String>,
-    pub has_key: bool,
-    pub icon: String,
-}
+pub use crate::contracts::{ProviderAccount, ProviderInfo};
 
 /// Saved custom provider icons are PNGs of at most this many bytes.
 pub const PROVIDER_ICON_MAX_BYTES: usize = 64 * 1024;
@@ -950,184 +648,53 @@ pub fn provider_icon_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Err("That icon is too detailed to fit in 64 KB.".to_owned())
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct ModuleField {
-    pub key: String,
-    pub label: String,
-    /// text, longtext, number, switch, list, secret or preset.
-    pub kind: String,
-}
+pub use crate::contracts::{ModuleField, ModuleFieldKind, ModuleValue};
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct ModuleInfo {
-    pub name: String,
-    pub title: String,
-    pub enabled: bool,
-    pub error: Option<String>,
-    pub fields: Vec<ModuleField>,
-    pub settings: Map<String, Value>,
-}
+pub use crate::contracts::ModuleInfo;
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct McpServer {
-    pub name: String,
-    pub url: String,
-    pub command: String,
-    pub args: Vec<String>,
-    pub env: Vec<String>,
-    pub auth: String,
-    pub enabled: bool,
-    pub plugin: String,
-    pub status: String,
-    pub error: String,
-    pub signed_in: bool,
-    pub picked: bool,
-    pub codex: String,
-    pub installing: bool,
-}
+pub use crate::contracts::{McpAuth, McpServer, McpStatus};
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct McpList {
-    pub servers: Vec<McpServer>,
-    pub codex: bool,
-}
+pub use crate::contracts::McpList;
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct McpCatalogEnv {
-    pub name: String,
-    pub prompt: String,
-    pub required: bool,
-    pub secret: bool,
-    pub saved: bool,
-}
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct McpCatalogEntry {
-    pub name: String,
-    pub description: String,
-    pub transport: String,
-    pub url: String,
-    pub command: String,
-    pub args: Vec<String>,
-    pub auth: String,
-    pub env: Vec<McpCatalogEnv>,
-    pub source: String,
-    pub post_install: String,
-    pub installed: bool,
-}
+pub use crate::contracts::McpCatalogEntry;
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct McpTool {
-    pub name: String,
-    pub description: String,
-    pub on: bool,
-}
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct McpTestResult {
-    pub ok: bool,
-    pub error: String,
-    pub tools: Vec<McpTool>,
-}
+pub use crate::contracts::McpTestResult;
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct DesktopInfo {
-    pub name: String,
-    pub state: String,
-    pub since: Option<f64>,
-    pub viewer: String,
-    pub owner_chat: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct EnvLink {
-    pub label: String,
-    pub url: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct EnvironmentItem {
-    pub name: String,
-    pub status: String,
-    pub detail: Option<String>,
-    pub session: Option<String>,
-    pub memory: Option<f64>,
-    pub links: Vec<EnvLink>,
-}
+pub use crate::contracts::{DesktopInfo, DesktopState};
 
 /// Memory and CPU use of the machine the portal runs on (`/api/machine-load`).
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct MachineLoad {
-    pub memory: MemoryLoad,
-    pub cpu: CpuLoad,
-    pub warn_at: f64,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct MemoryLoad {
-    pub used: f64,
-    pub total: f64,
-    pub percent: f64,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct CpuLoad {
-    pub percent: Option<f64>,
-}
+pub use crate::contracts::MachineLoad;
 
 /// Past this, a memory or CPU warning turns from amber to red.
 pub const LOAD_CRITICAL_AT: f64 = 90.0;
 /// Below this share of input tokens served from cache over six hours, a provider gets a warning.
 pub const CACHE_WARN_BELOW: f64 = 0.95;
 
-/// Each provider's cache hit rate over the past six hours, from `/api/model`.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct CacheRates {
-    #[serde(rename = "cacheRates6h")]
-    pub rates: Vec<CacheRate>,
-    pub providers: Vec<ModelProvider>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
+/// A provider's cache hit rate over the past six hours, from `/api/model`.
+#[derive(Clone, Debug, Default)]
 pub struct CacheRate {
-    pub provider: String,
     pub rate: f64,
     /// The provider's display name, filled in from `providers`.
-    #[serde(skip)]
     pub label: String,
 }
 
-impl CacheRates {
+impl DefaultModel {
     /// Providers below the warning line, lowest first, with their display names.
-    pub fn warnings(self) -> Vec<CacheRate> {
+    pub fn cache_warnings(self) -> Vec<CacheRate> {
         let mut low: Vec<CacheRate> = self
-            .rates
+            .cache_rates6h
             .into_iter()
             .filter(|r| r.rate < CACHE_WARN_BELOW)
-            .map(|mut r| {
-                r.label = self
+            .map(|r| CacheRate {
+                label: self
                     .providers
                     .iter()
                     .find(|p| p.provider == r.provider && !p.label.is_empty())
                     .map(|p| p.label.clone())
-                    .unwrap_or_else(|| r.provider.clone());
-                r
+                    .unwrap_or(r.provider),
+                rate: r.rate,
             })
             .collect();
         low.sort_by(|a, b| a.rate.total_cmp(&b.rate));
@@ -1184,69 +751,12 @@ pub fn load_alert(load: Option<&MachineLoad>, cache: &[CacheRate]) -> Option<Loa
     })
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct EnvironmentsData {
-    pub title: String,
-    pub environments: Vec<EnvironmentItem>,
-    pub links: Vec<EnvLink>,
-    pub can_stop: bool,
-}
+pub use crate::contracts::EnvironmentsData;
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct VoiceKindInfo {
-    pub kind: String,
-    pub label: String,
-    pub has_key: bool,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct VoiceProviderInfo {
-    pub id: String,
-    pub kind: String,
-    pub model: String,
-    pub voice: String,
-    pub voice_name: String,
-    pub has_key: bool,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct VoiceSettings {
-    pub active: Option<String>,
-    pub speed: f64,
-    pub kinds: Vec<VoiceKindInfo>,
-    pub providers: Vec<VoiceProviderInfo>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct DictationModel {
-    pub id: String,
-    pub name: String,
-    pub installed: bool,
-    pub verified: bool,
-    #[serde(rename = "downloadBytes")]
-    pub download_bytes: u64,
-    pub languages: Vec<String>,
-    #[serde(rename = "supportsLanguageDetection")]
-    pub supports_language_detection: bool,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct DictationState {
-    pub available: bool,
-    pub enabled: bool,
-    pub model: String,
-    pub language: String,
-    pub status: String,
-    pub progress: Option<f64>,
-    pub error: Option<String>,
-    pub models: Option<Vec<DictationModel>>,
-}
+pub use crate::contracts::{
+    DictationModel, DictationState, DictationStatus, DictationUpdate,
+    VoiceProviderInfo, VoiceSettings,
+};
 
 impl DictationState {
     pub fn is_active(&self) -> bool {
@@ -1255,112 +765,28 @@ impl DictationState {
 
     pub fn is_preparing(&self) -> bool {
         matches!(
-            self.status.as_str(),
-            "downloading" | "verifying" | "loading"
+            self.status,
+            DictationStatus::Downloading | DictationStatus::Verifying | DictationStatus::Loading
         )
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct DictationUpdate {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub language: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prepare: Option<bool>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct TranscribeResponse {
-    pub transcript: String,
-    #[serde(rename = "durationMs")]
-    pub duration_ms: u64,
-}
-
 // ── Docs models ──────────────────────────────────────────────────────────────
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct DocRemote {
-    pub kind: String,
-    pub label: String,
-    pub url: String,
-}
+pub use crate::contracts::{
+    DocContentResponse, DocSearchHit, DocSummary, DocsListResponse, DocsSearchResponse,
+};
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct DocSummary {
-    pub doc_id: String,
-    pub name: String,
-    pub doc_type: String,
-    pub folder_path: String,
-    pub modified_time: String,
-    pub last_synced_at: String,
-    pub remotes: Vec<DocRemote>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct DocsListResponse {
-    pub initialized: bool,
-    pub docs: Vec<DocSummary>,
-    pub synced_at: Option<String>,
-    pub healthy: bool,
-    pub sync_error: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct DocSheetTab {
-    pub title: String,
-    pub gid: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct DocSlide {
-    pub index: usize,
-    pub title: String,
-    pub asset: String,
-    pub notes: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct DocContentResponse {
-    pub kind: String,
-    pub doc: DocSummary,
-    pub markdown: Option<String>,
-    pub text: Option<String>,
-    pub tabs: Option<Vec<DocSheetTab>>,
-    pub active_tab: Option<String>,
-    pub rows: Option<Vec<Vec<String>>>,
-    pub truncated: Option<bool>,
-    pub slides: Option<Vec<DocSlide>>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct DocSearchHit {
-    pub doc_id: String,
-    pub name: String,
-    pub doc_type: String,
-    pub folder_path: String,
-    pub location: String,
-    pub heading: String,
-    pub tab: String,
-    pub snippet: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct DocsSearchResponse {
-    pub query: String,
-    pub results: Vec<DocSearchHit>,
+impl DocContentResponse {
+    pub fn doc(&self) -> &DocSummary {
+        match self {
+            Self::Markdown { doc, .. }
+            | Self::Slides { doc, .. }
+            | Self::Sheet { doc, .. }
+            | Self::Text { doc, .. }
+            | Self::Unsupported { doc } => doc,
+        }
+    }
 }
 
 // ── Transcript rendering models ──────────────────────────────────────────────
@@ -2264,9 +1690,9 @@ pub fn collect_peer_threads<'a>(
     let archivable = active
         .iter()
         .filter(|t| {
-            !t.is_lead.unwrap_or(false)
+            !t.is_lead
                 && !t.pinned
-                && matches!(t.status.as_str(), "idle" | "done")
+                && matches!(t.status, GroupStatus::Idle | GroupStatus::Done)
         })
         .count();
     (active, archived, archivable)
@@ -2280,9 +1706,9 @@ pub fn summarize_group_active_hint(active: &[&GroupThread], archived_count: usiz
             String::new()
         };
     }
-    let needs_you = active.iter().filter(|t| t.status == "needs_you").count();
-    let working = active.iter().filter(|t| t.status == "working").count();
-    let waiting = active.iter().filter(|t| t.status == "waiting").count();
+    let needs_you = active.iter().filter(|t| t.status == GroupStatus::NeedsYou).count();
+    let working = active.iter().filter(|t| t.status == GroupStatus::Working).count();
+    let waiting = active.iter().filter(|t| t.status == GroupStatus::Waiting).count();
     if needs_you > 0 && working > 0 {
         format!("{needs_you} needs you · {working} working")
     } else if needs_you > 0 {
@@ -2309,13 +1735,13 @@ pub fn format_group_span(seconds: f64) -> String {
     }
 }
 
-pub fn group_status_label(status: &str) -> &'static str {
+pub fn group_status_label(status: GroupStatus) -> &'static str {
     match status {
-        "needs_you" => "Needs you",
-        "working" => "Working",
-        "waiting" => "Waiting",
-        "done" => "Done",
-        _ => "Idle",
+        GroupStatus::NeedsYou => "Needs you",
+        GroupStatus::Working => "Working",
+        GroupStatus::Waiting => "Waiting",
+        GroupStatus::Done => "Done",
+        GroupStatus::Idle => "Idle",
     }
 }
 
@@ -2342,20 +1768,20 @@ mod tests {
 
     fn load(memory: f64, cpu: Option<f64>) -> MachineLoad {
         MachineLoad {
-            memory: MemoryLoad {
+            memory: crate::contracts::MemoryLoad {
                 used: 0.0,
                 total: 0.0,
                 percent: memory,
             },
-            cpu: CpuLoad { percent: cpu },
+            cpu: crate::contracts::CpuLoad { percent: cpu },
             warn_at: 75.0,
         }
     }
 
     #[test]
     fn cache_warns_only_below_95_percent_with_provider_names() {
-        let raw = r#"{"cacheRates6h":[{"provider":"alpha","rate":0.97},{"provider":"beta","rate":0.92},{"provider":"gamma","rate":0.5}],"providers":[{"provider":"beta","label":"Beta Cloud","models":[]}]}"#;
-        let warnings = serde_json::from_str::<CacheRates>(raw).unwrap().warnings();
+        let raw = r#"{"provider":"beta","model":"b1","speed":"","efforts":[],"speeds":[],"contextWindow":200000,"cacheRates6h":[{"provider":"alpha","rate":0.97},{"provider":"beta","rate":0.92},{"provider":"gamma","rate":0.5}],"providers":[{"provider":"beta","label":"Beta Cloud","models":["b1"],"catalog":[{"id":"b1","name":"B1","contextWindow":200000,"efforts":[],"speeds":[]}]}]}"#;
+        let warnings = serde_json::from_str::<DefaultModel>(raw).unwrap().cache_warnings();
         let shown: Vec<(&str, f64)> = warnings.iter().map(|w| (w.label.as_str(), w.rate)).collect();
         assert_eq!(shown, vec![("gamma", 0.5), ("Beta Cloud", 0.92)]);
     }
@@ -2363,7 +1789,6 @@ mod tests {
     #[test]
     fn footer_alert_picks_machine_load_before_cache_and_goes_red_at_90() {
         let cache = vec![CacheRate {
-            provider: "beta".into(),
             rate: 0.9,
             label: "Beta".into(),
         }];

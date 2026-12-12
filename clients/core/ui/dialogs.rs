@@ -1,4 +1,5 @@
 use crate::backend::BackendCmd;
+use crate::contracts::ProviderKind;
 use crate::icons;
 use crate::model::{
     AppUpdateState, ProviderInfo, SecretInfo, SnoozePresetKind, format_datetime, format_short_age,
@@ -924,7 +925,7 @@ fn build_provider_detail_dialog(
         hdr = hdr.child(mark);
     }
     hdr = hdr.child(
-        text(&prov.description)
+        text(prov.description.as_deref().unwrap_or(""))
             .font(k.ty.text_small)
             .color(k.c.text_muted)
             .wrap(),
@@ -1022,7 +1023,7 @@ fn build_provider_detail_dialog(
                 })
                 .build(k),
         );
-    } else if prov.kind == "key" {
+    } else if prov.kind == ProviderKind::Key {
         let slug_save = prov.slug.clone();
         let slug_save_btn = prov.slug.clone();
         let slug_rem = prov.slug.clone();
@@ -1049,7 +1050,10 @@ fn build_provider_detail_dialog(
                             el().grow(1.0).min_w(0.0).child(
                                 TextInput::new(&s.settings.provider_key_input)
                                     .width(None)
-                                    .placeholder(format!("Paste {}", prov.env_var))
+                                    .placeholder(format!(
+                                        "Paste {}",
+                                        prov.env_var.as_deref().unwrap_or("")
+                                    ))
                                     .label(format!("API key for {}", prov.label))
                                     .secure()
                                     .revealed(s.settings.provider_key_revealed)
@@ -1083,15 +1087,12 @@ fn build_provider_detail_dialog(
                             .build(k),
                         ),
                 );
-            if !prov.signup_url.is_empty() {
-                let signup = prov.signup_url.clone();
+            if let Some(signup) = prov.signup_url.clone().filter(|url| !url.is_empty()) {
                 body = body.child(
                     row().child(
                         Button::new(format!(
                             "Get one at {}",
-                            prov.signup_url
-                                .trim_start_matches("https://")
-                                .trim_end_matches('/')
+                            signup.trim_start_matches("https://").trim_end_matches('/')
                         ))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
@@ -1209,12 +1210,14 @@ fn build_add_provider_dialog(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &m
     if let Some(ref providers) = s.settings.providers {
         let matching: Vec<_> = providers
             .iter()
-            .filter(|p| p.kind != "custom")
+            .filter(|p| p.kind != ProviderKind::Custom)
             .filter(|p| {
                 q.is_empty()
                     || p.label.to_ascii_lowercase().contains(&q)
                     || p.slug.to_ascii_lowercase().contains(&q)
-                    || p.description.to_ascii_lowercase().contains(&q)
+                    || p.description
+                        .as_ref()
+                        .is_some_and(|d| d.to_ascii_lowercase().contains(&q))
             })
             .collect();
 
@@ -1320,7 +1323,7 @@ fn build_custom_provider_dialog(
             .as_ref()
             .and_then(|list| list.iter().find(|p| &p.slug == slug))
     });
-    let has_saved_key = saved.is_some_and(|p| p.has_key) && !st.custom_key_cleared;
+    let has_saved_key = saved.is_some_and(|p| p.has_key == Some(true)) && !st.custom_key_cleared;
 
     let icon_tile = el()
         .key("custom-provider-icon")

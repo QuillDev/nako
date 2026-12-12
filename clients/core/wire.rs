@@ -65,3 +65,11 @@ pub(super) fn integer<'de, D: Deserializer<'de>>(d: D) -> Result<i64, D::Error> 
 pub(super) fn optional_integer<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
     integer(d).map(Some)
 }
+
+pub(super) fn nullable_integer<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    let value = Option::<i64>::deserialize(d)?;
+    if value.is_some_and(|v| v.unsigned_abs() >= 1 << 53) {
+        return Err(D::Error::custom("expected safe integer"));
+    }
+    Ok(value)
+}

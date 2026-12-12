@@ -2,7 +2,7 @@ use super::{section_heading, setting_row};
 use crate::backend::BackendCmd;
 use crate::dictation::{dictation_model_label, dictation_status_text};
 use crate::icons;
-use crate::model::{DictationState, DictationUpdate, ModelChoice, ModelPreset, ModelSelection};
+use crate::model::{DictationState, DictationStatus, DictationUpdate, ModelChoice, ModelPreset, ModelSelection};
 use crate::state::{ActivePopover, AppState, short_model_name};
 use crate::ui::preset_picker::{self, PresetPickerConfig, PresetPickerReset};
 use rune::{Color, El, ScrollSpec, TextEdit, col, icon, row, text};
@@ -520,7 +520,7 @@ fn dictation_model_row(
 
     let mut controls = row().center_y().gap(8.0);
 
-    if let Some(status_text) = dictation_status_text(&dict.status, dict.progress) {
+    if let Some(status_text) = dictation_status_text(dict.status.as_str(), dict.progress) {
         controls = controls.child(
             row()
                 .center_y()
@@ -530,7 +530,7 @@ fn dictation_model_row(
         );
     }
 
-    if dict.status == "error" {
+    if dict.status == DictationStatus::Error {
         if let Some(ref err) = dict.error
             && !err.is_empty()
         {

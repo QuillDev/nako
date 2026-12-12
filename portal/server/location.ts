@@ -1,4 +1,6 @@
 /** Latest phone-reported location, on-demand refresh over the live socket, and HTTP routes. */
+import type { z } from "zod";
+import { ReportLocation, type LocationFix as LocationFixSchema, type LocationSnapshot as LocationSnapshotSchema } from "./contracts/devices.ts";
 import { BadRequestError, isRecord } from "./errors.ts";
 import type { Hub } from "./hub/api.ts";
 import { json, jsonObject, readJson, requireLogin, type Handler, type Origin } from "./reply.ts";
@@ -8,25 +10,32 @@ const META_KEY = "location";
 const MAX_PROVIDER = 32;
 export const DEFAULT_REFRESH_TIMEOUT_MS = 4000;
 
-export type LocationFix = {
-  lat: number;
-  lon: number;
-  accuracy: number | null;
-  captured_at: number;
-  received_at: number;
-  provider: string | null;
-};
+export type LocationFix = z.infer<typeof LocationFixSchema>;
 
-export type LocationSnapshot = {
-  location: LocationFix | null;
-  age_seconds: number | null;
-};
+export type LocationSnapshot = z.infer<typeof LocationSnapshotSchema>;
 
 export type LocationRefreshResult = LocationSnapshot & {
   refreshed: boolean;
 };
 
 type LocationHub = Pick<Hub, "clients" | "broadcast">;
+
+const REPORT_ERRORS = {
+  lat: "lat must be a number between -90 and 90",
+  lon: "lon must be a number between -180 and 180",
+  accuracy: "accuracy must be a non-negative number",
+  captured_at: "captured_at must be a positive unix timestamp in seconds",
+  provider: "provider must be a string",
+};
+
+/** Reads a phone's report, naming the first field it got wrong. */
+function readReport(raw: unknown): z.infer<typeof ReportLocation> {
+  const body = jsonObject(raw);
+  const parsed = ReportLocation.safeParse({ ...body, captured_at: body.captured_at ?? body.capturedAt });
+  if (parsed.success) return parsed.data;
+  const field = parsed.error.issues[0]?.path[0];
+  throw new BadRequestError(typeof field === "string" && field in REPORT_ERRORS ? REPORT_ERRORS[field as keyof typeof REPORT_ERRORS] : "Invalid location");
+}
 
 function parseFix(raw: unknown): LocationFix | null {
   if (!isRecord(raw)) return null;
@@ -57,37 +66,25 @@ export class LocationTracker {
     return { location: fix, age_seconds: Math.max(0, Math.round(this.clock() - fix.captured_at)) };
   }
 
-  record(raw: unknown): LocationSnapshot {
-    const body = jsonObject(raw);
-    const lat = body.lat;
-    const lon = body.lon;
-    if (typeof lat !== "number" || !Number.isFinite(lat) || lat < -90 || lat > 90) {
-      throw new BadRequestError("lat must be a number between -90 and 90");
-    }
-    if (typeof lon !== "number" || !Number.isFinite(lon) || lon < -180 || lon > 180) {
-      throw new BadRequestError("lon must be a number between -180 and 180");
-    }
+  record(body: z.infer<typeof ReportLocation>): LocationSnapshot {
+    const { lat, lon } = body;
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90) throw new BadRequestError(REPORT_ERRORS.lat);
+    if (!Number.isFinite(lon) || lon < -180 || lon > 180) throw new BadRequestError(REPORT_ERRORS.lon);
     let accuracy: number | null = null;
     if (body.accuracy !== undefined && body.accuracy !== null) {
-      if (typeof body.accuracy !== "number" || !Number.isFinite(body.accuracy) || body.accuracy < 0) {
-        throw new BadRequestError("accuracy must be a non-negative number");
-      }
+      if (!Number.isFinite(body.accuracy) || body.accuracy < 0) throw new BadRequestError(REPORT_ERRORS.accuracy);
       accuracy = Math.round(body.accuracy * 10) / 10;
     }
     const now = this.clock();
-    const rawCaptured = body.captured_at ?? body.capturedAt;
+    const rawCaptured = body.captured_at;
     let capturedAt = now;
     if (rawCaptured !== undefined && rawCaptured !== null) {
-      if (typeof rawCaptured !== "number" || !Number.isFinite(rawCaptured) || rawCaptured <= 0) {
-        throw new BadRequestError("captured_at must be a positive unix timestamp in seconds");
-      }
+      if (!Number.isFinite(rawCaptured) || rawCaptured <= 0) throw new BadRequestError(REPORT_ERRORS.captured_at);
       // Guard against millisecond timestamps or far-future clock skew.
       const seconds = rawCaptured > 1e12 ? rawCaptured / 1000 : rawCaptured;
       capturedAt = Math.min(seconds, now + 60);
     }
-    const provider = typeof body.provider === "string" && body.provider.trim()
-      ? body.provider.trim().slice(0, MAX_PROVIDER)
-      : null;
+    const provider = body.provider?.trim() ? body.provider.trim().slice(0, MAX_PROVIDER) : null;
 
     const fix: LocationFix = {
       lat,
@@ -139,7 +136,7 @@ export function locationRoutes(store: Store, origin: Origin, tracker: LocationTr
   };
   return {
     "GET /api/location": auth(() => json(tracker.read())),
-    "POST /api/location": auth(async (request) => json(tracker.record(await readJson(request)))),
+    "POST /api/location": auth(async (request) => json(tracker.record(readReport(await readJson(request))))),
     "DELETE /api/location": auth(() => {
       tracker.clear();
       return json({ ok: true });

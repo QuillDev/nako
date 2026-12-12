@@ -1,0 +1,77 @@
+/** Settings > Secrets, Modules and MCP servers routes shared with Rune. */
+import { z } from "zod";
+import { Acknowledged } from "../contracts.ts";
+
+const text = z.string();
+const id = text.min(1);
+const flag = z.boolean();
+const time = z.number();
+
+export const SecretInfo = z.object({ name: text, note: text, origin: text, created_at: time, updated_at: time });
+export const SecretValue = z.object({ name: text, value: text });
+export const SecretWrite = z.object({ value: text, note: text.nullish() });
+export const SecretRemoval = z.object({ removed: flag });
+
+export const ModuleFieldKind = z.enum(["text", "longtext", "number", "switch", "list", "secret", "preset"]);
+export const ModuleField = z.object({ key: text, label: text, kind: ModuleFieldKind });
+/** A module setting's value: text, longtext, secret and preset are text, switch a flag, list a list of text. */
+export const ModuleValue = z.union([text, z.number(), flag, text.array()]);
+/** `settings` holds null for a setting with no saved value and no default. */
+export const ModuleInfo = z.object({
+  name: text, title: text, enabled: flag, error: text.nullable(), fields: ModuleField.array(),
+  settings: z.record(text, ModuleValue.nullable()),
+});
+export const ModuleChange = z.object({ enabled: flag.optional(), settings: z.record(text, ModuleValue).optional() });
+
+export const McpAuth = z.enum(["none", "header", "oauth"]);
+export const McpStatus = z.enum(["connected", "connecting", "failed", "disabled", "lazy", "configured", "installing"]);
+export const McpServer = z.object({
+  name: text, url: text, command: text, args: text.array(), env: text.array(), auth: McpAuth, enabled: flag, plugin: text,
+  status: McpStatus, error: text, signed_in: flag, picked: flag, codex: text, installing: flag,
+});
+export const McpList = z.object({ servers: McpServer.array(), codex: flag });
+export const McpCatalogEnv = z.object({ name: text, prompt: text, required: flag, secret: flag, saved: flag });
+export const McpCatalogEntry = z.object({
+  name: text, description: text, transport: text, url: text, command: text, args: text.array(), auth: text,
+  env: McpCatalogEnv.array(), source: text, post_install: text, installed: flag,
+});
+export const McpInstall = z.object({ env: z.record(text, text).optional() });
+export const McpAuthOptions = z.object({ type: text });
+export const McpAuthInput = z.union([text, McpAuthOptions]);
+/** `token` becomes a bearer Authorization header; `auth` is the server config's auth mode, like "oauth". */
+export const McpServerSpec = z.object({
+  name: id, url: text.optional(), command: text.optional(), args: text.array().optional(), env: z.record(text, text).optional(),
+  auth: McpAuthInput.optional(), token: text.optional(),
+});
+export const McpServerName = z.object({ name: text });
+export const McpEnabled = z.object({ enabled: flag });
+export const McpToolSelection = z.object({ tools: text.array(), on: text.array() });
+export const McpTool = z.object({ name: text, description: text, on: flag });
+export const McpTestResult = z.object({ ok: flag, error: text, tools: McpTool.array() });
+export const McpSigninStatus = z.enum(["authorization_required", "approved", "error", "cancelled"]);
+/** `paste`: the server redirects to this machine, so the Portal takes the pasted-back link instead. */
+export const McpSignin = z.object({
+  flow_id: text, server_name: text, status: McpSigninStatus, authorization_url: text.nullable(), error: text.nullable(), paste: flag,
+});
+export const McpOauthCallbackQuery = z.object({ code: text.optional(), state: text.optional(), error: text.optional(), iss: text.optional() });
+
+export const endpoints = {
+  "GET /api/secrets": { name: "list_secrets", response: SecretInfo.array() },
+  "GET /api/secrets/{name}": { name: "get_secret", response: SecretValue },
+  "POST /api/secrets/{name}": { name: "set_secret", body: SecretWrite, response: Acknowledged },
+  "POST /api/secrets/{name}/remove": { name: "remove_secret", response: SecretRemoval },
+  "GET /api/modules": { name: "list_modules", response: ModuleInfo.array() },
+  "POST /api/modules/{name}": { name: "set_module", body: ModuleChange, response: ModuleInfo.array() },
+  "GET /api/mcp": { name: "list_mcp_servers", response: McpList },
+  "GET /api/mcp/catalog": { name: "list_mcp_catalog", response: McpCatalogEntry.array() },
+  "POST /api/mcp/catalog/{name}/install": { name: "install_mcp_catalog", body: McpInstall, response: McpServerName },
+  "POST /api/mcp/servers": { name: "add_mcp_server", body: McpServerSpec, response: McpServerName },
+  "POST /api/mcp/servers/{name}/enabled": { name: "set_mcp_server_enabled", body: McpEnabled, response: Acknowledged },
+  "POST /api/mcp/servers/{name}/remove": { name: "remove_mcp_server", response: Acknowledged },
+  "POST /api/mcp/servers/{name}/tools": { name: "set_mcp_server_tools", body: McpToolSelection, response: Acknowledged },
+  "POST /api/mcp/servers/{name}/test": { name: "test_mcp_server", response: McpTestResult },
+  "POST /api/mcp/servers/{name}/signin": { name: "start_mcp_signin", response: McpSignin },
+  "GET /api/mcp/signin/{flow}": { name: "get_mcp_signin", response: McpSignin },
+  "POST /api/mcp/signin/{flow}/cancel": { name: "cancel_mcp_signin", response: Acknowledged },
+  "GET /api/mcp/oauth/callback/{name}": { name: "finish_mcp_oauth", query: McpOauthCallbackQuery, response: "html" },
+} as const;

@@ -48,8 +48,6 @@ class WakeAccount private constructor(val origin: String, private val cookie: St
     }
 }
 
-class Wake(val id: String, val title: String, val body: String)
-
 /** Holds a connection to the portal open for its alarms, which ring the phone, and its chat alerts. */
 class WakeService : Service() {
     private val handler = Handler(Looper.getMainLooper())
@@ -107,7 +105,7 @@ class WakeService : Service() {
             return START_NOT_STICKY
         }
         if (intent?.action == ACTION_STOP) {
-            stopRinging("stopped")
+            stopRinging(WakeReport.Stopped)
         } else if (SystemClock.elapsedRealtime() - heardAt > SILENT_MS) {
             // A sleeping phone would doze off again before it connects.
             alarm.stayAwake()
@@ -176,7 +174,7 @@ class WakeService : Service() {
 
     /** Reads alarms until the connection drops. False when the portal no longer accepts this sign-in. */
     private fun stream(account: WakeAccount): Boolean {
-        val http = account.request("/api/wake/stream?alerts=${alerts.last}")
+        val http = account.request(WakeApi.wakeStream(WakeStreamQuery(alerts = alerts.last.toString())))
         connection = http
         try {
             http.readTimeout = SILENT_MS.toInt()
@@ -189,8 +187,10 @@ class WakeService : Service() {
                     val line = reader.readLine() ?: break
                     heardAt = SystemClock.elapsedRealtime()
                     if (!line.startsWith("data: ")) continue
-                    val json = JSONObject(line.substring(6))
-                    if (json.optString("kind") == "alert") onAlert(account, json) else onWake(json)
+                    when (val event = WakeStreamEvent.parse(JSONObject(line.substring(6)))) {
+                        is PhoneAlert -> onAlert(account, event)
+                        is Wake -> onWake(event)
+                    }
                 }
             }
             return true
@@ -221,21 +221,19 @@ class WakeService : Service() {
     private fun checkIntent(): PendingIntent =
         PendingIntent.getForegroundService(this, 1, Intent(this, WakeService::class.java), PendingIntent.FLAG_IMMUTABLE)
 
-    private fun onAlert(account: WakeAccount, json: JSONObject) {
+    private fun onAlert(account: WakeAccount, alert: PhoneAlert) {
         // The switch may have been flipped since connecting.
-        if (WakeAccount.load(this) != null) alerts.show(account.origin, json)
+        if (WakeAccount.load(this) != null) alerts.show(account.origin, alert)
     }
 
     // Ringing
 
-    private fun onWake(json: JSONObject) {
-        val wake = Wake(json.getString("id"), json.getString("title"), json.optString("body"))
-        val state = json.getString("state")
+    private fun onWake(wake: Wake) {
         // Keeps the phone awake from here until the alarm holds its own lock.
         alarm.stayAwake()
         handler.post {
             if (closed) return@post
-            if (state == "stopped" || state == "missed") {
+            if (wake.state == WakeState.Stopped || wake.state == WakeState.Missed) {
                 if (ringing?.id == wake.id) {
                     ringing = null
                     finishRinging()
@@ -244,7 +242,7 @@ class WakeService : Service() {
             }
             val (endedId, endedState) = ended()
             when {
-                wake.id == endedId -> report(wake.id, endedState)
+                wake.id == endedId && endedState != null -> report(wake.id, endedState)
                 ringing?.id != wake.id && WakeAccount.load(this) != null -> ring(wake)
             }
         }
@@ -274,7 +272,7 @@ class WakeService : Service() {
         )
         // With the phone in use Android shows only the notification; this works while the app is open.
         startActivity(WakeActivity.intent(this))
-        report(wake.id, "ringing")
+        report(wake.id, WakeReport.Ringing)
     }
 
     private fun wakeNotification(wake: Wake) = Notification.Builder(this, WAKE_CHANNEL)
@@ -285,14 +283,14 @@ class WakeService : Service() {
         .setCategory(Notification.CATEGORY_ALARM)
         .setVisibility(Notification.VISIBILITY_PUBLIC)
 
-    private val giveUp = Runnable { stopRinging("missed") }
+    private val giveUp = Runnable { stopRinging(WakeReport.Missed) }
 
-    private fun stopRinging(state: String) {
+    private fun stopRinging(state: WakeReport) {
         val wake = ringing ?: return
         ringing = null
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("ended", "$state ${wake.id}").apply()
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("ended", "${state.wire} ${wake.id}").apply()
         finishRinging()
-        if (state == "missed") notifications().notify(WAKE_ID, wakeNotification(wake).setAutoCancel(true).build())
+        if (state == WakeReport.Missed) notifications().notify(WAKE_ID, wakeNotification(wake).setAutoCancel(true).build())
         report(wake.id, state)
     }
 
@@ -304,27 +302,27 @@ class WakeService : Service() {
     }
 
     /** The last alarm that ended on this phone, as (id, state); the portal may not have heard about it. */
-    private fun ended(): Pair<String, String> {
+    private fun ended(): Pair<String, WakeReport?> {
         val (state, id) = (getSharedPreferences(PREFS, MODE_PRIVATE).getString("ended", null) ?: " ").split(" ")
-        return id to state
+        return id to WakeReport.entries.firstOrNull { it.wire == state }
     }
 
-    private fun report(id: String, state: String) {
+    private fun report(id: String, state: WakeReport) {
         reports.execute {
             for (attempt in 0 until 5) {
                 val sent = runCatching {
-                    val http = (WakeAccount.load(this) ?: return@execute).request("/api/wake/$id")
+                    val http = (WakeAccount.load(this) ?: return@execute).request(WakeApi.reportWake(id))
                     try {
                         http.requestMethod = "POST"
                         http.doOutput = true
                         http.setRequestProperty("Content-Type", "application/json")
-                        http.outputStream.use { it.write(JSONObject().put("state", state).toString().toByteArray()) }
+                        http.outputStream.use { it.write(ReportWake(state).toJson().toString().toByteArray()) }
                         http.responseCode == 200
                     } finally {
                         http.disconnect()
                     }
                 }.getOrElse { e ->
-                    Log.w(TAG, "Could not report $state: $e")
+                    Log.w(TAG, "Could not report ${state.wire}: $e")
                     false
                 }
                 if (sent || closed) return@execute

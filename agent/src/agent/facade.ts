@@ -84,8 +84,8 @@ export class CoreAgent implements CoreFacade {
       reloadProfile: (profile: string) => this.#reloadProfile(profile),
       reloadAuth: () => this.#reloadAuth(),
     };
-    this.#providers = new ProvidersService(runtime, options, access);
     this.#models = new ModelService(runtime, options, access);
+    this.#providers = new ProvidersService(runtime, options, access, this.#models.catalog);
     this.#mcp = new McpService(runtime, options, access);
   }
 
@@ -129,6 +129,7 @@ export class CoreAgent implements CoreFacade {
     const env: Record<string, string | undefined> = { ...process.env, ...loadProfileEnv(profileHome) };
     const registry = new ProviderRegistry({
       auth,
+      secret: name => this.#runtime.vault(profile).get(name),
       claudeAccountStore: this.#runtime.store,
       claudePool: this.#claudePool ?? undefined,
       config,
@@ -506,6 +507,7 @@ export class CoreAgent implements CoreFacade {
   usage(profile: string) { return this.#providers.usage(profile); }
   useReset(profile: string, provider: string, account: string, force: boolean, grant: string) { return this.#providers.useReset(profile, provider, account, force, grant); }
   providers(profile: string) { return this.#providers.providers(profile); }
+  setCustomProvider(profile: string, body: unknown) { return this.#providers.setCustomProvider(profile, body); }
   setProviderKey(profile: string, slug: string, value: string) { return this.#providers.setProviderKey(profile, slug, value); }
   removeProviderKey(profile: string, slug: string) { return this.#providers.removeProviderKey(profile, slug); }
 

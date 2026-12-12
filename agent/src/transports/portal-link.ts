@@ -777,6 +777,10 @@ export class PortalLink {
         }),
       remove_secret: (name: string) => refusing(() => rt.vault().remove(String(name))),
       providers: () => rt.facade.providers(rt.profile),
+      set_custom_provider: (body: unknown) => refusing(() => {
+        if (!rt.facade.setCustomProvider) throw new ValueError("Saving custom providers isn't available here");
+        return rt.facade.setCustomProvider(rt.profile, body);
+      }),
       set_provider_key: (slug: string, value: string) =>
         refusing(() => {
           if (!rt.facade.setProviderKey) throw new ValueError("Saving provider keys isn't available here");

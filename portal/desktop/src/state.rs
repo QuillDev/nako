@@ -170,6 +170,10 @@ pub enum ActiveModal {
         replacing: bool,
     },
     AddProvider,
+    /// Add (no slug) or edit an OpenAI-compatible provider.
+    CustomProvider {
+        slug: Option<String>,
+    },
     SecretDetail {
         name: String,
         replacing: bool,
@@ -374,6 +378,19 @@ pub struct SettingsState {
     pub provider_key_input: TextEdit,
     pub provider_key_revealed: bool,
     pub add_provider_filter: TextEdit,
+    pub custom_name: TextEdit,
+    pub custom_url: TextEdit,
+    pub custom_key: TextEdit,
+    pub custom_key_revealed: bool,
+    pub custom_key_cleared: bool,
+    pub custom_models: Vec<TextEdit>,
+    /// Raw base64 PNG, or empty for no icon.
+    pub custom_icon: String,
+    pub custom_icon_image: Option<Image>,
+    pub custom_error: Option<String>,
+    pub custom_saving: bool,
+    pub custom_icon_loading: bool,
+    custom_form: u64,
     // Secrets
     pub secrets: Option<Vec<SecretInfo>>,
     pub secrets_unavailable: bool,
@@ -590,6 +607,8 @@ pub struct AppState {
     pub image_cache: ImageCache,
     pub avatar_image: Image,
     pub antigravity_image: Image,
+    /// Uploaded icons of custom providers, by provider slug.
+    pub provider_icons: HashMap<String, Image>,
     pub fetched_images: HashMap<String, Image>,
     pub fetched_image_bytes: HashMap<String, Arc<[u8]>>,
     pub inflight_images: HashSet<String>,
@@ -728,6 +747,7 @@ impl AppState {
             image_cache,
             avatar_image,
             antigravity_image,
+            provider_icons: HashMap::new(),
             fetched_images: HashMap::new(),
             fetched_image_bytes: HashMap::new(),
             inflight_images: HashSet::new(),
@@ -950,6 +970,9 @@ impl AppState {
     }
 
     pub fn close_modal(&mut self) {
+        if matches!(self.modal, ActiveModal::CustomProvider { .. }) {
+            self.settings.custom_key = TextEdit::default();
+        }
         self.lightbox.reset();
         self.modal = if self.chat_files.return_to_grid
             && matches!(
@@ -1075,6 +1098,119 @@ impl AppState {
     pub fn open_add_provider(&mut self) {
         self.settings.add_provider_filter = TextEdit::default();
         self.modal = ActiveModal::AddProvider;
+    }
+
+    pub fn open_custom_provider(&mut self, slug: Option<String>) {
+        let prov = slug.as_ref().and_then(|slug| {
+            self.settings
+                .providers
+                .as_ref()
+                .and_then(|list| list.iter().find(|p| &p.slug == slug))
+                .cloned()
+        });
+        let prov = prov.as_ref();
+        let icon_image = slug.as_ref().and_then(|s| self.provider_icons.get(s).cloned());
+        let st = &mut self.settings;
+        st.custom_name = TextEdit::new(prov.map_or("", |p| p.label.as_str()));
+        st.custom_url = TextEdit::new(prov.map_or("", |p| p.base_url.as_str()));
+        st.custom_key = TextEdit::default();
+        st.custom_key_revealed = false;
+        st.custom_key_cleared = false;
+        st.custom_models = prov.map_or_else(Vec::new, |p| {
+            p.models.iter().map(|m| TextEdit::new(m)).collect()
+        });
+        st.custom_icon = prov.map_or_else(String::new, |p| p.icon.clone());
+        st.custom_icon_image = icon_image;
+        st.custom_error = None;
+        st.custom_saving = false;
+        st.custom_form += 1;
+        st.custom_icon_loading = false;
+        self.modal = ActiveModal::CustomProvider { slug };
+    }
+
+    /// The `POST /api/providers/custom` body for the open form. An edit leaves the saved key
+    /// alone unless the user typed a new one or cleared it.
+    pub fn custom_provider_body(&self, slug: Option<&str>) -> Result<Value, String> {
+        let st = &self.settings;
+        let label = st.custom_name.text.trim();
+        let base_url = st.custom_url.text.trim();
+        if label.is_empty() {
+            return Err("Add a provider name.".to_owned());
+        }
+        if base_url.is_empty() {
+            return Err("Add the base URL.".to_owned());
+        }
+        let models: Vec<&str> = st
+            .custom_models
+            .iter()
+            .map(|m| m.text.trim())
+            .filter(|m| !m.is_empty())
+            .collect();
+        let mut body = json!({
+            "label": label,
+            "base_url": base_url,
+            "models": models,
+            "icon": st.custom_icon,
+        });
+        if let Some(slug) = slug {
+            body["slug"] = json!(slug);
+        }
+        let key = st.custom_key.text.trim();
+        if !key.is_empty() {
+            body["api_key"] = json!(key);
+        } else if slug.is_some() && st.custom_key_cleared {
+            body["api_key"] = json!("");
+        }
+        Ok(body)
+    }
+
+    pub fn save_custom_provider(&mut self, slug: Option<String>) {
+        if self.settings.custom_saving || self.settings.custom_icon_loading {
+            return;
+        }
+        match self.custom_provider_body(slug.as_deref()) {
+            Ok(body) => {
+                self.settings.custom_error = None;
+                self.settings.custom_saving = true;
+                self.send_cmd(BackendCmd::SaveCustomProvider {
+                    form: self.settings.custom_form,
+                    body,
+                });
+            }
+            Err(msg) => self.settings.custom_error = Some(msg),
+        }
+    }
+
+    pub fn pick_custom_provider_icon(&mut self, tx: &mut Tx) {
+        if self.settings.custom_icon_loading || self.settings.custom_saving {
+            return;
+        }
+        let form = self.settings.custom_form;
+        let opts = FileDialogOptions::new().filter("Images", &["png", "jpg", "jpeg", "gif", "webp"]);
+        tx.pick_file(opts, move |s: &mut AppState, res, _| match res {
+            _ if s.settings.custom_form != form => {}
+            Ok(Some(handle)) => {
+                s.settings.custom_icon_loading = true;
+                s.send_cmd(BackendCmd::LoadProviderIcon { form, handle });
+            }
+            Ok(None) => {}
+            Err(err) => s.settings.custom_error = Some(format!("Could not open file picker: {err}")),
+        });
+    }
+
+    /// Decodes the icons that provider and model rows carry so marks can draw them.
+    fn remember_provider_icons<'a>(&mut self, rows: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        use base64::Engine;
+        for (slug, icon) in rows {
+            if icon.is_empty() {
+                self.provider_icons.remove(slug);
+                continue;
+            }
+            if let Ok(png) = base64::engine::general_purpose::STANDARD.decode(icon) {
+                let img = self.image_cache.load(png);
+                self.provider_icons.insert(slug.to_owned(), img);
+            }
+        }
     }
 
     pub fn open_secret_detail(&mut self, name: String) {
@@ -2960,6 +3096,9 @@ impl AppState {
                 self.cache_warnings = warnings;
             }
             BackendEvent::DefaultModelLoaded(choice) => {
+                self.remember_provider_icons(choice.providers.iter().flatten().map(|p| {
+                    (p.provider.as_str(), p.icon.as_str())
+                }));
                 self.default_model = Some(choice);
             }
             BackendEvent::ModelPicksLoaded(picks) => {
@@ -3102,6 +3241,9 @@ impl AppState {
                 };
             }
             BackendEvent::SessionModelLoaded { session_id, choice } => {
+                self.remember_provider_icons(choice.providers.iter().flatten().map(|p| {
+                    (p.provider.as_str(), p.icon.as_str())
+                }));
                 self.session_models.insert(session_id, choice);
             }
             BackendEvent::ModelConfirmationNeeded {
@@ -3602,6 +3744,12 @@ impl AppState {
                 self.settings.log_before = page.before;
             }
             BackendEvent::ProvidersLoaded(list) => {
+                if let Some(providers) = &list {
+                    self.provider_icons.clear();
+                    self.remember_provider_icons(providers.iter().map(|p| {
+                        (p.slug.as_str(), p.icon.as_str())
+                    }));
+                }
                 self.settings.providers_unavailable = list.is_none();
                 self.settings.providers = list;
             }
@@ -3661,6 +3809,39 @@ impl AppState {
             BackendEvent::EnvironmentsLoaded(data) => {
                 self.settings.environments = data;
                 self.settings.environments_loaded = true;
+            }
+            BackendEvent::CustomProviderSaved(form, result) => {
+                if result.is_ok() {
+                    self.send_cmd(BackendCmd::LoadDefaultModel { force_refresh: false });
+                }
+                if form != self.settings.custom_form {
+                    return;
+                }
+                self.settings.custom_saving = false;
+                match result {
+                    Ok(()) => {
+                        if matches!(self.modal, ActiveModal::CustomProvider { .. }) {
+                            self.close_modal();
+                        }
+                        self.settings.notice = Some("Provider saved".to_owned());
+                    }
+                    Err(msg) => self.settings.custom_error = Some(msg),
+                }
+            }
+            BackendEvent::ProviderIconLoaded(form, res) => {
+                if form != self.settings.custom_form {
+                    return;
+                }
+                self.settings.custom_icon_loading = false;
+                match res {
+                    Ok(png) => {
+                        use base64::Engine;
+                        self.settings.custom_icon = base64::engine::general_purpose::STANDARD.encode(&png);
+                        self.settings.custom_icon_image = Some(self.image_cache.load(png));
+                        self.settings.custom_error = None;
+                    }
+                    Err(msg) => self.settings.custom_error = Some(msg),
+                }
             }
             BackendEvent::SettingsNotice(msg) => {
                 self.settings.notice = Some(msg);
@@ -4023,11 +4204,13 @@ impl AppState {
                     provider: "anthropic".into(),
                     label: "Anthropic".into(),
                     models: vec!["claude-opus-4-6".into(), "claude-sonnet-4-6".into()],
+                    ..Default::default()
                 },
                 ModelProvider {
                     provider: "google".into(),
                     label: "Google".into(),
                     models: vec!["gemini-4-neon".into(), "gemini-3-flash".into()],
+                    ..Default::default()
                 },
             ]),
             ..Default::default()

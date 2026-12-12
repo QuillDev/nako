@@ -10,7 +10,7 @@ export const BACKEND_SYNC = [
   "set_title", "set_archived", "is_archived", "set_pinned", "set_snooze", "is_snoozed", "set_yolo", "commands", "processes", "process_log",
   "profiles", "use_profile", "models", "model", "usage", "use_reset",
   "secrets", "secret", "set_secret", "remove_secret",
-  "providers", "set_provider_key", "remove_provider_key", "start_provider_signin", "provider_signin",
+  "providers", "set_custom_provider", "set_provider_key", "remove_provider_key", "start_provider_signin", "provider_signin",
   "start_account_signin", "finish_account_signin", "account_signin", "cancel_account_signin", "remove_account",
   "mcp_servers", "mcp_catalog", "mcp_install", "mcp_add", "mcp_set_enabled", "mcp_remove", "mcp_test",
   "mcp_set_tools", "mcp_start_signin", "mcp_signin", "mcp_cancel_signin", "mcp_oauth_callback",

@@ -1,10 +1,13 @@
 /** Provider status, API key management, plan usage reporting, and reset redemption. */
+import { randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { accountSettings, claudeInfo } from "../providers/accounts.ts";
 import { claudeResetLogin } from "../providers/claude-resets.ts";
+import { type CustomProvider, CustomProviderInput, customSlug, providerSecret } from "../providers/custom.ts";
 import { canonicalProviderId } from "../providers/registry.ts";
 import { agyUsage, codexResetAccount, codexUsage, elevenLabsUsage, openRouterUsage, redeemCodexReset } from "../providers/usage.ts";
+import type { ModelCatalog } from "./model-catalog.ts";
 import type { CoreRuntime } from "./runtime.ts";
 import type { AgentFacadeOptions, ContextAccess } from "./profile-context.ts";
 
@@ -111,7 +114,7 @@ export class ProvidersService {
   readonly #access: ContextAccess;
   readonly #pendingResets = new Set<string>();
 
-  constructor(runtime: CoreRuntime, options: AgentFacadeOptions, access: ContextAccess) {
+  constructor(runtime: CoreRuntime, options: AgentFacadeOptions, access: ContextAccess, private readonly catalog: ModelCatalog) {
     this.#runtime = runtime;
     this.#options = options;
     this.#access = access;
@@ -191,8 +194,46 @@ export class ProvidersService {
           signup_url: meta?.signupUrl ?? "",
         }, accountSettings(this.#runtime.rootHome, s.id));
       }),
+      ...(ctx.config.custom_providers ?? []).map(p => ({
+        slug: p.slug, label: p.label, base_url: p.base_url, models: p.models, icon: p.icon,
+        kind: "custom", connected: true, has_key: Boolean(ctx.registry.customKey(p)),
+      })),
       { ...ELEVENLABS, connected: voice, source: voice ? ELEVENLABS.env_var : "" },
     ];
+  }
+
+  async setCustomProvider(profile: string, body: unknown) {
+    const parsed = CustomProviderInput.safeParse(body);
+    if (!parsed.success) throw new Error("Check the provider name, HTTP(S) base URL, API key, model IDs and PNG icon.");
+    const { slug, api_key, ...fields } = parsed.data;
+    const ctx = await this.#access.getContext(profile);
+    const old = slug ? ctx.registry.custom(slug) : undefined;
+    if (slug && !old) throw new Error("Provider not found");
+    if (old?.key_id && old.base_url !== fields.base_url && api_key === undefined) {
+      throw new Error("Re-enter or clear the API key when changing the base URL.");
+    }
+    const next: CustomProvider = {
+      ...fields, models: [...new Set(fields.models)], slug: slug ?? `custom-${randomBytes(10).toString("hex")}`,
+      key_id: api_key === undefined ? old?.key_id : api_key ? randomUUID() : undefined,
+    };
+    const key = api_key ?? ctx.registry.customKey(next);
+    await this.catalog.discover(ctx, next, key);
+    const vault = this.#runtime.vault(profile);
+    if (api_key) vault.put(providerSecret(next), api_key, { note: `API key for ${next.label}`, origin: "you" });
+    try {
+      await this.#runtime.config.update(profile, draft => {
+        const providers = draft.custom_providers ??= [];
+        const index = providers.findIndex(p => p.slug === next.slug);
+        if (JSON.stringify(providers[index]) !== JSON.stringify(old)) throw new Error("Provider changed. Reload and try again.");
+        if (index < 0) providers.push(next);
+        else providers[index] = next;
+      });
+    } catch (error) {
+      if (api_key) vault.remove(providerSecret(next));
+      throw error;
+    }
+    if (old?.key_id && old.key_id !== next.key_id) vault.remove(providerSecret(old));
+    this.#runtime.emit("providers_changed");
   }
 
   async setProviderKey(profile: string, slug: string, value: string): Promise<void> {
@@ -215,6 +256,21 @@ export class ProvidersService {
   }
 
   async removeProviderKey(profile: string, slug: string): Promise<void> {
+    if (customSlug.test(slug)) {
+      let removed: CustomProvider | undefined;
+      await this.#runtime.config.update(profile, draft => {
+        removed = draft.custom_providers?.find(p => p.slug === slug);
+        if (!removed) throw new Error("Provider not found");
+        draft.custom_providers = draft.custom_providers?.filter(p => p.slug !== slug);
+        if (draft.model?.provider === slug) {
+          delete draft.model.provider;
+          delete draft.model.default;
+        }
+      });
+      if (removed?.key_id) this.#runtime.vault(profile).remove(providerSecret(removed));
+      this.#runtime.emit("providers_changed");
+      return;
+    }
     if (slug === ELEVENLABS.slug) {
       this.#runtime.vault(profile).remove(ELEVENLABS.env_var);
       this.#runtime.emit("secrets_changed");

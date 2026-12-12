@@ -5,7 +5,7 @@ import type { Hub } from "../hub/api.ts";
 import { json, jsonObject, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
 
-type ProvidersHub = Pick<Hub, "connected" | "backend" | "setProviderKey" | "removeProviderKey"
+type ProvidersHub = Pick<Hub, "connected" | "backend" | "providersChanged" | "setProviderKey" | "removeProviderKey"
   | "startProviderSignin" | "providerSignin" | "finishAccountSignin" | "accountSignin" | "removeAccount">;
 
 const hasBody = (request: Request) => request.headers.has("transfer-encoding") || Number(request.headers.get("content-length") ?? 0) > 0;
@@ -43,6 +43,13 @@ export function providersRoutes(store: Store, origin: Origin, hub: ProvidersHub)
 
   return {
     "GET /api/providers": auth(async () => json(await hub.backend("providers"))),
+    "POST /api/providers/custom": auth(async request => {
+      const active = online();
+      const body = jsonObject(await readJson(request));
+      await privateWrite(() => active.backend("set_custom_provider", body), body.api_key);
+      await active.providersChanged();
+      return json({ ok: true });
+    }),
     "POST /api/providers/{slug}/key": auth(async (request, { slug }) => {
       const active = online();
       const value = jsonObject(await readJson(request)).value;

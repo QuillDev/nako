@@ -815,6 +815,7 @@ pub struct ModelProvider {
     pub provider: String,
     pub label: String,
     pub models: Vec<String>,
+    pub icon: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1135,6 +1136,29 @@ pub struct ProviderInfo {
     pub signup_url: String,
     pub accounts: Option<Vec<ProviderAccount>>,
     pub login: Option<String>,
+    pub base_url: String,
+    pub models: Vec<String>,
+    pub has_key: bool,
+    pub icon: String,
+}
+
+/// Saved custom provider icons are PNGs of at most this many bytes.
+pub const PROVIDER_ICON_MAX_BYTES: usize = 64 * 1024;
+
+/// Shrinks a picked image to a small square-bounded PNG for a custom provider icon.
+pub fn provider_icon_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let img = image::load_from_memory(bytes).map_err(|_| "That file isn't an image.".to_owned())?;
+    for side in [128, 96, 64, 32] {
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.thumbnail(side, side)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .map_err(|e| format!("Could not convert the icon: {e}"))?;
+        let png = out.into_inner();
+        if png.len() <= PROVIDER_ICON_MAX_BYTES {
+            return Ok(png);
+        }
+    }
+    Err("That icon is too detailed to fit in 64 KB.".to_owned())
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

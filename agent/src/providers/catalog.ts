@@ -32,9 +32,9 @@ function codexModels(body: unknown): DiscoveredModel[] {
 }
 
 const compatibleCatalog = z.object({ data: z.array(z.object({
-  id: text, name: text.nullish(), context_length: limit, context_window: limit, supported_reasoning_levels: reasoningLevels.nullish(),
-  architecture: z.object({ output_modalities: levels.nullish() }).nullish(),
-  reasoning: z.object({ supported_efforts: levels.nullish(), mandatory: z.boolean().nullish() }).nullish(),
+  id: text, name: text.nullish().catch(undefined), context_length: limit, context_window: limit, supported_reasoning_levels: reasoningLevels.nullish().catch(undefined),
+  architecture: z.object({ output_modalities: levels.nullish() }).nullish().catch(undefined),
+  reasoning: z.object({ supported_efforts: levels.nullish(), mandatory: z.boolean().nullish() }).nullish().catch(undefined),
 })) });
 
 function compatibleModels(provider: string, body: unknown): DiscoveredModel[] {
@@ -96,7 +96,7 @@ async function pages(get: Get, url: string, param: string, parse: (body: unknown
   }
 }
 
-export async function httpModels(provider: string, auth: AuthLoader, fetchImpl: FetchLike, baseUrl?: string): Promise<DiscoveredModel[]> {
+export async function httpModels(provider: string, auth: AuthLoader, fetchImpl: FetchLike, baseUrl?: string, customKey?: string): Promise<DiscoveredModel[]> {
   const base = baseUrl?.replace(/\/+$/, "");
   const signal = AbortSignal.timeout(8_000);
   const headers: Record<string, string> = { accept: "application/json" };
@@ -109,6 +109,10 @@ export async function httpModels(provider: string, auth: AuthLoader, fetchImpl: 
     }
     return res.json();
   };
+  if (base && customKey !== undefined) {
+    if (customKey) headers.authorization = `Bearer ${customKey}`;
+    return compatibleModels(provider, await get(`${base}/models`));
+  }
   if (provider === "openrouter") return compatibleModels(provider, await get(`${base ?? OPENROUTER_BASE_URL}/models`));
   const cred = await auth.resolve(provider);
   if (provider === "anthropic" || provider === "claude-subscription") {

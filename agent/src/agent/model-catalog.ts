@@ -3,7 +3,8 @@ import { dirname } from "node:path";
 import { z } from "zod";
 import type { SessionStore } from "../db/sessions.ts";
 import { claudeAccountId } from "../providers/claude-logins.ts";
-import { canonicalProviderId, type CatalogModel, contextWindowFor, fallbackModels } from "../providers/registry.ts";
+import type { CustomProvider } from "../providers/custom.ts";
+import { catalogModel, canonicalProviderId, type CatalogModel, contextWindowFor, fallbackModels } from "../providers/registry.ts";
 import type { AgentFacadeOptions, ProfileContext } from "./profile-context.ts";
 
 const TTL = 6 * 60 * 60 * 1000;
@@ -26,6 +27,8 @@ export class ModelCatalog {
   constructor(private readonly store: SessionStore, private readonly baseUrls: AgentFacadeOptions["baseUrls"]) {}
 
   #key(ctx: ProfileContext, provider: string) {
+    const custom = ctx.registry.custom(provider);
+    if (custom) return this.#customKey(ctx, custom, ctx.registry.customKey(custom));
     const cred = ctx.auth.peek(provider);
     if (!cred) return null;
     const account = provider === "claude-subscription" && !cred.source.startsWith("env:")
@@ -34,6 +37,28 @@ export class ModelCatalog {
       : cred.kind === "api-key" ? cred.apiKey : cred.command;
     const hash = createHash("sha256").update(JSON.stringify([this.baseUrls?.[provider], identity])).digest("hex");
     return `model_catalog:${provider}:${hash}`;
+  }
+
+  #customKey(ctx: ProfileContext, provider: CustomProvider, apiKey: string) {
+    const hash = createHash("sha256").update(JSON.stringify([ctx.profile, provider.base_url, apiKey])).digest("hex");
+    return `model_catalog:${provider.slug}:${hash}`;
+  }
+
+  async discover(ctx: ProfileContext, provider: CustomProvider, apiKey: string) {
+    const key = this.#customKey(ctx, provider, apiKey);
+    const models = await ctx.registry.listModels(provider.slug, { provider, apiKey }).catch(() => []);
+    if (!models.length) {
+      const entry = await this.#load(key);
+      if (!provider.models.length && !entry.models) {
+        throw new Error("No chat models found. Check the base URL and API key or add a model ID manually.");
+      }
+      entry.expires = Math.max(entry.expires, Date.now() + RETRY);
+      this.#entries.set(key, entry);
+      return;
+    }
+    const entry = { models, expires: Date.now() + TTL };
+    await this.store.setKv(key, JSON.stringify(entry));
+    this.#entries.set(key, entry);
   }
 
   async #load(key: string): Promise<Entry> {
@@ -73,7 +98,11 @@ export class ModelCatalog {
         if (this.#key(ctx, provider) !== key) return fallbackModels(provider);
       }
     }
-    return entry.models ?? fallbackModels(provider);
+    const models = entry.models ?? fallbackModels(provider);
+    const manual = ctx.registry.custom(provider)?.models;
+    if (!manual?.length) return models;
+    const ids = new Set(models.map(row => row.id));
+    return [...models, ...manual.filter(id => !ids.has(id)).map(id => catalogModel(provider, { id }))];
   }
 
   async options(ctx: ProfileContext, provider: string, model: string, read: Read = "cached") {

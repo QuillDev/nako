@@ -10,7 +10,7 @@ use crate::state::{
 use crate::theme::{danger_submit_kit, group_color};
 use crate::ui::modal::Modal;
 use crate::ui::{is_phone, skeleton};
-use rune::{Color, Cx, El, Key, ScrollSpec, Span, TextEdit, col, el, icon, row, text};
+use rune::{Color, Cx, El, Key, ScrollSpec, Span, SurfaceFit, TextEdit, col, el, icon, row, text};
 use rune_kit::search::Fold;
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl,
@@ -635,6 +635,11 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
             build_add_provider_dialog(s, k, cx, layer);
         }
 
+        // 8b. Add or edit an OpenAI-compatible provider
+        ActiveModal::CustomProvider { slug } => {
+            build_custom_provider_dialog(s, slug.clone(), k, cx, layer);
+        }
+
         // 9. Secret detail dialog
         ActiveModal::SecretDetail { name, replacing } => {
             if let Some(sec) = s
@@ -1202,6 +1207,7 @@ fn build_add_provider_dialog(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &m
     if let Some(ref providers) = s.settings.providers {
         let matching: Vec<_> = providers
             .iter()
+            .filter(|p| p.kind != "custom")
             .filter(|p| {
                 q.is_empty()
                     || p.label.to_ascii_lowercase().contains(&q)
@@ -1243,6 +1249,33 @@ fn build_add_provider_dialog(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &m
         }
     }
 
+    if "openai-compatible".contains(&q) || "openai compatible".contains(&q) {
+        list = list.child(el().w_full().h(1.0).my(4.0).fill(k.c.border_base)).child(
+            row()
+                .key("add-prov-openai-compatible")
+                .role("button")
+                .label("OpenAI-compatible")
+                .focusable(true)
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .px(8.0)
+                .py(8.0)
+                .radius(6.0)
+                .hover_fill(k.c.hover)
+                .on_press(|s: &mut AppState| s.open_custom_provider(None))
+                .child(icon(&icons::PLUG, 18.0).color(k.c.icon_base))
+                .child(
+                    text("OpenAI-compatible")
+                        .font(k.ty.ui)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .truncate(),
+                )
+                .child(icon(&icons::CHEVRON_RIGHT, 14.0).color(k.c.icon_muted)),
+        );
+    }
+
     let body = col()
         .w_full()
         .gap(10.0)
@@ -1260,6 +1293,272 @@ fn build_add_provider_dialog(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &m
         .width(440.0)
         .child(body)
         .build(k, cx, layer);
+}
+
+fn field_label(label: &str, optional: bool, k: &Kit) -> El {
+    let mut r = row()
+        .gap(4.0)
+        .child(text(label).font(k.ty.small_medium).color(k.c.text_base));
+    if optional {
+        r = r.child(text("(optional)").font(k.ty.small).color(k.c.text_muted));
+    }
+    r
+}
+
+fn build_custom_provider_dialog(
+    s: &AppState,
+    slug: Option<String>,
+    k: &Kit,
+    cx: &Cx<AppState>,
+    layer: &mut Vec<El>,
+) {
+    let st = &s.settings;
+    let saved = slug.as_ref().and_then(|slug| {
+        st.providers
+            .as_ref()
+            .and_then(|list| list.iter().find(|p| &p.slug == slug))
+    });
+    let has_saved_key = saved.is_some_and(|p| p.has_key) && !st.custom_key_cleared;
+
+    let icon_tile = el()
+        .key("custom-provider-icon")
+        .role("button")
+        .label("Choose icon")
+        .focusable(true)
+        .size(40.0, 40.0)
+        .radius(8.0)
+        .center()
+        .border(1.0, k.c.border_base)
+        .hover_fill(k.c.hover)
+        .on_press_tx(|s: &mut AppState, tx| s.pick_custom_provider_icon(tx))
+        .child(match st.custom_icon_image {
+            Some(ref img) if !st.custom_icon.is_empty() => {
+                el().size(24.0, 24.0).pixels_fit(img.pixels(), SurfaceFit::Fit)
+            }
+            _ => icon(&icons::PLUS, 16.0).color(k.c.icon_muted),
+        });
+
+    let mut name_row = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(icon_tile)
+        .child(
+            el().grow(1.0).min_w(0.0).child(
+                TextInput::new(&st.custom_name)
+                    .width(None)
+                    .large()
+                    .placeholder("Provider name")
+                    .label("Provider name")
+                    .on_edit(|s: &mut AppState| &mut s.settings.custom_name)
+                    .build(k)
+                    .key("custom-provider-name"),
+            ),
+        );
+    if !st.custom_icon.is_empty() {
+        name_row = name_row.child(
+            IconButton::new(&icons::CLOSE)
+                .variant(IconButtonVariant::Ghost)
+                .label("Remove icon")
+                .on_press(|s: &mut AppState| {
+                    s.settings.custom_icon.clear();
+                    s.settings.custom_icon_image = None;
+                })
+                .build(k),
+        );
+    }
+
+    let mut key_row = row().w_full().center_y().gap(6.0).child(
+        el().grow(1.0).min_w(0.0).child(
+            TextInput::new(&st.custom_key)
+                .width(None)
+                .large()
+                .placeholder(if has_saved_key {
+                    "Saved. Paste a new key to replace it."
+                } else {
+                    "Paste the API key"
+                })
+                .label("API key")
+                .secure()
+                .revealed(st.custom_key_revealed)
+                .on_edit(|s: &mut AppState| &mut s.settings.custom_key)
+                .build(k)
+                .key("custom-provider-key"),
+        ),
+    );
+    key_row = key_row.child(
+        IconButton::new(if st.custom_key_revealed {
+            &icons::EYE_OFF
+        } else {
+            &icons::EYE
+        })
+        .variant(IconButtonVariant::Ghost)
+        .label("Toggle visibility")
+        .on_press(|s: &mut AppState| {
+            s.settings.custom_key_revealed = !s.settings.custom_key_revealed;
+        })
+        .build(k),
+    );
+    if has_saved_key {
+        key_row = key_row.child(
+            Button::new("Clear")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| {
+                    s.settings.custom_key_cleared = true;
+                    s.settings.custom_key = TextEdit::default();
+                })
+                .build(k)
+                .key("custom-provider-key-clear"),
+        );
+    }
+
+    let mut models = col().w_full().gap(6.0);
+    for (i, m) in st.custom_models.iter().enumerate() {
+        models = models.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(
+                    el().grow(1.0).min_w(0.0).child(
+                        TextInput::new(m)
+                            .width(None)
+                            .large()
+                            .placeholder("model-id")
+                            .label("Model ID")
+                            .on_edit(move |s: &mut AppState| &mut s.settings.custom_models[i])
+                            .build(k)
+                            .key(format!("custom-provider-model-{i}")),
+                    ),
+                )
+                .child(
+                    IconButton::new(&icons::CLOSE)
+                        .variant(IconButtonVariant::Ghost)
+                        .label("Remove model")
+                        .on_press(move |s: &mut AppState| {
+                            if i < s.settings.custom_models.len() {
+                                s.settings.custom_models.remove(i);
+                            }
+                        })
+                        .build(k),
+                ),
+        );
+    }
+    models = models.child(
+        row().child(
+            Button::new("Add model")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .leading(icon(&icons::PLUS, 13.0).color(k.c.icon_base))
+                .on_press_tx(|s: &mut AppState, tx| {
+                    s.settings.custom_models.push(TextEdit::default());
+                    let i = s.settings.custom_models.len() - 1;
+                    tx.focus_when_shown(&format!("custom-provider-model-{i}"), false);
+                })
+                .build(k)
+                .key("custom-provider-add-model"),
+        ),
+    );
+
+    let mut body = col()
+        .w_full()
+        .gap(14.0)
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(field_label("Provider name", false, k))
+                .child(name_row),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(field_label("Base URL", false, k))
+                .child(
+                    TextInput::new(&st.custom_url)
+                        .width(None)
+                        .large()
+                        .placeholder("https://api.example.com/v1")
+                        .label("Base URL")
+                        .on_edit(|s: &mut AppState| &mut s.settings.custom_url)
+                        .build(k)
+                        .key("custom-provider-url"),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(field_label("API key", true, k))
+                .child(key_row),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(field_label("Model IDs", true, k))
+                .child(models),
+        );
+    if let Some(ref err) = st.custom_error {
+        body = body.child(text(err).font(k.ty.small).color(k.c.danger.fg).wrap());
+    }
+
+    let mut footer = row().w_full().center_y().gap(8.0);
+    if let Some(ref slug) = slug {
+        let slug_rm = slug.clone();
+        footer = footer
+            .child(
+                Button::new("Remove")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Large)
+                    .on_press(move |s: &mut AppState| {
+                        s.close_modal();
+                        s.send_cmd(BackendCmd::RemoveProviderKey {
+                            slug: slug_rm.clone(),
+                        });
+                    })
+                    .build(k)
+                    .key("custom-provider-remove"),
+            )
+            .child(el().grow(1.0));
+    } else {
+        footer = footer.justify_end();
+    }
+    let save_label = if st.custom_saving {
+        "Checking models…"
+    } else if slug.is_some() {
+        "Save"
+    } else {
+        "Add provider"
+    };
+    footer = footer
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Large)
+                .on_press(|s: &mut AppState| s.close_modal())
+                .build(k),
+        )
+        .child(
+            Button::new(save_label)
+                .disabled(st.custom_saving || st.custom_icon_loading)
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Large)
+                .on_press(move |s: &mut AppState| s.save_custom_provider(slug.clone()))
+                .build(k)
+                .key("custom-provider-save"),
+        );
+
+    Modal::new(
+        "custom-provider-dialog",
+        saved.map_or("OpenAI-compatible", |p| p.label.as_str()),
+    )
+    .width(460.0)
+    .child(body)
+    .footer(footer)
+    .build(k, cx, layer);
 }
 
 fn build_secret_detail_dialog(

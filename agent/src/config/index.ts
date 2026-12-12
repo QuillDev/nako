@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFile
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
+import { CustomProviderSchema } from "../providers/custom.ts";
 
 export const McpServerConfigSchema = z
   .object({
@@ -91,6 +92,7 @@ const SlackExtraSchema = z.object({
 
 export const AppConfigSchema = z
   .object({
+    custom_providers: z.array(CustomProviderSchema).optional(),
     model: ModelSchema.passthrough().optional(),
     fallback_model: FallbackModelSchema.passthrough().optional(),
     database: z.object({ url: z.string().optional() }).passthrough().optional(),

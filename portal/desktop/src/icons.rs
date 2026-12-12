@@ -448,6 +448,12 @@ pub static SOURCE_GITHUB: Icon = Icon {
 
 /// Renders the canonical provider logo for a provider slug.
 pub fn provider_mark(s: &AppState, slug: &str, size: f32, k: &Kit) -> Option<El> {
+    if let Some(img) = s.provider_icons.get(slug) {
+        return Some(el().size(size, size).pixels_fit(img.pixels(), SurfaceFit::Fit));
+    }
+    if slug.starts_with("custom-") {
+        return Some(icon(&PLUG, size).color(k.c.icon_muted));
+    }
     let key = crate::model::model_provider_key(slug);
     match key {
         "anthropic" | "claude-subscription" | "claude-subscription-directsdk-experimental" => {

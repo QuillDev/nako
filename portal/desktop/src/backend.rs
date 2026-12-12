@@ -302,6 +302,14 @@ pub enum BackendCmd {
         slug: String,
         account: String,
     },
+    SaveCustomProvider {
+        form: u64,
+        body: Value,
+    },
+    LoadProviderIcon {
+        form: u64,
+        handle: rune::FileHandle,
+    },
     LoadSecrets,
     RevealSecret {
         name: String,
@@ -606,6 +614,9 @@ pub enum BackendEvent {
         append: bool,
     },
     ProvidersLoaded(Option<Vec<ProviderInfo>>),
+    CustomProviderSaved(u64, Result<(), String>),
+    /// A picked icon shrunk to a small PNG, or why it couldn't be.
+    ProviderIconLoaded(u64, Result<Vec<u8>, String>),
     SecretsLoaded(Option<Vec<SecretInfo>>),
     SecretRevealed {
         name: String,
@@ -2709,6 +2720,9 @@ async fn run_worker(
                         let path = format!("/api/providers/{}/remove", encode_seg(&slug));
                         match c.post_json::<Value>(&path, json!({})).await {
                             Ok(_) => {
+                                if slug.starts_with("custom-") {
+                                    spawn_default_model_load(c.clone(), emit.clone(), false);
+                                }
                                 if let Ok(list) =
                                     c.get_json::<Vec<ProviderInfo>>("/api/providers").await
                                 {
@@ -2719,6 +2733,36 @@ async fn run_worker(
                         }
                     });
                 }
+            }
+
+            BackendCmd::SaveCustomProvider { form, body } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        match c.post_json::<Value>("/api/providers/custom", body).await {
+                            Ok(_) => {
+                                emit(BackendEvent::CustomProviderSaved(form, Ok(())));
+                                if let Ok(list) =
+                                    c.get_json::<Vec<ProviderInfo>>("/api/providers").await
+                                {
+                                    emit(BackendEvent::ProvidersLoaded(Some(list)));
+                                }
+                            }
+                            Err(e) => emit(BackendEvent::CustomProviderSaved(form, Err(e))),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::LoadProviderIcon { form, handle } => {
+                let emit = emit.clone();
+                spawn_task(async move {
+                    let res = match handle.read().await {
+                        Ok(bytes) => crate::model::provider_icon_png(&bytes),
+                        Err(e) => Err(format!("Could not read the file: {e}")),
+                    };
+                    emit(BackendEvent::ProviderIconLoaded(form, res));
+                });
             }
 
             BackendCmd::RemoveProviderAccount { slug, account } => {

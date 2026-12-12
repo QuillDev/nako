@@ -139,10 +139,13 @@ export class ModelService {
 
   async models(profile: string, forceRefresh = false) {
     const ctx = await this.#access.getContext(profile);
-    const configured = ctx.registry.status().filter(p => p.configured);
-    const rows = await Promise.all(configured.map(async ({ id, label }) => {
+    const configured: { id: string; label: string; icon?: string }[] = [
+      ...ctx.registry.status().filter(p => p.configured),
+      ...(ctx.config.custom_providers ?? []).map(p => ({ id: p.slug, label: p.label, icon: p.icon })),
+    ];
+    const rows = await Promise.all(configured.map(async ({ id, label, icon }) => {
       const catalog = await this.catalog.list(ctx, id, forceRefresh ? "force" : "list");
-      return { provider: id, label, models: catalog.map(m => m.id), catalog };
+      return { provider: id, label, icon, models: catalog.map(m => m.id), catalog };
     }));
     return rows.filter(row => row.models.length > 0);
   }
@@ -215,7 +218,7 @@ export class ModelService {
 
   /** Keeps `model` when `provider` offers it, otherwise that provider's first model. */
   async #modelOffered(ctx: ProfileContext, provider: string, model: string): Promise<string> {
-    if (!ctx.auth.peek(provider)) return model;
+    if (!ctx.registry.custom(provider) && !ctx.auth.peek(provider)) return model;
     const offered = await this.catalog.list(ctx, provider);
     return offered.length === 0 || offered.some(row => row.id === model) ? model : offered[0]!.id;
   }

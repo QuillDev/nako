@@ -1,6 +1,7 @@
 /** Provider catalog, status for Portal, client construction, and the primary → fallback route chain. */
 import { type ClaudeAccountStore, ClaudeCliClient } from "./claude-cli.ts";
 import type { ClaudePool } from "./claude-pool.ts";
+import { type CustomProvider, customSlug, providerSecret } from "./custom.ts";
 import type { AppConfig } from "../config/index.ts";
 import { AnthropicClient, type CredentialSource } from "./anthropic.ts";
 import type { AuthLoader, Credential } from "./auth.ts";
@@ -96,7 +97,7 @@ function defaultEfforts(provider: string, model: string): string[] {
   return [];
 }
 
-function catalogModel(provider: string, row: DiscoveredModel): CatalogModel {
+export function catalogModel(provider: string, row: DiscoveredModel): CatalogModel {
   const builtin = PROVIDERS.find(p => p.id === provider)?.models.find(model => model.id === row.id);
   return {
     id: row.id, name: row.name ?? builtin?.name ?? row.id,
@@ -134,6 +135,7 @@ export type ModelRoute = { provider: string; model: string; client: ProviderClie
 
 export type RegistryOptions = {
   auth: AuthLoader;
+  secret?: (name: string) => string | null;
   claudeAccountStore?: ClaudeAccountStore;
   claudePool?: ClaudePool;
   config?: AppConfig;
@@ -148,6 +150,7 @@ function httpBaseUrl(value: unknown): string | undefined {
 
 export class ProviderRegistry {
   readonly #auth: AuthLoader;
+  readonly #secret: RegistryOptions["secret"];
   readonly claude: ClaudeCliClient;
   #agy: { command: string; client: AntigravityClient } | undefined;
   #config: AppConfig;
@@ -156,6 +159,7 @@ export class ProviderRegistry {
 
   constructor(options: RegistryOptions) {
     this.#auth = options.auth;
+    this.#secret = options.secret;
     this.claude = new ClaudeCliClient(options.auth, "claude", options.claudeAccountStore, options.claudePool);
     this.#config = options.config ?? {};
     this.#fetch = options.fetch;
@@ -165,6 +169,14 @@ export class ProviderRegistry {
   /** Routes built after this follow the new `model:` and `fallback_model:`. */
   useConfig(config: AppConfig): void {
     this.#config = config;
+  }
+
+  custom(id: string) {
+    return this.#config.custom_providers?.find(p => p.slug === id);
+  }
+
+  customKey(provider: CustomProvider): string {
+    return provider.key_id ? this.#secret?.(providerSecret(provider)) ?? "" : "";
   }
 
   status(): ProviderStatus[] {
@@ -184,12 +196,16 @@ export class ProviderRegistry {
   }
 
   /** Live discovery only. Let the caller keep its last good catalog on empty or failed refreshes. */
-  async listModels(providerId: string): Promise<CatalogModel[]> {
+  async listModels(providerId: string, draft?: { provider: CustomProvider; apiKey: string }): Promise<CatalogModel[]> {
     const id = canonicalProviderId(providerId);
-    if (!PROVIDERS.some(p => p.id === id)) return fallbackModels(id);
+    const custom = draft?.provider ?? this.custom(id);
+    if (!custom && !PROVIDERS.some(p => p.id === id)) return fallbackModels(id);
     const baseUrl = this.#baseUrls[id];
     let models: DiscoveredModel[];
-    if (id === "antigravity") {
+    if (custom) {
+      const apiKey = draft?.apiKey ?? this.customKey(custom);
+      models = await httpModels(id, this.#auth, this.#fetch ?? fetch, custom.base_url, apiKey);
+    } else if (id === "antigravity") {
       const cred = this.#auth.peek(id);
       if (cred?.kind !== "cli") return [];
       models = await listAgyModels(cred.command, 8000);
@@ -198,10 +214,14 @@ export class ProviderRegistry {
     } else {
       models = await httpModels(id, this.#auth, this.#fetch ?? fetch, baseUrl);
     }
+    return this.#catalogRows(id, models);
+  }
+
+  #catalogRows(id: string, models: DiscoveredModel[]) {
     const unique = new Map(models.map(row => [row.id, row]));
     const rows = Array.from(unique.values(), row => catalogModel(id, row));
     // The CLI can list only the plain model even when it accepts the 1M routing suffix.
-    if (id === "claude-subscription" && !baseUrl && rows.length) {
+    if (id === "claude-subscription" && !this.#baseUrls[id] && rows.length) {
       for (const alias of fallbackModels(id)) {
         if (!alias.id.endsWith("[1m]") || unique.has(alias.id)) continue;
         const plain = unique.get(alias.id.slice(0, -4));
@@ -227,8 +247,20 @@ export class ProviderRegistry {
     return this.#agy.client;
   }
 
+  #customClient(id: string) {
+    const custom = this.custom(id);
+    if (!custom) throw new Error("This custom provider has been removed");
+    const send = this.#fetch ?? fetch;
+    return new OpenAIChatClient({
+      id: custom.slug, baseUrl: custom.base_url,
+      fetch: (input, init) => send(input, { ...init, redirect: "error" }),
+      credentials: { get: async () => ({ kind: "api-key", apiKey: this.customKey(custom), source: "vault" }) },
+    });
+  }
+
   client(providerId: string, options?: { baseUrl?: string; apiKey?: string }): ProviderClient {
     const id = canonicalProviderId(providerId);
+    if (customSlug.test(id)) return this.#customClient(id);
     const baseUrl = options?.baseUrl ?? this.#baseUrls[id];
     const shared = { fetch: this.#fetch, baseUrl };
     switch (id) {

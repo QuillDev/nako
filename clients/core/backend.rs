@@ -11,7 +11,7 @@ use crate::model::{
     SecretInfo, ServerReleaseState, SessionRow, SnoozedSession, TimingsPage, TranscribeResponse,
     MachineLoad, TurnTimeline, UsageData, VoiceSettings,
 };
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(not(target_arch = "wasm32"))]
 use crate::updater;
 #[cfg(not(target_arch = "wasm32"))]
 use futures_util::{SinkExt, StreamExt};
@@ -946,14 +946,14 @@ async fn run_worker(
     let mut ws_out: Option<mpsc::UnboundedSender<String>> = None;
     #[cfg(not(target_arch = "wasm32"))]
     let mut signin_abort: Option<tokio::task::AbortHandle> = None;
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(not(target_arch = "wasm32"))]
     let update_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(not(target_arch = "wasm32"))]
     let install_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(not(target_arch = "wasm32"))]
     let staged_update: std::sync::Arc<tokio::sync::Mutex<Option<(String, PathBuf)>>> =
         std::sync::Arc::new(tokio::sync::Mutex::new(None));
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(not(target_arch = "wasm32"))]
     let mut auto_updater_started = false;
     let mut release_poll_stop: Option<tokio::sync::oneshot::Sender<()>> = None;
     let mut release_poll_wake: Option<mpsc::UnboundedSender<ReleasePollWake>> = None;
@@ -3200,7 +3200,7 @@ async fn run_worker(
                 }
             }
             BackendCmd::StartAutoUpdater => {
-                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                #[cfg(not(target_arch = "wasm32"))]
                 if !auto_updater_started && !updater::auto_update_disabled() {
                     auto_updater_started = true;
                     let emit = emit.clone();
@@ -3224,7 +3224,7 @@ async fn run_worker(
                 }
             }
             BackendCmd::CheckAppUpdate { manual } => {
-                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                #[cfg(not(target_arch = "wasm32"))]
                 {
                     let emit = emit.clone();
                     let busy = update_busy.clone();
@@ -3234,7 +3234,7 @@ async fn run_worker(
                         run_app_update_check(manual, emit, busy, installing, staged).await;
                     });
                 }
-                #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+                #[cfg(target_arch = "wasm32")]
                 let _ = manual;
             }
             BackendCmd::InstallAppUpdate {
@@ -3574,7 +3574,7 @@ pub(crate) async fn wait_for_server_release_update(
     }
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(not(target_arch = "wasm32"))]
 async fn run_app_update_check(
     manual: bool,
     emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
@@ -3592,9 +3592,11 @@ async fn run_app_update_check(
     let already = staged.lock().await.clone();
     let emit_dl = emit.clone();
     let installing_dl = installing.clone();
+    let mut downloading = false;
     let result = updater::check_and_stage(
         already.as_ref().map(|(v, p)| (v.as_str(), p.as_path())),
-        move |version| {
+        |version| {
+            downloading = true;
             if !installing_dl.load(Ordering::Acquire) {
                 emit_dl(BackendEvent::AppUpdate(AppUpdateState::Downloading {
                     version,
@@ -3636,7 +3638,7 @@ async fn run_app_update_check(
             }
         }
         Err(msg) => {
-            if manual {
+            if manual || downloading {
                 emit(BackendEvent::AppUpdate(AppUpdateState::Error(msg)));
             }
         }

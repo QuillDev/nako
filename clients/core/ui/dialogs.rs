@@ -893,6 +893,8 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                             .map(|(name, label)| format!("{name} {label}"))
                             .collect::<Vec<_>>()
                             .join(" · ")
+                    } else if cfg!(target_os = "android") {
+                        format!("{} {}", labels[0].0, labels[0].1)
                     } else {
                         labels[0].1.clone()
                     })

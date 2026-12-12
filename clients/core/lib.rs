@@ -17,7 +17,7 @@ mod web_auth;
 #[cfg(target_arch = "wasm32")]
 #[path = "../web/src/push.rs"]
 mod web_push;
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "../desktop/updater.rs"]
 pub mod updater;
 #[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android"))))]
@@ -94,6 +94,8 @@ pub fn start() {
 
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     let headless = std::env::args().any(|a| a == "--scene" || a == "--snap");
+    #[cfg(target_os = "android")]
+    let headless = false;
 
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     if !headless {
@@ -173,7 +175,7 @@ pub fn start() {
     let attach_bridge = bridge.clone();
     attach_handle.update(move |s, _| s.attach_backend(attach_bridge));
 
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(not(target_arch = "wasm32"))]
     if !headless {
         bridge.send(crate::backend::BackendCmd::StartAutoUpdater);
     }

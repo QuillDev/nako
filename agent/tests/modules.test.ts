@@ -315,3 +315,25 @@ test("the scripts' open watches and first reviews carry over when the module is 
   expect(w.started).toHaveLength(0);
   w.host.stop();
 });
+
+test("a module's prompt hint reaches the chats it picks only while it's on", async () => {
+  const module = defineModule({
+    name: "hint",
+    title: "Hint",
+    settings: z.object({ word: z.string().min(2).default("hello") }),
+    prompt: async (ctx, chat) => (chat.source === "slack" ? `${ctx.settings.word} ${(await ctx.access("slack-admins")).join(",")}` : undefined),
+    start: async () => ({}),
+  });
+  const w = await world([module]);
+  await w.runtime.access.add("default", "slack-admins", ["U1"]);
+  const prompt = async (source: string) => w.host.prompt("default", await w.runtime.config.get("default"), { session: "s", source, chatId: "C1", userId: "U1" });
+  expect(await prompt("slack")).toBe("");
+
+  await w.host.set("default", "hint", { enabled: true });
+  expect(await prompt("slack")).toBe("hello U1");
+  expect(await prompt("discord")).toBe("");
+
+  await w.host.set("default", "hint", { enabled: false });
+  expect(await prompt("slack")).toBe("");
+  w.host.stop();
+});

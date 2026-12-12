@@ -11,16 +11,17 @@ import { join } from "node:path";
 import process from "node:process";
 import type { BuildInfo } from "../build-info.ts";
 import type { ActiveTurnSnapshot, InboundAccepted, InboundMessage, NakoRuntime } from "../runtime.ts";
-import type { DiscordSession } from "../transports/discord.ts";
+import type { HandedOver } from "../modules/host.ts";
 import { callEndpoint, postHandoff, readEndpoint, type Endpoint } from "./control.ts";
 
 export type Thread = { id: string; title: string; platform: string; profile: string; tools: string[] };
 /** What a retiring Nako reports to the newest one while it finishes its turns. */
 export type Retiring = { instance: string; version: string; endpoint: Endpoint; threads: Thread[]; cron: string[] };
 export type GatewayState = BuildInfo & { instance: string; retiring: { instance: string; version: string; threads: Thread[] }[] };
-type Taken = { discord: DiscordSession | null; retiring: Retiring[] };
+/** `discord` is how releases before modules passed Discord's session; both sides still read and write it. */
+type Taken = { modules?: HandedOver; discord?: unknown; retiring: Retiring[] };
 type Relay = (method: string, args: unknown[]) => Promise<unknown>;
-type Candidate = { endpoint?: Endpoint; discord?: DiscordSession | null; ready: ReturnType<typeof Promise.withResolvers<GatewayState>> };
+type Candidate = { endpoint?: Endpoint; modules?: HandedOver; ready: ReturnType<typeof Promise.withResolvers<GatewayState>> };
 
 export type HandoverOptions = {
   root: string;
@@ -32,13 +33,13 @@ export type HandoverOptions = {
   publish: () => void;
   prepare?: () => Promise<void>;
   commit?: () => Promise<void>;
-  /** Takes the lock, the API port, the cron clock, Slack, Discord and the Portal link. */
-  takeIngress: (discord: DiscordSession | null) => Promise<void>;
+  /** Takes the lock, the API port, the cron clock, Slack, the modules and the Portal link; `modules` is what the last Nako's modules handed over. */
+  takeIngress: (modules: HandedOver) => Promise<void>;
   /**
    * Gives them up. From then on what this Nako tells Portal goes out through `hub`, and Portal
    * calls still reaching this one are answered by the newest Nako through `backend`.
    */
-  dropIngress: (relay: { hub: Relay; backend: Relay }) => Promise<DiscordSession | null>;
+  dropIngress: (relay: { hub: Relay; backend: Relay }) => Promise<HandedOver>;
   cronRunning: () => string[];
   changed: (state: GatewayState) => void;
   /** The normal stop: running turns pause and are saved to continue on the next start. */
@@ -133,7 +134,7 @@ export class Handover {
     delete process.env.NAKO_HANDOVER_FROM;
     await this.#options.prepare?.();
     if (!from) {
-      await this.#options.takeIngress(null);
+      await this.#options.takeIngress({});
       await this.#options.commit?.();
       this.#options.publish();
       return;
@@ -142,7 +143,8 @@ export class Handover {
     const taken = await callEndpoint(previous, "takeover", this.#options.endpoint()) as Taken;
     for (const slot of taken.retiring) this.#retiring.set(slot.instance, { ...slot, seen: Date.now() });
     // A failure from here on exits; the previous Nako sees it and takes ingress back.
-    await this.#options.takeIngress(taken.discord);
+    taken.modules ??= taken.discord ? { [this.#discordKey()]: taken.discord } : {};
+    await this.#options.takeIngress(taken.modules);
     this.#options.publish();
     if (process.env.NOTIFY_SOCKET) {
       const told = spawnSync("systemd-notify", [`MAINPID=${process.pid}`], { encoding: "utf8" });
@@ -211,7 +213,7 @@ export class Handover {
   async #restore(candidate: Candidate): Promise<void> {
     console.error("handover: the new release failed after taking over; taking ingress back");
     this.#successor = null;
-    await this.#options.takeIngress(candidate.discord ?? null);
+    await this.#options.takeIngress(candidate.modules ?? {});
     this.#options.publish();
   }
 
@@ -230,6 +232,11 @@ export class Handover {
       if (await callEndpoint(slot.endpoint, "answer", id, result).catch(() => false)) return true;
     }
     return false;
+  }
+
+  /** Where a module handover keeps Discord's session: releases before modules ran Discord for the serving profile only. */
+  #discordKey(): string {
+    return `${this.#options.runtime.profile}:discord`;
   }
 
   /** Calls the newest Nako of this chain. */
@@ -296,11 +303,11 @@ export class Handover {
         if (!candidate || candidate.endpoint) throw new Error("No handover is waiting for this process");
         this.#successor = endpoint;
         candidate.endpoint = endpoint;
-        candidate.discord = await this.#options.dropIngress({
+        candidate.modules = await this.#options.dropIngress({
           hub: (method, args) => this.#hub(method, args),
           backend: (method, args) => callEndpoint(endpoint, "backend", method, args),
         });
-        return { discord: candidate.discord, retiring: [...this.#retiring.values(), await this.#snapshot()] };
+        return { modules: candidate.modules, discord: candidate.modules[this.#discordKey()] ?? null, retiring: [...this.#retiring.values(), await this.#snapshot()] };
       },
       ready: (state: GatewayState) => {
         if (!this.#candidate) throw new Error("No handover is waiting for this process");

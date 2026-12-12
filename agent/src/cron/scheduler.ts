@@ -346,7 +346,8 @@ export type CronRunner = (job: CronJob, prompt: string) => Promise<CronRunResult
 export type CronSchedulerOptions = {
   profileHome: string;
   run: CronRunner;
-  deliverers?: Record<string, Deliverer>;
+  /** Read at each delivery, so a platform that connects later is reachable. */
+  deliverers?: Record<string, Deliverer> | (() => Record<string, Deliverer>);
   /** Loads a skill's SKILL.md text by name for jobs with `skills` / `skill`. */
   loadSkill?: (name: string) => string | null;
   /** Called when a job with `attach_to_session: true` delivers non-silent text to a chat. */
@@ -372,7 +373,7 @@ export class CronScheduler {
   readonly jobsPath: string;
   readonly #profileHome: string;
   readonly #run: CronRunner;
-  readonly #deliverers: Record<string, Deliverer>;
+  readonly #liveDeliverers: () => Record<string, Deliverer>;
   readonly #loadSkill?: (name: string) => string | null;
   readonly #onAttachToSession?: (target: DeliveryTarget, text: string, job: CronJob) => Promise<void>;
   readonly #now: () => Date;
@@ -387,7 +388,8 @@ export class CronScheduler {
     this.#profileHome = options.profileHome;
     this.jobsPath = join(options.profileHome, "cron", "jobs.json");
     this.#run = options.run;
-    this.#deliverers = options.deliverers ?? {};
+    const deliverers = options.deliverers ?? {};
+    this.#liveDeliverers = typeof deliverers === "function" ? deliverers : () => deliverers;
     this.#loadSkill = options.loadSkill;
     this.#onAttachToSession = options.onAttachToSession;
     this.#now = options.now ?? (() => new Date());
@@ -565,7 +567,7 @@ export class CronScheduler {
     }
     sections.push(...extraBlocks.filter((b) => b.trim().length > 0));
     if (job.prompt?.trim()) sections.push(job.prompt.trim());
-    if (resolveDeliveryTargets(job, Object.keys(this.#deliverers)).some(t => t.platform === "slack")) sections.push(slackSilenceHint);
+    if (resolveDeliveryTargets(job, Object.keys(this.#liveDeliverers())).some(t => t.platform === "slack")) sections.push(slackSilenceHint);
     return sections.join("\n\n");
   }
 
@@ -591,7 +593,7 @@ export class CronScheduler {
     this.#archiveRun(job, now, result.text);
     const deliveryErrors: string[] = [];
     const deliverSpec = !result.ok && job.failure_deliver ? job.failure_deliver : undefined;
-    for (const target of resolveDeliveryTargets(job, Object.keys(this.#deliverers), deliverSpec)) {
+    for (const target of resolveDeliveryTargets(job, Object.keys(this.#liveDeliverers()), deliverSpec)) {
       if (target.platform === "local") continue;
       try {
         await this.#deliver(target, result.text, job, now);
@@ -686,7 +688,7 @@ export class CronScheduler {
       this.#archiveRun(job, now, text);
       return;
     }
-    const deliverer = this.#deliverers[target.platform];
+    const deliverer = this.#liveDeliverers()[target.platform];
     if (!deliverer) throw new Error(`${target.platform} isn't connected`);
     await deliverer(target, text, job);
   }

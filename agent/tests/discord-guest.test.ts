@@ -6,8 +6,9 @@ import { join } from "node:path";
 import { createAgentFacade } from "../src/portal/facade.ts";
 import { ensureProfileDirs } from "../src/config/index.ts";
 import { openDatabase } from "../src/db/database.ts";
+import { ModuleHost } from "../src/modules/host.ts";
+import { createDiscord } from "../src/modules/discord/index.ts";
 import { NakoRuntime } from "../src/runtime.ts";
-import { DiscordTransport } from "../src/transports/discord.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });
@@ -32,7 +33,7 @@ test("a Discord guest gets their own chat with only web search, no owner-only in
   const root = mkdtempSync(join(tmpdir(), "nako-discord-guest-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   ensureProfileDirs(root);
-  writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
+  writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\nDISCORD_BOT_TOKEN=t\n");
   writeFileSync(join(root, "SOUL.md"), "You are Nako.\n\n<!-- owner only below -->\n\nowner lives at 12 secret lane");
   const secretFile = join(root, "private.txt");
   writeFileSync(secretFile, "the-private-bytes");
@@ -47,8 +48,10 @@ test("a Discord guest gets their own chat with only web search, no owner-only in
   }) as never;
 
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), profile: "default" });
-  await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
-  runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: modelFetch, agyCommand: null });
+  await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" }, modules: { discord: { enabled: true } } });
+  let host: ModuleHost | null = null;
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: modelFetch, agyCommand: null,
+    modules: { prompt: (profile, config, chat) => host!.prompt(profile, config, chat), restricted: (profile, config, chat) => host!.restricted(profile, config, chat) } });
   cleanups.push(() => runtime.close());
   await runtime.access.add("default", "discord-owners", ["OWNER"]);
 
@@ -70,9 +73,10 @@ test("a Discord guest gets their own chat with only web search, no owner-only in
     },
   });
   cleanups.push(() => void server.stop(true));
-  const discord = new DiscordTransport(runtime, { token: "t", gatewayUrl: `ws://127.0.0.1:${server.port}/gateway`, apiUrl: `http://127.0.0.1:${server.port}` });
-  discord.start();
-  cleanups.push(() => discord.stop());
+  const discord = createDiscord({ gatewayUrl: `ws://127.0.0.1:${server.port}/gateway`, apiUrl: `http://127.0.0.1:${server.port}` });
+  host = new ModuleHost({ runtime, modules: [discord], portal: async () => ({}), notify: async () => undefined, post: async () => {}, judge: async () => null });
+  host.start();
+  cleanups.push(() => host!.stop());
   const say = async (author: string, content: string, id: string) => {
     const before = modelCalls.length;
     const socket = await connected;

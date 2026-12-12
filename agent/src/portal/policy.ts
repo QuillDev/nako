@@ -1,8 +1,8 @@
 import { deliveryCheck, describeTaskOrigin, postedTo, readTaskOrigin } from "./task-origin.ts";
 import type { TurnPolicy } from "../agent/profile-context.ts";
 import { type AppConfig, slackSettings } from "../config/index.ts";
+import type { ModuleChat } from "../modules/api.ts";
 import type { NakoRuntime, TurnRequest } from "../runtime.ts";
-import { discordGuest, discordGuestHint, discordSenderHint } from "../transports/discord.ts";
 import { slackSenderHint, slackSilenceHint } from "../transports/slack-silence.ts";
 
 /** How to find what isn't in context; search_context's own description holds the row shape. */
@@ -10,8 +10,16 @@ const LOOKUP_HINT = "Finding what isn't in your context: before answering about 
 
 const GUEST_TOOLS = new Set(["web_search"]);
 
-export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, config: AppConfig): Promise<TurnPolicy> {
-  const guest = request.session.source === "discord" && discordGuest(request.session.user_id, await runtime.access.get(request.profile, "discord-owners"));
+/** What the modules a profile has on say about one chat: their prompt hints, and whether one limits it to guest tools. */
+export type ModulePolicy = {
+  prompt: (profile: string, config: AppConfig, chat: ModuleChat) => Promise<string>;
+  restricted: (profile: string, config: AppConfig, chat: ModuleChat) => Promise<boolean>;
+};
+
+export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, config: AppConfig, modules?: ModulePolicy): Promise<TurnPolicy> {
+  const { id: session, source, chat_id: chatId, user_id: userId } = request.session;
+  const chat = { session, source, chatId, userId: userId ?? null };
+  const guest = (await modules?.restricted(request.profile, config, chat)) ?? false;
   const slack = slackSettings(config);
   const channel = (request.session.chat_id ?? "").split(":")[0]!;
   const extra =
@@ -19,14 +27,14 @@ export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, con
       ? "You are chatting in the user's private Nako Portal app. The user tags chats as @session:<id> (read it with session_search session_id) and chat groups as @group:<id> (read it with group_overview)."
       : request.session.source === "slack"
         ? [slackSilenceHint, slackSenderHint, slack.append, slack.channelPrompts[channel]].filter(Boolean).join("\n\n")
-        : request.session.source === "discord"
-          ? [discordSenderHint, guest ? discordGuestHint : ""].filter(Boolean).join("\n\n")
-          : undefined;
-  if (guest) return { guest: true, tools: GUEST_TOOLS, instructions: extra };
+        : undefined;
+  const hints = await modules?.prompt(request.profile, config, chat);
+  const instructions = [extra, hints].filter(Boolean).join("\n\n") || undefined;
+  if (guest) return { guest: true, tools: GUEST_TOOLS, instructions };
   const origin = await readTaskOrigin(runtime.store, request.session.id);
   return {
     guest: false,
-    instructions: [extra, LOOKUP_HINT].filter(Boolean).join("\n\n"),
+    instructions: [instructions, LOOKUP_HINT].filter(Boolean).join("\n\n"),
     turnInstructions: origin ? describeTaskOrigin(origin) : undefined,
     // A thread can receive its reply target while it is already running.
     checkDelivery: async tools => {

@@ -15,7 +15,9 @@ import { createGroupTools } from "../src/tools/groups.ts";
 import { createMessagingTools } from "../src/tools/messaging.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 import { createTerminalTools, TerminalManager } from "../src/tools/terminal.ts";
-import { DiscordTransport, extractMediaLines } from "../src/transports/discord.ts";
+import { DiscordTransport } from "../src/modules/discord/transport.ts";
+import { extractMediaLines } from "../src/transports/text.ts";
+import { discordHost } from "./discord-host.ts";
 import { PortalLink } from "../src/transports/portal-link.ts";
 
 const tempDirs: string[] = [];
@@ -294,7 +296,7 @@ describe("messaging, groups, media uploads, effort, MCP config, migrator", () =>
     const runtime = new NakoRuntime({ rootHome: dir, database: db });
     try {
       const discordReqs: Array<{ url: string; isForm: boolean }> = [];
-      const discord = new DiscordTransport(runtime, {
+      const discord = new DiscordTransport(discordHost(runtime), {
         token: "tok",
         fetch: (async (url: string | URL | Request, init?: RequestInit) => {
           discordReqs.push({ url: String(url), isForm: init?.body instanceof FormData });

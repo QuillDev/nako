@@ -11,14 +11,14 @@ import { ensureProfileDirs, getProfileHome, getRootHome, loadProfileEnv, validat
 import { openDatabase } from "../db/database.ts";
 import { callEndpoint, type Endpoint, lockSupervisor, serveControl } from "../gateway/control.ts";
 import { Handover } from "../gateway/handover.ts";
+import type { HandedOver } from "../modules/host.ts";
 import { startRouter } from "../gateway/router.ts";
 import { createPortalHost } from "../portal/host.ts";
 import { type AgentRuntimeFacade, NakoRuntime } from "../runtime.ts";
 import { createApi } from "../server/api.ts";
 import type { ProcessExit } from "../tools/terminal.ts";
-import type { DiscordSession } from "../transports/discord.ts";
 import { type BackendMethod, type HubCall, PortalLink } from "../transports/portal-link.ts";
-import { databaseTarget, seedAccess } from "./helpers.ts";
+import { databaseTarget, seedAccess, seedDiscordModule } from "./helpers.ts";
 import { seedDriveModules } from "../modules/seed.ts";
 
 function ensureApiToken(root: string): string {
@@ -93,7 +93,7 @@ async function serve(argv: string[], agentDir: string) {
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(databaseTarget(root)), profile });
   const profileHome = runtime.profileHome(profile);
   const env: Record<string, string | undefined> = { ...loadProfileEnv(profileHome), ...process.env };
-  await Promise.all([seedAccess(runtime, profile, env), seedDriveModules(runtime)]);
+  await Promise.all([seedAccess(runtime, profile, env), seedDriveModules(runtime), seedDiscordModule(runtime, profile, env)]);
   const directory = agentDir;
   const build = readBuildInfo();
 
@@ -101,11 +101,11 @@ async function serve(argv: string[], agentDir: string) {
   let unlock: (() => void) | null = null;
   let listening = false;
   let dialed = false;
-  const takeIngress = async (session: DiscordSession | null) => {
+  const takeIngress = async (handedOver: HandedOver) => {
     unlock = lockSupervisor(root);
     if (!routed) listen(port);
     console.log(`api: http://127.0.0.1:${apiApp.server?.port}/api (token in ${join(root, "api-token")})`);
-    host.takeIngress(session);
+    host.takeIngress(handedOver);
     if (portal && !routed) {
       if (dialed) portal.relayTo(null);
       else portal.start();
@@ -114,13 +114,13 @@ async function serve(argv: string[], agentDir: string) {
     }
   };
   const dropIngress = async (relay: NonNullable<PortalLink["relay"]>) => {
-    const session = host.dropIngress();
+    const handedOver = host.dropIngress();
     if (listening && !routed) { await apiApp.stop(); listening = false; }
     if (!routed) portal?.relayTo(relay);
     unlock?.();
     unlock = null;
     console.log("handover: the new release took over; finishing the turns still running here");
-    return session;
+    return handedOver;
   };
 
   let shutdown: (code: number) => Promise<void>;

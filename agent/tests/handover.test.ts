@@ -291,7 +291,7 @@ test("the portal keeps streaming and accepting messages through failed and succe
   await until(() => existsSync(join(root, "abort.started")));
   const broken = release("bad");
   const path = join(broken, "src", "gateway", "handover.ts");
-  await Bun.write(path, (await Bun.file(path).text()).replace('await this.#options.takeIngress(taken.discord);', 'throw new Error("bad release");'));
+  await Bun.write(path, (await Bun.file(path).text()).replace('await this.#options.takeIngress(taken.modules);', 'throw new Error("bad release");'));
   expect((await handoff(broken)).code).toBe(1);
   expect(newest()).toBe(owner);
   expect((await hub.openPage(session)).running).toBe(true);

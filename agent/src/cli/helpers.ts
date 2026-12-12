@@ -84,3 +84,14 @@ export async function seedAccess(runtime: NakoRuntime, profile: string, env: Rec
     "discord-owners": envList(env.DISCORD_OWNER_USERS),
   });
 }
+
+/** Turns the Discord module on, once, for the profile that ran Discord before it was a module. */
+export async function seedDiscordModule(runtime: NakoRuntime, profile: string, env: Record<string, string | undefined>): Promise<void> {
+  const seeded = `discord-module-seeded:${profile}`;
+  if (await runtime.store.getKv(seeded)) return;
+  const config = await runtime.config.get(profile);
+  if (!config.modules?.discord && env.DISCORD_BOT_TOKEN) {
+    await runtime.config.update(profile, (draft) => { draft.modules = { ...draft.modules, discord: { enabled: true } }; });
+  }
+  await runtime.store.setKv(seeded, "1");
+}

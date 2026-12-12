@@ -85,6 +85,17 @@ export async function seedAccess(runtime: NakoRuntime, profile: string, env: Rec
   });
 }
 
+/** Turns the Slack module on, once, for the profile that ran Slack before it was a module. */
+export async function seedSlackModule(runtime: NakoRuntime, profile: string, env: Record<string, string | undefined>): Promise<void> {
+  const seeded = `slack-module-seeded:${profile}`;
+  if (await runtime.store.getKv(seeded)) return;
+  const config = await runtime.config.get(profile);
+  if (!config.modules?.slack && env.SLACK_BOT_TOKEN && env.SLACK_APP_TOKEN) {
+    await runtime.config.update(profile, (draft) => { draft.modules = { ...draft.modules, slack: { enabled: true } }; });
+  }
+  await runtime.store.setKv(seeded, "1");
+}
+
 /** Turns the Discord module on, once, for the profile that ran Discord before it was a module. */
 export async function seedDiscordModule(runtime: NakoRuntime, profile: string, env: Record<string, string | undefined>): Promise<void> {
   const seeded = `discord-module-seeded:${profile}`;

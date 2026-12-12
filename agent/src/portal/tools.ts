@@ -13,8 +13,8 @@ import { createDesktopTools } from "../tools/desktop.ts";
 import { createGroupTools, type PortalApiCall } from "../tools/groups.ts";
 import { createImageGenTools } from "../tools/image_gen.ts";
 import { createLocationTools } from "../tools/location.ts";
-import { createMessageLogTools } from "../tools/message-log.ts";
-import { createMessagingTools, type SendMessageFn, type SlackActions } from "../tools/messaging.ts";
+import { createMessageLogTools, type SlackHistory } from "../tools/message-log.ts";
+import { createMessagingTools, type SendMessageFn } from "../tools/messaging.ts";
 import type { RegisteredTool } from "../tools/registry.ts";
 import { createWakeTools } from "../tools/wake.ts";
 
@@ -48,7 +48,7 @@ export type PortalToolDeps = {
   portalDir?: string;
   portalApiCall?: PortalApiCall;
   onSendMessage?: SendMessageFn;
-  slackActions?: () => SlackActions | null;
+  slackHistory?: SlackHistory;
   runCronJob?: (job: CronJob, ctx: ToolContext) => Promise<unknown>;
 };
 
@@ -89,9 +89,9 @@ function integrationTools(core: CoreToolDeps, browserSessions: BrowserSessions):
 function portalTools(portal: PortalToolDeps, core: CoreToolDeps): RegisteredTool[] {
   const out: RegisteredTool[] = [...createCronTools({ profileHome: core.profileHome, runJob: portal.runCronJob, listPresets: core.listPresets })];
   const { sessions } = core;
-  if (sessions) out.push(...createMessageLogTools(sessions, portal.slackActions));
+  if (sessions) out.push(...createMessageLogTools(sessions, portal.slackHistory));
   if (portal.access && sessions) out.push(...createAccessTools({ access: portal.access, sessions }));
-  if (portal.onSendMessage) out.push(...createMessagingTools(portal.onSendMessage, portal.slackActions));
+  if (portal.onSendMessage) out.push(...createMessagingTools(portal.onSendMessage));
   if (portal.portalDir || portal.portalApiCall) {
     const portalDeps = { portalDir: portal.portalDir ?? "", call: portal.portalApiCall, sessions };
     out.push(...createGroupTools(portalDeps), ...createLocationTools(portalDeps), ...createWakeTools(portalDeps));

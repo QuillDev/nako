@@ -1,17 +1,21 @@
 /** What a module is and the only way it reaches the core. Modules import from here and their own folder, nothing else. */
 import type { z } from "zod";
+import type { AppConfig } from "../config/index.ts";
 import type { AccessList } from "../db/access.ts";
 import type { PlatformEvent } from "../db/platform-log.ts";
 import type { Vote } from "../db/votes.ts";
-import type { InboundMessage, TurnOutput, TurnSink } from "../runtime.ts";
+import type { InboundAccepted, InboundMessage, SlackJudgeInput, SlackVerdict, TurnOutput, TurnSink } from "../runtime.ts";
 import type { RegisteredTool } from "../tools/registry.ts";
 
 export { DOC_MIME, type DriveComment, type DriveCommentReply, type DriveFileMeta, googleBackendFor, SHEET_MIME, SLIDES_MIME } from "../docs/google.ts";
 export { hasDocSyncConfigured, runDocSyncCycle } from "../docs/sync.ts";
 export { voteOf, type Vote } from "../db/votes.ts";
-export type { InboundFile, InboundMessage, TurnOutput, TurnSink } from "../runtime.ts";
+export type { InboundAccepted, InboundFile, InboundMessage, SlackJudgeInput, SlackVerdict, TurnOutput, TurnSink } from "../runtime.ts";
+export { slackSettings, type AppConfig } from "../config/index.ts";
 export { defineTool, type RegisteredTool } from "../tools/registry.ts";
 export { chunkText, extractMediaLines, TURN_FAILED_NOTE } from "../transports/text.ts";
+export { saysName, slackNames } from "../transports/slack-names.ts";
+export { SLACK_NO_REPLY, slackSenderHint, slackSilenceHint } from "../transports/slack-silence.ts";
 
 /** How Portal shows a setting; set with `.meta({ label, kind })` as the last call on the field. */
 export type FieldKind = "text" | "longtext" | "number" | "switch" | "list" | "secret" | "preset";
@@ -34,6 +38,24 @@ export type ChatConnector = {
   sink(chatId: string, replyThread?: string | null): TurnSink;
   /** A channel's display name for the Gateway log. */
   channelName?(channel: string): Promise<string | null>;
+  /** A channel's or thread's recent messages straight from the platform, for history from before the Gateway log. */
+  history?(channel: string, thread: string | null | undefined, limit: number): Promise<unknown[]>;
+};
+
+/** A profile's chats on a platform, for a module that brings messages in. */
+export type ModuleChats = {
+  /** Starts a turn for the message, or joins the one running in its chat. */
+  accept(message: Omit<InboundMessage, "profile">, sink: TurnSink): Promise<{ accepted: InboundAccepted; done: Promise<TurnOutput> }>;
+  /** Saves the message to its chat without a turn. */
+  record(message: Omit<InboundMessage, "profile">): Promise<void>;
+  find(platform: string, chatId: string): Promise<{ id: string } | null>;
+  ensure(platform: string, chatId: string, options?: { chatType?: string }): Promise<{ id: string }>;
+};
+
+/** Raw kv rows a module kept before it was a module, read and written as they are so a rollback still finds them; only keys that start with its name. */
+export type LegacyKv = {
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string): Promise<void>;
 };
 
 export type ReplyVotes = {
@@ -74,6 +96,8 @@ export type ModuleActions<S = Record<string, unknown>> = {
   startThread(thread: { key: string; title: string; text: string; preset: string; archived?: boolean }): Promise<string>;
   /** Asks the comment judge picked in Settings, else the session's own model, whether to act on something; null when it couldn't decide. */
   judge(ask: { session: string; instructions: string; text: string }): Promise<{ respond: boolean; reason: string } | null>;
+  /** The profile's config, read now. */
+  config(): Promise<AppConfig>;
   /** Posts to the profile's inbox. */
   notify(text: string): Promise<void>;
   /** Posts to a send_message target, like slack:C123 or portal:inbox. */
@@ -93,6 +117,10 @@ export type ModuleContext<S = Record<string, unknown>> = ModuleActions<S> & {
   /** Runs a message through the agent as this profile and tells `sink` what the turn does. */
   inbound(message: Omit<InboundMessage, "profile">, sink: TurnSink): Promise<TurnOutput>;
   votes: ReplyVotes;
+  chats: ModuleChats;
+  kv: LegacyKv;
+  /** The Slack judge, when the agent has one: whether Nako should answer a message; null when it couldn't decide. */
+  judgeSlack?: (input: SlackJudgeInput) => Promise<SlackVerdict | null>;
   /** What this module's `suspend` returned in the Nako that handed over to this one; read once. */
   resumed<T>(): T | null;
 };

@@ -7,7 +7,8 @@ import { openDatabase } from "../src/db/database.ts";
 import { createStubFacade, NakoRuntime } from "../src/runtime.ts";
 import { createDiscord } from "../src/modules/discord/index.ts";
 import { ModuleHost } from "../src/modules/host.ts";
-import { SlackTransport } from "../src/transports/slack.ts";
+import { SlackTransport } from "../src/modules/slack/transport.ts";
+import { slackHost } from "./slack-host.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });
@@ -60,7 +61,7 @@ test("thumbs on the bot's Slack replies count as votes, old replies included, an
     }, websocket: { open(ws) { sockets.push(ws); ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
   });
   cleanups.push(() => void server.stop(true));
-  const slack = new SlackTransport(runtime, { botToken: "t", appToken: "t", apiUrl: `http://127.0.0.1:${server.port}` });
+  const slack = new SlackTransport(slackHost(runtime), { botToken: "t", appToken: "t", apiUrl: `http://127.0.0.1:${server.port}` });
   await slack.start();
   cleanups.push(() => slack.stop());
   await until(() => sockets.length === 1);

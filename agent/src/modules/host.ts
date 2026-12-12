@@ -67,6 +67,12 @@ function fieldsOf(module: NakoModule): ModuleField[] {
   });
 }
 
+/** A module reaches only the old keys named after it, like Slack's `slack-reply:` and `slack_names:`. */
+function legacyKey(module: NakoModule, key: string): string {
+  if (!key.startsWith(module.name)) throw new Error(`Module ${module.name} can't read the key ${key}`);
+  return key;
+}
+
 export class ModuleHost {
   readonly #deps: ModuleHostDeps;
   readonly #running = new Map<string, Running>();
@@ -283,6 +289,7 @@ export class ModuleHost {
 
   #context(profile: string, module: NakoModule, settings: Record<string, unknown>, running: Running): ModuleContext {
     const failed = (what: string) => (error: unknown) => console.error(`modules: ${module.name} (${profile}) ${what} failed:`, error);
+    const { runtime } = this.#deps;
     return {
       ...this.#actions(profile, module, settings),
       on: (event: ThreadEvent, handler) => {
@@ -308,6 +315,21 @@ export class ModuleHost {
         return { bot: (id) => this.#deps.runtime.gatewayView.knowBot(platform, id) };
       },
       inbound: (inbound, sink) => this.#deps.runtime.handleInbound({ ...inbound, profile }, sink),
+      chats: {
+        accept: (inbound, sink) => this.#deps.runtime.acceptInbound({ ...inbound, profile }, sink),
+        record: (inbound) => this.#deps.runtime.recordInbound({ ...inbound, profile }),
+        find: (platform, chatId) => this.#deps.runtime.findChat(platform, chatId, profile),
+        ensure: (platform, chatId, options) => this.#deps.runtime.ensureChat(platform, chatId, { ...options, profile }),
+      },
+      kv: {
+        get: (key) => this.#deps.runtime.store.getKv(legacyKey(module, key)),
+        set: (key, value) => this.#deps.runtime.store.setKv(legacyKey(module, key), value),
+      },
+      // Read when asked: the agent is wired in after the host is built.
+      get judgeSlack() {
+        const { facade } = runtime;
+        return facade.judgeSlack && ((input: Parameters<NonNullable<typeof facade.judgeSlack>>[1]) => facade.judgeSlack!(profile, input));
+      },
       votes: {
         cast: (vote) => this.#deps.runtime.votes.cast({ ...vote, profile }),
         retract: (...args) => this.#deps.runtime.votes.retract(...args),
@@ -342,6 +364,11 @@ export class ModuleHost {
     const connector = this.#connector(platform, profile);
     if (!connector) throw new Error(`${platform} isn't connected`);
     return connector.deliver(to, text, blocks);
+  }
+
+  /** A channel's or thread's recent messages from a platform a module connects; null when it isn't connected or can't say. */
+  history(platform: string, profile: string, channel: string, thread: string | undefined, limit: number): Promise<unknown[]> | null {
+    return this.#connector(platform, profile)?.history?.(channel, thread, limit) ?? null;
   }
 
   /** Where a turn in a module's chat replies when no message started it (a resume, a finished process). */
@@ -381,6 +408,7 @@ export class ModuleHost {
       sendToThread: (session, text, key, options) => this.#send(module.name, profile, session, text, key, options?.giveUpAfterMs ?? GIVE_UP_MS),
       startThread: (thread) => this.#startThread(module.name, profile, thread),
       judge: (ask) => this.#deps.judge(profile, ask),
+      config: () => runtime.config.get(profile),
       notify: (text) => this.#deps.notify(profile, text),
       post: (target, text) => this.#deps.post(profile, target, text),
       log: async (event) => {

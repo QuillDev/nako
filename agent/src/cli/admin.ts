@@ -25,7 +25,7 @@ import { loadSyncHealth, runDocSyncCycle } from "../docs/sync.ts";
 import { describeTarget, migrate } from "../migrate/migrator.ts";
 import type { NakoRuntime } from "../runtime.ts";
 import { SkillsStore } from "../skills/store.ts";
-import { SlackTransport } from "../transports/slack.ts";
+import { type SlackHost, SlackTransport } from "../modules/index.ts";
 import { SecretsVault } from "../vault/vault.ts";
 import { databaseTarget, fail, pipedText, printTable, readSecretValue, when, withRuntime } from "./helpers.ts";
 
@@ -211,6 +211,26 @@ export async function desktopCommand(argv: string[]): Promise<void> {
   else fail(`Unknown desktop command "${sub}"`);
 }
 
+const sendOnly = () => { throw new Error("nako slack only sends"); };
+
+/** What the Slack connection needs of a profile when a script runs it outside the gateway: it posts, logs and edits, and never takes messages in. */
+function slackHost(runtime: NakoRuntime): SlackHost {
+  const { profile } = runtime;
+  return {
+    profile,
+    access: (list) => runtime.access.get(profile, list),
+    log: (event) => runtime.platformLog.record({ ...event, profile }),
+    votes: {
+      cast: (vote) => runtime.votes.cast({ ...vote, profile }),
+      retract: (...args) => runtime.votes.retract(...args),
+      rememberSent: (...args) => runtime.votes.rememberSent(...args),
+    },
+    chats: { accept: sendOnly, record: sendOnly, find: (platform, chatId) => runtime.findChat(platform, chatId, profile), ensure: sendOnly },
+    kv: { get: (key) => runtime.store.getKv(key), set: (key, value) => runtime.store.setKv(key, value) },
+    bot: () => undefined,
+  };
+}
+
 /** Posts, edits, deletes or downloads in Slack through the same connector the gateway uses, for scripts. */
 export async function slackCommand(argv: string[]): Promise<void> {
   const [sub, ...rest] = argv;
@@ -229,7 +249,7 @@ export async function slackCommand(argv: string[]): Promise<void> {
   }
   const blocks = values.blocks ? z.array(z.record(z.string(), z.unknown())).parse(JSON.parse(readFileSync(values.blocks, "utf8"))) : undefined;
   await withRuntime(values.profile, async (runtime) => {
-    const slack = new SlackTransport(runtime, { botToken: env.SLACK_BOT_TOKEN!, appToken: env.SLACK_APP_TOKEN ?? "", homeChannel: env.SLACK_HOME_CHANNEL ?? null });
+    const slack = new SlackTransport(slackHost(runtime), { botToken: env.SLACK_BOT_TOKEN!, appToken: env.SLACK_APP_TOKEN ?? "", homeChannel: env.SLACK_HOME_CHANNEL ?? null });
     const [target, ts] = positionals;
     if (sub === "post") {
       if (!target) fail("slack post <channel>[:<thread_ts>] [--file <path>]... [--blocks <json>] [--no-previews] < message");

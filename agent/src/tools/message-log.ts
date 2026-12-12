@@ -1,7 +1,6 @@
 import { z } from "zod";
 import { PlatformLog, type LogRow } from "../db/platform-log.ts";
 import type { SessionStore } from "../db/sessions.ts";
-import type { SlackActions } from "./messaging.ts";
 import { defineTool, type RegisteredTool } from "./registry.ts";
 import { headTail } from "./shared.ts";
 
@@ -16,7 +15,10 @@ function readable(row: LogRow): Record<string, unknown> {
 }
 
 /** Reads the log of Slack and Discord messages, decisions, posts, edits and reactions, falling back to Slack for history from before it. */
-export function createMessageLogTools(store: SessionStore, slack?: () => SlackActions | null): RegisteredTool[] {
+/** Reads a Slack channel's or thread's recent messages straight from Slack; null when Slack isn't connected for the profile. */
+export type SlackHistory = (profile: string, channel: string, thread: string | undefined, limit: number) => Promise<unknown[]> | null;
+
+export function createMessageLogTools(store: SessionStore, slackHistory?: SlackHistory): RegisteredTool[] {
   const log = new PlatformLog(store);
   return [
     defineTool({
@@ -53,9 +55,9 @@ export function createMessageLogTools(store: SessionStore, slack?: () => SlackAc
         if (rows.length > 0 || args.platform !== "slack" || !args.channel) return result;
         // Nothing logged here at all means history from before the log; anything logged means the filters just matched nothing.
         const anything = await log.query(ctx.profileName, { platform: "slack", channel: args.channel, thread: args.thread, limit: 1 });
-        const actions = slack?.();
-        if (anything.length > 0 || !actions) return result;
-        return { source: "slack", messages: await actions.history(args.channel, args.thread, args.limit) };
+        if (anything.length > 0) return result;
+        const messages = slackHistory?.(ctx.profileName, args.channel, args.thread, args.limit);
+        return messages ? { source: "slack", messages: await messages } : result;
       },
     }),
   ];

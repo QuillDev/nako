@@ -18,7 +18,7 @@ import { type AgentRuntimeFacade, NakoRuntime } from "../runtime.ts";
 import { createApi } from "../server/api.ts";
 import type { ProcessExit } from "../tools/terminal.ts";
 import { type BackendMethod, type HubCall, PortalLink } from "../transports/portal-link.ts";
-import { databaseTarget, seedAccess, seedDiscordModule } from "./helpers.ts";
+import { databaseTarget, seedAccess, seedDiscordModule, seedSlackModule } from "./helpers.ts";
 import { seedDriveModules } from "../modules/seed.ts";
 
 function ensureApiToken(root: string): string {
@@ -93,7 +93,7 @@ async function serve(argv: string[], agentDir: string) {
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(databaseTarget(root)), profile });
   const profileHome = runtime.profileHome(profile);
   const env: Record<string, string | undefined> = { ...loadProfileEnv(profileHome), ...process.env };
-  await Promise.all([seedAccess(runtime, profile, env), seedDriveModules(runtime), seedDiscordModule(runtime, profile, env)]);
+  await Promise.all([seedAccess(runtime, profile, env), seedDriveModules(runtime), seedDiscordModule(runtime, profile, env), seedSlackModule(runtime, profile, env)]);
   const directory = agentDir;
   const build = readBuildInfo();
 

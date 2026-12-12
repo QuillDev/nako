@@ -748,7 +748,7 @@ export class CoreRuntime {
   }
 
   /** Continues every turn a restart paused, telling each chat's transport through `sinkFor`. */
-  async resumePaused(sinkFor: (platform: string, chatId: string, replyThread?: string | null) => TurnSink | undefined): Promise<string[]> {
+  async resumePaused(sinkFor: (platform: string, chatId: string, replyThread?: string | null, profile?: string) => TurnSink | undefined): Promise<string[]> {
     const resumed: string[] = [];
     for (const row of await this.store.kvWithPrefix(RESUME_PREFIX)) {
       const sessionId = row.key.slice(RESUME_PREFIX.length);
@@ -766,7 +766,7 @@ export class CoreRuntime {
         }
         const trace = new TurnTrace();
         return runTraced(trace, () => this.#tracedTurn(trace, { sessionId, profile: saved.profile, source: saved.platform, trigger: "resume" }, () =>
-          this.#runTurn(sessionId, saved.profile, saved, sinkFor(saved.platform, saved.chatId, saved.replyThread) ?? {}, { text: "", attachments: [] })));
+          this.#runTurn(sessionId, saved.profile, saved, sinkFor(saved.platform, saved.chatId, saved.replyThread, saved.profile) ?? {}, { text: "", attachments: [] })));
       }).catch((error: unknown) => console.error(`resume: the turn in ${sessionId} failed`, error));
     }
     return resumed;

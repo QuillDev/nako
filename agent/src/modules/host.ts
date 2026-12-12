@@ -2,10 +2,10 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { type AppConfig, loadProfileEnv } from "../config/index.ts";
-import type { NakoRuntime, ThreadSignal } from "../runtime.ts";
+import type { NakoRuntime, ThreadSignal, TurnSink } from "../runtime.ts";
 import type { PortalApiCall } from "../tools/groups.ts";
 import type { RegisteredTool } from "../tools/registry.ts";
-import type { FieldKind, ModuleActions, ModuleChat, ModuleContext, ModuleStore, NakoModule, ThreadEvent } from "./api.ts";
+import type { ChatConnector, ChatTarget, FieldKind, ModuleActions, ModuleChat, ModuleContext, ModuleStore, NakoModule, ThreadEvent } from "./api.ts";
 
 const SYNC_MS = 5_000;
 const FLUSH_MS = 60_000;
@@ -33,6 +33,8 @@ export type ModuleHostDeps = {
   notify: (profile: string, text: string) => Promise<void>;
   post: (profile: string, target: string, text: string) => Promise<void>;
   judge: (profile: string, ask: Parameters<ModuleActions["judge"]>[0]) => ReturnType<ModuleActions["judge"]>;
+  /** Modules this process never starts, like Discord under --no-discord. */
+  off?: readonly string[];
   now?: () => number;
 };
 
@@ -41,8 +43,18 @@ type Running = {
   state: string;
   error: string | null;
   webhooks: Map<string, (request: Request) => Promise<Response>>;
+  connectors: Map<string, ChatConnector>;
+  /** What the context registered: timers, thread events, connectors. */
   stops: Array<() => void>;
+  /** What the module's start returned; a handover calls `suspend` instead of `stop`. */
+  module?: { stop?: () => void; suspend?: () => unknown };
 };
+
+/** Connectors by `<profile>:<module>`. */
+type Retired = Array<[string, Map<string, ChatConnector>]>;
+
+/** What a handover carries from one Nako's modules to the next one's, by `<profile>:<module>`. */
+export type HandedOver = Record<string, unknown>;
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const logged = (error: unknown) => console.error("modules:", error);
@@ -61,6 +73,9 @@ export class ModuleHost {
   readonly #starting = new Map<string, Promise<string>>();
   readonly #sending = new Map<string, Promise<void>>();
   #active = false;
+  #handedOver: HandedOver = {};
+  /** Connectors of modules a handover suspended; this Nako still sends through them while it finishes its turns. */
+  #retired: Retired = [];
   #timers: ReturnType<typeof setInterval>[] = [];
   #syncing: Promise<void> = Promise.resolve();
 
@@ -68,10 +83,12 @@ export class ModuleHost {
     this.#deps = deps;
   }
 
-  /** Only the newest Nako of a handover chain starts its modules. */
-  start() {
+  /** Only the newest Nako of a handover chain starts its modules, with what the Nako before it handed over. */
+  start(handedOver: HandedOver = {}) {
     if (this.#active) return;
     this.#active = true;
+    this.#handedOver = { ...handedOver };
+    this.#retired = [];
     const sync = () => void this.sync().catch(logged);
     const flush = () => void this.flush().catch(logged);
     this.#timers = [setInterval(sync, SYNC_MS), setInterval(flush, FLUSH_MS)];
@@ -84,6 +101,26 @@ export class ModuleHost {
     for (const timer of this.#timers) clearInterval(timer);
     this.#timers = [];
     for (const id of this.#running.keys()) this.#stopOne(id);
+  }
+
+  /**
+   * Stops every module for a handover; what each module's `suspend` returned goes to the next Nako.
+   * A suspended module's connectors stay reachable, so turns still finishing here can send.
+   */
+  suspend(): HandedOver {
+    const handed: HandedOver = {};
+    const retired: Retired = [];
+    for (const [id, running] of this.#running) {
+      const suspend = running.module?.suspend;
+      if (!suspend) continue;
+      running.module = undefined;
+      const state = suspend();
+      if (state !== null && state !== undefined) handed[id] = state;
+      if (running.connectors.size > 0) retired.push([id, new Map(running.connectors)]);
+    }
+    this.stop();
+    this.#retired = retired;
+    return handed;
   }
 
   /** Starts, stops and restarts modules to match every profile's config. */
@@ -106,21 +143,21 @@ export class ModuleHost {
   async #syncOne(profile: string, module: NakoModule, config: AppConfig) {
     const id = `${profile}:${module.name}`;
     const { settings, error } = this.#check(profile, module, config);
-    const state = config.modules?.[module.name]?.enabled ? JSON.stringify([settings, error]) : null;
+    const on = config.modules?.[module.name]?.enabled && !this.#deps.off?.includes(module.name);
+    const state = on ? JSON.stringify([settings, error]) : null;
     const running = this.#running.get(id);
     if ((running?.state ?? null) === state) return;
     if (running) this.#stopOne(id);
     if (state === null) return;
-    const next: Running = { state, error, webhooks: new Map(), stops: [] };
+    const next: Running = { state, error, webhooks: new Map(), connectors: new Map(), stops: [] };
     this.#running.set(id, next);
     if (error === null) {
       try {
-        const started = await module.start(this.#context(profile, module, settings, next));
-        if (started.stop) next.stops.push(started.stop);
+        next.module = await module.start(this.#context(profile, module, settings, next));
         // Stopped while it was starting.
-        if (this.#running.get(id) !== next) for (const stop of next.stops) stop();
+        if (this.#running.get(id) !== next) this.#release(next);
       } catch (e) {
-        for (const stop of next.stops.splice(0)) stop();
+        this.#release(next);
         next.webhooks.clear();
         next.error = message(e);
       }
@@ -131,7 +168,14 @@ export class ModuleHost {
   #stopOne(id: string) {
     const running = this.#running.get(id);
     this.#running.delete(id);
-    for (const stop of running?.stops.splice(0) ?? []) stop();
+    if (running) this.#release(running);
+  }
+
+  #release(running: Running) {
+    const module = running.module;
+    running.module = undefined;
+    module?.stop?.();
+    for (const stop of running.stops.splice(0)) stop();
   }
 
   /** A profile's settings for a module, or why they can't be used. */
@@ -257,7 +301,62 @@ export class ModuleHost {
         }, ms);
         running.stops.push(() => clearInterval(timer));
       },
+      connect: (platform, connector) => {
+        running.connectors.set(platform, connector);
+        if (connector.channelName) this.#deps.runtime.gatewayView.nameChannels(platform, (channel) => this.#connector(platform, profile)?.channelName?.(channel) ?? Promise.resolve(null));
+        running.stops.push(() => running.connectors.delete(platform));
+        return { bot: (id) => this.#deps.runtime.gatewayView.knowBot(platform, id) };
+      },
+      inbound: (inbound, sink) => this.#deps.runtime.handleInbound({ ...inbound, profile }, sink),
+      votes: {
+        cast: (vote) => this.#deps.runtime.votes.cast({ ...vote, profile }),
+        retract: (...args) => this.#deps.runtime.votes.retract(...args),
+        rememberSent: (...args) => this.#deps.runtime.votes.rememberSent(...args),
+      },
+      resumed: <T>() => {
+        const id = `${profile}:${module.name}`;
+        const state = this.#handedOver[id];
+        delete this.#handedOver[id];
+        return (state ?? null) as T | null;
+      },
     };
+  }
+
+  /** The running connector for a platform: the profile's own, else any profile's. */
+  #connector(platform: string, profile?: string): ChatConnector | undefined {
+    const all: Retired = [...[...this.#running].map(([id, r]): Retired[number] => [id, r.connectors]), ...this.#retired];
+    const own = profile ? all.find(([id, c]) => id.startsWith(`${profile}:`) && c.has(platform)) : undefined;
+    return (own ?? all.find(([, c]) => c.has(platform)))?.[1].get(platform);
+  }
+
+  /** The chat platforms modules connect right now. */
+  platforms(): string[] {
+    const names = new Set<string>();
+    for (const running of this.#running.values()) for (const name of running.connectors.keys()) names.add(name);
+    for (const [, connectors] of this.#retired) for (const name of connectors.keys()) names.add(name);
+    return [...names];
+  }
+
+  /** Sends to a platform a module connects; what the connector returns comes back. */
+  deliver(platform: string, profile: string | undefined, to: ChatTarget, text: string, blocks?: Array<Record<string, unknown>>): Promise<unknown> {
+    const connector = this.#connector(platform, profile);
+    if (!connector) throw new Error(`${platform} isn't connected`);
+    return connector.deliver(to, text, blocks);
+  }
+
+  /** Where a turn in a module's chat replies when no message started it (a resume, a finished process). */
+  sink(platform: string, profile: string | undefined, chatId: string, replyThread?: string | null): TurnSink | undefined {
+    return this.#connector(platform, profile)?.sink(chatId, replyThread);
+  }
+
+  /** Whether any module limits this chat to guest tools. Asked even with the module off, so turning it off never widens a guest chat. */
+  async restricted(profile: string, config: AppConfig, chat: ModuleChat): Promise<boolean> {
+    for (const module of this.#deps.modules) {
+      if (!module.restricted) continue;
+      const { settings } = this.#check(profile, module, config);
+      if (await module.restricted(this.#actions(profile, module, settings), chat)) return true;
+    }
+    return false;
   }
 
   #actions(profile: string, module: NakoModule, settings: Record<string, unknown>): ModuleActions {

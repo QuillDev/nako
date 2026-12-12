@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../src/db/database.ts";
 import { createStubFacade, NakoRuntime } from "../src/runtime.ts";
-import { DiscordTransport } from "../src/transports/discord.ts";
+import { createDiscord } from "../src/modules/discord/index.ts";
+import { ModuleHost } from "../src/modules/host.ts";
 import { SlackTransport } from "../src/transports/slack.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -150,9 +151,13 @@ test("thumbs on the bot's Discord replies count as votes, and taking one off tak
     },
   });
   cleanups.push(() => void server.stop(true));
-  const discord = new DiscordTransport(runtime, { token: "t", gatewayUrl: `ws://127.0.0.1:${server.port}/gateway`, apiUrl: `http://127.0.0.1:${server.port}` });
-  discord.start();
-  cleanups.push(() => discord.stop());
+  process.env.DISCORD_BOT_TOKEN = "t";
+  cleanups.push(() => { delete process.env.DISCORD_BOT_TOKEN; });
+  await runtime.config.set("default", { modules: { discord: { enabled: true } } });
+  const host = new ModuleHost({ runtime, modules: [createDiscord({ gatewayUrl: `ws://127.0.0.1:${server.port}/gateway`, apiUrl: `http://127.0.0.1:${server.port}` })],
+    portal: async () => ({}), notify: async () => undefined, post: async () => {}, judge: async () => null });
+  host.start();
+  cleanups.push(() => host.stop());
   const socket = await connected;
   await Bun.sleep(50);
   const dispatch = (t: string, d: unknown) => socket.send(JSON.stringify({ op: 0, s: 2, t, d }));
@@ -180,7 +185,7 @@ test("thumbs on the bot's Discord replies count as votes, and taking one off tak
   dispatch("MESSAGE_UPDATE", { id: "u2", channel_id: "G1", content: "lunch anyone?", author: { id: "SAM", username: "sam" } });
   dispatch("MESSAGE_UPDATE", { id: "u2", channel_id: "G1", embeds: [] });
   dispatch("MESSAGE_DELETE", { id: "u2", channel_id: "G1" });
-  await discord.deliver("G1", "nightly replay: 0 mismatches");
+  await host.deliver("discord", "default", { chatId: "G1" }, "nightly replay: 0 mismatches");
   await until(async () => (await logged(runtime)).length === 14);
   // The bot's own reactions stay out, an embed loading isn't an edit; everyone else's are kept, any emoji.
   expect(await logged(runtime)).toEqual([

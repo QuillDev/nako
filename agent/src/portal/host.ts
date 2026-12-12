@@ -3,14 +3,13 @@ import { slackSettings } from "../config/index.ts";
 import { type CronJob as SchedulerCronJob, CronScheduler, type Deliverer } from "../cron/scheduler.ts";
 import { DesktopReaper } from "../desktops/reaper.ts";
 import type { GatewayState } from "../gateway/handover.ts";
-import { ModuleHost } from "../modules/host.ts";
+import { type HandedOver, ModuleHost } from "../modules/host.ts";
 import { MODULES } from "../modules/index.ts";
 import type { PortalOptions } from "./facade.ts";
 import type { ActiveTurnSnapshot, NakoRuntime, TurnSink } from "../runtime.ts";
 import { SkillsStore } from "../skills/store.ts";
 import type { ProcessExit } from "../tools/terminal.ts";
 import { makePortalCaller } from "../tools/groups.ts";
-import { DiscordTransport, type DiscordSession } from "../transports/discord.ts";
 import { PortalLink } from "../transports/portal-link.ts";
 import { SlackTransport } from "../transports/slack.ts";
 
@@ -18,7 +17,7 @@ import { SlackTransport } from "../transports/slack.ts";
 type ProfileDeliverer = (...args: [...Parameters<Deliverer>, profile?: string]) => Promise<void>;
 
 /** Sends a message to a platform's chat, as the send_message tool asks. */
-function messageSender(deliverers: Record<string, ProfileDeliverer>, portalLink: () => PortalLink | null, slackLink: () => SlackTransport | null) {
+function messageSender(deliverers: () => Record<string, ProfileDeliverer>, portalLink: () => PortalLink | null, slackLink: () => SlackTransport | null) {
   return async (args: { target: string; message: string; blocks?: Array<Record<string, unknown>>; platform?: string; chatId?: string; profile?: string }) => {
     const raw = args.target.trim();
     const resolved = raw === "origin" && args.platform ? `${args.platform}${args.chatId ? `:${args.chatId}` : ""}` : raw;
@@ -31,7 +30,7 @@ function messageSender(deliverers: Record<string, ProfileDeliverer>, portalLink:
       const chat = await portal.post(rest ?? "inbox", args.message, args.profile);
       return { ok: true, platform: "portal", chat_id: chat };
     }
-    const deliver = deliverers[platform];
+    const deliver = deliverers()[platform];
     if (!deliver) throw new Error(`${platform} isn't connected`);
     const threadColon = platform === "slack" && rest ? rest.indexOf(":") : -1;
     const chatId = threadColon > 0 && rest ? rest.slice(0, threadColon) : rest;
@@ -53,16 +52,16 @@ function messageSender(deliverers: Record<string, ProfileDeliverer>, portalLink:
 type SendMessage = ReturnType<typeof messageSender>;
 
 /** Tells a chat its background job ended: the notice joins a running turn, or starts one. A chat with nowhere to reply (a cron run) is skipped. */
-function tellChat(runtime: NakoRuntime, resumeSink: (platform: string, chatId: string) => TurnSink | undefined, exit: ProcessExit): void {
+function tellChat(runtime: NakoRuntime, resumeSink: (platform: string, chatId: string, replyThread?: string | null, profile?: string) => TurnSink | undefined, exit: ProcessExit): void {
   const { platform, chatId, text } = exit;
-  const sink = platform && chatId ? resumeSink(platform, chatId) : undefined;
+  const sink = platform && chatId ? resumeSink(platform, chatId, undefined, exit.profile) : undefined;
   if (!platform || !chatId || !sink) return;
   runtime.handleInbound({ platform, chatId, profile: exit.profile, text, trigger: "process", sender: { type: "process", id: exit.processId } }, sink)
     .catch((error: unknown) => console.error(`terminal: couldn't tell ${chatId} its process ended`, error));
 }
 
 type TransportOptions = {
-  values: { "no-portal"?: boolean; "no-discord"?: boolean; "no-slack"?: boolean };
+  values: { "no-portal"?: boolean; "no-slack"?: boolean };
   env: Record<string, string | undefined>;
   profile: string;
   portalDir: string;
@@ -89,18 +88,6 @@ function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
     }
   }
 
-  let discord: DiscordTransport | null = null;
-  if (!values["no-discord"] && env.DISCORD_BOT_TOKEN) {
-    const transport = new DiscordTransport(runtime, {
-      token: env.DISCORD_BOT_TOKEN,
-      homeChannel: env.DISCORD_HOME_CHANNEL ?? null,
-      profile,
-    });
-    discord = transport;
-    deliverers.discord = (to, text) => transport.deliver(to.chatId, text);
-    runtime.gatewayView.nameChannels("discord", (channel) => transport.channelName(channel));
-  }
-
   let slack: SlackTransport | null = null;
   if (!values["no-slack"] && env.SLACK_BOT_TOKEN && env.SLACK_APP_TOKEN) {
     const transport = new SlackTransport(runtime, {
@@ -116,13 +103,14 @@ function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
     runtime.gatewayView.nameChannels("slack", (channel) => transport.channelName(channel));
   }
 
-  return { portal, discord, slack };
+  return { portal, slack };
 }
 
-function makeModules(runtime: NakoRuntime, noDocSync: boolean, portalDir: string, sendMessage: SendMessage): ModuleHost {
+function makeModules(runtime: NakoRuntime, noDocSync: boolean, portalDir: string, sendMessage: SendMessage, off: string[]): ModuleHost {
   return new ModuleHost({
     runtime,
     modules: noDocSync ? MODULES.filter((module) => module.name !== "drive_sync") : MODULES,
+    off,
     portal: makePortalCaller(portalDir),
     notify: async (profile, text) => { await sendMessage({ target: "portal:inbox", message: text, profile }); },
     post: async (profile, target, message) => { await sendMessage({ target, message, profile }); },
@@ -156,8 +144,11 @@ export function createPortalHost(runtime: NakoRuntime, options: PortalHostOption
   const profileHome = runtime.profileHome(profile);
   const deliverers: Record<string, ProfileDeliverer> = {};
   const schedulers = new Map<string, CronScheduler>();
-  const sendMessage = messageSender(deliverers, () => portal, () => slack);
-  const modules = makeModules(runtime, Boolean(values["no-doc-sync"]), portalDir, sendMessage);
+  // Platforms a module connects are reached through it, whenever it is connected.
+  const liveDeliverers = (): Record<string, ProfileDeliverer> => ({ ...deliverers, ...Object.fromEntries(modules.platforms().map((name): [string, ProfileDeliverer] =>
+    [name, async (to, text, _job, prof) => { await modules.deliver(name, prof, to, text); }])) });
+  const sendMessage = messageSender(liveDeliverers, () => portal, () => slack);
+  const modules = makeModules(runtime, Boolean(values["no-doc-sync"]), portalDir, sendMessage, values["no-discord"] ? ["discord"] : []);
   const desktopReaper = new DesktopReaper({ profileHome, rootHome, store: runtime.store, config: () => runtime.config.get(profile) });
 
   const makeScheduler = (prof: string): CronScheduler => {
@@ -166,7 +157,7 @@ export function createPortalHost(runtime: NakoRuntime, options: PortalHostOption
     return new CronScheduler({
       profileHome: home,
       // A job's output goes out as its own profile, whichever one Portal shows.
-      deliverers: Object.fromEntries(Object.entries(deliverers).map(([name, deliver]): [string, Deliverer] => [name, (to, text, job) => deliver(to, text, job, prof)])),
+      deliverers: () => Object.fromEntries(Object.entries(liveDeliverers()).map(([name, deliver]): [string, Deliverer] => [name, (to, text, job) => deliver(to, text, job, prof)])),
       loadSkill: (name) => skills.view(name)?.content ?? null,
       onAttachToSession: async (target, text) => {
         // Portal already saved the message when it delivered it.
@@ -195,19 +186,19 @@ export function createPortalHost(runtime: NakoRuntime, options: PortalHostOption
     });
   };
 
-  const { portal, discord, slack } = makeTransports(runtime, {
+  const { portal, slack } = makeTransports(runtime, {
     values, env, profile, portalDir, deliverers, modules,
     gatewayState: gateway.state, activeTurns: gateway.activePortalTurns, handoff: gateway.handoffAgain,
   });
 
   if (!values["no-cron"]) for (const prof of runtime.profiles()) schedulers.set(prof, makeScheduler(prof));
 
-  const resumeSink = (platform: string, chatId: string, replyThread?: string | null) =>
-    platform === "portal" ? portal?.sinkFor(chatId) : platform === "slack" ? slack?.resumeSink(chatId, replyThread) : platform === "discord" ? discord?.resumeSink(chatId) : undefined;
+  const resumeSink = (platform: string, chatId: string, replyThread?: string | null, prof?: string) =>
+    platform === "portal" ? portal?.sinkFor(chatId) : platform === "slack" ? slack?.resumeSink(chatId, replyThread) : modules.sink(platform, prof, chatId, replyThread);
 
-  const startBackground = () => {
+  const startBackground = (handedOver?: HandedOver) => {
     for (const scheduler of schedulers.values()) scheduler.start();
-    modules.start();
+    modules.start(handedOver);
     if (schedulers.size) {
       const enabled = [...schedulers.values()].reduce((n, s) => n + s.listJobs().filter((j) => j.enabled !== false).length, 0);
       console.log(`cron: ${enabled} enabled jobs across ${schedulers.size} profile(s)`);
@@ -230,7 +221,7 @@ export function createPortalHost(runtime: NakoRuntime, options: PortalHostOption
     /** The Portal application's side of the agent facade. */
     facadeOptions: (): PortalOptions => ({
       portalDir,
-      onSendMessage: sendMessage, moduleTools: (prof, config) => modules.tools(prof, config), modulePrompt: (prof, config, chat) => modules.prompt(prof, config, chat),
+      onSendMessage: sendMessage, moduleTools: (prof, config) => modules.tools(prof, config), modules: { prompt: (prof, config, chat) => modules.prompt(prof, config, chat), restricted: (prof, config, chat) => modules.restricted(prof, config, chat) },
       slackActions: () => slack,
       runCronJob: (job, ctx) => (schedulers.get(ctx.profileName) ?? makeScheduler(ctx.profileName)).runJob(job as unknown as SchedulerCronJob),
       // A retired Nako not running that chat's turn passes the notice to the newest one, so two Nakos never run one chat.
@@ -241,34 +232,30 @@ export function createPortalHost(runtime: NakoRuntime, options: PortalHostOption
     }),
     status: {
       portal: () => portal?.connected ?? false,
-      discord: () => discord !== null,
+      discord: () => modules.platforms().includes("discord"),
       slack: () => slack !== null,
       cronJobs: () => [...schedulers.values()].reduce((sum, s) => sum + s.listJobs().length, 0),
     },
     cronRunning: () => [...schedulers.values()].flatMap((s) => s.running()),
-    /** Starts the clocks and connects Slack and Discord; the gateway owns the Portal link's dialing. */
-    takeIngress: (session: DiscordSession | null) => {
-      startBackground();
+    /** Starts the clocks, the modules (with what the last Nako's handed over) and Slack; the gateway owns the Portal link's dialing. */
+    takeIngress: (handedOver: HandedOver) => {
+      startBackground(handedOver);
       if (slack) {
         slack.start().catch((error: unknown) => console.error("slack: couldn't start", error));
         console.log("slack: connecting");
       }
-      if (discord) {
-        discord.resume(session);
-        console.log(session ? "discord: resuming the session" : "discord: connecting");
-      }
     },
-    /** Stops the clocks and drops Slack and Discord, keeping the Discord session for the newer Nako. */
-    dropIngress: (): DiscordSession | null => {
+    /** Stops the clocks and Slack, and suspends the modules so the newer Nako resumes what they hand over (Discord's session). */
+    dropIngress: (): HandedOver => {
+      const handedOver = modules.suspend();
       stopBackground();
       slack?.stop();
-      return discord?.suspend() ?? null;
+      return handedOver;
     },
     stopBackground,
     async close() {
       await portal?.stop();
       slack?.stop();
-      discord?.stop();
     },
   };
 }

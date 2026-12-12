@@ -5,7 +5,8 @@ import { dirname, join } from "node:path";
 import { openDatabase } from "../src/db/database.ts";
 import type { SessionRow } from "../src/db/schemas.ts";
 import { NakoRuntime } from "../src/runtime.ts";
-import { DiscordTransport } from "../src/transports/discord.ts";
+import { DiscordTransport } from "../src/modules/discord/transport.ts";
+import { discordHost } from "./discord-host.ts";
 import { SlackTransport } from "../src/transports/slack.ts";
 
 const PNG_1X1 = Buffer.from(
@@ -109,7 +110,7 @@ describe("a finished chat reply with a MEDIA line", () => {
   test("Discord replaces the streamed text with the reply and uploads the file", async () => {
     const { img, runtime } = await setup();
     const calls: Array<{ method: string; content?: string; hasFile: boolean }> = [];
-    const discord = new DiscordTransport(runtime, {
+    const discord = new DiscordTransport(discordHost(runtime), {
       token: "tok",
       fetch: (async (url: string | URL | Request, init?: RequestInit) => {
         const isForm = init?.body instanceof FormData;

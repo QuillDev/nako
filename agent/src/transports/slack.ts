@@ -6,7 +6,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { z } from "zod";
 import type { InboundMessage, NakoRuntime, TurnSink } from "../runtime.ts";
-import { chunkText, extractMediaLines, TURN_FAILED_NOTE } from "./discord.ts";
+import { chunkText, extractMediaLines, TURN_FAILED_NOTE } from "./text.ts";
 
 import type { PlatformEvent } from "../db/platform-log.ts";
 import { voteOf } from "../db/votes.ts";

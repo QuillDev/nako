@@ -101,10 +101,14 @@ test("config CLI reads and edits settings in the database without touching confi
   }
 });
 
-test("resolveDatabaseTarget prefers NAKO_DATABASE_URL env over .env over default state.db and ignores config.yaml", () => {
+test("resolveDatabaseTarget prefers NAKO_DATABASE_URL env over .env, then a 0.3.12 config.yaml until a newer release used state.db", async () => {
   const root = makeTempHome();
   try {
+    writeFileSync(join(root, "config.yaml"), "database: [unclosed\n", "utf8");
+    expect(() => resolveDatabaseTarget(root, {})).toThrow();
     writeFileSync(join(root, "config.yaml"), "database:\n  url: postgres://from-yaml/db\n", "utf8");
+    expect(resolveDatabaseTarget(root, {})).toBe("postgres://from-yaml/db");
+    await (await openDatabase(join(root, "state.db"))).close();
     expect(resolveDatabaseTarget(root, {})).toBe(join(root, "state.db"));
     writeFileSync(join(root, ".env"), "NAKO_DATABASE_URL=postgres://from-dotenv/db\n", "utf8");
     expect(resolveDatabaseTarget(root, {})).toBe("postgres://from-dotenv/db");

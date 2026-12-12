@@ -1,14 +1,11 @@
 /** Reviews pull requests: GitHub's webhook starts a review thread, and the thread hears what happens on the PR after. */
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-import { z } from "zod";
-import { defineModule, type ModuleContext } from "../api.ts";
+import { defineModule } from "../api.ts";
 import { type GitHub, GitHubClient, RateLimited } from "./github.ts";
 import { logDelivery } from "./log.ts";
 import { ReviewSettings } from "./settings.ts";
 import { reviewTools } from "./tools.ts";
-import { checkWatch, prKey, type Watch, Watches, WatchSchema } from "./watches.ts";
-import { handleDelivery, type Reviewed, signed, type Touched } from "./webhook.ts";
+import { checkWatch, prKey, type Watch, Watches } from "./watches.ts";
+import { handleDelivery, signed, type Touched } from "./webhook.ts";
 
 const SWEEP_MS = 15 * 60_000;
 const DUE_MS = 10_000;
@@ -17,21 +14,6 @@ const GAP_MS = 60_000;
 /** Checks in a row a PR can't be read before the inbox hears. */
 const READ_FAILS = 3;
 
-/** Takes over the watches and first reviews of the scripts this module replaces, once. */
-async function importScripts(ctx: ModuleContext<ReviewSettings>) {
-  if (await ctx.store.get("imported")) return;
-  const read = (path: string): unknown => {
-    const file = join(ctx.profileHome, "state", path, "state.json");
-    return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
-  };
-  const { open } = z.object({ open: z.array(WatchSchema).default([]) }).parse(read("review-followups"));
-  const { reviewed } = z.object({ reviewed: z.record(z.string(), z.object({ head: z.string(), at: z.number(), session: z.string().nullable() })).default({}) }).parse(read("github-webhook"));
-  const watches = new Watches(ctx);
-  for (const watch of open) if (!(await watches.get(watch.repo, watch.pr))) await watches.put(watch);
-  for (const [key, value] of Object.entries(reviewed)) await ctx.store.set(`reviewed:${key}`, value satisfies Reviewed);
-  await ctx.store.set("imported", true);
-}
-
 export function createReview(github: GitHub) {
   return defineModule({
     name: "review",
@@ -39,7 +21,6 @@ export function createReview(github: GitHub) {
     settings: ReviewSettings,
     tools: (ctx) => reviewTools(ctx, github),
     start: async (ctx) => {
-      await importScripts(ctx);
       const watches = new Watches(ctx);
       const checkedAt = new Map<string, number>();
       const due = new Map<string, number>();

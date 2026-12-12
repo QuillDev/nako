@@ -11,6 +11,7 @@ import { ModuleHost } from "../modules/host.ts";
 import { createReview } from "../modules/review/index.ts";
 import { checkWatch, type ReviewContext, Watches } from "../modules/review/watches.ts";
 import { NakoRuntime } from "../runtime.ts";
+import { upgrade } from "../upgrades.ts";
 import { createApi } from "../api.ts";
 import type { Check, GitHub, Item, Pull } from "../modules/review/github.ts";
 import type { NakoModule } from "../modules/api.ts";
@@ -144,13 +145,13 @@ const pull = (over: Partial<Pull> = {}): Pull => ({
   user: { login: "sam", type: "User" }, author_association: "MEMBER", head: { sha: "aaaaaaaaaa", ref: "totals" }, base: { ref: "develop" }, ...over,
 });
 
-async function reviewWorld(prepare?: (home: string) => void) {
+async function reviewWorld(prepare?: (home: string, runtime: NakoRuntime) => Promise<void> | void) {
   const pr = { pull: pull(), comments: [] as Item[], reviews: [] as Item[], checks: [] as Check[] };
   const github: GitHub = { pull: async () => pr.pull, comments: async () => pr.comments, replies: async () => [], reviews: async () => pr.reviews, checks: async () => pr.checks };
   const review = createReview(github);
   const got: { ctx?: ModuleContext } = {};
   const w = await world([{ ...review, start: (ctx) => { got.ctx = ctx; return review.start(ctx); } }]);
-  prepare?.(w.rootHome);
+  await prepare?.(w.rootHome, w.runtime);
   await w.host.set("default", "review", { enabled: true, settings: { webhook_secret: "HOOK", preset: "p1", me: ["nako-bot"], mention: "nako-bot" } });
   const deliver = (event: string, payload: unknown, secret = SECRET) => {
     const body = JSON.stringify({ repository: { full_name: "acme/app" }, ...(payload as object) });
@@ -300,8 +301,8 @@ test("a watched PR's news reaches its thread once each, CI only when it's really
   w.host.stop();
 });
 
-test("the scripts' open watches and first reviews carry over when the module is first turned on", async () => {
-  const w = await reviewWorld((home) => {
+test("the scripts' open watches and first reviews carry over on the upgrade before the module is turned on", async () => {
+  const w = await reviewWorld(async (home, runtime) => {
     for (const [dir, state] of [
       ["review-followups", { open: [{ repo: "acme/app", pr: 9, session: "s9", ask: "wait", head: "h", draft: false, added: 1, since: "t", seen: ["ci:h:pass"], slack_ts: null }] }],
       ["github-webhook", { deliveries: [], reviewed: { "acme/app#7": { head: "h", at: 1, session: "s7" } } }],
@@ -309,6 +310,7 @@ test("the scripts' open watches and first reviews carry over when the module is 
       mkdirSync(join(home, "state", dir), { recursive: true });
       writeFileSync(join(home, "state", dir, "state.json"), JSON.stringify(state));
     }
+    await upgrade(runtime, {});
   });
   expect(await w.tool("review_list", {}, "x")).toMatchObject({ watching: [{ pr: "acme/app#9", session: "s9" }] });
   await w.deliver("pull_request", { action: "opened", pull_request: pull() });

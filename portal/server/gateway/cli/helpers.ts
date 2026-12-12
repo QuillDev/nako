@@ -1,8 +1,9 @@
-/** Shared CLI helpers: runtime lifecycle, formatting, secret input, and access seeding. */
+/** Shared CLI helpers: runtime lifecycle, formatting, and secret input. */
 import process from "node:process";
-import { getRootHome, resolveDatabaseTarget, slackSettings } from "../../../../agent/src/config/index.ts";
+import { getRootHome, resolveDatabaseTarget } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { NakoRuntime } from "../runtime.ts";
+import { recordDatabaseTarget, upgrade } from "../upgrades.ts";
 
 export class UsageError extends Error {}
 
@@ -17,8 +18,10 @@ export function databaseTarget(root: string): string {
 
 export async function withRuntime<T>(profile: string | undefined, work: (runtime: NakoRuntime) => Promise<T>): Promise<T> {
   const root = getRootHome();
+  recordDatabaseTarget(root);
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(databaseTarget(root)), profile: profile ?? "default" });
   try {
+    await upgrade(runtime);
     return await work(runtime);
   } finally {
     await runtime.close();
@@ -66,43 +69,7 @@ export async function readSecretValue(): Promise<string> {
   });
 }
 
-export function envList(value: string | undefined): string[] {
-  return (value ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-}
-
 /** What a script piped in, minus its last newline; nothing at a terminal. */
 export async function pipedText(): Promise<string> {
   return (process.stdin.isTTY ? "" : await new Response(Bun.stdin.stream()).text()).replace(/\r?\n$/, "");
-}
-
-/** The first start after access moved into the database copies the old .env and config lists in. */
-export async function seedAccess(runtime: NakoRuntime, profile: string, env: Record<string, string | undefined>): Promise<void> {
-  return runtime.access.seed(profile, {
-    "slack-users": envList(env.SLACK_ALLOWED_USERS),
-    "slack-admins": slackSettings(await runtime.config.get(profile)).adminUsers,
-    "discord-users": envList(env.DISCORD_ALLOWED_USERS),
-    "discord-owners": envList(env.DISCORD_OWNER_USERS),
-  });
-}
-
-/** Turns the Slack module on, once, for the profile that ran Slack before it was a module. */
-export async function seedSlackModule(runtime: NakoRuntime, profile: string, env: Record<string, string | undefined>): Promise<void> {
-  const seeded = `slack-module-seeded:${profile}`;
-  if (await runtime.store.getKv(seeded)) return;
-  const config = await runtime.config.get(profile);
-  if (!config.modules?.slack && env.SLACK_BOT_TOKEN && env.SLACK_APP_TOKEN) {
-    await runtime.config.update(profile, (draft) => { draft.modules = { ...draft.modules, slack: { enabled: true } }; });
-  }
-  await runtime.store.setKv(seeded, "1");
-}
-
-/** Turns the Discord module on, once, for the profile that ran Discord before it was a module. */
-export async function seedDiscordModule(runtime: NakoRuntime, profile: string, env: Record<string, string | undefined>): Promise<void> {
-  const seeded = `discord-module-seeded:${profile}`;
-  if (await runtime.store.getKv(seeded)) return;
-  const config = await runtime.config.get(profile);
-  if (!config.modules?.discord && env.DISCORD_BOT_TOKEN) {
-    await runtime.config.update(profile, (draft) => { draft.modules = { ...draft.modules, discord: { enabled: true } }; });
-  }
-  await runtime.store.setKv(seeded, "1");
 }

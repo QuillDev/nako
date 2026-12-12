@@ -67,10 +67,36 @@ function fieldsOf(module: NakoModule): ModuleField[] {
   });
 }
 
+/**
+ * Queues a message whose text already ends with `(marker)` for a module's outbox, unless it is
+ * queued or sent already; the next flush delivers it unless the thread already holds the marker.
+ */
+export async function queueMarked(store: Pick<NakoRuntime["store"], "getKv" | "setKv">, entry: Omit<OutboxEntry, "giveUpAfterMs">): Promise<void> {
+  const id = digest(JSON.stringify([entry.module, entry.profile, `marker:${entry.marker}`]));
+  if (await store.getKv(SENT + id) || await store.getKv(OUTBOX + id)) return;
+  await store.setKv(OUTBOX + id, JSON.stringify({ ...entry, giveUpAfterMs: GIVE_UP_MS } satisfies OutboxEntry));
+}
+
 /** A module reaches only the old keys named after it, like Slack's `slack-reply:` and `slack_names:`. */
 function legacyKey(module: NakoModule, key: string): string {
   if (!key.startsWith(module.name)) throw new Error(`Module ${module.name} can't read the key ${key}`);
   return key;
+}
+
+/** The kv rows under `prefix`, as JSON values. */
+export function prefixedStore(store: Pick<NakoRuntime["store"], "getKv" | "setKv" | "deleteKv" | "kvWithPrefix">, prefix: string): ModuleStore {
+  return {
+    get: async <T>(key: string) => {
+      const raw = await store.getKv(prefix + key);
+      return raw === null ? null : (JSON.parse(raw) as T);
+    },
+    set: (key, value) => store.setKv(prefix + key, JSON.stringify(value)),
+    delete: (key) => store.deleteKv(prefix + key),
+    list: async <T>(under: string) => (await store.kvWithPrefix(prefix + under))
+      // kvWithPrefix matches with LIKE, where _ stands for any character.
+      .filter((row) => row.key.startsWith(prefix + under))
+      .map((row) => ({ key: row.key.slice(prefix.length), value: JSON.parse(row.value) as T })),
+  };
 }
 
 export class ModuleHost {
@@ -394,7 +420,7 @@ export class ModuleHost {
       profile,
       profileHome,
       settings,
-      store: this.#store(`${module.storePrefix ?? `module:${module.name}:`}${profile}:`),
+      store: prefixedStore(runtime.store, `${module.storePrefix ?? `module:${module.name}:`}${profile}:`),
       secret: (name) => {
         if (!secrets.has(name)) throw new Error(`Module ${module.name} has no setting naming the secret ${name}`);
         return runtime.vault(profile).get(name);
@@ -419,22 +445,6 @@ export class ModuleHost {
         }
         await runtime.platformLog.record({ ...event, profile });
       },
-    };
-  }
-
-  #store(prefix: string): ModuleStore {
-    const { store } = this.#deps.runtime;
-    return {
-      get: async <T>(key: string) => {
-        const raw = await store.getKv(prefix + key);
-        return raw === null ? null : (JSON.parse(raw) as T);
-      },
-      set: (key, value) => store.setKv(prefix + key, JSON.stringify(value)),
-      delete: (key) => store.deleteKv(prefix + key),
-      list: async <T>(under: string) => (await store.kvWithPrefix(prefix + under))
-        // kvWithPrefix matches with LIKE, where _ stands for any character.
-        .filter((row) => row.key.startsWith(prefix + under))
-        .map((row) => ({ key: row.key.slice(prefix.length), value: JSON.parse(row.value) as T })),
     };
   }
 

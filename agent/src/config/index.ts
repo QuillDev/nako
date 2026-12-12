@@ -1,6 +1,8 @@
+import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import YAML from "yaml";
 import { z } from "zod";
 import { CustomProviderSchema } from "../providers/custom.ts";
 
@@ -296,7 +298,13 @@ export function loadProfileEnv(profileHome: string): Record<string, string> {
   return parseEnvFile(readFileSync(envPath, "utf8"));
 }
 
-/** Database location: NAKO_DATABASE_URL (process or root .env), else `<root>/state.db`. */
+/**
+ * Database location: NAKO_DATABASE_URL (process or root .env), else `<root>/state.db`. A home that
+ * 0.3.12 or older last ran keeps the database its root config.yaml `database.url` names, as those
+ * releases did, even beside a state.db they left behind; the first start records it in
+ * `<root>/database-target`. Once a newer release has used state.db, that config.yaml is stale and
+ * isn't read.
+ */
 export function resolveDatabaseTarget(
   rootHome: string,
   env: Record<string, string | undefined> = process.env,
@@ -305,7 +313,46 @@ export function resolveDatabaseTarget(
   if (fromEnv) return fromEnv;
   const fromRootEnv = loadProfileEnv(rootHome).NAKO_DATABASE_URL?.trim();
   if (fromRootEnv) return fromRootEnv;
-  return join(rootHome, "state.db");
+  return recordedDatabaseTarget(rootHome) ?? oldDatabaseTarget(rootHome) ?? join(rootHome, "state.db");
+}
+
+/** Where a 0.3.12 home's database was recorded when it was upgraded. */
+export const databaseTargetPath = (rootHome: string) => join(rootHome, "database-target");
+
+function recordedDatabaseTarget(rootHome: string): string | undefined {
+  const path = databaseTargetPath(rootHome);
+  return existsSync(path) ? readFileSync(path, "utf8").trim() || undefined : undefined;
+}
+
+/** The root config.yaml `database.url` 0.3.12 used, while no newer release has used state.db. */
+export function oldDatabaseTarget(rootHome: string): string | undefined {
+  if (!existsSync(join(rootHome, "config.yaml")) || usedByNewerRelease(join(rootHome, "state.db"))) return undefined;
+  return z.object({ database: z.object({ url: z.string().trim().min(1) }) }).safeParse(readOldConfig(rootHome)).data?.database.url;
+}
+
+/**
+ * Whether a release that reads settings from the database has used this state.db: it holds profile
+ * settings, or the chat group tables those releases add. Read without creating or changing it.
+ */
+function usedByNewerRelease(path: string): boolean {
+  if (!existsSync(path)) return false;
+  let db: Database | undefined;
+  try {
+    db = new Database(path, { readonly: true });
+    const tables = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((t) => t.name));
+    return tables.has("chat_groups") || (tables.has("kv") && db.query("SELECT 1 FROM kv WHERE key LIKE 'config:%' LIMIT 1").get() !== null);
+  } catch {
+    // A state.db that can't be read is the one this release would have opened before.
+    return true;
+  } finally {
+    db?.close();
+  }
+}
+
+/** The config.yaml a profile kept its settings in up to 0.3.12; null when it has none. */
+export function readOldConfig(profileHome: string): unknown {
+  const path = join(profileHome, "config.yaml");
+  return existsSync(path) ? YAML.parse(readFileSync(path, "utf8")) as unknown : null;
 }
 
 export function loadSoulPrompt(profileHome: string): string {

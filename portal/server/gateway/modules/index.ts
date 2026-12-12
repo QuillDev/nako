@@ -10,3 +10,6 @@ export const MODULES: readonly NakoModule[] = [review, driveComments, driveSync,
 
 /** The Slack connection `nako slack` posts, edits and downloads through, outside the gateway. */
 export { SlackTransport, type SlackHost } from "./slack/transport.ts";
+
+/** What a review watch holds, for the upgrade that imports the review scripts' watches. */
+export { WatchSchema } from "./review/watches.ts";

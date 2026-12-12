@@ -93,6 +93,7 @@ export interface Hub {
   secrets(): Promise<unknown>;
   secret(name: unknown): Promise<unknown>;
   setSecret(name: unknown, value: unknown, note?: unknown): Promise<void>;
+  createSecret(name: string, value: string, note: string | null): Promise<boolean>;
   removeSecret(name: unknown): Promise<unknown>;
   secretsChanged(): Promise<void>;
 

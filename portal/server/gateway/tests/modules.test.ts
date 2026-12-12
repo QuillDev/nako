@@ -7,6 +7,7 @@ import { z } from "zod";
 import { ensureProfileDirs } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { defineModule, defineTool, type ModuleContext } from "../modules/api.ts";
+import { erp } from "../modules/erp/index.ts";
 import { ModuleHost } from "../modules/host.ts";
 import { createReview } from "../modules/review/index.ts";
 import { checkWatch, type ReviewContext, Watches } from "../modules/review/watches.ts";
@@ -91,6 +92,19 @@ test("settings a running module can't use are refused and the old ones stay", as
   expect(w.host.set("default", "echo", { settings: { word: "x" } })).rejects.toThrow();
   expect(await (await w.post("/modules/echo/in", "")).text()).toBe("hello");
   w.host.stop();
+});
+
+test("a disabled module cannot save an unrecognized secret value, even when its other settings are incomplete", async () => {
+  const w = await world([erp]);
+  try {
+    const save = (client_secret: string) => w.host.set("default", "erp", { settings: { client_secret } });
+    await save("HOOK");
+    await expect(save("NotAVaultReference")).rejects.toThrow("select an existing vault secret");
+    expect((await w.runtime.config.get("default")).modules?.erp?.settings?.client_secret).toBe("HOOK");
+  } finally {
+    w.host.stop();
+    await w.runtime.close();
+  }
 });
 
 test("a module's message reaches its thread once, through a failed send and a lost answer", async () => {

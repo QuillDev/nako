@@ -180,7 +180,9 @@ pub enum ActiveModal {
         name: String,
         replacing: bool,
     },
-    NewSecret,
+    NewSecret {
+        module_field: Option<(String, String)>,
+    },
     ModuleSettings {
         name: String,
     },
@@ -253,6 +255,7 @@ pub struct ModuleForm {
     /// What's typed in each text box; for a list, the entry not added yet.
     pub edits: HashMap<String, TextEdit>,
     pub pickers: HashMap<String, ComboboxState>,
+    pub account_lookup: Option<(u64, String)>,
     /// Opened because the module can't be turned on yet, so saving turns it on too.
     pub turn_on: bool,
     pub saving: bool,
@@ -263,6 +266,9 @@ impl ModuleForm {
     pub fn new(module: &ModuleInfo, turn_on: bool) -> Self {
         let mut edits = HashMap::new();
         for field in &module.fields {
+            if field.destinations.is_some() || field.accounts.is_some() {
+                continue;
+            }
             let typed = match (field.kind, module.settings.get(&field.key)) {
                 (ModuleFieldKind::Text | ModuleFieldKind::Longtext, Some(Some(ModuleValue::Text(v)))) => v.clone(),
                 (ModuleFieldKind::Number, Some(Some(ModuleValue::Number(v)))) => v.to_string(),
@@ -399,10 +405,14 @@ pub struct SettingsState {
     pub new_secret_note: TextEdit,
     pub new_secret_value: TextEdit,
     pub new_secret_revealed: bool,
+    pub new_secret_error: Option<String>,
+    pub new_secret_saving: bool,
+    new_secret_form: u64,
     // Modules
     pub modules: Option<Vec<ModuleInfo>>,
     pub modules_unavailable: bool,
     pub module_form: ModuleForm,
+    account_request: u64,
     // MCP
     pub mcp: Option<McpList>,
     pub mcp_unavailable: bool,
@@ -968,6 +978,18 @@ impl AppState {
     }
 
     pub fn close_modal(&mut self) {
+        if let ActiveModal::NewSecret { module_field } = &self.modal {
+            if self.settings.new_secret_saving {
+                return;
+            }
+            let back = module_field.as_ref().map(|(name, _)| name.clone());
+            self.settings.new_secret_value = TextEdit::default();
+            self.settings.new_secret_revealed = false;
+            if let Some(name) = back {
+                self.modal = ActiveModal::ModuleSettings { name };
+                return;
+            }
+        }
         if matches!(self.modal, ActiveModal::CustomProvider { .. }) {
             self.settings.custom_key = TextEdit::default();
         }
@@ -1260,6 +1282,19 @@ impl AppState {
         self.modal = ActiveModal::ModuleSettings { name };
     }
 
+    pub fn lookup_module_account(&mut self, field: String, id: String) {
+        let ActiveModal::ModuleSettings { name } = &self.modal else { return };
+        let form = &mut self.settings.module_form;
+        if let Some(picker) = form.pickers.get_mut(&field) {
+            picker.close();
+        }
+        self.settings.account_request += 1;
+        let request = self.settings.account_request;
+        form.error = None;
+        form.account_lookup = Some((request, field));
+        self.send_cmd(BackendCmd::LookupModuleAccount { name: name.clone(), id, request });
+    }
+
     pub fn save_module_settings(&mut self, name: String) {
         let form = &mut self.settings.module_form;
         form.error = None;
@@ -1282,7 +1317,83 @@ impl AppState {
         self.settings.new_secret_note = TextEdit::default();
         self.settings.new_secret_value = TextEdit::default();
         self.settings.new_secret_revealed = false;
-        self.modal = ActiveModal::NewSecret;
+        self.settings.new_secret_error = None;
+        self.settings.new_secret_saving = false;
+        self.settings.new_secret_form += 1;
+        self.modal = ActiveModal::NewSecret { module_field: None };
+    }
+
+    pub fn open_module_secret(&mut self, field: String) {
+        let ActiveModal::ModuleSettings { name } = &self.modal else {
+            return;
+        };
+        let name = name.clone();
+        if let Some(picker) = self.settings.module_form.pickers.get_mut(&field) {
+            picker.close();
+        }
+        self.open_new_secret(String::new());
+        self.modal = ActiveModal::NewSecret {
+            module_field: Some((name, field)),
+        };
+    }
+
+    pub fn save_new_secret(&mut self) {
+        let ActiveModal::NewSecret { module_field } = &self.modal else {
+            return;
+        };
+        if self.settings.new_secret_saving {
+            return;
+        }
+        let name = self.settings.new_secret_name.text.trim().to_owned();
+        let value = self.settings.new_secret_value.text.clone();
+        let note = self.settings.new_secret_note.text.trim().to_owned();
+        let create_form = module_field.as_ref().map(|_| self.settings.new_secret_form);
+        if name.is_empty() || value.is_empty() {
+            self.settings.new_secret_error = Some("Enter both a secret name and value.".to_owned());
+            return;
+        }
+        self.settings.new_secret_error = None;
+        if self.demo_mode {
+            let list = self.settings.secrets.get_or_insert_with(Vec::new);
+            if create_form.is_some() && list.iter().any(|secret| secret.name == name) {
+                self.settings.new_secret_error = Some("That name already exists.".to_owned());
+                return;
+            }
+            let now = chrono::Utc::now().timestamp() as f64;
+            list.push(SecretInfo {
+                name: name.clone(),
+                note,
+                origin: "you".into(),
+                created_at: now,
+                updated_at: now,
+            });
+            self.finish_new_secret(name);
+        } else {
+            if create_form.is_some() {
+                self.settings.new_secret_saving = true;
+            } else {
+                self.close_modal();
+            }
+            self.send_cmd(BackendCmd::SaveSecret {
+                name,
+                value,
+                note,
+                create_form,
+            });
+        }
+    }
+
+    fn finish_new_secret(&mut self, name: String) {
+        if let ActiveModal::NewSecret {
+            module_field: Some((_, field)),
+        } = &self.modal
+        {
+            self.settings
+                .module_form
+                .values
+                .insert(field.clone(), Some(ModuleValue::Text(name)));
+        }
+        self.close_modal();
     }
 
     pub fn open_lightbox(&mut self, items: Vec<LightboxItem>, index: usize, tx: &mut Tx) {
@@ -3792,6 +3903,17 @@ impl AppState {
                 self.settings.secrets_unavailable = list.is_none();
                 self.settings.secrets = list;
             }
+            BackendEvent::SecretCreated(form, result) => {
+                if form == self.settings.new_secret_form
+                    && matches!(self.modal, ActiveModal::NewSecret { module_field: Some(_) })
+                {
+                    self.settings.new_secret_saving = false;
+                    match result {
+                        Ok(name) => self.finish_new_secret(name),
+                        Err(error) => self.settings.new_secret_error = Some(error),
+                    }
+                }
+            }
             BackendEvent::SecretRevealed { name, value, copy } => {
                 if copy {
                     tx.copy(value);
@@ -3803,6 +3925,26 @@ impl AppState {
             BackendEvent::ModulesLoaded(list) => {
                 self.settings.modules_unavailable = list.is_none();
                 self.settings.modules = list;
+            }
+            BackendEvent::ModuleAccountResolved(request, result) => {
+                let form = &mut self.settings.module_form;
+                if let Some((pending, field)) = &form.account_lookup
+                    && *pending == request
+                {
+                    match result {
+                        Ok(account) => {
+                            form.values.insert(field.clone(), Some(ModuleValue::Text(account.id.clone())));
+                            if let Some(accounts) = form.fields.iter_mut().find(|f| f.key == *field)
+                                .and_then(|f| f.accounts.as_mut())
+                            {
+                                accounts.retain(|a| a.id != account.id);
+                                accounts.push(account);
+                            }
+                        }
+                        Err(error) => form.error = Some(error),
+                    }
+                    form.account_lookup = None;
+                }
             }
             BackendEvent::ModuleSaved { name, list } => {
                 self.settings.modules = Some(list);
@@ -4762,6 +4904,8 @@ impl AppState {
                 key: key.into(),
                 label: label.into(),
                 kind,
+                destinations: None,
+                accounts: None,
             })
             .to_vec(),
             settings: HashMap::from([

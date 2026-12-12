@@ -10,7 +10,7 @@ import { z } from "zod";
 import { databaseTargetPath, getProfileHome, listProfiles, loadProfileEnv, oldDatabaseTarget, pickActiveConfig, readOldConfig, slackSettings } from "../../../agent/src/config/index.ts";
 import { docIndexPath, resolveDocStoreRoot } from "../../../agent/src/docs/index-reader.ts";
 import { prefixedStore, queueMarked } from "./modules/host.ts";
-import { WatchSchema } from "./modules/index.ts";
+import { legacyErp, WatchSchema } from "./modules/index.ts";
 import type { NakoRuntime } from "./runtime.ts";
 
 type Env = Record<string, string | undefined>;
@@ -124,6 +124,28 @@ const STEPS: Step[] = [
         };
       }
       if (Object.keys(seeds).length > 0) await runtime.config.update(profile, (draft) => { draft.modules = { ...seeds, ...draft.modules }; });
+    },
+  },
+  {
+    // The old Drive timer also pulled ERP documents. Keep both original entries for rollback.
+    done: (profile) => `upgrade:erp-module:${profile}`,
+    profiles: "all",
+    run: async (runtime, profile, env) => {
+      const config = await runtime.config.get(profile);
+      if (config.modules?.erp) return;
+      const drive = config.modules?.drive_sync;
+      const { server, docs, apiUrl } = legacyErp(config, runtime.profileHome(profile), env);
+      if (!server?.url && !(drive && docs)) return;
+      const sync_enabled = Boolean(docs && drive?.enabled);
+      const mcp_enabled = Boolean(server?.url && server.enabled !== false);
+      const { interval_seconds, alert_target } = drive?.settings ?? {};
+      await runtime.config.update(profile, (draft) => {
+        draft.modules ??= {};
+        draft.modules.erp ??= {
+          enabled: sync_enabled || mcp_enabled,
+          settings: { api_url: apiUrl, mcp_enabled, sync_enabled, interval_seconds, alert_target },
+        };
+      });
     },
   },
   {

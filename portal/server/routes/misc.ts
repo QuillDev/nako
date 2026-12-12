@@ -5,7 +5,7 @@ import type { MachineLoad } from "../machine/machine_load.ts";
 import { SpeakText } from "../contracts/voice.ts";
 import { httpError, json, readBody, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
 import { AddCommentWatch, ModelSelection, SlackJudgeUpdate } from "../contracts/models.ts";
-import { ModuleChange } from "../contracts/settings.ts";
+import { ModuleAccountLookup, ModuleChange } from "../contracts/settings.ts";
 import type { Store } from "../store/store.ts";
 import type { Voice } from "../voice/voice.ts";
 import { connected, type GroupHandlers } from "./groups.ts";
@@ -71,6 +71,10 @@ export function miscRoutes(store: Store, origin: Origin, hub: MiscHub, services:
       const modules = await hub.backend("modules");
       if (!Array.isArray(modules)) throw httpError(404, "Modules aren't available here");
       return json(modules);
+    }),
+    "POST /api/modules/{name}/account": auth(async (request, params) => {
+      const { id } = await readBody(request, ModuleAccountLookup);
+      return json(await hub.backend("module_account", params.name!, id));
     }),
     "POST /api/modules/{name}": auth(async (request, params) => json(await hub.backend("set_module", params.name!, await readBody(request, ModuleChange)))),
     "GET /api/machine-load": auth(() => {

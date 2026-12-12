@@ -72,6 +72,16 @@ export type DiscordOptions = {
   apiUrl?: string;
 };
 
+export async function resolveDiscordAccount(connection: Pick<DiscordOptions, "apiUrl" | "fetch">, token: string | undefined, id: string) {
+  if (!token) throw new Error("Set the Discord bot token first");
+  const res = await (connection.fetch ?? fetch)(`${connection.apiUrl ?? API}/users/${id}`, {
+    headers: { Authorization: `Bot ${token}` }, redirect: "error", signal: AbortSignal.timeout(10_000),
+  });
+  const user = res.ok && z.object({ id: z.literal(id), username: z.string().min(1), global_name: z.string().nullish(), bot: z.boolean().optional() }).safeParse(await res.json());
+  if (!user || !user.success || user.data.bot) throw new Error("Couldn't find a Discord user with this ID");
+  return [user.data.global_name, `@${user.data.username}`].filter(Boolean).join(" ");
+}
+
 export class DiscordTransport {
   readonly #host: DiscordHost;
   readonly #options: DiscordOptions;
@@ -189,6 +199,11 @@ export class DiscordTransport {
   async edit(channelId: string, messageId: string, text: string): Promise<void> {
     await this.#rest("PATCH", `/channels/${channelId}/messages/${messageId}`, { content: text.slice(0, DISCORD_LIMIT) });
     await this.#log({ kind: "edited", channel: channelId, messageId, userId: this.#botId, text: text.slice(0, DISCORD_LIMIT) });
+  }
+
+  async directMessage(userId: string) {
+    const dm = await this.#rest("POST", "/users/@me/channels", { recipient_id: userId });
+    return z.object({ id: z.string().min(1), type: z.literal(1) }).parse(dm).id;
   }
 
   /** Delivers text (cron, notifications) to a channel, or the home channel. */

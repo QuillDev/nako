@@ -1,3 +1,11 @@
+import { z } from "zod";
+import { DEFAULT_ERP_SERVER_NAME } from "../docs/erp.ts";
+import { CoreAgent } from "../../../../agent/src/agent/facade.ts";
+import { DocStore } from "../../../../agent/src/docs/store.ts";
+import { searchCachedDocs } from "../../../../agent/src/docs-view.ts";
+import { runDocSyncCycle } from "../docs/sync.ts";
+import { ModuleHost } from "../modules/host.ts";
+import { erpDocuments, MODULES } from "../modules/index.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,7 +15,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { createAgentFacade } from "../facade.ts";
 import { ensureProfileDirs } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
-import { McpManager } from "../../../../agent/src/mcp/manager.ts";
+import { McpManager, mcpToolName } from "../../../../agent/src/mcp/manager.ts";
 import { NakoRuntime } from "../runtime.ts";
 import { PortalLink } from "../transports/portal-link.ts";
 import { ToolRegistry } from "../../../../agent/src/tools/registry.ts";
@@ -351,4 +359,74 @@ describe("MCP sign-in from the Portal", () => {
     const saved = JSON.parse(readFileSync(join(tokens, "erp.json"), "utf8")) as { access_token: string };
     expect(saved.access_token).toBe("session-1");
   }, 30_000);
+});
+
+test("ERP tools and search share a renewable application login without disclosing it or reviving a disabled server", async () => {
+  const home = tempDir();
+  ensureProfileDirs(home);
+  const runtime = new NakoRuntime({ rootHome: home, database: await openDatabase(":memory:") });
+  const vault = runtime.vault("default");
+  vault.put("CLIENT", "test-app");
+  vault.put("KEY", "first-secret");
+  let accepted = "";
+  let issued = 0;
+  const doc = { id: "a", title: "Birds", revision: 1, body: "pelican" };
+  const api = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(req) {
+      const { pathname } = new URL(req.url);
+      if (pathname === "/auth/token/application") {
+        const body = z.object({ clientId: z.string(), clientSecret: z.string() }).parse(await req.json());
+        if (body.clientId !== "test-app" || body.clientSecret !== vault.get("KEY")) return new Response(null, { status: 403 });
+        const payload = Buffer.from(JSON.stringify({ exp: Date.now() / 1000 + 3600 })).toString("base64url");
+        accepted = `test.${payload}.${++issued}`;
+        return Response.json({ data: { token: accepted, sessionTtlSeconds: 3600 } });
+      }
+      if (!accepted || req.headers.has("cookie") || req.headers.get("authorization") !== `Bearer ${accepted}`) {
+        return new Response(null, { status: 401 });
+      }
+      if (pathname === "/erp-context") return Response.json({ data: [doc] });
+      if (pathname === "/erp-context/a") return Response.json({ data: doc });
+      if (pathname !== "/erp-gpt/mcp") return new Response(null, { status: 404 });
+      const mcp = new McpServer({ name: "erp", version: "1" });
+      for (const tool of ["lookup", "delete"]) {
+        mcp.registerTool(tool, { inputSchema: {} }, async () => ({ content: [{ type: "text", text: doc.body }] }));
+      }
+      const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+      await mcp.connect(transport);
+      return transport.handleRequest(req);
+    },
+  });
+  cleanups.push(() => api.stop(true), () => runtime.close());
+  const host = new ModuleHost({ runtime, modules: MODULES, portal: async () => null, notify: async () => {}, post: async () => {}, judge: async () => null });
+  const agent = new class extends CoreAgent {
+    async registry() { return (await this.getContext("default")).tools.registry; }
+  }(runtime, { moduleMcp: (p, c) => host.mcp(p, c) });
+  cleanups.push(() => agent.shutdown());
+  const settings = { api_url: api.url.origin, client_id: "CLIENT", client_secret: "KEY", mcp_enabled: false };
+  const server = { url: `${api.url.origin}/erp-gpt/mcp`, disabled_tools: ["delete"] };
+  await runtime.config.set("default", { mcp_servers: { [DEFAULT_ERP_SERVER_NAME]: server } });
+  await host.set("default", "erp", { enabled: true, settings });
+  const lookup = mcpToolName(DEFAULT_ERP_SERVER_NAME, "lookup");
+  expect((await agent.registry()).has(lookup)).toBe(false);
+  await host.set("default", "erp", { settings: { ...settings, mcp_enabled: true } });
+  const config = await runtime.config.get("default");
+  const provider = erpDocuments(config, home, { NAKO_ERP_TOKEN: "legacy" }, (name) => vault.get(name));
+  const [registry, run] = await Promise.all([agent.registry(), runDocSyncCycle(DocStore.forProfile(home, {}), provider)]);
+  expect(run.errors).toEqual([]);
+  expect(searchCachedDocs(home, "pelican", 10, {}).results.map((r) => r.doc_id)).toEqual(["erp:a"]);
+  expect(registry.has(mcpToolName(DEFAULT_ERP_SERVER_NAME, "delete"))).toBe(false);
+  expect(await registry.call(lookup, {}, ctx(home))).toBe("pelican");
+  expect(issued).toBe(1);
+  const visible = JSON.stringify([await host.view("default"), await runtime.config.get("default"), run]);
+  expect(visible).not.toContain("first-secret");
+  expect(visible).not.toContain(accepted);
+  accepted = "revoked";
+  expect(await registry.call(lookup, {}, ctx(home))).toBe("pelican");
+  vault.put("KEY", "second-secret");
+  expect((await runDocSyncCycle(DocStore.forProfile(home, {}), provider)).errors).toEqual([]);
+  expect(issued).toBe(3);
+  await host.set("default", "erp", { enabled: false });
+  expect((await agent.registry()).has(lookup)).toBe(false);
+  await expect(agent.mcpSetEnabled("default", DEFAULT_ERP_SERVER_NAME, true)).rejects.toThrow();
 });

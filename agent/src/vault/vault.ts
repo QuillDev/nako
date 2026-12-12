@@ -17,6 +17,7 @@ export const SecretMetaSchema = z.object({
 });
 
 export type SecretMeta = z.infer<typeof SecretMetaSchema>;
+type PutOptions = { note?: string; origin?: "you" | "agent" };
 
 export function checkSecretName(name: string): string {
   const trimmed = name.trim();
@@ -112,7 +113,9 @@ export class SecretsVault {
     }));
   }
 
-  put(name: string, value: string, options?: { note?: string; origin?: "you" | "agent" }): SecretMeta {
+  put(name: string, value: string, options: PutOptions & { createOnly: true }): SecretMeta | null;
+  put(name: string, value: string, options?: PutOptions): SecretMeta;
+  put(name: string, value: string, options?: PutOptions & { createOnly?: true }): SecretMeta | null {
     const valid = checkSecretName(name);
     if (!value) {
       throw new Error("The secret is empty");
@@ -123,7 +126,7 @@ export class SecretsVault {
     const origin = options?.origin ?? "you";
     const now = Date.now() / 1000;
     const encrypted = this.#fernet.encrypt(value);
-    const existing = this.about(valid);
+    const existing = options?.createOnly ? null : this.about(valid);
     const note =
       options?.note === undefined
         ? (existing?.note ?? "")
@@ -134,9 +137,11 @@ export class SecretsVault {
         .query("UPDATE secrets SET value = ?, note = ?, origin = ?, updated_at = ? WHERE name = ?")
         .run(encrypted, note, origin, now, valid);
     } else {
-      this.#db
-        .query("INSERT INTO secrets (name, value, note, origin, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+      const conflict = options?.createOnly ? " ON CONFLICT(name) DO NOTHING" : "";
+      const result = this.#db
+        .query(`INSERT INTO secrets (name, value, note, origin, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)${conflict}`)
         .run(valid, encrypted, note, origin, now, now);
+      if (result.changes === 0) return null;
     }
     this.#touchRevision();
     return this.about(valid)!;

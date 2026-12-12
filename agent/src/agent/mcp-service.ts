@@ -2,7 +2,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import type { McpServerConfig } from "../config/index.ts";
+import type { AppConfig, McpServerConfig } from "../config/index.ts";
 import type { McpManager, McpServerStatus } from "../mcp/manager.ts";
 import { McpTokenStore } from "../mcp/oauth.ts";
 import { McpSignIns } from "../mcp/signin.ts";
@@ -90,8 +90,15 @@ export class McpService {
     const statuses = new Map(ctx.mcp.status().map((s) => [s.name, s]));
     const servers = ctx.mcp
       .list()
+      .filter((item) => !ctx.mcp.managed(item.name))
       .map((item) => formatMcpServer(item, statuses.get(item.name), ctx.config.mcp_servers?.[item.name], ctx.profileHome));
     return { servers, codex: false };
+  }
+
+  #checkOwner(profile: string, config: AppConfig, name: string) {
+    if (this.#options.moduleMcp?.(profile, config).some((server) => server.name === name)) {
+      throw new Error("Manage this server in Modules");
+    }
   }
 
   async mcpAdd(profile: string, body: unknown): Promise<{ name: string }> {
@@ -109,6 +116,7 @@ export class McpService {
     if (parsed.auth) entry.auth = parsed.auth;
     if (parsed.token) entry.headers = { Authorization: `Bearer ${parsed.token}` };
     await this.#runtime.config.update(profile, (draft) => {
+      this.#checkOwner(profile, draft, name);
       draft.mcp_servers = { ...draft.mcp_servers, [name]: entry };
     });
     await this.#access.reloadProfile(profile);
@@ -118,6 +126,7 @@ export class McpService {
 
   async mcpSetEnabled(profile: string, name: string, enabled: boolean): Promise<void> {
     const ctx = await this.#access.getContext(profile);
+    this.#checkOwner(profile, ctx.config, name);
     if (enabled) await ctx.mcp.enable(name);
     else await ctx.mcp.disable(name);
     this.#runtime.emit("mcp_changed");
@@ -125,6 +134,7 @@ export class McpService {
 
   async mcpRemove(profile: string, name: string): Promise<void> {
     const ctx = await this.#access.getContext(profile);
+    this.#checkOwner(profile, ctx.config, name);
     if (!ctx.config.mcp_servers?.[name]) throw new Error(`No MCP server named "${name}"`);
     await this.#runtime.config.update(profile, (draft) => {
       if (draft.mcp_servers) delete draft.mcp_servers[name];
@@ -146,6 +156,7 @@ export class McpService {
 
   async mcpSetTools(profile: string, name: string, tools: string[], on: string[]): Promise<void> {
     const ctx = await this.#access.getContext(profile);
+    this.#checkOwner(profile, ctx.config, name);
     if (!ctx.config.mcp_servers?.[name]) throw new Error(`No MCP server named "${name}"`);
     const onSet = new Set(on);
     const disabled = tools.filter((t) => !onSet.has(t));
@@ -161,6 +172,7 @@ export class McpService {
 
   async mcpStartSignin(profile: string, name: string, redirectUri: string): Promise<unknown> {
     const ctx = await this.#access.getContext(profile);
+    this.#checkOwner(profile, ctx.config, name);
     const cfg = ctx.config.mcp_servers?.[name];
     if (!cfg) throw new Error(`No MCP server named "${name}"`);
     if (!cfg.url) throw new Error("Servers run by a command sign in with keys, not a browser");

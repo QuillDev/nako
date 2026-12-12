@@ -213,6 +213,7 @@ describe("PortalLink", () => {
     const { portal } = await setup();
 
     expect(await portal.result("set_secret", "API_KEY", "s3cret-value", "for tests")).toBeNull();
+    expect(await portal.result("create_secret", "API_KEY", "replacement", "changed")).toBe(false);
     const listed = (await portal.result("secrets")) as Array<Record<string, unknown>>;
     expect(listed.map((s) => [s.name, s.note, s.origin])).toEqual([["API_KEY", "for tests", "you"]]);
     expect(JSON.stringify(listed)).not.toContain("s3cret-value");
@@ -225,6 +226,8 @@ describe("PortalLink", () => {
 
     await portal.result("use_profile", "personal");
     expect(await portal.result("secrets")).toEqual([]);
+    expect(await portal.result("create_secret", "API_KEY", "personal-value")).toBe(true);
+    expect(await portal.result("secret", "API_KEY")).toBe("personal-value");
   });
 
   test("links and refreshes shared accounts across profiles through the portal and keeps cancelled logins isolated", async () => {

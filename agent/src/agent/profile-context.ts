@@ -1,7 +1,7 @@
 /** Shared types, schemas, and toolset filtering for CoreFacade services. */
 import { z } from "zod";
 import type { AppConfig } from "../config/index.ts";
-import type { McpManager } from "../mcp/manager.ts";
+import type { McpManager, ModuleMcpServer } from "../mcp/manager.ts";
 import type { AuthLoader } from "../providers/auth.ts";
 import type { ClaudeResets } from "../providers/claude-resets.ts";
 import type { FetchLike } from "../providers/http.ts";
@@ -75,6 +75,7 @@ export type AgentFacadeOptions = {
   toolsets?: Readonly<Record<string, string>>;
   onProcessExit?: CoreToolDeps["onProcessExit"];
   /** The tools of the modules a profile has on. */
+  moduleMcp?: (profile: string, config: AppConfig) => ModuleMcpServer[];
   moduleTools?: (profile: string, config: AppConfig) => RegisteredTool[];
 };
 
@@ -122,7 +123,7 @@ export function filterToolsForToolsets(
   const explicitMcp = new Set<string>();
   for (const t of raw) {
     const bare = t.startsWith("mcp-") ? t.slice(4) : t;
-    if (knownMcp.has(bare)) explicitMcp.add(bare);
+    if (knownMcp.has(bare)) explicitMcp.add(bare.replaceAll(/[^A-Za-z0-9_]/g, "_"));
   }
   const allowAllMcp = !noMcp && explicitMcp.size === 0;
   return specs.filter((spec) => {

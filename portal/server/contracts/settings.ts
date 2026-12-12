@@ -13,7 +13,10 @@ export const SecretWrite = z.object({ value: text, note: text.nullish() });
 export const SecretRemoval = z.object({ removed: flag });
 
 export const ModuleFieldKind = z.enum(["text", "longtext", "number", "switch", "list", "secret", "preset"]);
-export const ModuleField = z.object({ key: text, label: text, kind: ModuleFieldKind });
+export const ModuleDestination = z.object({ target: text, label: text });
+export const ModuleAccount = z.object({ id, label: text });
+export const ModuleAccountLookup = z.object({ id });
+export const ModuleField = z.object({ key: text, label: text, kind: ModuleFieldKind, destinations: ModuleDestination.array().optional(), accounts: ModuleAccount.array().optional() });
 /** A module setting's value: text, longtext, secret and preset are text, switch a flag, list a list of text. */
 export const ModuleValue = z.union([text, z.number(), flag, text.array()]);
 /** `settings` holds null for a setting with no saved value and no default. */
@@ -59,9 +62,11 @@ export const endpoints = {
   "GET /api/secrets": { name: "list_secrets", response: SecretInfo.array() },
   "GET /api/secrets/{name}": { name: "get_secret", response: SecretValue },
   "POST /api/secrets/{name}": { name: "set_secret", body: SecretWrite, response: Acknowledged },
+  "POST /api/secrets/{name}/create": { name: "create_secret", body: SecretWrite, response: Acknowledged },
   "POST /api/secrets/{name}/remove": { name: "remove_secret", response: SecretRemoval },
   "GET /api/modules": { name: "list_modules", response: ModuleInfo.array() },
   "POST /api/modules/{name}": { name: "set_module", body: ModuleChange, response: ModuleInfo.array() },
+  "POST /api/modules/{name}/account": { name: "module_account", body: ModuleAccountLookup, response: ModuleAccount },
   "GET /api/mcp": { name: "list_mcp_servers", response: McpList },
   "GET /api/mcp/catalog": { name: "list_mcp_catalog", response: McpCatalogEntry.array() },
   "POST /api/mcp/catalog/{name}/install": { name: "install_mcp_catalog", body: McpInstall, response: McpServerName },

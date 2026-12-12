@@ -2,7 +2,7 @@
 import { z } from "zod";
 import { defineModule, slackSenderHint, slackSettings, slackSilenceHint } from "../api.ts";
 import { createSlackTools } from "./tools.ts";
-import { type SlackOptions, SlackTransport } from "./transport.ts";
+import { resolveSlackAccount, type SlackOptions, SlackTransport } from "./transport.ts";
 
 /** `connection` points the bot at another Slack, like a test's. */
 export function createSlack(connection: Pick<SlackOptions, "apiUrl" | "fetch"> = {}) {
@@ -11,7 +11,10 @@ export function createSlack(connection: Pick<SlackOptions, "apiUrl" | "fetch"> =
   return defineModule({
     name: "slack",
     title: "Slack",
-    settings: z.object({}),
+    settings: z.object({
+      my_account: z.string().regex(/^(?:[UW][A-Z0-9]+)?$/).default("").meta({ label: "My account", kind: "text" }),
+    }),
+    account: (ctx, id) => resolveSlackAccount(connection, ctx.env("SLACK_BOT_TOKEN"), id),
     tools: (ctx) => createSlackTools(() => transports.get(ctx.profile) ?? null),
     prompt: async (ctx, chat) => {
       if (chat.source !== "slack") return undefined;
@@ -26,6 +29,8 @@ export function createSlack(connection: Pick<SlackOptions, "apiUrl" | "fetch"> =
       const link = ctx.connect("slack", {
         deliver: (to, text, blocks) => transport!.send(to.chatId, text, to.threadId, blocks),
         sink: (chatId, replyThread) => transport!.resumeSink(chatId, replyThread),
+        directMessage: (id) => transport!.directMessage(id),
+        dmChannel: (chatId) => /^D[A-Z0-9]+$/.test(chatId) ? chatId : null,
         channelName: (channel) => transport!.channelName(channel),
         history: (channel, thread, limit) => transport!.history(channel, thread, limit),
       });

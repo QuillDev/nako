@@ -654,7 +654,8 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
         }
 
         // 10. New secret dialog
-        ActiveModal::NewSecret => {
+        ActiveModal::NewSecret { .. } => {
+            let saving = s.settings.new_secret_saving;
             let body = col()
                 .w_full()
                 .gap(10.0)
@@ -663,6 +664,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                         .width(None)
                         .placeholder("SECRET_NAME")
                         .label("Secret name")
+                        .read_only(saving)
                         .on_edit(|s: &mut AppState| &mut s.settings.new_secret_name)
                         .build(k),
                 )
@@ -671,6 +673,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                         .width(None)
                         .placeholder("What it's for")
                         .label("Secret note")
+                        .read_only(saving)
                         .on_edit(|s: &mut AppState| &mut s.settings.new_secret_note)
                         .build(k),
                 )
@@ -687,6 +690,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                                     .label("Secret value")
                                     .secure()
                                     .revealed(s.settings.new_secret_revealed)
+                                    .read_only(saving)
                                     .on_edit(|s: &mut AppState| &mut s.settings.new_secret_value)
                                     .build(k),
                             ),
@@ -714,48 +718,27 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                     Button::new("Cancel")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Large)
+                        .disabled(saving)
                         .on_press(|s: &mut AppState| s.close_modal())
                         .build(k),
                 )
                 .child(
-                    Button::new("Save secret")
+                    Button::new(if saving { "Saving…" } else { "Save secret" })
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Large)
-                        .on_press(|s: &mut AppState| {
-                            let name = s.settings.new_secret_name.text.trim().to_owned();
-                            let value = s.settings.new_secret_value.text.clone();
-                            let note = s.settings.new_secret_note.text.trim().to_owned();
-                            if name.is_empty() || value.is_empty() {
-                                s.banner_error =
-                                    Some("Enter both a secret name and value.".to_owned());
-                                return;
-                            }
-                            s.close_modal();
-                            s.settings.new_secret_name = TextEdit::default();
-                            s.settings.new_secret_note = TextEdit::default();
-                            s.settings.new_secret_value = TextEdit::default();
-                            if s.demo_mode {
-                                let now = chrono::Utc::now().timestamp() as f64;
-                                s.settings
-                                    .secrets
-                                    .get_or_insert_with(Vec::new)
-                                    .push(SecretInfo {
-                                        name,
-                                        note,
-                                        origin: "you".into(),
-                                        created_at: now,
-                                        updated_at: now,
-                                    });
-                            } else {
-                                s.send_cmd(BackendCmd::SaveSecret { name, value, note });
-                            }
-                        })
+                        .disabled(saving)
+                        .on_press(|s: &mut AppState| s.save_new_secret())
                         .build(k),
                 );
 
             Modal::new("new-secret-dialog", "Add secret")
                 .width(420.0)
-                .child(body)
+                .child(body.children(s.settings.new_secret_error.as_ref().map(|error| {
+                    rune_kit::headless::TextField::error_live_region(text(error))
+                        .font(k.ty.text_small)
+                        .color(k.c.danger.fg)
+                        .wrap()
+                })))
                 .footer(footer)
                 .build(k, cx, layer);
         }
@@ -1756,6 +1739,7 @@ fn build_secret_detail_dialog(
                                     name: n_save.clone(),
                                     value: val,
                                     note: note_save.clone(),
+                                    create_form: None,
                                 });
                             }
                         }

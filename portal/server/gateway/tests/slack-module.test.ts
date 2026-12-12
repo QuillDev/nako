@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
+import { driveSync } from "../modules/drive_sync/index.ts";
 import { ModuleHost } from "../modules/host.ts";
 import { createSlack } from "../modules/slack/index.ts";
 import { createStubFacade, NakoRuntime } from "../runtime.ts";
@@ -24,6 +25,8 @@ function fakeSlack() {
   const server = Bun.serve<undefined>({ port: 0, hostname: "127.0.0.1",
     async fetch(req, srv) {
       const url = new URL(req.url);
+      if (url.pathname === "/users.info" && (await req.formData()).get("user") === "U123") return Response.json({ ok: true, user: { id: "U123", name: "sky" } });
+      if (url.pathname === "/conversations.open" && (await req.json()).users === "U123") return Response.json({ ok: true, channel: { id: "D9" } });
       if (url.pathname === "/socket" && srv.upgrade(req)) return;
       if (url.pathname === "/auth.test") return Response.json({ ok: true, user_id: "UBOT" });
       if (url.pathname === "/apps.connections.open") return Response.json({ ok: true, url: `ws://${url.host}/socket` });
@@ -64,7 +67,7 @@ async function setup() {
   cleanups.push(() => { delete process.env.SLACK_BOT_TOKEN; delete process.env.SLACK_APP_TOKEN; });
   const slack = fakeSlack();
   const host = (off: string[] = []) => {
-    const made = new ModuleHost({ runtime, modules: [createSlack(slack.connection)], off, portal: async () => ({}), notify: async () => {}, post: async () => {}, judge: async () => null });
+    const made = new ModuleHost({ runtime, modules: [createSlack(slack.connection), driveSync], off, portal: async () => ({}), notify: async () => {}, post: async () => {}, judge: async () => null });
     cleanups.push(() => made.stop());
     return made;
   };
@@ -83,7 +86,12 @@ test("Slack connects only while the profile has it on, --no-slack keeps it off, 
   slack.say("D1", "1.0", "hi");
   await until(() => slack.posts.length === 1);
 
+  await runtime.store.createSession({ source: "slack", chatId: "D2", profileName: "other", userId: "U2", chatType: "dm" });
+  await runtime.store.createSession({ source: "slack", chatId: "C1", userId: "U3", chatType: "channel" });
+  const targets = async () => (await live.view("default")).find((m) => m.name === "drive_sync")!.fields.find((f) => f.key === "alert_target")!.destinations;
+  expect((await targets())?.map((d) => d.target)).toEqual(["slack:D1"]);
   await live.set("default", "slack", { enabled: false });
+  expect(await targets()).toEqual([]);
   await until(() => slack.sockets.length === 0);
   expect(live.platforms()).toEqual([]);
   expect(() => live.deliver("slack", "default", { chatId: "C1" }, "nowhere")).toThrow("slack isn't connected");
@@ -136,4 +144,18 @@ test("after a handover each message is answered once by the new Nako, the old on
   ]);
   expect(slack.sockets).toHaveLength(1);
   expect(slack.opened()).toBe(2);
+});
+
+test("my Slack account comes from this profile, and a failed lookup leaves DM me pointed at the saved user", async () => {
+  const { runtime, slack, host } = await setup();
+  const live = host();
+  live.start();
+  await runtime.store.createSession({ source: "slack", chatId: "D1", userId: "U123", displayName: "Alex" });
+  await runtime.store.createSession({ source: "slack", chatId: "D2", userId: "U456", profileName: "other", displayName: "Alex" });
+  const accounts = (await live.view("default")).find((m) => m.name === "slack")!.fields[0]!.accounts!;
+  expect(accounts.map((a) => a.id)).toEqual(["U123"]);
+  await live.set("default", "slack", { enabled: true, settings: { my_account: accounts[0]!.id } });
+  await expect(live.set("default", "slack", { settings: { my_account: "U999" } })).rejects.toThrow();
+  await live.deliver("slack", "default", { chatId: "me" }, "private");
+  expect(slack.posts).toEqual([{ channel: "D9", text: "private" }]);
 });

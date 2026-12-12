@@ -377,8 +377,12 @@ pub fn get_turn_timeline(turn: &str) -> Call<TurnTimeline> {
     Call::new(Method::GET, path, Body::None)
 }
 
-pub fn get_usage() -> Call<UsageData> {
-    let path = "/api/usage".to_owned();
+pub fn get_usage(query: UsageQuery) -> Call<UsageData> {
+    let mut path = "/api/usage".to_owned();
+    let mut params = url::form_urlencoded::Serializer::new(String::new());
+    if let Some(value) = &query.provider { params.append_pair("provider", value); }
+    let query = params.finish();
+    if !query.is_empty() { path.push('?'); path.push_str(&query); }
     Call::new(Method::GET, path, Body::None)
 }
 

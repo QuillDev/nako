@@ -474,9 +474,7 @@ fn pick_profile(s: &mut AppState, name: &str) {
         pr.profile = name.to_owned();
     }
     if !s.demo_mode {
-        s.send_cmd(BackendCmd::SetProfile {
-            profile: name.to_owned(),
-        });
+        s.switch_profile(name.to_owned());
     }
 }
 

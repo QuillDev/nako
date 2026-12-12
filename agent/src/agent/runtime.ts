@@ -125,7 +125,7 @@ export interface CoreFacade {
   /** A short name for a new chat, or null when `text` doesn't say what it's about. */
   nameChat?: (profile: string, session: SessionRow, text: string) => Promise<string | null>;
   providers: (profile: string) => Promise<unknown[]>;
-  usage?: (profile: string) => Promise<unknown[]>;
+  usage?: (profile: string, provider?: string) => Promise<unknown[]>;
   useReset?: (profile: string, provider: string, account: string, force: boolean, grant: string) => Promise<unknown>;
   signIns?: ProviderSignIns;
   setCustomProvider?: (profile: string, body: unknown) => Promise<void>;

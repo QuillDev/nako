@@ -37,6 +37,7 @@ export const UsageAccount = z.object({
   label: text, windows: UsageWindow.array(), note: text.nullable(), credits: UsageCredits.optional(), resets: UsageResets.optional(),
 });
 export const UsageProvider = z.object({ provider: text, label: text, accounts: UsageAccount.array() });
+export const UsageQuery = z.object({ provider: text.optional() });
 export const UsageData = z.object({ providers: UsageProvider.array() });
 export const UsageResetRequest = z.object({ provider: text, account: text.optional(), force: flag.nullish(), grant: text.optional() });
 export const UsageResetResult = z.object({ message: text, providers: UsageProvider.array() });
@@ -92,7 +93,7 @@ export const endpoints = {
   "GET /api/errors": { name: "list_errors", query: ErrorsQuery, response: ErrorPage },
   "GET /api/timings": { name: "list_timings", query: TimingsQuery, response: TimingsPage },
   "GET /api/timings/{turn}": { name: "get_turn_timeline", response: TurnTimeline },
-  "GET /api/usage": { name: "get_usage", response: UsageData },
+  "GET /api/usage": { name: "get_usage", query: UsageQuery, response: UsageData },
   "POST /api/usage/reset": { name: "reset_usage", body: UsageResetRequest, response: UsageResetResult },
   "GET /api/gateway/log": { name: "get_gateway_log", query: GatewayLogQuery, response: GatewayLogPage },
   "GET /api/gateway/filters": { name: "get_gateway_filters", response: GatewayFilters },

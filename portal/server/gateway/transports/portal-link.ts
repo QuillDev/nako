@@ -766,7 +766,7 @@ export class PortalLink {
       },
       models: (forceRefresh?: boolean) => rt.facade.models(rt.profile, forceRefresh === true),
       model: () => rt.facade.model(rt.profile),
-      usage: () => rt.facade.usage?.(rt.profile) ?? null,
+      usage: (provider?: string) => rt.facade.usage?.(rt.profile, provider) ?? null,
       use_reset: (provider: string, account = "", force = false, grant = "") =>
         refusing(() => rt.facade.useReset?.(rt.profile, provider, account, force === true, grant) ?? null),
       secrets: () => rt.vault().list(),

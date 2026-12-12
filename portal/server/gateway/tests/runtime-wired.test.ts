@@ -339,7 +339,7 @@ test("Portal and chats use the provider catalog for six hours, refresh on demand
 });
 
 describe("Plan usage over the Portal link", () => {
-  test("reports ChatGPT and Antigravity plan limits under the window names the usage page shows", async () => {
+  test("reports ChatGPT and Antigravity usage independently and shows when Antigravity needs sign-in", async () => {
     const root = makeTempDir("nako-usage-");
     ensureProfileDirs(root);
     const token = jwt({ exp: 4_000_000_000, "https://api.openai.com/auth": { chatgpt_account_id: "acct-1" } });
@@ -358,7 +358,12 @@ describe("Plan usage over the Portal link", () => {
     };
     const agy = join(root, "agy");
     writeFileSync(agy, `#!/usr/bin/env bun
-if (process.argv[2] === "--version") { console.log("agy 1.5.18"); process.exit(0); }
+if (process.argv[2] === "--version") { console.log("agy 1.5.30"); process.exit(0); }
+if (process.argv[2] !== "usage") process.exit(1);
+if (await Bun.file(import.meta.dir + "/signed-out").exists()) {
+  console.error("Error: Please sign in to view account usage. private diagnostic");
+  process.exit(1);
+}
 console.log(JSON.stringify({ status: "SUCCESS", num_turns: 0, command: { name: "usage", data: { groups: [
   { name: "Gemini Models", buckets: [{ window: "weekly", remaining_fraction: 0.75, reset_time: "2026-12-03T07:02:25Z" }, { window: "5h", remaining_fraction: 0.5, reset_time: "2026-11-28T02:40:10Z" }] },
   { name: "Claude and GPT models", buckets: [{ window: "5h", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" }, { window: "weekly" }] },
@@ -370,7 +375,15 @@ console.log(JSON.stringify({ status: "SUCCESS", num_turns: 0, command: { name: "
     runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: agy });
     cleanups.push(() => runtime.close());
 
-    const usage = await (new PortalLink(runtime).methods().usage as () => Promise<unknown>)();
+    const read = new PortalLink(runtime).methods().usage as (provider?: string) => Promise<unknown[]>;
+    expect(await read("list")).toEqual([
+      { provider: "openai-codex", label: "ChatGPT (Codex)", accounts: [] },
+      { provider: "antigravity", label: "Antigravity", accounts: [] },
+    ]);
+    const gravity = await read("antigravity");
+    expect(seen).toEqual([]);
+    const codex = await read("openai-codex");
+    const usage = [...codex, ...gravity];
     expect(usage).toEqual([
       { provider: "openai-codex", label: "ChatGPT (Codex)", accounts: [{ label: "", note: null, resets: { available: 4, usable: true, account: "acct-1" }, windows: [
         { label: "Current week", used_percent: 80, resets_at: "2026-12-02T06:11:01.000Z" },
@@ -382,6 +395,12 @@ console.log(JSON.stringify({ status: "SUCCESS", num_turns: 0, command: { name: "
       ] }] },
     ]);
     expect(seen).toEqual([{ url: "https://chatgpt.com/backend-api/wham/usage", account: "acct-1" }]);
+    expect(await read()).toEqual(usage);
+    writeFileSync(join(root, "signed-out"), "");
+    expect(await read("antigravity")).toEqual([
+      { provider: "antigravity", label: "Antigravity", accounts: [{ label: "", windows: [], note: "Signed out. Run agy login on the host to reconnect." }] },
+    ]);
+
     const redeem = new PortalLink(runtime).methods().use_reset as (provider: string, account: string, force: boolean) => Promise<unknown>;
     await expect(redeem("openai-codex", "acct-old", true)).rejects.toThrow("current ChatGPT account");
     await expect(redeem("openai-codex", "acct-1", false)).rejects.toThrow("allowance remaining");

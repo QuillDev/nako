@@ -294,20 +294,17 @@ fn format_reset_time(raw: &str) -> Option<String> {
 
 /// Settings > Usage: flat hairline-separated provider sections with real ProviderMarks & Progress bars.
 pub fn usage_page(s: &AppState, k: &Kit) -> El {
-    if s.settings.usage_loading && s.settings.usage.is_none() {
-        return skeleton::usage_page(k);
+    if let Some(error) = &s.settings.usage_error {
+        return text(error).font(k.ty.text_small).color(k.c.text_muted).wrap();
     }
-    if s.settings.usage_unavailable {
-        return text("Unavailable on this portal.")
-            .font(k.ty.text_small)
-            .color(k.c.text_muted);
-    }
-
     let Some(ref usage) = s.settings.usage else {
+        return skeleton::usage_page(k);
+    };
+    if usage.providers.is_empty() {
         return text("No usage limits reported.")
             .font(k.ty.text_small)
             .color(k.c.text_muted);
-    };
+    }
 
     let active_provider = s
         .default_model
@@ -344,6 +341,9 @@ pub fn usage_page(s: &AppState, k: &Kit) -> El {
                 .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base);
         }
 
+        if prov.accounts.is_empty() {
+            section = section.child(skeleton::usage_account(idx, k));
+        }
         for acct in &prov.accounts {
             let mut acol = col().w_full().gap(10.0);
             if !acct.label.is_empty() {
@@ -462,12 +462,9 @@ pub fn usage_page(s: &AppState, k: &Kit) -> El {
                             Button::new(format!("Use {}", opt.label.to_ascii_lowercase()))
                                 .variant(ButtonVariant::Neutral)
                                 .control_size(ControlSize::Small)
+                                .disabled(s.settings.usage_resetting)
                                 .on_press(move |s: &mut AppState| {
-                                    s.send_cmd(BackendCmd::RedeemUsageReset {
-                                        provider: p.clone(),
-                                        account: a.clone(),
-                                        grant: g.clone(),
-                                    });
+                                    s.redeem_usage_reset(p.clone(), a.clone(), g.clone());
                                 })
                                 .build(k),
                         );
@@ -479,12 +476,9 @@ pub fn usage_page(s: &AppState, k: &Kit) -> El {
                         Button::new("Use reset")
                             .variant(ButtonVariant::Neutral)
                             .control_size(ControlSize::Small)
+                            .disabled(s.settings.usage_resetting)
                             .on_press(move |s: &mut AppState| {
-                                s.send_cmd(BackendCmd::RedeemUsageReset {
-                                    provider: p.clone(),
-                                    account: a.clone(),
-                                    grant: String::new(),
-                                });
+                                s.redeem_usage_reset(p.clone(), a.clone(), String::new());
                             })
                             .build(k),
                     );

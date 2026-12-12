@@ -279,8 +279,12 @@ pub enum BackendCmd {
     LoadTurnTimeline {
         turn_id: i64,
     },
-    LoadUsage,
+    LoadUsage {
+        generation: u64,
+        provider: Option<String>,
+    },
     RedeemUsageReset {
+        generation: u64,
         provider: String,
         account: String,
         grant: String,
@@ -590,6 +594,7 @@ pub enum BackendEvent {
     // Settings events
     PasskeysLoaded(Vec<Passkey>),
     ProfilesLoaded(ProfilesState),
+    ProfileSwitched(Result<ProfilesState, String>),
     SlackJudgeLoaded(Option<ModelChoice>),
     VoiceLoaded(Option<VoiceSettings>),
     DictationLoaded(Option<DictationState>),
@@ -612,7 +617,12 @@ pub enum BackendEvent {
         append: bool,
     },
     TurnTimelineLoaded(TurnTimeline),
-    UsageLoaded(Option<UsageData>),
+    UsageLoaded {
+        generation: u64,
+        provider: Option<String>,
+        result: Result<UsageData, (u16, String)>,
+    },
+    UsageReset(u64, Result<UsageData, String>),
     GatewayLogLoaded {
         page: GatewayLogPage,
         append: bool,
@@ -2108,10 +2118,10 @@ async fn run_worker(
                     spawn_task(async move {
                         match c.call(api::use_profile(contracts::UseProfile { profile })).await {
                             Ok(p) => {
-                                emit(BackendEvent::ProfilesLoaded(p));
+                                emit(BackendEvent::ProfileSwitched(Ok(p)));
                                 spawn_initial_loads(c, emit, dict_tx);
                             }
-                            Err(e) => emit(BackendEvent::Error(e)),
+                            Err(e) => emit(BackendEvent::ProfileSwitched(Err(e))),
                         }
                     });
                 }
@@ -2375,20 +2385,21 @@ async fn run_worker(
                 }
             }
 
-            BackendCmd::LoadUsage => {
+            BackendCmd::LoadUsage { generation, provider } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        match c.call_status(api::get_usage()).await {
-                            Ok(u) => emit(BackendEvent::UsageLoaded(Some(u))),
-                            Err((404, _)) => emit(BackendEvent::UsageLoaded(None)),
-                            Err((_, e)) => emit(BackendEvent::Error(e)),
-                        }
+                        let query = contracts::UsageQuery {
+                            provider: Some(provider.clone().unwrap_or_else(|| "list".to_owned())),
+                        };
+                        let result = c.call_status(api::get_usage(query)).await;
+                        emit(BackendEvent::UsageLoaded { generation, provider, result });
                     });
                 }
             }
 
             BackendCmd::RedeemUsageReset {
+                generation,
                 provider,
                 account,
                 grant,
@@ -2402,15 +2413,10 @@ async fn run_worker(
                             force: Some(true),
                             grant: (!grant.is_empty()).then_some(grant),
                         };
-                        match c.call(api::reset_usage(body)).await {
-                            Ok(reset) => {
-                                emit(BackendEvent::UsageLoaded(Some(UsageData {
-                                    providers: reset.providers,
-                                })));
-                                emit(BackendEvent::SettingsNotice("Usage reset applied".to_owned()));
-                            }
-                            Err(e) => emit(BackendEvent::Error(e)),
-                        }
+                        let result = c.call(api::reset_usage(body)).await.map(|reset| UsageData {
+                            providers: reset.providers,
+                        });
+                        emit(BackendEvent::UsageReset(generation, result));
                     });
                 }
             }

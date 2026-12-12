@@ -2987,6 +2987,12 @@ pub struct UsageProvider {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct UsageQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub provider: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct UsageResetOption {
     pub id: String,
     pub label: String,

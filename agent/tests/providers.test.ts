@@ -461,7 +461,7 @@ describe("Gemini and Antigravity", () => {
           {
             data: {
               candidates: [{ content: { role: "model", parts: [{ functionCall: { name: "get_weather", args: { city: "Kyoto" } }, thoughtSignature: "gsig-1" }] }, finishReason: "STOP" }],
-              usageMetadata: { promptTokenCount: 70, candidatesTokenCount: 11, thoughtsTokenCount: 5, cachedContentTokenCount: 20 },
+              usageMetadata: { promptTokenCount: 70, toolUsePromptTokenCount: 4, candidatesTokenCount: 11, thoughtsTokenCount: 5, cachedContentTokenCount: 20 },
             },
           },
         ]),
@@ -470,29 +470,33 @@ describe("Gemini and Antigravity", () => {
     const home = tempDir("nako-gem-");
     writeFileSync(join(home, ".env"), "GEMINI_API_KEY=gem-key\n");
     const client = new ProviderRegistry({ auth: new AuthLoader({ profileHome: home, env: {} }), baseUrls: { gemini: server.url } }).client("gemini");
+    const request = { model: "models/gemini-3-pro-preview", systemPrompt: "sys", reasoningEffort: "high", tools: [WEATHER_TOOL] };
     const history: ChatMessage[] = [
-      { role: "user", content: "weather?" },
-      { role: "assistant", content: "", toolCalls: [{ id: "x", name: "get_weather", arguments: { city: "Nara" }, signature: "gsig-0" }] },
-      { role: "tool", content: "rain", toolCallId: "x", toolName: "get_weather" },
+      { role: "user", content: [{ type: "text", text: "weather?" }, { type: "image", mimeType: "image/png", base64: "AA==" }] },
+      { role: "system", content: "Use metric units." },
     ];
-
-    const events = await collect(client.stream({ model: "gemini-3-pro-preview", systemPrompt: "sys", messages: history, tools: [WEATHER_TOOL] }));
+    const events = await collect(client.stream({ ...request, messages: history }));
 
     expect(textOf(events, "reasoning-delta")).toBe("Considering units.");
     expect(textOf(events, "text-delta")).toBe("Looking it up.");
-    expect(events).toContainEqual({ type: "tool-call", call: { id: "call_0", name: "get_weather", arguments: { city: "Kyoto" }, signature: "gsig-1" } });
+    const call = events.find(e => e.type === "tool-call")!.call;
+    expect(call.id).toBeTruthy();
+    expect(call).toMatchObject({ name: "get_weather", arguments: { city: "Kyoto" }, signature: "gsig-1" });
     expect(events).toContainEqual({ type: "usage", usage: { inputTokens: 70, outputTokens: 16, cacheReadTokens: 20, reasoningTokens: 5 } });
     expect(events.at(-1)).toEqual({ type: "done", finishReason: "tool_calls" });
 
-    const req = server.requests[0]!;
+    history.push({ role: "assistant", content: "", toolCalls: [call] }, { role: "tool", content: "rain", toolCallId: call.id });
+    await collect(client.stream({ ...request, messages: history }));
+    const req = server.requests[1]!;
     expect(req.path).toBe("/v1beta/models/gemini-3-pro-preview:streamGenerateContent?alt=sse");
     expect(req.headers["x-goog-api-key"]).toBe("gem-key");
     const body = JSON.parse(req.body);
-    expect(body.systemInstruction).toEqual({ parts: [{ text: "sys" }] });
-    expect(body.contents).toEqual([
-      { role: "user", parts: [{ text: "weather?" }] },
-      { role: "model", parts: [{ functionCall: { name: "get_weather", args: { city: "Nara" } }, thoughtSignature: "gsig-0" }] },
-      { role: "user", parts: [{ functionResponse: { name: "get_weather", response: { content: "rain" } } }] },
+    expect(body.systemInstruction).toEqual({ parts: [{ text: "sys\n\nUse metric units." }] });
+    expect(body.generationConfig.thinkingConfig).toEqual({ includeThoughts: true, thinkingLevel: "high" });
+    expect(body.contents).toMatchObject([
+      { role: "user", parts: [{ text: "weather?" }, { inlineData: { mimeType: "image/png", data: "AA==" } }] },
+      { role: "model", parts: [{ functionCall: { id: call.id, name: "get_weather", args: { city: "Kyoto" } }, thoughtSignature: "gsig-1" }] },
+      { role: "user", parts: [{ functionResponse: { id: call.id, name: "get_weather", response: { content: "rain" } } }] },
     ]);
     expect(body.tools[0].functionDeclarations[0]).toEqual({ name: "get_weather", description: "Weather for a city", parametersJsonSchema: WEATHER_TOOL.inputSchema });
   });

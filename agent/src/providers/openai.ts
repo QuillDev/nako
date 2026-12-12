@@ -3,7 +3,7 @@
  * and the Responses API (OpenAI, and the ChatGPT-subscription Codex backend).
  */
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
-import { APICallError, InvalidResponseDataError, type LanguageModelV4Prompt, type LanguageModelV4StreamPart } from "@ai-sdk/provider";
+import { providerError, sdkOptions, streamEvents } from "./ai-sdk.ts";
 import type { CredentialSource } from "./anthropic.ts";
 import type { Credential } from "./auth.ts";
 import { type FetchLike, ProviderHttpError, messageText, parseJsonObject, postJson, readSse } from "./http.ts";
@@ -65,82 +65,6 @@ async function openWithRefresh(
   }
 }
 
-/** Our history as the AI SDK prompt; reasoning is not replayed, as before. */
-function toPrompt(systemPrompt: string | undefined, messages: ChatMessage[]): LanguageModelV4Prompt {
-  const out: LanguageModelV4Prompt = systemPrompt ? [{ role: "system", content: systemPrompt }] : [];
-  for (const msg of messages) {
-    if (msg.role === "system") {
-      out.push({ role: "system", content: messageText(msg.content) });
-    } else if (msg.role === "tool") {
-      const output = { type: "text" as const, value: messageText(msg.content) };
-      out.push({ role: "tool", content: [{ type: "tool-result", toolCallId: msg.toolCallId ?? "", toolName: msg.toolName ?? "", output }] });
-    } else if (msg.role === "assistant") {
-      const text = messageText(msg.content);
-      out.push({
-        role: "assistant",
-        content: [
-          ...(text ? [{ type: "text" as const, text }] : []),
-          ...(msg.toolCalls ?? []).map((c) => ({ type: "tool-call" as const, toolCallId: c.id, toolName: c.name, input: c.arguments })),
-        ],
-      });
-    } else {
-      const parts = typeof msg.content === "string" ? [{ type: "text" as const, text: msg.content }] : msg.content;
-      out.push({
-        role: "user",
-        content: parts.map((part) =>
-          part.type === "text" ? part : { type: "file" as const, mediaType: part.mimeType, data: { type: "data" as const, data: part.base64 } },
-        ),
-      });
-    }
-  }
-  return out;
-}
-
-/** AI SDK errors as ours, so fallback, retry and context-overflow checks keep working. */
-function providerError(provider: string, error: unknown): unknown {
-  if (APICallError.isInstance(error)) {
-    if (error.statusCode === undefined) return new TypeError(error.message);
-    const retry = Number(error.responseHeaders?.["retry-after"]);
-    return new ProviderHttpError(provider, error.statusCode, error.responseBody ?? error.message, Number.isFinite(retry) ? retry : null);
-  }
-  if (error && typeof error === "object" && !(error instanceof Error) && "message" in error) {
-    const err = error as Json;
-    return new ProviderHttpError(provider, Number(err.code) || 500, String(err.message));
-  }
-  return error;
-}
-
-/** One AI SDK stream part as our stream events. */
-function streamEvents(part: LanguageModelV4StreamPart): StreamEvent[] {
-  switch (part.type) {
-    case "text-delta":
-      return part.delta ? [{ type: "text-delta", text: part.delta }] : [];
-    case "reasoning-delta":
-      return part.delta ? [{ type: "reasoning-delta", text: part.delta }] : [];
-    case "tool-call":
-      return [{ type: "tool-call", call: { id: part.toolCallId, name: part.toolName, arguments: parseJsonObject(part.input) } }];
-    case "error":
-      // A stream that just stops without a finish reason still finished, as it always has here.
-      if (InvalidResponseDataError.isInstance(part.error)) return [];
-      throw part.error;
-    case "finish": {
-      const raw = part.usage.raw as Json | undefined;
-      const done: StreamEvent = { type: "done", finishReason: part.finishReason.raw ?? "stop" };
-      if (!raw) return [done];
-      const cached = (raw.prompt_tokens_details as Json | undefined)?.cached_tokens !== undefined;
-      const usage: UsageStats = {
-        inputTokens: part.usage.inputTokens.total ?? 0,
-        outputTokens: part.usage.outputTokens.total ?? 0,
-        cacheReadTokens: cached ? part.usage.inputTokens.cacheRead : undefined,
-        reasoningTokens: part.usage.outputTokens.reasoning ?? 0,
-      };
-      return [{ type: "usage", usage }, done];
-    }
-    default:
-      return [];
-  }
-}
-
 /** Any OpenAI-compatible Chat Completions endpoint (OpenRouter, Fireworks, custom base URLs), via the AI SDK. */
 export class OpenAIChatClient implements ProviderClient {
   readonly id: string;
@@ -167,14 +91,10 @@ export class OpenAIChatClient implements ProviderClient {
       includeUsage: true,
     }).chatModel(req.model);
     return model.doStream({
-      prompt: toPrompt(req.systemPrompt, req.messages),
-      tools: req.tools?.map((t) => ({ type: "function" as const, name: t.name, description: t.description, inputSchema: t.inputSchema })),
-      maxOutputTokens: req.maxTokens,
-      temperature: req.temperature,
+      ...sdkOptions(req, "chat"),
       providerOptions: !req.reasoningEffort ? undefined : this.id === "openrouter"
         ? { openrouter: { reasoning: { effort: req.reasoningEffort } } }
         : { openaiCompatible: { reasoningEffort: req.reasoningEffort } },
-      abortSignal: req.signal,
     });
   }
 
@@ -195,12 +115,7 @@ export class OpenAIChatClient implements ProviderClient {
   }
 
   async *stream(req: CompletionRequest): AsyncIterable<StreamEvent> {
-    const opened = await this.#connect(req);
-    try {
-      for await (const part of opened.stream as unknown as AsyncIterable<LanguageModelV4StreamPart>) yield* streamEvents(part);
-    } catch (error) {
-      throw providerError(this.id, error);
-    }
+    yield* streamEvents(this.id, this.#connect(req), "chat");
   }
 }
 

@@ -16,6 +16,7 @@
     "check": "bun run typecheck && bun run lint && bun run test"
   },
   "dependencies": {
+    "@ai-sdk/google": "4.0.130",
     "@ai-sdk/openai-compatible": "3.0.98",
     "@ai-sdk/provider": "4.0.40",
     "@modelcontextprotocol/sdk": "^1.32.2",

@@ -1,5 +1,5 @@
 /**
- * Google models two ways: the Gemini REST streaming API (API key), and the Antigravity CLI (`agy`)
+ * Google models two ways: Gemini via the AI SDK (API key), and the Antigravity CLI (`agy`)
  * driven through ACP on the user's Google sign-in. agy owns its own auth; we never read its token.
  */
 import { type AcpPromptPart, AgySession, type AgySessionOptions } from "./agy-acp.ts";
@@ -8,13 +8,13 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { span } from "../trace.ts";
+import { createGoogleGenerativeAI } from "@ai-sdk/google";
+import { sdkOptions, streamEvents } from "./ai-sdk.ts";
 import type { CredentialSource } from "./anthropic.ts";
-import { type FetchLike, PromptByteLimitError, ProviderHttpError, messageText, parseJsonObject, postJson, readSse } from "./http.ts";
-import type { AgentToolHost, ChatMessage, CompletionRequest, ContentPart, ProviderClient, StreamEvent, ToolCall, UsageStats } from "./types.ts";
+import { type FetchLike, PromptByteLimitError, messageText, parseJsonObject } from "./http.ts";
+import type { AgentToolHost, ChatMessage, CompletionRequest, ContentPart, ProviderClient, StreamEvent } from "./types.ts";
 
 export const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
-
-type Json = Record<string, unknown>;
 
 export type GeminiClientOptions = {
   id?: string;
@@ -22,44 +22,6 @@ export type GeminiClientOptions = {
   credentials: CredentialSource;
   fetch?: FetchLike;
 };
-
-export function toGeminiContents(messages: ChatMessage[]): { system: string[]; contents: Json[] } {
-  const system: string[] = [];
-  const contents: Json[] = [];
-  const names = new Map<string, string>();
-  const push = (role: "user" | "model", parts: Json[]) => {
-    if (parts.length === 0) return;
-    const last = contents.at(-1);
-    if (last?.role === role) (last.parts as Json[]).push(...parts);
-    else contents.push({ role, parts });
-  };
-  for (const msg of messages) {
-    if (msg.role === "system") {
-      system.push(messageText(msg.content));
-    } else if (msg.role === "user") {
-      const parts =
-        typeof msg.content === "string"
-          ? [{ text: msg.content }]
-          : msg.content.map((p) => (p.type === "text" ? { text: p.text } : { inlineData: { mimeType: p.mimeType, data: p.base64 } }));
-      push("user", parts);
-    } else if (msg.role === "assistant") {
-      const parts: Json[] = [];
-      const text = messageText(msg.content);
-      if (text) parts.push({ text });
-      for (const call of msg.toolCalls ?? []) {
-        names.set(call.id, call.name);
-        const part: Json = { functionCall: { name: call.name, args: call.arguments } };
-        if (call.signature) part.thoughtSignature = call.signature;
-        parts.push(part);
-      }
-      push("model", parts);
-    } else {
-      const name = msg.toolName ?? names.get(msg.toolCallId ?? "") ?? "tool";
-      push("user", [{ functionResponse: { name, response: { content: messageText(msg.content) } } }]);
-    }
-  }
-  return { system, contents };
-}
 
 export class GeminiClient implements ProviderClient {
   readonly id: string;
@@ -77,88 +39,18 @@ export class GeminiClient implements ProviderClient {
   async *stream(req: CompletionRequest): AsyncIterable<StreamEvent> {
     const cred = await this.#credentials.get();
     if (cred.kind !== "api-key") throw new Error("Gemini needs GEMINI_API_KEY");
-    const converted = toGeminiContents(req.messages);
-    const systemText = [req.systemPrompt ?? "", ...converted.system].filter(Boolean).join("\n\n");
-    const generationConfig: Json = { thinkingConfig: { includeThoughts: true } };
-    if (req.maxTokens !== undefined) generationConfig.maxOutputTokens = req.maxTokens;
-    if (req.temperature !== undefined) generationConfig.temperature = req.temperature;
-    if (req.reasoningEffort) (generationConfig.thinkingConfig as Json).thinkingLevel = req.reasoningEffort;
-    const body: Json = { contents: converted.contents, generationConfig };
-    if (systemText) body.systemInstruction = { parts: [{ text: systemText }] };
-    if (req.tools?.length) {
-      body.tools = [
-        { functionDeclarations: req.tools.map((t) => ({ name: t.name, description: t.description, parametersJsonSchema: t.inputSchema })) },
-      ];
-    }
-
-    const model = req.model.replace(/^models\//, "");
-    const url = `${this.#baseUrl}/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
-    const res = await postJson(this.#fetch, this.id, url, { "x-goog-api-key": cred.apiKey }, body, req.signal);
-
-    const decoder = new GeminiStreamDecoder(this.id);
-    for await (const sse of readSse(res.body)) yield* decoder.handle(sse.data);
-    yield* decoder.finish();
+    const google = createGoogleGenerativeAI({
+      apiKey: cred.apiKey,
+      baseURL: `${this.#baseUrl}/v1beta`,
+      fetch: this.#fetch as typeof fetch,
+    });
+    const model = google.languageModel(encodeURIComponent(req.model.replace(/^models\//, "")));
+    const opened = model.doStream({
+      ...sdkOptions(req, "google"),
+      providerOptions: { google: { thinkingConfig: { includeThoughts: true, thinkingLevel: req.reasoningEffort } } },
+    });
+    yield* streamEvents(this.id, opened, "google");
   }
-}
-
-/** streamGenerateContent chunks → stream events. Usage is cumulative, so the last chunk wins. */
-class GeminiStreamDecoder {
-  readonly #provider: string;
-  #usage: UsageStats | null = null;
-  #finishReason = "stop";
-  #calls = 0;
-
-  constructor(provider: string) {
-    this.#provider = provider;
-  }
-
-  handle(raw: string): StreamEvent[] {
-    const chunk = parseJsonObject(raw);
-    if (chunk.error) {
-      const err = chunk.error as Json;
-      throw new ProviderHttpError(this.#provider, Number(err.code) || 500, String(err.message ?? raw));
-    }
-    if (chunk.usageMetadata) this.#usage = geminiUsage(chunk.usageMetadata as Json);
-    const candidate = ((chunk.candidates as Json[] | undefined) ?? [])[0];
-    if (!candidate) return [];
-    const parts = ((candidate.content as Json | undefined)?.parts as Json[] | undefined) ?? [];
-    const out = parts.flatMap((part) => this.#part(part));
-    if (typeof candidate.finishReason === "string" && this.#calls === 0) this.#finishReason = candidate.finishReason.toLowerCase();
-    return out;
-  }
-
-  #part(part: Json): StreamEvent[] {
-    if (part.functionCall) {
-      const fc = part.functionCall as Json;
-      const call: ToolCall = {
-        id: typeof fc.id === "string" && fc.id ? fc.id : `call_${this.#calls}`,
-        name: String(fc.name ?? ""),
-        arguments: (fc.args ?? {}) as Record<string, unknown>,
-      };
-      if (typeof part.thoughtSignature === "string") call.signature = part.thoughtSignature;
-      this.#calls++;
-      this.#finishReason = "tool_calls";
-      return [{ type: "tool-call", call }];
-    }
-    if (typeof part.text !== "string" || !part.text) return [];
-    return [part.thought ? { type: "reasoning-delta", text: part.text } : { type: "text-delta", text: part.text }];
-  }
-
-  finish(): StreamEvent[] {
-    const out: StreamEvent[] = this.#usage ? [{ type: "usage", usage: this.#usage }] : [];
-    out.push({ type: "done", finishReason: this.#finishReason });
-    return out;
-  }
-}
-
-function geminiUsage(u: Json): UsageStats {
-  const thoughts = Number(u.thoughtsTokenCount ?? 0);
-  return {
-    inputTokens: Number(u.promptTokenCount ?? 0),
-    outputTokens: Number(u.candidatesTokenCount ?? 0) + thoughts,
-    cacheReadTokens: Number(u.cachedContentTokenCount ?? 0),
-    reasoningTokens: thoughts,
-  };
 }
 
 // ── Antigravity CLI ──────────────────────────────────────────────────────────────────────────

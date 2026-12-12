@@ -2424,6 +2424,7 @@ dependencies = [
  "image",
  "js-sys",
  "minisign-verify",
+ "nako-rune-ui",
  "rand 0.9.5",
  "reqwest",
  "rune",
@@ -2439,6 +2440,16 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "zip",
+]
+
+[[package]]
+name = "nako-rune-ui"
+version = "0.1.0"
+source = "git+https://github.com/QuillDev/nako-rune-ui?rev=99f46e9c242bfecf46b207beebe0092944c2e76f#99f46e9c242bfecf46b207beebe0092944c2e76f"
+dependencies = [
+ "rune",
+ "rune-kit",
+ "serde",
 ]
 
 [[package]]

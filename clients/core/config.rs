@@ -8,24 +8,7 @@ pub const DEFAULT_ORIGIN: &str = "https://portal.nako.bot";
 #[cfg(target_arch = "wasm32")]
 const WEB_CONFIG_STORAGE_KEY: &str = "nako-desktop-rune.config";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ThemePref {
-    #[default]
-    System,
-    Dark,
-    Light,
-}
-
-impl ThemePref {
-    pub fn is_dark(self, system_dark: bool) -> bool {
-        match self {
-            Self::System => system_dark,
-            Self::Dark => true,
-            Self::Light => false,
-        }
-    }
-}
+pub use nako_rune_ui::ThemePref;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

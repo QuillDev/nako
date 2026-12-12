@@ -1,6 +1,6 @@
 /**
  * Single read-only access layer for the local doc-store SQLite index (`index.sqlite`).
- * Shared by `docs/store.ts`, `docs/sync.ts`, `docs-view.ts`, `tools/docs.ts`, and `tools/context.ts`
+ * Shared by `docs/store.ts`, `docs/sync.ts`, `docs-view.ts`, `tools/docs.ts`, and `tools/context-core.ts`
  * so store root resolution, FTS5 query escaping, and read-only SQLite access live in one place.
  */
 import { Database } from "bun:sqlite";

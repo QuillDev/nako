@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { attachmentsDir, type SessionReads, type SessionRow } from "../../agent/src/state.ts";
-import { LinkConnectionError } from "../../shared/portal-peer.ts";
+import { LinkConnectionError } from "../protocol/portal-peer.ts";
 import { PhoneAlerts } from "./alerts.ts";
 import { Pusher, Vapid } from "./auth/push.ts";
 import { chatRefsForHub, type ChatRefs } from "./chat-refs.ts";

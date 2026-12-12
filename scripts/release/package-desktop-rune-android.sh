@@ -26,7 +26,7 @@ ANDROID_TARGET=${ANDROID_TARGET:-aarch64-linux-android}
 ANDROID_API=${ANDROID_API:-26}
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-CRATE_DIR="$ROOT/portal/desktop"
+CRATE_DIR="$ROOT/clients"
 ANDROID_DIR="$CRATE_DIR/android"
 
 if [ ! -f "$SO_PATH" ]; then

@@ -1,11 +1,11 @@
 /** Sending messages and creating threads (`POST /api/sessions`, `POST /api/sessions/{session}/messages`). */
 import { basename } from "node:path";
-import { LinkConnectionError } from "../../../shared/portal-peer.ts";
+import { LinkConnectionError } from "../../protocol/portal-peer.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 import type { Hub, Upload } from "../hub/api.ts";
 import { HttpError, MAX_BODY, json, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
-import { SESSION_ID } from "../../../shared/transcript.ts";
+import { SESSION_ID } from "../../../agent/src/transcript/transcript.ts";
 import { guessType } from "./static.ts";
 
 export const MAX_FILE = 25 * 1024 * 1024;

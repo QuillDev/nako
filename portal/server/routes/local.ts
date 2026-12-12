@@ -1,5 +1,5 @@
 /** Loopback API (port+1): agent gateway link, thread spawning/steering, group tools, and presets. */
-import { LinkConnectionError, ValueError } from "../../../shared/portal-peer.ts";
+import { LinkConnectionError, ValueError } from "../../protocol/portal-peer.ts";
 import { ChatRefs, chatRefsForHub } from "../chat-refs.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";

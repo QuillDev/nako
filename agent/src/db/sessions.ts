@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { sql } from "kysely";
-import { FROM_THREAD_PREVIEW } from "../../../shared/transcript.ts";
+import { FROM_THREAD_PREVIEW } from "../transcript/transcript.ts";
 import { toolFailure } from "../tools/failure.ts";
 import { storedToolCalls } from "./tool-calls.ts";
 import { z } from "zod";

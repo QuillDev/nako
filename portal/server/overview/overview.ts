@@ -2,8 +2,8 @@
 import { readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { PortalState } from "../../../agent/src/state.ts";
-import { withoutSignOffForOverview } from "../../../shared/signoff.ts";
-import { CRON_DELIVERY, FROM_THREAD } from "../../../shared/transcript.ts";
+import { withoutSignOffForOverview } from "../../../agent/src/transcript/signoff.ts";
+import { CRON_DELIVERY, FROM_THREAD } from "../../../agent/src/transcript/transcript.ts";
 import { isRecord, squash, trimLines } from "../errors.ts";
 import type { StateDbPool } from "../state-db.ts";
 

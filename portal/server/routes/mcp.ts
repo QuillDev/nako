@@ -1,5 +1,5 @@
 /** Settings > MCP servers: read, write, test, and OAuth callback routes. */
-import { LinkConnectionError } from "../../../shared/portal-peer.ts";
+import { LinkConnectionError } from "../../protocol/portal-peer.ts";
 import { BadRequestError, isRecord, privateWrite } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
 import { json, jsonObject, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";

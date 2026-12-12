@@ -1,5 +1,5 @@
 /** Settings > Providers: list, API keys, OAuth/account sign-in, and removal routes. */
-import { LinkConnectionError } from "../../../shared/portal-peer.ts";
+import { LinkConnectionError } from "../../protocol/portal-peer.ts";
 import { BadRequestError, isRecord, privateWrite, scrubSecretMessage } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
 import { json, jsonObject, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";

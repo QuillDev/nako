@@ -2,7 +2,7 @@
 import { realpathSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import type { PortalState } from "../../../agent/src/state.ts";
-import { LinkConnectionError } from "../../../shared/portal-peer.ts";
+import { LinkConnectionError } from "../../protocol/portal-peer.ts";
 import { ChatRefs } from "../chat-refs.ts";
 import { BadRequestError } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
@@ -10,8 +10,8 @@ import { fallbackThreadStatus, type GroupInspector, type Thread } from "../overv
 import { httpError, json, jsonObject as object, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { StateDbPool } from "../state-db.ts";
 import type { Store } from "../store/store.ts";
-import { shownFiles } from "../../../shared/media.ts";
-import { SESSION_ID } from "../../../shared/transcript.ts";
+import { shownFiles } from "../../../agent/src/transcript/media.ts";
+import { SESSION_ID } from "../../../agent/src/transcript/transcript.ts";
 import { fileResponse, guessType } from "./static.ts";
 
 export type SessionsHub = Pick<Hub, "connected" | "inboxes" | "requests" | "status" | "running"> & {

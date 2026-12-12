@@ -10,7 +10,7 @@
  * and only unlisted refs (such as an archived lead) ask the gateway in one batched call.
  */
 import type { Group, PortalState, SessionPr } from "../../agent/src/state.ts";
-import { LinkConnectionError } from "../../shared/portal-peer.ts";
+import { LinkConnectionError } from "../protocol/portal-peer.ts";
 import type { BackendMethod } from "./hub/api.ts";
 import { BadRequestError } from "./errors.ts";
 

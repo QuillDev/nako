@@ -1,6 +1,7 @@
 import { deliveryCheck, describeTaskOrigin, postedTo, readTaskOrigin } from "./task-origin.ts";
 import type { TurnPolicy } from "../agent/profile-context.ts";
 import { type AppConfig, slackSettings } from "../config/index.ts";
+import type { ModuleChat } from "../modules/api.ts";
 import type { NakoRuntime, TurnRequest } from "../runtime.ts";
 import { discordGuest, discordGuestHint, discordSenderHint } from "../transports/discord.ts";
 import { slackSenderHint, slackSilenceHint } from "../transports/slack-silence.ts";
@@ -10,7 +11,10 @@ const LOOKUP_HINT = "Finding what isn't in your context: before answering about 
 
 const GUEST_TOOLS = new Set(["web_search"]);
 
-export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, config: AppConfig): Promise<TurnPolicy> {
+/** The prompt hints the modules a profile has on give one chat. */
+export type ModulePrompt = (profile: string, config: AppConfig, chat: ModuleChat) => Promise<string>;
+
+export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, config: AppConfig, modulePrompt?: ModulePrompt): Promise<TurnPolicy> {
   const guest = request.session.source === "discord" && discordGuest(request.session.user_id, await runtime.access.get(request.profile, "discord-owners"));
   const slack = slackSettings(config);
   const channel = (request.session.chat_id ?? "").split(":")[0]!;
@@ -22,11 +26,14 @@ export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, con
         : request.session.source === "discord"
           ? [discordSenderHint, guest ? discordGuestHint : ""].filter(Boolean).join("\n\n")
           : undefined;
-  if (guest) return { guest: true, tools: GUEST_TOOLS, instructions: extra };
+  const { id: session, source, chat_id: chatId, user_id: userId } = request.session;
+  const hints = await modulePrompt?.(request.profile, config, { session, source, chatId, userId: userId ?? null });
+  const instructions = [extra, hints].filter(Boolean).join("\n\n") || undefined;
+  if (guest) return { guest: true, tools: GUEST_TOOLS, instructions };
   const origin = await readTaskOrigin(runtime.store, request.session.id);
   return {
     guest: false,
-    instructions: [extra, LOOKUP_HINT].filter(Boolean).join("\n\n"),
+    instructions: [instructions, LOOKUP_HINT].filter(Boolean).join("\n\n"),
     turnInstructions: origin ? describeTaskOrigin(origin) : undefined,
     // A thread can receive its reply target while it is already running.
     checkDelivery: async tools => {

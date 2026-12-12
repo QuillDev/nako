@@ -5,7 +5,7 @@ import { type AppConfig, loadProfileEnv } from "../config/index.ts";
 import type { NakoRuntime, ThreadSignal } from "../runtime.ts";
 import type { PortalApiCall } from "../tools/groups.ts";
 import type { RegisteredTool } from "../tools/registry.ts";
-import type { FieldKind, ModuleActions, ModuleContext, ModuleStore, NakoModule, ThreadEvent } from "./api.ts";
+import type { FieldKind, ModuleActions, ModuleChat, ModuleContext, ModuleStore, NakoModule, ThreadEvent } from "./api.ts";
 
 const SYNC_MS = 5_000;
 const FLUSH_MS = 60_000;
@@ -203,6 +203,19 @@ export class ModuleHost {
     return run(...args);
   }
 
+  /** The prompt hints of a profile's turned-on modules for one chat, joined by blank lines. */
+  async prompt(profile: string, config: AppConfig, chat: ModuleChat): Promise<string> {
+    const hints: string[] = [];
+    for (const module of this.#deps.modules) {
+      if (!module.prompt || !config.modules?.[module.name]?.enabled) continue;
+      const { settings, error } = this.#check(profile, module, config);
+      if (error) continue;
+      const hint = await module.prompt(this.#actions(profile, module, settings), chat);
+      if (hint) hints.push(hint);
+    }
+    return hints.join("\n\n");
+  }
+
   /** Hands a webhook to the module. With several profiles on, the one whose signature check passes takes it. */
   async webhook(name: string, path: string, request: Request): Promise<Response> {
     const handlers = [...this.#running].flatMap(([id, running]) => {
@@ -260,6 +273,7 @@ export class ModuleHost {
         if (!secrets.has(name)) throw new Error(`Module ${module.name} has no setting naming the secret ${name}`);
         return runtime.vault(profile).get(name);
       },
+      access: (list) => runtime.access.get(profile, list),
       env: (name) => process.env[name] ?? loadProfileEnv(profileHome)[name],
       isThread: async (session) => {
         const row = await runtime.store.getSession(session);

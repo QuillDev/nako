@@ -9,7 +9,7 @@ import { streamWithFallback } from "../providers/registry.ts";
 import type { AgentRuntimeFacade, NakoRuntime, SlackJudgeInput, SlackVerdict } from "../runtime.ts";
 import { createPortalToolsFactory, type PortalToolDeps } from "./tools.ts";
 import { setSlackNames, slackNames } from "../transports/slack-names.ts";
-import { turnPolicy } from "./policy.ts";
+import { type ModulePrompt, turnPolicy } from "./policy.ts";
 
 const SLACK_JUDGE_TIMEOUT_MS = 20_000;
 const SLACK_JUDGE_PROMPT = [
@@ -22,7 +22,7 @@ const SLACK_JUDGE_PROMPT = [
 type JudgeKey = "slack_judge_preset" | "comment_judge_preset";
 
 export type PortalOptions = Pick<AgentFacadeOptions, "connectMcp" | "fetch" | "baseUrls" | "agyCommand" | "onProcessExit" | "moduleTools"> &
-  Omit<PortalToolDeps, "access">;
+  Omit<PortalToolDeps, "access"> & { modulePrompt?: ModulePrompt };
 
 const TOOLSETS = {
   browser_vault: "browser",
@@ -49,13 +49,13 @@ const TOOLSETS = {
 };
 
 export function createAgentFacade(runtime: NakoRuntime, options: PortalOptions = {}): AgentRuntimeFacade {
-  const { portalDir, portalApiCall, onSendMessage, slackActions, runCronJob, ...core } = options;
+  const { portalDir, portalApiCall, onSendMessage, slackActions, runCronJob, modulePrompt, ...core } = options;
   const state = new PortalStateStore(runtime.database);
   return new PortalAgent(runtime, {
     ...core,
     createTools: createPortalToolsFactory({ access: runtime.access, portalDir, portalApiCall, onSendMessage, slackActions, runCronJob }),
     toolsets: TOOLSETS,
-    policy: (turn, config) => turnPolicy(runtime, turn, config),
+    policy: (turn, config) => turnPolicy(runtime, turn, config, modulePrompt),
     autoApprove: async ({ session, profile }) => session.source === "portal" && await runtime.store.getKv(`yolo:portal:${profile}:${session.chat_id ?? session.id}`) === "1",
     channelModel: (session, config) => session.source === "slack" ? slackSettings(config).channelModels[(session.chat_id ?? "").split(":")[0]!] : undefined,
     presets: async profile => portalApiCall ? portalApiCall("GET", `/profiles/${encodeURIComponent(profile)}/presets`) : (await state.modelPicks(profile)).presets,

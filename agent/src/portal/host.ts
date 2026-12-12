@@ -230,7 +230,7 @@ export function createPortalHost(runtime: NakoRuntime, options: PortalHostOption
     /** The Portal application's side of the agent facade. */
     facadeOptions: (): PortalOptions => ({
       portalDir,
-      onSendMessage: sendMessage, moduleTools: (prof, config) => modules.tools(prof, config),
+      onSendMessage: sendMessage, moduleTools: (prof, config) => modules.tools(prof, config), modulePrompt: (prof, config, chat) => modules.prompt(prof, config, chat),
       slackActions: () => slack,
       runCronJob: (job, ctx) => (schedulers.get(ctx.profileName) ?? makeScheduler(ctx.profileName)).runJob(job as unknown as SchedulerCronJob),
       // A retired Nako not running that chat's turn passes the notice to the newest one, so two Nakos never run one chat.

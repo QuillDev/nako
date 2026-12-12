@@ -1,5 +1,6 @@
 /** What a module is and the only way it reaches the core. Modules import from here and their own folder, nothing else. */
 import type { z } from "zod";
+import type { AccessList } from "../db/access.ts";
 import type { PlatformEvent } from "../db/platform-log.ts";
 import type { RegisteredTool } from "../tools/registry.ts";
 
@@ -13,6 +14,9 @@ export type FieldKind = "text" | "longtext" | "number" | "switch" | "list" | "se
 export type ThreadEvent = "turn_finished" | "session_archived" | "session_moved";
 /** `to` is the thread a moved one continues in. */
 export type ThreadEventInfo = { session: string; to?: string; outcome?: string };
+
+/** The chat a turn runs in, as a module's prompt hint sees it. */
+export type ModuleChat = { session: string; source: string; chatId: string | null; userId: string | null };
 
 export type LogEvent = Omit<PlatformEvent, "profile">;
 
@@ -31,6 +35,8 @@ export type ModuleActions<S = Record<string, unknown>> = {
   readonly store: ModuleStore;
   /** A vault secret one of this module's `secret` settings names. */
   secret(name: string): string | null;
+  /** The ids on one of the profile's access lists, like slack-admins. */
+  access(list: AccessList): Promise<string[]>;
   /** A value from the profile's .env, like SLACK_BOT_TOKEN. */
   env(name: string): string | undefined;
   /** Whether a session is a Portal thread that can take messages. */
@@ -71,6 +77,8 @@ export type NakoModule<T extends z.ZodObject = z.ZodObject> = {
   tools?: (ctx: ModuleActions<z.output<T>>) => RegisteredTool[];
   /** What Portal's own pages can ask of it. */
   methods?: (ctx: ModuleActions<z.output<T>>) => Record<string, (...args: unknown[]) => Promise<unknown>>;
+  /** Text added to the system prompt of a chat; the module checks the chat's source itself. */
+  prompt?: (ctx: ModuleActions<z.output<T>>, chat: ModuleChat) => string | undefined | Promise<string | undefined>;
   /** Runs once per profile with the module on, in the newest process only. */
   start: (ctx: ModuleContext<z.output<T>>) => Promise<{ stop?: () => void }>;
 };

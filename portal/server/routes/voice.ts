@@ -4,7 +4,7 @@ import type { AgentLink } from "../agent-link.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 import { fileReply } from "../file-reply.ts";
 import { DictationQuery, DictationUpdate, VoiceActive, VoiceProviderPut, VoiceSpeed } from "../contracts/voice.ts";
-import { httpError, json, jsonObject, readBody, readJson, readQuery, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { httpError, json, readBody, readQuery, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
 import { Dictation, MAX_AUDIO_BYTES } from "../voice/dictation.ts";
 import { ClipMissing, kinds, Voice } from "../voice/voice.ts";
@@ -49,11 +49,8 @@ export function voiceRoutes(
     },
     "POST /api/voice/active": async (request, params) => {
       signedIn(request);
-      const body = jsonObject(await readJson(request));
-      // Earlier Rune builds called this field id.
-      const parsed = VoiceActive.safeParse({ active: "active" in body ? body.active : body.id ?? null });
-      if (!parsed.success) throw new BadRequestError("Unknown voice provider");
-      voice.setActive(parsed.data.active);
+      const { active } = await readBody(request, VoiceActive, "Expected active to be a voice provider ID or null");
+      voice.setActive(active);
       return settings(request, params);
     },
     "POST /api/voice/speed": async (request, params) => {

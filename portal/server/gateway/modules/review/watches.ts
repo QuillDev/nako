@@ -11,6 +11,7 @@ export const WatchSchema = z.object({
   repo: z.string(), pr: z.number(), session: z.string(), ask: z.string(),
   head: z.string(), draft: z.boolean(), added: z.number(), since: z.string(),
   slack_channel: z.string().nullish(), slack_user: z.string().nullish(), slack_ts: z.string().nullish(),
+  wait_ci: z.boolean().optional(), notify_close: z.boolean().optional(),
   seen: z.array(z.string()).default([]),
   /** Check names CI finished with on an earlier head. */
   checks: z.array(z.string()).default([]),
@@ -19,7 +20,7 @@ export const WatchSchema = z.object({
 });
 export type Watch = z.infer<typeof WatchSchema>;
 /** `stranger` caused it, so the thread must not hear it. */
-export type News = { key: string; line: string; checks?: string[]; stranger?: string };
+export type News = { key: string; line: string; green?: boolean; checks?: string[]; stranger?: string };
 
 export const prKey = (repo: string, pr: number) => `${repo}#${pr}`;
 
@@ -64,9 +65,12 @@ export function stranger({ user, author_association: association }: Pick<Item, "
 
 export const logStranger = (what: string, who: string) => console.log(`modules: review ignored ${what}: ${who} isn't trusted on that repo`);
 
-function heard(item: Item, settings: ReviewSettings) {
+function heard(kind: "comment" | "reply" | "review", item: Item, settings: ReviewSettings) {
   const login = item.user?.login ?? "";
-  return !settings.me.includes(login) && (item.user?.type !== "Bot" || settings.allowed_bots.includes(login));
+  if (settings.me.includes(login)) return false;
+  if (kind === "review" && item.state === "APPROVED") return false;
+  if (kind === "review" && item.state === "CHANGES_REQUESTED") return true;
+  return item.user?.type !== "Bot" || settings.allowed_bots.includes(login);
 }
 
 export function dismissedKeys(reviews: Item[], settings: ReviewSettings) {
@@ -91,8 +95,12 @@ export function ciNews(pull: Pull, all: Check[], earlier: string[], settings: Re
     return [{ key: `ci:${sha}:fail:${last}`, line: `ci finished on ${short}: failed: ${failed.map((c) => c.name).toSorted().join(", ")}.`, checks: names }];
   }
   const skipped = checks.filter((c) => c.bucket === "skipped").map((c) => c.name).toSorted();
-  const note = skipped.length > 0 ? ` skipped, so not green: ${skipped.join(", ")}.` : "";
-  return [{ key: `ci:${sha}:pass`, line: `ci finished on ${short}: all ${checks.length - skipped.length} checks that ran passed.${note}`, checks: names }];
+  const green = skipped.length === 0;
+  const note = green ? "" : ` skipped, so not green: ${skipped.join(", ")}.`;
+  return [{
+    key: `ci:${sha}:${green ? "pass" : "skipped"}`, green, checks: names,
+    line: `ci finished on ${short}: all ${checks.length - skipped.length} checks that ran passed.${note}`,
+  }];
 }
 
 function itemNews(kind: "comment" | "reply" | "review", item: Item, since: string, settings: ReviewSettings): News[] {
@@ -102,8 +110,7 @@ function itemNews(kind: "comment" | "reply" | "review", item: Item, since: strin
     return [{ key: `dismissed:${item.id}`, line: `your review ${item.id} (on ${(item.commit_id ?? "").slice(0, 7)}) was dismissed.` }];
   }
   const text = (item.body ?? "").trim();
-  const verdict = kind === "review" && !mine && (item.state === "APPROVED" || item.state === "CHANGES_REQUESTED");
-  if ((item.created_at ?? item.submitted_at ?? "") <= since || !(heard(item, settings) || verdict)) return [];
+  if ((item.created_at ?? item.submitted_at ?? "") <= since || !heard(kind, item, settings)) return [];
   if (kind === "review" && !text && item.state === "COMMENTED") return [];
   const state = kind === "review" ? ` [${item.state}]` : "";
   return [{ key: `${kind}:${item.id}`, stranger: stranger(item), line: `github ${kind}${state} by ${login} (${item.html_url}):\n${text.slice(0, 1500)}` }];
@@ -156,19 +163,20 @@ export async function checkWatch(ctx: ReviewContext, github: GitHub, watch: Watc
   const { news, problem } = await newsFor(ctx, github, watch);
   const unseen = news.filter((n) => !watch.seen.includes(n.key));
   for (const n of unseen) if (n.stranger) logStranger(`${n.key} on ${prKey(watch.repo, watch.pr)}`, n.stranger);
-  const fresh = unseen.filter((n) => !n.stranger);
+  const fresh = unseen.filter((n) => !n.stranger && (!n.green || watch.wait_ci));
+  const closed = fresh.some((n) => n.key === "closed");
   const checks = news.find((n) => n.checks)?.checks;
   const expired = now - watch.added * 1000 > ctx.settings.max_age_days * DAY_MS;
   if (expired && fresh.length === 0) fresh.push({ key: "expired", line: `it's been watched for ${ctx.settings.max_age_days} days, so it won't be any more. tell the owner.` });
-  if (fresh.length > 0) {
+  if (fresh.some((n) => n.key !== "closed" || watch.notify_close)) {
     const keys = fresh.map((n) => n.key);
     await ctx.sendToThread(watch.session, noteFor(watch, fresh.map((n) => n.line)), `${prKey(watch.repo, watch.pr)}:${watch.added}:${keys.toSorted().join(",")}`,
       { giveUpAfterMs: ctx.settings.give_up_after_minutes * 60_000 });
-    if (expired || keys.includes("closed")) {
-      const live = await watches.get(watch.repo, watch.pr);
-      if (live?.added === watch.added) await watches.remove(watch.repo, watch.pr);
-      return problem;
-    }
+  }
+  if (expired || closed) {
+    const live = await watches.get(watch.repo, watch.pr);
+    if (live?.added === watch.added) await watches.remove(watch.repo, watch.pr);
+    return problem;
   }
   if (unseen.length > 0 || checks) {
     await watches.update(watch, (live) => {

@@ -259,13 +259,23 @@ test("what happens on a PR lands in the gateway log once each, without CI noise"
   w.host.stop();
 });
 
-test("a watched PR's news reaches its thread once each, CI only when it's really done, and the watch ends with the merge", async () => {
+test("reviews hear actionable changes once, not approvals, green checks or a routine merge", async () => {
   const w = await reviewWorld();
   const session = (await w.thread()).id;
-  await w.tool("review_watch", { repo: "acme/app", pr: 7, ask: "approve on green" }, session);
+  await w.tool("review_watch", { repo: "acme/app", pr: 7, ask: "check the next push" }, session);
   await w.check();
   expect(await w.messages(session)).toHaveLength(0);
 
+  const review = { user: { login: "lee", type: "User" }, author_association: "MEMBER", html_url: "u", submitted_at: "2999-01-01T00:00:00Z" };
+  w.pr.reviews.push(
+    { ...review, id: 4, state: "APPROVED", body: "looks good" },
+    { ...review, id: 5, state: "APPROVED", user: { login: "noise[bot]", type: "Bot" } },
+  );
+  w.pr.checks = [{ name: "lint", bucket: "pass", at: "t" }];
+  await w.check();
+  expect(await w.messages(session)).toHaveLength(0);
+
+  w.pr.reviews.push({ ...review, id: 6, state: "CHANGES_REQUESTED" });
   w.pr.comments.push(
     { id: 1, user: { login: "sam", type: "User" }, body: "fixed it", author_association: "MEMBER", html_url: "u", created_at: "2999-01-01T00:00:00Z" },
     { id: 2, user: { login: "nako-bot", type: "User" }, body: "my own words", html_url: "u", created_at: "2999-01-01T00:00:00Z" },
@@ -277,7 +287,8 @@ test("a watched PR's news reaches its thread once each, CI only when it's really
   let sent = await w.messages(session);
   expect(sent).toHaveLength(1);
   expect(sent[0]).toContain("fixed it");
-  expect(sent[0]).toContain("approve on green");
+  expect(sent[0]).toContain("CHANGES_REQUESTED");
+  expect(sent[0]).toContain("check the next push");
   expect(sent[0]).not.toContain("my own words");
   expect(sent[0]).not.toContain("robot words");
   expect(sent[0]).not.toContain("ci finished");
@@ -292,11 +303,28 @@ test("a watched PR's news reaches its thread once each, CI only when it's really
   await w.check();
   await w.check();
   sent = await w.messages(session);
-  expect(sent).toHaveLength(4);
+  expect(sent).toHaveLength(3);
   expect(sent[1]).toContain("failed: tests");
   expect(sent[2]).toContain("new head bbbbbbb");
   expect(sent[2]).not.toContain("ci finished");
-  expect(sent[3]).toContain("now merged");
+  expect(await w.tool("review_list", {}, session)).toEqual({ watching: [] });
+  w.host.stop();
+});
+
+test("explicit waits still report green CI and closure", async () => {
+  const w = await reviewWorld();
+  const session = (await w.thread()).id;
+  await w.tool("review_watch", { repo: "acme/app", pr: 7, ask: "notify the author", wait_ci: true, notify_close: true }, session);
+  w.pr.checks = [{ name: "tests", bucket: "skipped", at: "t" }];
+  await w.check();
+  w.pr.checks = [{ name: "tests", bucket: "pass", at: "t" }];
+  await w.check();
+  w.pr.pull = pull({ state: "closed" });
+  await w.check();
+  const sent = await w.messages(session);
+  expect(sent[0]).toContain("skipped, so not green");
+  expect(sent[1]).toContain("all 1 checks that ran passed");
+  expect(sent[2]).toContain("now closed");
   expect(await w.tool("review_list", {}, session)).toEqual({ watching: [] });
   w.host.stop();
 });

@@ -6,6 +6,7 @@ import type { Server } from "bun";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { getProfileHome } from "../../agent/src/config/index.ts";
 import type { SessionRow } from "../../agent/src/db/schemas.ts";
 import type { SessionStore } from "../../agent/src/db/sessions.ts";
 import { LinkConnectionError } from "../../shared/portal-peer.ts";
@@ -183,7 +184,10 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
   const api = hub as unknown as HubApi;
   const chatRefs = chatRefsForHub(api);
   const groups = groupHandlers({ store, stateDb, hub: api, inspector, chatRefs, readOnly: false, clock });
-  const shown = new ShownFiles(clock);
+  const shown = new ShownFiles(clock, () => {
+    const profile = String(store.meta("profile", "default") || "default");
+    return join(getProfileHome(profile, activeHome()), "attachments");
+  });
   const sockets = new Sockets(api);
   const location = new LocationTracker(store, api, clock);
   const wake = new WakeAlarm(store, clock);

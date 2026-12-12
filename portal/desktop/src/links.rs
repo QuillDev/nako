@@ -1,4 +1,5 @@
 use crate::config::normalize_origin;
+use crate::model::{TranscriptBlock, chat_filename, previewable_file};
 use crate::state::{AppState, SettingsPage};
 use rune_kit::TextLink;
 use std::borrow::Cow;
@@ -80,12 +81,29 @@ fn parse_desktop_link(query: &str) -> Option<DesktopLink> {
     })
 }
 
-/// Snapshot of known chat titles and group metadata for resolving `@session:` and `@group:` tags.
+/// Only fetch transcript files through the connected portal, never a path on this device.
+pub fn preview_link(href: &str, origin: &str) -> Option<(String, String)> {
+    let base = url::Url::parse(origin).ok()?;
+    let url = base.join(href).ok()?;
+    if url.origin() != base.origin()
+        || url.path() != "/api/file"
+        || url.query_pairs().any(|(k, v)| k == "download" && v == "1")
+    {
+        return None;
+    }
+    let (_, path) = url.query_pairs().find(|(k, _)| k == "path")?;
+    let name = chat_filename(&path);
+    let query = url.query()?;
+    previewable_file(name).then(|| (format!("/api/file?{query}"), name.to_owned()))
+}
+
+/// Known chats, groups and files for resolving references in a transcript.
 #[derive(Clone, Debug)]
 pub struct RefLookup {
     pub origin: String,
     chat_titles: HashMap<String, String>,
     groups: HashMap<String, (String, String)>,
+    files: HashMap<String, Option<String>>,
     pub rev: u64,
 }
 
@@ -143,8 +161,40 @@ impl RefLookup {
             origin,
             chat_titles,
             groups,
+            files: HashMap::new(),
             rev,
         }
+    }
+
+    pub fn with_files(mut self, session: &str, blocks: &[TranscriptBlock]) -> Self {
+        let mut paths = HashMap::new();
+        for block in blocks {
+            let (files, row) = match block {
+                TranscriptBlock::User { images, row_id, .. } => (images, row_id),
+                TranscriptBlock::Assistant { files, row_id, .. } => (files, row_id),
+                _ => continue,
+            };
+            for path in files {
+                if (path.starts_with('/') || path.starts_with("~/")) && previewable_file(path) {
+                    paths.insert(path, *row);
+                }
+            }
+        }
+        for (path, row) in paths {
+            let url = crate::backend::file_api_url(session, path, row);
+            self.rev ^= hash_tag(&("file", &url));
+            // A basename shared by different files must never open an arbitrary one.
+            self.files
+                .entry(chat_filename(path).to_owned())
+                .and_modify(|u| *u = None)
+                .or_insert_with(|| Some(url.clone()));
+            self.files.insert(path.clone(), Some(url));
+        }
+        self
+    }
+
+    pub fn file_url(&self, name: &str) -> Option<&str> {
+        self.files.get(name)?.as_deref()
     }
 
     pub fn chat_title(&self, id: &str) -> Option<&str> {
@@ -599,7 +649,7 @@ fn match_portal_ref_markdown_link(text: &str, start: usize, origin: &str) -> Opt
     Some((start + 1 + label_end + 2 + dest_end + 1, tag))
 }
 
-/// A resolved `@session:` or `@group:` mention found inside plain text.
+/// A resolved chat, group or attachment reference found inside plain text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TagMatch {
     pub range: std::ops::Range<usize>,
@@ -607,8 +657,33 @@ pub struct TagMatch {
     pub label: String,
 }
 
-/// Finds `@session:<id>`, `@session:<profile>/<id>`, and `@group:<id>` tags in a plain text run.
 pub fn find_tag_matches(run: &str, refs: &RefLookup) -> Vec<TagMatch> {
+    let mut matches = find_mentions(run, refs);
+    if refs.files.is_empty() || !run.contains('.') {
+        return matches;
+    }
+    let mut offset = 0;
+    for token in run.split_inclusive(char::is_whitespace) {
+        let word = token
+            .trim_end()
+            .trim_start_matches(['(', '[', '"', '\'', '`'])
+            .trim_end_matches([')', ']', '"', '\'', '`', '.', ',', ':', ';', '!', '?']);
+        if let Some(url) = refs.file_url(word) {
+            let start = offset + token.find(word).unwrap();
+            matches.push(TagMatch {
+                range: start..start + word.len(),
+                target: url.to_owned(),
+                label: word.to_owned(),
+            });
+        }
+        offset += token.len();
+    }
+    matches.sort_by_key(|m| m.range.start);
+    matches.dedup_by(|later, earlier| later.range.start < earlier.range.end);
+    matches
+}
+
+fn find_mentions(run: &str, refs: &RefLookup) -> Vec<TagMatch> {
     if !run.contains("@session:") && !run.contains("@group:") {
         return Vec::new();
     }
@@ -762,6 +837,7 @@ mod tests {
             origin: "https://portal.nako.bot".into(),
             chat_titles,
             groups,
+            files: HashMap::new(),
             rev: 1,
         }
     }

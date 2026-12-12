@@ -1,26 +1,27 @@
-use crate::backend::{BackendCmd, file_api_url};
+use super::chat_files::{self, media_strip};
+use crate::backend::BackendCmd;
 use crate::icons;
 use crate::links::{self, PortalTarget, RefLookup};
 use crate::model::{
     ChatGroup, HistoryMessage, Live, LiveTail, LiveTailItem, PortalRequest, ToolStep,
-    TranscriptBlock, build_live_tail, build_transcript_blocks, format_time, is_image_path,
+    TranscriptBlock, build_live_tail, build_transcript_blocks, format_time,
     merge_history_with_sent, pending_sending, split_user_media,
 };
-use crate::state::{ActivePopover, ActiveRoute, AppState, LightboxItem};
+use crate::state::{ActivePopover, ActiveRoute, AppState};
 use crate::theme::{group_color, user_bubble};
 use crate::ui::{page_header, skeleton};
 use rune::{
     Color, Cx, Easing, El, Link, LinkPaint, LoopSpec, PillStyle, Pixels, ScrollSpec, Span,
-    SurfaceFit, TextStyle, col, el, icon, rich, row, text,
+    TextStyle, col, el, icon, rich, row, text,
 };
 use rune_kit::markdown::{Block as MdBlock, Inline as MdInline, Style as MdStyle};
-use std::cell::RefCell;
-use std::collections::HashMap;
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Collapsible, ControlSize, CopyButton, FindBar,
     FindBarAppearance, IconButton, IconButtonVariant, Kit, Markdown, MarkdownStyle, Placement,
-    Popover, Skeleton, Spinner, TextInput, TextRole, scroll_bar,
+    Popover, Spinner, TextInput, TextRole, scroll_bar,
 };
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 const APPROVAL_LABELS: &[(&str, &str)] = &[
@@ -77,6 +78,13 @@ pub fn header(
                 trailing.push(group_back_chip(group, lead_id, k));
             }
         }
+        if !s.chat_files.is_empty()
+            || s.current
+                .as_ref()
+                .is_some_and(|c| c.older_cursor().is_some())
+        {
+            trailing.push(chat_files::trigger(s, k, super::is_phone(cx)));
+        }
         if !s.processes.is_empty() {
             trailing.push(processes_popover(s, id, k, cx, layer));
         }
@@ -97,18 +105,15 @@ pub fn header(
                 .key("chat-header-find"),
         );
 
-        let rid = id.clone();
+        if super::is_phone(cx) {
+            trailing.push(chat_actions(s, open_in_browser_url, k, layer));
+            return page_header("chat-header", title, s, k, cx, trailing);
+        }
         trailing.push(
             IconButton::new(&icons::REFRESH)
                 .variant(IconButtonVariant::Ghost)
                 .label("Refresh chat")
-                .on_press(move |s: &mut AppState| {
-                    s.refresh_session(rid.clone());
-                    s.ensure_group_overview(true);
-                    s.send_cmd(BackendCmd::LoadProcesses {
-                        session: rid.clone(),
-                    });
-                })
+                .on_press(refresh_chat)
                 .build(k)
                 .key("chat-header-refresh"),
         );
@@ -126,6 +131,67 @@ pub fn header(
     );
 
     page_header("chat-header", title, s, k, cx, trailing)
+}
+
+fn refresh_chat(s: &mut AppState) {
+    s.close_popovers();
+    if let ActiveRoute::Chat(id) = s.route.clone() {
+        s.refresh_session(id.clone());
+        s.ensure_group_overview(true);
+        s.send_cmd(BackendCmd::LoadProcesses { session: id });
+    }
+}
+
+fn chat_actions(s: &AppState, url: String, k: &Kit, layer: &mut Vec<El>) -> El {
+    let action = |label: &'static str, glyph: &'static rune::Icon| {
+        row()
+            .w_full()
+            .h(44.0)
+            .px(12.0)
+            .center_y()
+            .gap(10.0)
+            .radius(8.0)
+            .role("button")
+            .focusable(true)
+            .label(label)
+            .hover_fill(k.c.hover)
+            .child(icon(glyph, 16.0).color(k.c.icon_muted))
+            .child(text(label).font(k.ty.ui).color(k.c.text_base))
+    };
+    Popover::new("chat-actions")
+        .trigger(
+            IconButton::new(&icons::MORE)
+                .variant(IconButtonVariant::Ghost)
+                .label("More")
+                .on_press(|s: &mut AppState| {
+                    let open = s.popover == ActivePopover::ChatActions;
+                    s.close_popovers();
+                    if !open {
+                        s.popover = ActivePopover::ChatActions;
+                    }
+                })
+                .build(k)
+                .key("chat-more"),
+        )
+        .open(s.popover == ActivePopover::ChatActions)
+        .placement(Placement::BottomEnd)
+        .width(194.0)
+        .padding(5.0)
+        .on_close(AppState::close_popovers)
+        .child(
+            action("Refresh chat", &icons::REFRESH)
+                .key("chat-header-refresh")
+                .on_press(refresh_chat),
+        )
+        .child(
+            action("Open in browser", &icons::EXTERNAL)
+                .key("chat-header-open")
+                .on_press_tx(move |s: &mut AppState, tx| {
+                    s.close_popovers();
+                    let _ = tx.open_url(&url);
+                }),
+        )
+        .build(k, layer)
 }
 
 /// Quiet one-click header back-link shown only inside child/worker threads of a group.
@@ -169,7 +235,7 @@ pub(super) fn render_mini_transcript(
     k: &Kit,
 ) -> El {
     let blocks = build_transcript_blocks(messages, &[]);
-    let refs = Rc::new(RefLookup::from_state(s));
+    let refs = Rc::new(RefLookup::from_state(s).with_files(session_id, &blocks));
     let mut stream = col().w_full().gap(12.0).px(14.0).py(10.0);
     for block in blocks {
         stream = stream.child(render_block(s, session_id, block, None, &refs, k));
@@ -559,7 +625,7 @@ fn transcript_view(
         );
     }
 
-    let refs = Rc::new(RefLookup::from_state(s));
+    let refs = Rc::new(RefLookup::from_state(s).with_files(&cur.session, &blocks));
 
     for block in blocks {
         stream = stream.child(render_block(
@@ -697,12 +763,15 @@ fn render_block(
                     },
                 );
 
+            if images.len() > 1 {
+                bubble = bubble.w_full();
+            }
             if !body.is_empty() {
                 bubble = bubble.child(render_user_text(&body, refs, k));
             }
 
             if !images.is_empty() {
-                bubble = bubble.child(media_strip(s, session_id, row_id, &images, k));
+                bubble = bubble.child(media_strip(s, session_id, row_id, &images, true, k));
             }
 
             let mut meta = row().gap(8.0).justify_end();
@@ -794,7 +863,7 @@ fn render_block(
             }
 
             if !files.is_empty() {
-                msg = msg.child(media_strip(s, session_id, row_id, &files, k));
+                msg = msg.child(media_strip(s, session_id, row_id, &files, false, k));
             }
 
             for secret_name in secrets {
@@ -1050,6 +1119,8 @@ fn build_markdown_chunk(
     refs: &Rc<RefLookup>,
     k: &Kit,
 ) -> El {
+    let refs_file = Rc::clone(refs);
+    let refs_open = Rc::clone(refs);
     let refs_find = Rc::clone(refs);
     let refs_style = Rc::clone(refs);
     let refs_help = Rc::clone(refs);
@@ -1060,10 +1131,15 @@ fn build_markdown_chunk(
     let mut md = Markdown::new(src)
         .streaming(streaming)
         .selectable(true)
+        .code_link(k.role_color(TextRole::Link), move |name| {
+            refs_file.file_url(name).map(str::to_owned)
+        })
         .text_links(refs.rev, move |run| links::find_tag_links(run, &refs_find))
         .link_style(move |url| portal_link_style(url, &refs_style, accent, text_base, dark))
         .link_help(move |url| portal_link_help(url, &refs_help))
-        .on_link_tx(|s: &mut AppState, url, tx| s.open_link(url, tx));
+        .on_link_tx(move |s: &mut AppState, url, tx| {
+            s.open_link(refs_open.file_url(url).unwrap_or(url), tx)
+        });
     if let Some(st) = style {
         md = md.style(st);
     }
@@ -1406,6 +1482,7 @@ fn render_pill_inline(
         if a >= b {
             continue;
         }
+        let url = refs.file_url(url).unwrap_or(url);
         let help = portal_link_help(url, refs).unwrap_or_default();
         if let Some((span, hover)) = portal_link_style(url, refs, pt.accent, pt.text, pt.dark) {
             spans.push(Span {
@@ -1413,7 +1490,7 @@ fn render_pill_inline(
                 end: b as u32,
                 ..span
             });
-            link_entries.push(Link::new(a..b, url.clone()).hover(hover).help(help));
+            link_entries.push(Link::new(a..b, url.to_owned()).hover(hover).help(help));
         } else {
             spans.push(
                 Span::new(a, b)
@@ -1421,7 +1498,7 @@ fn render_pill_inline(
                     .underline(pt.accent.alpha(0.4)),
             );
             link_entries.push(
-                Link::new(a..b, url.clone())
+                Link::new(a..b, url.to_owned())
                     .hover(LinkPaint::new().underline(pt.accent))
                     .help(help),
             );
@@ -1446,6 +1523,15 @@ fn render_pill_inline(
             MdStyle::Code => {
                 let mut sp = Span::new(a, b).size(font.size * 0.9).bg(pt.code_bg, 3.5);
                 sp.mono = true;
+                if let Some(url) = refs.file_url(&src[orig_a..orig_b])
+                    && !inl
+                        .links
+                        .iter()
+                        .any(|(x, y, _)| *x <= orig_a && orig_b <= *y)
+                {
+                    sp = sp.color(pt.accent);
+                    link_entries.push(Link::new(a..b, url));
+                }
                 spans.push(sp);
             }
             MdStyle::Link | MdStyle::Math => {}
@@ -1470,6 +1556,7 @@ fn render_pill_inline(
                     .help(help),
             );
         } else {
+            spans.push(Span::new(a, b).color(pt.accent).underline(pt.accent.alpha(0.4)));
             link_entries.push(Link::new(a..b, target).help(help));
         }
     }
@@ -1593,6 +1680,7 @@ fn render_user_text(body: &str, refs: &RefLookup, k: &Kit) -> El {
                     .help(help),
             );
         } else {
+            spans.push(Span::new(start, end).color(link_color).underline(link_color.alpha(0.4)));
             link_entries.push(Link::new(start..end, m.target.clone()).help(help));
         }
         last = m.range.end;
@@ -1911,118 +1999,7 @@ fn render_pending_body(
     if !body.is_empty() {
         out = out.child(render_user_text(&body, refs, k));
     }
-    out.child(media_strip(s, session_id, None, images, k))
-}
-
-fn media_strip(
-    s: &AppState,
-    session_id: &str,
-    row_id: Option<i64>,
-    paths: &[String],
-    k: &Kit,
-) -> El {
-    let media_url = |path: &String| {
-        if path.starts_with("blob:") {
-            path.clone()
-        } else {
-            file_api_url(session_id, path, row_id)
-        }
-    };
-    let gallery: Vec<LightboxItem> = paths
-        .iter()
-        .filter(|path| is_image_path(path))
-        .filter_map(|path| {
-            let api_url = media_url(path);
-            if s.failed_images.contains(&api_url) {
-                return None;
-            }
-            let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
-            Some(LightboxItem { url: api_url, name })
-        })
-        .collect();
-
-    let mut strip = row().w_full().flex_wrap().gap(8.0);
-    for path in paths {
-        let api_url = media_url(path);
-        let full_url = format!("{}{}", s.origin_str(), api_url);
-        let filename = path.rsplit(['/', '\\']).next().unwrap_or(path);
-
-        if is_image_path(path) {
-            if let Some(img) = s.fetched_images.get(&api_url) {
-                let open_items = gallery.clone();
-                let open_idx = gallery
-                    .iter()
-                    .position(|item| item.url == api_url)
-                    .unwrap_or(0);
-                let thumb = el()
-                    .key(format!("img-{api_url}"))
-                    .role("button")
-                    .label(format!("View {filename}"))
-                    .size(220.0, 150.0)
-                    .radius(10.0)
-                    .clip_rounded(10.0)
-                    .fill(k.c.layer_01)
-                    .border(1.0, k.c.border_base)
-                    .pixels_fit(img.pixels(), SurfaceFit::Fit)
-                    .on_press_tx(move |s: &mut AppState, tx| {
-                        s.open_lightbox(open_items.clone(), open_idx, tx);
-                    });
-                strip = strip.child(thumb);
-            } else if s.failed_images.contains(&api_url) {
-                strip = strip.child(
-                    col()
-                        .key(format!("img-{api_url}"))
-                        .size(220.0, 150.0)
-                        .radius(10.0)
-                        .center()
-                        .gap(6.0)
-                        .px(12.0)
-                        .fill(k.c.layer_01)
-                        .border(1.0, k.c.border_base)
-                        .child(icon(&icons::PAPERCLIP, 16.0).color(k.c.icon_faint))
-                        .child(
-                            text(filename)
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .truncate(),
-                        ),
-                );
-            } else {
-                strip = strip.child(
-                    Skeleton::new()
-                        .size(220.0, 150.0)
-                        .radius(10.0)
-                        .color(k.c.layer_02)
-                        .build(k)
-                        .key(format!("img-{api_url}")),
-                );
-            }
-            continue;
-        }
-
-        let chip_url = full_url.clone();
-        strip = strip.child(
-            row()
-                .role("button")
-                .label(format!("Open {filename}"))
-                .focusable(true)
-                .center_y()
-                .gap(6.0)
-                .px(10.0)
-                .py(6.0)
-                .radius(8.0)
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_base)
-                .hover_fill(k.c.hover)
-                .on_press_tx(move |_: &mut AppState, tx| {
-                    let _ = tx.open_url(&chip_url);
-                })
-                .child(icon(&icons::PAPERCLIP, 13.0).color(k.c.icon_muted))
-                .child(text(filename).font(k.ty.text_small).color(k.c.text_base))
-                .child(icon(&icons::EXTERNAL, 12.0).color(k.c.icon_faint)),
-        );
-    }
-    strip
+    out.child(media_strip(s, session_id, None, images, true, k))
 }
 
 fn render_request(s: &AppState, req: &PortalRequest, k: &Kit) -> El {

@@ -797,6 +797,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .build(k, cx, layer);
         }
 
+        ActiveModal::ChatFiles => super::chat_files::panel(s, k, cx, layer),
         ActiveModal::Attachment(preview) => preview.build(s, k, cx, layer),
         ActiveModal::Lightbox { .. } => crate::ui::lightbox::build_lightbox(s, k, cx, layer),
 

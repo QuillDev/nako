@@ -1914,19 +1914,54 @@ pub fn split_reply_media_and_secrets(text: &str) -> (String, Vec<String>, Vec<St
     (body, files, secrets)
 }
 
-pub fn split_reply_media(text: &str) -> (String, Vec<String>) {
-    let (body, files, _) = split_reply_media_and_secrets(text);
-    (body, files)
+pub fn previewable_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    is_image_path(name) || is_text_path(name) || lower.ends_with(".pdf") || lower.ends_with(".xlsx")
 }
 
-/// Extracts inline `[Image attached at: ...]` hints and `@image:` lines from user turns.
+/// The agent stores user uploads as `attachments/<8 hex digits>-<original name>`.
+fn uploaded_filename(path: &str) -> Option<&str> {
+    let (dir, name) = path.rsplit_once('/')?;
+    let (id, original) = name.split_once('-')?;
+    (dir.starts_with('/')
+        && dir.ends_with("/attachments")
+        && !original.is_empty()
+        && id.len() == 8
+        && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then_some(original)
+}
+
+pub fn chat_filename(path: &str) -> &str {
+    uploaded_filename(path)
+        .unwrap_or(path)
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+}
+
+/// Extract saved attachment markers from user turns.
 pub fn split_user_media(text: &str) -> (String, Vec<String>) {
     let mut out_lines = Vec::new();
     let mut images = Vec::new();
     let mut seen = HashSet::new();
 
+    let mut in_fence = false;
     for line in text.lines() {
         let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+        }
+        if !in_fence
+            && let Some(path) = line
+                .strip_prefix("[attached: ")
+                .and_then(|p| p.strip_suffix(']'))
+            && uploaded_filename(path).is_some()
+        {
+            if seen.insert(path.to_owned()) {
+                images.push(path.to_owned());
+            }
+            continue;
+        }
         if let Some(rest) = trimmed.strip_prefix("[Image attached at:")
             && let Some(path) = rest.strip_suffix(']')
         {

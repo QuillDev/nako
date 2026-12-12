@@ -171,6 +171,11 @@ pub enum BackendCmd {
     Search {
         query: String,
     },
+    FetchPreview {
+        url: String,
+        thumbnail: bool,
+        request: std::sync::Arc<()>,
+    },
     FetchFile {
         url: String,
     },
@@ -532,6 +537,10 @@ pub enum BackendEvent {
         query: String,
         hits: Vec<SearchHit>,
     },
+    PreviewFetched {
+        request: std::sync::Arc<()>,
+        bytes: Option<Vec<u8>>,
+    },
     FileFetched {
         url: String,
         bytes: Vec<u8>,
@@ -684,6 +693,28 @@ pub(crate) struct SessionCreds {
     #[cfg(not(target_arch = "wasm32"))]
     cookie: Option<String>,
     http: reqwest::Client,
+}
+
+async fn fetch_chat_file(
+    creds: Option<&SessionCreds>,
+    url: &str,
+    thumbnail: bool,
+) -> Option<Vec<u8>> {
+    // Never send credentials to a URL supplied by message text.
+    if !url.starts_with("/api/file?") {
+        return None;
+    }
+    let resp = creds?.get(url).send().await.ok()?.error_for_status().ok()?;
+    const THUMBNAIL_LIMIT: u64 = 2 * 1024 * 1024;
+    if thumbnail
+        && resp
+            .content_length()
+            .is_none_or(|size| size > THUMBNAIL_LIMIT)
+    {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    (!thumbnail || bytes.len() as u64 <= THUMBNAIL_LIMIT).then(|| bytes.to_vec())
 }
 
 impl SessionCreds {
@@ -1788,25 +1819,29 @@ async fn run_worker(
                 }
             }
 
+            BackendCmd::FetchPreview {
+                url,
+                request,
+                thumbnail,
+            } => {
+                let creds = creds.clone();
+                let emit = emit.clone();
+                spawn_task(async move {
+                    let bytes = fetch_chat_file(creds.as_deref(), &url, thumbnail).await;
+                    emit(BackendEvent::PreviewFetched { request, bytes });
+                });
+            }
+
             BackendCmd::FetchFile { url } => {
-                if let Some(c) = creds.clone() {
-                    let emit = emit.clone();
-                    spawn_task(async move {
-                        // Only paths on the portal: anything else joined to the origin can name another host.
-                        if url.starts_with('/')
-                            && let Ok(resp) = c.get(&url).send().await
-                            && resp.status().is_success()
-                            && let Ok(bytes) = resp.bytes().await
-                        {
-                            emit(BackendEvent::FileFetched {
-                                url,
-                                bytes: bytes.to_vec(),
-                            });
-                        } else {
-                            emit(BackendEvent::FileFailed { url });
-                        }
-                    });
-                }
+                let creds = creds.clone();
+                let emit = emit.clone();
+                spawn_task(async move {
+                    if let Some(bytes) = fetch_chat_file(creds.as_deref(), &url, false).await {
+                        emit(BackendEvent::FileFetched { url, bytes });
+                    } else {
+                        emit(BackendEvent::FileFailed { url });
+                    }
+                });
             }
 
             BackendCmd::SignOut => {

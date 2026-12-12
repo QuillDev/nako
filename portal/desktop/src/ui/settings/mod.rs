@@ -78,7 +78,7 @@ pub fn view(
             IconButton::new(&icons::REFRESH)
                 .variant(IconButtonVariant::Ghost)
                 .label("Refresh settings page")
-                .on_press(move |s: &mut AppState| s.load_settings_page(page))
+                .on_press(move |s: &mut AppState| s.load_settings_page(page, true))
                 .build(k)
                 .key("settings-refresh-btn"),
         );

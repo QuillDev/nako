@@ -134,7 +134,7 @@ export interface AgentRuntimeFacade {
   signIns?: ProviderSignIns;
   setProviderKey?: (profile: string, slug: string, value: string) => Promise<void>;
   removeProviderKey?: (profile: string, slug: string) => Promise<void>;
-  models: (profile: string) => Promise<unknown[]>;
+  models: (profile: string, forceRefresh?: boolean) => Promise<unknown[]>;
   model: (profile: string) => Promise<unknown>;
   modelOptions?: (profile: string, provider: string, model: string) => Promise<unknown>;
   setModelOptions?: (profile: string, body: unknown) => Promise<void>;

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -46,6 +46,7 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
     let callNum = 0;
     let wire = "";
     const mockFetch = async (_url: unknown, options?: { body?: string }) => {
+      if (String(_url).includes("/models")) return Response.json({ data: [{ id: "claude-sonnet-5-5" }] });
       wire = options?.body ?? "";
       callNum += 1;
       if (callNum === 1) {
@@ -270,6 +271,64 @@ describe("Skills named in a message", () => {
 });
 
 const jwt = (claims: object) => `x.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.y`;
+
+test("Portal and chats use the provider catalog for six hours, refresh on demand and keep the last good options during an outage", async () => {
+  const root = makeTempDir("nako-catalog-");
+  ensureProfileDirs(root);
+  const signIn = (account: string) => {
+    const token = jwt({ exp: 4_000_000_000, "https://api.openai.com/auth": { chatgpt_account_id: account } });
+    writeFileSync(join(root, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens: { access_token: token } } } }));
+  };
+  signIn("first");
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), profile: "default" });
+  const model = "gpt-new";
+  const provider = "openai-codex";
+  await runtime.config.set("default", { model: { provider, default: model, service_tier: "priority" } });
+  let tier: string | undefined;
+  let limit = 123_456;
+  const start = Date.now();
+  setSystemTime(start);
+  cleanups.push(() => { setSystemTime(); }, () => runtime.close());
+  const connect = () => createAgentFacade(runtime, { connectMcp: false, agyCommand: null, fetch: async (url, init) => {
+    if (String(url).endsWith("/responses")) {
+      tier = JSON.parse(String(init?.body)).service_tier;
+      return sse([
+        { event: "response.output_text.delta", data: { type: "response.output_text.delta", delta: "ok" } },
+        { event: "response.completed", data: { type: "response.completed", response: { usage: { input_tokens: 5, output_tokens: 2 } } } },
+      ]);
+    }
+    if (!limit) return new Response(null, { status: 503 });
+    return Response.json({ models: [{ slug: model, display_name: "New", visibility: "list", context_window: limit,
+      supported_reasoning_levels: [{ effort: "high" }, { effort: "xhigh" }], service_tiers: [{ id: "priority" }] }] });
+  } });
+  runtime.facade = connect();
+  const methods = new PortalLink(runtime).methods();
+  const models = methods.models as (force?: boolean) => Promise<Array<{ provider: string; models: string[]; catalog: unknown[] }>>;
+  const codex = async (force?: boolean) => (await models(force)).find(row => row.provider === provider);
+  const options = methods.model_options as (provider: string, model: string) => Promise<unknown>;
+  const advertised = { contextWindow: limit, efforts: ["high", "xhigh"], speeds: ["normal", "fast"] };
+  expect(await codex()).toMatchObject({ models: [model], catalog: [{ id: model, ...advertised }] });
+  limit = 234_567;
+  setSystemTime(start + 6 * 3_600_000 - 1);
+  expect(await options("codex", model)).toMatchObject(advertised);
+  expect(await methods.model()).toMatchObject(advertised);
+  const chat = await runtime.ensureChat("portal", "catalog");
+  expect(await runtime.facade.sessionModel("default", chat.id)).toMatchObject(advertised);
+  await runtime.handleInbound({ platform: "portal", chatId: "catalog", text: "hello" });
+  expect(tier).toBe("priority");
+
+  setSystemTime(start + 6 * 3_600_000);
+  expect((await codex())?.catalog).toMatchObject([{ contextWindow: limit }]);
+  limit = 345_678;
+  expect((await codex(true))?.catalog).toMatchObject([{ contextWindow: limit }]);
+  limit = 0;
+  expect((await codex(true))?.models).toEqual([model]);
+  await runtime.facade.shutdown?.();
+  runtime.facade = connect();
+  expect(await options(provider, model)).toMatchObject({ contextWindow: 345_678 });
+  signIn("second");
+  expect((await codex())?.models).not.toContain(model);
+});
 
 describe("Plan usage over the Portal link", () => {
   test("reports ChatGPT and Antigravity plan limits under the window names the usage page shows", async () => {

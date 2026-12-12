@@ -4,7 +4,7 @@
 import { FROM_THREAD_PREVIEW, SESSION_ID, fromThreadLine, processLabel, progressView, requestView } from "../../../shared/transcript.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 import type { AgentCall, Alert, ChatStatus, Frame, HubClient, Json, McpWrite, QueuedMessage, StatusFrame, StickerFrame, Upload } from "./api.ts";
-import { ClientRegistry, SEND_CONCURRENCY, SEND_TIMEOUT, Slots } from "./clients.ts";
+import { ClientRegistry, SEND_CONCURRENCY, SEND_TIMEOUT } from "./clients.ts";
 import { DONE, FAILED, MIRROR_SETTLE, NEEDS_YOU, TURN_SESSION_TTL, TurnTracker, WORKING } from "./turns.ts";
 
 export { DONE, FAILED, MIRROR_SETTLE, NEEDS_YOU, SEND_CONCURRENCY, SEND_TIMEOUT, TURN_SESSION_TTL, WORKING };
@@ -45,9 +45,6 @@ export class Hub {
   readonly #warn: (message: string, error: unknown) => void;
   readonly #now: () => number;
   readonly #uuid: () => string;
-  #modelsCache: unknown = undefined;
-  readonly #modelsLock = new Slots(1);
-  #modelsGen = 0;
 
   constructor(backend: AgentCall, options: HubOptions = {}) {
     this.backend = backend;
@@ -482,20 +479,8 @@ export class Hub {
     return this.backend("process_log", session, procId, lines);
   }
 
-  invalidateModels() {
-    this.#modelsGen += 1;
-    this.#modelsCache = undefined;
-  }
-
-  async models() {
-    if (this.#modelsCache !== undefined && this.#modelsCache !== null) return this.#modelsCache;
-    return this.#modelsLock.run(async () => {
-      if (this.#modelsCache !== undefined && this.#modelsCache !== null) return this.#modelsCache;
-      const gen = this.#modelsGen;
-      const rows = await this.backend("models");
-      if (this.#modelsGen === gen) this.#modelsCache = rows;
-      return rows;
-    });
+  models(forceRefresh = false) {
+    return forceRefresh ? this.backend("models", true) : this.backend("models");
   }
 
   async sessionModel(session: string) {
@@ -589,7 +574,6 @@ export class Hub {
     await this.providersChanged();
   }
   async providersChanged() {
-    this.invalidateModels();
     await this.broadcast({ kind: "providers.changed" });
   }
 

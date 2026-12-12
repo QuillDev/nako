@@ -1420,7 +1420,7 @@ impl AppState {
         tx.set_title(format!("Settings · {} - Nako", page.label()));
         self.show_route_in_address();
         if !self.demo_mode {
-            self.load_settings_page(page);
+            self.load_settings_page(page, false);
         }
     }
 
@@ -1530,7 +1530,7 @@ impl AppState {
         }
     }
 
-    pub fn load_settings_page(&mut self, page: SettingsPage) {
+    pub fn load_settings_page(&mut self, page: SettingsPage, manual: bool) {
         match page {
             SettingsPage::General => {
                 let name = self
@@ -1547,6 +1547,9 @@ impl AppState {
             SettingsPage::Models => {
                 self.send_cmd(BackendCmd::LoadProfiles);
                 self.send_cmd(BackendCmd::LoadSlackJudge);
+                self.send_cmd(BackendCmd::LoadDefaultModel {
+                    force_refresh: manual,
+                });
                 self.send_cmd(BackendCmd::RefreshModelPicks);
                 self.send_cmd(BackendCmd::LoadVoice);
                 self.send_cmd(BackendCmd::LoadDictation {

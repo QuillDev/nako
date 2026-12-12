@@ -765,7 +765,7 @@ export class PortalLink {
         void this.#checkSnoozes();
         return { profile: rt.profile, profiles: rt.profiles() };
       },
-      models: () => rt.facade.models(rt.profile),
+      models: (forceRefresh?: boolean) => rt.facade.models(rt.profile, forceRefresh === true),
       model: () => rt.facade.model(rt.profile),
       usage: () => rt.facade.usage?.(rt.profile) ?? null,
       use_reset: (provider: string, account = "", force = false, grant = "") =>

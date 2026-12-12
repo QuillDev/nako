@@ -6,9 +6,11 @@ import { BadRequestError } from "./errors.ts";
 import { Hub } from "./hub/hub.ts";
 import { portal, portalOrigin } from "./reply.ts";
 import { messageRoutes } from "./routes/messages.ts";
+import { miscRoutes } from "./routes/misc.ts";
 import { secretsRoutes } from "./routes/secrets.ts";
 import { fileRoutes, ShownFiles } from "./routes/sessions.ts";
 import { Store } from "./store/store.ts";
+import { Voice } from "./voice/voice.ts";
 import { mediaPaths } from "../../shared/media.ts";
 import { openedMessages, preview, splitSignOff } from "../../shared/transcript.ts";
 
@@ -89,6 +91,48 @@ test("portal origin guard, message uploads, and secret redaction on write failur
     expect(body).toBe("check this");
     expect(files[0]?.filename).toBe("pic.png");
     expect([...files[0]!.data]).toEqual([7, 8, 9]);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("model reads follow the agent catalog and only signed-in refreshes fetch new choices and speed options", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "portal-models-"));
+  const store = new Store(join(dir, "portal.db"));
+  const origin = portalOrigin("https://portal.example.test");
+  try {
+    const key = new Uint8Array([1]);
+    store.addCredential(key, new Uint8Array([2]), 0, "dev");
+    const cookie = `__Host-portal=${store.startLogin(key)}`;
+    let models = ["base"];
+    let speeds = ["normal"];
+    const hub = new Hub(async (method, forceRefresh) => {
+      if (method === "model") return { provider: "test", model: "base", speeds };
+      if (method === "models") {
+        if (forceRefresh === true) {
+          await Promise.resolve();
+          models = ["base", "manual"];
+          speeds = ["normal", "fast"];
+        }
+        return [{ provider: "test", label: "Test", models }];
+      }
+    });
+    const app = portal(origin, miscRoutes(store, origin, hub, {
+      machineLoad: null, voice: new Voice(store, dir), setThreadMeta: () => new Response(),
+    }));
+    const request = (method: string, path: string, token = cookie) => app(new Request(`${origin.origin}${path}`, {
+      method, headers: { Host: "portal.example.test", Origin: origin.origin, Cookie: token },
+    }));
+    const read = async () => (await request("GET", "/api/model")).json();
+    expect(await read()).toMatchObject({ providers: [{ models: ["base"] }] });
+    models = ["base", "scheduled"];
+    expect((await request("POST", "/api/model/refresh", "")).status).toBe(401);
+    expect(await read()).toMatchObject({ providers: [{ models: ["base", "scheduled"] }] });
+    const refreshed = await request("POST", "/api/model/refresh");
+    expect(await refreshed.json()).toMatchObject({
+      model: "base", speeds: ["normal", "fast"], providers: [{ models: ["base", "manual"] }],
+    });
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

@@ -32,6 +32,7 @@ async function setup(config: AppConfig = {}, fill = "", answers = ["NOTE: finish
   writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
   const wires: string[] = [];
   const fetch = async (_url: unknown, options?: { body?: string }) => {
+    if (String(_url).includes("/models")) return Response.json({ data: [{ id: "claude-sonnet-5-5", max_input_tokens: 100_000 }] });
     wires.push(options?.body ?? "");
     return reply(answers.shift() ?? "extra", promptSizes.shift() ?? 10);
   };
@@ -142,6 +143,14 @@ test("a turn the provider measured near the line hands off on the next message's
   expect(out.text).toBe("picking up the CSV parser");
   expect((await runtime.store.getSession(first.id))?.end_reason).toBe("handoff");
   expect(wires).toHaveLength(3);
+});
+
+test("a chat near the provider's advertised limit hands off even if the built-in window is larger", async () => {
+  const { runtime, first } = await setup({}, "", ["sure", "NOTE: continue", "done"], [95_000]);
+  await runtime.facade.models("default");
+  await runtime.handleInbound({ platform: "portal", chatId: "chat-1", text: "short question" });
+  await runtime.handleInbound({ platform: "portal", chatId: "chat-1", text: "and the next one" });
+  expect((await runtime.store.getSession(first.id))?.end_reason).toBe("handoff");
 });
 
 test("a chat measured at half of its model's 1M window is not handed off", async () => {

@@ -30,6 +30,18 @@ function bearer(cred: Credential): string {
   throw new Error("OpenAI-protocol providers need an API key or OAuth token");
 }
 
+export function responsesHeaders(cred: Credential, codex: boolean, sessionId?: string): Record<string, string> {
+  const headers: Record<string, string> = { authorization: `Bearer ${bearer(cred)}` };
+  if (codex) {
+    headers.originator = "nako-agent";
+    // The Codex backend keeps a chat's prompt cache on the server this header picks.
+    if (sessionId) headers.session_id = sessionId;
+    headers["user-agent"] = "nako-bun";
+    if (cred.kind === "oauth" && cred.accountId) headers["ChatGPT-Account-ID"] = cred.accountId;
+  }
+  return headers;
+}
+
 async function openWithRefresh(
   fetchImpl: FetchLike,
   id: string,
@@ -159,7 +171,9 @@ export class OpenAIChatClient implements ProviderClient {
       tools: req.tools?.map((t) => ({ type: "function" as const, name: t.name, description: t.description, inputSchema: t.inputSchema })),
       maxOutputTokens: req.maxTokens,
       temperature: req.temperature,
-      providerOptions: req.reasoningEffort ? { openaiCompatible: { reasoningEffort: req.reasoningEffort } } : undefined,
+      providerOptions: !req.reasoningEffort ? undefined : this.id === "openrouter"
+        ? { openrouter: { reasoning: { effort: req.reasoningEffort } } }
+        : { openaiCompatible: { reasoningEffort: req.reasoningEffort } },
       abortSignal: req.signal,
     });
   }
@@ -243,18 +257,6 @@ export class OpenAIResponsesClient implements ProviderClient {
     this.#headers = options.headers ?? {};
   }
 
-  #headersFor(cred: Credential, sessionId: string | undefined): Record<string, string> {
-    const headers: Record<string, string> = { authorization: `Bearer ${bearer(cred)}`, accept: "text/event-stream" };
-    if (this.#codex) {
-      headers.originator = "nako-agent";
-      // The Codex backend keeps a chat's prompt cache on the server this header picks.
-      if (sessionId) headers.session_id = sessionId;
-      headers["user-agent"] = "nako-bun";
-      if (cred.kind === "oauth" && cred.accountId) headers["ChatGPT-Account-ID"] = cred.accountId;
-    }
-    return { ...headers, ...this.#headers };
-  }
-
   async *stream(req: CompletionRequest): AsyncIterable<StreamEvent> {
     const converted = toResponsesInput(req.messages);
     const instructions = [req.systemPrompt ?? "", ...converted.instructions].filter(Boolean).join("\n\n");
@@ -277,7 +279,9 @@ export class OpenAIResponsesClient implements ProviderClient {
     if (req.maxTokens !== undefined && !this.#codex) body.max_output_tokens = req.maxTokens;
     if (req.temperature !== undefined) body.temperature = req.temperature;
 
-    const res = await openWithRefresh(this.#fetch, this.id, `${this.#baseUrl}/responses`, this.#credentials, (c) => this.#headersFor(c, req.sessionId), body, req.signal);
+    const res = await openWithRefresh(this.#fetch, this.id, `${this.#baseUrl}/responses`, this.#credentials, (c) => ({
+      ...responsesHeaders(c, this.#codex, req.sessionId), accept: "text/event-stream", ...this.#headers,
+    }), body, req.signal);
 
     const decoder = new ResponsesStreamDecoder(this.id);
     for await (const sse of readSse(res.body)) {

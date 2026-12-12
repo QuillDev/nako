@@ -363,7 +363,7 @@ describe("OpenAI-protocol streaming", () => {
       credentials: { get: () => Promise.resolve({ kind: "api-key", apiKey: "or-key", source: "test" }) },
     });
 
-    const events = await collect(client.stream({ model: "anthropic/claude-sonnet-5", systemPrompt: "sys", messages: TOOL_HISTORY, tools: [WEATHER_TOOL] }));
+    const events = await collect(client.stream({ model: "anthropic/claude-sonnet-5", reasoningEffort: "high", systemPrompt: "sys", messages: TOOL_HISTORY, tools: [WEATHER_TOOL] }));
 
     expect(textOf(events, "text-delta")).toBe("Let me check.");
     expect(textOf(events, "reasoning-delta")).toBe("thinking...");
@@ -378,6 +378,7 @@ describe("OpenAI-protocol streaming", () => {
     expect(req.path).toBe("/chat/completions");
     expect(req.headers.authorization).toBe("Bearer or-key");
     const body = JSON.parse(req.body);
+    expect(body.reasoning).toEqual({ effort: "high" });
     expect(body.messages).toEqual([
       { role: "system", content: "sys" },
       { role: "user", content: "weather in Paris?" },
@@ -621,6 +622,89 @@ for await (const line of createInterface({ input: process.stdin })) {
 });
 
 describe("ProviderRegistry", () => {
+  test("Claude subscription keeps 1M picks and effort options when the CLI resolves plain model IDs", async () => {
+    const home = tempDir("nako-claude-models-");
+    const auth = new AuthLoader({ profileHome: home, env: { CLAUDE_CODE_OAUTH_TOKEN: "test" } });
+    writeFileSync(join(home, "claude"), `#!/usr/bin/env bun
+const { request_id, request } = await Bun.stdin.json();
+if (request.subtype !== "initialize") process.exit(1);
+const models = [
+  { value: "opus", resolvedModel: "claude-opus-5-5", displayName: "Opus", supportedEffortLevels: ["high", "max"] },
+  { value: "claude-fable-5-1[1m]", resolvedModel: "claude-fable-5-1", displayName: "Fable", supportedEffortLevels: ["medium"] },
+];
+console.log(JSON.stringify({ type: "control_response", response: { request_id, response: { models } } }));
+`, { mode: 0o700 });
+    const path = process.env.PATH;
+    process.env.PATH = `${home}:${path}`;
+    try {
+      const models = await new ProviderRegistry({ auth }).listModels("claude-subscription");
+      expect(models.find(row => row.id === "claude-fable-5-1[1m]")).toMatchObject({ contextWindow: 1_000_000, efforts: ["medium"] });
+      expect(models.find(row => row.id === "claude-opus-5-5[1m]")).toMatchObject({ contextWindow: 1_000_000, efforts: ["high", "max"] });
+    } finally {
+      process.env.PATH = path;
+    }
+  });
+
+  test("Codex lists only visible models with the signed-in account's efforts and speed tiers", async () => {
+    const home = tempDir("nako-catalog-");
+    const token = fakeJwt({ "https://api.openai.com/auth": { chatgpt_account_id: "chosen" } });
+    writeFileSync(join(home, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens: { access_token: token } } } }));
+    const server = mockServer(({ path, headers }) => {
+      if (path !== "/codex/models?client_version=0.177.3" || headers.authorization !== `Bearer ${token}` || headers["chatgpt-account-id"] !== "chosen") {
+        return new Response(null, { status: 401 });
+      }
+      return Response.json({ models: [
+        { slug: "internal", visibility: "hide" },
+        { slug: "new", display_name: "New", visibility: "list", context_window: 123456, max_context_window: 999999,
+          supported_reasoning_levels: [{ effort: "low" }, { effort: "persistent" }], service_tiers: [{ id: "priority" }, { id: "ultrafast" }] },
+        { slug: "gpt-6.2-sol", visibility: "list", context_window: 80000, supported_reasoning_levels: [], service_tiers: [{ id: "other" }] },
+      ] });
+    });
+    const auth = new AuthLoader({ profileHome: home, env: { OPENAI_API_KEY: "other" } });
+    const registry = new ProviderRegistry({ auth, baseUrls: { "openai-codex": `${server.url}/codex/` } });
+    expect(await registry.listModels("codex")).toEqual([
+      { id: "new", name: "New", contextWindow: 123456, efforts: ["low", "persistent"], speeds: ["normal", "fast", "ultrafast"] },
+      { id: "gpt-6.2-sol", name: "gpt-6.2-sol", contextWindow: 80000, efforts: [], speeds: [] },
+    ]);
+  });
+
+  test("Gemini includes chat models from later pages and never returns a partial catalog after a page fails", async () => {
+    let outage = false;
+    const server = mockServer(({ path, headers }) => {
+      if (headers["x-goog-api-key"] !== "google" || headers.authorization) return new Response(null, { status: 401 });
+      if (path === "/v1beta/models") return Response.json({ models: [
+        { name: "models/embedding", supportedGenerationMethods: ["embedContent"] },
+        { name: "models/gemini-3-pro-image-preview", supportedGenerationMethods: ["generateContent"] },
+        { name: "models/gemini-3-pro-preview", supportedGenerationMethods: ["generateContent"], inputTokenLimit: 800000 },
+      ], nextPageToken: "p+2" });
+      if (path !== "/v1beta/models?pageToken=p%2B2" || outage) return new Response(null, { status: 503 });
+      return Response.json({ models: [{ name: "models/gemini-2.5-pro", supportedGenerationMethods: ["generateContent"], inputTokenLimit: 700000, thinking: true }] });
+    });
+    const auth = new AuthLoader({ profileHome: tempDir("nako-catalog-"), env: { GEMINI_API_KEY: "google", OPENAI_API_KEY: "other" } });
+    const registry = new ProviderRegistry({ auth, baseUrls: { gemini: server.url } });
+    expect(await registry.listModels("google")).toMatchObject([
+      { id: "gemini-3-pro-preview", contextWindow: 800000, efforts: ["low", "high"] },
+      { id: "gemini-2.5-pro", contextWindow: 700000, efforts: [] },
+    ]);
+    outage = true;
+    await expect(registry.listModels("google")).rejects.toThrow("503");
+  });
+
+  test("OpenRouter excludes non-text outputs and honors per-model effort restrictions beyond the first 60 models", async () => {
+    const data = Array.from({ length: 60 }, (_, index) => ({ id: `chat-${index}` }));
+    const server = mockServer(() => Response.json({ data: [
+      ...data,
+      { id: "media", architecture: { output_modalities: ["image"] } },
+      { id: "advanced", architecture: { output_modalities: ["text"] }, context_length: 90000,
+        reasoning: { supported_efforts: ["high", "low", "none"], mandatory: true } },
+    ] }));
+    const auth = new AuthLoader({ profileHome: tempDir("nako-catalog-"), env: { OPENROUTER_API_KEY: "router" } });
+    const registry = new ProviderRegistry({ auth, baseUrls: { openrouter: server.url } });
+    const rows = await registry.listModels("openrouter");
+    expect(rows).toHaveLength(61);
+    expect(rows.at(-1)).toMatchObject({ id: "advanced", contextWindow: 90000, efforts: ["high", "low"], speeds: [] });
+  });
+
   test("reports provider status from the profile without exposing secrets, and builds the fallback chain", () => {
     const home = tempDir("nako-reg-");
     writeFileSync(join(home, ".env"), "OPENROUTER_API_KEY=sk-or-secret-value\n");

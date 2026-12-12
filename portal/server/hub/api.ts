@@ -169,8 +169,7 @@ export interface Hub {
   cancelAccountSignin(slug: unknown, attempt: unknown): Promise<void>;
   removeAccount(slug: unknown, account: unknown): Promise<void>;
   providersChanged(): Promise<void>;
-  invalidateModels(): void;
-  models(): Promise<unknown>;
+  models(forceRefresh?: boolean): Promise<unknown>;
 
   mcpServers(): Promise<unknown>;
   mcpCatalog(): Promise<unknown>;

@@ -5,7 +5,7 @@ import { RestartPanel, type PanelClock, type PanelPortal } from "../machine/rest
 import { cookies, json, jsonObject as object, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
 
-export type OwnerHub = Pick<Hub, "connected" | "inboxes" | "backend" | "invalidateModels"> & { broadcast(frame: Frame): Promise<void> };
+export type OwnerHub = Pick<Hub, "connected" | "inboxes" | "backend"> & { broadcast(frame: Frame): Promise<void> };
 
 export type OwnerState = {
   hub: OwnerHub;
@@ -61,7 +61,6 @@ export function ownerRoutes(store: Store, origin: Origin, state: OwnerState): Re
       const name = profile.profile;
       store.setMeta("profile", name);
       hub.inboxes = null;
-      hub.invalidateModels();
       shown.clear();
       chatRefs?.clear();
       await hub.broadcast({ kind: "profile.changed", profile: name } as Frame);

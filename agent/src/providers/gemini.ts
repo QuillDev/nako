@@ -387,7 +387,7 @@ function checkPromptBytes(id: string, prompt: AcpPromptPart[], instructions: str
 /** `agy models` → exact ids and names, or [] when the CLI is missing or signed out. */
 export async function listAgyModels(command: string, timeoutMs = 20_000): Promise<Array<{ id: string; name: string }>> {
   const proc = Bun.spawn([command, "models"], { stdout: "pipe", stderr: "ignore", stdin: "ignore" });
-  const timer = setTimeout(() => proc.kill(), timeoutMs);
+  const timer = setTimeout(() => proc.kill("SIGKILL"), timeoutMs);
   try {
     const text = await new Response(proc.stdout).text();
     if ((await proc.exited) !== 0) return [];

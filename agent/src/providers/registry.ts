@@ -4,12 +4,15 @@ import type { ClaudePool } from "./claude-pool.ts";
 import type { AppConfig } from "../config/index.ts";
 import { AnthropicClient, type CredentialSource } from "./anthropic.ts";
 import type { AuthLoader, Credential } from "./auth.ts";
+import { type DiscoveredModel, httpModels } from "./catalog.ts";
 import { AntigravityClient, GeminiClient, listAgyModels } from "./gemini.ts";
 import { type FetchLike, isRetryableProviderError } from "./http.ts";
 import { FIREWORKS_BASE_URL, OPENROUTER_BASE_URL, OpenAIChatClient, OpenAIResponsesClient } from "./openai.ts";
 import type { CompletionRequest, ProviderClient, StreamEvent } from "./types.ts";
 
 export type ModelInfo = { id: string; name: string; contextWindow: number };
+
+export type CatalogModel = ModelInfo & { efforts: string[]; speeds: string[] };
 
 export type ProviderDescriptor = {
   id: string;
@@ -78,6 +81,43 @@ export function contextWindowFor(model: string): number {
   return model.endsWith("[1m]") ? 1_000_000 : DEFAULT_CONTEXT_WINDOW;
 }
 
+// Some catalogs (notably OpenAI's /models) return IDs without capability metadata.
+function defaultEfforts(provider: string, model: string): string[] {
+  const standard = ["low", "medium", "high"];
+  if (provider === "openai" || provider === "openai-codex") return /^(gpt-[56]|o\d)/.test(model) ? standard : [];
+  if (provider === "anthropic" || provider === "claude-subscription") return model.startsWith("claude-haiku-4") ? [] : standard;
+  // Gemini's thinking flag also covers older budget-only models. The adapter sends thinkingLevel.
+  if (provider === "gemini") {
+    if (model.startsWith("gemini-3-pro")) return ["low", "high"];
+    if (/^gemini-4-(neon|hydrogen)/.test(model)) return [...standard, "xhigh"];
+    if (/^gemini-(3\.1-pro|3\.8-flash|4-(carbon|argon))/.test(model)) return standard;
+    if (/^gemini-3(\.[156])?-flash/.test(model)) return ["minimal", ...standard];
+  }
+  return [];
+}
+
+function catalogModel(provider: string, row: DiscoveredModel): CatalogModel {
+  const builtin = PROVIDERS.find(p => p.id === provider)?.models.find(model => model.id === row.id);
+  return {
+    id: row.id, name: row.name ?? builtin?.name ?? row.id,
+    contextWindow: row.contextWindow ?? builtin?.contextWindow ?? contextWindowFor(row.id),
+    efforts: row.efforts ?? defaultEfforts(provider, row.id), speeds: row.speeds ?? [],
+  };
+}
+
+export function fallbackModels(provider: string): CatalogModel[] {
+  const id = canonicalProviderId(provider);
+  const models = PROVIDERS.find(p => p.id === id)?.models ?? [];
+  return models.map(model => {
+    const row = catalogModel(id, model);
+    if (id === "openai-codex") {
+      if (/^gpt-6\.2-(sol|astra)$/.test(model.id)) row.speeds = ["normal", "fast", "ultrafast"];
+      else if (model.id === "gpt-6.3-astra") row.speeds = ["normal", "fast"];
+    }
+    return row;
+  });
+}
+
 export type ProviderStatus = {
   id: string;
   label: string;
@@ -90,7 +130,7 @@ export type ProviderStatus = {
   models: ModelInfo[];
 };
 
-export type ModelRoute = { provider: string; model: string; client: ProviderClient };
+export type ModelRoute = { provider: string; model: string; client: ProviderClient; contextWindow?: number; serviceTier?: string };
 
 export type RegistryOptions = {
   auth: AuthLoader;
@@ -143,21 +183,34 @@ export class ProviderRegistry {
     });
   }
 
-  /** Model catalog for one provider; agy and OpenRouter are asked live, the rest are pinned. */
-  async listModels(providerId: string): Promise<ModelInfo[]> {
+  /** Live discovery only. Let the caller keep its last good catalog on empty or failed refreshes. */
+  async listModels(providerId: string): Promise<CatalogModel[]> {
     const id = canonicalProviderId(providerId);
+    if (!PROVIDERS.some(p => p.id === id)) return fallbackModels(id);
+    const baseUrl = this.#baseUrls[id];
+    let models: DiscoveredModel[];
     if (id === "antigravity") {
       const cred = this.#auth.peek(id);
       if (cred?.kind !== "cli") return [];
-      return (await listAgyModels(cred.command)).map((x) => m(x.id, x.name, contextWindowFor(x.id)));
+      models = await listAgyModels(cred.command, 8000);
+    } else if (id === "claude-subscription" && !baseUrl) {
+      models = await this.claude.listModels();
+    } else {
+      models = await httpModels(id, this.#auth, this.#fetch ?? fetch, baseUrl);
     }
-    if (id === "openrouter") {
-      const res = await (this.#fetch ?? fetch)(`${this.#baseUrls.openrouter ?? OPENROUTER_BASE_URL}/models`).catch(() => null);
-      if (!res?.ok) return [];
-      const body = (await res.json()) as { data?: Array<{ id: string; name?: string; context_length?: number }> };
-      return (body.data ?? []).map((x) => m(x.id, x.name ?? x.id, x.context_length ?? DEFAULT_CONTEXT_WINDOW));
+    const unique = new Map(models.map(row => [row.id, row]));
+    const rows = Array.from(unique.values(), row => catalogModel(id, row));
+    // The CLI can list only the plain model even when it accepts the 1M routing suffix.
+    if (id === "claude-subscription" && !baseUrl && rows.length) {
+      for (const alias of fallbackModels(id)) {
+        if (!alias.id.endsWith("[1m]") || unique.has(alias.id)) continue;
+        const plain = unique.get(alias.id.slice(0, -4));
+        rows.push({ ...alias, efforts: plain?.efforts ?? alias.efforts });
+      }
     }
-    return PROVIDERS.find((p) => p.id === id)?.models ?? [];
+    // Nexus Auto is a router alias, not an individual serverless model.
+    if (id === "fireworks" && rows.length && !rows.some(row => row.id === "auto")) rows.unshift(...fallbackModels(id));
+    return rows;
   }
 
   #credentials(provider: string): CredentialSource {
@@ -269,7 +322,10 @@ export async function* streamWithFallback(
     for (let attempt = 0; ; attempt++) {
       let started = false;
       try {
-        for await (const event of route.client.stream({ ...req, model: route.model, ...(i === 0 && presetInstructions ? { systemPrompt: [req.systemPrompt, presetInstructions].filter(Boolean).join("\n\n") } : {}) })) {
+        for await (const event of route.client.stream({
+          ...req, model: route.model, serviceTier: route.serviceTier ?? req.serviceTier,
+          ...(i === 0 && presetInstructions ? { systemPrompt: [req.systemPrompt, presetInstructions].filter(Boolean).join("\n\n") } : {}),
+        })) {
           started = true;
           yield { route, event };
         }

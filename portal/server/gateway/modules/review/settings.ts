@@ -2,7 +2,7 @@ import { z } from "zod";
 
 const DEFAULT_BRIEF = `Automatic review: {repo}#{number} "{title}" by {author} (base {base}, head {head}). {url}
 
-GitHub sent this because the PR was opened or marked ready. Read the live PR first; if it's a draft, closed, or already reviewed on this head, stop. Review it and post one review on GitHub. Then call review_watch with what you're waiting for, so this thread hears when the author answers, pushes, or CI finishes.`;
+GitHub sent this because the PR was opened or marked ready. Read the live PR first; if it's a draft, closed, or already reviewed on this head, stop. Review it and post one review on GitHub. Then call review_watch with what you're waiting for, so this thread hears when the author answers, pushes, or CI has a problem.`;
 
 const names = (fallback: string[]) => z.array(z.string()).default(fallback);
 

@@ -10,16 +10,17 @@ export function reviewTools(ctx: ReviewContext, github: GitHub): RegisteredTool[
   return [
     defineTool({
       name: "review_watch",
-      description: "Watch a PR this thread has reviewed. Pushes, replies, reviews, finished CI, and the PR merging or closing come to this thread as messages. Call it again after every review or new ask. Pass the slack fields to hear the author's Slack DM replies too.",
+      description: "Watch a PR this thread has reviewed. Report pushes, replies, change requests, dismissals and CI problems. Approvals stay silent. The watch ends at merge or close. Call it again after every review or new ask. Pass the slack fields to hear the author's Slack DM replies too.",
       parameters: z.object({
         ...PR,
         ask: z.string().min(1).describe("What you're waiting for and what you'll do when it arrives"),
         session: z.string().optional().describe("Portal thread that owns the review; defaults to this chat"),
         since: z.string().optional().describe("ISO time of the posted review; defaults to now"),
-        wait_ci: z.boolean().optional().describe("Also report CI on the current head if it already finished"),
+        wait_ci: z.boolean().optional().describe("Also report green CI and the current result if already finished. Only for an explicit CI wait."),
+        notify_close: z.boolean().optional().describe("Report merge or closure only if someone needs a follow-up then"),
         slack_channel: z.string().optional(), slack_user: z.string().optional(), slack_ts: z.string().optional(),
       }),
-      execute: async ({ repo, pr, ask, session, since, wait_ci: waitCi, ...slack }, call) => {
+      execute: async ({ repo, pr, ask, session, since, wait_ci: waitCi, ...options }, call) => {
         const owner = session ?? call.sessionId;
         if (!(await ctx.isThread(owner))) return { error: `${owner} isn't a portal thread, so it can't take messages. Pass \`session\` with the portal thread that owns the review.` };
         const pull = await github.pull(repo, pr);
@@ -30,7 +31,7 @@ export function reviewTools(ctx: ReviewContext, github: GitHub): RegisteredTool[
         const carried = (before?.seen ?? []).filter((key) => !(waitCi && key.startsWith(`ci:${pull.head.sha}`)));
         await watches.put({
           repo, pr, session: owner, ask, head: pull.head.sha, draft: pull.draft, added: Date.now() / 1000,
-          since: since ?? `${new Date().toISOString().slice(0, 19)}Z`, ...slack,
+          since: since ?? `${new Date().toISOString().slice(0, 19)}Z`, wait_ci: waitCi, ...options,
           seen: [...new Set([...carried, ...old])].toSorted(), checks: before?.checks ?? [], read_fails: 0,
         });
         return { watching: prKey(repo, pr), head: pull.head.sha };

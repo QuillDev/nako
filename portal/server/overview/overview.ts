@@ -1,7 +1,7 @@
 /** Live thread status, summaries, PR links, and preview artifacts for grouped chats (SQLite + Postgres). */
 import { readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { PortalStateStore } from "../../../agent/src/db/portal-state.ts";
+import type { PortalState } from "../../../agent/src/state.ts";
 import { withoutSignOffForOverview } from "../../../shared/signoff.ts";
 import { CRON_DELIVERY, FROM_THREAD } from "../../../shared/transcript.ts";
 import { isRecord, squash, trimLines } from "../errors.ts";
@@ -336,7 +336,7 @@ export class GroupInspector {
     return true;
   }
 
-  private async scanMessages(portalState: PortalStateStore, sid: string): Promise<Scan> {
+  private async scanMessages(portalState: PortalState, sid: string): Promise<Scan> {
     let scan = this.scans.get(sid);
     if (!scan) this.scans.set(sid, (scan = new Scan()));
     const found = await portalState.scanSessionMessages(sid, scan.lastId, SCAN_LIMIT);
@@ -381,7 +381,7 @@ export class GroupInspector {
     return typeof gitBranch === "string" && gitBranch ? gitBranch : scan.branches.at(-1) ?? null;
   }
 
-  private async scanChain(portalState: PortalStateStore, sid: string, parentHint: string | null | undefined): Promise<Scan> {
+  private async scanChain(portalState: PortalState, sid: string, parentHint: string | null | undefined): Promise<Scan> {
     const chain = await portalState.handoffChain(sid, parentHint);
     if (chain.length === 1) return this.scanMessages(portalState, sid);
     const merged = new Scan();

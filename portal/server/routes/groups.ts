@@ -1,5 +1,5 @@
 /** Chat group handlers, shared by the public `/api` routes and loopback API. */
-import type { Group, PortalStateStore } from "../../../agent/src/db/portal-state.ts";
+import type { Group, PortalState } from "../../../agent/src/state.ts";
 import { LinkConnectionError } from "../../../shared/portal-peer.ts";
 import { ChatRefs, chatRefsForHub } from "../chat-refs.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
@@ -49,7 +49,7 @@ export function groupHandlers({ store, stateDb, hub, inspector, chatRefs, readOn
     });
   }
 
-  async function inspectChats(chats: Set<string>, portalState: PortalStateStore): Promise<Map<string, Thread>> {
+  async function inspectChats(chats: Set<string>, portalState: PortalState): Promise<Map<string, Thread>> {
     if (!chats.size || inspector === null || !inspector.available) return new Map();
     try {
       return await inspector.inspectChats([...chats], {
@@ -63,7 +63,7 @@ export function groupHandlers({ store, stateDb, hub, inspector, chatRefs, readOn
     }
   }
 
-  async function groupThreads(group: Group, portalState: PortalStateStore): Promise<Thread[]> {
+  async function groupThreads(group: Group, portalState: PortalState): Promise<Thread[]> {
     const chats = new Set<string>(await portalState.groupChats(group.id));
     if (!chats.size) return [];
     const metaMap = await portalState.threadMetaMap();
@@ -111,7 +111,7 @@ export function groupHandlers({ store, stateDb, hub, inspector, chatRefs, readOn
 
   const changed = () => hub.broadcast({ kind: "sessions.changed" });
 
-  async function ensureLeadMember(group: Group, portalState: PortalStateStore): Promise<Group> {
+  async function ensureLeadMember(group: Group, portalState: PortalState): Promise<Group> {
     const lead = group.lead_session;
     if (!lead || !hub.connected) return group;
     const chat = await refs.toChat(lead);
@@ -124,7 +124,7 @@ export function groupHandlers({ store, stateDb, hub, inspector, chatRefs, readOn
     return refs.resolveGroup(group);
   }
 
-  const active = async (group: Group, portalState: PortalStateStore) => (await groupThreads(group, portalState)).filter((t) => !t.archived);
+  const active = async (group: Group, portalState: PortalState) => (await groupThreads(group, portalState)).filter((t) => !t.archived);
   const summary = (targets: Thread[]) => targets.map((t) => ({ id: t.id, title: t.title, status: t.status }));
   function selection(body: Record<string, unknown>) {
     const selected = body.sessions ?? null;
@@ -184,7 +184,7 @@ export function groupHandlers({ store, stateDb, hub, inspector, chatRefs, readOn
   const updateGroup: Handler = async (request, params) => {
     const portalState = await stateDb.portalState();
     const body = object(await readJson(request));
-    const changes: Parameters<PortalStateStore["updateGroup"]>[1] = { name: body.name, color: body.color || null };
+    const changes: Parameters<PortalState["updateGroup"]>[1] = { name: body.name, color: body.color || null };
     if (Object.hasOwn(body, "goal")) changes.goal = body.goal;
     if (Object.hasOwn(body, "lead_session")) changes.lead_session = body.lead_session;
     let group = await portalState.updateGroup(params.group, changes);
@@ -224,7 +224,7 @@ export function groupHandlers({ store, stateDb, hub, inspector, chatRefs, readOn
     const live = connected(hub);
     const chat = await live.backend("chat_of", session);
     if (typeof chat !== "string" || !chat) throw new BadRequestError("Only portal chats support group thread metadata");
-    const changes: Parameters<PortalStateStore["setThreadMeta"]>[1] = {};
+    const changes: Parameters<PortalState["setThreadMeta"]>[1] = {};
     for (const key of ["task_state", "summary", "links"] as const) if (Object.hasOwn(body, key)) changes[key] = body[key];
     const saved = await portalState.setThreadMeta(chat, changes);
     await changed();

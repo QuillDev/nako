@@ -10,6 +10,7 @@ import { SessionStore } from "../src/db/sessions.ts";
 import type { ToolContext } from "../src/providers/types.ts";
 import { createContextTools } from "../src/tools/context.ts";
 import { createBuiltinTools } from "../src/tools/index.ts";
+import { createCoreTools } from "../src/tools/core.ts";
 
 const cleanups: Array<() => unknown> = [];
 
@@ -313,7 +314,55 @@ describe("search_context", () => {
     expect(await call({ sql: "SELECT * FROM pragma_database_list" }, ctx("work", workPortal.id, "portal"))).toMatchObject({ error: expect.any(String) });
 
     // A Slack coworker with the same user id across profiles sees only the active profile.
+    await log.record({ profile: "work", platform: "discord", kind: "message", channel: "C9", messageId: "9.0", userId: "other", text: "private lantern" });
     const workCoworker = await call({ query: "lantern" }, ctx("work", workSlack.id, "slack"));
     expect(workCoworker.results.map((r: any) => [r.channel, r.place_id])).toEqual([["slack", "C9"]]);
+  });
+
+  test("core searches chats with no integrations, and items an integration adds, edits and removes, per profile", async () => {
+    const home = mkdtempSync(join(tmpdir(), "nako-search-core-"));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+    const path = join(home, "state.db");
+    const db = await openDatabase(path);
+    cleanups.push(() => db.close());
+    const store = new SessionStore(db);
+    const log = new PlatformLog(store);
+    const chat = await store.createSession({ source: "cli", chatId: "c1" });
+    await store.appendMessage({ sessionId: chat.id, role: "user", content: "the heron plan", timestamp: 1_000 });
+    await log.record({ profile: "default", platform: "slack", kind: "message", channel: "C1", messageId: "1.0", text: "heron in slack" });
+
+    const ctx: ToolContext = { sessionId: chat.id, platform: "cli", profileName: "default", profileHome: home, cwd: home };
+    const deps = { profileHome: home, env: {}, historyPath: path, sessions: store };
+    const core = createCoreTools(deps);
+    const notes = createCoreTools({ ...deps, contextPolicy: {
+      sources: [{ name: "notes" }], description: "notes", reader: async () => ({ all: true }),
+    } });
+    cleanups.push(core.shutdown, notes.shutdown);
+    const search = async (tools: typeof core, args: Record<string, unknown>) =>
+      await tools.registry.call("search_context", args, ctx) as { results: { channel: string; snippet: string }[]; rows: unknown[][] };
+
+    expect((await search(core, { query: "heron" })).results.map(r => r.channel)).toEqual(["chat"]);
+    expect((await search(core, { sql: "SELECT COUNT(*) FROM platform_events" })).rows).toEqual([[0]]);
+
+    const item = { source: "notes", channel: "inbox", id: "n1", text: "heron sighting", userName: "robin" };
+    await Promise.all([log.putItem("default", item), log.putItem("default", item)]);
+    await log.putItem("work", { ...item, text: "heron at work" });
+    const found = await search(notes, { query: "heron" });
+    expect(found.results.map(r => [r.channel, r.snippet.replaceAll(/<<|>>/g, "")]).toSorted()).toEqual([["chat", "the heron plan"], ["notes", "heron sighting"]]);
+    expect(found.results.find(r => r.channel === "notes")).toMatchObject({ who: "robin", place_id: "inbox", link: "notes:inbox/n1" });
+    expect((await search(notes, { sql: "SELECT channel, COUNT(*) FROM context GROUP BY channel ORDER BY channel" })).rows).toEqual([["chat", 1], ["notes", 1]]);
+
+    // Putting it again replaces it; removing it takes it out, and it can come back.
+    await log.putItem("default", { ...item, text: "nest confirmed" });
+    expect((await search(notes, { sql: "SELECT text FROM context WHERE channel = 'notes'" })).rows).toEqual([["nest confirmed"]]);
+    await log.removeItem("default", "notes", "inbox", "n1");
+    expect((await search(notes, { sql: "SELECT COUNT(*) FROM context WHERE channel = 'notes'" })).rows).toEqual([[0]]);
+    await log.putItem("default", item);
+    expect((await search(notes, { sql: "SELECT text FROM context WHERE channel = 'notes'" })).rows).toEqual([["heron sighting"]]);
+
+    // Removing never touches what a transport logged under the same address.
+    await log.removeItem("default", "slack", "C1", "1.0");
+    expect((await log.query("default", { platform: "slack" })).map((r) => r.text)).toEqual(["heron in slack"]);
+    expect((await log.query("work", { platform: "notes" })).map((r) => r.text)).toEqual(["heron at work"]);
   });
 });

@@ -6,11 +6,8 @@ import type { Server } from "bun";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { getProfileHome } from "../../agent/src/config/index.ts";
-import type { SessionRow } from "../../agent/src/db/schemas.ts";
-import type { SessionStore } from "../../agent/src/db/sessions.ts";
+import { attachmentsDir, type SessionReads, type SessionRow } from "../../agent/src/state.ts";
 import { LinkConnectionError } from "../../shared/portal-peer.ts";
-import { readThreadPage, readThreadStatus } from "../../agent/src/transports/thread-page.ts";
 import { PhoneAlerts } from "./alerts.ts";
 import { Pusher, Vapid } from "./auth/push.ts";
 import { chatRefsForHub, type ChatRefs } from "./chat-refs.ts";
@@ -143,7 +140,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
   const stateDb = new StateDbPool(activeHome, { clock, portalDb: store.db });
   const offline = new Offline(stateDb);
 
-  async function offlineRead(session: string, read: (db: SessionStore, row: SessionRow) => Promise<unknown>) {
+  async function offlineRead(session: string, read: (db: SessionReads, row: SessionRow) => Promise<unknown>) {
     try {
       const sessions = await stateDb.sessions();
       const row = await sessions.getSession(session);
@@ -156,16 +153,9 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
   }
 
   link.offline = {
-    thread_page: (session, before, since) => offlineRead(String(session), async (db, row) => {
-      const live = await db.liveSession(row);
-      const target = live ?? row;
-      const page = await readThreadPage(db, target, before === null ? null : Number(before), since === null ? null : Number(since));
-      return target.id !== row.id ? { ...page, moved_to: target.id } : page;
-    }),
-    thread_status: (session, last, tools) => offlineRead(String(session), async (db, row) => {
-      const live = await db.liveSession(row);
-      return readThreadStatus(db, live ?? row, Number(last), Number(tools));
-    }),
+    thread_page: (session, before, since) => offlineRead(String(session), (db, row) =>
+      db.threadPage(row, before === null ? null : Number(before), since === null ? null : Number(since))),
+    thread_status: (session, last, tools) => offlineRead(String(session), (db, row) => db.threadStatus(row, Number(last), Number(tools))),
     chat_of: (session) => offline.chatOf(session),
     chats_of: (sessions) => offline.chatsOf(sessions),
     title_of: (session) => offline.titleOf(session),
@@ -184,7 +174,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
   const groups = groupHandlers({ store, stateDb, hub: api, inspector, chatRefs, readOnly: false, clock });
   const shown = new ShownFiles(clock, () => {
     const profile = String(store.meta("profile", "default") || "default");
-    return join(getProfileHome(profile, activeHome()), "attachments");
+    return attachmentsDir(profile, activeHome());
   });
   const sockets = new Sockets(api);
   const location = new LocationTracker(store, api, clock);

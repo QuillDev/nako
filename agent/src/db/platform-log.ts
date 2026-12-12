@@ -2,7 +2,7 @@
  * Everything Nako sees and does on Slack, Discord and GitHub, kept for later analysis: each incoming message
  * and later edit or delete, what Nako decided about it and why, every message Nako posted, edited or
  * deleted, and every reaction added or taken off. Rows are only ever added, so the log keeps the
- * order things happened in.
+ * order things happened in; the one exception is items integrations keep searchable through putItem.
  */
 import { sql } from "kysely";
 import type { Database } from "./schemas.ts";
@@ -56,6 +56,31 @@ export class PlatformLog {
     }
   }
 
+  /** Adds or replaces one item an integration keeps searchable; only items added this way are ever replaced. */
+  async putItem(profile: string, item: ContextItem): Promise<void> {
+    const values = {
+      user_id: item.userId ?? null, user_name: item.userName ?? null, text: item.text, thread_id: item.thread ?? null,
+      session_id: item.sessionId ?? null, raw: item.raw === undefined ? null : JSON.stringify(item.raw),
+    };
+    const key = { profile, platform: item.source, channel: item.channel, message_id: item.id, kind: "context_item" };
+    await this.#store.db.transaction().execute(async trx => {
+      // SQLite serializes writers. On Postgres also serialize the first two puts of a new key.
+      if (this.#store.kind === "postgres") await sql`SELECT pg_advisory_xact_lock(hashtext(${JSON.stringify(key)}))`.execute(trx);
+      const updated = await trx.updateTable("platform_events").set(values).where(eb => eb.and(key)).executeTakeFirst();
+      if (updated.numUpdatedRows) return;
+      await trx.insertInto("platform_events").values({
+        ...key, ...values, at: Date.now() / 1000, detail: null, reason: null, target_id: null,
+      }).execute();
+    });
+  }
+
+  /** Takes an item added with putItem out of search; transport history is never removed. */
+  async removeItem(profile: string, source: string, channel: string, id: string): Promise<void> {
+    await this.#store.db.deleteFrom("platform_events").where(eb => eb.and({
+      profile, platform: source, channel, message_id: id, kind: "context_item",
+    })).execute();
+  }
+
   /** Rows matching every filter given, newest first by when they happened; `before` pages back from a row id. */
   async query(profile: string, filters: LogFilters = {}): Promise<LogRow[]> {
     let q = this.#store.db.selectFrom("platform_events").selectAll().where("profile", "=", profile);
@@ -85,6 +110,19 @@ export class PlatformLog {
     return rows.map(logRow);
   }
 }
+
+/** One item an integration keeps searchable, addressed by source, channel and its id there. */
+export type ContextItem = {
+  source: string;
+  channel: string;
+  id: string;
+  text: string;
+  thread?: string | null;
+  userId?: string | null;
+  userName?: string | null;
+  sessionId?: string | null;
+  raw?: unknown;
+};
 
 /** A stored row without its raw event, with numbers as numbers whichever database it came from. */
 function logRow(row: Omit<Database["platform_events"], "id" | "backfilled"> & { id: unknown; backfilled: unknown }): LogRow {

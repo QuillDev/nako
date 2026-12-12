@@ -1,4 +1,4 @@
-/** Shared types, schemas, and toolset filtering for AgentRuntimeFacade services. */
+/** Shared types, schemas, and toolset filtering for CoreFacade services. */
 import { z } from "zod";
 import type { AppConfig } from "../config/index.ts";
 import type { McpManager } from "../mcp/manager.ts";
@@ -6,14 +6,12 @@ import type { AuthLoader } from "../providers/auth.ts";
 import type { ClaudeResets } from "../providers/claude-resets.ts";
 import type { FetchLike } from "../providers/http.ts";
 import type { ProviderRegistry } from "../providers/registry.ts";
-import type { ToolContext, ToolSchemaSpec } from "../providers/types.ts";
-import type { CommandInfo } from "../runtime.ts";
+import type { ToolSchemaSpec } from "../providers/types.ts";
+import type { RunTurnOptions } from "./loop.ts";
+import type { CommandInfo, TurnRequest } from "./runtime.ts";
 import type { SkillsStore } from "../skills/store.ts";
 import type { RegisteredTool } from "../tools/registry.ts";
-import type { CronJob } from "../tools/cron.ts";
-import type { PortalApiCall } from "../tools/groups.ts";
-import type { BuiltinToolDeps, BuiltinTools } from "../tools/index.ts";
-import type { SendMessageFn, SlackActions } from "../tools/messaging.ts";
+import type { CoreToolDeps, BuiltinTools } from "../tools/core.ts";
 
 export const BUILTIN_COMMANDS: CommandInfo[] = [
   { name: "stop", description: "Stop the running turn", skill: false },
@@ -58,17 +56,24 @@ export type ProfileContext = {
   mcp: McpManager;
 };
 
+/** Only the application resolves external identities. The core enforces the resulting scope. */
+export type TurnPolicy = { instructions?: string } & (
+  | { guest: false; turnInstructions?: string; checkDelivery?: RunTurnOptions["checkDelivery"] }
+  | { guest: true; tools: ReadonlySet<string> }
+);
+
 export type AgentFacadeOptions = {
   connectMcp?: boolean;
   fetch?: FetchLike;
   baseUrls?: Partial<Record<string, string>>;
   agyCommand?: string | null;
-  portalDir?: string;
-  portalApiCall?: PortalApiCall;
-  onSendMessage?: SendMessageFn;
-  slackActions?: () => SlackActions | null;
-  runCronJob?: (job: CronJob, ctx: ToolContext) => Promise<unknown>;
-  onProcessExit?: BuiltinToolDeps["onProcessExit"];
+  createTools?: (deps: CoreToolDeps) => BuiltinTools;
+  policy?: (turn: TurnRequest, config: AppConfig) => Promise<TurnPolicy>;
+  autoApprove?: (turn: TurnRequest) => Promise<boolean>;
+  channelModel?: (session: Pick<TurnRequest["session"], "source" | "chat_id">, config: AppConfig) => { provider: string; model: string; effort?: string; speed?: string } | undefined;
+  presets?: (profile: string) => Promise<unknown>;
+  toolsets?: Readonly<Record<string, string>>;
+  onProcessExit?: CoreToolDeps["onProcessExit"];
   /** The tools of the modules a profile has on. */
   moduleTools?: (profile: string, config: AppConfig) => RegisteredTool[];
 };
@@ -78,9 +83,6 @@ export type ContextAccess = {
   reloadProfile: (profile: string) => Promise<void>;
   reloadAuth: () => void;
 };
-
-/** What a Discord guest may use: searching the web, and nothing that reads this machine or the network behind it. */
-export const GUEST_TOOLS = new Set(["web_search"]);
 
 export const TOOLSET_BY_TOOL: Record<string, string> = {
   read_file: "file",
@@ -92,12 +94,7 @@ export const TOOLSET_BY_TOOL: Record<string, string> = {
   web_search: "web",
   web_extract: "web",
   vision_analyze: "vision",
-  browser_exec: "browser",
-  browser_vault: "browser",
-  computer_use: "computer_use",
   execute_code: "code_execution",
-  image_generate: "image_gen",
-  cronjob_manage: "cronjob",
   skills_list: "skills",
   skill_view: "skills",
   skill_manage: "skills",
@@ -107,29 +104,14 @@ export const TOOLSET_BY_TOOL: Record<string, string> = {
   secret_list: "secrets",
   secret_request: "secrets",
   secret_share: "secrets",
-  access_manage: "access",
-  send_message: "messaging",
-  slack_message: "messaging",
-  slack_file_download: "messaging",
   mcp_signin: "connections",
-  preset_manage: "presets",
-  spawn_thread: "groups",
-  group_list: "groups",
-  group_overview: "groups",
-  group_create: "groups",
-  group_update: "groups",
-  group_thread_update: "groups",
-  group_delete: "groups",
-  group_add: "groups",
-  group_remove: "groups",
-  user_location: "location",
-  wake_owner: "messaging",
 };
 
 export function filterToolsForToolsets(
   specs: ToolSchemaSpec[],
   enabledToolsets: readonly string[] | null | undefined,
   configuredMcp: readonly string[],
+  additional?: Readonly<Record<string, string>>,
 ): ToolSchemaSpec[] {
   if (enabledToolsets === null || enabledToolsets === undefined) return specs;
   if (enabledToolsets.length === 0) return [];
@@ -150,7 +132,7 @@ export function filterToolsForToolsets(
       const server = spec.name.slice(5).split("__")[0] ?? "";
       return allowAllMcp || explicitMcp.has(server);
     }
-    const ts = TOOLSET_BY_TOOL[spec.name];
+    const ts = TOOLSET_BY_TOOL[spec.name] ?? additional?.[spec.name];
     return Boolean(ts && raw.has(ts));
   });
 }

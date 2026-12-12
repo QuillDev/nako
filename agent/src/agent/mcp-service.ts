@@ -6,7 +6,7 @@ import type { McpServerConfig } from "../config/index.ts";
 import type { McpManager, McpServerStatus } from "../mcp/manager.ts";
 import { McpTokenStore } from "../mcp/oauth.ts";
 import { McpSignIns } from "../mcp/signin.ts";
-import type { NakoRuntime } from "../runtime.ts";
+import type { CoreRuntime } from "./runtime.ts";
 import type { AgentFacadeOptions, ContextAccess } from "./profile-context.ts";
 
 const McpAddBodySchema = z.looseObject({
@@ -69,12 +69,12 @@ function formatMcpServer(
 }
 
 export class McpService {
-  readonly #runtime: NakoRuntime;
+  readonly #runtime: CoreRuntime;
   readonly #options: AgentFacadeOptions;
   readonly #access: ContextAccess;
   #signIns: McpSignIns | null = null;
 
-  constructor(runtime: NakoRuntime, options: AgentFacadeOptions, access: ContextAccess) {
+  constructor(runtime: CoreRuntime, options: AgentFacadeOptions, access: ContextAccess) {
     this.#runtime = runtime;
     this.#options = options;
     this.#access = access;

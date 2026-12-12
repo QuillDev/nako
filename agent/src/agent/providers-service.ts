@@ -5,7 +5,7 @@ import { accountSettings, claudeInfo } from "../providers/accounts.ts";
 import { claudeResetLogin } from "../providers/claude-resets.ts";
 import { canonicalProviderId } from "../providers/registry.ts";
 import { agyUsage, codexResetAccount, codexUsage, elevenLabsUsage, openRouterUsage, redeemCodexReset } from "../providers/usage.ts";
-import type { NakoRuntime } from "../runtime.ts";
+import type { CoreRuntime } from "./runtime.ts";
 import type { AgentFacadeOptions, ContextAccess } from "./profile-context.ts";
 
 const PROVIDER_META: Record<
@@ -106,12 +106,12 @@ function updateDotEnv(envPath: string, key: string, value: string | null): void 
 }
 
 export class ProvidersService {
-  readonly #runtime: NakoRuntime;
+  readonly #runtime: CoreRuntime;
   readonly #options: AgentFacadeOptions;
   readonly #access: ContextAccess;
   readonly #pendingResets = new Set<string>();
 
-  constructor(runtime: NakoRuntime, options: AgentFacadeOptions, access: ContextAccess) {
+  constructor(runtime: CoreRuntime, options: AgentFacadeOptions, access: ContextAccess) {
     this.#runtime = runtime;
     this.#options = options;
     this.#access = access;

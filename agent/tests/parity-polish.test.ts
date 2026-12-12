@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hydrateUserImages } from "../src/agent/compaction.ts";
-import { createAgentFacade } from "../src/agent/facade.ts";
+import { createAgentFacade } from "../src/portal/facade.ts";
 import { CronScheduler, nextCronTime, parseWakeGate } from "../src/cron/scheduler.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { migrate } from "../src/migrate/migrator.ts";

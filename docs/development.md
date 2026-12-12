@@ -4,6 +4,30 @@ One repository, two independent services. `agent/` is the Bun runtime; `portal/`
 
 Generated from [nakokit](https://github.com/QuillDev/nakokit/tree/06a3417) with SQLite. Its example UI and API are replaced by the existing apps, not shipped as a second portal. The agent already uses Elysia, Eden, Zod and Kysely.
 
+## Layers
+
+The layers are not separate processes. `agent/src/agent` owns conversations, model calls, history, memory, skills and tool execution. The core enforces the caller's tool and context scope. For a trusted local caller, start it without the gateway or Portal:
+
+```ts
+import { CoreRuntime } from "./agent/src/agent/runtime.ts";
+import { createCoreAgent } from "./agent/src/agent/facade.ts";
+import { openDatabase } from "./agent/src/db/database.ts";
+
+const runtime = new CoreRuntime({ rootHome, database: await openDatabase(`${rootHome}/state.db`) });
+runtime.facade = createCoreAgent(runtime, { connectMcp: false });
+try {
+  await runtime.handleInbound({ platform: "local", chatId: "example", text: "hello" });
+} finally {
+  await runtime.close();
+}
+```
+
+Use an isolated, configured profile home for `rootHome`. The standalone default trusts its caller. Do not expose it directly to external messages.
+
+`agent/src/portal` runs beside the core in the gateway. It resolves identities and permissions, supplies tools and search sources, and runs integrations, scheduling and delivery without a UI. Integrations write through the core's profile-scoped log. `portal/server` handles authenticated client requests and uses `agent/src/state.ts` for shared storage and offline reads. `--no-portal` still means no server link, not a change to the gateway's tool set.
+
+The web and Rune clients handle rendering, input, navigation and device behavior. They use Portal, not the core database.
+
 ## Development
 
 From the repository root on Linux or macOS, install Bun 1.4.2. Run `bun run setup`, then `bun run check`. The root check runs the agent and portal server checks. Set `NAKO_TEST_POSTGRES_URL` to a disposable test database to include Postgres integration tests. CI runs no tests; whoever changes the code runs the checks that cover it before merging.

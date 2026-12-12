@@ -3,7 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { createAgentFacade } from "../src/agent/facade.ts";
+import { createCoreAgent } from "../src/agent/facade.ts";
+import { CoreRuntime } from "../src/agent/runtime.ts";
+import { createAgentFacade } from "../src/portal/facade.ts";
 import { ensureProfileDirs, getProfileHome } from "../src/config/index.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { NakoRuntime } from "../src/runtime.ts";
@@ -236,7 +238,7 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
 });
 
 describe("Skills named in a message", () => {
-  test("a /skill:<name> anywhere in a message hands that skill to the model", async () => {
+  test.each(["local", "portal"])("%s loads named skills and advertises only the tools it provides", async platform => {
     const root = makeTempDir("nako-skill-ref-");
     ensureProfileDirs(root);
     writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
@@ -256,16 +258,22 @@ describe("Skills named in a message", () => {
       ]);
     };
     const db = await openDatabase(":memory:");
-    const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
+    const options = { connectMcp: false, fetch: mockFetch as never, agyCommand: null };
+    const init = { rootHome: root, database: db };
+    const runtime = platform === "local" ? new CoreRuntime(init) : new NakoRuntime(init);
     await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
-    runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: null });
+    runtime.facade = runtime instanceof NakoRuntime ? createAgentFacade(runtime, options) : createCoreAgent(runtime, options);
     cleanups.push(() => runtime.close());
 
-    const out = await runtime.handleInbound({ platform: "portal", chatId: "chat-skill", text: "make me a cup, see /skill:tea-brewing and /skill:nope" }, {});
+    const out = await runtime.handleInbound({ platform, chatId: "chat-skill", title: "tea", text: "make me a cup, see /skill:tea-brewing and /skill:nope" });
     expect(out.outcome).toBe("success");
     expect(wire).toContain("Steep oolong at 90C.");
+    const { tools } = JSON.parse(wire) as { tools: { name: string }[] };
+    const names = tools.map(t => t.name);
+    expect(names).toContain("search_context");
+    expect(names.includes("browser_exec")).toBe(platform === "portal");
 
-    await runtime.handleInbound({ platform: "portal", chatId: "chat-plain", text: "make me a cup of tea" }, {});
+    await runtime.handleInbound({ platform, chatId: "chat-plain", title: "plain", text: "make me a cup of tea" });
     expect(wire).not.toContain("Steep oolong at 90C.");
   });
 });

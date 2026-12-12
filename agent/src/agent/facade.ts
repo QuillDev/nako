@@ -1,7 +1,7 @@
-/** Wired AgentRuntimeFacade: profile lifecycle, turn orchestration, slash commands, and Slack judge. */
+/** Standalone agent: profile lifecycle, turn orchestration and slash commands. */
 import { existsSync } from "node:fs";
 import { z } from "zod";
-import { foldMemoryIntoSoul, loadProfileEnv, OWNER_ONLY_MARK, resolveDatabaseTarget, slackSettings } from "../config/index.ts";
+import { foldMemoryIntoSoul, loadProfileEnv, OWNER_ONLY_MARK, resolveDatabaseTarget } from "../config/index.ts";
 import { isPostgresUrl } from "../db/database.ts";
 import { McpManager } from "../mcp/manager.ts";
 import type { McpSignInSnapshot } from "../mcp/signin.ts";
@@ -12,24 +12,20 @@ import { ClaudeResets } from "../providers/claude-resets.ts";
 import { ProviderRegistry, streamWithFallback } from "../providers/registry.ts";
 import { ProviderSignIns } from "../providers/signin.ts";
 import type { AgentToolHost, ToolCall, ToolSchemaSpec } from "../providers/types.ts";
-import type { AgentRuntimeFacade, CommandInfo, NakoRuntime, SlackJudgeInput, SlackVerdict, TurnCallbacks, TurnOutput, TurnRequest } from "../runtime.ts";
+import type { CoreFacade, CommandInfo, CoreRuntime, TurnCallbacks, TurnOutput, TurnRequest } from "./runtime.ts";
 import { SkillsStore } from "../skills/store.ts";
-import { createBuiltinTools, ToolRegistry } from "../tools/index.ts";
+import { createCoreTools } from "../tools/core.ts";
+import { ToolRegistry } from "../tools/registry.ts";
 import { span } from "../trace.ts";
-import { discordGuest, discordGuestHint, discordSenderHint } from "../transports/discord.ts";
-import { setSlackNames, slackNames } from "../transports/slack-names.ts";
-import { slackSenderHint, slackSilenceHint } from "../transports/slack-silence.ts";
 import { COMPACTION_THRESHOLD, compactIfNeeded, estimateTokens, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
 import { runAgentTurn } from "./loop.ts";
 import { McpService } from "./mcp-service.ts";
 import { ModelService } from "./model-service.ts";
-import { JUDGE_PROMPT as COMMENT_JUDGE_PROMPT } from "../docs/comment-watch.ts";
 import {
   type AgentFacadeOptions,
   BUILTIN_COMMANDS,
   filterToolsForToolsets,
-  GUEST_TOOLS,
-  ModelBodySchema,
+  type TurnPolicy,
   type ProfileContext,
   SwitchSchema,
   TOOLSET_BY_TOOL,
@@ -37,20 +33,11 @@ import {
 } from "./profile-context.ts";
 import { buildSystemPrompt } from "./prompt.ts";
 import { ProvidersService } from "./providers-service.ts";
-import { describeTaskOrigin, readTaskOrigin } from "./task-origin.ts";
 
 export type { AgentFacadeOptions };
 
 /** A chat compacts at its cache edge once its context is at least this share of the compaction threshold. */
 const CACHE_EDGE_CONTEXT_SHARE = 0.5;
-
-const SLACK_JUDGE_TIMEOUT_MS = 20_000;
-const SLACK_JUDGE_PROMPT = [
-  "You are the judge who decides whether Nako, an AI assistant in a Slack workspace, should respond to or take action on a message.",
-  "You see how the message reached Nako, the instructions Nako follows in this channel, the recent messages, and the new message. Answer RESPOND when the message asks Nako something, follows up on Nako's work or reply, needs an action Nako owns, or the channel instructions say Nako should speak up. Answer SKIP for acknowledgments, people talking to each other or about Nako without wanting anything from it, and anything Nako would only echo.",
-  "When unsure, answer RESPOND: Nako can still stay silent after reading it.",
-  "Reply with RESPOND or SKIP alone on the first line, then one short line giving the reason.",
-].join("\n");
 
 const NAME_TIMEOUT_MS = 30_000;
 const NAME_CHARS = 60;
@@ -60,24 +47,19 @@ const NAME_PROMPT = [
   "If it doesn't say what the chat is about (only a link, an image or a greeting), reply NONE.",
 ].join("\n");
 
-type JudgeKey = "slack_judge_preset" | "comment_judge_preset";
-
 /** `/skill:<name>` at the start of the text or after whitespace. */
 const SKILL_REF = /(?:^|\s)\/skill:([a-z0-9][a-z0-9_-]*)/g;
 
 /** The live tool id a turn sends while it writes a handoff note. */
 const HANDOFF_LIVE_ID = "handoff";
 
-/** How to find what isn't in context; search_context's own description holds the row shape. */
-const LOOKUP_HINT = "Finding what isn't in your context: before answering about earlier work, a person, a decision, a doc, or anything Slack or Discord said, look it up instead of guessing. First decide where the answer most likely lives from what's asked (a decision or ask: Slack, Discord and past chats; a spec, plan or number: docs; a meeting: Calendar, then docs; whether something shipped: GitHub; ledger facts: the ERP docs and the data). search_context searches chats, Slack, Discord and cached docs in one call; start there with plain words, narrow with channels, dates or sql, then read the matching thread or doc. Then check the other sources (Gmail, Calendar, GitHub, live data, Drive beyond the cache) before saying it isn't there. If nothing turns up, say where you looked and offer to ask whoever would know.";
-
 const SecretResolveSchema = z.looseObject({
   value: z.string().optional(),
   cancelled: z.boolean().optional(),
 });
 
-class WiredAgentFacade implements AgentRuntimeFacade {
-  readonly #runtime: NakoRuntime;
+export class CoreAgent implements CoreFacade {
+  readonly #runtime: CoreRuntime;
   readonly #options: AgentFacadeOptions;
   readonly #contexts = new Map<string, ProfileContext>();
   readonly #activeAsks = new Map<string, TurnCallbacks["ask"]>();
@@ -93,12 +75,12 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     this.#runtime.emit("providers_changed");
   });
 
-  constructor(runtime: NakoRuntime, options: AgentFacadeOptions = {}) {
+  constructor(runtime: CoreRuntime, options: AgentFacadeOptions = {}) {
     this.#runtime = runtime;
     this.#options = options;
     this.#claudeResets = new ClaudeResets(options.fetch ?? fetch);
     const access = {
-      getContext: (profile: string) => this.#getContext(profile),
+      getContext: (profile: string) => this.getContext(profile),
       reloadProfile: (profile: string) => this.#reloadProfile(profile),
       reloadAuth: () => this.#reloadAuth(),
     };
@@ -127,7 +109,10 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     this.#claudePool?.invalidate();
   }
 
-  async #getContext(profile: string): Promise<ProfileContext> {
+  protected get runtime() { return this.#runtime; }
+  protected get modelsService() { return this.#models; }
+
+  protected async getContext(profile: string): Promise<ProfileContext> {
     // Config edits in the database reach the next turn without a restart.
     const [config, auth] = await Promise.all([this.#runtime.config.get(profile), this.#getAuth()]);
     let ctx = this.#contexts.get(profile);
@@ -156,7 +141,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     const skills = new SkillsStore(profileHome);
     const vault = this.#runtime.vault(profile);
 
-    const tools = createBuiltinTools({
+    const tools = (this.#options.createTools ?? createCoreTools)({
       profileHome,
       config,
       liveConfig: () => this.#runtime.config.get(profile),
@@ -164,24 +149,18 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       providerKey: (name) => auth.env(name),
       skills,
       sessions: this.#runtime.store,
-      access: this.#runtime.access,
       historyPath: this.#historyPath(),
       vault,
-      portalDir: this.#options.portalDir,
-      portalApiCall: this.#options.portalApiCall,
-      onSendMessage: this.#options.onSendMessage,
-      slackActions: this.#options.slackActions,
       mcpSignIn: {
         // A pasted link finishes the sign-in, so a loopback address works for any server.
         start: (p, server) => this.mcpStartSignin(p, server, "http://127.0.0.1:8765/mcp/oauth/callback") as Promise<McpSignInSnapshot>,
         finish: (server, code, state, error, iss) => this.mcpOauthCallback(server, code, state, error, iss),
       },
-      runCronJob: this.#options.runCronJob,
       listPresets: (name) => this.#models.presets(name),
       onProcessExit: this.#options.onProcessExit,
       onSecretRequest: async (req) => {
         const ask = this.#activeAsks.get(req.sessionId);
-        if (!ask) throw new Error("No portal client is attached to this turn");
+        if (!ask) throw new Error("No client is attached to this turn");
         const already = vault.about(req.name) !== null;
         const raw = await ask({
           method: "secret",
@@ -240,7 +219,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     await existing.mcp.shutdown().catch(() => undefined);
   }
 
-  async #handleSlashCommand(request: TurnRequest, ctx: ProfileContext): Promise<TurnOutput | null> {
+  async #handleSlashCommand(request: TurnRequest, ctx: ProfileContext, policy: TurnPolicy): Promise<TurnOutput | null> {
     const trimmed = request.text.trim().replace(/^!model(?=\s|$)/, "/model");
     if (!trimmed.startsWith("/")) return null;
     const [cmd, ...rest] = trimmed.split(/\s+/);
@@ -271,7 +250,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         store: this.#runtime.store,
         sessionId: request.session.id,
         routes,
-        systemPrompt: await this.#sessionPrompt(request, ctx),
+        systemPrompt: await this.#sessionPrompt(request, ctx, policy),
         contextWindow: (await this.#models.catalog.options(ctx, routes[0]!.provider, routes[0]!.model)).contextWindow,
         force: true,
         keepRatio: 0.25,
@@ -280,12 +259,12 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       return { text: summary.compacted ? "compacted older turns into a summary." : "nothing needed compaction.", outcome: "success" };
     }
 
-    if (cmd === "/handoff" && !this.#handoffSettings(ctx, request.session.source, await this.#guest(request))) {
+    if (cmd === "/handoff" && !this.#handoffSettings(ctx, request.session.source, policy.guest)) {
       return { text: "handoff is off for this chat.", outcome: "failure" };
     }
 
     if (cmd === "/model") {
-      if (await this.#guest(request)) return { text: "preset selection is owner-only.", outcome: "failure" };
+      if (policy.guest) return { text: "preset selection is owner-only.", outcome: "failure" };
       if (arg.toLowerCase() === "reset") {
         await this.setSessionModel(request.profile, request.session.id, { reset: true });
         return { text: "reset this chat to the profile default.", outcome: "success" };
@@ -307,7 +286,6 @@ class WiredAgentFacade implements AgentRuntimeFacade {
 
   /** Each `/skill:<name>` in the message loads that skill into the turn, kept out of the chat's view. */
   async #loadNamedSkills(request: TurnRequest, ctx: ProfileContext): Promise<void> {
-    if (await this.#guest(request)) return;
     const names = new Set([...request.text.matchAll(SKILL_REF)].map(m => m[1]!));
     for (const name of names) {
       if (!ctx.skills.find(name)) continue;
@@ -353,40 +331,21 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     return isPostgresUrl(target) || !existsSync(target) ? undefined : target;
   }
 
-  /** A Discord chat a guest opened; it gets no tools, skills or owner-only instructions. */
-  async #guest(request: TurnRequest): Promise<boolean> {
-    return request.session.source === "discord" && discordGuest(request.session.user_id, await this.#runtime.access.get(request.profile, "discord-owners"));
+  #toolSpecs(request: TurnRequest, ctx: ProfileContext, specs: ToolSchemaSpec[], policy: TurnPolicy): ToolSchemaSpec[] {
+    if (policy.guest) return specs.filter(spec => policy.tools.has(spec.name));
+    return filterToolsForToolsets(specs, request.enabledToolsets, Object.keys(ctx.config.mcp_servers ?? {}), this.#options.toolsets);
   }
 
-  /** The turn as it runs: a guest's turn has every toolset removed. */
-  #scoped(turn: TurnRequest, guest: boolean): TurnRequest {
-    return guest ? { ...turn, enabledToolsets: [] } : turn;
-  }
-
-  /** The tools a turn may see and call: a guest gets only GUEST_TOOLS, by name. */
-  #toolSpecs(request: TurnRequest, ctx: ProfileContext, specs: ToolSchemaSpec[], guest: boolean): ToolSchemaSpec[] {
-    if (!guest) return filterToolsForToolsets(specs, request.enabledToolsets, Object.keys(ctx.config.mcp_servers ?? {}));
-    return specs.filter(spec => GUEST_TOOLS.has(spec.name));
-  }
-
-  async #sessionPrompt(request: TurnRequest, ctx: ProfileContext): Promise<string> {
-    const slack = slackSettings(ctx.config);
-    const channel = (request.session.chat_id ?? "").split(":")[0]!;
-    const guest = await this.#guest(request);
-    const extra =
-      request.session.source === "portal"
-        ? "You are chatting in the user's private Nako Portal app. The user tags chats as @session:<id> (read it with session_search session_id) and chat groups as @group:<id> (read it with group_overview)."
-        : request.session.source === "slack"
-          ? [slackSilenceHint, slackSenderHint, slack.append, slack.channelPrompts[channel]].filter(Boolean).join("\n\n")
-          : request.session.source === "discord"
-            ? [discordSenderHint, guest ? discordGuestHint : ""].filter(Boolean).join("\n\n")
-            : undefined;
-    return this.#runtime.store.sessionPrompt(request.session.id, request.profile, () => buildSystemPrompt({
+  #sessionPrompt(request: TurnRequest, ctx: ProfileContext, policy: TurnPolicy): Promise<string> {
+    const build = () => buildSystemPrompt({
       profileHome: request.profileHome,
-      soul: guest ? request.systemPrompt.split(OWNER_ONLY_MARK)[0]!.trimEnd() : request.systemPrompt,
-      skills: guest ? undefined : ctx.skills,
-      extra: guest ? extra : [extra, LOOKUP_HINT].filter(Boolean).join("\n\n"),
-    }));
+      soul: policy.guest ? request.systemPrompt.split(OWNER_ONLY_MARK)[0]!.trimEnd() : request.systemPrompt,
+      skills: policy.guest ? undefined : ctx.skills,
+      extra: policy.instructions,
+    });
+    // Never reuse an owner snapshot for a restricted turn.
+    if (policy.guest) return Promise.resolve(build());
+    return this.#runtime.store.sessionPrompt(request.session.id, request.profile, build);
   }
 
   /**
@@ -395,7 +354,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
    * in context, as Hermes does at its cache edge.
    */
   async #compactAtCacheEdge(profile: string, sessionId: string): Promise<void> {
-    const ctx = await this.#getContext(profile);
+    const ctx = await this.getContext(profile);
     const session = await this.#runtime.store.getSession(sessionId);
     // A chat that hands off keeps its full history until then.
     if (!session || MACHINE_SOURCES.has(session.source) || this.#handoffSettings(ctx, session.source, false)) return;
@@ -410,13 +369,13 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       .catch(() => undefined);
   }
 
-  #agyHost(request: TurnRequest, ctx: ProfileContext, cwd: string, callbacks: TurnCallbacks, guest: boolean): AgentToolHost {
+  #agyHost(request: TurnRequest, ctx: ProfileContext, cwd: string, callbacks: TurnCallbacks, policy: TurnPolicy): AgentToolHost {
     // A restricted turn runs its selected tools through MCP. The ordinary coding turn
     // gives the provider its workspace and only publishes Nako capabilities over MCP.
     const nativeTools = request.enabledToolsets == null;
     const providerTools = new ToolRegistry();
     const all = ctx.tools.registry.list();
-    const enabled = this.#toolSpecs(request, ctx, all.map(t => ctx.tools.registry.spec(t)), guest);
+    const enabled = this.#toolSpecs(request, ctx, all.map(t => ctx.tools.registry.spec(t)), policy);
     const names = new Set(enabled.map(t => t.name));
     const native = new Set(["file", "terminal", "web", "vision", "code_execution", "todo"]);
     providerTools.registerAll(all.filter(t => names.has(t.name) && !(nativeTools && native.has(TOOLSET_BY_TOOL[t.name] ?? ""))));
@@ -427,7 +386,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         cwd, platform: request.session.source, chatId: request.session.chat_id ?? request.session.id, signal,
       }),
       approve: async (title, args, signal) => {
-        if (request.session.source === "portal" && await this.#runtime.store.getKv(`yolo:portal:${request.profile}:${request.session.chat_id ?? request.session.id}`) === "1") return true;
+        if (!policy.guest && await this.#options.autoApprove?.(request)) return true;
         const answer = await callbacks.ask({ method: "approval", params: {
           description: title, command: JSON.stringify(args), choices: ["once", "deny"],
         } }, signal) as { choice?: string } | null;
@@ -436,13 +395,20 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     };
   }
 
+  async #prepareTurn(turn: TurnRequest) {
+    const ctx = await this.getContext(turn.profile);
+    const policy: TurnPolicy = this.#options.policy ? await this.#options.policy(turn, ctx.config) : { guest: false };
+    const { guest } = policy;
+    const request = guest ? { ...turn, enabledToolsets: [] } : turn;
+    const slash = await this.#handleSlashCommand(request, ctx, policy);
+    if (!slash && !guest) await this.#loadNamedSkills(request, ctx);
+    return { ctx, policy, request, slash };
+  }
+
   async runTurn(turn: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
-    const ctx = await this.#getContext(turn.profile);
-    const guest = await this.#guest(turn);
-    const request = this.#scoped(turn, guest);
-    const slash = await this.#handleSlashCommand(request, ctx);
+    const { ctx, policy, request, slash } = await this.#prepareTurn(turn);
+    const { guest } = policy;
     if (slash) return slash;
-    await this.#loadNamedSkills(request, ctx);
 
     const { pick, preset } = await this.#models.turnPreset(request, ctx, guest);
     const routes = this.#models.resolveRoutes(ctx, pick.provider, pick.model);
@@ -454,13 +420,12 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     }
 
     const cwd = request.workdir || request.session.cwd || ctx.config.terminal?.cwd || process.cwd();
-    const origin = guest ? null : await readTaskOrigin(this.#runtime.store, request.session.id);
     // Read every turn rather than frozen in the prompt snapshot, so a later rule from the requester applies.
-    const systemPrompt = [await span("build prompt", () => this.#sessionPrompt(request, ctx)), origin ? describeTaskOrigin(origin) : ""].filter(Boolean).join("\n\n");
+    const systemPrompt = [await span("build prompt", () => this.#sessionPrompt(request, ctx, policy)), guest ? "" : policy.turnInstructions].filter(Boolean).join("\n\n");
     const reasoningEffort = await span("read chat settings", () => this.#models.resolveEffort(request, ctx, pick.effort));
     const speed = await span("read chat settings", () => this.#models.sessionSpeed(ctx, request.session.id, pick.speed));
     await this.#models.applyRouteOptions(ctx, routes, speed);
-    const specs = this.#toolSpecs(request, ctx, ctx.tools.registry.specs(), guest);
+    const specs = this.#toolSpecs(request, ctx, ctx.tools.registry.specs(), policy);
     const callable = new Set(specs.map(spec => spec.name));
 
     const handoff = await this.#handoffFor(request, ctx, guest);
@@ -474,9 +439,9 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         systemPrompt,
         presetInstructions: this.#models.instructionsFor(preset, routes[0]!),
         tools: specs,
-        agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, cwd, callbacks, guest) : undefined,
+        agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, cwd, callbacks, policy) : undefined,
         executor: {
-          // A call to a tool the turn wasn't given never runs (tool_call reaches the rest through itself).
+          // Enforce the guest allowlist even for calls the model invented. Owners may invoke deferred tools directly.
           execute: (call: ToolCall, toolCtx) => callable.has(call.name) || !guest
             ? ctx.tools.registry.call(call.name, call.arguments, toolCtx)
             : Promise.resolve({ error: `"${call.name}" isn't available here` }),
@@ -494,7 +459,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         signal: request.signal,
         maxTurns: ctx.config.agent?.max_turns ?? 60,
         handoff,
-        checkDelivery: !guest,
+        checkDelivery: guest ? undefined : policy.checkDelivery,
         callbacks: {
           onTextDelta: (delta) => {
             roundText += delta;
@@ -566,7 +531,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
 
   async nameChat(profile: string, session: TurnRequest["session"], text: string): Promise<string | null> {
     if (!text.trim()) return null;
-    const ctx = await this.#getContext(profile);
+    const ctx = await this.getContext(profile);
     const pick = this.#models.turnModel({ session }, ctx);
     let name = "";
     // No sessionId: it would cancel the chat's own cache keep-alives.
@@ -585,99 +550,10 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     return name && name.toUpperCase() !== "NONE" ? name : null;
   }
 
-  // Slack free-response judge
-
-  async judgeSlack(profile: string, input: SlackJudgeInput): Promise<SlackVerdict | null> {
-    const ctx = await this.#getContext(profile);
-    const slack = slackSettings(ctx.config);
-    const pick = await this.#judgePick(profile, ctx, input.sessionId, "slack_judge_preset", input.chatId);
-    const names = await slackNames(this.#runtime.store, profile);
-    const routes = this.#models.resolveRoutes(ctx, pick.provider, pick.model);
-    if (routes.length === 0) return null;
-    const rules = [slack.append, slack.channelPrompts[input.channel]].filter(Boolean).join("\n\n");
-    const prompt = [
-      `[How it reached Nako]\n${input.tagged ? "It tagged Nako." : `It didn't tag Nako. It says one of Nako's names (${names.join(", ") || "none set"}), or it's in a channel Nako watches or a thread Nako is part of.`}`,
-      `[Channel instructions Nako follows here]\n${rules || "(none)"}`,
-      `[Recent messages, oldest first]\n${input.recent || "(none)"}`,
-      `[New message]\n${input.message}`,
-    ].join("\n\n");
-    return this.#verdict(routes, pick.effort, input.sessionId, "slack", SLACK_JUDGE_PROMPT, prompt);
-  }
-
-  async judgeComment(profile: string, input: { sessionId: string; thread: string; text: string }): Promise<SlackVerdict | null> {
-    const ctx = await this.#getContext(profile);
-    const pick = await this.#judgePick(profile, ctx, input.sessionId, "comment_judge_preset");
-    const routes = this.#models.resolveRoutes(ctx, pick.provider, pick.model);
-    if (routes.length === 0) return null;
-    const prompt = `[comment thread so far]\n${input.thread || "(none)"}\n\n[new text]\n${input.text}`;
-    return this.#verdict(routes, pick.effort, input.sessionId, "drive", COMMENT_JUDGE_PROMPT, prompt);
-  }
-
-  async #verdict(routes: ReturnType<ModelService["resolveRoutes"]>, effort: string | undefined, sessionId: string | null, source: string, systemPrompt: string, prompt: string): Promise<SlackVerdict | null> {
-    let text = "";
-    try {
-      for await (const { route, event } of streamWithFallback(routes, {
-        sessionId: sessionId ?? crypto.randomUUID(),
-        source,
-        systemPrompt,
-        messages: [{ role: "user", content: prompt }],
-        maxTokens: 200,
-        reasoningEffort: effort || undefined,
-        signal: AbortSignal.timeout(SLACK_JUDGE_TIMEOUT_MS),
-      })) {
-        if (event.type === "text-delta") text += event.text;
-        else if (event.type === "usage" && sessionId) await this.#runtime.store.recordUsage({ sessionId, model: route.model, provider: route.provider, ...event.usage, cacheable: false });
-      }
-    } catch (error) {
-      console.error(`${source} judge: couldn't decide`, error);
-      return null;
-    }
-    const [first = "", ...rest] = text.trim().split("\n");
-    const verdict = first.trim().toUpperCase();
-    if (verdict !== "RESPOND" && verdict !== "SKIP") return null;
-    return { respond: verdict === "RESPOND", reason: rest.join(" ").trim() };
-  }
-
-  /** The judge's model: the preset picked in Settings, else whatever the chat itself runs on. */
-  async #judgePick(profile: string, ctx: ProfileContext, sessionId: string | null, key: JudgeKey, chatId?: string): Promise<{ provider?: string; model?: string; effort?: string }> {
-    const { presetId } = await this.#judge(profile, key);
-    if (presetId) {
-      const preset = (await this.#models.presets(profile)).find(p => p.id === presetId);
-      if (preset) return preset.pick;
-      console.error(`judge: preset ${presetId} is gone; using the chat's model`);
-    }
-    const session = sessionId ? await this.#runtime.store.getSession(sessionId) : null;
-    if (!session) return chatId ? this.#models.turnModel({ session: { source: "slack", chat_id: chatId, provider: null, model: null } }, ctx) : {};
-    const pick = this.#models.turnModel({ session }, ctx);
-    return { provider: pick.provider, model: pick.model, effort: await this.#models.resolveEffort({ session }, ctx, pick.effort) };
-  }
-
-  async #judge(profile: string, key: JudgeKey): Promise<{ presetId?: string }> {
-    return { presetId: await this.#runtime.store.getKv(`${key}:${profile}`) || undefined };
-  }
-
-  async #setJudge(profile: string, key: JudgeKey, body: unknown): Promise<void> {
-    const parsed = ModelBodySchema.parse(body ?? {});
-    if (!parsed.reset && !parsed.presetId) throw new Error("Pick a preset for the judge");
-    if (parsed.presetId && !(await this.#models.presets(profile)).some(p => p.id === parsed.presetId)) throw new Error("No preset with that ID");
-    await this.#runtime.store.setKv(`${key}:${profile}`, parsed.reset ? "" : parsed.presetId!);
-  }
-
-  async slackJudge(profile: string) {
-    return { ...await this.#judge(profile, "slack_judge_preset"), names: await slackNames(this.#runtime.store, profile) };
-  }
-  async setSlackJudge(profile: string, body: unknown) {
-    const { names } = z.looseObject({ names: z.unknown().optional() }).parse(body ?? {});
-    if (names !== undefined) return setSlackNames(this.#runtime.store, profile, names);
-    return this.#setJudge(profile, "slack_judge_preset", body);
-  }
-  commentJudge(profile: string) { return this.#judge(profile, "comment_judge_preset"); }
-  setCommentJudge(profile: string, body: unknown) { return this.#setJudge(profile, "comment_judge_preset", body); }
-
   // Commands, background processes, and shutdown
 
   async commands(profile: string): Promise<CommandInfo[]> {
-    const ctx = await this.#getContext(profile);
+    const ctx = await this.getContext(profile);
     const skillCommands: CommandInfo[] = ctx.skills.list().map((s) => ({
       name: s.name,
       description: s.description,
@@ -687,7 +563,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   async processes(profile: string, sessionId: string): Promise<unknown[]> {
-    const ctx = await this.#getContext(profile);
+    const ctx = await this.getContext(profile);
     return ctx.tools.terminal
       .list()
       .filter((p) => p.sessionId === sessionId)
@@ -706,7 +582,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 
   async processLog(profile: string, sessionId: string, procId: string, lines = 200): Promise<unknown> {
-    const ctx = await this.#getContext(profile);
+    const ctx = await this.getContext(profile);
     const proc = ctx.tools.terminal.get(procId);
     if (!proc || proc.sessionId !== sessionId) return null;
     const redacted = ctx.tools.terminal.redact(proc.output);
@@ -727,6 +603,6 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   }
 }
 
-export function createAgentFacade(runtime: NakoRuntime, options: AgentFacadeOptions = {}): AgentRuntimeFacade {
-  return new WiredAgentFacade(runtime, options);
+export function createCoreAgent(runtime: CoreRuntime, options: AgentFacadeOptions = {}): CoreFacade {
+  return new CoreAgent(runtime, options);
 }

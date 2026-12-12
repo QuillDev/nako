@@ -13,7 +13,7 @@ mod icons;
 mod links;
 mod model;
 mod state;
-mod theme;
+use nako_rune_ui::theme;
 mod ui;
 mod wire;
 #[cfg(target_arch = "wasm32")]

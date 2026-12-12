@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class NakoActivity : RuneActivity() {
     private var audioBridge: AndroidAudioBridge? = null
     private var settings: FileObserver? = null
+    private var updates: AppUpdate? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Point Rust config/temp lookups at Android's private app storage before Rune loads the cdylib.
@@ -34,6 +35,7 @@ class NakoActivity : RuneActivity() {
             Os.setenv("NAKO_ANDROID_AUDIO_TOKEN", bridge.token, true)
         }
         super.onCreate(savedInstanceState)
+        updates = AppUpdate(this).apply { startWatching() }
     }
 
     override fun onResume() {
@@ -72,6 +74,8 @@ class NakoActivity : RuneActivity() {
     }
 
     override fun onDestroy() {
+        updates?.stopWatching()
+        updates = null
         audioBridge?.close()
         audioBridge = null
         super.onDestroy()

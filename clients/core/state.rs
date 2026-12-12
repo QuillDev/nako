@@ -1071,6 +1071,25 @@ impl AppState {
         if install_server {
             self.server_release_error = None;
         }
+        // Android owns the confirmation and can return without installing. Leave
+        // the update ready for another tap instead of blocking on a desktop restart.
+        #[cfg(target_os = "android")]
+        if let Some((version, staged_path)) = &app_ready {
+            self.save_session_state();
+            if !std::path::Path::new(staged_path).is_file() {
+                self.app_update = AppUpdateState::Idle;
+                self.check_app_update();
+                return;
+            }
+            if let Err(e) = std::fs::write(std::env::temp_dir().join("install.request"), version) {
+                self.banner_error = Some(format!("Couldn't start Android update: {e}"));
+                return;
+            }
+            if install_server {
+                self.send_cmd(BackendCmd::StartServerReleaseUpdate);
+            }
+            return;
+        }
         if let Some((version, staged_path)) = app_ready {
             self.save_session_state();
             self.app_update = AppUpdateState::Installing {
@@ -3863,6 +3882,10 @@ impl AppState {
             }
 
             BackendEvent::AppUpdate(update) => {
+                // A delayed reset from a manual check must not clear a newer download.
+                if update == AppUpdateState::Idle && self.app_update != AppUpdateState::UpToDate {
+                    return;
+                }
                 if matches!(self.app_update, AppUpdateState::Installing { .. })
                     && let AppUpdateState::Error(ref msg) = update
                 {

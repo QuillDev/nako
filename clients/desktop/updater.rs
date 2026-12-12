@@ -1,7 +1,8 @@
 //! Native self-updater for `nako-desktop-rune`.
 //!
-//! Fetches the channel manifest (`latest.json`), downloads the platform zip,
+//! Fetches the channel manifest (`latest.json`), downloads the platform archive,
 //! verifies its minisign signature against the baked-in updater public key,
+//! hands verified APKs to Android on confirmation, or on desktop
 //! stages the extracted binary (or macOS `.app` bundle) beside the running
 //! installation, and swaps + relaunches atomically when the user confirms.
 
@@ -55,6 +56,10 @@ pub fn current_version() -> &'static str {
 
 /// Platform key in `latest.json` for this build target.
 pub fn current_platform() -> Option<&'static str> {
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    {
+        Some("android-arm64")
+    }
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
         Some("windows-x64")
@@ -72,6 +77,7 @@ pub fn current_platform() -> Option<&'static str> {
         Some("macos-x64")
     }
     #[cfg(not(any(
+        all(target_os = "android", target_arch = "aarch64"),
         all(target_os = "windows", target_arch = "x86_64"),
         all(target_os = "linux", target_arch = "x86_64"),
         all(target_os = "macos", target_arch = "aarch64"),
@@ -697,9 +703,23 @@ pub async fn check_and_stage_for(
 
     let safe_ver = sanitize_version_for_filename(candidate);
 
+    // Android can restart the process while the user grants install permission.
+    // Reuse the private cache only after verifying it against this release.
+    let apk = platform == "android-arm64";
+    if apk
+        && let Ok(bytes) = fs::read(target_exe)
+        && verify_minisign_signature(&bytes, &asset.signature, pubkey, Some(candidate)).is_ok()
+    {
+        return Ok(CheckOutcome::Ready {
+            version: candidate.to_owned(),
+            notes,
+            staged_path: target_exe.to_owned(),
+        });
+    }
+
     on_downloading(candidate.to_owned());
 
-    let dl = client
+    let mut dl = client
         .get(&asset.url)
         .header(reqwest::header::CACHE_CONTROL, "no-cache")
         .send()
@@ -711,12 +731,16 @@ pub async fn check_and_stage_for(
             dl.status().as_u16()
         ));
     }
-    let zip_bytes = dl
-        .bytes()
+    let mut zip_bytes = Vec::new();
+    while let Some(chunk) = dl
+        .chunk()
         .await
-        .map_err(|e| format!("Failed reading update download: {e}"))?;
-    if zip_bytes.len() > MAX_ARCHIVE_BYTES {
-        return Err("Downloaded update exceeds safety size limit".into());
+        .map_err(|e| format!("Failed reading update download: {e}"))?
+    {
+        if zip_bytes.len() + chunk.len() > MAX_ARCHIVE_BYTES {
+            return Err("Downloaded update exceeds safety size limit".into());
+        }
+        zip_bytes.extend_from_slice(&chunk);
     }
     if let Some(expected_size) = asset.size
         && zip_bytes.len() as u64 != expected_size
@@ -737,6 +761,18 @@ pub async fn check_and_stage_for(
 
     // Verify cryptographic signature BEFORE parsing or extracting the archive.
     verify_minisign_signature(&zip_bytes, &asset.signature, pubkey, Some(candidate))?;
+
+    if apk {
+        let part = target_exe.with_extension("part");
+        fs::write(&part, &zip_bytes)
+            .and_then(|()| fs::rename(&part, target_exe))
+            .map_err(|e| format!("Couldn't save Android update: {e}"))?;
+        return Ok(CheckOutcome::Ready {
+            version: candidate.to_owned(),
+            notes,
+            staged_path: target_exe.to_owned(),
+        });
+    }
 
     let stage_as_bundle = target_bundle.is_some()
         && parse_zip_entries(&zip_bytes)
@@ -806,6 +842,9 @@ pub async fn check_and_stage(
     let Some(platform) = current_platform() else {
         return Ok(CheckOutcome::UpToDate);
     };
+    #[cfg(target_os = "android")]
+    let target_exe = std::env::temp_dir().join("update.apk");
+    #[cfg(not(target_os = "android"))]
     let target_exe = std::env::current_exe()
         .map_err(|e| format!("Couldn't resolve running executable path: {e}"))?;
     let client = reqwest::Client::builder()

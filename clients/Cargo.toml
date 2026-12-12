@@ -35,6 +35,9 @@ embed-resource = "3"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 dirs = "6"
+crc32fast = "1"
+flate2 = "1"
+minisign-verify = "0.3"
 rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 sha2 = "0.10"
@@ -44,9 +47,6 @@ tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 [target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))'.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "e5e151dadc258a194537bc63138b71a82318764d", default-features = false, features = ["native-file-dialog"] }
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "e5e151dadc258a194537bc63138b71a82318764d" }
-crc32fast = "1"
-flate2 = "1"
-minisign-verify = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "e5e151dadc258a194537bc63138b71a82318764d", default-features = false, features = ["dbus", "wayland-csd-frame", "wayland-csd-title", "x11"] }

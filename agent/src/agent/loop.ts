@@ -144,7 +144,6 @@ export type RunTurnOptions = {
   maxRepeatedErrors?: number;
   maxTokens?: number;
   reasoningEffort?: string;
-  serviceTier?: string;
   compaction?: false | { contextWindow?: number; thresholdRatio?: number; keepRatio?: number };
   /**
    * Hand off to a new thread at the compaction line instead of compacting. \`now\` hands off on the
@@ -403,7 +402,7 @@ class TurnRunner {
     const { conversation } = splitHistory(rows);
     let reason = this.#handoffReason;
     const compaction = this.#opts.compaction || {};
-    const modelWindow = compaction.contextWindow ?? contextWindowFor(routes[0].model);
+    const modelWindow = compaction.contextWindow ?? routes[0].contextWindow ?? contextWindowFor(routes[0].model);
     const tokens = await this.#nextRequestTokens(rows);
     if (reason === undefined) {
       // The same line compaction uses. Handing off a chat that is one huge message frees nothing.
@@ -464,7 +463,7 @@ class TurnRunner {
     const routes = this.#routes;
     if (compaction === false || !routes[0]) return false;
     const settings = compaction ?? {};
-    const modelWindow = settings.contextWindow ?? contextWindowFor(routes[0].model);
+    const modelWindow = settings.contextWindow ?? routes[0].contextWindow ?? contextWindowFor(routes[0].model);
     try {
       const result = await span("check compaction", () => compactIfNeeded({
         store: this.#opts.store,
@@ -532,7 +531,6 @@ class TurnRunner {
       agentHost: this.#opts.agentHost,
       maxTokens: this.#opts.maxTokens,
       reasoningEffort: this.#opts.reasoningEffort,
-      serviceTier: this.#opts.serviceTier,
       signal: this.#opts.signal,
     };
   }

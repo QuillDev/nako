@@ -56,7 +56,6 @@ export type ProfileContext = {
   skills: SkillsStore;
   tools: BuiltinTools;
   mcp: McpManager;
-  modelsCache: { at: number; rows: Array<{ provider: string; label: string; models: string[] }> } | null;
 };
 
 export type AgentFacadeOptions = {

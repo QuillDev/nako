@@ -82,7 +82,6 @@ function gatewayChanged(hub: Hub, store: Store, stateDb: StateDbPool, inspector:
           console.warn(`portal: can't show saved profile ${String(saved)}; showing the default`, error);
         }
       }
-      hub.invalidateModels();
       hub.connected = true;
       try {
         await chatRefs.migrate(await stateDb.portalState());
@@ -102,7 +101,6 @@ function gatewayChanged(hub: Hub, store: Store, stateDb: StateDbPool, inspector:
       return;
     }
     hub.connected = false;
-    hub.invalidateModels();
     hub.running.clear();
     hub.turnSessions.clear();
     hub.commandTurns.clear();

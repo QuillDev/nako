@@ -158,6 +158,9 @@ pub enum BackendCmd {
         session: String,
         pick: ModelSelection,
     },
+    LoadDefaultModel {
+        force_refresh: bool,
+    },
     SetDefaultModel {
         pick: ModelSelection,
     },
@@ -693,6 +696,8 @@ pub(crate) struct SessionCreds {
     #[cfg(not(target_arch = "wasm32"))]
     cookie: Option<String>,
     http: reqwest::Client,
+    // Keep a slower page read from overwriting a refresh or a saved default.
+    default_model_lock: tokio::sync::Mutex<()>,
 }
 
 async fn fetch_chat_file(
@@ -739,6 +744,7 @@ impl SessionCreds {
             origin: origin.trim_end_matches('/').to_owned(),
             cookie,
             http,
+            default_model_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -747,6 +753,7 @@ impl SessionCreds {
         Self {
             origin: origin.trim_end_matches('/').to_owned(),
             http: reqwest::Client::new(),
+            default_model_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1746,11 +1753,18 @@ async fn run_worker(
                 }
             }
 
+            BackendCmd::LoadDefaultModel { force_refresh } => {
+                if let Some(c) = creds.clone() {
+                    spawn_default_model_load(c, emit.clone(), force_refresh);
+                }
+            }
+
             BackendCmd::SetDefaultModel { pick } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
                         let body = serde_json::to_value(&pick).unwrap_or_else(|_| json!({}));
+                        let _guard = c.default_model_lock.lock().await;
                         match c.post_json::<ModelChoice>("/api/model", body).await {
                             Ok(choice) => emit(BackendEvent::DefaultModelLoaded(choice)),
                             Err(e) => emit(BackendEvent::Error(e)),
@@ -3586,6 +3600,26 @@ async fn run_app_update_check(
     busy.store(false, Ordering::Release);
 }
 
+fn spawn_default_model_load(
+    c: std::sync::Arc<SessionCreds>,
+    emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
+    force_refresh: bool,
+) {
+    spawn_task(async move {
+        let _guard = c.default_model_lock.lock().await;
+        let result = if force_refresh {
+            c.post_json("/api/model/refresh", json!({})).await
+        } else {
+            c.get_json("/api/model").await
+        };
+        match result {
+            Ok(choice) => emit(BackendEvent::DefaultModelLoaded(choice)),
+            Err(e) if force_refresh => emit(BackendEvent::Error(e)),
+            Err(_) => {}
+        }
+    });
+}
+
 fn spawn_initial_loads(
     c: std::sync::Arc<SessionCreds>,
     emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
@@ -3615,13 +3649,7 @@ fn spawn_initial_loads(
         }
     });
 
-    let c3 = c.clone();
-    let e3 = emit.clone();
-    spawn_task(async move {
-        if let Ok(choice) = c3.get_json::<ModelChoice>("/api/model").await {
-            e3(BackendEvent::DefaultModelLoaded(choice));
-        }
-    });
+    spawn_default_model_load(c.clone(), emit.clone(), false);
 
     let c4 = c.clone();
     let e4 = emit.clone();

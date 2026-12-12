@@ -9,7 +9,7 @@ import { AuthLoader } from "../providers/auth.ts";
 import { MACHINE_SOURCES } from "../providers/claude-cache-warmer.ts";
 import type { ClaudePool } from "../providers/claude-pool.ts";
 import { ClaudeResets } from "../providers/claude-resets.ts";
-import { contextWindowFor, ProviderRegistry, streamWithFallback } from "../providers/registry.ts";
+import { ProviderRegistry, streamWithFallback } from "../providers/registry.ts";
 import { ProviderSignIns } from "../providers/signin.ts";
 import type { AgentToolHost, ToolCall, ToolSchemaSpec } from "../providers/types.ts";
 import type { AgentRuntimeFacade, CommandInfo, NakoRuntime, SlackJudgeInput, SlackVerdict, TurnCallbacks, TurnOutput, TurnRequest } from "../runtime.ts";
@@ -125,7 +125,6 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   #reloadAuth(): void {
     this.#auth?.reload();
     this.#claudePool?.invalidate();
-    for (const ctx of this.#contexts.values()) ctx.modelsCache = null;
   }
 
   async #getContext(profile: string): Promise<ProfileContext> {
@@ -212,7 +211,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
       fetch: this.#options.fetch,
     });
 
-    ctx = { profile, profileHome, config, env, auth, registry, claudeResets: this.#claudeResets, skills, tools, mcp, modelsCache: null };
+    ctx = { profile, profileHome, config, env, auth, registry, claudeResets: this.#claudeResets, skills, tools, mcp };
     this.#useModuleTools(ctx);
     this.#contexts.set(profile, ctx);
 
@@ -273,7 +272,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         sessionId: request.session.id,
         routes,
         systemPrompt: await this.#sessionPrompt(request, ctx),
-        contextWindow: contextWindowFor(routes[0]!.model),
+        contextWindow: (await this.#models.catalog.options(ctx, routes[0]!.provider, routes[0]!.model)).contextWindow,
         force: true,
         keepRatio: 0.25,
         signal: request.signal,
@@ -402,7 +401,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     if (!session || MACHINE_SOURCES.has(session.source) || this.#handoffSettings(ctx, session.source, false)) return;
     const routes = this.#models.resolveRoutes(ctx, session.provider, session.model);
     if (routes.length === 0) return;
-    const contextWindow = contextWindowFor(routes[0]!.model);
+    const contextWindow = (await this.#models.catalog.options(ctx, routes[0]!.provider, routes[0]!.model)).contextWindow;
     const systemPrompt = await this.#runtime.store.getKv(`nako_prompt:${JSON.stringify([profile, sessionId])}`) ?? "";
     const { summaries, conversation } = splitHistory(await this.#runtime.store.getMessages(sessionId, { activeOnly: true }));
     const tokens = estimateTokens([...summaryMessages(summaries), ...conversation.map(row => rowToMessage(row))], systemPrompt);
@@ -459,7 +458,8 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     // Read every turn rather than frozen in the prompt snapshot, so a later rule from the requester applies.
     const systemPrompt = [await span("build prompt", () => this.#sessionPrompt(request, ctx)), origin ? describeTaskOrigin(origin) : ""].filter(Boolean).join("\n\n");
     const reasoningEffort = await span("read chat settings", () => this.#models.resolveEffort(request, ctx, pick.effort));
-    const serviceTier = await span("read chat settings", () => this.#models.sessionTier(ctx, request.session.id, routes[0]!, pick.speed));
+    const speed = await span("read chat settings", () => this.#models.sessionSpeed(ctx, request.session.id, pick.speed));
+    await this.#models.applyRouteOptions(ctx, routes, speed);
     const specs = this.#toolSpecs(request, ctx, ctx.tools.registry.specs(), guest);
     const callable = new Set(specs.map(spec => spec.name));
 
@@ -491,7 +491,6 @@ class WiredAgentFacade implements AgentRuntimeFacade {
         steering: request.steering,
         shouldPause: request.shouldPause,
         reasoningEffort,
-        serviceTier,
         signal: request.signal,
         maxTurns: ctx.config.agent?.max_turns ?? 60,
         handoff,
@@ -545,7 +544,7 @@ class WiredAgentFacade implements AgentRuntimeFacade {
   setProviderKey(profile: string, slug: string, value: string) { return this.#providers.setProviderKey(profile, slug, value); }
   removeProviderKey(profile: string, slug: string) { return this.#providers.removeProviderKey(profile, slug); }
 
-  models(profile: string) { return this.#models.models(profile); }
+  models(profile: string, forceRefresh = false) { return this.#models.models(profile, forceRefresh); }
   model(profile: string) { return this.#models.model(profile); }
   modelOptions(profile: string, provider: string, model: string) { return this.#models.modelOptions(profile, provider, model); }
   setModelOptions(profile: string, body: unknown) { return this.#models.setModelOptions(profile, body); }

@@ -1,4 +1,5 @@
 /** Model catalog, preset resolution, per-profile/per-session model options, and model-switch handoff tracking. */
+import { ModelCatalog } from "./model-catalog.ts";
 import { slackSettings } from "../config/index.ts";
 import { canonicalProviderId, type ModelRoute, PROVIDERS } from "../providers/registry.ts";
 import type { NakoRuntime, TurnRequest } from "../runtime.ts";
@@ -12,28 +13,17 @@ import {
   SwitchSchema,
 } from "./profile-context.ts";
 
-const EFFORT_PROVIDERS = new Set(["anthropic", "claude-subscription", "openai", "openai-codex"]);
-const MODELS_TTL_MS = 60_000;
-
-export function optionsFor(provider: string, model: string): { efforts: string[]; speeds: string[] } {
-  return {
-    efforts: EFFORT_PROVIDERS.has(canonicalProviderId(provider)) ? ["low", "medium", "high"] : [],
-    speeds: canonicalProviderId(provider) !== "openai-codex" ? []
-      : /^gpt-6\.2-(sol|astra)$/.test(model) ? ["normal", "fast", "ultrafast"]
-      : model === "gpt-6.3-astra" ? ["normal", "fast"]
-      : [],
-  };
-}
-
 export class ModelService {
   readonly #runtime: NakoRuntime;
   readonly #options: AgentFacadeOptions;
+  readonly catalog: ModelCatalog;
   readonly #access: ContextAccess;
 
   constructor(runtime: NakoRuntime, options: AgentFacadeOptions, access: ContextAccess) {
     this.#runtime = runtime;
     this.#options = options;
     this.#access = access;
+    this.catalog = new ModelCatalog(runtime.store, options.baseUrls);
   }
 
   resolveRoutes(ctx: ProfileContext, overrideProvider?: string | null, overrideModel?: string | null): ModelRoute[] {
@@ -106,10 +96,12 @@ export class ModelService {
     return await this.#runtime.store.getKv(`session_speed:${sessionId}`) || channelSpeed || this.profileSpeed(ctx);
   }
 
-  async sessionTier(ctx: ProfileContext, sessionId: string, route: ModelRoute, channelSpeed?: string) {
-    const speed = await this.sessionSpeed(ctx, sessionId, channelSpeed);
-    if (!optionsFor(route.provider, route.model).speeds.includes(speed) || speed === "normal") return undefined;
-    return speed === "fast" ? "priority" : speed;
+  async applyRouteOptions(ctx: ProfileContext, routes: ModelRoute[], speed: string) {
+    await Promise.all(routes.map(async route => {
+      const options = await this.catalog.options(ctx, route.provider, route.model);
+      route.contextWindow = options.contextWindow;
+      if (speed !== "normal" && options.speeds.includes(speed)) route.serviceTier = speed === "fast" ? "priority" : speed;
+    }));
   }
 
   async presets(profile: string): Promise<PresetEntry[]> {
@@ -149,29 +141,14 @@ export class ModelService {
     return { pick, preset: id ? (await this.presets(request.profile)).find(p => p.id === id) : undefined };
   }
 
-  async models(profile: string): Promise<Array<{ provider: string; label: string; models: string[] }>> {
+  async models(profile: string, forceRefresh = false) {
     const ctx = await this.#access.getContext(profile);
-    if (ctx.modelsCache && Date.now() - ctx.modelsCache.at < MODELS_TTL_MS) {
-      return ctx.modelsCache.rows;
-    }
-    const configured = ctx.registry.status().filter((p) => p.configured);
-    const rows = await Promise.all(
-      configured.map(async (p) => {
-        let models = p.models.map((m) => m.id);
-        if (models.length === 0) {
-          try {
-            const fetched = await Promise.race([ctx.registry.listModels(p.id), Bun.sleep(4000).then(() => [])]);
-            models = fetched.map((m) => m.id).slice(0, 60);
-          } catch {
-            models = [];
-          }
-        }
-        return { provider: p.id, label: p.label, models };
-      }),
-    );
-    const nonEmpty = rows.filter((r) => r.models.length > 0);
-    ctx.modelsCache = { at: Date.now(), rows: nonEmpty };
-    return nonEmpty;
+    const configured = ctx.registry.status().filter(p => p.configured);
+    const rows = await Promise.all(configured.map(async ({ id, label }) => {
+      const catalog = await this.catalog.list(ctx, id, forceRefresh ? "force" : "list");
+      return { provider: id, label, models: catalog.map(m => m.id), catalog };
+    }));
+    return rows.filter(row => row.models.length > 0);
   }
 
   async model(profile: string): Promise<unknown> {
@@ -183,13 +160,13 @@ export class ModelService {
       presetId: await this.#runtime.store.getKv(`profile_preset:${profile}`) || undefined,
       ...(effort ? { effort } : {}),
       speed: this.profileSpeed(ctx),
-      ...optionsFor(cur.provider, cur.model),
+      ...await this.catalog.options(ctx, cur.provider, cur.model, "list"),
       cacheRates6h: await this.#runtime.store.portalCacheRates(profile),
     };
   }
 
-  modelOptions(_profile: string, provider: string, model: string): Promise<unknown> {
-    return Promise.resolve(optionsFor(provider, model));
+  async modelOptions(profile: string, provider: string, model: string): Promise<unknown> {
+    return this.catalog.options(await this.#access.getContext(profile), provider, model, "list");
   }
 
   async setModelOptions(profile: string, body: unknown): Promise<void> {
@@ -236,14 +213,15 @@ export class ModelService {
       presetId: await this.presetId(profile, id, Boolean(session.model || session.provider)),
       overridden: Boolean(session.model || session.provider || savedEffort),
       speed: await this.sessionSpeed(ctx, id),
-      ...optionsFor(provider, model),
+      ...await this.catalog.options(ctx, provider, model),
     };
   }
 
   /** Keeps `model` when `provider` offers it, otherwise that provider's first model. */
-  async #modelOffered(profile: string, provider: string, model: string): Promise<string> {
-    const offered = (await this.models(profile)).find((row) => row.provider === provider)?.models ?? [];
-    return offered.length === 0 || offered.includes(model) ? model : offered[0]!;
+  async #modelOffered(ctx: ProfileContext, provider: string, model: string): Promise<string> {
+    if (!ctx.auth.peek(provider)) return model;
+    const offered = await this.catalog.list(ctx, provider);
+    return offered.length === 0 || offered.some(row => row.id === model) ? model : offered[0]!.id;
   }
 
   async setSessionModel(profile: string, sessionId: string, body: unknown): Promise<unknown> {
@@ -262,7 +240,7 @@ export class ModelService {
     } else {
       const provider = parsed.provider ? canonicalProviderId(parsed.provider) : (session.provider ?? def.provider);
       const kept = session.model ?? def.model;
-      const model = parsed.model ?? (parsed.provider ? await this.#modelOffered(profile, provider, kept) : kept);
+      const model = parsed.model ?? (parsed.provider ? await this.#modelOffered(ctx, provider, kept) : kept);
       if (!model) throw new Error("Pick a model");
       await this.#runtime.store.setSessionModel(id, model, provider);
       if (parsed.speed !== undefined) await this.#runtime.store.setKv(`session_speed:${id}`, parsed.speed);

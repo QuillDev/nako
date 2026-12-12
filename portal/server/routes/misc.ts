@@ -22,8 +22,9 @@ export function miscRoutes(store: Store, origin: Origin, hub: MiscHub, services:
   };
   const secret = (name: unknown) => connected(hub).secret(name);
 
-  const model = async () => {
-    const [current, providers] = await Promise.all([hub.backend("model"), hub.models()]);
+  const model = async (forceRefresh = false) => {
+    const providers = await hub.models(forceRefresh);
+    const current = await hub.backend("model");
     if (!isRecord(current)) throw httpError(404, "model-controls is not enabled");
     return json({ ...current, providers });
   };
@@ -36,7 +37,8 @@ export function miscRoutes(store: Store, origin: Origin, hub: MiscHub, services:
   const commentJudge = judgeOf("comment_judge", "The comment judge isn't available here");
 
   return {
-    "GET /api/model": auth(model),
+    "GET /api/model": auth(() => model()),
+    "POST /api/model/refresh": auth(() => model(true)),
     "POST /api/model": auth(async (request) => {
       await model();
       await hub.backend("set_model_options", await readJson(request));

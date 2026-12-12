@@ -40,6 +40,22 @@ function claudeCodeVersion(): string {
   return detectedClaudeVersion;
 }
 
+export function anthropicHeaders(cred: Credential, version?: string): Record<string, string> {
+  const headers: Record<string, string> = { "anthropic-version": "2023-06-01" };
+  if (cred.kind === "api-key") {
+    headers["x-api-key"] = cred.apiKey;
+    headers["anthropic-beta"] = COMMON_BETAS.join(",");
+  } else if (cred.kind === "oauth") {
+    headers.authorization = `Bearer ${cred.accessToken}`;
+    headers["anthropic-beta"] = [...COMMON_BETAS, ...OAUTH_BETAS].join(",");
+    headers["user-agent"] = `claude-code/${version ?? claudeCodeVersion()} (external, cli)`;
+    headers["x-app"] = "cli";
+  } else {
+    throw new Error("Anthropic needs an API key or an OAuth token");
+  }
+  return headers;
+}
+
 /** Native ids for the API: Nako's `[1m]` context suffix is a routing hint, not part of the model id. */
 export function anthropicModelId(model: string): string {
   return model.replace(/\[1m\]$/, "");
@@ -135,22 +151,6 @@ export class AnthropicClient implements ProviderClient {
     this.#claudeCodeVersion = options.claudeCodeVersion;
   }
 
-  #headers(cred: Credential): Record<string, string> {
-    const headers: Record<string, string> = { "anthropic-version": "2023-06-01", accept: "text/event-stream" };
-    if (cred.kind === "api-key") {
-      headers["x-api-key"] = cred.apiKey;
-      headers["anthropic-beta"] = COMMON_BETAS.join(",");
-    } else if (cred.kind === "oauth") {
-      headers.authorization = `Bearer ${cred.accessToken}`;
-      headers["anthropic-beta"] = [...COMMON_BETAS, ...OAUTH_BETAS].join(",");
-      headers["user-agent"] = `claude-code/${this.#claudeCodeVersion ?? claudeCodeVersion()} (external, cli)`;
-      headers["x-app"] = "cli";
-    } else {
-      throw new Error("Anthropic needs an API key or an OAuth token");
-    }
-    return headers;
-  }
-
   buildBody(req: CompletionRequest, oauth: boolean): Record<string, unknown> {
     const converted = toAnthropicMessages(req.messages, oauth);
     const systemTexts = [...(oauth ? [CLAUDE_CODE_SYSTEM_PREFIX] : []), ...(req.systemPrompt ? [req.systemPrompt] : []), ...converted.system];
@@ -197,7 +197,9 @@ export class AnthropicClient implements ProviderClient {
     for (let attempt = 0; ; attempt++) {
       const oauth = cred.kind === "oauth";
       try {
-        const res = await postJson(this.#fetch, this.id, `${this.#baseUrl}/v1/messages`, this.#headers(cred), this.buildBody(prepared, oauth), req.signal);
+        const res = await postJson(this.#fetch, this.id, `${this.#baseUrl}/v1/messages`, {
+          ...anthropicHeaders(cred, this.#claudeCodeVersion), accept: "text/event-stream",
+        }, this.buildBody(prepared, oauth), req.signal);
         return { res, oauth };
       } catch (error) {
         if (attempt === 0 && error instanceof ProviderHttpError && error.status === 401 && this.#credentials.refresh) {

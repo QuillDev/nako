@@ -257,6 +257,7 @@ export class AuthLoader {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json", "user-agent": userAgent },
       body: new URLSearchParams(form).toString(),
+      signal: AbortSignal.timeout(10_000),
     });
     const text = await res.text();
     // Never echo the response body: on success it holds the new tokens.

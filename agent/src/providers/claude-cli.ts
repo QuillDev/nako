@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type { SessionStore } from "../db/sessions.ts";
 import { createHash } from "node:crypto";
 import { type ChildProcessByStdio, spawn } from "node:child_process";
@@ -42,24 +43,35 @@ function loginEnvironment(credential: Credential, maxTokens?: number): NodeJS.Pr
   return env;
 }
 
-async function probeUsage(command: string, account: Credential) {
-  const request = { type: "control_request", request_id: "usage", request: { subtype: "get_usage", skip_behaviors: true } };
+async function queryCli(command: string, account: Credential, requestId: string, requestBody: object): Promise<unknown> {
+  const request = { type: "control_request", request_id: requestId, request: requestBody };
   const proc = Bun.spawn([command, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
     "--strict-mcp-config", "--tools", "", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"],
     { env: loginEnvironment(account), cwd: tmpdir(), stdin: new Blob([JSON.stringify(request) + "\n"]), stdout: "pipe", stderr: "ignore" });
   const timer = setTimeout(() => proc.kill("SIGKILL"), 5000);
   try {
     const text = await new Response(proc.stdout).text();
-    if (await proc.exited !== 0) return [];
+    if (await proc.exited !== 0) return;
     for (const line of text.trim().split("\n")) {
       const row = JSON.parse(line);
-      if (row.type === "control_response" && row.response?.request_id === "usage") {
-        return usageWindows(row.response.response?.rate_limits ?? {});
+      if (row.type === "control_response" && row.response?.request_id === requestId) {
+        return row.response.response;
       }
     }
-    return [];
   } finally { clearTimeout(timer); }
 }
+
+async function probeUsage(command: string, account: Credential) {
+  const reply = await queryCli(command, account, "usage", { subtype: "get_usage", skip_behaviors: true });
+  const parsed = z.object({ rate_limits: z.record(z.string(), z.unknown()) }).safeParse(reply);
+  return parsed.success ? usageWindows(parsed.data.rate_limits) : [];
+}
+
+const CliCatalog = z.object({ models: z.array(z.object({
+  value: z.string().min(1), resolvedModel: z.string().min(1).nullish(), displayName: z.string(),
+  contextWindow: z.number().int().positive().optional(),
+  supportsEffort: z.boolean().optional(), supportedEffortLevels: z.array(z.string()).optional(),
+})) });
 
 const ACCOUNT_ERRORS: Record<string, number> = { authentication_failed: 401, billing_error: 402, rate_limit: 429 };
 const FIVE_MINUTES_MS = 300_000;
@@ -193,6 +205,18 @@ export class ClaudeCliClient implements ProviderClient {
   readonly warmer = new ClaudeCacheWarmer(req => this.keepAlive(req));
   constructor(readonly auth: AuthLoader, readonly command = "claude", private readonly accounts?: ClaudeAccountStore, pool?: ClaudePool) {
     this.pool = pool ?? new ClaudePool(account => probeUsage(command, account));
+  }
+
+  async listModels() {
+    const account = this.auth.peek(this.id);
+    if (!account) return [];
+    const reply = await queryCli(this.command, account, "models", { subtype: "initialize" });
+    return CliCatalog.parse(reply).models.filter(row => row.value !== "default").map(row => ({
+      id: row.value.endsWith("[1m]") ? row.value : row.resolvedModel ?? row.value,
+      name: row.displayName,
+      contextWindow: row.contextWindow,
+      efforts: row.supportsEffort === false ? [] : row.supportedEffortLevels,
+    }));
   }
 
   private async pickAccount(available: Credential[], model: string, key?: string): Promise<Credential | undefined> {

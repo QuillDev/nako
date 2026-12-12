@@ -10,7 +10,7 @@ import type { ModuleContext } from "../modules/api.ts";
 import { createDriveComments } from "../modules/drive_comments/index.ts";
 import { checkFiles, type CommentBackend, WatchedFiles } from "../modules/drive_comments/watch.ts";
 import { ModuleHost } from "../modules/host.ts";
-import { seedDriveModules } from "../modules/seed.ts";
+import { upgrade } from "../upgrades.ts";
 import { NakoRuntime } from "../runtime.ts";
 
 const FILE = "1XyNjqM7wggwMBzRTMUxj0L7EHCPWdQzx5NgLwWGUcMw";
@@ -263,13 +263,13 @@ test("a profile that used Drive before the modules keeps both on, its watched fi
   mkdirSync(join(w.runtime.profileHome("default"), "doc-store"), { recursive: true });
   writeFileSync(join(w.runtime.profileHome("default"), "doc-store", "index.sqlite"), "");
 
-  await seedDriveModules(w.runtime);
+  await upgrade(w.runtime, {});
   const { modules } = await w.runtime.config.get("default");
   expect(modules).toEqual({ drive_comments: { enabled: true, settings: {} }, drive_sync: { enabled: true, settings: { interval_seconds: 300, alert_target: "slack:D123" } } });
   expect(await w.host.call("default", "drive_comments", "list")).toMatchObject([{ id: FILE, name: "Old sheet", home: w.home.id }]);
 
   await w.host.set("default", "drive_comments", { enabled: false });
-  await seedDriveModules(w.runtime);
+  await upgrade(w.runtime, {});
   expect((await w.runtime.config.get("default")).modules?.drive_comments?.enabled).toBe(false);
   await expect(w.host.call("default", "drive_comments", "list")).rejects.toThrow("is off");
 });
@@ -278,6 +278,6 @@ test("a profile that never used Drive gets neither module", async () => {
   const w = await world();
   await w.watched.remove(FILE);
   await w.runtime.config.set("default", {});
-  await seedDriveModules(w.runtime);
+  await upgrade(w.runtime, {});
   expect((await w.runtime.config.get("default")).modules).toBeUndefined();
 });

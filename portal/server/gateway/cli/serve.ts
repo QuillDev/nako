@@ -18,8 +18,8 @@ import { type AgentRuntimeFacade, NakoRuntime } from "../runtime.ts";
 import { createApi } from "../api.ts";
 import type { ProcessExit } from "../../../../agent/src/tools/terminal.ts";
 import { type BackendMethod, type HubCall, PortalLink } from "../transports/portal-link.ts";
-import { databaseTarget, seedAccess, seedDiscordModule, seedSlackModule } from "./helpers.ts";
-import { seedDriveModules } from "../modules/seed.ts";
+import { databaseTarget } from "./helpers.ts";
+import { recordDatabaseTarget, upgrade, upgradeDriveOutbox } from "../upgrades.ts";
 
 function ensureApiToken(root: string): string {
   const path = join(root, "api-token");
@@ -90,10 +90,11 @@ async function serve(argv: string[], agentDir: string) {
   ensureProfileDirs(getProfileHome(profile, root));
   const portalDir = values["portal-dir"] ? resolve(values["portal-dir"]) : join(root, "nako-portal");
   const routed = Boolean(process.env.NAKO_ROUTER_URL);
+  recordDatabaseTarget(root);
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(databaseTarget(root)), profile });
   const profileHome = runtime.profileHome(profile);
   const env: Record<string, string | undefined> = { ...loadProfileEnv(profileHome), ...process.env };
-  await Promise.all([seedAccess(runtime, profile, env), seedDriveModules(runtime), seedDiscordModule(runtime, profile, env), seedSlackModule(runtime, profile, env)]);
+  await upgrade(runtime, env);
   const directory = agentDir;
   const build = readBuildInfo();
 
@@ -105,6 +106,8 @@ async function serve(argv: string[], agentDir: string) {
     unlock = lockSupervisor(root);
     if (!routed) listen(port);
     console.log(`api: http://127.0.0.1:${apiApp.server?.port}/api (token in ${join(root, "api-token")})`);
+    // The release this took over from has stopped writing what this moves.
+    await upgradeDriveOutbox(runtime);
     host.takeIngress(handedOver);
     if (portal && !routed) {
       if (dialed) portal.relayTo(null);

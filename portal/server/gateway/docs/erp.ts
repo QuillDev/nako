@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { refreshAuthorization } from "@modelcontextprotocol/sdk/client/auth.js";
 import { McpTokenStore, type StoredTokens } from "../../../../agent/src/mcp/oauth.ts";
-import { HttpStatusError, type FetchLike } from "./google.ts";
+import { HttpStatusError, type FetchLike } from "./http.ts";
 
 export const DEFAULT_ERP_API_URL = "https://fms-api.fragile.co";
 export const DEFAULT_ERP_SESSION_COOKIE = "fragile-fms-session";

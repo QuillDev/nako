@@ -8,7 +8,9 @@ import type { InboundAccepted, InboundMessage, SlackJudgeInput, SlackVerdict, Tu
 import type { RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 
 export { DOC_MIME, type DriveComment, type DriveCommentReply, type DriveFileMeta, googleBackendFor, SHEET_MIME, SLIDES_MIME } from "../docs/google.ts";
-export { hasDocSyncConfigured, runDocSyncCycle } from "../docs/sync.ts";
+export { documentSettings, scheduleDocuments } from "./documents.ts";
+export { driveProvider } from "../docs/sync-drive.ts";
+export { erpProvider } from "../docs/sync-erp.ts";
 export { voteOf, type Vote } from "../../../../agent/src/db/votes.ts";
 export type { InboundAccepted, InboundFile, InboundMessage, SlackJudgeInput, SlackVerdict, TurnOutput, TurnSink } from "../runtime.ts";
 export { slackSettings, type AppConfig } from "../../../../agent/src/config/index.ts";

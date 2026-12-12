@@ -281,3 +281,21 @@ test("a profile that never used Drive gets neither module", async () => {
   await seedDriveModules(w.runtime);
   expect((await w.runtime.config.get("default")).modules).toBeUndefined();
 });
+
+test("a profile with combined sync keeps its ERP settings separately and can turn off Drive alone", async () => {
+  const { runtime, store } = await world();
+  await store.setKv("drive-modules-seeded:default", "1");
+  const shared = { interval_seconds: 300, alert_target: "portal:inbox" };
+  const settings = { ...shared, erp_server: "example", erp_api_url: "https://example.org" };
+  await runtime.config.set("default", { modules: { drive_sync: { enabled: true, settings } } });
+  await seedDriveModules(runtime);
+  const { modules } = await runtime.config.get("default");
+  expect(modules?.drive_sync?.settings).toEqual(shared);
+  expect(modules?.erp_sync).toEqual({ enabled: true, settings });
+
+  await runtime.config.update("default", (draft) => { draft.modules!.drive_sync!.enabled = false; });
+  await seedDriveModules(runtime);
+  const updated = await runtime.config.get("default");
+  expect(updated.modules?.drive_sync?.enabled).toBe(false);
+  expect(updated.modules?.erp_sync?.enabled).toBe(true);
+});

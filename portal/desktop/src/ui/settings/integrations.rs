@@ -62,7 +62,9 @@ pub fn providers_page(s: &AppState, k: &Kit) -> El {
     } else {
         for prov in connected {
             let slug = prov.slug.clone();
-            let subtitle = if prov.kind == "key" {
+            let subtitle = if prov.kind == "custom" {
+                "OpenAI-compatible"
+            } else if prov.kind == "key" {
                 "API key"
             } else if prov
                 .accounts
@@ -86,7 +88,13 @@ pub fn providers_page(s: &AppState, k: &Kit) -> El {
                 .py(9.0)
                 .radius(6.0)
                 .hover_fill(k.c.hover)
-                .on_press(move |s: &mut AppState| s.open_provider_detail(slug.clone()));
+                .on_press(move |s: &mut AppState| {
+                    if slug.starts_with("custom-") {
+                        s.open_custom_provider(Some(slug.clone()));
+                    } else {
+                        s.open_provider_detail(slug.clone());
+                    }
+                });
 
             if let Some(mark) = icons::provider_mark(s, &prov.slug, 18.0, k) {
                 item = item.child(mark);

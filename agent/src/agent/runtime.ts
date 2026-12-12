@@ -128,6 +128,7 @@ export interface CoreFacade {
   usage?: (profile: string) => Promise<unknown[]>;
   useReset?: (profile: string, provider: string, account: string, force: boolean, grant: string) => Promise<unknown>;
   signIns?: ProviderSignIns;
+  setCustomProvider?: (profile: string, body: unknown) => Promise<void>;
   setProviderKey?: (profile: string, slug: string, value: string) => Promise<void>;
   removeProviderKey?: (profile: string, slug: string) => Promise<void>;
   models: (profile: string, forceRefresh?: boolean) => Promise<unknown[]>;

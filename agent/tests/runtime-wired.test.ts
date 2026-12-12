@@ -561,3 +561,54 @@ test("shares model auth across profiles while keeping prompts, settings, and vau
   expect(await bySlug("default", "anthropic")).toMatchObject({ connected: false });
   expect(await bySlug("work", "anthropic")).toMatchObject({ connected: false });
 });
+
+test("Portal discovers a custom provider's models and chats with its own credentials, including keyless endpoints", async () => {
+  const root = makeTempDir("nako-compatible-");
+  ensureProfileDirs(root);
+  writeFileSync(join(root, ".env"), "OPENAI_API_KEY=not-for-custom-endpoints\n");
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), profile: "default" });
+  cleanups.push(() => runtime.close());
+  const base = "https://gateway.example.test/v1";
+  const local = "http://localhost:1234/v1";
+  let available = true;
+  const chats: unknown[] = [];
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null, fetch: async (url, init) => {
+    const auth = new Headers(init?.headers).get("authorization");
+    if (String(url) === `${base}/models` && available && auth === "Bearer private-key") {
+      return Response.json({ data: [{ id: "team/chat", context_length: 8192, reasoning: true }, { id: "team/embedding" }] });
+    }
+    if (String(url).endsWith("/chat/completions")) {
+      chats.push({ url, auth, model: JSON.parse(String(init?.body)).model });
+      return sse([{ event: "message", data: { choices: [{ index: 0, delta: { content: "hi" }, finish_reason: "stop" }] } }]);
+    }
+    return new Response(null, { status: 404 });
+  } });
+  const rpc = new PortalLink(runtime).methods();
+  const save = rpc.set_custom_provider as (body: unknown) => Promise<void>;
+  const draft = { label: "Gateway", base_url: `${base}/`, api_key: "private-key" };
+  await save(draft);
+  const providers = await rpc.providers() as Array<{ slug: string; label: string }>;
+  const slug = providers.find(p => p.label === draft.label)!.slug;
+  expect(JSON.stringify(providers)).not.toContain(draft.api_key);
+  const models = rpc.models as (force: boolean) => Promise<Array<{ provider: string }>>;
+  const offered = async () => (await models(true)).find(p => p.provider === slug);
+  available = false;
+  expect(await offered()).toMatchObject({ models: ["team/chat"], catalog: [{ contextWindow: 8192 }] });
+  const chat = async (model: string) => {
+    await runtime.facade.setModelOptions!("default", { provider: slug, model });
+    await runtime.handleInbound({ platform: "portal", chatId: model, title: "named", text: "hi" });
+  };
+  await chat("team/chat");
+  const edit = { slug, label: "Local", base_url: local, models: ["local-chat"] };
+  await expect(save(edit)).rejects.toThrow(/key/i);
+  expect(await offered()).toMatchObject({ models: ["team/chat"] });
+  await save({ ...edit, api_key: "" });
+  expect(await offered()).toMatchObject({ models: ["local-chat"] });
+  await chat("local-chat");
+  expect(chats).toEqual([
+    { url: `${base}/chat/completions`, auth: "Bearer private-key", model: "team/chat" },
+    { url: `${local}/chat/completions`, auth: null, model: "local-chat" },
+  ]);
+  await runtime.facade.removeProviderKey!("default", slug);
+  expect(await offered()).toBeUndefined();
+});

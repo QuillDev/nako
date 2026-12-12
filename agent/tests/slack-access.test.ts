@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../src/db/database.ts";
 import { createStubFacade, NakoRuntime } from "../src/runtime.ts";
-import { SlackTransport } from "../src/transports/slack.ts";
+import { SlackTransport } from "../src/modules/slack/transport.ts";
+import { slackHost } from "./slack-host.ts";
 
 async function until(check: () => boolean) {
   for (let i = 0; i < 300; i++) { if (check()) return; await Bun.sleep(10); }
@@ -35,7 +36,7 @@ test("someone without access hears once who can let them in; the owner hears who
     homeChannel: "CHOME", freeResponseChannels: ["CFREE"] };
   await runtime.access.add("default", "slack-users", ["UOWNER"]);
   await runtime.access.add("default", "slack-admins", ["UOWNER"]);
-  let slack = new SlackTransport(runtime, options);
+  let slack = new SlackTransport(slackHost(runtime), options);
   let n = 0;
   const send = (event: Record<string, unknown>) =>
     sockets.at(-1)!.send(JSON.stringify({ type: "events_api", envelope_id: String(n++), payload: { event: { type: "message", ts: `${n}.0`, ...event } } }));
@@ -59,7 +60,7 @@ test("someone without access hears once who can let them in; the owner hears who
 
     // A restart doesn't tell them again.
     slack.stop();
-    slack = new SlackTransport(runtime, options);
+    slack = new SlackTransport(slackHost(runtime), options);
     await slack.start(); await until(() => sockets.length === 2);
     send({ user: "UGUEST", channel: "DGUEST", channel_type: "im", text: "still nothing?" });
     send({ user: "UOWNER", channel: "DOWNER", channel_type: "im", text: "and you?" });

@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../src/db/database.ts";
 import { createStubFacade, NakoRuntime } from "../src/runtime.ts";
-import { SlackTransport } from "../src/transports/slack.ts";
+import { SlackTransport } from "../src/modules/slack/transport.ts";
+import { slackHost } from "./slack-host.ts";
 
 async function until(check: () => boolean) {
   for (let i = 0; i < 300; i++) { if (check()) return; await Bun.sleep(10); }
@@ -33,7 +34,7 @@ test("Slack replies in place, including threaded DMs, and ignores redelivery aft
       message(_ws, raw) { seen.add(JSON.parse(String(raw)).envelope_id); },
     },
   });
-  const slack = new SlackTransport(runtime, { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
+  const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
   function send(id: string, channel: string, ts: string, thread?: string, text = `<@UBOT> ${ts}`, parent?: string) {
     sockets.at(-1)!.send(JSON.stringify({ type: "events_api", envelope_id: id, payload: { event: {
       type: "message", user: "UHUMAN", channel, channel_type: channel === "D1" ? "im" : "channel", text, ts, thread_ts: thread, parent_user_id: parent,
@@ -93,7 +94,7 @@ test("a reply under a cron post starts its chat knowing the thread so far, once"
       return Response.json({ ok: false });
     }, websocket: { open(ws) { sockets = [...sockets, ws]; ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
   });
-  const slack = new SlackTransport(runtime, { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
+  const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
   function reply(id: string, text: string) {
     const ts = `100.${thread.length + 1}`;
     thread.push({ ts, user: "UHUMAN", text });
@@ -121,7 +122,7 @@ test("Slack stays silent on NO_REPLY and posts ordinary replies once they finish
     return Response.json({ ok: true, ts: "2.0" });
   } });
   try {
-    const slack = new SlackTransport(runtime, { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
+    const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
     const session = await runtime.ensureChat("slack", "C1:1.0");
     const quiet = slack.resumeSink("C1:1.0");
     for (const text of [" \nN", " \nNO_RE", " \nNO_REPLY\n"]) await quiet.text?.(text);
@@ -143,7 +144,7 @@ test("a failed turn never shows its error in the chat: the home DM gets it, the 
     return Response.json({ ok: true, ts: "2.0" });
   } });
   try {
-    const slack = new SlackTransport(runtime, { botToken: "test", appToken: "test", homeChannel: "DHOME", apiUrl: `http://127.0.0.1:${server.port}` });
+    const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", homeChannel: "DHOME", apiUrl: `http://127.0.0.1:${server.port}` });
     const session = await runtime.ensureChat("slack", "C1");
     await slack.resumeSink("C1").finished?.(session, { text: "The turn failed: Unable to connect", outcome: "failure" });
     expect(writes).toEqual([
@@ -178,7 +179,7 @@ test("an untagged reply joins a thread the bot posted in, even when someone else
       return Response.json({ ok: true, ts: "999.1" });
     }, websocket: { open(ws) { sockets = [...sockets, ws]; ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
   });
-  const slack = new SlackTransport(runtime, { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
+  const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
   function reply(id: string, parent: string, ts: string, text: string) {
     sockets.at(-1)!.send(JSON.stringify({ type: "events_api", envelope_id: id, payload: { event: {
       type: "message", user: "UHUMAN", channel: "C1", channel_type: "channel", text, ts, thread_ts: parent, parent_user_id: "UALERT",
@@ -201,7 +202,7 @@ test("Slack posts markdown as mrkdwn: links, bold, headers and strikes convert, 
     posts.push(((await req.json()) as { text: string }).text);
     return Response.json({ ok: true, ts: "1" });
   } });
-  const slack = new SlackTransport(runtime, { botToken: "test", appToken: "test", homeChannel: "C1", apiUrl: `http://127.0.0.1:${server.port}` });
+  const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", homeChannel: "C1", apiUrl: `http://127.0.0.1:${server.port}` });
   try {
     await slack.deliver(null, [
       "## Done **today**",
@@ -229,7 +230,7 @@ test("Slack posts markdown tables as table blocks between the prose, numbers rig
     posts.push(await req.json());
     return Response.json({ ok: true, ts: "1" });
   } });
-  const slack = new SlackTransport(runtime, { botToken: "test", appToken: "test", homeChannel: "C1", apiUrl: `http://127.0.0.1:${server.port}` });
+  const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", homeChannel: "C1", apiUrl: `http://127.0.0.1:${server.port}` });
   const empty = { type: "rich_text", elements: [{ type: "rich_text_section", elements: [] }] };
   try {
     await slack.deliver(null, [

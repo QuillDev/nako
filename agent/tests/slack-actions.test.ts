@@ -5,8 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../src/db/database.ts";
 import { createStubFacade, NakoRuntime } from "../src/runtime.ts";
-import { createMessagingTools } from "../src/tools/messaging.ts";
-import { SlackTransport } from "../src/transports/slack.ts";
+import { createSlackTools } from "../src/modules/slack/tools.ts";
+import { SlackTransport } from "../src/modules/slack/transport.ts";
+import { slackHost } from "./slack-host.ts";
 
 async function until(check: () => boolean) {
   for (let i = 0; i < 300; i++) { if (check()) return; await Bun.sleep(10); }
@@ -69,7 +70,7 @@ async function fakeSlack() {
     outside.push(url);
     return new Response("not slack");
   };
-  const slack = (token = "test") => new SlackTransport(runtime, { botToken: token, appToken: "test", apiUrl: api, fetch: reach as typeof fetch });
+  const slack = (token = "test") => new SlackTransport(slackHost(runtime), { botToken: token, appToken: "test", apiUrl: api, fetch: reach as typeof fetch });
   const receive = (event: Record<string, unknown>) =>
     socket!.send(JSON.stringify({ type: "events_api", envelope_id: "e1", payload: { event: { type: "message", ...event } } }));
   const ctx = { sessionId: "s1", profileName: "default", profileHome: root, cwd: root };
@@ -82,7 +83,7 @@ async function fakeSlack() {
 test("an edit through the connector replaces the message with converted markdown, and a delete removes it", async () => {
   const fake = await fakeSlack();
   const slack = fake.slack();
-  const tool = (name: string) => createMessagingTools(async () => ({ ok: true }), () => slack).find((t) => t.name === name)!;
+  const tool = (name: string) => createSlackTools(() => slack).find((t) => t.name === name)!;
   try {
     const [ts] = await slack.send("C1", "the entry is pending");
 
@@ -115,7 +116,7 @@ test("Block Kit blocks post as one message with the markdown as its fallback", a
 test("a Slack file downloads by id with the bot's access, and a sign-in page is refused instead of saved", async () => {
   const fake = await fakeSlack();
   const download = (token: string) =>
-    createMessagingTools(async () => ({ ok: true }), () => fake.slack(token)).find((t) => t.name === "slack_file_download")!;
+    createSlackTools(() => fake.slack(token)).find((t) => t.name === "slack_file_download")!;
   try {
     const got = await download("test").execute({ file: "F1" }, fake.ctx) as { path: string };
     expect(got.path).toBe(join(fake.root, "attachments", "slack", "receipts.png"));
@@ -127,7 +128,7 @@ test("a Slack file downloads by id with the bot's access, and a sign-in page is 
 
 test("a file url anywhere but Slack's file host is refused, and the bot's token never goes there", async () => {
   const fake = await fakeSlack();
-  const download = createMessagingTools(async () => ({ ok: true }), () => fake.slack()).find((t) => t.name === "slack_file_download")!;
+  const download = createSlackTools(() => fake.slack()).find((t) => t.name === "slack_file_download")!;
   try {
     for (const file of [
       "https://attacker.invalid/receipts.png",

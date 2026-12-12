@@ -7,7 +7,8 @@ import type { SessionRow } from "../src/db/schemas.ts";
 import { NakoRuntime } from "../src/runtime.ts";
 import { DiscordTransport } from "../src/modules/discord/transport.ts";
 import { discordHost } from "./discord-host.ts";
-import { SlackTransport } from "../src/transports/slack.ts";
+import { SlackTransport } from "../src/modules/slack/transport.ts";
+import { slackHost } from "./slack-host.ts";
 
 const PNG_1X1 = Buffer.from(
   "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082",
@@ -32,7 +33,7 @@ describe("a finished chat reply with a MEDIA line", () => {
   test("Slack posts the reply once as text plus the uploaded file", async () => {
     const { img, runtime } = await setup();
     const calls: Array<{ method: string; text?: string }> = [];
-    const slack = new SlackTransport(runtime, {
+    const slack = new SlackTransport(slackHost(runtime), {
       botToken: "xoxb",
       appToken: "xapp",
       fetch: (async (url: string | URL | Request, init?: RequestInit) => {
@@ -70,7 +71,7 @@ describe("a finished chat reply with a MEDIA line", () => {
       // A fake Slack that keeps what each channel shows: one entry per message, with its text and files.
       const shown: Array<{ text: string; files: string[] }> = [];
       const pending = new Map<string, string>();
-      const slack = new SlackTransport(runtime, {
+      const slack = new SlackTransport(slackHost(runtime), {
         botToken: "xoxb",
         appToken: "xapp",
         fetch: (async (url: string | URL | Request, init?: RequestInit) => {

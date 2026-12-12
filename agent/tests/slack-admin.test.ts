@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../src/db/database.ts";
 import { createStubFacade, NakoRuntime } from "../src/runtime.ts";
-import { SlackTransport } from "../src/transports/slack.ts";
+import { SlackTransport } from "../src/modules/slack/transport.ts";
+import { slackHost } from "./slack-host.ts";
 
 async function until(check: () => boolean) {
   for (let i = 0; i < 300; i++) { if (check()) return; await Bun.sleep(10); }
@@ -35,7 +36,7 @@ test("only the owner's Slack commands run; anyone else's are refused before the 
       return Response.json({ ok: true, ts: `${posts.length}.5` });
     }, websocket: { open(ws) { sockets = [...sockets, ws]; ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
   });
-  const slack = new SlackTransport(runtime, { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
+  const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
   await runtime.access.add("default", "slack-admins", ["UOWNER"]);
   let n = 0;
   const send = async (event: Record<string, unknown>) => {

@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../src/db/database.ts";
 import { createStubFacade, NakoRuntime } from "../src/runtime.ts";
-import { SlackTransport } from "../src/transports/slack.ts";
+import { SlackTransport } from "../src/modules/slack/transport.ts";
+import { slackHost } from "./slack-host.ts";
 
 async function until(check: () => boolean) {
   for (let i = 0; i < 300; i++) { if (check()) return; await Bun.sleep(10); }
@@ -35,7 +36,7 @@ test("every Slack message the agent sees names its real sender, and so does the 
       return Response.json({ ok: true, ts: `${Date.now()}` });
     }, websocket: { open(ws) { sockets = [...sockets, ws]; ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
   });
-  const slack = new SlackTransport(runtime, { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}`, freeResponseChannels: ["CFREE"] });
+  const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}`, freeResponseChannels: ["CFREE"] });
   const cases: Array<[Record<string, unknown>, string]> = [
     [{ user: "UCOWORKER", channel: "D1", channel_type: "im", text: "hi", ts: "1.0" }, "[Slack: from <@UCOWORKER> (Corey); DM D1; you are <@UBOT>]"],
     [{ user: "UCOWORKER", channel: "D1", channel_type: "im", text: "in a dm thread", ts: "1.1", thread_ts: "1.0" }, "[Slack: from <@UCOWORKER> (Corey); DM D1; you are <@UBOT>]"],
@@ -78,7 +79,7 @@ test("names and ids the model writes around a tag post as one real Slack tag", a
       return Response.json({ ok: true, ts: `${Date.now()}` });
     }, websocket: { open(ws) { sockets = [...sockets, ws]; ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
   });
-  const slack = new SlackTransport(runtime, { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
+  const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
   try {
     await slack.start(); await until(() => sockets.length === 1);
     const event = { type: "message", user: "U0COWORKER1", channel: "D1", channel_type: "im", text: "order one of what?", ts: "1.0" };

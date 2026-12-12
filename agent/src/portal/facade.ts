@@ -49,11 +49,11 @@ const TOOLSETS = {
 };
 
 export function createAgentFacade(runtime: NakoRuntime, options: PortalOptions = {}): AgentRuntimeFacade {
-  const { portalDir, portalApiCall, onSendMessage, slackActions, runCronJob, modules, ...core } = options;
+  const { portalDir, portalApiCall, onSendMessage, slackHistory, runCronJob, modules, ...core } = options;
   const state = new PortalStateStore(runtime.database);
   return new PortalAgent(runtime, {
     ...core,
-    createTools: createPortalToolsFactory({ access: runtime.access, portalDir, portalApiCall, onSendMessage, slackActions, runCronJob }),
+    createTools: createPortalToolsFactory({ access: runtime.access, portalDir, portalApiCall, onSendMessage, slackHistory, runCronJob }),
     toolsets: TOOLSETS,
     policy: (turn, config) => turnPolicy(runtime, turn, config, modules),
     autoApprove: async ({ session, profile }) => session.source === "portal" && await runtime.store.getKv(`yolo:portal:${profile}:${session.chat_id ?? session.id}`) === "1",

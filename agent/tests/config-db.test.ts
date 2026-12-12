@@ -8,6 +8,7 @@ import { resolveDatabaseTarget } from "../src/config/index.ts";
 import { openDatabase } from "../src/db/database.ts";
 import type { FetchLike } from "../src/providers/http.ts";
 import { NakoRuntime } from "../src/runtime.ts";
+import { slackPolicy } from "./slack-host.ts";
 
 function makeTempHome(): string {
   return mkdtempSync(join(tmpdir(), "nako-config-db-"));
@@ -58,7 +59,7 @@ test("ignores config.yaml on disk and applies live DB edits on the next turn wit
     );
   };
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(join(root, "state.db")) });
-  runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: fakeFetch });
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: fakeFetch, modules: slackPolicy(runtime) });
   try {
     // config.yaml is ignored; DB starts empty.
     await runtime.handleInbound({ platform: "slack", chatId: "C1:1", text: "first" });
@@ -67,6 +68,7 @@ test("ignores config.yaml on disk and applies live DB edits on the next turn wit
     // DB edits take effect immediately on the next turn.
     await runtime.config.set("default", {
       model: { provider: "openai", default: "gpt-5.4-mini" },
+      modules: { slack: { enabled: true } },
       slack: { channel_prompts: { C1: "DB-RULES" } },
     });
     await runtime.handleInbound({ platform: "slack", chatId: "C1:2", text: "second" });

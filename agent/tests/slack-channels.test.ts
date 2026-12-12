@@ -8,7 +8,8 @@ import { type AppConfig, slackSettings } from "../src/config/index.ts";
 import { openDatabase } from "../src/db/database.ts";
 import type { FetchLike } from "../src/providers/http.ts";
 import { NakoRuntime } from "../src/runtime.ts";
-import { SlackTransport } from "../src/transports/slack.ts";
+import { SlackTransport } from "../src/modules/slack/transport.ts";
+import { slackHost, slackPolicy } from "./slack-host.ts";
 
 async function until(check: () => boolean) {
   for (let i = 0; i < 300; i++) { if (check()) return; await Bun.sleep(10); }
@@ -25,6 +26,7 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
   writeFileSync(join(root, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens: { access_token: "x.e30.y", refresh_token: "r" } } } }));
   const initialConfig: AppConfig = {
     model: { provider: "openai", default: "gpt-5.4" },
+    modules: { slack: { enabled: true } },
     slack: {
       free_response_channels: "CWORK",
       channel_prompts: { CFREE: "FREE-CHANNEL-RULES", CWORK: "WORK-CHANNEL-RULES" },
@@ -68,7 +70,7 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
   };
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
   await runtime.config.set("default", initialConfig);
-  runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch, portalApiCall: async () => [
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch, modules: slackPolicy(runtime), portalApiCall: async () => [
     { id: "work", name: "Daily work", instructions: "CHECK-RESULT", pick: { provider: "openai", model: "gpt-5.4", effort: "", speed: "" } },
     { id: "quick", name: "Quick judge", pick: { provider: "openai", model: "gpt-5.4-mini", effort: "low", speed: "" } },
   ] });
@@ -91,7 +93,7 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
       return Response.json({ ok: false });
     }, websocket: { open(ws) { sockets = [...sockets, ws]; ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
   });
-  const slack = new SlackTransport(runtime, {
+  const slack = new SlackTransport(slackHost(runtime), {
     botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}`,
     live: async () => slackSettings(await runtime.config.get("default")),
   });

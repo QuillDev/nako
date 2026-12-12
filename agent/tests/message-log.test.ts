@@ -3,7 +3,6 @@ import { openDatabase } from "../src/db/database.ts";
 import { PlatformLog } from "../src/db/platform-log.ts";
 import { SessionStore } from "../src/db/sessions.ts";
 import { createMessageLogTools } from "../src/tools/message-log.ts";
-import type { SlackActions } from "../src/tools/messaging.ts";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });
@@ -16,8 +15,7 @@ async function world() {
   const slackHistory: Record<string, Array<{ ts: string; user: string | null; text: string; thread_ts: string | null }>> = {
     COLD: [{ ts: "5.0", user: "UOLD", text: "from before logging", thread_ts: null }],
   };
-  const slack = { history: async (channel: string) => slackHistory[channel] ?? [] } as unknown as SlackActions;
-  const [tool] = createMessageLogTools(store, () => slack);
+  const [tool] = createMessageLogTools(store, async (_profile, channel) => slackHistory[channel] ?? []);
   const ctx = { sessionId: "s", profileName: "default", profileHome: "/tmp", cwd: "/tmp" };
   const read = (args: Record<string, unknown>) => tool!.execute(tool!.parameters.parse(args), ctx) as Promise<Record<string, unknown>>;
   return { log: Object.assign(new PlatformLog(store), { store }), read };

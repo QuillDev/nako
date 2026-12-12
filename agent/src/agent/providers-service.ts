@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { accountSettings, claudeInfo } from "../providers/accounts.ts";
+import type { UsageWindow } from "../providers/claude-pool.ts";
 import { claudeResetLogin } from "../providers/claude-resets.ts";
 import { type CustomProvider, CustomProviderInput, customSlug, providerSecret } from "../providers/custom.ts";
 import { canonicalProviderId } from "../providers/registry.ts";
@@ -108,6 +109,8 @@ function updateDotEnv(envPath: string, key: string, value: string | null): void 
   renameSync(tmp, envPath);
 }
 
+type UsageAccount = { label: string; windows: UsageWindow[]; note: string | null };
+
 export class ProvidersService {
   readonly #runtime: CoreRuntime;
   readonly #options: AgentFacadeOptions;
@@ -120,36 +123,51 @@ export class ProvidersService {
     this.#access = access;
   }
 
-  async usage(profile: string) {
+  /** List configured sections without probing them, read one section, or serve the full page to older clients. */
+  async usage(profile: string, requested?: string) {
     const ctx = await this.#access.getContext(profile);
-    const claude = Promise.all(ctx.auth.claudeCredentials().map(async credential => {
-      // A model-scoped cap (Fable's own week) never says whether the account itself is out.
-      const windows = (await ctx.registry.claude.pool.windows(credential)).filter(window => !window.scope)
-        .map(({ label, used_percent, resets_at }) => ({ label, used_percent, resets_at }));
-      const dir = dirname(credential.source);
-      const label = credential.source.startsWith("env:") ? "Claude" : claudeInfo(dir, basename(dir)).account.label;
-      const login = claudeResetLogin(credential, ctx.config, ctx.env);
-      const resets = login ? await ctx.claudeResets.availability(login) : undefined;
-      return Object.assign({ label, windows, note: windows.length ? null : "Usage could not be read from Claude Code" }, resets && { resets });
-    }));
-    const codex = ctx.auth.peek("openai-codex") ? ctx.auth.resolve("openai-codex")
-      .then(credential => codexUsage(credential, this.#options.fetch ?? fetch, this.#options.baseUrls?.["openai-codex"]))
-      .catch(() => ({ windows: [], credits: undefined })) : Promise.resolve(null);
+    const { fetch: fetchImpl = fetch, baseUrls } = this.#options;
+    const sections: { provider: string; label: string; load: () => Promise<UsageAccount[]> }[] = [];
+    const claude = ctx.auth.claudeCredentials();
+    if (claude.length) sections.push({
+      provider: "claude-subscription", label: "Claude subscription",
+      load: () => Promise.all(claude.map(async credential => {
+        // A model-scoped cap (Fable's own week) never says whether the account itself is out.
+        const windows = (await ctx.registry.claude.pool.windows(credential)).filter(window => !window.scope)
+          .map(({ label, used_percent, resets_at }) => ({ label, used_percent, resets_at }));
+        const dir = dirname(credential.source);
+        const label = credential.source.startsWith("env:") ? "Claude" : claudeInfo(dir, basename(dir)).account.label;
+        const login = claudeResetLogin(credential, ctx.config, ctx.env);
+        const resets = login ? await ctx.claudeResets.availability(login) : undefined;
+        return Object.assign({ label, windows, note: windows.length ? null : "Usage could not be read from Claude Code" }, resets && { resets });
+      })),
+    });
+    if (ctx.auth.peek("openai-codex")) sections.push({
+      provider: "openai-codex", label: "ChatGPT (Codex)",
+      load: async () => {
+        const credential = await ctx.auth.resolve("openai-codex");
+        const account = await codexUsage(credential, fetchImpl, baseUrls?.["openai-codex"]);
+        return [{ label: "", ...account, note: account.windows.length || account.credits ? null : "Usage could not be read from ChatGPT" }];
+      },
+    });
     const agy = ctx.auth.peek("antigravity");
-    const antigravity = agy?.kind === "cli" ? agyUsage(agy.command) : Promise.resolve(null);
+    if (agy?.kind === "cli") sections.push({
+      provider: "antigravity", label: "Antigravity", load: async () => [await agyUsage(agy.command)],
+    });
     const routerKey = ctx.auth.peek("openrouter");
-    const router = routerKey ? openRouterUsage(routerKey, this.#options.fetch ?? fetch, this.#options.baseUrls?.openrouter) : null;
+    if (routerKey) sections.push({
+      provider: "openrouter", label: "OpenRouter", load: async () => [await openRouterUsage(routerKey, fetchImpl, baseUrls?.openrouter)],
+    });
     const voiceKey = this.#runtime.vault(profile).get(ELEVENLABS.env_var);
-    const voice = voiceKey ? elevenLabsUsage(voiceKey, this.#options.fetch ?? fetch, this.#options.baseUrls?.elevenlabs) : null;
-    const [claudeAccounts, codexAccount, agyWindows, routerAccount, voiceAccount] = await Promise.all([claude, codex, antigravity, router, voice]);
-    const rows = [];
-    if (claudeAccounts.length) rows.push({ provider: "claude-subscription", label: "Claude subscription", accounts: claudeAccounts });
-    if (codexAccount) rows.push({ provider: "openai-codex", label: "ChatGPT (Codex)", accounts: [{ label: "", ...codexAccount,
-      note: codexAccount.windows.length || codexAccount.credits ? null : "Usage could not be read from ChatGPT" }] });
-    if (agyWindows?.length) rows.push({ provider: "antigravity", label: "Antigravity", accounts: [{ label: "", windows: agyWindows, note: null }] });
-    if (routerAccount) rows.push({ provider: "openrouter", label: "OpenRouter", accounts: [routerAccount] });
-    if (voiceAccount) rows.push({ provider: "elevenlabs", label: "ElevenLabs", accounts: [voiceAccount] });
-    return rows;
+    if (voiceKey) sections.push({
+      provider: "elevenlabs", label: "ElevenLabs", load: async () => [await elevenLabsUsage(voiceKey, fetchImpl, baseUrls?.elevenlabs)],
+    });
+    if (requested === "list") return sections.map(({ provider, label }) => ({ provider, label, accounts: [] }));
+    const selected = requested ? sections.filter(section => section.provider === requested) : sections;
+    return Promise.all(selected.map(async ({ provider, label, load }) => {
+      const accounts = await load().catch(() => [{ label: "", windows: [], note: `Usage could not be read from ${label}` }]);
+      return { provider, label, accounts };
+    }));
   }
 
   async useReset(profile: string, provider: string, account: string, force: boolean, grant: string) {

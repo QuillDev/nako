@@ -147,9 +147,10 @@ function agyGroup(name: unknown): string {
 /** One window per agy quota bucket; a bucket without a remaining fraction is skipped, never zero-filled. */
 export function agyWindows(body: Json): UsageWindow[] {
   const command = object(body.command);
-  if (body.status !== "SUCCESS" || body.num_turns !== 0 || command.name !== "usage") return [];
+  const data = body.command ? object(command.data) : body;
+  if (body.command && (body.status !== "SUCCESS" || body.num_turns !== 0 || command.name !== "usage")) return [];
   const windows: UsageWindow[] = [];
-  for (const group of Array.isArray(object(command.data).groups) ? (object(command.data).groups as unknown[]) : []) {
+  for (const group of Array.isArray(data.groups) ? data.groups : []) {
     const name = agyGroup(object(group).name);
     for (const item of Array.isArray(object(group).buckets) ? (object(group).buckets as unknown[]) : []) {
       const bucket = object(item);
@@ -167,36 +168,32 @@ export function agyWindows(body: Json): UsageWindow[] {
   return windows;
 }
 
-// Print-mode slash commands arrived in agy 1.1.11; older builds send "/usage" to the model and spend quota.
-const MIN_AGY_VERSION = [1, 1, 11];
-
-async function runAgy(command: string, args: string[], cwd: string, timeoutMs: number): Promise<string | null> {
+async function runAgy(command: string, args: string[], cwd: string, timeoutMs: number) {
   const proc = Bun.spawn([command, ...args], {
-    cwd, env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" }, stdin: "ignore", stdout: "pipe", stderr: "ignore",
+    cwd, env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" }, stdin: "ignore", stdout: "pipe", stderr: "pipe",
   });
   const timer = setTimeout(() => proc.kill("SIGKILL"), timeoutMs);
   try {
-    const text = await new Response(proc.stdout).text();
-    return (await proc.exited) === 0 ? text : null;
+    const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    return { text: code === 0 ? stdout : "", signedOut: code === 1 && /please sign in|not signed in/i.test(stderr) };
   } finally {
     clearTimeout(timer);
   }
 }
 
-/** Quota windows from `agy -p /usage`, which agy answers from its own sign-in without a model turn. */
-export async function agyUsage(command: string): Promise<UsageWindow[]> {
+/** The dedicated quota command never opens an interactive login on a signed-out machine. */
+export async function agyUsage(command: string) {
   const cwd = mkdtempSync(join(tmpdir(), "nako-agy-usage-"));
   try {
-    const version = /(\d+)\.(\d+)\.(\d+)/.exec((await runAgy(command, ["--version"], cwd, 3_000)) ?? "")?.slice(1).map(Number);
-    const newer = version?.map((part, i) => part - MIN_AGY_VERSION[i]!).find((diff) => diff !== 0) ?? 0;
-    if (!version || newer < 0) return [];
-    const out = await runAgy(command, ["-p", "/usage", "--output-format", "json", "--print-timeout", "6s"], cwd, 8_000);
-    if (!out) return [];
-    try {
-      return agyWindows(object(JSON.parse(out)));
-    } catch {
-      return [];
-    }
+    const version = (await runAgy(command, ["--version"], cwd, 3_000)).text.match(/\d+\.\d+\.\d+/)?.[0];
+    // Before 1.1.11 print mode would send "/usage" to the model and spend quota.
+    if (!version || !Bun.semver.satisfies(version, ">=1.1.11")) throw new Error("Unsupported agy version");
+    const args = Bun.semver.satisfies(version, ">=1.5.22") ? ["usage", "--json"]
+      : ["-p", "/usage", "--output-format", "json", "--print-timeout", "6s"];
+    const { text, signedOut } = await runAgy(command, args, cwd, 8_000);
+    if (signedOut) return { label: "", windows: [], note: "Signed out. Run agy login on the host to reconnect." };
+    const windows = agyWindows(object(JSON.parse(text)));
+    return { label: "", windows, note: windows.length ? null : "Usage could not be read from Antigravity" };
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

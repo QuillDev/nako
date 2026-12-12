@@ -504,7 +504,7 @@ export class CoreAgent implements CoreFacade {
 
   // Provider, model, and MCP delegation
 
-  usage(profile: string) { return this.#providers.usage(profile); }
+  usage(profile: string, provider?: string) { return this.#providers.usage(profile, provider); }
   useReset(profile: string, provider: string, account: string, force: boolean, grant: string) { return this.#providers.useReset(profile, provider, account, force, grant); }
   providers(profile: string) { return this.#providers.providers(profile); }
   setCustomProvider(profile: string, body: unknown) { return this.#providers.setCustomProvider(profile, body); }

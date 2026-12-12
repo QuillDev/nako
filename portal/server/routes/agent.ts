@@ -1,7 +1,7 @@
 /** Agent-backed reads and controls that do not hold hub state: profiles, usage, timings, gateway logs, docs, desktops. */
 import type { AgentCall } from "../agent-link.ts";
 import { ModelOptionsQuery } from "../contracts/models.ts";
-import { ErrorsQuery, GatewayContextQuery, GatewayLogQuery, GatewayMessageQuery, TimingsQuery, UsageResetRequest } from "../contracts/operations.ts";
+import { ErrorsQuery, GatewayContextQuery, GatewayLogQuery, GatewayMessageQuery, TimingsQuery, UsageQuery, UsageResetRequest } from "../contracts/operations.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 import { HttpError, httpError, json, readBody, readJson, readQuery, requireLogin, type Handler, type Origin } from "../reply.ts";
 import { CreateDesktop, DocAssetQuery, DocItemQuery, DocsSearchQuery } from "../contracts/workspace.ts";
@@ -57,7 +57,8 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
     },
     "GET /api/usage": async (request) => {
       signedIn(request);
-      const providers = await call("usage");
+      const { provider } = readQuery(request, UsageQuery);
+      const providers = provider ? await call("usage", provider) : await call("usage");
       if (providers === null || providers === undefined) throw httpError(404, "model-controls is not enabled");
       return json({ providers });
     },

@@ -108,30 +108,7 @@ pub fn usage_page(k: &Kit) -> El {
                     .child(Skeleton::new().size(20.0, 20.0).radius(5.0).color(k.c.layer_02).build(k))
                     .child(Skeleton::new().size(if p == 0 { 76.0 } else { 132.0 }, 16.0).color(k.c.layer_02).build(k)),
             )
-            .child(Skeleton::new().size(148.0, 13.0).color(k.c.layer_02).build(k));
-
-        for w in 0..2 {
-            section = section.child(
-                col()
-                    .key(format!("skel-usage-win-{p}-{w}"))
-                    .w_full()
-                    .gap(6.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .center_y()
-                            .gap(12.0)
-                            .child(Skeleton::new().size(52.0, 12.0).color(k.c.layer_02).build(k))
-                            .child(
-                                el().grow(1.0)
-                                    .min_w(0.0)
-                                    .child(Skeleton::new().height(6.0).radius(3.0).color(k.c.layer_02).build(k)),
-                            )
-                            .child(Skeleton::new().size(64.0, 12.0).color(k.c.layer_02).build(k)),
-                    )
-                    .child(Skeleton::new().size(170.0, 10.0).color(k.c.layer_02).build(k)),
-            );
-        }
+            .child(usage_account(p, k));
 
         if p == 0 {
             section = section
@@ -141,6 +118,35 @@ pub fn usage_page(k: &Kit) -> El {
         out = out.child(section);
     }
     out
+}
+
+pub fn usage_account(p: usize, k: &Kit) -> El {
+    let mut account = col().w_full().gap(12.0).a11y_hidden()
+        .child(Skeleton::new().size(148.0, 13.0).color(k.c.layer_02).build(k));
+
+    for w in 0..2 {
+        account = account.child(
+            col()
+                .key(format!("skel-usage-win-{p}-{w}"))
+                .w_full()
+                .gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(12.0)
+                        .child(Skeleton::new().size(52.0, 12.0).color(k.c.layer_02).build(k))
+                        .child(
+                            el().grow(1.0)
+                                .min_w(0.0)
+                                .child(Skeleton::new().height(6.0).radius(3.0).color(k.c.layer_02).build(k)),
+                        )
+                        .child(Skeleton::new().size(64.0, 12.0).color(k.c.layer_02).build(k)),
+                )
+                .child(Skeleton::new().size(170.0, 10.0).color(k.c.layer_02).build(k)),
+        );
+    }
+    account
 }
 
 /// Pulsing skeleton rows for Settings > Logs.

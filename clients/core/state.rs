@@ -333,6 +333,7 @@ pub struct SettingsState {
     pub passkeys_loaded: bool,
     // Nako / Models
     pub profiles: Option<ProfilesState>,
+    switching_profile: bool,
     pub slack_judge: Option<ModelChoice>,
     pub voice: Option<VoiceSettings>,
     /// The preset whose trash was pressed and now shows Delete / Cancel.
@@ -359,8 +360,9 @@ pub struct SettingsState {
     pub timeline: Option<TurnTimeline>,
     // Usage
     pub usage: Option<UsageData>,
-    pub usage_unavailable: bool,
-    pub usage_loading: bool,
+    pub usage_error: Option<String>,
+    pub usage_resetting: bool,
+    usage_generation: u64,
     // Gateway Logs
     pub log_rows: Vec<GatewayLogRow>,
     pub log_before: Option<f64>,
@@ -934,6 +936,7 @@ impl AppState {
     }
 
     pub fn sign_out(&mut self) {
+        self.clear_usage();
         self.config.cookie = None;
         self.config.last_session = None;
         self.config.save();
@@ -1688,6 +1691,84 @@ impl AppState {
         }
     }
 
+    fn clear_usage(&mut self) {
+        self.settings.usage_generation += 1;
+        self.settings.usage = None;
+        self.settings.usage_error = None;
+        self.settings.usage_resetting = false;
+    }
+
+    pub fn switch_profile(&mut self, profile: String) {
+        self.clear_usage();
+        self.settings.switching_profile = true;
+        self.send_cmd(BackendCmd::SetProfile { profile });
+    }
+
+    fn reload_usage_for_profile(&mut self) {
+        self.clear_usage();
+        if self.route == ActiveRoute::Settings(SettingsPage::Usage) {
+            self.load_settings_page(SettingsPage::Usage, false);
+        }
+    }
+
+    pub fn redeem_usage_reset(&mut self, provider: String, account: String, grant: String) {
+        self.settings.usage_resetting = true;
+        self.send_cmd(BackendCmd::RedeemUsageReset {
+            generation: self.settings.usage_generation,
+            provider,
+            account,
+            grant,
+        });
+    }
+
+    fn usage_provider_mut(&mut self, provider: &str) -> Option<&mut UsageProvider> {
+        self.settings
+            .usage
+            .as_mut()?
+            .providers
+            .iter_mut()
+            .find(|p| p.provider == provider)
+    }
+
+    fn load_usage_providers(&mut self, mut usage: UsageData) {
+        // Older portals ignore the selector and already return full accounts.
+        for row in usage.providers.iter_mut().filter(|p| p.accounts.is_empty()) {
+            if let Some(prev) = self.usage_provider_mut(&row.provider) {
+                row.accounts = std::mem::take(&mut prev.accounts);
+            }
+            self.send_cmd(BackendCmd::LoadUsage {
+                generation: self.settings.usage_generation,
+                provider: Some(row.provider.clone()),
+            });
+        }
+        self.settings.usage = Some(usage);
+    }
+
+    fn update_usage_provider(&mut self, provider: &str, result: Result<UsageData, (u16, String)>) {
+        let Some(row) = self.usage_provider_mut(provider) else {
+            return;
+        };
+        let note = match result {
+            Ok(usage) => {
+                if let Some(loaded) = usage.providers.into_iter().find(|p| p.provider == provider)
+                    && !loaded.accounts.is_empty()
+                {
+                    *row = loaded;
+                    return;
+                }
+                "No usage limits reported.".to_owned()
+            }
+            Err((_, error)) => error,
+        };
+        row.accounts = vec![UsageAccount {
+            label: String::new(),
+            windows: Vec::new(),
+            note: Some(note),
+            credits: None,
+            resets: None,
+        }];
+    }
+
     pub fn load_settings_page(&mut self, page: SettingsPage, manual: bool) {
         match page {
             SettingsPage::General => {
@@ -1726,8 +1807,14 @@ impl AppState {
                 self.load_timings(None);
             }
             SettingsPage::Usage => {
-                self.settings.usage_loading = true;
-                self.send_cmd(BackendCmd::LoadUsage);
+                if !self.settings.usage_resetting && !self.settings.switching_profile {
+                    self.settings.usage_generation += 1;
+                    self.settings.usage_error = None;
+                    self.send_cmd(BackendCmd::LoadUsage {
+                        generation: self.settings.usage_generation,
+                        provider: None,
+                    });
+                }
             }
             SettingsPage::Logs => {
                 self.settings.log_loading = true;
@@ -3004,6 +3091,8 @@ impl AppState {
                     self.auth_error = None;
                     if let Some(link) = self.start_link.take() {
                         self.open_address(&link, tx);
+                    } else if self.route == ActiveRoute::Settings(SettingsPage::Usage) {
+                        self.reload_usage_for_profile();
                     }
                 } else {
                     self.screen = Screen::SignIn;
@@ -3016,6 +3105,7 @@ impl AppState {
                 self.settings.name_input = TextEdit::new(name);
             }
             BackendEvent::SignedOut => {
+                self.clear_usage();
                 self.config.cookie = None;
                 self.config.save();
                 self.linked = false;
@@ -3659,6 +3749,7 @@ impl AppState {
             }
             BackendEvent::RemoteInvalidated(kind) => match kind {
                 "profile" => {
+                    self.reload_usage_for_profile();
                     self.send_cmd(BackendCmd::RefreshSessions);
                     self.send_cmd(BackendCmd::LoadProfiles);
                     if self.settings.modules.is_some() {
@@ -3680,6 +3771,14 @@ impl AppState {
             BackendEvent::PasskeysLoaded(keys) => {
                 self.settings.passkeys = keys;
                 self.settings.passkeys_loaded = true;
+            }
+            BackendEvent::ProfileSwitched(result) => {
+                self.settings.switching_profile = false;
+                match result {
+                    Ok(p) => self.settings.profiles = Some(p),
+                    Err(error) => self.banner_error = Some(error),
+                }
+                self.reload_usage_for_profile();
             }
             BackendEvent::ProfilesLoaded(p) => {
                 self.settings.profiles = Some(p);
@@ -3764,10 +3863,37 @@ impl AppState {
             BackendEvent::TurnTimelineLoaded(tl) => {
                 self.settings.timeline = Some(tl);
             }
-            BackendEvent::UsageLoaded(u) => {
-                self.settings.usage_loading = false;
-                self.settings.usage_unavailable = u.is_none();
-                self.settings.usage = u;
+            BackendEvent::UsageLoaded { generation, provider, result } => {
+                if generation != self.settings.usage_generation {
+                    return;
+                }
+                match (provider, result) {
+                    (Some(provider), result) => self.update_usage_provider(&provider, result),
+                    (None, Ok(usage)) => self.load_usage_providers(usage),
+                    (None, Err((status, error))) => {
+                        self.settings.usage = None;
+                        self.settings.usage_error = Some(if status == 404 {
+                            "Unavailable on this portal.".to_owned()
+                        } else {
+                            error
+                        });
+                    }
+                }
+            }
+            BackendEvent::UsageReset(generation, result) => {
+                if generation != self.settings.usage_generation {
+                    return;
+                }
+                self.settings.usage_resetting = false;
+                match result {
+                    Ok(usage) => {
+                        self.settings.usage_generation += 1;
+                        self.settings.usage_error = None;
+                        self.settings.usage = Some(usage);
+                        self.settings.notice = Some("Usage reset applied".to_owned());
+                    }
+                    Err(error) => self.banner_error = Some(error),
+                }
             }
             BackendEvent::GatewayLogLoaded { page, append } => {
                 self.settings.log_loading = false;
@@ -3953,7 +4079,6 @@ impl AppState {
                 self.search_loading = false;
                 self.settings.errors_loading = false;
                 self.settings.timings_loading = false;
-                self.settings.usage_loading = false;
                 self.settings.log_loading = false;
                 if !self.settings.desktops_creating.is_empty() {
                     let failed = std::mem::take(&mut self.settings.desktops_creating);

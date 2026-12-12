@@ -4,13 +4,13 @@
  */
 import type { Server, ServerWebSocket } from "bun";
 import { timingSafeEqual } from "node:crypto";
-import { LinkConnectionError, Peer, ValueError, type ErrorKind } from "../../../shared/portal-peer.ts";
-import { HUB_EVENT_CALLS, OFFLINE_READS, type OfflineReadMethod } from "../../../shared/rpc.ts";
+import { LinkConnectionError, Peer, ValueError, type ErrorKind } from "../../protocol/portal-peer.ts";
+import { HUB_EVENT_CALLS, OFFLINE_READS, type OfflineReadMethod } from "../../protocol/rpc.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 import { json } from "../reply.ts";
 import type { Hub, HubCall, Json } from "./api.ts";
 
-export { OFFLINE_READS } from "../../../shared/rpc.ts";
+export { OFFLINE_READS } from "../../protocol/rpc.ts";
 export const HUB_CALLS = HUB_EVENT_CALLS;
 export const GATEWAY_PATH = "/gateway";
 export const MAX_FRAME = 80 * 1024 * 1024;

@@ -11,8 +11,8 @@ import { secretsRoutes } from "./routes/secrets.ts";
 import { fileRoutes, ShownFiles } from "./routes/sessions.ts";
 import { Store } from "./store/store.ts";
 import { Voice } from "./voice/voice.ts";
-import { mediaPaths } from "../../shared/media.ts";
-import { openedMessages, preview, splitSignOff } from "../../shared/transcript.ts";
+import { mediaPaths } from "../../agent/src/transcript/media.ts";
+import { openedMessages, preview, splitSignOff } from "../../agent/src/transcript/transcript.ts";
 
 test("transcript projections strip signoff, quiet replies, and fenced code media examples", () => {
   expect(splitSignOff("All done.\n\n<signoff>shipped it</signoff>")).toEqual(["All done.", "shipped it"]);

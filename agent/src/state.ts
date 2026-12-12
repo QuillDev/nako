@@ -10,7 +10,7 @@ import { openDatabase, type AppDatabase } from "./db/database.ts";
 import { migratePortalStateFromSqlite, PortalStateStore, type PortalStateOptions } from "./db/portal-state.ts";
 import type { SessionRow } from "./db/schemas.ts";
 import { SessionStore } from "./db/sessions.ts";
-import { readThreadPage, readThreadStatus } from "./transports/thread-page.ts";
+import { readThreadPage, readThreadStatus } from "./transcript/thread-page.ts";
 
 export type { AppDatabase } from "./db/database.ts";
 export type { Group, ModelPreset, PortalStateOptions, SessionPr, ThreadMeta } from "./db/portal-state.ts";

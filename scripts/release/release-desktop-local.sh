@@ -39,7 +39,7 @@ DRY_RUN="${DRY_RUN:-0}"
 FORCE="${FORCE:-0}"
 
 WATCH_PATHS=(
-  "portal/desktop"
+  "clients"
   "scripts/release/publish-desktop-rune.sh"
   "scripts/release/package-desktop-rune-android.sh"
   "scripts/release/package-desktop-rune-macos.sh"
@@ -173,7 +173,7 @@ check_live_release() {
 
 ensure_wasm_bindgen() {
   local wbg_ver wbg_bin
-  wbg_ver=$(python3 -c 'import sys, tomllib; print(next(p["version"] for p in tomllib.load(open(sys.argv[1], "rb"))["package"] if p["name"] == "wasm-bindgen"))' "$REPO_DIR/portal/desktop/Cargo.lock")
+  wbg_ver=$(python3 -c 'import sys, tomllib; print(next(p["version"] for p in tomllib.load(open(sys.argv[1], "rb"))["package"] if p["name"] == "wasm-bindgen"))' "$REPO_DIR/clients/Cargo.lock")
   wbg_bin=$(command -v wasm-bindgen || true)
   if [ -n "$wbg_bin" ] && [ "$("$wbg_bin" --version | awk '{print $2}')" = "$wbg_ver" ]; then
     printf '%s' "$wbg_bin"
@@ -253,7 +253,7 @@ main() {
   VERSION_CODE=$(( $(date -u +%s) / 60 ))
   SUBJECT=$(git -C "$REPO_DIR" log -1 --format=%s)
   NOTES="${SUBJECT} (${SHORT_SHA})"
-  BASE_VER=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+).*"/\1/p' "$REPO_DIR/portal/desktop/Cargo.toml" | head -n1)
+  BASE_VER=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+).*"/\1/p' "$REPO_DIR/clients/Cargo.toml" | head -n1)
   BASE_VER="${BASE_VER:-0.1.0}"
   VERSION="${BASE_VER}-canary.$(date -u +%Y%m%d%H%M%S).${SHORT_SHA}"
 
@@ -280,7 +280,7 @@ main() {
   # 1. Windows x64
   log "Building windows-x64..."
   (
-    cd "$REPO_DIR/portal/desktop"
+    cd "$REPO_DIR/clients"
     XWIN_ARCH=x86_64 \
     XWIN_CACHE_DIR="$XWIN_CACHE_DIR" \
     NAKO_DESKTOP_VERSION="$VERSION" \
@@ -292,7 +292,7 @@ main() {
   # 2. macOS arm64 (cross-built)
   log "Building macos-arm64..."
   (
-    cd "$REPO_DIR/portal/desktop"
+    cd "$REPO_DIR/clients"
     PATH="$MAC_CROSS_ZIG_BIN:$PATH" \
     SDKROOT="$MACOS_SDK_ROOT" \
     MACOSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
@@ -308,7 +308,7 @@ main() {
   log "Building web..."
   WBG_BIN=$(ensure_wasm_bindgen)
   (
-    cd "$REPO_DIR/portal/desktop"
+    cd "$REPO_DIR/clients"
     NAKO_DESKTOP_VERSION="$VERSION" \
     cargo rustc --release --locked --target wasm32-unknown-unknown --lib --crate-type cdylib
   )
@@ -317,7 +317,7 @@ main() {
   "$WBG_BIN" --target web --remove-name-section --out-dir "$WEB_STAGE" --out-name app \
     "$TARGET_DIR/wasm32-unknown-unknown/release/nako_desktop_rune.wasm"
   RUNE_WEB_ASSETS=$(
-    cd "$REPO_DIR/portal/desktop" && cargo metadata --format-version 1 --offline --filter-platform wasm32-unknown-unknown | python3 -c '
+    cd "$REPO_DIR/clients" && cargo metadata --format-version 1 --offline --filter-platform wasm32-unknown-unknown | python3 -c '
 import json, os, sys
 m = json.load(sys.stdin)
 for p in m["packages"]:
@@ -331,7 +331,7 @@ for p in m["packages"]:
   if [ -n "$RUNE_WEB_ASSETS" ]; then
     cp "$RUNE_WEB_ASSETS"/Inter-Regular.ttf "$RUNE_WEB_ASSETS"/Inter-Medium.ttf "$RUNE_WEB_ASSETS"/Inter-SemiBold.ttf "$WEB_STAGE/"
   fi
-  cp "$REPO_DIR"/portal/desktop/web/* "$WEB_STAGE/"
+  cp "$REPO_DIR"/clients/web/public/* "$WEB_STAGE/"
   (cd "$WEB_STAGE" && zip -r -q "$WEB_ZIP" .)
   log "Packaged $WEB_ZIP ($(stat -c %s "$WEB_ZIP") bytes)"
 
@@ -351,7 +351,7 @@ for p in m["packages"]:
     ANDROID_CC="$(ls -1 "$NDK_BIN"/aarch64-linux-android*-clang 2>/dev/null | sort -V | head -n 1)"
   fi
   (
-    cd "$REPO_DIR/portal/desktop"
+    cd "$REPO_DIR/clients"
     CC_aarch64_linux_android="$ANDROID_CC" \
     AR_aarch64_linux_android="$NDK_BIN/llvm-ar" \
     CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_CC" \
@@ -375,7 +375,7 @@ for p in m["packages"]:
   "${android_pkg_cmd[@]}"
 
   if [ "$DRY_RUN" = "1" ]; then
-    log "DRY_RUN=1: verifying minisign key against portal/desktop/pubkey.txt"
+    log "DRY_RUN=1: verifying minisign key against clients/pubkey.txt"
     dry_verify_cmd=(
       bash -euo pipefail -c '
         work=$(mktemp -d)
@@ -385,7 +385,7 @@ for p in m["packages"]:
         base64 -d "$1" > "$work/updater.pub"
         printf "%s\n" "$NAKO_UPDATER_KEY_PASSWORD" | minisign -Sm "$2" -s "$work/updater.key" -x "$work/test.minisig" >/dev/null
         minisign -Vm "$2" -p "$work/updater.pub" -x "$work/test.minisig" >/dev/null
-      ' _ "$REPO_DIR/portal/desktop/pubkey.txt" "$WIN_ZIP"
+      ' _ "$REPO_DIR/clients/pubkey.txt" "$WIN_ZIP"
     )
     if [ -z "${NAKO_UPDATER_KEY_PASSWORD:-}" ]; then
       dry_verify_cmd=(nako secret run --profile "$NAKO_SECRET_PROFILE" NAKO_UPDATER_KEY_PASSWORD -- "${dry_verify_cmd[@]}")

@@ -3,7 +3,7 @@
  * and route dispatching for the portal server.
  */
 import { brotliDecompressSync, constants, gunzipSync, inflateRawSync, inflateSync, zstdDecompressSync } from "node:zlib";
-import { LinkConnectionError, ValueError } from "../../shared/portal-peer.ts";
+import { LinkConnectionError, ValueError } from "../protocol/portal-peer.ts";
 import { BadRequestError, GatewayTimeoutError, isRecord, type JsonObject } from "./errors.ts";
 
 export const MAX_BODY = 60 * 1024 * 1024;

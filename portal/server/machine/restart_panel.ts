@@ -1,5 +1,5 @@
 /** Owner-initiated local gateway restart plan and watchdog. */
-import { LinkConnectionError } from "../../../shared/portal-peer.ts";
+import { LinkConnectionError } from "../../protocol/portal-peer.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 
 export const PLAN_KEY = "gateway_restart_plan";

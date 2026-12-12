@@ -18,7 +18,7 @@ function release(root: string, name: string, broken = false) {
   cpSync(join(source, "portal", "server"), join(dir, "portal", "server"), { recursive: true, filter: (path) => !path.includes("node_modules") });
   symlinkSync(join(source, "portal", "server", "node_modules"), join(dir, "portal", "server", "node_modules"));
   symlinkSync(join(source, "agent"), join(dir, "agent"));
-  symlinkSync(join(source, "shared"), join(dir, "shared"));
+  symlinkSync(join(source, "portal", "protocol"), join(dir, "portal", "protocol"));
   const main = join(dir, "portal", "server", "front-main.ts");
   let code = readFileSync(main, "utf8").replace("front(0, app.handler)",
     `front(0, (request) => new URL(request.url).pathname === "/build" ? new Response(${JSON.stringify(name)}) : app.handler(request))`);

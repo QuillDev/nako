@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BadRequestError } from "../../shared/errors.ts";
+import { BadRequestError } from "../src/errors.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { PortalStateStore, migratePortalStateFromSqlite } from "../src/db/portal-state.ts";
 

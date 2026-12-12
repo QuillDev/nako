@@ -1,6 +1,6 @@
 /** Shared types for the portal Hub, browser WebSocket frames, and backend RPC methods. */
-import type { BackendMethod, HubEventCall, McpWrite } from "../../../shared/rpc.ts";
-export type { BackendMethod, McpWrite } from "../../../shared/rpc.ts";
+import type { BackendMethod, HubEventCall, McpWrite } from "../../protocol/rpc.ts";
+export type { BackendMethod, McpWrite } from "../../protocol/rpc.ts";
 export type HubCall = HubEventCall;
 
 export type Json = unknown;

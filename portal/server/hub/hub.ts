@@ -1,7 +1,7 @@
 /**
  * Browser socket hub, session/model/settings orchestration, and delegation to ClientRegistry and TurnTracker.
  */
-import { FROM_THREAD_PREVIEW, SESSION_ID, fromThreadLine, processLabel, progressView, requestView } from "../../../shared/transcript.ts";
+import { FROM_THREAD_PREVIEW, SESSION_ID, fromThreadLine, processLabel, progressView, requestView } from "../../../agent/src/transcript/transcript.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 import type { AgentCall, Alert, ChatStatus, Frame, HubClient, Json, McpWrite, QueuedMessage, StatusFrame, StickerFrame, Upload } from "./api.ts";
 import { ClientRegistry, SEND_CONCURRENCY, SEND_TIMEOUT } from "./clients.ts";

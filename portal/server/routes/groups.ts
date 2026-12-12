@@ -1,6 +1,6 @@
 /** Chat group handlers, shared by the public `/api` routes and loopback API. */
 import type { Group, PortalState } from "../../../agent/src/state.ts";
-import { LinkConnectionError } from "../../../shared/portal-peer.ts";
+import { LinkConnectionError } from "../../protocol/portal-peer.ts";
 import { ChatRefs, chatRefsForHub } from "../chat-refs.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
@@ -8,7 +8,7 @@ import { STATUS_DONE, STATUS_IDLE, STATUS_NEEDS_YOU, STATUS_WAITING, STATUS_WORK
 import { json, jsonObject as object, readJson, type Handler } from "../reply.ts";
 import type { StateDbPool } from "../state-db.ts";
 import type { Store } from "../store/store.ts";
-import { SESSION_ID } from "../../../shared/transcript.ts";
+import { SESSION_ID } from "../../../agent/src/transcript/transcript.ts";
 
 export type GroupDeps = {
   store: Store;

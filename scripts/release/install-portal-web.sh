@@ -12,7 +12,7 @@ set -euo pipefail
 : "${NAKO_PORTAL_WEB_DIR:?set it to the directory that holds the portal web builds}"
 GH_REPO="${GH_REPO:-QuillDev/nako}"
 RELEASE_TAG="${RELEASE_TAG:-desktop-rune-canary}"
-PUBKEY="$(cd "$(dirname "$0")/../.." && pwd)/portal/desktop/pubkey.txt"
+PUBKEY="$(cd "$(dirname "$0")/../.." && pwd)/clients/pubkey.txt"
 
 mkdir -p "$NAKO_PORTAL_WEB_DIR"
 cd "$NAKO_PORTAL_WEB_DIR"

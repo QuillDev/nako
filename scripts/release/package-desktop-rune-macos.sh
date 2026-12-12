@@ -6,7 +6,7 @@
 #   BIN_PATH  Path to built nako-desktop-rune binary
 #   OUT_ZIP   Output path for the packaged .zip containing Nako.app
 # Optional env:
-#   ICON_PATH Path to .icns app icon (defaults to portal/desktop/icons/icon.icns)
+#   ICON_PATH Path to .icns app icon (defaults to clients/icons/icon.icns)
 set -euo pipefail
 
 : "${VERSION:?VERSION required}"
@@ -14,7 +14,7 @@ set -euo pipefail
 : "${OUT_ZIP:?OUT_ZIP required}"
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-ICON_PATH="${ICON_PATH:-$ROOT/portal/desktop/icons/icon.icns}"
+ICON_PATH="${ICON_PATH:-$ROOT/clients/icons/icon.icns}"
 
 if [ ! -f "$BIN_PATH" ]; then
   echo "macOS binary not found: $BIN_PATH" >&2

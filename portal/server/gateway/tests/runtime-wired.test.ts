@@ -1,0 +1,614 @@
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { createCoreAgent } from "../../../../agent/src/agent/facade.ts";
+import { CoreRuntime } from "../../../../agent/src/agent/runtime.ts";
+import { createAgentFacade } from "../facade.ts";
+import { ensureProfileDirs, getProfileHome } from "../../../../agent/src/config/index.ts";
+import { openDatabase } from "../../../../agent/src/db/database.ts";
+import { NakoRuntime } from "../runtime.ts";
+import { PortalLink } from "../transports/portal-link.ts";
+
+const tempDirs: string[] = [];
+const cleanups: Array<() => void | Promise<void>> = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) await fn();
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function sse(events: Array<{ event: string; data: unknown }>): Response {
+  const body = events.map((e) => `event: ${e.event}\ndata: ${JSON.stringify(e.data)}\n\n`).join("");
+  return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
+  test("executes multi-round tool calls, streams Portal events, persists transcript without duplicates, and handles models/providers/secrets/mcp", async () => {
+    const root = makeTempDir("nako-wired-");
+    const workdir = makeTempDir("nako-work-");
+    ensureProfileDirs(root);
+    writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
+    writeFileSync(join(root, "SOUL.md"), "You are Nako.", "utf8");
+
+    const targetFile = join(workdir, "hello.txt");
+    let callNum = 0;
+    let wire = "";
+    const mockFetch = async (_url: unknown, options?: { body?: string }) => {
+      if (String(_url).includes("/models")) return Response.json({ data: [{ id: "claude-sonnet-5-5" }] });
+      wire = options?.body ?? "";
+      callNum += 1;
+      if (callNum === 1) {
+        return sse([
+          { event: "message_start", data: { type: "message_start", message: { usage: { input_tokens: 100 } } } },
+          { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } },
+          { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "writing it now" } } },
+          { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+          {
+            event: "content_block_start",
+            data: { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_1", name: "write_file" } },
+          },
+          {
+            event: "content_block_delta",
+            data: {
+              type: "content_block_delta",
+              index: 1,
+              delta: { type: "input_json_delta", partial_json: JSON.stringify({ path: targetFile, content: "bun works!\n" }) },
+            },
+          },
+          { event: "content_block_stop", data: { type: "content_block_stop", index: 1 } },
+          { event: "message_delta", data: { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 25 } } },
+          { event: "message_stop", data: { type: "message_stop" } },
+        ]);
+      }
+      return sse([
+        { event: "message_start", data: { type: "message_start", message: { usage: { input_tokens: 150 } } } },
+        { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } },
+        { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "all done." } } },
+        { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+        { event: "message_delta", data: { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 10 } } },
+        { event: "message_stop", data: { type: "message_stop" } },
+      ]);
+    };
+
+    const db = await openDatabase(":memory:");
+    const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
+    await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
+    const preset = { id: "coding", name: "Daily coding", instructions: "Run the copper check.", pick: { provider: "anthropic", model: "claude-sonnet-5-5", effort: "high", speed: "" } };
+    runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: null, portalApiCall: async () => [preset] });
+    cleanups.push(() => runtime.close());
+
+    const link = new PortalLink(runtime);
+    const methods = link.methods();
+
+    // Portal contracts: providers, models, model, mcp_servers, commands
+    const providers = (await (methods.providers as () => Promise<Array<{ slug: string; connected: boolean }>>)()) ?? [];
+    expect(providers.find((p) => p.slug === "anthropic")?.connected).toBe(true);
+    const models = (await (methods.models as () => Promise<Array<{ provider: string; models: string[] }>>)()) ?? [];
+    expect(models.some((m) => m.provider === "anthropic" && m.models.includes("claude-sonnet-5-5"))).toBe(true);
+    const currentModel = (await (methods.model as () => Promise<{ provider: string; model: string }>)())!;
+    expect(currentModel.provider).toBe("anthropic");
+    expect(currentModel.model).toBe("claude-sonnet-5-5");
+
+    const mcp = (await (methods.mcp_servers as () => Promise<{ servers: unknown[]; codex: boolean }>)())!;
+    expect(mcp.codex).toBe(false);
+    expect(Array.isArray(mcp.servers)).toBe(true);
+
+    const cmds = (await (methods.commands as () => Promise<Array<{ name: string }>>)()) ?? [];
+    expect(cmds.some((c) => c.name === "status")).toBe(true);
+
+    // Run a real tool-calling turn through NakoRuntime
+    const seenEvents: string[] = [];
+    const output = await runtime.handleInbound(
+      { platform: "portal", chatId: "chat-wired", title: "named", text: "write hello.txt" },
+      {
+        started: () => {
+          seenEvents.push("started");
+        },
+        text: (t) => {
+          seenEvents.push(`text:${t}`);
+        },
+        tool: (_s, ev) => {
+          seenEvents.push(`tool:${ev.name}:${ev.state}`);
+        },
+        finished: (_s, res) => {
+          seenEvents.push(`finished:${res.outcome}`);
+        },
+      },
+    );
+
+    expect(output.outcome).toBe("success");
+    expect(output.text).toBe("all done.");
+    expect(existsSync(targetFile)).toBe(true);
+    expect(readFileSync(targetFile, "utf8")).toBe("bun works!\n");
+    expect(seenEvents).toContain("started");
+    expect(seenEvents).toContain("tool:write_file:running");
+    expect(seenEvents).toContain("tool:write_file:done");
+    expect(seenEvents).toContain("finished:success");
+
+    // Verify no duplicate assistant messages in stored transcript
+    const sess = await runtime.findChat("portal", "chat-wired");
+    expect(sess).not.toBeNull();
+    const thread = (await (methods.thread_page as (id: string, before: null, since: null) => Promise<{ messages: Array<{ role: string; text?: string }> }>)(sess!.id, null, null))!;
+    const finalAssistants = thread.messages.filter((m) => m.role === "assistant" && m.text === "all done.");
+    expect(finalAssistants.length).toBe(1);
+
+    // Verify per-session model override & slash commands
+    const updatedModel = (await (methods.set_session_model as (id: string, body: unknown) => Promise<{ model: string; overridden: boolean }>)(
+      sess!.id,
+      { provider: "anthropic", model: "claude-opus-5-5" },
+    ))!;
+    expect(updatedModel.model).toBe("claude-opus-5-5");
+    expect(updatedModel.overridden).toBe(true);
+
+    const statusOut = await runtime.handleInbound({ platform: "portal", chatId: "chat-wired", text: "/status" });
+    expect(statusOut.text).toContain("claude-opus-5-5");
+    const say = (text: string) => runtime.handleInbound({ platform: "portal", chatId: "chat-wired", text });
+    expect((await say("!model daily coding")).text).toContain("Daily coding");
+    expect((await say("!model anthropic/claude-sonnet-5-5")).outcome).toBe("failure");
+    await say("Check the work");
+    expect(wire).toContain("Run the copper check.");
+    preset.instructions = "Run the silver check.";
+    await say("Check again");
+    expect(wire).toContain("Run the silver check.");
+    expect(wire).not.toContain("Run the copper check.");
+    await say("!model reset");
+    await say("Check without a preset");
+    expect(wire).not.toContain("Run the silver check.");
+  });
+
+  test("routes secret_request tool through Portal ask/resolve and saves into vault", async () => {
+    const root = makeTempDir("nako-secret-");
+    ensureProfileDirs(root);
+    writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
+
+    let callNum = 0;
+    const mockFetch = async () => {
+      callNum += 1;
+      if (callNum === 1) {
+        return sse([
+          { event: "message_start", data: { type: "message_start", message: { usage: { input_tokens: 40 } } } },
+          {
+            event: "content_block_start",
+            data: { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_sec", name: "tool_call" } },
+          },
+          {
+            event: "content_block_delta",
+            data: {
+              type: "content_block_delta",
+              index: 0,
+              delta: {
+                type: "input_json_delta",
+                partial_json: JSON.stringify({ calls: [{ name: "secret_request", arguments: { name: "DEMO_API_KEY", note: "for test" } }] }),
+              },
+            },
+          },
+          { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+          { event: "message_delta", data: { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 15 } } },
+          { event: "message_stop", data: { type: "message_stop" } },
+        ]);
+      }
+      return sse([
+        { event: "message_start", data: { type: "message_start", message: { usage: { input_tokens: 50 } } } },
+        { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } },
+        { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "stored!" } } },
+        { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+        { event: "message_delta", data: { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } } },
+        { event: "message_stop", data: { type: "message_stop" } },
+      ]);
+    };
+
+    const db = await openDatabase(":memory:");
+    const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
+    await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
+    runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: null });
+    cleanups.push(() => runtime.close());
+
+    const events: string[] = [];
+    runtime.on((ev) => events.push(ev));
+
+    const out = await runtime.handleInbound(
+      { platform: "portal", chatId: "chat-sec", title: "named", text: "ask for DEMO_API_KEY" },
+      {
+        ask: (_s, req) => {
+          expect(req.method).toBe("secret");
+          expect(req.params.name).toBe("DEMO_API_KEY");
+          queueMicrotask(() => runtime.resolveAsk(req.id, { value: "super-secret-value-999" }));
+        },
+      },
+    );
+
+    expect(out.outcome).toBe("success");
+    expect(runtime.vault().get("DEMO_API_KEY")).toBe("super-secret-value-999");
+    expect(events).toContain("secrets_changed");
+  });
+});
+
+describe("Skills named in a message", () => {
+  test.each(["local", "portal"])("%s loads named skills and advertises only the tools it provides", async platform => {
+    const root = makeTempDir("nako-skill-ref-");
+    ensureProfileDirs(root);
+    writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
+    mkdirSync(join(root, "skills", "tea-brewing"), { recursive: true });
+    writeFileSync(join(root, "skills", "tea-brewing", "SKILL.md"), "---\nname: tea-brewing\ndescription: Brew tea.\n---\n\nSteep oolong at 90C.\n", "utf8");
+
+    let wire = "";
+    const mockFetch = async (_url: unknown, options?: { body?: string }) => {
+      wire = options?.body ?? "";
+      return sse([
+        { event: "message_start", data: { type: "message_start", message: { usage: { input_tokens: 10 } } } },
+        { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } },
+        { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } } },
+        { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+        { event: "message_delta", data: { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } } },
+        { event: "message_stop", data: { type: "message_stop" } },
+      ]);
+    };
+    const db = await openDatabase(":memory:");
+    const options = { connectMcp: false, fetch: mockFetch as never, agyCommand: null };
+    const init = { rootHome: root, database: db };
+    const runtime = platform === "local" ? new CoreRuntime(init) : new NakoRuntime(init);
+    await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
+    runtime.facade = runtime instanceof NakoRuntime ? createAgentFacade(runtime, options) : createCoreAgent(runtime, options);
+    cleanups.push(() => runtime.close());
+
+    const out = await runtime.handleInbound({ platform, chatId: "chat-skill", title: "tea", text: "make me a cup, see /skill:tea-brewing and /skill:nope" });
+    expect(out.outcome).toBe("success");
+    expect(wire).toContain("Steep oolong at 90C.");
+    const { tools } = JSON.parse(wire) as { tools: { name: string }[] };
+    const names = tools.map(t => t.name);
+    expect(names).toContain("search_context");
+    expect(names.includes("browser_exec")).toBe(platform === "portal");
+
+    await runtime.handleInbound({ platform, chatId: "chat-plain", title: "plain", text: "make me a cup of tea" });
+    expect(wire).not.toContain("Steep oolong at 90C.");
+  });
+});
+
+const jwt = (claims: object) => `x.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.y`;
+
+test("Portal and chats use the provider catalog for six hours, refresh on demand and keep the last good options during an outage", async () => {
+  const root = makeTempDir("nako-catalog-");
+  ensureProfileDirs(root);
+  const signIn = (account: string) => {
+    const token = jwt({ exp: 4_000_000_000, "https://api.openai.com/auth": { chatgpt_account_id: account } });
+    writeFileSync(join(root, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens: { access_token: token } } } }));
+  };
+  signIn("first");
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), profile: "default" });
+  const model = "gpt-new";
+  const provider = "openai-codex";
+  await runtime.config.set("default", { model: { provider, default: model, service_tier: "priority" } });
+  let tier: string | undefined;
+  let limit = 123_456;
+  const start = Date.now();
+  setSystemTime(start);
+  cleanups.push(() => { setSystemTime(); }, () => runtime.close());
+  const connect = () => createAgentFacade(runtime, { connectMcp: false, agyCommand: null, fetch: async (url, init) => {
+    if (String(url).endsWith("/responses")) {
+      tier = JSON.parse(String(init?.body)).service_tier;
+      return sse([
+        { event: "response.output_text.delta", data: { type: "response.output_text.delta", delta: "ok" } },
+        { event: "response.completed", data: { type: "response.completed", response: { usage: { input_tokens: 5, output_tokens: 2 } } } },
+      ]);
+    }
+    if (!limit) return new Response(null, { status: 503 });
+    return Response.json({ models: [{ slug: model, display_name: "New", visibility: "list", context_window: limit,
+      supported_reasoning_levels: [{ effort: "high" }, { effort: "xhigh" }], service_tiers: [{ id: "priority" }] }] });
+  } });
+  runtime.facade = connect();
+  const methods = new PortalLink(runtime).methods();
+  const models = methods.models as (force?: boolean) => Promise<Array<{ provider: string; models: string[]; catalog: unknown[] }>>;
+  const codex = async (force?: boolean) => (await models(force)).find(row => row.provider === provider);
+  const options = methods.model_options as (provider: string, model: string) => Promise<unknown>;
+  const advertised = { contextWindow: limit, efforts: ["high", "xhigh"], speeds: ["normal", "fast"] };
+  expect(await codex()).toMatchObject({ models: [model], catalog: [{ id: model, ...advertised }] });
+  limit = 234_567;
+  setSystemTime(start + 6 * 3_600_000 - 1);
+  expect(await options("codex", model)).toMatchObject(advertised);
+  expect(await methods.model()).toMatchObject(advertised);
+  const chat = await runtime.ensureChat("portal", "catalog");
+  expect(await runtime.facade.sessionModel("default", chat.id)).toMatchObject(advertised);
+  await runtime.handleInbound({ platform: "portal", chatId: "catalog", text: "hello" });
+  expect(tier).toBe("priority");
+
+  setSystemTime(start + 6 * 3_600_000);
+  expect((await codex())?.catalog).toMatchObject([{ contextWindow: limit }]);
+  limit = 345_678;
+  expect((await codex(true))?.catalog).toMatchObject([{ contextWindow: limit }]);
+  limit = 0;
+  expect((await codex(true))?.models).toEqual([model]);
+  await runtime.facade.shutdown?.();
+  runtime.facade = connect();
+  expect(await options(provider, model)).toMatchObject({ contextWindow: 345_678 });
+  signIn("second");
+  expect((await codex())?.models).not.toContain(model);
+});
+
+describe("Plan usage over the Portal link", () => {
+  test("reports ChatGPT and Antigravity plan limits under the window names the usage page shows", async () => {
+    const root = makeTempDir("nako-usage-");
+    ensureProfileDirs(root);
+    const token = jwt({ exp: 4_000_000_000, "https://api.openai.com/auth": { chatgpt_account_id: "acct-1" } });
+    writeFileSync(join(root, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens: { access_token: token, refresh_token: "r" } } } }));
+    const seen: Array<{ url: string; account: string | null }> = [];
+    let availableCredits = 4;
+    const mockFetch = async (url: string, init?: RequestInit) => {
+      seen.push({ url, account: new Headers(init?.headers).get("ChatGPT-Account-ID") });
+      if (init?.method === "POST") {
+        expect(url).toBe("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume");
+        expect(JSON.parse(String(init.body)).redeem_request_id).toMatch(/^[0-9a-f-]{36}$/);
+        availableCredits--;
+        return Response.json({ code: "reset" });
+      }
+      return Response.json({ rate_limit_reset_credits: { available_count: availableCredits }, rate_limit: { primary_window: { used_percent: 80, limit_window_seconds: 604800, reset_at: 1796191861 }, secondary_window: null } });
+    };
+    const agy = join(root, "agy");
+    writeFileSync(agy, `#!/usr/bin/env bun
+if (process.argv[2] === "--version") { console.log("agy 1.5.18"); process.exit(0); }
+console.log(JSON.stringify({ status: "SUCCESS", num_turns: 0, command: { name: "usage", data: { groups: [
+  { name: "Gemini Models", buckets: [{ window: "weekly", remaining_fraction: 0.75, reset_time: "2026-12-03T07:02:25Z" }, { window: "5h", remaining_fraction: 0.5, reset_time: "2026-11-28T02:40:10Z" }] },
+  { name: "Claude and GPT models", buckets: [{ window: "5h", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" }, { window: "weekly" }] },
+] } } }));
+`, { mode: 0o700 });
+
+    const db = await openDatabase(":memory:");
+    const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
+    runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: agy });
+    cleanups.push(() => runtime.close());
+
+    const usage = await (new PortalLink(runtime).methods().usage as () => Promise<unknown>)();
+    expect(usage).toEqual([
+      { provider: "openai-codex", label: "ChatGPT (Codex)", accounts: [{ label: "", note: null, resets: { available: 4, usable: true, account: "acct-1" }, windows: [
+        { label: "Current week", used_percent: 80, resets_at: "2026-12-02T06:11:01.000Z" },
+      ] }] },
+      { provider: "antigravity", label: "Antigravity", accounts: [{ label: "", note: null, windows: [
+        { label: "Gemini 7d", used_percent: 25, resets_at: "2026-12-03T07:02:25.000Z" },
+        { label: "Gemini 5h", used_percent: 50, resets_at: "2026-11-28T02:40:10.000Z" },
+        { label: "Claude/GPT 5h", used_percent: 0, resets_at: null },
+      ] }] },
+    ]);
+    expect(seen).toEqual([{ url: "https://chatgpt.com/backend-api/wham/usage", account: "acct-1" }]);
+    const redeem = new PortalLink(runtime).methods().use_reset as (provider: string, account: string, force: boolean) => Promise<unknown>;
+    await expect(redeem("openai-codex", "acct-old", true)).rejects.toThrow("current ChatGPT account");
+    await expect(redeem("openai-codex", "acct-1", false)).rejects.toThrow("allowance remaining");
+    const accepted = redeem("openai-codex", "acct-1", true);
+    await expect(redeem("openai-codex", "acct-1", true)).rejects.toThrow("already in progress");
+    expect(await accepted).toMatchObject({ redeemed: true });
+    expect(availableCredits).toBe(3);
+  });
+});
+
+test("the Portal sends the selected Claude organization and grant to the reset service", async () => {
+  const root = makeTempDir("nako-reset-link-");
+  ensureProfileDirs(root);
+  const credsDir = join(root, "claude-logins", "selected");
+  mkdirSync(credsDir, { recursive: true });
+  writeFileSync(join(credsDir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "selected-token" } }));
+  writeFileSync(join(credsDir, ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: "user-two", organizationUuid: "org-two" } }));
+  const key = createHash("sha256").update(JSON.stringify(["user-two", "org-two"])).digest("hex");
+  const writes: string[] = [];
+  const fetchReset = async (path: RequestInfo | URL, request?: RequestInit) => {
+    expect(new Headers(request?.headers).get("authorization")).toBe("Bearer selected-token");
+    if (request?.method === "POST") {
+      writes.push(String(path));
+      expect(JSON.parse(String(request.body)).grant_id).toBe("weekly-grant");
+      return Response.json({ result: "reset" });
+    }
+    return Response.json({ cedar_ember: { eligible: true, grants: [{ id: "weekly-grant", usable_now: true, resets_left: 1, type: "weekly" }] } });
+  };
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), profile: "default" });
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: fetchReset });
+  cleanups.push(() => runtime.close());
+  const redeem = new PortalLink(runtime).methods().use_reset as (provider: string, account: string, force: boolean, grant: string) => Promise<unknown>;
+  await expect(redeem("claude-subscription", "stale-account", true, "weekly-grant")).rejects.toThrow("linked Claude account");
+  await expect(redeem("claude-subscription", key, true, "expired")).rejects.toThrow("no longer available");
+  expect(await redeem("claude-subscription", key, true, "weekly-grant")).toMatchObject({ redeemed: true });
+  expect(writes).toEqual(["https://api.anthropic.com/api/organizations/org-two/reset_rate_limits"]);
+});
+
+test("reuses one warm Antigravity session across turns in a chat and closes it on shutdown", async () => {
+  const root = makeTempDir("nako-agy-reuse-");
+  const workdir = makeTempDir("nako-agy-work-");
+  ensureProfileDirs(root);
+
+  const log = join(root, "agy.jsonl");
+  const agy = join(root, "agy");
+  writeFileSync(
+    agy,
+    `#!/usr/bin/env bun
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const pid = process.pid;
+appendFileSync(${JSON.stringify(log)}, JSON.stringify({ pid, start: true }) + "\\n");
+let turns = 0;
+const emit = (x: unknown) => console.log(JSON.stringify(x));
+for await (const line of createInterface({ input: process.stdin })) {
+  const m = JSON.parse(line);
+  if (m.method === "initialize") emit({ jsonrpc: "2.0", id: m.id, result: { agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } } });
+  if (m.method === "session/new") emit({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s", models: { currentModelId: "gemini-test" } } });
+  if (m.method === "session/prompt") {
+    turns++;
+    const text = m.params.prompt.map((p: { text?: string }) => p.text ?? "").join("");
+    appendFileSync(${JSON.stringify(log)}, JSON.stringify({ pid, prompt: text }) + "\\n");
+    if (turns === 1) {
+      emit({ method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "tool_call", toolCallId: "t1", kind: "read", title: "Read file", rawInput: { path: "a.txt" } } } });
+      emit({ method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed", rawOutput: "contents" } } });
+    }
+    emit({ method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "reply " + turns } } } });
+    emit({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+  }
+}
+`,
+    { mode: 0o700 },
+  );
+
+  const db = await openDatabase(":memory:");
+  const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
+  await runtime.config.set("default", { model: { provider: "antigravity", default: "gemini-test" } });
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: agy });
+  let closed = false;
+  cleanups.push(async () => {
+    if (!closed) await runtime.close();
+  });
+
+  const first = await runtime.handleInbound({ platform: "portal", chatId: "chat-agy", title: "named", text: "first question", workdir });
+  expect(first).toMatchObject({ outcome: "success", text: "reply 1" });
+
+  const second = await runtime.handleInbound({ platform: "portal", chatId: "chat-agy", text: "second question", workdir });
+  expect(second).toMatchObject({ outcome: "success", text: "reply 2" });
+
+  const entries = readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { pid: number; start?: boolean; prompt?: string });
+  const starts = entries.filter((e) => e.start);
+  const prompts = entries.filter((e) => e.prompt !== undefined);
+  expect(starts).toHaveLength(1);
+  expect(prompts).toHaveLength(2);
+  expect(prompts[0]!.pid).toBe(starts[0]!.pid);
+  expect(prompts[1]!.pid).toBe(starts[0]!.pid);
+  expect(prompts[1]!.prompt).toContain("second question");
+  expect(prompts[1]!.prompt).not.toContain("first question");
+  expect(prompts[1]!.prompt).not.toContain("reply 1");
+
+  const warmPid = starts[0]!.pid;
+  expect(() => process.kill(warmPid, 0)).not.toThrow();
+  closed = true;
+  await runtime.close();
+  expect(() => process.kill(warmPid, 0)).toThrow();
+});
+
+test("shares model auth across profiles while keeping prompts, settings, and vault secrets per profile", async () => {
+  const prevAnthropicKey = process.env.ANTHROPIC_API_KEY;
+  delete process.env.ANTHROPIC_API_KEY;
+  cleanups.push(() => {
+    if (prevAnthropicKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = prevAnthropicKey;
+  });
+  const root = makeTempDir("nako-shared-auth-");
+  const workHome = getProfileHome("work", root);
+  ensureProfileDirs(root);
+  ensureProfileDirs(workHome);
+  writeFileSync(join(root, "SOUL.md"), "You are Default Nako.\n", { mode: 0o600 });
+  writeFileSync(join(workHome, "SOUL.md"), "You are Work Nako.\n", { mode: 0o600 });
+  // A stale key in a profile's own .env must not override or linger after the shared key is removed.
+  writeFileSync(join(workHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-stale-work\n", { mode: 0o600 });
+
+  const claudeDir = join(root, "claude-logins", "shared-acct");
+  mkdirSync(claudeDir, { recursive: true });
+  writeFileSync(join(claudeDir, ".claude.json"), JSON.stringify({ oauthAccount: { emailAddress: "shared@example.test", accountUuid: "u-shared" } }));
+  writeFileSync(join(claudeDir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "tok-shared", refreshToken: "ref-shared" } }));
+
+  const seenRequests: Array<{ key: string | null; system: string }> = [];
+  const mockFetch = async (_url: string, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { system?: Array<{ text?: string }> };
+    seenRequests.push({
+      key: new Headers(init?.headers).get("x-api-key"),
+      system: (body.system ?? []).map((s) => s.text ?? "").join("\n"),
+    });
+    return sse([
+      { event: "message_start", data: { type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 1 } } } },
+      { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } },
+      { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } } },
+      { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+      { event: "message_delta", data: { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } } },
+      { event: "message_stop", data: { type: "message_stop" } },
+    ]);
+  };
+
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), profile: "default" });
+  await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
+  await runtime.config.set("work", { model: { provider: "anthropic", default: "claude-haiku-5-5" } });
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: null });
+  cleanups.push(() => runtime.close());
+
+  const bySlug = async (profile: string, slug: string) =>
+    ((await runtime.facade.providers(profile)) as Array<Record<string, unknown>>).find((p) => p.slug === slug);
+
+  // Shared Claude account is visible from both profiles; stale profile-local Anthropic key is ignored.
+  expect(await bySlug("work", "claude-subscription")).toMatchObject({ connected: true, accounts: [{ email: "shared@example.test" }] });
+  expect(await bySlug("work", "anthropic")).toMatchObject({ connected: false });
+
+  // Saving an API key from "work" makes it available to both "default" and "work", while each keeps its own SOUL.md.
+  await runtime.facade.setProviderKey!("work", "anthropic", "sk-ant-shared-key");
+  expect(await bySlug("default", "anthropic")).toMatchObject({ connected: true });
+  expect(await bySlug("work", "anthropic")).toMatchObject({ connected: true });
+
+  await runtime.handleInbound({ platform: "portal", chatId: "c-def", title: "named", text: "hi", profile: "default" });
+  await runtime.handleInbound({ platform: "portal", chatId: "c-work", title: "named", text: "hi", profile: "work" });
+  expect(seenRequests.map((r) => r.key)).toEqual(["sk-ant-shared-key", "sk-ant-shared-key"]);
+  expect(seenRequests[0]!.system).toContain("You are Default Nako.");
+  expect(seenRequests[1]!.system).toContain("You are Work Nako.");
+
+  // ElevenLabs stays in each profile's vault.
+  await runtime.facade.setProviderKey!("work", "elevenlabs", "el-work-only");
+  expect(await bySlug("work", "elevenlabs")).toMatchObject({ connected: true });
+  expect(await bySlug("default", "elevenlabs")).toMatchObject({ connected: false });
+
+  // Removing the shared model key from "default" disconnects "work" too.
+  await runtime.facade.removeProviderKey!("default", "anthropic");
+  expect(await bySlug("default", "anthropic")).toMatchObject({ connected: false });
+  expect(await bySlug("work", "anthropic")).toMatchObject({ connected: false });
+});
+
+test("Portal discovers a custom provider's models and chats with its own credentials, including keyless endpoints", async () => {
+  const root = makeTempDir("nako-compatible-");
+  ensureProfileDirs(root);
+  writeFileSync(join(root, ".env"), "OPENAI_API_KEY=not-for-custom-endpoints\n");
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), profile: "default" });
+  cleanups.push(() => runtime.close());
+  const base = "https://gateway.example.test/v1";
+  const local = "http://localhost:1234/v1";
+  let available = true;
+  const chats: unknown[] = [];
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null, fetch: async (url, init) => {
+    const auth = new Headers(init?.headers).get("authorization");
+    if (String(url) === `${base}/models` && available && auth === "Bearer private-key") {
+      return Response.json({ data: [{ id: "team/chat", context_length: 8192, reasoning: true }, { id: "team/embedding" }] });
+    }
+    if (String(url).endsWith("/chat/completions")) {
+      chats.push({ url, auth, model: JSON.parse(String(init?.body)).model });
+      return sse([{ event: "message", data: { choices: [{ index: 0, delta: { content: "hi" }, finish_reason: "stop" }] } }]);
+    }
+    return new Response(null, { status: 404 });
+  } });
+  const rpc = new PortalLink(runtime).methods();
+  const save = rpc.set_custom_provider as (body: unknown) => Promise<void>;
+  const draft = { label: "Gateway", base_url: `${base}/`, api_key: "private-key" };
+  await save(draft);
+  const providers = await rpc.providers() as Array<{ slug: string; label: string }>;
+  const slug = providers.find(p => p.label === draft.label)!.slug;
+  expect(JSON.stringify(providers)).not.toContain(draft.api_key);
+  const models = rpc.models as (force: boolean) => Promise<Array<{ provider: string }>>;
+  const offered = async () => (await models(true)).find(p => p.provider === slug);
+  available = false;
+  expect(await offered()).toMatchObject({ models: ["team/chat"], catalog: [{ contextWindow: 8192 }] });
+  const chat = async (model: string) => {
+    await runtime.facade.setModelOptions!("default", { provider: slug, model });
+    await runtime.handleInbound({ platform: "portal", chatId: model, title: "named", text: "hi" });
+  };
+  await chat("team/chat");
+  const edit = { slug, label: "Local", base_url: local, models: ["local-chat"] };
+  await expect(save(edit)).rejects.toThrow(/key/i);
+  expect(await offered()).toMatchObject({ models: ["team/chat"] });
+  await save({ ...edit, api_key: "" });
+  expect(await offered()).toMatchObject({ models: ["local-chat"] });
+  await chat("local-chat");
+  expect(chats).toEqual([
+    { url: `${base}/chat/completions`, auth: "Bearer private-key", model: "team/chat" },
+    { url: `${local}/chat/completions`, auth: null, model: "local-chat" },
+  ]);
+  await runtime.facade.removeProviderKey!("default", slug);
+  expect(await offered()).toBeUndefined();
+});

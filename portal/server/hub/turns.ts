@@ -1,5 +1,5 @@
 /** Live turn lifecycle, streaming progress, queued messages, interactive requests, and reconnect reconciliation. */
-import { preview, progressView, requestView, splitSignOff } from "../../../shared/transcript.ts";
+import { preview, progressView, requestView, splitSignOff } from "../../../agent/src/transcript/transcript.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 import type { AgentCall, ChatStatus, Frame, HubRequest, LiveMessage, LiveTool, QueuedMessage } from "./api.ts";
 

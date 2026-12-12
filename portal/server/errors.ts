@@ -1,5 +1,5 @@
 /** Shared error types and small runtime guards for the portal server. */
-import { BadRequestError, isRecord, squash, trimLines, type JsonObject } from "../../shared/errors.ts";
+import { BadRequestError, isRecord, squash, trimLines, type JsonObject } from "../../agent/src/errors.ts";
 
 export { BadRequestError, isRecord, squash, trimLines, type JsonObject };
 

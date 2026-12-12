@@ -5,7 +5,7 @@
 import type { Database as BunSqlite } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import { sql, type Kysely } from "kysely";
-import { BadRequestError, isRecord, squash, trimLines } from "../../../shared/errors.ts";
+import { BadRequestError, isRecord, squash, trimLines } from "../errors.ts";
 import type { AppDatabase } from "./database.ts";
 import type { ChatGroupRow, Database, SessionPrRow } from "./schemas.ts";
 

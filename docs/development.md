@@ -1,8 +1,8 @@
 # Nako
 
-One repository, two independent services. `agent/` is the Bun runtime; `portal/` contains the Bun portal server and the Rune client (desktop, web, and Android). Nothing in either service needs Python. The two services communicate over the existing authenticated loopback gateway link.
+Three source directories, two services. `agent/` is the standalone Bun runtime, `portal/` hosts it and serves the client API, and `clients/` holds the Rune clients. Nothing in either service needs Python. The two services communicate over the existing authenticated loopback gateway link.
 
-Generated from [nakokit](https://github.com/QuillDev/nakokit/tree/06a3417) with SQLite. Its example UI and API are replaced by the existing apps, not shipped as a second portal. The agent already uses Elysia, Eden, Zod and Kysely.
+Generated from [nakokit](https://github.com/QuillDev/nakokit/tree/06a3417) with SQLite. Its example UI and API are replaced by the existing apps, not shipped as a second portal. The gateway uses Elysia and the agent uses Zod and Kysely.
 
 ## Layers
 
@@ -24,13 +24,13 @@ try {
 
 Use an isolated, configured profile home for `rootHome`. The standalone default trusts its caller. Do not expose it directly to external messages.
 
-`agent/src/portal` runs beside the core in the gateway. It resolves identities and permissions, supplies tools and search sources, and runs integrations, scheduling and delivery without a UI. Integrations write through the core's profile-scoped log. `portal/server` handles authenticated client requests and uses `agent/src/state.ts` for shared storage and offline reads. `--no-portal` still means no server link, not a change to the gateway's tool set.
+`portal/server/gateway` hosts the core. The installed launcher stays at `agent/bin/nako-bun.ts` so running services can start the next release. The gateway resolves identities and permissions, supplies tools and search sources, and runs integrations, scheduling and delivery without a UI. Integrations write through the core's profile-scoped log. `portal/server` handles authenticated client requests and uses `agent/src/state.ts` for shared storage and offline reads. `--no-portal` still means no server link, not a change to the gateway's tool set.
 
-The web and Rune clients handle rendering, input, navigation and device behavior. They use Portal, not the core database.
+The Rune clients share `clients/core` and keep platform code in `clients/desktop`, `clients/web` and `clients/android`. They handle rendering, input, navigation and device behavior. They use Portal, not the core database.
 
 ## Development
 
-From the repository root on Linux or macOS, install Bun 1.4.2. Run `bun run setup`, then `bun run check`. The root check runs the agent and portal server checks. Set `NAKO_TEST_POSTGRES_URL` to a disposable test database to include Postgres integration tests. CI runs no tests; whoever changes the code runs the checks that cover it before merging.
+From the repository root on Linux or macOS, install Bun 1.4.2. Run `bun run setup`, then `bun run check`. The root check runs the agent and portal server checks. Set `NAKO_TEST_POSTGRES_URL` to a disposable test database to include Postgres integration tests. CI runs both Bun checks. Run `cargo test --locked` in `clients/` for Rune changes.
 
 ## Branches
 

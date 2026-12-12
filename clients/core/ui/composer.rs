@@ -253,9 +253,9 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
 
     // 2. Pending secret request takes over the composer (matching Portal web SecretDock).
     if let Some(cur) = matching_current
-        && let Some(req) = cur.requests.iter().find(|r| r.method == "secret")
+        && let Some(PortalRequest::Secret { id, params, .. }) = cur.requests.iter().find(|r| r.is_secret())
     {
-        return secret_dock_view(s, req, k, pad_x, safe, pad_b);
+        return secret_dock_view(s, id, params, k, pad_x, safe, pad_b);
     }
 
     let mini_target = super::group_dock::active_mini_thread(s);
@@ -711,19 +711,20 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
 
 fn secret_dock_view(
     s: &AppState,
-    req: &PortalRequest,
+    id: &str,
+    params: &crate::contracts::SecretParams,
     k: &Kit,
     pad_x: f32,
     safe: [f32; 4],
     pad_b: f32,
 ) -> El {
-    let name = req.params.name.as_deref().unwrap_or("SECRET");
-    let note = req.params.note.as_deref().unwrap_or("");
-    let replace = req.params.replace.unwrap_or(false);
+    let name = params.name.as_str();
+    let note = params.note.as_str();
+    let replace = params.replace;
     let has_value = !s.secret_dock_input.text.is_empty();
-    let req_id_decline = req.id.clone();
-    let req_id_submit = req.id.clone();
-    let req_id_btn = req.id.clone();
+    let req_id_decline = id.to_owned();
+    let req_id_submit = id.to_owned();
+    let req_id_btn = id.to_owned();
 
     let mut top = row()
         .w_full()

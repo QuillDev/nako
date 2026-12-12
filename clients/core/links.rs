@@ -113,7 +113,9 @@ impl RefLookup {
         let mut chat_titles = HashMap::new();
 
         for open in s.session_cache.values().chain(&s.current) {
-            chat_titles.extend(open.chat_titles.clone());
+            if let Some(titles) = &open.chat_titles {
+                chat_titles.extend(titles.clone());
+            }
         }
         for (id, cached) in &s.session_cache {
             let t = cached.title.trim();

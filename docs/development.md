@@ -32,6 +32,16 @@ The Rune clients share `clients/core` and keep platform code in `clients/desktop
 
 From the repository root on Linux or macOS, install Bun 1.4.2. Run `bun run setup`, then `bun run check`. The root check runs the agent and portal server checks. Set `NAKO_TEST_POSTGRES_URL` to a disposable test database to include Postgres integration tests. CI runs both Bun checks. Run `cargo test --locked` in `clients/` for Rune changes.
 
+## Client contracts
+
+[Portal schemas](../portal/server/contracts.ts) define the public chat list and transcript, session edits, delivery replies, identity and live frames. They are not the internal gateway protocol. Other endpoints still have hand-written client types.
+
+1. Export a named Zod schema. Infer TypeScript types from it and validate at the boundary. Use `.optional()` for an omitted key and `.nullable()` for a required key that can be `null`.
+2. Run `bun run contracts` at the root. Commit [the generated Rust](../clients/core/contracts.rs) with the schema. Desktop, web and Android compile the same module. If generation rejects a shape, add a matching Rust mapping rather than falling back to arbitrary JSON.
+3. Run `bun run check` and `(cd clients && cargo test --locked)`. CI checks for stale bindings and compiles the shared client for web.
+
+Clients ignore extra object keys. Add optional fields first and keep old keys until older clients and servers have rolled over. New enum variants also need a coordinated rollout.
+
 ## Branches
 
 Every change goes through a pull request. Feature PRs target `develop` and are squash merged, so each PR is one commit there. To release, open a PR from `develop` to `main` and merge it with a merge commit, so `main` carries the same squashed history. A required check refuses a PR into `main` from any other branch. Both branches refuse direct pushes, force pushes and deletion.

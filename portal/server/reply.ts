@@ -3,6 +3,7 @@
  * and route dispatching for the portal server.
  */
 import { brotliDecompressSync, constants, gunzipSync, inflateRawSync, inflateSync, zstdDecompressSync } from "node:zlib";
+import { ApiError } from "./contracts.ts";
 import { LinkConnectionError, ValueError } from "../protocol/portal-peer.ts";
 import { BadRequestError, GatewayTimeoutError, isRecord, type JsonObject } from "./errors.ts";
 
@@ -48,7 +49,7 @@ export function json(value: unknown, status = 200) {
 }
 
 export function httpError(status: number, message?: string, headers: Record<string, string> = {}) {
-  const body = message === undefined ? `${status}: ${REASONS[status] ?? "Error"}` : JSON.stringify({ error: message });
+  const body = message === undefined ? `${status}: ${REASONS[status] ?? "Error"}` : JSON.stringify(ApiError.parse({ error: message }));
   return new HttpError(new Response(body, { status, headers: { "Content-Type": message === undefined ? TEXT_TYPE : JSON_TYPE, ...headers } }));
 }
 
@@ -119,7 +120,7 @@ function guard(request: Request, path: string, portal: Origin) {
   if (!unsafe || request.headers.get("Origin") === portal.origin) return null;
   const same = sameHost(request, portal);
   if (request.method === "POST" && path === "/api/logout" && same) return null;
-  return same ? json({ error: `This portal moved to ${portal.origin}`, origin: portal.origin }, 403) : json({ error: "bad origin" }, 403);
+  return same ? json(ApiError.parse({ error: `This portal moved to ${portal.origin}`, origin: portal.origin }), 403) : json(ApiError.parse({ error: "bad origin" }), 403);
 }
 
 function encoding(request: Request) {
@@ -285,8 +286,8 @@ export function portal(origin: Origin, routes: Record<string, Handler>) {
       response = route ? await route.handler(request, route.params) : unrouted(table, safePath);
     } catch (error) {
       if (error instanceof HttpError) response = error.response;
-      else if (error instanceof BadRequestError || error instanceof ValueError) response = json({ error: error.message }, 400);
-      else if (error instanceof LinkConnectionError) response = json({ error: "Nako is offline right now" }, 503);
+      else if (error instanceof BadRequestError || error instanceof ValueError) response = json(ApiError.parse({ error: error.message }), 400);
+      else if (error instanceof LinkConnectionError) response = json(ApiError.parse({ error: "Nako is offline right now" }), 503);
       else if (error instanceof GatewayTimeoutError) return gatewayTimeout();
       else if (error instanceof DropConnection) throw error;
       else return serverError(request);

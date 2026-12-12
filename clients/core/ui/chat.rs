@@ -694,7 +694,7 @@ fn transcript_view(
     }
 
     for req in &cur.requests {
-        if req.method != "secret" {
+        if !req.is_secret() {
             stream = stream.child(render_request(s, req, k));
         }
     }
@@ -2003,10 +2003,10 @@ fn render_pending_body(
 }
 
 fn render_request(s: &AppState, req: &PortalRequest, k: &Kit) -> El {
-    match req.method.as_str() {
-        "approval" => {
+    match req {
+        PortalRequest::Approval { id, params, .. } => {
             let mut card = col()
-                .key(format!("req-{}", req.id))
+                .key(format!("req-{}", id))
                 .w_full()
                 .gap(10.0)
                 .padding(14.0)
@@ -2023,13 +2023,13 @@ fn render_request(s: &AppState, req: &PortalRequest, k: &Kit) -> El {
                                 .color(k.c.warning.fg),
                         )
                         .child(
-                            text(req.params.description.as_deref().unwrap_or(""))
+                            text(params.description.as_deref().unwrap_or(""))
                                 .font(k.ty.ui)
                                 .color(k.c.text_base)
                                 .wrap(),
                         ),
                 );
-            if let Some(ref cmd) = req.params.command {
+            if let Some(ref cmd) = params.command {
                 card = card.child(
                     el().w_full()
                         .padding(10.0)
@@ -2039,13 +2039,13 @@ fn render_request(s: &AppState, req: &PortalRequest, k: &Kit) -> El {
                 );
             }
             let mut actions = row().flex_wrap().gap(8.0);
-            for choice in req.params.choices.iter().flatten() {
+            for choice in &params.choices {
                 let label = APPROVAL_LABELS
                     .iter()
                     .find(|(k, _)| k == &choice.as_str())
                     .map(|(_, v)| *v)
                     .unwrap_or(choice.as_str());
-                let rid = req.id.clone();
+                let rid = id.clone();
                 let ch = choice.clone();
                 let variant = if choice == "deny" {
                     ButtonVariant::Neutral
@@ -2064,20 +2064,20 @@ fn render_request(s: &AppState, req: &PortalRequest, k: &Kit) -> El {
             }
             card.child(actions)
         }
-        "clarify" => {
+        PortalRequest::Clarify { id, params, .. } => {
             let mut card = col()
-                .key(format!("req-{}", req.id))
+                .key(format!("req-{}", id))
                 .w_full()
                 .gap(12.0)
                 .padding(14.0)
                 .radius(14.0)
                 .fill(k.c.layer_01)
                 .border(1.0, k.c.border_strong);
-            let questions = req.params.questions.as_deref().unwrap_or(&[]);
+            let questions = &params.questions;
             for q in questions {
                 let current_val = s
                     .clarify_answers
-                    .get(&req.id)
+                    .get(id)
                     .and_then(|m| m.get(&q.qid))
                     .map(|e| e.text.clone())
                     .unwrap_or_default();
@@ -2088,7 +2088,7 @@ fn render_request(s: &AppState, req: &PortalRequest, k: &Kit) -> El {
                 if let Some(ref choices) = q.choices {
                     let mut chips = row().flex_wrap().gap(6.0);
                     for choice in choices {
-                        let rid = req.id.clone();
+                        let rid = id.clone();
                         let qid = q.qid.clone();
                         let val = choice.clone();
                         let active = current_val == *choice;
@@ -2110,13 +2110,13 @@ fn render_request(s: &AppState, req: &PortalRequest, k: &Kit) -> El {
                 }
                 let edit = s
                     .clarify_answers
-                    .get(&req.id)
+                    .get(id)
                     .and_then(|m| m.get(&q.qid))
                     .cloned()
                     .unwrap_or_default();
-                let rid_e = req.id.clone();
+                let rid_e = id.clone();
                 let qid_e = q.qid.clone();
-                let rid_s = req.id.clone();
+                let rid_s = id.clone();
                 qcol = qcol.child(
                     TextInput::new(&edit)
                         .width(None)
@@ -2136,7 +2136,7 @@ fn render_request(s: &AppState, req: &PortalRequest, k: &Kit) -> El {
                 );
                 card = card.child(qcol);
             }
-            let rid_submit = req.id.clone();
+            let rid_submit = id.clone();
             card = card.child(
                 row().w_full().justify_end().child(
                     Button::new("Send answers")
@@ -2148,20 +2148,6 @@ fn render_request(s: &AppState, req: &PortalRequest, k: &Kit) -> El {
             );
             card
         }
-        _ => el()
-            .key(format!("req-{}", req.id))
-            .w_full()
-            .padding(12.0)
-            .radius(10.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_base)
-            .child(
-                text(format!(
-                    "{} request: open in browser to answer this one.",
-                    req.method
-                ))
-                .font(k.ty.text_small)
-                .color(k.c.text_muted),
-            ),
+        PortalRequest::Secret { .. } => el(),
     }
 }

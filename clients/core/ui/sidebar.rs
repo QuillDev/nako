@@ -1,4 +1,5 @@
 use crate::backend::BackendCmd;
+use crate::contracts::{ChatStatus, GroupStatus};
 use crate::icons;
 use crate::model::{
     AgentBuild, AppUpdateState, ChatGroup, GROUP_COLORS, LOAD_CRITICAL_AT, LoadAlertKind,
@@ -212,7 +213,7 @@ fn section_label(label: &str, k: &Kit) -> El {
 
 fn inbox_row(r: &SessionRow, selected: bool, k: &Kit) -> El {
     let id = r.id.clone();
-    let has_unread = r.unread.unwrap_or(false) || (r.finished.unwrap_or(false) && !selected);
+    let has_unread = r.unread || (r.finished && !selected);
     let mut item = SidebarRow::new("Notifications")
         .icon(&icons::BELL)
         .selected(selected)
@@ -248,15 +249,15 @@ fn group_block(
         lead_id.is_some_and(|l| open_id == Some(l)) || rows.iter().any(|r| open_id == Some(r.id.as_str()));
 
     let needs_attention = rows.iter().any(|r| {
-        matches!(r.status.as_deref(), Some("needs you") | Some("failed"))
-            || r.group_status.as_deref() == Some("needs_you")
+        matches!(r.status, Some(ChatStatus::NeedsYou) | Some(ChatStatus::Failed))
+            || r.group_status == Some(GroupStatus::NeedsYou)
     });
     let working = rows.iter().any(|r| {
-        r.status.as_deref() == Some("working") || r.group_status.as_deref() == Some("working")
+        r.status == Some(ChatStatus::Working) || r.group_status == Some(GroupStatus::Working)
     });
     let unread = rows
         .iter()
-        .any(|r| r.finished.unwrap_or(false) && open_id != Some(r.id.as_str()));
+        .any(|r| r.finished && open_id != Some(r.id.as_str()));
 
     let mut rollup = row().center_y().gap(6.0);
     let mut has_rollup = false;
@@ -463,7 +464,7 @@ fn chat_row(
                 .on_select(move |s: &mut AppState| {
                     s.close_popovers();
                     if let Some(row) = s.sessions.iter_mut().find(|x| x.id == id_pin) {
-                        row.pinned = Some(!pinned);
+                        row.pinned = !pinned;
                     }
                     s.send_cmd(BackendCmd::PinSession {
                         session: id_pin.clone(),
@@ -619,19 +620,19 @@ fn snoozed_row(
 }
 
 fn status_dot(r: &SessionRow, selected: bool, k: &Kit) -> Option<El> {
-    match r.status.as_deref() {
-        Some("working") => return Some(dot(k.c.bg_accent)),
-        Some("needs you") => return Some(dot(k.c.warning.icon)),
-        Some("failed") => return Some(dot(k.c.danger.icon)),
+    match r.status {
+        Some(ChatStatus::Working) => return Some(dot(k.c.bg_accent)),
+        Some(ChatStatus::NeedsYou) => return Some(dot(k.c.warning.icon)),
+        Some(ChatStatus::Failed) => return Some(dot(k.c.danger.icon)),
         _ => {}
     }
-    match r.group_status.as_deref() {
-        Some("needs_you") => return Some(dot(k.c.warning.icon)),
-        Some("working") => return Some(dot(k.c.bg_accent)),
-        Some("waiting") => return Some(dot(k.c.info.icon)),
+    match r.group_status {
+        Some(GroupStatus::NeedsYou) => return Some(dot(k.c.warning.icon)),
+        Some(GroupStatus::Working) => return Some(dot(k.c.bg_accent)),
+        Some(GroupStatus::Waiting) => return Some(dot(k.c.info.icon)),
         _ => {}
     }
-    if r.finished.unwrap_or(false) && !selected {
+    if r.finished && !selected {
         return Some(dot(k.c.success.icon));
     }
     None
@@ -1152,7 +1153,7 @@ fn agent_version(s: &AppState, agent: &AgentBuild, k: &Kit, layer: &mut Vec<El>)
         );
     }
 
-    for slot in &agent.retiring {
+    for slot in agent.retiring.iter().flatten() {
         let mut sec = col()
             .w_full()
             .gap(4.0)

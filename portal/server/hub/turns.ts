@@ -1,7 +1,8 @@
 /** Live turn lifecycle, streaming progress, queued messages, interactive requests, and reconnect reconciliation. */
 import { preview, progressView, requestView, splitSignOff } from "../../../agent/src/transcript/transcript.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
-import type { AgentCall, ChatStatus, Frame, HubRequest, LiveMessage, LiveTool, QueuedMessage } from "./api.ts";
+import { LiveTool as Tool, PortalRequest, Steered } from "../contracts.ts";
+import type { Published, AgentCall, ChatStatus, Frame, HubRequest, LiveMessage, LiveTool, QueuedMessage } from "./api.ts";
 
 export const WORKING = "working";
 export const NEEDS_YOU = "needs you";
@@ -10,7 +11,6 @@ export const FAILED = "failed";
 export const TURN_SESSION_TTL = 2.0;
 export const MIRROR_SETTLE = 1.0;
 
-const field = (row: unknown, key: string): unknown => (isRecord(row) ? row[key] : undefined);
 const strOr = (value: unknown, fallback = "") => (value === null || value === undefined ? fallback : String(value));
 
 export type TurnHost = {
@@ -19,8 +19,7 @@ export type TurnHost = {
   readonly titles: Map<string, unknown>;
   setStatus(session: string, status: ChatStatus, archived?: boolean | null): Promise<void>;
   broadcast(message: Frame): Promise<void>;
-  publish(session: string, message: Record<string, unknown>): Promise<void>;
-  event(session: string, type: string, payload?: unknown): Promise<void>;
+  publish(frame: Published): Promise<void>;
   moveViewers(from: string, to: string): Promise<void>;
   notify(session: string, title: string, text: string): void;
   spawn(work: () => Promise<void>): void;
@@ -114,7 +113,7 @@ export class TurnTracker {
     this.running.add(session);
     this.progress.set(session, { messages: new Map(), tools: new Map() });
     await this.host.setStatus(session, WORKING);
-    await this.host.event(session, "message.start");
+    await this.host.publish({ session, kind: "event", type: "message.start", payload: {} });
   }
 
   async turnFinished(chat: string, outcome: unknown) {
@@ -130,7 +129,7 @@ export class TurnTracker {
         this.queued.delete(prev);
         if (this.host.status.get(prev) === WORKING) {
           this.host.status.delete(prev);
-          await this.host.broadcast({ kind: "status", session: prev, status: null, unread: false } as unknown as Frame);
+          await this.host.broadcast({ kind: "status", session: prev, status: null, unread: false });
         }
       }
     }
@@ -143,7 +142,7 @@ export class TurnTracker {
     if (![...this.requests.values()].some((r) => r.session === session)) {
       await this.host.setStatus(session, failed ? FAILED : DONE, quiet);
     }
-    await this.host.event(session, "message.complete", { status: failed ? "error" : "complete" });
+    await this.host.publish({ session, kind: "event", type: "message.complete", payload: { status: failed ? "error" : "complete" } });
     const title = String(this.host.titles.get(session) || "Nako");
     const reply = this.lastText.get(session) ?? "";
     this.lastText.delete(session);
@@ -156,24 +155,23 @@ export class TurnTracker {
 
   async tool(session: string, callId: unknown, name: unknown, context: unknown, state: unknown) {
     if (!this.running.has(session)) return;
-    const tool = { id: callId, name, context, state } as LiveTool;
+    const tool = Tool.parse({ id: callId, name, context, state });
     const progress = this.progress.get(session);
     if (progress) progress.tools.set(callId ? String(callId) : `#${progress.tools.size}`, tool);
-    await this.host.event(session, "tool", tool);
+    await this.host.publish({ session, kind: "event", type: "tool", payload: tool });
   }
 
   async messageSteered(chat: string, messageId: unknown, rowId: unknown = null) {
     const session = (await this.streamingSession(chat)) || (await this.sessionOf(chat));
     if (session === null) return;
     const mid = messageId ? String(messageId) : "";
-    if (this.queued.has(session) && mid) {
+    const payload = Steered.parse({ id: mid, row_id: rowId ?? undefined });
+    if (this.queued.has(session)) {
       const remaining = this.queued.get(session)!.filter((entry) => entry.id !== mid);
       if (remaining.length) this.queued.set(session, remaining);
       else this.queued.delete(session);
     }
-    const payload: Record<string, unknown> = { id: mid };
-    if (rowId !== null) payload.row_id = rowId;
-    await this.host.event(session, "message.steered", payload);
+    await this.host.publish({ session, kind: "event", type: "message.steered", payload });
   }
 
   async syncTurns(turns: unknown) {
@@ -193,12 +191,12 @@ export class TurnTracker {
       for (const entry of Array.isArray(turn.tools) ? turn.tools : []) {
         if (!isRecord(entry)) continue;
         const callId = strOr(entry.callId || entry.id);
-        tools.set(callId || `#${tools.size}`, {
+        tools.set(callId || `#${tools.size}`, Tool.parse({
           id: callId,
           name: strOr(entry.name, "tool"),
           context: strOr(entry.context),
           state: strOr(entry.state, "running"),
-        });
+        }));
       }
       const queued = (Array.isArray(turn.queued) ? turn.queued : [])
         .filter((q): q is Record<string, unknown> => isRecord(q) && Boolean(q.id))
@@ -210,14 +208,14 @@ export class TurnTracker {
         if (!isRecord(req)) continue;
         const id = strOr(req.id);
         if (!id || this.requests.has(id)) continue;
-        const entry = { ...req, session } as HubRequest;
-        this.requests.set(id, entry);
+        const request = PortalRequest.parse(requestView(req));
+        this.requests.set(request.id, { ...req, ...request, session });
         restoredRequest = true;
-        await this.host.publish(session, { kind: "request", request: requestView(entry) });
+        await this.host.publish({ session, kind: "request", request });
       }
       if (restoredRequest) await this.host.setStatus(session, NEEDS_YOU);
       else if (![...this.requests.values()].some((r) => r.session === session)) await this.host.setStatus(session, WORKING);
-      await this.host.event(session, "turn.synced", { running: true, live: progressView(progress), queued: [...(this.queued.get(session) ?? [])] });
+      await this.host.publish({ session, kind: "event", type: "turn.synced", payload: { running: true, live: progressView(progress), queued: [...(this.queued.get(session) ?? [])] } });
     }
   }
 
@@ -242,7 +240,7 @@ export class TurnTracker {
       if (activeRequests.has(id)) continue;
       if ((this.#turnTouched.get(req.session) ?? 0) > beforeEpoch) continue;
       this.requests.delete(id);
-      await this.host.publish(req.session, { kind: "request.closed", id });
+      await this.host.publish({ session: req.session, kind: "request.closed", id });
       if (this.host.status.get(req.session) === NEEDS_YOU && active.has(req.session) && ![...this.requests.values()].some((r) => r.session === req.session)) {
         await this.host.setStatus(req.session, WORKING);
       }
@@ -257,9 +255,9 @@ export class TurnTracker {
       for (const [chat, sid] of [...this.startedIn]) if (sid === session) this.startedIn.delete(chat);
       if (this.host.status.get(session) === WORKING || this.host.status.get(session) === NEEDS_YOU) {
         this.host.status.delete(session);
-        await this.host.broadcast({ kind: "status", session, status: null, unread: false } as unknown as Frame);
+        await this.host.broadcast({ kind: "status", session, status: null, unread: false });
       }
-      await this.host.event(session, "message.complete", { status: "complete" });
+      await this.host.publish({ session, kind: "event", type: "message.complete", payload: { status: "complete" } });
     }
     await this.syncTurns(items);
   }
@@ -276,11 +274,11 @@ export class TurnTracker {
       const after = was && was.text === shown ? was.after : progress.tools.size;
       progress.messages.set(messageId, { id: messageId, text: shown, after });
     }
-    await this.host.event(session, "gateway.message", { id: messageId, text: shown });
+    await this.host.publish({ session, kind: "event", type: "gateway.message", payload: { id: messageId, text: shown } });
     if (this.running.has(session)) return;
     if (!quiet) this.host.notify(session, String(this.host.titles.get(session) || "Nako"), preview(text) || "new message");
     await new Promise((resolve) => setTimeout(resolve, this.opts.mirrorSettle * 1000));
-    await this.host.event(session, "message.complete", { status: "complete" });
+    await this.host.publish({ session, kind: "event", type: "message.complete", payload: { status: "complete" } });
     await this.host.broadcast({ kind: "sessions.changed" });
   }
 
@@ -289,14 +287,14 @@ export class TurnTracker {
     const session = await this.sessionOf(chat);
     if (cached !== undefined) this.rotateTurn(chat, cached[0], session);
     if (session === null || !isRecord(request)) return;
+    const view = PortalRequest.parse(requestView(request));
     this.touchTurn(session);
-    const entry = { ...request, session } as HubRequest;
-    this.requests.set(String(entry.id), entry);
+    this.requests.set(view.id, { ...request, ...view, session });
     await this.host.setStatus(session, NEEDS_YOU);
-    await this.host.publish(session, { kind: "request", request: requestView(entry) });
-    const method = entry.method;
+    await this.host.publish({ session, kind: "request", request: view });
+    const method = view.method;
     let what = method === "approval" ? "needs your ok" : method === "clarify" ? "has a question" : "needs you";
-    if (method === "secret") what = `needs ${strOr(field(entry.params, "name"), "a secret")}`;
+    if (method === "secret") what = `needs ${view.params.name}`;
     this.host.notify(session, String(this.host.titles.get(session) || "Nako"), what);
   }
 
@@ -305,7 +303,7 @@ export class TurnTracker {
     if (request === undefined) return;
     this.requests.delete(requestId);
     const session = request.session;
-    await this.host.publish(session, { kind: "request.closed", id: requestId });
+    await this.host.publish({ session, kind: "request.closed", id: requestId });
     if (![...this.requests.values()].some((r) => r.session === session) && this.host.status.get(session) === NEEDS_YOU) {
       await this.host.setStatus(session, WORKING);
     }

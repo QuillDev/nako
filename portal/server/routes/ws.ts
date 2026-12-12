@@ -1,6 +1,7 @@
 /** Browser WebSocket lifecycle and logout/passkey revocation routes. */
-import { BadRequestError, isRecord } from "../errors.ts";
-import type { Hub, HubClient } from "../hub/api.ts";
+import { Frame as FrameSchema, Watch } from "../contracts.ts";
+import { BadRequestError } from "../errors.ts";
+import type { Frame, Hub, HubClient } from "../hub/api.ts";
 import { handshakeRefusal } from "../hub/link.ts";
 import { SocketUpgrade, cookies, json, requireLogin, type Handler, type Origin, type SocketPeer } from "../reply.ts";
 import type { Store } from "../store/store.ts";
@@ -56,7 +57,8 @@ const OPEN = 1;
 
 export type SocketHub = Pick<Hub, "connected" | "hermesBuild" | "join" | "leave" | "watch" | "look" | "statusFrames" | "sticker">;
 
-const gatewayFrame = (hub: SocketHub) => (hub.connected ? { kind: "hub.connected", hermes: hub.hermesBuild } : { kind: "hub.disconnected" });
+const presence = Watch.partial();
+const gatewayFrame = (hub: SocketHub): Frame => (hub.connected ? { kind: "hub.connected", hermes: hub.hermesBuild } : { kind: "hub.disconnected" });
 
 export function socketRoutes(store: Store, origin: Origin, hub: SocketHub, sockets: Sockets): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
@@ -72,7 +74,7 @@ export function socketRoutes(store: Store, origin: Origin, hub: SocketHub, socke
       const close = (code: number, reason: string) => {
         if (peer.readyState === OPEN) peer.close(code, reason);
       };
-      const send = async (frame: unknown) => client?.sendText(JSON.stringify(frame));
+      const send = async (frame: Frame) => client?.sendText(JSON.stringify(FrameSchema.parse(frame)));
       return new SocketUpgrade({
         async open(opened) {
           peer = opened;
@@ -101,13 +103,15 @@ export function socketRoutes(store: Store, origin: Origin, hub: SocketHub, socke
           if (Buffer.byteLength(data) >= MAX_SOCKET_MESSAGE) return close(1009, "");
           if (signedOut()) return close(1008, "Login revoked");
           if (typeof data !== "string") return;
-          let frame: unknown;
+          let raw: unknown;
           try {
-            frame = JSON.parse(data);
+            raw = JSON.parse(data);
           } catch {
             return;
           }
-          if (!isRecord(frame)) return;
+          const parsed = presence.safeParse(raw);
+          if (!parsed.success) return;
+          const frame = parsed.data;
           if (Object.hasOwn(frame, "watch")) {
             const session = typeof frame.watch === "string" ? frame.watch : "";
             hub.watch(client, SESSION_ID.test(session) ? session : null);

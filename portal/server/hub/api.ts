@@ -1,4 +1,6 @@
 /** Shared types for the portal Hub, browser WebSocket frames, and backend RPC methods. */
+import type { z } from "zod";
+import type * as wire from "../contracts.ts";
 import type { BackendMethod, HubEventCall, McpWrite } from "../../protocol/rpc.ts";
 export type { BackendMethod, McpWrite } from "../../protocol/rpc.ts";
 export type HubCall = HubEventCall;
@@ -12,90 +14,26 @@ export interface HubClient {
   sendText(raw: string): Promise<void>;
 }
 
-export type ChatStatus = "working" | "needs you" | "done" | "failed";
 export type Alert = (session: string, title: string, text: string) => void;
-
-export type StatusFrame = { kind: "status"; session: string; status: ChatStatus; unread: boolean };
-export type StickerFrame = { kind: "sticker"; mood: "needs-you" | "working" | "idle"; working: number; finished: number };
-export type AlertFrame = { kind: "alert"; title: string; body: string; session: string };
-
-export type LiveMessage = { id: string; text: string; after: number };
-export type LiveTool = { id: string; name: string; context: string; state: string };
-export type LiveView = { messages: LiveMessage[]; tools: LiveTool[] };
-export type QueuedMessage = { id: string; text: string; timestamp: number };
-
-export type EventPayloads = {
-  "message.start": Record<string, never>;
-  "message.complete": { status: "complete" | "error" };
-  "message.queued": QueuedMessage;
-  "message.steered": { id: string; row_id?: Json };
-  "gateway.message": { id: string; text: string };
-  tool: LiveTool;
-  "turn.synced": { running: true; live: LiveView; queued: QueuedMessage[] };
-};
-export type EventFrame = { [T in keyof EventPayloads]: { session: string; kind: "event"; type: T; payload: EventPayloads[T] } }[keyof EventPayloads];
-
-export type RequestView = { id: string; method: string; params: JsonObject; answerable: boolean };
-export type RequestFrame = { session: string; kind: "request"; request: RequestView };
-export type RequestClosedFrame = { session: string; kind: "request.closed"; id: string };
-
-export type ChangedFrame =
-  | { kind: "sessions.changed" }
-  | { kind: "secrets.changed" }
-  | { kind: "providers.changed" }
-  | { kind: "mcp.changed" }
-  | { kind: "prs.changed" }
-  | { kind: "model.changed"; session: string }
-  | { kind: "session.moved"; from: string; to: string }
-  | { kind: "profile.changed"; profile: Json }
-  | { kind: "hub.connected"; hermes: Json }
-  | { kind: "hub.disconnected" }
-  | { kind: "status.synced" }
-  | { kind: "agent.build"; hermes: Json }
-  | { kind: "location.request" }
-  | ({ kind: "stack" } & JsonObject);
-
-export type Frame = StatusFrame | StickerFrame | AlertFrame | EventFrame | RequestFrame | RequestClosedFrame | ChangedFrame;
+export type Frame = z.infer<typeof wire.Frame>;
+export type Published = Extract<Frame, { kind: "event" | "request" | "request.closed" }>;
+export type StatusFrame = Extract<Frame, { kind: "status" }>;
+export type StickerFrame = Extract<Frame, { kind: "sticker" }>;
+export type ChatStatus = z.infer<typeof wire.ChatStatus>;
+export type AgentBuild = z.infer<typeof wire.AgentBuild>;
+export type LiveMessage = z.infer<typeof wire.LiveMessage>;
+export type LiveTool = z.infer<typeof wire.LiveTool>;
+export type QueuedMessage = z.infer<typeof wire.QueuedMessage>;
+export type Sent = z.infer<typeof wire.Delivery>;
 
 export type HubRequest = { id: string; method: string; params: JsonObject; private?: Json; session: string } & JsonObject;
 
-export type SessionRow = {
-  id: string;
-  chat: Json;
-  title: Json;
-  preview: string;
-  started_at: Json;
-  message_count: Json;
-  source: "portal";
-  notifications: boolean;
-  pinned: boolean;
-  status: ChatStatus | null;
-  finished: boolean;
-};
-
-export type Opened = {
-  session: string;
-  source: Json;
-  title: string;
-  messages: JsonObject[];
-  queued: QueuedMessage[];
-  running: boolean;
-  live?: LiveView;
-  status: ChatStatus | null;
-  requests: RequestView[];
-  gateway: boolean;
-  last_active: number | null;
-};
+export type ListedSession = Omit<z.infer<typeof wire.SessionRow>, "group" | "unread" | "group_status"> & { chat: unknown };
+export type SessionPage = z.infer<typeof wire.OpenSession>;
+type Opened = Omit<SessionPage, "start" | "messages"> & { messages: JsonObject[] };
 
 export type Upload = { filename: string; content_type?: string; data: Uint8Array };
 
-export type Sent =
-  | { status: "queued"; id: string; timestamp: number }
-  | { status: "started"; id: string; row_id?: Json; timestamp?: Json }
-  | { status: "stopped" }
-  | { status: "sent" };
-
-export type ToolState = "running" | "done" | "failed" | (string & {});
 export type SyncedTurn = { session?: Json; chat?: Json; tools?: JsonObject[]; queued?: JsonObject[] } & JsonObject;
 
 export interface Hub {
@@ -114,7 +52,7 @@ export interface Hub {
   readonly progress: Map<string, { messages: Map<string, LiveMessage>; tools: Map<string, LiveTool> }>;
   readonly queued: Map<string, QueuedMessage[]>;
   connected: boolean;
-  hermesBuild: Json;
+  hermesBuild: AgentBuild | null;
   readonly turnSessions: Map<string, [string, number]>;
   readonly commandTurns: Set<string>;
 
@@ -130,11 +68,11 @@ export interface Hub {
   statusFrames(): StatusFrame[];
 
   searchSessions(query: string): Promise<unknown>;
-  sessions(): Promise<SessionRow[]>;
+  sessions(): Promise<ListedSession[]>;
   archived(): Promise<{ id: string; title: Json; started_at: Json }[]>;
   snoozed(): Promise<{ id: string; title: Json; started_at: Json; snoozed_until: number }[]>;
   threadStatus(session: string, last: number, tools: number): Promise<Opened>;
-  openPage(session: string, before: number | null, since: number | null): Promise<Opened & { start: number; cursor: number; next?: number }>;
+  openPage(session: string, before: number | null, since: number | null): Promise<SessionPage>;
   create(text: unknown, files?: Upload[], title?: string | null, cwd?: string | null, yolo?: boolean, archived?: boolean, sender?: unknown, model?: unknown, profile?: string | null): Promise<{ session: string } & JsonObject>;
   adopt(session: string): Promise<{ session: unknown }>;
   send(session: string, text: unknown, files?: Upload[], sender?: unknown, clientId?: string | null): Promise<Sent>;
@@ -181,7 +119,7 @@ export interface Hub {
 
   turnStarted(chat: string): Promise<void>;
   turnFinished(chat: string, outcome: string): Promise<void>;
-  tool(session: string, callId: string, name: string, context: string, state: ToolState): Promise<void>;
+  tool(session: string, callId: string, name: string, context: string, state: LiveTool["state"]): Promise<void>;
   messageSteered(chat: string, messageId: unknown, rowId?: Json): Promise<void>;
   syncTurns(turns: SyncedTurn[] | null | undefined): Promise<void>;
   outgoing(chat: string, messageId: string, text: string): Promise<void>;

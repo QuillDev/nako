@@ -1,6 +1,7 @@
 use crate::backend::{
     BackendBridge, BackendCmd, BackendEvent, MessageDelivery, UploadFile, sent_image_url,
 };
+use crate::contracts::{ApprovalParams, ChatStatus, ToolState};
 use crate::config::{AppConfig, DEFAULT_ORIGIN, ThemePref, normalize_origin};
 use crate::dictation::append_transcript;
 use crate::icons::ANTIGRAVITY_SVG;
@@ -1434,8 +1435,8 @@ impl AppState {
 
         let mut switched_title = None;
         if let Some(row) = self.sessions.iter_mut().find(|r| r.id == id) {
-            row.finished = Some(false);
-            row.unread = Some(false);
+            row.finished = false;
+            row.unread = false;
             switched_title = Some(row.title.clone());
             tx.set_title(format!("{} - Nako", row.title));
         }
@@ -1802,9 +1803,9 @@ impl AppState {
                 format!(
                     "{}:{}:{}:{}:{}:{}",
                     s.id,
-                    s.status.as_deref().unwrap_or(""),
-                    s.group_status.as_deref().unwrap_or(""),
-                    if s.finished.unwrap_or(false) { 1 } else { 0 },
+                    s.status.map_or("", |v| v.as_str()),
+                    s.group_status.map_or("", |v| v.as_str()),
+                    if s.finished { 1 } else { 0 },
                     s.title,
                     s.group
                         .as_ref()
@@ -2289,7 +2290,7 @@ impl AppState {
                             id: id.clone(),
                             title: title.clone(),
                             started_at: chrono::Utc::now().timestamp() as f64,
-                            status: Some("working".into()),
+                            status: Some(ChatStatus::Working),
                             ..Default::default()
                         },
                     );
@@ -2298,7 +2299,7 @@ impl AppState {
                         title,
                         messages: vec![HistoryMessage::User {
                             text,
-                            row_id: Some(Value::from(1)),
+                            row_id: Some(1),
                             timestamp: Some(chrono::Utc::now().timestamp() as f64),
                             images: None,
                             steered: None,
@@ -2509,7 +2510,7 @@ impl AppState {
         let secret_active = self
             .current
             .as_ref()
-            .is_some_and(|cur| cur.requests.iter().any(|r| r.method == "secret"));
+            .is_some_and(|cur| cur.requests.iter().any(|r| r.is_secret()));
         !secret_active
     }
 
@@ -2555,7 +2556,7 @@ impl AppState {
 
     pub fn answer_approval(&mut self, request_id: String, choice: String) {
         if let Some(ref mut cur) = self.current {
-            cur.requests.retain(|r| r.id != request_id);
+            cur.requests.retain(|r| r.id() != request_id);
         }
         self.send_cmd(BackendCmd::AnswerRequest {
             request_id,
@@ -2565,7 +2566,7 @@ impl AppState {
 
     pub fn answer_secret(&mut self, request_id: String, value: Option<String>) {
         if let Some(ref mut cur) = self.current {
-            cur.requests.retain(|r| r.id != request_id);
+            cur.requests.retain(|r| r.id() != request_id);
         }
         self.secret_dock_input = TextEdit::default();
         self.secret_dock_revealed = false;
@@ -2598,7 +2599,7 @@ impl AppState {
             return;
         }
         if let Some(ref mut cur) = self.current {
-            cur.requests.retain(|r| r.id != request_id);
+            cur.requests.retain(|r| r.id() != request_id);
         }
         self.send_cmd(BackendCmd::AnswerRequest {
             request_id,
@@ -3156,7 +3157,7 @@ impl AppState {
                         .refresh_from
                         .or_else(|| crate::model::last_row_id(&cur.messages))
                         .or(Some(from));
-                    cur.chat_titles.extend(session.chat_titles);
+                    cur.merge_chat_titles(session.chat_titles);
                     cur.title = session.title;
                     cur.source = session.source;
                     cur.running = session.running;
@@ -3220,7 +3221,7 @@ impl AppState {
                         }
                     }
                     let prepended = older.messages.len();
-                    cur.chat_titles.extend(older.chat_titles);
+                    cur.merge_chat_titles(older.chat_titles);
                     let mut merged = older.messages;
                     merged.append(&mut cur.messages);
                     cur.messages = merged;
@@ -3295,8 +3296,8 @@ impl AppState {
                 let is_open = matches!(&self.route, ActiveRoute::Chat(id) if id == &session);
                 let mut needs_group_refresh = false;
                 if let Some(row) = self.sessions.iter_mut().find(|r| r.id == session) {
-                    row.status = status.clone();
-                    row.finished = Some(unread && !is_open);
+                    row.status = status;
+                    row.finished = unread && !is_open;
                     if row.group.is_some() {
                         needs_group_refresh = true;
                     }
@@ -3310,7 +3311,7 @@ impl AppState {
             BackendEvent::RequestAdded { session, request } => {
                 if let Some(ref mut cur) = self.current
                     && cur.session == session
-                    && !cur.requests.iter().any(|r| r.id == request.id)
+                    && !cur.requests.iter().any(|r| r.id() == request.id())
                 {
                     cur.requests.push(request);
                 }
@@ -3319,7 +3320,7 @@ impl AppState {
                 if let Some(ref mut cur) = self.current
                     && cur.session == session
                 {
-                    cur.requests.retain(|r| r.id != id);
+                    cur.requests.retain(|r| r.id() != id);
                 }
             }
             BackendEvent::Alert {
@@ -3371,7 +3372,7 @@ impl AppState {
             }
             BackendEvent::LiveMessageUpdate { session, message } => {
                 if self.current.as_ref().is_some_and(|c| c.session == session) {
-                    let after = self.live.tools.len();
+                    let after = self.live.tools.len() as u32;
                     if let Some(existing) =
                         self.live.messages.iter_mut().find(|m| m.id == message.id)
                     {
@@ -4083,7 +4084,7 @@ impl AppState {
             version: "0.4.12".into(),
             build: "0.4.12+345d3b3".into(),
             queued: None,
-            retiring: Vec::new(),
+            retiring: None,
         });
         let now = chrono::Utc::now().timestamp() as f64;
         let grp = ChatGroup {
@@ -4141,7 +4142,7 @@ impl AppState {
                 messages: vec![
                     HistoryMessage::User {
                         text: "can you check tray notifications on windows?".into(),
-                        row_id: Some(Value::from(1)),
+                        row_id: Some(1),
                         timestamp: Some(now - 900.0),
                         images: None,
                         steered: None,
@@ -4150,9 +4151,11 @@ impl AppState {
                     },
                     HistoryMessage::Assistant {
                         text: "ready for your check on windows toast notifications.".into(),
-                        row_id: Some(Value::from(2)),
+                        row_id: Some(2),
                         timestamp: Some(now - 880.0),
                         reasoning: None,
+                        post: None,
+                        ended: None,
                         label: None,
                     },
                 ],
@@ -4168,16 +4171,16 @@ impl AppState {
                 id: "ses-inbox".into(),
                 title: "Notifications".into(),
                 started_at: now - 300.0,
-                notifications: Some(true),
-                unread: Some(true),
+                notifications: true,
+                unread: true,
                 ..Default::default()
             },
             SessionRow {
                 id: "ses-pin-1".into(),
                 title: "Daily ops & deploys".into(),
                 started_at: now - 3600.0,
-                pinned: Some(true),
-                finished: Some(true),
+                pinned: true,
+                finished: true,
                 ..Default::default()
             },
             SessionRow {
@@ -4185,7 +4188,7 @@ impl AppState {
                 title: "Rune desktop canary port".into(),
                 started_at: now - 120.0,
                 status: if streaming {
-                    Some("working".into())
+                    Some(ChatStatus::Working)
                 } else {
                     None
                 },
@@ -4196,7 +4199,7 @@ impl AppState {
                 id: "ses-rune-2".into(),
                 title: "Verify tray & notifications".into(),
                 started_at: now - 900.0,
-                status: Some("needs you".into()),
+                status: Some(ChatStatus::NeedsYou),
                 group: Some(grp),
                 ..Default::default()
             },
@@ -4210,7 +4213,7 @@ impl AppState {
                 id: "ses-4".into(),
                 title: "ERP Q4 margin tie-out".into(),
                 started_at: now - 260_000.0,
-                finished: Some(true),
+                finished: true,
                 ..Default::default()
             },
         ];
@@ -4706,7 +4709,7 @@ impl AppState {
             messages: vec![
                 HistoryMessage::User {
                     text: "port the nako desktop ui onto rune so i can test it against portal.nako.bot".into(),
-                    row_id: Some(Value::from(1)),
+                    row_id: Some(1),
                     timestamp: Some(now - 120.0),
                     images: None,
                     steered: None,
@@ -4717,13 +4720,13 @@ impl AppState {
                     name: "read_file".into(),
                     context: Some("clients/core/backend.rs".into()),
                     tool_call_id: Some("tc-1".into()),
-                    row_id: Some(Value::from(2)),
+                    row_id: Some(2),
                 },
                 HistoryMessage::Tool {
                     name: "run_command".into(),
                     context: Some("cargo check --manifest-path clients/Cargo.toml".into()),
                     tool_call_id: Some("tc-2".into()),
-                    row_id: Some(Value::from(3)),
+                    row_id: Some(3),
                 },
                 HistoryMessage::Assistant {
                     text: if streaming {
@@ -4733,20 +4736,20 @@ impl AppState {
                     },
                     timestamp: Some(now - 60.0),
                     reasoning: Some("checked portal api routes, csrf origin rules, and rune-kit streaming markdown.".into()),
+                    post: None,
+                    ended: None,
                     label: None,
-                    row_id: Some(Value::from(4)),
+                    row_id: Some(4),
                 },
             ],
             requests: if streaming {
-                vec![PortalRequest {
+                vec![PortalRequest::Approval {
                     id: "req-1".into(),
-                    method: "approval".into(),
                     answerable: true,
-                    params: crate::model::RequestParams {
+                    params: ApprovalParams {
                         description: Some("Build release binary for desktop testing".into()),
                         command: Some("cargo build --release".into()),
-                        choices: Some(vec!["once".into(), "session".into(), "deny".into()]),
-                        ..Default::default()
+                        choices: vec!["once".into(), "session".into(), "deny".into()],
                     },
                 }]
             } else {
@@ -4761,13 +4764,13 @@ impl AppState {
                         id: "lt-1".into(),
                         name: "cargo_test".into(),
                         context: "clients".into(),
-                        state: "done".into(),
+                        state: ToolState::Done,
                     },
                     LiveTool {
                         id: "lt-2".into(),
                         name: "render_snapshot".into(),
                         context: "chat-dark.png".into(),
-                        state: "running".into(),
+                        state: ToolState::Running,
                     },
                 ],
                 messages: vec![LiveMessage {

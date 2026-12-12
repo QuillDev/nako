@@ -23,6 +23,7 @@ import { MachineOps } from "./machine/machine_ops.ts";
 import { ReleaseUpdate } from "./machine/release_update.ts";
 import { Offline } from "./overview/offline.ts";
 import { GroupInspector, previewHostsFor } from "./overview/overview.ts";
+import { checkRoutes } from "./contracts/index.ts";
 import { keepClose, portal, portalOrigin, requireLogin, type Handler } from "./reply.ts";
 import { accountRoutes } from "./routes/account.ts";
 import { agentRoutes } from "./routes/agent.ts";
@@ -240,6 +241,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
     }),
   };
 
+  checkRoutes(routes);
   const handler = portal(origin, routes);
 
   function serveLocal(port: number) {

@@ -1,8 +1,10 @@
 //! Browser passkeys and the page address, for the web build.
+use crate::contracts::{
+    PasskeyAssertion, PasskeyAttestation, PasskeyCreationOptions, PasskeyRequestOptions,
+};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use js_sys::{Array, ArrayBuffer, JSON, Object, Reflect, Uint8Array};
-use serde_json::{Value, json};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
@@ -63,37 +65,36 @@ pub fn clear_page_hash() {
 }
 
 /// Asks the browser for a passkey matching the server's sign-in options.
-pub async fn get_credential(public_key: &Value) -> Result<Value, String> {
+pub async fn get_credential(
+    public_key: &PasskeyRequestOptions,
+) -> Result<PasskeyAssertion, String> {
     let options = to_js(public_key)?;
-    set(&options, "challenge", &bytes(&public_key["challenge"])?)?;
+    set(&options, "challenge", &bytes(&public_key.challenge)?)?;
     let promise = credentials()?
         .get_with_options(wrap(&options)?.unchecked_ref())
         .map_err(js_error)?;
     let credential = await_credential(promise).await?;
     let response: AuthenticatorAssertionResponse = credential.response().unchecked_into();
-    Ok(json!({
-        "id": b64(&credential.raw_id()),
-        "clientDataJSON": b64(&response.client_data_json()),
-        "authenticatorData": b64(&response.authenticator_data()),
-        "signature": b64(&response.signature()),
-    }))
+    Ok(PasskeyAssertion {
+        id: b64(&credential.raw_id()),
+        client_data_json: b64(&response.client_data_json()),
+        authenticator_data: b64(&response.authenticator_data()),
+        signature: b64(&response.signature()),
+    })
 }
 
 /// Has the browser make a passkey from the server's registration options.
-pub async fn create_credential(public_key: &Value) -> Result<Value, String> {
+pub async fn create_credential(
+    public_key: &PasskeyCreationOptions,
+) -> Result<PasskeyAttestation, String> {
     let options = to_js(public_key)?;
-    set(&options, "challenge", &bytes(&public_key["challenge"])?)?;
+    set(&options, "challenge", &bytes(&public_key.challenge)?)?;
     let user = Reflect::get(&options, &"user".into()).map_err(js_error)?;
-    set(&user, "id", &bytes(&public_key["user"]["id"])?)?;
+    set(&user, "id", &bytes(&public_key.user.id)?)?;
     let exclude = Array::new();
-    for (i, c) in public_key["excludeCredentials"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .enumerate()
-    {
+    for (i, c) in public_key.exclude_credentials.iter().enumerate() {
         let item = to_js(c)?;
-        set(&item, "id", &bytes(&c["id"])?)?;
+        set(&item, "id", &bytes(&c.id)?)?;
         exclude.set(i as u32, item);
     }
     set(&options, "excludeCredentials", &exclude)?;
@@ -102,11 +103,11 @@ pub async fn create_credential(public_key: &Value) -> Result<Value, String> {
         .map_err(js_error)?;
     let credential = await_credential(promise).await?;
     let response: AuthenticatorAttestationResponse = credential.response().unchecked_into();
-    Ok(json!({
-        "id": b64(&credential.raw_id()),
-        "clientDataJSON": b64(&response.client_data_json()),
-        "attestationObject": b64(&response.attestation_object()),
-    }))
+    Ok(PasskeyAttestation {
+        id: b64(&credential.raw_id()),
+        client_data_json: b64(&response.client_data_json()),
+        attestation_object: b64(&response.attestation_object()),
+    })
 }
 
 /// The name a new passkey gets in Settings.
@@ -149,8 +150,9 @@ fn wrap(public_key: &JsValue) -> Result<Object, String> {
     Ok(options)
 }
 
-fn to_js(value: &Value) -> Result<JsValue, String> {
-    JSON::parse(&value.to_string()).map_err(js_error)
+fn to_js(value: &impl serde::Serialize) -> Result<JsValue, String> {
+    let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    JSON::parse(&text).map_err(js_error)
 }
 
 fn set(target: &JsValue, key: &str, value: &JsValue) -> Result<(), String> {
@@ -159,9 +161,9 @@ fn set(target: &JsValue, key: &str, value: &JsValue) -> Result<(), String> {
         .map_err(js_error)
 }
 
-pub fn bytes(value: &Value) -> Result<JsValue, String> {
+pub fn bytes(value: &str) -> Result<JsValue, String> {
     let raw = URL_SAFE_NO_PAD
-        .decode(value.as_str().unwrap_or_default().trim_end_matches('='))
+        .decode(value.trim_end_matches('='))
         .map_err(|_| "The server sent a malformed key.".to_owned())?;
     Ok(Uint8Array::from(raw.as_slice()).buffer().into())
 }

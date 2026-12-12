@@ -2,8 +2,10 @@
 import { createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { BadRequestError, isRecord, squash } from "../errors.ts";
-import { json, jsonObject as object, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { PushSubscription, SetOwnerName } from "../contracts/identity.ts";
+import { BadRequestError, squash } from "../errors.ts";
+import { json, readBody, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { ModelRoute, SaveModelPreset } from "../contracts/models.ts";
 import type { StateDbPool } from "../state-db.ts";
 import type { Store } from "../store/store.ts";
 import { b64url } from "../webauthn.ts";
@@ -32,8 +34,8 @@ export function accountRoutes(store: Store, origin: Origin, { data, stateDb }: A
     },
     "POST /api/me/name": async (request) => {
       signedIn(request);
-      const body = object(await readJson(request));
-      const name = Array.from(squash(typeof body.name === "string" ? body.name : "")).slice(0, NAME_MAX).join("");
+      const body = await readBody(request, SetOwnerName);
+      const name = Array.from(squash(body.name)).slice(0, NAME_MAX).join("");
       store.setMeta("name", name);
       return json({ name });
     },
@@ -43,7 +45,7 @@ export function accountRoutes(store: Store, origin: Origin, { data, stateDb }: A
     },
     "POST /api/model-picks/presets": async (request) => {
       signedIn(request);
-      return json(await (await stateDb.portalState()).putModelPreset(await readJson(request), activeProfile()));
+      return json(await (await stateDb.portalState()).putModelPreset(await readBody(request, SaveModelPreset, "A preset needs a name and a model"), activeProfile()));
     },
     "POST /api/model-picks/presets/{id}/remove": async (request, params) => {
       signedIn(request);
@@ -51,7 +53,7 @@ export function accountRoutes(store: Store, origin: Origin, { data, stateDb }: A
     },
     "POST /api/model-picks/favorites": async (request) => {
       signedIn(request);
-      return json(await (await stateDb.portalState()).toggleModelFavorite(await readJson(request), activeProfile()));
+      return json(await (await stateDb.portalState()).toggleModelFavorite(await readBody(request, ModelRoute, "A model pick needs a provider and model"), activeProfile()));
     },
     "GET /api/inbox": (request) => {
       signedIn(request);
@@ -64,18 +66,15 @@ export function accountRoutes(store: Store, origin: Origin, { data, stateDb }: A
     },
     "POST /api/push/subscribe": async (request) => {
       signedIn(request);
-      const body = object(await readJson(request));
-      const endpoint = typeof body.endpoint === "string" ? body.endpoint : "";
-      const keys = body.keys ?? {};
-      if (!isRecord(keys)) throw new BadRequestError("keys is not an object");
+      const { endpoint, keys } = await readBody(request, PushSubscription, "That isn't a push subscription");
       let scheme: string;
       try {
         scheme = new URL(endpoint).protocol.slice(0, -1);
       } catch {
         throw new BadRequestError("That isn't a push subscription");
       }
-      if (scheme !== "https" || !keys.p256dh || !keys.auth) throw new BadRequestError("That isn't a push subscription");
-      store.addPush(endpoint, { p256dh: String(keys.p256dh), auth: String(keys.auth) });
+      if (scheme !== "https") throw new BadRequestError("That isn't a push subscription");
+      store.addPush(endpoint, { p256dh: keys.p256dh, auth: keys.auth });
       return json({ ok: true });
     },
   };

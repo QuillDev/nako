@@ -67,13 +67,19 @@ export const ArchiveSession = z.object({ archived: flag });
 export const SnoozeSession = z.object({ until: time.nullable() });
 export const RenameSession = z.object({ title: text });
 export const Acknowledged = z.object({ ok: z.literal(true) });
-export const CreatedSession = z.object({ session: id });
 export const Delivery = z.discriminatedUnion("status", [
   z.object({ status: z.literal("queued"), id, timestamp: time }),
   z.object({ status: z.literal("started"), id: text, row_id: integer.optional(), timestamp: time.optional() }),
   z.object({ status: z.literal("stopped") }),
   z.object({ status: z.literal("sent") }),
 ]);
+
+export const CreatedDelivery = z.discriminatedUnion("status", [
+  Delivery.options[0].extend({ session: id }), Delivery.options[1].extend({ session: id }),
+  Delivery.options[2].extend({ session: id }), Delivery.options[3].extend({ session: id }),
+]);
+export const CreatedConfirmation = z.object({ session: id, confirmation: id, message: text });
+export const CreatedSession = z.union([CreatedDelivery, CreatedConfirmation]);
 
 export const Watch = z.object({ watch: id.nullable(), looking: flag });
 export const Mood = z.enum(["needs-you", "working", "idle"]);

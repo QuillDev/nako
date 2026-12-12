@@ -1,3 +1,4 @@
+use crate::{api, contracts};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;
@@ -63,24 +64,22 @@ impl PendingSignIn {
             .await
             .map_err(|_| "Sign-in timed out. Try again.".to_owned())??;
 
-        let mut exchange_url = Url::parse(&format!("{}/api/desktop/session", self.origin))
-            .map_err(|e| format!("Invalid portal URL: {e}"))?;
-        exchange_url
-            .query_pairs_mut()
-            .append_pair("code", &code)
-            .append_pair("verifier", &self.verifier);
+        let exchange = api::desktop_session(contracts::DesktopSessionQuery {
+            code,
+            verifier: self.verifier.clone(),
+        });
 
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("HTTP client error: {e}"))?;
 
-        let response = client
-            .get(exchange_url)
+        let response = exchange
+            .request(&client, &self.origin)?
             .header("User-Agent", "NakoDesktop/0.1.0-canary.1 (Rune)")
             .send()
             .await
-            .map_err(|e| format!("Sign-in exchange failed: {e}"))?;
+            .map_err(|e| format!("Sign-in exchange failed: {}", e.without_url()))?;
 
         for value in response.headers().get_all(reqwest::header::SET_COOKIE) {
             if let Ok(raw) = value.to_str()

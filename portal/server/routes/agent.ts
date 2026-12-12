@@ -1,7 +1,10 @@
 /** Agent-backed reads and controls that do not hold hub state: profiles, usage, timings, gateway logs, docs, desktops. */
 import type { AgentCall } from "../agent-link.ts";
+import { ModelOptionsQuery } from "../contracts/models.ts";
+import { ErrorsQuery, GatewayContextQuery, GatewayLogQuery, GatewayMessageQuery, TimingsQuery, UsageResetRequest } from "../contracts/operations.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
-import { HttpError, httpError, json, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { HttpError, httpError, json, readBody, readJson, readQuery, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { CreateDesktop, DocAssetQuery, DocItemQuery, DocsSearchQuery } from "../contracts/workspace.ts";
 import type { Store } from "../store/store.ts";
 import { fileResponse } from "./static.ts";
 
@@ -15,7 +18,7 @@ const quoteFilename = (name: string) =>
     /[A-Za-z0-9_.\-~]/.test(String.fromCharCode(b)) ? String.fromCharCode(b) : `%${b.toString(16).toUpperCase().padStart(2, "0")}`,
   ).join("");
 
-function parseCursor(raw: string | null): number | null {
+function parseCursor(raw: string | undefined): number | null {
   if (!raw) return null;
   const n = Number(raw);
   return Number.isFinite(n) ? n : -1;
@@ -24,7 +27,6 @@ function parseCursor(raw: string | null): number | null {
 export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const signedIn = (request: Request) => requireLogin(store, request, cookie);
-  const query = (request: Request) => new URL(request.url).searchParams;
 
   async function timings(method: string, ...args: unknown[]) {
     try {
@@ -48,8 +50,8 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
     },
     "GET /api/model/options": async (request) => {
       signedIn(request);
-      const params = query(request);
-      const provider = params.get("provider") ?? "", model = params.get("model") ?? "";
+      const params = readQuery(request, ModelOptionsQuery);
+      const provider = params.provider ?? "", model = params.model ?? "";
       if (!provider || !model) throw new HttpError(new Response("Pick a provider and model", { status: 400, headers: { "Content-Type": "text/plain; charset=utf-8" } }));
       return json(await call("model_options", provider, model));
     },
@@ -61,14 +63,15 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
     },
     "POST /api/usage/reset": async (request) => {
       signedIn(request);
-      const body = await readJson(request);
-      const provider = isRecord(body) ? body.provider : null;
-      if (!isRecord(body) || typeof provider !== "string" || !provider.trim()) throw httpError(400, "Pick a provider");
-      const account = typeof body.account === "string" ? body.account : "";
-      const force = body.force ?? false;
-      if (typeof force !== "boolean") throw httpError(400, "Reset confirmation must be true or false");
-      const grant = typeof body.grant === "string" ? body.grant : "";
-      const args = grant ? [provider.trim(), account, force, grant] : [provider.trim(), account, force];
+      const raw = await readJson(request);
+      const provider = isRecord(raw) && typeof raw.provider === "string" ? raw.provider.trim() : "";
+      if (!provider) throw httpError(400, "Pick a provider");
+      const parsed = UsageResetRequest.safeParse(raw);
+      if (!parsed.success) {
+        throw httpError(400, parsed.error.issues.some((issue) => issue.path[0] === "force") ? "Reset confirmation must be true or false" : "Invalid usage reset request");
+      }
+      const { account = "", force, grant = "" } = parsed.data;
+      const args = grant ? [provider, account, force ?? false, grant] : [provider, account, force ?? false];
       const result = await call("use_reset", ...args);
       if (result === null || result === undefined) throw httpError(404, "usage resets are not supported");
       if (!isRecord(result)) throw new TypeError("use_reset answered something other than an object");
@@ -79,20 +82,20 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
     },
     "GET /api/errors": async (request) => {
       signedIn(request);
-      const params = query(request);
-      const raw = params.get("before");
-      if (raw !== null && (!ASCII_DECIMAL.test(raw) || raw.length > 16 || !(Number(raw) > 0 && Number(raw) < MAX_SAFE))) {
+      const params = readQuery(request, ErrorsQuery);
+      const raw = params.before;
+      if (raw !== undefined && (!ASCII_DECIMAL.test(raw) || raw.length > 16 || !(Number(raw) > 0 && Number(raw) < MAX_SAFE))) {
         throw httpError(400, "Invalid error cursor");
       }
       const before = raw ? Number(raw) : null;
-      const shell = params.get("shell") !== "0";
+      const shell = params.shell !== "0";
       return json(await (shell ? call("agent_errors", before) : call("agent_errors", before, false)));
     },
     "GET /api/timings": async (request) => {
       signedIn(request);
-      const params = query(request);
-      const session = params.get("session") || null;
-      const before = parseCursor(params.get("before"));
+      const params = readQuery(request, TimingsQuery);
+      const session = params.session || null;
+      const before = parseCursor(params.before);
       if ((session && Array.from(session).length > 200) || (before !== null && !(before > 0 && before < MAX_SAFE))) {
         throw httpError(400, "Invalid timings request");
       }
@@ -108,16 +111,16 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
     },
     "GET /api/gateway/log": async (request) => {
       signedIn(request);
-      const params = query(request);
+      const params = readQuery(request, GatewayLogQuery);
       const filters: Record<string, unknown> = {};
-      for (const name of ["platform", "channel", "user", "kind", "text"]) {
-        const values = params.getAll(name).filter(Boolean);
+      for (const name of ["platform", "channel", "user", "kind", "text"] as const) {
+        const values = (params[name] ?? []).filter(Boolean);
         if (values.length === 0) continue;
         if (values.some((value) => value.length > 200) || values.length > 100) throw httpError(400, "Invalid gateway log request");
         filters[name] = name === "platform" || name === "user" ? values : values[0];
       }
-      if (params.get("to") === "nako") filters.to = true;
-      const before = parseCursor(params.get("before"));
+      if (params.to === "nako") filters.to = true;
+      const before = parseCursor(params.before);
       if (before !== null && !(before > 0 && before < MAX_SAFE)) throw httpError(400, "Invalid gateway log request");
       if (before !== null) filters.before = before;
       return json(await call("gateway_log", filters));
@@ -128,8 +131,8 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
     },
     "GET /api/gateway/message": async (request) => {
       signedIn(request);
-      const params = query(request);
-      const platform = params.get("platform") || "", channel = params.get("channel") || "", message = params.get("message") || "";
+      const params = readQuery(request, GatewayMessageQuery);
+      const platform = params.platform || "", channel = params.channel || "", message = params.message || "";
       if (!/^[a-z]{1,20}$/.test(platform) || !channel || channel.length > 200 || !message || message.length > 200) {
         throw httpError(400, "Invalid message request");
       }
@@ -142,9 +145,9 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
     },
     "GET /api/gateway/context": async (request) => {
       signedIn(request);
-      const params = query(request);
-      const platform = params.get("platform") || "", channel = params.get("channel") || "", message = params.get("message") || "";
-      const dir = params.get("dir") || "around";
+      const params = readQuery(request, GatewayContextQuery);
+      const platform = params.platform || "", channel = params.channel || "", message = params.message || "";
+      const dir = params.dir || "around";
       if (!/^[a-z]{1,20}$/.test(platform) || !channel || channel.length > 200 || !message || message.length > 200 || !/^(around|older|newer)$/.test(dir)) {
         throw httpError(400, "Invalid context request");
       }
@@ -165,8 +168,7 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
     },
     "POST /api/desktops": async (request) => {
       signedIn(request);
-      const body = await readJson(request);
-      const name = isRecord(body) && typeof body.name === "string" ? body.name.trim() : "";
+      const name = (await readBody(request, CreateDesktop, "Invalid desktop name")).name.trim();
       if (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(name)) throw httpError(400, "Invalid desktop name");
       return json(await call("desktop_open", name, true));
     },
@@ -179,20 +181,20 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
     },
     "GET /api/docs/search": async (request) => {
       signedIn(request);
-      const params = query(request);
-      const q = (params.get("q") ?? "").trim();
+      const params = readQuery(request, DocsSearchQuery);
+      const q = (params.q ?? "").trim();
       if (q.length > 500) throw httpError(400, "Search query is too long");
-      const rawLimit = params.get("limit");
-      if (rawLimit !== null && (!ASCII_DECIMAL.test(rawLimit) || Number(rawLimit) < 1 || Number(rawLimit) > 50)) {
+      const rawLimit = params.limit;
+      if (rawLimit !== undefined && (!ASCII_DECIMAL.test(rawLimit) || Number(rawLimit) < 1 || Number(rawLimit) > 50)) {
         throw httpError(400, "Invalid search limit");
       }
       return json(await call("docs_search", q, rawLimit ? Number(rawLimit) : 30));
     },
     "GET /api/docs/item": async (request) => {
       signedIn(request);
-      const params = query(request);
-      const id = (params.get("id") ?? "").trim();
-      const tab = params.get("tab")?.trim() || null;
+      const params = readQuery(request, DocItemQuery);
+      const id = (params.id ?? "").trim();
+      const tab = params.tab?.trim() || null;
       if (!id || id.length > 500 || (tab && tab.length > 200)) {
         throw httpError(400, "Invalid document request");
       }
@@ -205,10 +207,10 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
     },
     "GET /api/docs/asset": async (request) => {
       signedIn(request);
-      const params = query(request);
-      const id = (params.get("id") ?? "").trim();
-      const name = (params.get("name") ?? "").trim();
-      const download = params.get("download") === "1";
+      const params = readQuery(request, DocAssetQuery);
+      const id = (params.id ?? "").trim();
+      const name = (params.name ?? "").trim();
+      const download = params.download === "1";
       if (!id || id.length > 500 || !name || name.length > 120 || name === "." || name === ".." || !SAFE_DOC_ASSET_NAME.test(name)) {
         throw httpError(400, "Invalid document asset request");
       }

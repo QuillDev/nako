@@ -2,7 +2,7 @@ use super::models::pill_trigger;
 use super::setting_row;
 use crate::backend::BackendCmd;
 use crate::icons;
-use crate::model::{ModuleField, ModuleInfo};
+use crate::model::{ModuleField, ModuleFieldKind, ModuleInfo, ModuleValue};
 use crate::state::AppState;
 use crate::ui::modal::{MODAL_PADDING, Modal};
 use crate::ui::slide_confirm::slide_to_confirm;
@@ -13,7 +13,6 @@ use rune_kit::{
     Button, ButtonVariant, Combobox, ComboboxOption, ControlSize, Kit, Placement, Switch,
     TextArea, TextInput,
 };
-use serde_json::{Value, json};
 
 /// Settings > Modules: what this profile has turned on; a row opens that module's settings.
 pub fn modules_page(s: &AppState, k: &Kit) -> El {
@@ -137,19 +136,19 @@ fn field_el(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> 
     let key = field.key.clone();
     let edit_of = edit_lens(move |s| s.settings.module_form.edits.entry(key.clone()).or_default());
     let key = field.key.clone();
-    match field.kind.as_str() {
-        "switch" => {
-            let on = form.values.get(&field.key) == Some(&Value::Bool(true));
+    match field.kind {
+        ModuleFieldKind::Switch => {
+            let on = form.values.get(&field.key) == Some(&Some(ModuleValue::Flag(true)));
             let switch = Switch::new(on)
                 .label(&field.label)
                 .hide_label()
                 .on_toggle(move |s: &mut AppState| {
-                    s.settings.module_form.values.insert(key.clone(), json!(!on));
+                    s.settings.module_form.values.insert(key.clone(), Some(ModuleValue::Flag(!on)));
                 })
                 .build(k);
             setting_row(&field.label, k, switch)
         }
-        "number" => {
+        ModuleFieldKind::Number => {
             let input = TextInput::new(&edit)
                 .width(Some(96.0))
                 .label(&field.label)
@@ -167,9 +166,9 @@ fn field_el(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> 
                 .build(k);
             setting_row(&field.label, k, input)
         }
-        "secret" | "preset" => setting_row(&field.label, k, picker(s, field, k, layer)),
-        "list" => labeled(field, k, list_box(s, field, k)),
-        "longtext" => labeled(
+        ModuleFieldKind::Secret | ModuleFieldKind::Preset => setting_row(&field.label, k, picker(s, field, k, layer)),
+        ModuleFieldKind::List => labeled(field, k, list_box(s, field, k)),
+        ModuleFieldKind::Longtext => labeled(
             field,
             k,
             TextArea::new(&edit)
@@ -179,7 +178,7 @@ fn field_el(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> 
                 .on_edit(edit_of)
                 .build(k),
         ),
-        _ => labeled(
+        ModuleFieldKind::Text => labeled(
             field,
             k,
             TextInput::new(&edit).width(None).label(&field.label).on_edit(edit_of).build(k),
@@ -197,14 +196,17 @@ fn labeled(field: &ModuleField, k: &Kit, control: El) -> El {
 
 fn picker(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> El {
     let form = &s.settings.module_form;
-    let options: Vec<ComboboxOption> = if field.kind == "secret" {
+    let options: Vec<ComboboxOption> = if field.kind == ModuleFieldKind::Secret {
         let secrets = s.settings.secrets.as_deref().unwrap_or_default();
         secrets.iter().map(|x| ComboboxOption::new(&x.name, &x.name)).collect()
     } else {
         let presets = &s.model_picks.presets;
         presets.iter().map(|p| ComboboxOption::new(&p.id, &p.name)).collect()
     };
-    let current = form.values.get(&field.key).and_then(Value::as_str);
+    let current = match form.values.get(&field.key) {
+        Some(Some(ModuleValue::Text(v))) => Some(v.as_str()),
+        _ => None,
+    };
     // A pick that's gone still shows what was saved.
     let shown = options
         .iter()
@@ -232,7 +234,7 @@ fn picker(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> El
     .menu_width(260.0)
     .surface_fill(k.c.surface_float)
     .on_choose(move |s: &mut AppState, id, _| {
-        s.settings.module_form.values.insert(pick_key.clone(), json!(id));
+        s.settings.module_form.values.insert(pick_key.clone(), Some(ModuleValue::Text(id.to_owned())));
     })
     .build(k, layer)
 }
@@ -287,7 +289,7 @@ fn list_box(s: &AppState, field: &ModuleField, k: &Kit) -> El {
                             let form = &mut s.settings.module_form;
                             let mut items = form.list(&key);
                             items.retain(|x| *x != gone);
-                            form.values.insert(key.clone(), json!(items));
+                            form.values.insert(key.clone(), Some(ModuleValue::List(items)));
                         })
                         .child(icon(&icons::CLOSE, 11.0).color(k.c.icon_muted)),
                 ),
@@ -321,7 +323,7 @@ fn list_box(s: &AppState, field: &ModuleField, k: &Kit) -> El {
             }
             let mut items = form.list(&back_key);
             items.pop();
-            form.values.insert(back_key.clone(), json!(items));
+            form.values.insert(back_key.clone(), Some(ModuleValue::List(items)));
             true
         })
         .build(k);

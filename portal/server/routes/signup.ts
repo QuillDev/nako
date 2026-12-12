@@ -1,9 +1,10 @@
 /** Passkey registration and desktop PKCE login handoff routes. */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { verifyRegistration } from "../auth/register.ts";
-import { BadRequestError, isRecord } from "../errors.ts";
+import { DesktopLinkRequest, DesktopSessionQuery, RegisterFinish, RegisterOptionsRequest } from "../contracts/identity.ts";
+import { BadRequestError } from "../errors.ts";
 import { CHALLENGE_TTL, type Ceremonies } from "../login.ts";
-import { cookies, httpError, json, jsonObject as object, readJson, requireLogin, setCookie, type Handler, type Origin } from "../reply.ts";
+import { cookies, httpError, json, readBody, requireLogin, setCookie, type Handler, type Origin } from "../reply.ts";
 import { LOGIN_TTL, type Store } from "../store/store.ts";
 import { b64url, unb64url } from "../webauthn.ts";
 
@@ -24,8 +25,8 @@ export function signupRoutes(store: Store, origin: Origin, ceremonies: Ceremonie
 
   return {
     "POST /api/register/options": async (request) => {
-      const body = object(await readJson(request));
-      const setup = typeof body.setup === "string" && body.setup ? body.setup : null;
+      const body = await readBody(request, RegisterOptionsRequest);
+      const setup = body.setup || null;
       const owner = signedIn(request);
       if (owner === null && !store.setupLinkValid(setup)) throw httpError(403, "This setup link is invalid or used up.");
       let userId = store.meta("user_id");
@@ -49,21 +50,20 @@ export function signupRoutes(store: Store, origin: Origin, ceremonies: Ceremonie
       });
     },
     "POST /api/register/finish": async (request) => {
-      const body = object(await readJson(request));
+      const body = await readBody(request, RegisterFinish);
       const entry = ceremonies.take(body.challenge_id, "register");
       const setup = typeof entry.setup === "string" ? entry.setup : null;
       if (setup === null && signedIn(request) === null) throw httpError(403);
-      const given = body.credential ?? {};
-      if (!isRecord(given)) throw new BadRequestError("credential is not an object");
+      const given = body.credential;
       const registered = verifyRegistration({
-        clientDataJSON: unb64url(given.clientDataJSON ?? ""),
-        attestationObject: unb64url(given.attestationObject ?? ""),
+        clientDataJSON: unb64url(given.clientDataJSON),
+        attestationObject: unb64url(given.attestationObject),
         challenge: entry.challenge,
         origins,
         rpId: origin.hostname,
       });
       if (setup !== null && !store.useSetupLink(setup)) throw httpError(403, "This setup link was already used.");
-      const label = Array.from(typeof body.label === "string" && body.label ? body.label : "passkey").slice(0, LABEL_MAX).join("");
+      const label = Array.from(body.label || "passkey").slice(0, LABEL_MAX).join("");
       store.addCredential(registered.credentialId, registered.coseKey, registered.signCount, label);
       const response = json({ ok: true });
       setCookie(response, cookie, store.startLogin(registered.credentialId), { maxAge: LOGIN_TTL, secure });
@@ -71,8 +71,7 @@ export function signupRoutes(store: Store, origin: Origin, ceremonies: Ceremonie
     },
     "POST /api/desktop/link": async (request) => {
       const credential = requireLogin(store, request, cookie);
-      const body = object(await readJson(request));
-      const challenge = typeof body.challenge === "string" ? body.challenge : "";
+      const { challenge } = await readBody(request, DesktopLinkRequest, "That sign-in request is malformed");
       if (!PKCE_CHALLENGE.test(challenge)) throw new BadRequestError("That sign-in request is malformed");
       const now = clock();
       for (const [code, entry] of handoffs) if (entry.expires < now) handoffs.delete(code);
@@ -81,11 +80,11 @@ export function signupRoutes(store: Store, origin: Origin, ceremonies: Ceremonie
       return json({ code });
     },
     "GET /api/desktop/session": (request) => {
-      const query = new URL(request.url).searchParams;
-      const code = query.get("code") ?? "";
+      const params = new URL(request.url).searchParams;
+      const { code, verifier } = DesktopSessionQuery.parse({ code: params.get("code") ?? "", verifier: params.get("verifier") ?? "" });
       const entry = handoffs.get(code);
       handoffs.delete(code);
-      const proof = Buffer.from(b64url(createHash("sha256").update(query.get("verifier") ?? "", "utf8").digest()));
+      const proof = Buffer.from(b64url(createHash("sha256").update(verifier, "utf8").digest()));
       const challenge = Buffer.from(entry?.challenge ?? "");
       const valid = entry !== undefined && entry.expires >= clock()
         && proof.length === challenge.length && timingSafeEqual(proof, challenge)

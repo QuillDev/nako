@@ -579,7 +579,7 @@ fn tile(
     } else if failed || !previewable_file(&file.name) {
         Thumbnail::Unavailable.render(k, w, h)
     } else {
-        if !image && file.url.starts_with("/api/file?") {
+        if !image && crate::api::is_file(&file.url) {
             let pending = file.clone();
             button = button.on_visible(move |s: &mut AppState, visible, _| {
                 if visible {
@@ -615,7 +615,7 @@ fn tile(
         let from_sheet = matches!(s.modal, ActiveModal::ChatFiles);
         if let Some(index) = images.iter().position(|img| img.url == file.url) {
             s.open_lightbox(images.as_ref().clone(), index, tx);
-        } else if file.url.starts_with("/api/file?") {
+        } else if crate::api::is_file(&file.url) {
             s.open_link(&format!("{}{}", s.origin_str(), file.url), tx);
         }
         s.chat_files.return_to_grid = from_sheet

@@ -1,3 +1,4 @@
+use crate::contracts::GroupStatus;
 use crate::icons;
 use crate::model::{
     ChatGroup, GroupArchiveIdleResult, GroupThread, collect_peer_threads, format_group_span,
@@ -202,7 +203,7 @@ fn addon_header(
             dots = dots.child(
                 el().size(6.0, 6.0)
                     .radius(3.0)
-                    .fill(status_dot_color(&t.status, k)),
+                    .fill(status_dot_color(t.status, k)),
             );
         }
         if active.len() > 6 {
@@ -316,11 +317,11 @@ fn thread_row(thread: &GroupThread, now: f64, k: &Kit) -> El {
     let status_text = if now > 0.0 && thread.last_active > 0.0 {
         format!(
             "{} · {}",
-            group_status_label(&thread.status),
+            group_status_label(thread.status),
             format_group_span(now - thread.last_active)
         )
     } else {
-        group_status_label(&thread.status).to_owned()
+        group_status_label(thread.status).to_owned()
     };
 
     let mut top = row().w_full().center_y().gap(8.0).child(
@@ -330,13 +331,13 @@ fn thread_row(thread: &GroupThread, now: f64, k: &Kit) -> El {
             .grow(1.0)
             .truncate(),
     );
-    if thread.is_lead.unwrap_or(false) {
+    if thread.is_lead {
         top = top.child(text("Main").font(k.ty.small).color(k.c.text_muted));
     }
     top = top.child(
         text(status_text)
             .font(k.ty.small)
-            .color(status_text_color(&thread.status, k)),
+            .color(status_text_color(thread.status, k)),
     );
 
     let mut body = col().grow(1.0).min_w(0.0).gap(2.0).child(top);
@@ -362,7 +363,7 @@ fn thread_row(thread: &GroupThread, now: f64, k: &Kit) -> El {
             el().pt(5.0).child(
                 el().size(6.0, 6.0)
                     .radius(3.0)
-                    .fill(status_dot_color(&thread.status, k)),
+                    .fill(status_dot_color(thread.status, k)),
             ),
         )
         .child(body);
@@ -479,7 +480,7 @@ fn stage_mini_chat(s: &AppState, thread: &GroupThread, reduced_motion: bool, k: 
         .child(
             el().size(6.0, 6.0)
                 .radius(3.0)
-                .fill(status_dot_color(&thread.status, k)),
+                .fill(status_dot_color(thread.status, k)),
         )
         .child(
             text(&thread.title)
@@ -546,7 +547,7 @@ fn stage_mini_chat(s: &AppState, thread: &GroupThread, reduced_motion: bool, k: 
             &thread.id,
             &cache.messages,
             cache.live.as_ref(),
-            cache.running || thread.status == "working",
+            cache.running || thread.status == GroupStatus::Working,
             reduced_motion,
             k,
         ),
@@ -560,22 +561,22 @@ fn stage_mini_chat(s: &AppState, thread: &GroupThread, reduced_motion: bool, k: 
         .child(body)
 }
 
-fn status_dot_color(status: &str, k: &Kit) -> Color {
+fn status_dot_color(status: GroupStatus, k: &Kit) -> Color {
     match status {
-        "needs_you" => k.c.warning.icon,
-        "working" => k.c.bg_accent,
-        "waiting" => k.c.info.icon,
-        "done" => k.c.success.icon.alpha(0.75),
-        _ => k.c.text_faint.alpha(0.5),
+        GroupStatus::NeedsYou => k.c.warning.icon,
+        GroupStatus::Working => k.c.bg_accent,
+        GroupStatus::Waiting => k.c.info.icon,
+        GroupStatus::Done => k.c.success.icon.alpha(0.75),
+        GroupStatus::Idle => k.c.text_faint.alpha(0.5),
     }
 }
 
-fn status_text_color(status: &str, k: &Kit) -> Color {
+fn status_text_color(status: GroupStatus, k: &Kit) -> Color {
     match status {
-        "needs_you" => k.c.warning.icon,
-        "working" => k.c.text_accent,
-        "waiting" => k.c.info.icon,
-        "done" => k.c.success.icon,
-        _ => k.c.text_muted,
+        GroupStatus::NeedsYou => k.c.warning.icon,
+        GroupStatus::Working => k.c.text_accent,
+        GroupStatus::Waiting => k.c.info.icon,
+        GroupStatus::Done => k.c.success.icon,
+        GroupStatus::Idle => k.c.text_muted,
     }
 }

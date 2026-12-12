@@ -108,14 +108,15 @@ test("model reads follow the agent catalog and only signed-in refreshes fetch ne
     let models = ["base"];
     let speeds = ["normal"];
     const hub = new Hub(async (method, forceRefresh) => {
-      if (method === "model") return { provider: "test", model: "base", speeds };
+      if (method === "model") return { provider: "test", model: "base", speed: "", efforts: [], speeds, contextWindow: 200_000, cacheRates6h: [] };
       if (method === "models") {
         if (forceRefresh === true) {
           await Promise.resolve();
           models = ["base", "manual"];
           speeds = ["normal", "fast"];
         }
-        return [{ provider: "test", label: "Test", models }];
+        const catalog = models.map((id) => ({ id, name: id, contextWindow: 200_000, efforts: [], speeds }));
+        return [{ provider: "test", label: "Test", models, catalog }];
       }
     });
     const app = portal(origin, miscRoutes(store, origin, hub, {

@@ -1,6 +1,8 @@
 /** Chat alerts for phones holding the wake stream open. */
+import type { z } from "zod";
+import type { PhoneAlert as PhoneAlertSchema } from "./contracts/devices.ts";
 
-export type PhoneAlert = { kind: "alert"; id: number; session: string; title: string; body: string };
+export type PhoneAlert = z.infer<typeof PhoneAlertSchema>;
 
 /** A phone that reconnects later than this doesn't hear old alerts. */
 const REPLAY_MS = 30 * 60_000;

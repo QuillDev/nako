@@ -1,5 +1,5 @@
 use crate::backend::BackendCmd;
-use crate::contracts::{ChatStatus, GroupStatus};
+use crate::contracts::{ChatStatus, EnvironmentStatus, GroupStatus, UpdateGroup};
 use crate::icons;
 use crate::model::{
     AgentBuild, AppUpdateState, ChatGroup, GROUP_COLORS, LOAD_CRITICAL_AT, LoadAlertKind,
@@ -14,7 +14,6 @@ use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, MenuItem, Placement, Popover, Sidebar, SidebarRow,
     context_menu,
 };
-use serde_json::json;
 
 pub const SIDEBAR_WIDTH: f32 = 256.0;
 
@@ -332,7 +331,10 @@ fn group_block(
                     }
                     s.send_cmd(BackendCmd::UpdateGroup {
                         group: gid_col.clone(),
-                        body: json!({ "color": col_val }),
+                        body: UpdateGroup {
+                            color: Some(col_val.clone()),
+                            ..Default::default()
+                        },
                     });
                     s.close_popovers();
                 }),
@@ -835,7 +837,7 @@ fn machine_details(s: &AppState, l: &MachineLoad, k: &Kit) -> El {
     let mut biggest: Vec<_> = envs
         .environments
         .iter()
-        .filter(|e| e.status != "stopped" && e.memory.is_some())
+        .filter(|e| e.status != EnvironmentStatus::Stopped && e.memory.is_some())
         .collect();
     biggest.sort_by(|a, b| b.memory.unwrap_or(0.0).total_cmp(&a.memory.unwrap_or(0.0)));
     if !biggest.is_empty() {
@@ -846,9 +848,9 @@ fn machine_details(s: &AppState, l: &MachineLoad, k: &Kit) -> El {
                 .pb(2.0),
         );
         for env in biggest.into_iter().take(BIGGEST_ENVIRONMENTS) {
-            let status = match env.status.as_str() {
-                "running" => k.c.success.icon,
-                "starting" => k.c.warning.icon,
+            let status = match env.status {
+                EnvironmentStatus::Running => k.c.success.icon,
+                EnvironmentStatus::Starting => k.c.warning.icon,
                 _ => k.c.text_faint,
             };
             list = list.child(

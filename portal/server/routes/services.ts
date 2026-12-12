@@ -1,11 +1,12 @@
 /** Routes for local machine services: chat search, environments command, and release updates. */
 import { LinkConnectionError } from "../../protocol/portal-peer.ts";
 import type { AgentCall } from "../agent-link.ts";
+import { ReleaseQuery, SearchQuery } from "../contracts/workspace.ts";
 import { BadRequestError } from "../errors.ts";
 import { EnvironmentNotFoundError, EnvironmentsError, type Environments } from "../machine/environments.ts";
 import type { ReleaseUpdate } from "../machine/release_update.ts";
 import type { Offline } from "../overview/offline.ts";
-import { httpError, json, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { httpError, json, readQuery, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
 
 export type ServicesConfig = { environments: Environments | null; releaseUpdate: ReleaseUpdate | null; call: AgentCall; offline: Offline };
@@ -18,11 +19,10 @@ export function servicesRoutes(store: Store, origin: Origin, { environments, rel
     requireLogin(store, request, cookie);
     return handler(request, params);
   };
-  const query = (request: Request) => new URL(request.url).searchParams;
 
   return {
     "GET /api/search": auth(async (request) => {
-      const text = query(request).get("q") ?? "";
+      const text = readQuery(request, SearchQuery).q ?? "";
       if (Array.from(text.trim()).length < 2) return json([]);
       try {
         return json(await call("search_sessions", text));
@@ -55,7 +55,7 @@ export function servicesRoutes(store: Store, origin: Origin, { environments, rel
       return json({ stopped: name });
     }),
     "GET /api/release": auth(async (request) => {
-      const fresh = new URL(request.url).searchParams.get("check") === "1";
+      const fresh = readQuery(request, ReleaseQuery).check === "1";
       const view = releaseUpdate === null ? null : await releaseUpdate.view(fresh);
       if (view === null) throw httpError(404, NO_RELEASE);
       return json(view);

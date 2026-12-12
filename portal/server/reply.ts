@@ -3,6 +3,8 @@
  * and route dispatching for the portal server.
  */
 import { brotliDecompressSync, constants, gunzipSync, inflateRawSync, inflateSync, zstdDecompressSync } from "node:zlib";
+import { z } from "zod";
+import { routes as contracts, type Endpoint } from "./contracts/index.ts";
 import { ApiError } from "./contracts.ts";
 import { LinkConnectionError, ValueError } from "../protocol/portal-peer.ts";
 import { BadRequestError, GatewayTimeoutError, isRecord, type JsonObject } from "./errors.ts";
@@ -44,8 +46,52 @@ export function bareResponse(request: Request, status: number, headers: Record<s
   return new Response(body, { status, headers: typed ? headers : { ...headers, "Content-Type": "application/octet-stream" } });
 }
 
+// Keep the original value until dispatch checks it. Don't buffer streams, decode
+// the response a second time, or replace the wire data with Zod's projection.
+const replies = new WeakMap<Response, unknown>();
+const requests = new WeakMap<Request, Endpoint>();
+
 export function json(value: unknown, status = 200) {
-  return new Response(JSON.stringify(value), { status, headers: { "Content-Type": JSON_TYPE } });
+  const response = new Response(JSON.stringify(value), { status, headers: { "Content-Type": JSON_TYPE } });
+  replies.set(response, value);
+  return response;
+}
+
+export function readQuery<T extends z.ZodObject>(request: Request, contract: T, invalid?: () => Error): z.infer<T> {
+  const endpoint = requests.get(request);
+  if (endpoint && endpoint.query !== contract) throw Error(`Wrong query schema for ${endpoint.name}`);
+  const params = new URL(request.url).searchParams;
+  const query: Record<string, string | string[]> = {};
+  for (const [key, schema] of Object.entries(contract.shape)) {
+    if (!params.has(key)) continue;
+    const field = schema instanceof z.ZodOptional ? schema.unwrap() : schema;
+    query[key] = field instanceof z.ZodArray ? params.getAll(key) : params.get(key)!;
+  }
+  const result = contract.safeParse(query);
+  if (!result.success) throw invalid?.() ?? new BadRequestError("Invalid query");
+  return result.data;
+}
+
+function checkResponse(request: Request, endpoint: Endpoint, response: Response) {
+  if (!response.ok) return;
+  let schema = endpoint.response;
+  if (endpoint.variants) {
+    const params = new URL(request.url).searchParams;
+    for (const [filter, variant] of Object.entries(endpoint.variants)) {
+      const [key, value] = filter.split("=");
+      if (params.get(key!) === value) {
+        schema = variant.response;
+        break;
+      }
+    }
+  }
+  if (typeof schema === "string") return;
+  const result = schema.safeParse(replies.get(response));
+  if (!result.success) {
+    // Never log payloads or validation messages containing credentials.
+    console.error(`portal: invalid ${endpoint.name} reply (${result.error.issues[0]?.code})`);
+    throw Error("Invalid Portal response");
+  }
 }
 
 export function httpError(status: number, message?: string, headers: Record<string, string> = {}) {
@@ -141,6 +187,14 @@ function inflate(raw: Uint8Array, kind: string): Uint8Array {
   }
 }
 
+export async function readBody<T>(request: Request, schema: z.ZodType<T>, message = "Invalid request body"): Promise<T> {
+  const endpoint = requests.get(request);
+  if (endpoint && endpoint.body !== schema) throw Error(`Wrong request schema for ${endpoint.name}`);
+  const result = schema.safeParse(await readJson(request));
+  if (!result.success) throw new BadRequestError(message);
+  return result.data;
+}
+
 export async function readJson(request: Request): Promise<unknown> {
   let body: Uint8Array = new Uint8Array(await request.arrayBuffer());
   const kind = encoding(request);
@@ -225,7 +279,7 @@ export function unquotePath(raw: string, safe: boolean) {
 
 export const routePath = (request: Request) => unquotePath(new URL(request.url).pathname, true);
 
-export type Compiled = { method: string; pattern: RegExp; names: string[]; handler: Handler };
+export type Compiled = { key: string; method: string; pattern: RegExp; names: string[]; handler: Handler };
 
 export function compile(routes: Record<string, Handler>): Compiled[] {
   return Object.entries(routes).map(([key, handler]) => {
@@ -237,7 +291,7 @@ export function compile(routes: Record<string, Handler>): Compiled[] {
       names.push(name);
       return `(${regex ?? "[^{}/]+"})`;
     }).join("");
-    return { method, pattern: new RegExp(`^${source}$`), names, handler };
+    return { key, method, pattern: new RegExp(`^${source}$`), names, handler };
   });
 }
 
@@ -266,7 +320,7 @@ export function find(table: Compiled[], method: string, safePath: string) {
   for (const want of method === "HEAD" ? ["HEAD", "GET"] : [method]) {
     for (const route of table) {
       const match = route.method === want ? route.pattern.exec(safePath) : null;
-      if (match) return { handler: route.handler, params: Object.fromEntries(route.names.map((name, i) => [name, match[i + 1]!.replaceAll("%2F", "/").replaceAll("%25", "%")])) };
+      if (match) return { key: route.key, handler: route.handler, params: Object.fromEntries(route.names.map((name, i) => [name, match[i + 1]!.replaceAll("%2F", "/").replaceAll("%25", "%")])) };
     }
   }
   return null;
@@ -283,7 +337,10 @@ export function portal(origin: Origin, routes: Record<string, Handler>) {
     try {
       const refused = guard(request, path, origin);
       if (refused) return refused;
+      const endpoint = route && contracts.get(route.key);
+      if (endpoint) requests.set(request, endpoint);
       response = route ? await route.handler(request, route.params) : unrouted(table, safePath);
+      if (endpoint) checkResponse(request, endpoint, response);
     } catch (error) {
       if (error instanceof HttpError) response = error.response;
       else if (error instanceof BadRequestError || error instanceof ValueError) response = json(ApiError.parse({ error: error.message }), 400);

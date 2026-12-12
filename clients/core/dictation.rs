@@ -22,7 +22,7 @@ pub fn dictation_model_label(model: &DictationModel) -> String {
     if model.installed {
         return model.name.clone();
     }
-    let size = format_model_size(model.download_bytes);
+    let size = format_model_size(model.download_bytes.max(0) as u64);
     if size.is_empty() {
         model.name.clone()
     } else {

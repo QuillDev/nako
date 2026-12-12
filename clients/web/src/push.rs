@@ -1,7 +1,7 @@
 //! Browser notifications for the web build.
+use crate::contracts::PushSubscription;
 use crate::web_auth::{bytes, js_error};
 use js_sys::{JSON, Reflect};
-use serde_json::Value;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
@@ -33,7 +33,7 @@ pub fn push_state() -> PushState {
 }
 
 /// Asks for permission and returns the subscription to hand to the server.
-pub async fn subscribe(server_key: &Value) -> Result<Value, String> {
+pub async fn subscribe(server_key: &str) -> Result<PushSubscription, String> {
     let permission = Notification::request_permission().map_err(js_error)?;
     let permission = JsFuture::from(permission).await.map_err(js_error)?;
     if permission.as_string().as_deref() != Some("granted") {

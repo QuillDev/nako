@@ -2,7 +2,9 @@
 import { randomUUID } from "node:crypto";
 import type { PhoneAlerts } from "./alerts.ts";
 import { BadRequestError } from "./errors.ts";
-import { cookies, httpError, json, jsonObject, readJson, requireLogin, type Handler, type Origin } from "./reply.ts";
+import type { z } from "zod";
+import { ReportWake, WakeStreamQuery, type Wake as WakeSchema, type WakeReport, type WakeState as WakeStateSchema } from "./contracts/devices.ts";
+import { cookies, httpError, json, jsonObject, readBody, readQuery, requireLogin, type Handler, type Origin } from "./reply.ts";
 import type { Store } from "./store/store.ts";
 
 const META_KEY = "wake";
@@ -13,12 +15,9 @@ const PENDING_SECONDS = 30 * 60;
 const HEARTBEAT_MS = 45_000;
 const ANSWER_MS = 10_000;
 
-/** `sent`: no phone has rung yet. `missed`: it rang until it gave up. `stopped`: the owner stopped it. */
-export type WakeState = "sent" | "ringing" | "missed" | "stopped";
-export type Wake = { id: string; title: string; body: string; state: WakeState; sent_at: number };
+export type WakeState = z.infer<typeof WakeStateSchema>;
+export type Wake = z.infer<typeof WakeSchema>;
 export type WakeStatus = { wake: Wake | null; phones_connected: number };
-
-const REPORTS = ["ringing", "missed", "stopped"] as const;
 
 export class WakeAlarm {
   readonly #phones = new Set<(wake: Wake) => void>();
@@ -35,7 +34,7 @@ export class WakeAlarm {
   }
 
   /** What the phone says happened. A report about an alarm that was replaced or already ended changes nothing. */
-  report(id: string, state: (typeof REPORTS)[number]): void {
+  report(id: string, state: z.infer<typeof WakeReport>): void {
     const { wake } = this.status();
     if (wake?.id !== id || wake.state === state || wake.state === "stopped" || wake.state === "missed") return;
     this.#save({ ...wake, state });
@@ -92,7 +91,7 @@ export function wakeRoutes(store: Store, origin: Origin, alarm: WakeAlarm, alert
 
   function stream(request: Request) {
     const token = cookies(request).get(cookie);
-    const after = new URL(request.url).searchParams.get("alerts");
+    const after = readQuery(request, WakeStreamQuery).alerts ?? null;
     const encoder = new TextEncoder();
     let disconnect = () => {};
     const body = new ReadableStream<Uint8Array>({
@@ -145,10 +144,8 @@ export function wakeRoutes(store: Store, origin: Origin, alarm: WakeAlarm, alert
     },
     "POST /api/wake/{id}": async (request, params) => {
       requireLogin(store, request, cookie);
-      const { state } = jsonObject(await readJson(request));
-      const reported = REPORTS.find((known) => known === state);
-      if (!reported) throw new BadRequestError("Unknown alarm state");
-      alarm.report(params.id!, reported);
+      const { state } = await readBody(request, ReportWake, "Unknown alarm state");
+      alarm.report(params.id!, state);
       return json({ ok: true });
     },
   };

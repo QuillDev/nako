@@ -436,8 +436,8 @@ pub fn usage_page(s: &AppState, k: &Kit) -> El {
                     .justify_between()
                     .gap(8.0)
                     .pt(2.0);
-                let count_summary = if resets.available > 0.0 {
-                    let count = resets.available.round() as i64;
+                let count_summary = if resets.available > 0 {
+                    let count = resets.available;
                     if count == 1 {
                         "1 reset available".to_owned()
                     } else {
@@ -451,10 +451,7 @@ pub fn usage_page(s: &AppState, k: &Kit) -> El {
                         .font(k.ty.small)
                         .color(k.c.text_muted),
                 );
-                let acct_name = resets
-                    .account
-                    .clone()
-                    .unwrap_or_else(|| acct.label.clone());
+                let acct_name = resets.account.clone();
                 let mut btns = row().flex_wrap().gap(6.0);
                 if let Some(ref opts) = resets.options {
                     for opt in opts.iter().filter(|o| o.usable) {

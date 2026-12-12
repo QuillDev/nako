@@ -1,22 +1,24 @@
 use crate::backend::{
     BackendBridge, BackendCmd, BackendEvent, MessageDelivery, UploadFile, sent_image_url,
 };
-use crate::contracts::{ApprovalParams, ChatStatus, ToolState};
+use crate::contracts::{
+    self, ApprovalParams, ChatStatus, CustomProviderInput, GroupStatus, ProviderKind, RequestAnswer, ToolState, UpdateGroup,
+};
 use crate::config::{AppConfig, DEFAULT_ORIGIN, ThemePref, normalize_origin};
 use crate::dictation::append_transcript;
 use crate::icons::ANTIGRAVITY_SVG;
 use crate::model::{
     AgentBuild, AgentErrorRow, CacheRate, MachineLoad, AppUpdateState, ArchivedSession, BackgroundProcess, ChatGroup,
-    CommandItem, CommandNote, DesktopInfo, DictationModel, DictationState, DictationUpdate,
+    CommandItem, CommandNote, DesktopInfo, DesktopState, DictationModel, DictationState, DictationStatus, DictationUpdate,
     DocContentResponse, DocSearchHit, DocsListResponse, EnvironmentsData, GatewayLogRow,
     GroupArchiveIdleResult, GroupCounts, GroupOverviewData, GroupThread, HistoryMessage, Live,
     LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me, ModelChoice, ModelPicks,
-    ModelPreset, ModelPresetPick, ModelProvider, ModelSelection, ModuleField, ModuleInfo, OpenSession, OutboxDelivery,
+    ModelPreset, ModelPresetPick, ModelProvider, ModelSelection, ModuleField, ModuleFieldKind, ModuleInfo, ModuleValue, OpenSession, OutboxDelivery,
     OutboxItem, Passkey, PortalRequest, ProfilesState, ProviderAccount, ProviderInfo,
     QueuedMessage, ReleaseCheckStatus, RunningServerUpdate, SearchHit, SecretInfo,
     ServerReleaseState, SessionRow, SnoozedSession, TurnStep, TurnTimeline, TurnTimingRow,
     UsageAccount, UsageCredits, UsageData, UsageProvider, UsageResetOption, UsageResets, UsageWindow,
-    VoiceProviderInfo, VoiceSettings, default_snooze_inputs, is_image_path, is_text_path, latest_mini_messages,
+    VoiceProviderInfo, VoiceSettings, default_snooze_inputs, is_image_path, latest_mini_messages,
     parse_custom_snooze, promote_steered_message, prune_outbox, upsert_queued,
 };
 use crate::ui::lightbox::{LIGHTBOX_KEY, LightboxState};
@@ -24,7 +26,6 @@ use rune::{
     ClipboardContent, FileDialogOptions, FileHandle, Image, ImageCache, PointerPress, TextEdit, Tx,
 };
 use rune_kit::{ComboboxState, KitTheme};
-use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -248,7 +249,7 @@ pub struct DictationUiState {
 pub struct ModuleForm {
     pub fields: Vec<ModuleField>,
     /// The saved values, with the switches, lists and picks changed since.
-    pub values: Map<String, Value>,
+    pub values: HashMap<String, Option<ModuleValue>>,
     /// What's typed in each text box; for a list, the entry not added yet.
     pub edits: HashMap<String, TextEdit>,
     pub pickers: HashMap<String, ComboboxState>,
@@ -262,9 +263,9 @@ impl ModuleForm {
     pub fn new(module: &ModuleInfo, turn_on: bool) -> Self {
         let mut edits = HashMap::new();
         for field in &module.fields {
-            let typed = match (field.kind.as_str(), module.settings.get(&field.key)) {
-                ("text" | "longtext", Some(Value::String(v))) => v.clone(),
-                ("number", Some(Value::Number(v))) => v.to_string(),
+            let typed = match (field.kind, module.settings.get(&field.key)) {
+                (ModuleFieldKind::Text | ModuleFieldKind::Longtext, Some(Some(ModuleValue::Text(v)))) => v.clone(),
+                (ModuleFieldKind::Number, Some(Some(ModuleValue::Number(v)))) => v.to_string(),
                 _ => continue,
             };
             edits.insert(field.key.clone(), TextEdit::new(typed));
@@ -279,13 +280,10 @@ impl ModuleForm {
     }
 
     pub fn list(&self, key: &str) -> Vec<String> {
-        let items = self.values.get(key).and_then(Value::as_array);
-        items
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect()
+        match self.values.get(key) {
+            Some(Some(ModuleValue::List(items))) => items.clone(),
+            _ => Vec::new(),
+        }
     }
 
     /// Adds what's typed in a list's box to the list.
@@ -301,28 +299,27 @@ impl ModuleForm {
                 items.push(item.to_owned());
             }
         }
-        self.values.insert(key.to_owned(), json!(items));
+        self.values.insert(key.to_owned(), Some(ModuleValue::List(items)));
     }
 
     /// Every setting that has a value, as the server saves them.
-    pub fn settings(&mut self) -> Map<String, Value> {
+    pub fn settings(&mut self) -> HashMap<String, ModuleValue> {
         for field in self.fields.clone() {
             let typed = self.edits.get(&field.key).map(|e| e.text.clone());
-            match (field.kind.as_str(), typed) {
-                ("list", _) => self.add_typed(&field.key),
-                ("text" | "longtext", Some(typed)) => {
-                    self.values.insert(field.key, Value::String(typed));
+            match (field.kind, typed) {
+                (ModuleFieldKind::List, _) => self.add_typed(&field.key),
+                (ModuleFieldKind::Text | ModuleFieldKind::Longtext, Some(typed)) => {
+                    self.values.insert(field.key, Some(ModuleValue::Text(typed)));
                 }
-                ("number", Some(typed)) => {
-                    let number = serde_json::from_str::<serde_json::Number>(typed.trim());
-                    let value = number.map_or(Value::Null, Value::Number);
-                    self.values.insert(field.key, value);
+                (ModuleFieldKind::Number, Some(typed)) => {
+                    let number = serde_json::from_str::<f64>(typed.trim());
+                    self.values.insert(field.key, number.ok().map(ModuleValue::Number));
                 }
                 _ => {}
             }
         }
-        let set = self.values.iter().filter(|(_, v)| !v.is_null());
-        set.map(|(k, v)| (k.clone(), v.clone())).collect()
+        let set = self.values.iter().filter_map(|(k, v)| Some((k.clone(), v.clone()?)));
+        set.collect()
     }
 }
 
@@ -1132,14 +1129,18 @@ impl AppState {
         let icon_image = slug.as_ref().and_then(|s| self.provider_icons.get(s).cloned());
         let st = &mut self.settings;
         st.custom_name = TextEdit::new(prov.map_or("", |p| p.label.as_str()));
-        st.custom_url = TextEdit::new(prov.map_or("", |p| p.base_url.as_str()));
+        st.custom_url = TextEdit::new(prov.and_then(|p| p.base_url.as_deref()).unwrap_or(""));
         st.custom_key = TextEdit::default();
         st.custom_key_revealed = false;
         st.custom_key_cleared = false;
         st.custom_models = prov.map_or_else(Vec::new, |p| {
-            p.models.iter().map(|m| TextEdit::new(m)).collect()
+            p.models
+                .iter()
+                .flatten()
+                .map(|m| TextEdit::new(m))
+                .collect()
         });
-        st.custom_icon = prov.map_or_else(String::new, |p| p.icon.clone());
+        st.custom_icon = prov.and_then(|p| p.icon.clone()).unwrap_or_default();
         st.custom_icon_image = icon_image;
         st.custom_error = None;
         st.custom_saving = false;
@@ -1150,7 +1151,7 @@ impl AppState {
 
     /// The `POST /api/providers/custom` body for the open form. An edit leaves the saved key
     /// alone unless the user typed a new one or cleared it.
-    pub fn custom_provider_body(&self, slug: Option<&str>) -> Result<Value, String> {
+    pub fn custom_provider_body(&self, slug: Option<&str>) -> Result<CustomProviderInput, String> {
         let st = &self.settings;
         let label = st.custom_name.text.trim();
         let base_url = st.custom_url.text.trim();
@@ -1160,28 +1161,29 @@ impl AppState {
         if base_url.is_empty() {
             return Err("Add the base URL.".to_owned());
         }
-        let models: Vec<&str> = st
+        let models = st
             .custom_models
             .iter()
             .map(|m| m.text.trim())
             .filter(|m| !m.is_empty())
+            .map(str::to_owned)
             .collect();
-        let mut body = json!({
-            "label": label,
-            "base_url": base_url,
-            "models": models,
-            "icon": st.custom_icon,
-        });
-        if let Some(slug) = slug {
-            body["slug"] = json!(slug);
-        }
         let key = st.custom_key.text.trim();
-        if !key.is_empty() {
-            body["api_key"] = json!(key);
+        let api_key = if !key.is_empty() {
+            Some(key.to_owned())
         } else if slug.is_some() && st.custom_key_cleared {
-            body["api_key"] = json!("");
-        }
-        Ok(body)
+            Some(String::new())
+        } else {
+            None
+        };
+        Ok(CustomProviderInput {
+            slug: slug.map(str::to_owned),
+            label: label.to_owned(),
+            base_url: base_url.to_owned(),
+            models: Some(models),
+            icon: Some(st.custom_icon.clone()),
+            api_key,
+        })
     }
 
     pub fn save_custom_provider(&mut self, slug: Option<String>) {
@@ -1247,11 +1249,11 @@ impl AppState {
         let Some(module) = modules.iter().find(|m| m.name == name) else {
             return;
         };
-        let has = |kind: &str| module.fields.iter().any(|f| f.kind == kind);
-        if has("secret") {
+        let has = |kind: ModuleFieldKind| module.fields.iter().any(|f| f.kind == kind);
+        if has(ModuleFieldKind::Secret) {
             self.send_cmd(BackendCmd::LoadSecrets);
         }
-        if has("preset") {
+        if has(ModuleFieldKind::Preset) {
             self.send_cmd(BackendCmd::RefreshModelPicks);
         }
         self.settings.module_form = ModuleForm::new(module, turn_on);
@@ -1856,7 +1858,10 @@ impl AppState {
         if !self.demo_mode {
             self.send_cmd(BackendCmd::UpdateGroup {
                 group: group_id,
-                body: json!({ "lead_session": lead_session }),
+                body: UpdateGroup {
+                    lead_session: Some(lead_session),
+                    ..Default::default()
+                },
             });
         }
     }
@@ -2130,9 +2135,11 @@ impl AppState {
             let now = chrono::Utc::now().timestamp() as f64;
             self.settings.desktops.push(DesktopInfo {
                 name: name.clone(),
-                state: "running".into(),
+                state: DesktopState::Running,
                 since: Some(now),
                 viewer: format!("https://desk-{name}.agent.nako.bot/"),
+                cdp: String::new(),
+                owner: None,
                 owner_chat: None,
             });
             self.settings.desktops.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2140,9 +2147,11 @@ impl AppState {
         }
         self.settings.desktops.push(DesktopInfo {
             name: name.clone(),
-            state: "starting".into(),
+            state: DesktopState::Starting,
             since: None,
             viewer: String::new(),
+            cdp: String::new(),
+            owner: None,
             owner_chat: None,
         });
         self.settings.desktops.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2154,7 +2163,7 @@ impl AppState {
     pub fn start_desktop(&mut self, name: String) {
         if self.demo_mode {
             if let Some(d) = self.settings.desktops.iter_mut().find(|d| d.name == name) {
-                d.state = "running".into();
+                d.state = DesktopState::Running;
                 d.since = Some(chrono::Utc::now().timestamp() as f64);
             }
             return;
@@ -2173,7 +2182,7 @@ impl AppState {
     pub fn stop_desktop(&mut self, name: String) {
         if self.demo_mode {
             if let Some(d) = self.settings.desktops.iter_mut().find(|d| d.name == name) {
-                d.state = "stopped".into();
+                d.state = DesktopState::Stopped;
                 d.since = None;
             }
             return;
@@ -2413,7 +2422,7 @@ impl AppState {
     #[cfg(not(target_arch = "wasm32"))]
     fn attachment_snippet(path: &Path, name: &str) -> Option<String> {
         use std::io::Read;
-        if !is_text_path(name) {
+        if !crate::model::is_text_path(name) {
             return None;
         }
         let mut buf = vec![0u8; 2048];
@@ -2560,7 +2569,7 @@ impl AppState {
         }
         self.send_cmd(BackendCmd::AnswerRequest {
             request_id,
-            result: json!({ "choice": choice }),
+            result: RequestAnswer::ApprovalChoice(contracts::ApprovalChoice { choice }),
         });
     }
 
@@ -2571,8 +2580,10 @@ impl AppState {
         self.secret_dock_input = TextEdit::default();
         self.secret_dock_revealed = false;
         let result = match value {
-            Some(v) => json!({ "value": v }),
-            None => json!({ "declined": true }),
+            Some(value) => RequestAnswer::SecretAnswer(contracts::SecretAnswer { value }),
+            None => RequestAnswer::DeclineSecret(contracts::DeclineSecret {
+                declined: crate::wire::True,
+            }),
         };
         self.send_cmd(BackendCmd::AnswerRequest { request_id, result });
     }
@@ -2585,14 +2596,14 @@ impl AppState {
     }
 
     pub fn submit_clarify(&mut self, request_id: String) {
-        let answers: serde_json::Map<String, Value> = self
+        let answers: HashMap<String, Option<String>> = self
             .clarify_answers
             .remove(&request_id)
             .unwrap_or_default()
             .into_iter()
             .filter_map(|(k, v)| {
                 let t = v.text.trim().to_owned();
-                (!t.is_empty()).then_some((k, Value::String(t)))
+                (!t.is_empty()).then_some((k, Some(t)))
             })
             .collect();
         if answers.is_empty() {
@@ -2603,7 +2614,7 @@ impl AppState {
         }
         self.send_cmd(BackendCmd::AnswerRequest {
             request_id,
-            result: json!({ "answers": Value::Object(answers) }),
+            result: RequestAnswer::ClarifyAnswers(contracts::ClarifyAnswers { answers }),
         });
     }
 
@@ -2634,6 +2645,7 @@ impl AppState {
                 title: "ERP Q4 margin tie-out".into(),
                 snippet: format!("…the {q} numbers tie out against the ledger export"),
                 archived: false,
+                snoozed_until: None,
                 at: chrono::Utc::now().timestamp() as f64 - 86_400.0,
             }];
             return;
@@ -2892,7 +2904,10 @@ impl AppState {
         }
         self.send_cmd(BackendCmd::UpdateGroup {
             group: gid,
-            body: json!({ "name": name }),
+            body: UpdateGroup {
+                name: Some(name),
+                ..Default::default()
+            },
         });
     }
 
@@ -3117,7 +3132,7 @@ impl AppState {
             }
             BackendEvent::DefaultModelLoaded(choice) => {
                 self.remember_provider_icons(choice.providers.iter().flatten().map(|p| {
-                    (p.provider.as_str(), p.icon.as_str())
+                    (p.provider.as_str(), p.icon.as_deref().unwrap_or_default())
                 }));
                 self.default_model = Some(choice);
             }
@@ -3262,7 +3277,7 @@ impl AppState {
             }
             BackendEvent::SessionModelLoaded { session_id, choice } => {
                 self.remember_provider_icons(choice.providers.iter().flatten().map(|p| {
-                    (p.provider.as_str(), p.icon.as_str())
+                    (p.provider.as_str(), p.icon.as_deref().unwrap_or_default())
                 }));
                 self.session_models.insert(session_id, choice);
             }
@@ -3767,7 +3782,7 @@ impl AppState {
                 if let Some(providers) = &list {
                     self.provider_icons.clear();
                     self.remember_provider_icons(providers.iter().map(|p| {
-                        (p.slug.as_str(), p.icon.as_str())
+                        (p.slug.as_str(), p.icon.as_deref().unwrap_or(""))
                     }));
                 }
                 self.settings.providers_unavailable = list.is_none();
@@ -3878,7 +3893,7 @@ impl AppState {
             }
             BackendEvent::DocContentLoaded(doc) => {
                 self.docs.loading_doc = false;
-                self.docs.active_doc_id = Some(doc.doc.doc_id.clone());
+                self.docs.active_doc_id = Some(doc.doc().doc_id.clone());
                 self.docs.content = Some(doc);
             }
 
@@ -4031,11 +4046,11 @@ impl AppState {
                 }
                 if let Some(model) = update.model {
                     st.model = model;
-                    st.status = "ready".into();
+                    st.status = DictationStatus::Ready;
                     st.error = None;
                 }
                 if update.prepare == Some(true) {
-                    st.status = "ready".into();
+                    st.status = DictationStatus::Ready;
                     st.error = None;
                 }
             }
@@ -4103,21 +4118,48 @@ impl AppState {
                 lead: Some(GroupThread {
                     id: "ses-rune-1".into(),
                     title: "Rune desktop canary port".into(),
-                    status: if streaming { "working" } else { "idle" }.into(),
+                    status: if streaming {
+                        GroupStatus::Working
+                    } else {
+                        GroupStatus::Idle
+                    },
+                    task_state: None,
+                    reason: String::new(),
                     activity: "polishing native group dock".into(),
+                    summary: String::new(),
                     last_active: now - 120.0,
                     started_at: now - 120.0,
-                    is_lead: Some(true),
-                    ..Default::default()
+                    message_count: 0,
+                    pinned: false,
+                    archived: false,
+                    background: false,
+                    is_lead: true,
+                    prs: Vec::new(),
+                    previews: Vec::new(),
+                    branch: None,
+                    links: Vec::new(),
+                    parent: None,
                 }),
                 children: vec![GroupThread {
                     id: "ses-rune-2".into(),
                     title: "Verify tray & notifications".into(),
-                    status: "needs_you".into(),
+                    status: GroupStatus::NeedsYou,
+                    task_state: None,
+                    reason: String::new(),
+                    activity: String::new(),
                     summary: "waiting for passkey check on windows".into(),
                     last_active: now - 900.0,
                     started_at: now - 900.0,
-                    ..Default::default()
+                    message_count: 0,
+                    pinned: false,
+                    archived: false,
+                    background: false,
+                    is_lead: false,
+                    prs: Vec::new(),
+                    previews: Vec::new(),
+                    branch: None,
+                    links: Vec::new(),
+                    parent: None,
                 }],
                 now,
                 read_only: false,
@@ -4223,8 +4265,6 @@ impl AppState {
             preset_id: Some("preset-coding".into()),
             effort: Some("high".into()),
             speed: Some("fast".into()),
-            efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
-            speeds: Some(vec!["normal".into(), "fast".into()]),
             providers: Some(vec![
                 ModelProvider {
                     provider: "anthropic".into(),
@@ -4268,6 +4308,7 @@ impl AppState {
                     },
                 },
             ],
+            favorites: Vec::new(),
         };
         self.commands = vec![
             CommandItem {
@@ -4297,16 +4338,19 @@ impl AppState {
             providers: vec![VoiceProviderInfo {
                 id: "voice-demo".into(),
                 kind: "elevenlabs".into(),
+                secret: "ELEVENLABS_API_KEY".into(),
                 model: "eleven_flash_v2_5".into(),
                 voice: "demo-voice".into(),
                 voice_name: "Aria".into(),
-                has_key: true,
+                has_key: Some(true),
             }],
         });
         self.settings.passkeys = vec![Passkey {
             id: "pk-1".into(),
             label: "Windows Desktop".into(),
-            current: Some(true),
+            created_at: 1730000000.0,
+            last_used_at: Some(1730000000.0),
+            current: true,
         }];
         self.settings.passkeys_loaded = true;
         self.settings.secrets = Some(vec![
@@ -4329,9 +4373,15 @@ impl AppState {
             ProviderInfo {
                 slug: "claude-subscription-directsdk-experimental".into(),
                 label: "Claude Subscription".into(),
-                description: "Claude Pro / Max account".into(),
-                kind: "cli".into(),
+                kind: ProviderKind::Cli,
                 connected: true,
+                description: Some("Claude Pro / Max account".into()),
+                command: None,
+                source: None,
+                env_var: None,
+                env_vars: None,
+                signup_url: None,
+                login: None,
                 accounts: Some(vec![ProviderAccount {
                     id: "claude-1".into(),
                     label: "Primary".into(),
@@ -4340,14 +4390,23 @@ impl AppState {
                     signed_in: true,
                     removable: Some(true),
                 }]),
-                ..Default::default()
+                base_url: None,
+                models: None,
+                icon: None,
+                has_key: None,
             },
             ProviderInfo {
                 slug: "openai-codex".into(),
                 label: "ChatGPT or Codex Subscription".into(),
-                description: "GPT-5 and Codex account".into(),
-                kind: "signin".into(),
+                kind: ProviderKind::Signin,
                 connected: true,
+                description: Some("GPT-5 and Codex account".into()),
+                command: None,
+                source: None,
+                env_var: None,
+                env_vars: None,
+                signup_url: None,
+                login: None,
                 accounts: Some(vec![ProviderAccount {
                     id: "openai-1".into(),
                     label: "Work".into(),
@@ -4356,14 +4415,23 @@ impl AppState {
                     signed_in: true,
                     removable: Some(true),
                 }]),
-                ..Default::default()
+                base_url: None,
+                models: None,
+                icon: None,
+                has_key: None,
             },
             ProviderInfo {
                 slug: "antigravity".into(),
                 label: "Google Antigravity".into(),
-                description: "Gemini 4 Neon and Flash".into(),
-                kind: "signin".into(),
+                kind: ProviderKind::Signin,
                 connected: true,
+                description: Some("Gemini 4 Neon and Flash".into()),
+                command: None,
+                source: None,
+                env_var: None,
+                env_vars: None,
+                signup_url: None,
+                login: None,
                 accounts: Some(vec![ProviderAccount {
                     id: "agy-1".into(),
                     label: "Personal".into(),
@@ -4372,28 +4440,46 @@ impl AppState {
                     signed_in: true,
                     removable: Some(true),
                 }]),
-                ..Default::default()
+                base_url: None,
+                models: None,
+                icon: None,
+                has_key: None,
             },
             ProviderInfo {
                 slug: "openrouter".into(),
                 label: "OpenRouter".into(),
-                description: "Unified API key for open models".into(),
-                kind: "key".into(),
+                kind: ProviderKind::Key,
                 connected: true,
-                source: "vault".into(),
-                env_var: "OPENROUTER_API_KEY".into(),
-                signup_url: "https://openrouter.ai/keys".into(),
-                ..Default::default()
+                description: Some("Unified API key for open models".into()),
+                command: None,
+                source: Some("vault".into()),
+                env_var: Some("OPENROUTER_API_KEY".into()),
+                env_vars: None,
+                signup_url: Some("https://openrouter.ai/keys".into()),
+                login: None,
+                accounts: None,
+                base_url: None,
+                models: None,
+                icon: None,
+                has_key: None,
             },
             ProviderInfo {
                 slug: "elevenlabs".into(),
                 label: "ElevenLabs".into(),
-                description: "Voice synthesis API key".into(),
-                kind: "key".into(),
+                kind: ProviderKind::Key,
                 connected: false,
-                env_var: "ELEVENLABS_API_KEY".into(),
-                signup_url: "https://elevenlabs.io".into(),
-                ..Default::default()
+                description: Some("Voice synthesis API key".into()),
+                command: None,
+                source: None,
+                env_var: Some("ELEVENLABS_API_KEY".into()),
+                env_vars: None,
+                signup_url: Some("https://elevenlabs.io".into()),
+                login: None,
+                accounts: None,
+                base_url: None,
+                models: None,
+                icon: None,
+                has_key: None,
             },
         ]);
         let reset_5h = (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339();
@@ -4411,24 +4497,22 @@ impl AppState {
                                 label: "Current session".into(),
                                 used_percent: 28.0,
                                 resets_at: Some(reset_5h.clone()),
-                                scope: None,
                             },
                             UsageWindow {
                                 label: "Current week".into(),
                                 used_percent: 46.0,
                                 resets_at: Some(reset_wk.clone()),
-                                scope: None,
                             },
                         ],
                         credits: None,
                         resets: Some(UsageResets {
-                            available: 2.0,
+                            available: 2,
                             usable: true,
-                            account: Some("quill@nako.bot".into()),
+                            account: "demo@example.com".into(),
                             options: Some(vec![UsageResetOption {
                                 id: "weekly".into(),
                                 label: "Weekly reset".into(),
-                                available: 2.0,
+                                available: 2,
                                 usable: true,
                                 expires_at: None,
                             }]),
@@ -4446,13 +4530,11 @@ impl AppState {
                                 label: "Current session".into(),
                                 used_percent: 14.0,
                                 resets_at: Some(reset_5h.clone()),
-                                scope: None,
                             },
                             UsageWindow {
                                 label: "Current week".into(),
                                 used_percent: 22.0,
                                 resets_at: Some(reset_wk.clone()),
-                                scope: None,
                             },
                         ],
                         credits: Some(UsageCredits {
@@ -4473,13 +4555,11 @@ impl AppState {
                                 label: "Current session".into(),
                                 used_percent: 19.0,
                                 resets_at: Some(reset_5h),
-                                scope: None,
                             },
                             UsageWindow {
                                 label: "Current week".into(),
                                 used_percent: 35.0,
                                 resets_at: Some(reset_wk),
-                                scope: None,
                             },
                         ],
                         credits: None,
@@ -4600,23 +4680,29 @@ impl AppState {
         self.settings.desktops = vec![
             DesktopInfo {
                 name: "fedex".into(),
-                state: "running".into(),
+                state: DesktopState::Running,
                 since: Some(now - 23.0 * 86_400.0),
                 viewer: "https://desk-fedex.agent.nako.bot/".into(),
+                cdp: String::new(),
+                owner: None,
                 owner_chat: Some("ses-3".into()),
             },
             DesktopInfo {
                 name: "main".into(),
-                state: "running".into(),
+                state: DesktopState::Running,
                 since: Some(now - (26.0 * 3600.0 + 44.0 * 60.0)),
                 viewer: "https://desktop.agent.nako.bot/".into(),
+                cdp: String::new(),
+                owner: None,
                 owner_chat: None,
             },
             DesktopInfo {
                 name: "ramp".into(),
-                state: "stopped".into(),
+                state: DesktopState::Stopped,
                 since: None,
                 viewer: "https://desk-ramp.agent.nako.bot/".into(),
+                cdp: String::new(),
+                owner: None,
                 owner_chat: None,
             },
         ];
@@ -4648,7 +4734,7 @@ impl AppState {
                 enabled: true,
                 model: "parakeet-tdt-0.6b-v2-int8".into(),
                 language: "en".into(),
-                status: "ready".into(),
+                status: DictationStatus::Ready,
                 progress: None,
                 error: None,
                 models: Some(demo_models.clone()),
@@ -4664,40 +4750,47 @@ impl AppState {
             enabled: true,
             error: None,
             fields: [
-                ("webhook_secret", "Webhook secret", "secret"),
-                ("preset", "Preset", "preset"),
-                ("repos", "Only these repos", "list"),
-                ("mention", "Tag that asks for a review", "text"),
-                ("slack_replies", "Read Slack replies", "switch"),
-                ("max_age_days", "Stop watching after (days)", "number"),
-                ("brief", "Review brief", "longtext"),
+                ("webhook_secret", "Webhook secret", ModuleFieldKind::Secret),
+                ("preset", "Preset", ModuleFieldKind::Preset),
+                ("repos", "Only these repos", ModuleFieldKind::List),
+                ("mention", "Tag that asks for a review", ModuleFieldKind::Text),
+                ("slack_replies", "Read Slack replies", ModuleFieldKind::Switch),
+                ("max_age_days", "Stop watching after (days)", ModuleFieldKind::Number),
+                ("brief", "Review brief", ModuleFieldKind::Longtext),
             ]
             .map(|(key, label, kind)| ModuleField {
                 key: key.into(),
                 label: label.into(),
-                kind: kind.into(),
+                kind,
             })
             .to_vec(),
-            settings: serde_json::from_value(json!({
-                "webhook_secret": "GITHUB_TOKEN",
-                "preset": "preset-coding",
-                "repos": ["example/app", "example/site"],
-                "mention": "@reviewer",
-                "slack_replies": true,
-                "max_age_days": 60,
-                "brief": "Review {repo}#{number} by {author} and post one review on GitHub.",
-            }))
-            .unwrap_or_default(),
+            settings: HashMap::from([
+                ("webhook_secret".into(), Some(ModuleValue::Text("GITHUB_TOKEN".into()))),
+                ("preset".into(), Some(ModuleValue::Text("preset-coding".into()))),
+                ("repos".into(), Some(ModuleValue::List(vec!["example/app".into(), "example/site".into()]))),
+                ("mention".into(), Some(ModuleValue::Text("@reviewer".into()))),
+                ("slack_replies".into(), Some(ModuleValue::Flag(true))),
+                ("max_age_days".into(), Some(ModuleValue::Number(60.0))),
+                ("brief".into(), Some(ModuleValue::Text("Review {repo}#{number} by {author} and post one review on GitHub.".into()))),
+            ]),
         }]);
         self.settings.mcp = Some(McpList {
             codex: false,
             servers: vec![crate::model::McpServer {
                 name: "nako".into(),
                 url: "http://127.0.0.1:4100/mcp".into(),
+                command: String::new(),
+                args: Vec::new(),
+                env: Vec::new(),
+                auth: crate::model::McpAuth::None,
                 enabled: true,
-                status: "connected".into(),
-                auth: "none".into(),
-                ..Default::default()
+                plugin: String::new(),
+                status: crate::model::McpStatus::Connected,
+                error: String::new(),
+                signed_in: true,
+                picked: false,
+                codex: String::new(),
+                installing: false,
             }],
         });
         self.route = ActiveRoute::Chat("ses-rune-1".into());
@@ -4815,19 +4908,17 @@ impl AppState {
             sync_error: String::new(),
         });
         self.docs.active_doc_id = Some(doc.doc_id.clone());
-        self.docs.content = Some(DocContentResponse {
-            kind: "markdown".into(),
+        self.docs.content = Some(DocContentResponse::Markdown {
             doc,
-            markdown: Some("# ERP MCP Documentation\n\nAll ledger checks run read-only first.\n\n- Use Snowflake for historical reads\n- Keep the root guide lean".into()),
-            ..Default::default()
+            markdown: "# ERP MCP Documentation\n\nAll ledger checks run read-only first.\n\n- Use Snowflake for historical reads\n- Keep the root guide lean".into(),
         });
     }
 
     pub fn load_demo_lightbox(&mut self, gallery: bool) {
         self.load_demo_chat(false, false);
-        let first_url = "/api/file?session=ses-demo-1&path=demo-shot-1.png".to_owned();
-        let second_url = "/api/file?session=ses-demo-1&path=demo-shot-2.png".to_owned();
-        let third_url = "/api/file?session=ses-demo-1&path=demo-shot-3.png".to_owned();
+        let first_url = crate::backend::file_api_url("ses-demo-1", "demo-shot-1.png", None);
+        let second_url = crate::backend::file_api_url("ses-demo-1", "demo-shot-2.png", None);
+        let third_url = crate::backend::file_api_url("ses-demo-1", "demo-shot-3.png", None);
         let icon_bytes: Arc<[u8]> = Arc::from(&include_bytes!("../icons/icon.png")[..]);
         let avatar_bytes: Arc<[u8]> = Arc::from(NAKO_AVATAR_PNG);
         self.fetched_image_bytes

@@ -53,7 +53,7 @@ function fakeAgent(local: number, token: string) {
     const frame = JSON.parse(String(data));
     if (!frame.call) return;
     if (frame.call === "usage") await Bun.sleep(1500);
-    ws.send(JSON.stringify({ id: frame.id, result: frame.call === "usage" ? [{ provider: "slow" }] : answers[frame.call] ?? null }));
+    ws.send(JSON.stringify({ id: frame.id, result: frame.call === "usage" ? [{ provider: "slow", label: "Slow", accounts: [] }] : answers[frame.call] ?? null }));
   });
   let id = 0;
   return {
@@ -186,7 +186,7 @@ test.each([["by 127.0.0.1", undefined], ["behind a reverse proxy", "portal.examp
 
   const usage = await inFlight;
   expect(usage.status).toBe(200);
-  expect(await usage.json()).toEqual({ providers: [{ provider: "slow" }] });
+  expect(await usage.json()).toEqual({ providers: [{ provider: "slow", label: "Slow", accounts: [] }] });
   expect(await (await portal.get("/build")).text()).toBe("second");
   expect(await until(() => !running(join(portal.root, "first")))).toBe(true);
   // Rings the phones; the call itself waits for one to answer, so it isn't awaited.

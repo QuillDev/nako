@@ -34,11 +34,12 @@ From the repository root on Linux or macOS, install Bun 1.4.2. Run `bun run setu
 
 ## Client contracts
 
-[Portal schemas](../portal/server/contracts.ts) define the public chat list and transcript, session edits, delivery replies, identity and live frames. They are not the internal gateway protocol. Other endpoints still have hand-written client types.
+[Portal contracts](../portal/server/contracts/index.ts) describe the public HTTP routes and live socket, not the internal gateway protocol. Portal owns the Zod schemas. Rune builds from committed bindings and does not need Bun to compile.
 
-1. Export a named Zod schema. Infer TypeScript types from it and validate at the boundary. Use `.optional()` for an omitted key and `.nullable()` for a required key that can be `null`.
-2. Run `bun run contracts` at the root. Commit [the generated Rust](../clients/core/contracts.rs) with the schema. Desktop, web and Android compile the same module. If generation rejects a shape, add a matching Rust mapping rather than falling back to arbitrary JSON.
-3. Run `bun run check` and `(cd clients && cargo test --locked)`. CI checks for stale bindings and compiles the shared client for web.
+1. Add the operation in its domain under `portal/server/contracts/`. Export named schemas for JSON bodies, queries and replies. Use `.optional()` for an omitted key and `.nullable()` for a required key that can be `null`. Mark binary, streaming and redirect responses explicitly. Register any new domain in `index.ts`.
+2. Implement the matching route. Check access before reading input. Use `readBody` for JSON and `json` for replies. Portal checks successful JSON before returning it, without stripping extra keys. Startup compares the assembled routes in both directions, including in server tests.
+3. Run `bun run contracts` at the root. Commit `clients/core/{contracts,api}.rs` and Android's `WakeContracts.kt` with the schema. Use the generated operation rather than building URLs or JSON in the client. Extend the generator and decoder together for any unsupported shape.
+4. Run `bun run check` and `(cd clients && cargo test --locked)`. CI checks for stale bindings and hand-written API paths and compiles the shared client for web.
 
 Clients ignore extra object keys. Add optional fields first and keep old keys until older clients and servers have rolled over. New enum variants also need a coordinated rollout.
 

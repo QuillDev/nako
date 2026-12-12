@@ -1,10 +1,7 @@
-/** The Portal application host: messaging, transports, modules, scheduling and sync, run by the gateway's newest Nako. */
+/** The Portal application host: messaging, transports, modules and scheduling, run by the gateway's newest Nako. */
 import { slackSettings } from "../config/index.ts";
 import { type CronJob as SchedulerCronJob, CronScheduler, type Deliverer } from "../cron/scheduler.ts";
 import { DesktopReaper } from "../desktops/reaper.ts";
-import { CommentWatchService, googleBackendFor } from "../docs/comment-watch.ts";
-import { DocSyncService } from "../docs/service.ts";
-import { hasDocSyncConfigured } from "../docs/sync.ts";
 import type { GatewayState } from "../gateway/handover.ts";
 import { ModuleHost } from "../modules/host.ts";
 import { MODULES } from "../modules/index.ts";
@@ -122,50 +119,14 @@ function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
   return { portal, discord, slack };
 }
 
-function makeDocSyncServices(runtime: NakoRuntime, disabled: boolean, sendMessage: SendMessage): Map<string, DocSyncService> {
-  const services = new Map<string, DocSyncService>();
-  if (disabled) return services;
-  for (const prof of runtime.profiles()) {
-    services.set(
-      prof,
-      new DocSyncService({
-        profile: prof,
-        profileHome: runtime.profileHome(prof),
-        config: () => runtime.config.get(prof),
-        onAlert: async (message, target) => {
-          try {
-            await sendMessage({ target, message, profile: prof });
-          } catch {
-            console.warn(`docs: ${message}`);
-          }
-        },
-      }),
-    );
-  }
-  return services;
-}
-
-/** One Drive comment watcher per profile; each sends new asks to a file's home thread and pings the inbox on Nako's replies. */
-function makeCommentWatchers(runtime: NakoRuntime, portalDir: string, sendMessage: SendMessage): Map<string, CommentWatchService> {
-  const call = makePortalCaller(portalDir);
-  return new Map(runtime.profiles().map((prof) => [prof, new CommentWatchService({
-    profile: prof,
-    profileHome: runtime.profileHome(prof),
-    store: runtime.store,
-    backend: () => googleBackendFor(runtime.profileHome(prof)),
-    judge: async ({ home, thread, text }) => (await runtime.facade.judgeComment?.(prof, { sessionId: home, thread, text })) ?? null,
-    sendToThread: async (session, text) => { await call("POST", `/sessions/${encodeURIComponent(session)}/messages`, { text }); },
-    notify: async (text) => { await sendMessage({ target: "portal:inbox", message: text, profile: prof }); },
-    intervalSeconds: async () => (await runtime.config.get(prof)).docs?.comment_watch_interval_seconds,
-  })]));
-}
-
-function makeModules(runtime: NakoRuntime, portalDir: string, sendMessage: SendMessage): ModuleHost {
+function makeModules(runtime: NakoRuntime, noDocSync: boolean, portalDir: string, sendMessage: SendMessage): ModuleHost {
   return new ModuleHost({
     runtime,
-    modules: MODULES,
+    modules: noDocSync ? MODULES.filter((module) => module.name !== "drive_sync") : MODULES,
     portal: makePortalCaller(portalDir),
     notify: async (profile, text) => { await sendMessage({ target: "portal:inbox", message: text, profile }); },
+    post: async (profile, target, message) => { await sendMessage({ target, message, profile }); },
+    judge: async (profile, { session, instructions, text }) => (await runtime.facade.judgeComment?.(profile, { sessionId: session, instructions, text })) ?? null,
   });
 }
 
@@ -196,9 +157,7 @@ export function createPortalHost(runtime: NakoRuntime, options: PortalHostOption
   const deliverers: Record<string, ProfileDeliverer> = {};
   const schedulers = new Map<string, CronScheduler>();
   const sendMessage = messageSender(deliverers, () => portal, () => slack);
-  const modules = makeModules(runtime, portalDir, sendMessage);
-  const docSync = makeDocSyncServices(runtime, Boolean(values["no-doc-sync"]), sendMessage);
-  const commentWatchers = makeCommentWatchers(runtime, portalDir, sendMessage);
+  const modules = makeModules(runtime, Boolean(values["no-doc-sync"]), portalDir, sendMessage);
   const desktopReaper = new DesktopReaper({ profileHome, rootHome, store: runtime.store, config: () => runtime.config.get(profile) });
 
   const makeScheduler = (prof: string): CronScheduler => {
@@ -248,23 +207,17 @@ export function createPortalHost(runtime: NakoRuntime, options: PortalHostOption
 
   const startBackground = () => {
     for (const scheduler of schedulers.values()) scheduler.start();
-    for (const watcher of commentWatchers.values()) watcher.start();
     modules.start();
     if (schedulers.size) {
       const enabled = [...schedulers.values()].reduce((n, s) => n + s.listJobs().filter((j) => j.enabled !== false).length, 0);
       console.log(`cron: ${enabled} enabled jobs across ${schedulers.size} profile(s)`);
     }
-    for (const service of docSync.values()) service.start();
-    const configuredDocs = [...docSync.values()].filter((s) => hasDocSyncConfigured(s.profileHome)).length;
-    if (configuredDocs > 0) console.log(`docs: background sync enabled for ${configuredDocs} profile(s)`);
     desktopReaper.start();
   };
 
   const stopBackground = () => {
     for (const scheduler of schedulers.values()) scheduler.stop();
-    for (const watcher of commentWatchers.values()) watcher.stop();
     modules.stop();
-    for (const service of docSync.values()) service.stop();
     desktopReaper.stop();
   };
 

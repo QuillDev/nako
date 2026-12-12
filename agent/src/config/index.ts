@@ -54,15 +54,6 @@ const SlackSchema = z.object({
   free_response_channels: z.union([z.string(), z.array(z.string())]).optional(),
 });
 
-const DocsSchema = z.object({
-  sync_enabled: z.boolean().optional(),
-  sync_interval_seconds: z.number().positive().optional(),
-  comment_watch_interval_seconds: z.number().positive().optional(),
-  alert_target: z.string().optional(),
-  erp_server: z.string().optional(),
-  erp_api_url: z.string().optional(),
-});
-
 const DesktopsSchema = z.object({
   root: z.string().optional(),
   unit_dir: z.string().optional(),
@@ -109,7 +100,7 @@ export const AppConfigSchema = z
     slack: SlackSchema.passthrough().optional(),
     platform_hints: z.record(z.string(), z.looseObject({ append: z.string().optional() })).optional(),
     cron: z.record(z.string(), z.unknown()).optional(),
-    docs: DocsSchema.passthrough().optional(),
+    docs: z.record(z.string(), z.unknown()).optional(),
     browser: z.record(z.string(), z.unknown()).optional(),
     desktops: DesktopsSchema.passthrough().optional(),
     image_gen: z.record(z.string(), z.unknown()).optional(),
@@ -133,7 +124,7 @@ const ActiveConfigSchema = z.object({
   }).optional(),
   slack: SlackSchema.optional(),
   platform_hints: z.record(z.string(), z.object({ append: z.string().optional() })).optional(),
-  docs: DocsSchema.optional(),
+  docs: z.record(z.string(), z.unknown()).optional(),
   browser: z.object({ cdp_url: z.string().optional(), chrome_path: z.string().optional() }).optional(),
   desktops: DesktopsSchema.optional(),
   image_gen: z.record(z.string(), z.unknown()).optional(),

@@ -21,9 +21,9 @@ import {
   type SpreadsheetMeta,
   type ValueRange,
 } from "../src/docs/google.ts";
-import { DocSyncService } from "../src/docs/service.ts";
 import { colToA1, DEFAULT_WORK_FOLDER_ID, DocStore } from "../src/docs/store.ts";
 import { loadSyncHealth, pullDriveFile, runDocSyncCycle, syncErpContext, syncGoogleAccount } from "../src/docs/sync.ts";
+import { syncDocs } from "../src/modules/drive_sync/index.ts";
 import { McpTokenStore } from "../src/mcp/oauth.ts";
 import { createContextTools } from "../src/tools/context.ts";
 
@@ -841,8 +841,12 @@ describe("native doc sync: ERP context", () => {
 describe("native doc sync: health and service", () => {
   test("tracks sync health, alerts after 3 failures with cooldown, emits recovery, and skips unconfigured profiles", async () => {
     const emptyHome = makeTempHome();
-    const unconfiguredSvc = new DocSyncService({ profile: "empty", profileHome: emptyHome, env: {} });
-    expect(await unconfiguredSvc.tick()).toBeNull();
+    const delivered: string[] = [];
+    const moduleAt = (profileHome: string) => ({
+      profileHome, env: () => undefined, post: async (target: string, text: string) => void delivered.push(`${target} ${text}`),
+      settings: { interval_seconds: 120, erp_server: "", erp_api_url: "", alert_target: "slack:D123" },
+    });
+    await syncDocs(moduleAt(emptyHome));
     expect(existsSync(join(emptyHome, "doc-store"))).toBe(false);
 
     const home = makeTempHome();
@@ -890,24 +894,11 @@ describe("native doc sync: health and service", () => {
     const f4 = await run();
     expect(f4.alert).toBeNull();
 
-    // Recovery emits one-line recovery notice via DocSyncService alert handler and marks store healthy.
+    // Recovery goes to the configured alert target and marks the store healthy.
     failErp = false;
     clockMs += 120_000;
-    const delivered: Array<{ message: string; target: string }> = [];
-    const svc = new DocSyncService({
-      profile: "default",
-      profileHome: home,
-      config: () => ({ docs: { alert_target: "slack:D123" } }),
-      env: {},
-      onAlert: (message, target) => {
-        delivered.push({ message, target });
-      },
-      runCycle: () => run(),
-    });
-    const recovered = await svc.tick();
-    expect(recovered?.errors).toEqual([]);
-    expect(recovered?.alert?.kind).toBe("recovered");
-    expect(delivered).toEqual([{ message: "doc sync recovered and is healthy again.", target: "slack:D123" }]);
+    await syncDocs(moduleAt(home), run);
+    expect(delivered).toEqual(["slack:D123 doc sync recovered and is healthy again."]);
     expect(listCachedDocs(home, {}).healthy).toBe(true);
   });
 

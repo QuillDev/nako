@@ -84,11 +84,12 @@ pub fn module_dialog(
     let form = &s.settings.module_form;
     let mut popovers = Vec::new();
     let mut body = col().w_full().gap(14.0);
-    for field in &module.fields {
+    for field in &form.fields {
         body = body.child(field_el(s, field, k, &mut popovers).key(format!("field-{}", field.key)));
     }
 
     let name = module.name.clone();
+    let busy = form.saving || form.account_lookup.is_some();
     let save = move |s: &mut AppState| s.save_module_settings(name.clone());
     let error = form.error.as_ref().map(|error| {
         TextField::error_live_region(text(error))
@@ -99,13 +100,13 @@ pub fn module_dialog(
     let footer = if is_phone(cx) {
         let label = if form.turn_on { "Slide to turn on" } else { "Slide to save" };
         let width = cx.window_size().0 - MODAL_PADDING * 2.0;
-        let slide = slide_to_confirm("module-save-slide", label, form.saving, width, k, cx, save);
+        let slide = slide_to_confirm("module-save-slide", label, busy, width, k, cx, save);
         col().w_full().gap(10.0).children(error).child(slide)
     } else {
         let save = Button::new(if form.turn_on { "Turn on" } else { "Save" })
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Large)
-            .disabled(form.saving)
+            .disabled(busy)
             .on_press(save)
             .build(k)
             .key("module-save-btn");
@@ -178,6 +179,10 @@ fn field_el(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> 
                 .on_edit(edit_of)
                 .build(k),
         ),
+        ModuleFieldKind::Text if field.accounts.is_some() => picker(s, field, k, layer),
+        ModuleFieldKind::Text if field.destinations.is_some() => {
+            setting_row(&field.label, k, picker(s, field, k, layer))
+        }
         ModuleFieldKind::Text => labeled(
             field,
             k,
@@ -194,9 +199,25 @@ fn labeled(field: &ModuleField, k: &Kit, control: El) -> El {
         .child(control)
 }
 
+fn platform(id: &str) -> &str {
+    id.split(':').next().unwrap_or_default()
+}
+
 fn picker(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> El {
     let form = &s.settings.module_form;
-    let options: Vec<ComboboxOption> = if field.kind == ModuleFieldKind::Secret {
+    let options: Vec<ComboboxOption> = if let Some(destinations) = &field.destinations {
+        let mut options = vec![ComboboxOption::new("portal:inbox", "Portal inbox")];
+        options.extend(destinations.iter().map(|d| ComboboxOption::new(&d.target, &d.label)));
+        for chat in &s.sessions {
+            if chat.source == "portal" && !chat.is_notifications() {
+                let title = if chat.title.is_empty() { &chat.id } else { &chat.title };
+                options.push(ComboboxOption::new(format!("portal:{}", chat.id), title));
+            }
+        }
+        options
+    } else if let Some(accounts) = &field.accounts {
+        accounts.iter().map(|a| ComboboxOption::new(&a.id, &a.label)).collect()
+    } else if field.kind == ModuleFieldKind::Secret {
         let secrets = s.settings.secrets.as_deref().unwrap_or_default();
         secrets.iter().map(|x| ComboboxOption::new(&x.name, &x.name)).collect()
     } else {
@@ -204,8 +225,13 @@ fn picker(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> El
         presets.iter().map(|p| ComboboxOption::new(&p.id, &p.name)).collect()
     };
     let current = match form.values.get(&field.key) {
-        Some(Some(ModuleValue::Text(v))) => Some(v.as_str()),
+        Some(Some(ModuleValue::Text(v))) if !v.is_empty() => Some(v.as_str()),
         _ => None,
+    };
+    let current = if field.destinations.is_some() {
+        Some(current.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("portal:inbox"))
+    } else {
+        current
     };
     // A pick that's gone still shows what was saved.
     let shown = options
@@ -213,12 +239,24 @@ fn picker(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> El
         .find(|o| Some(o.id.as_str()) == current)
         .map(|o| o.label.clone())
         .or_else(|| current.map(str::to_owned));
-    let label = shown.unwrap_or_else(|| "Choose".to_owned());
+    let label = if field.accounts.is_some() {
+        match (form.account_lookup.is_some(), current) {
+            (true, _) => "Looking up…",
+            (_, Some(_)) => "Change",
+            _ => "Choose",
+        }.to_owned()
+    } else {
+        shown.clone().unwrap_or_else(|| "Choose".to_owned())
+    };
+    let leading = current
+        .filter(|_| field.destinations.is_some())
+        .and_then(|id| icons::source_mark(s, platform(id), 14.0, k));
     let trigger =
-        pill_trigger(&format!("module-pick-trigger-{}", field.key), &field.label, label, None, k);
+        pill_trigger(&format!("module-pick-trigger-{}", field.key), &field.label, label, leading, k);
     let state = form.pickers.get(&field.key).cloned().unwrap_or_default();
     let (state_key, pick_key) = (field.key.clone(), field.key.clone());
-    Combobox::new(
+    let account = field.accounts.is_some();
+    let mut picker = Combobox::new(
         format!("module-pick-{}", field.key),
         &state,
         &options,
@@ -234,9 +272,71 @@ fn picker(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> El
     .menu_width(260.0)
     .surface_fill(k.c.surface_float)
     .on_choose(move |s: &mut AppState, id, _| {
-        s.settings.module_form.values.insert(pick_key.clone(), Some(ModuleValue::Text(id.to_owned())));
-    })
-    .build(k, layer)
+        if account {
+            s.lookup_module_account(pick_key.clone(), id.to_owned());
+        } else {
+            s.settings.module_form.values.insert(pick_key.clone(), Some(ModuleValue::Text(id.to_owned())));
+        }
+    });
+    if field.destinations.is_some() {
+        let mut marks = std::collections::HashMap::new();
+        for option in &options {
+            let name = platform(&option.id);
+            marks.entry(name.to_owned()).or_insert_with(|| icons::source_mark(s, name, 14.0, k));
+        }
+        picker = picker.search_placeholder("Search destinations").option_leading(move |option| {
+            marks.get(platform(&option.id)).cloned().flatten()
+        });
+    }
+    if account || field.kind == ModuleFieldKind::Secret {
+        let mut actions = row().w_full().padding(4.0).justify_end().gap(4.0);
+        if current.is_some() {
+            let key = field.key.clone();
+            actions = actions.child(
+                Button::new("Clear selection")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(move |s: &mut AppState| {
+                        let form = &mut s.settings.module_form;
+                        if account {
+                            form.error = None;
+                            form.values.insert(key.clone(), Some(ModuleValue::Text(String::new())));
+                        } else {
+                            form.values.remove(&key);
+                        }
+                        if let Some(picker) = form.pickers.get_mut(&key) {
+                            picker.close();
+                        }
+                    })
+                    .build(k),
+            );
+        }
+        if account {
+            let id = state.search().text.trim().to_owned();
+            let key = field.key.clone();
+            let lookup = Button::new("Look up ID")
+                .variant(ButtonVariant::Ghost)
+                .disabled(id.is_empty())
+                .on_press(move |s: &mut AppState| s.lookup_module_account(key.clone(), id.clone()))
+                .build(k);
+            let trigger = picker
+                .disabled(form.saving || form.account_lookup.is_some())
+                .menu_width(320.0)
+                .search_placeholder("Search accounts or paste an ID")
+                .footer(actions.child(lookup))
+                .build(k, layer);
+            return col().w_full().child(setting_row(&field.label, k, trigger)).children(
+                shown.map(|label| text(label).font(k.ty.text_small).color(k.c.text_base).wrap()),
+            );
+        }
+        let create = field.key.clone();
+        picker = picker.footer(actions.child(
+            Button::new("Create secret")
+                .variant(ButtonVariant::Ghost)
+                .on_press(move |s: &mut AppState| s.open_module_secret(create.clone()))
+                .build(k),
+        ));
+    }
+    picker.build(k, layer)
 }
 
 /// A list's entries as chips inside its box, with the next one typed after them.

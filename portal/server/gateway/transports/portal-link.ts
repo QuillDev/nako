@@ -775,6 +775,8 @@ export class PortalLink {
         refusing(() => {
           rt.vault().put(String(name), String(value ?? ""), { note: note ?? undefined, origin: "you" });
         }),
+      create_secret: (name: string, value: string, note?: string | null) =>
+        refusing(() => rt.vault().put(String(name), String(value ?? ""), { note: note ?? undefined, origin: "you", createOnly: true }) !== null),
       remove_secret: (name: string) => refusing(() => rt.vault().remove(String(name))),
       providers: () => rt.facade.providers(rt.profile),
       set_custom_provider: (body: unknown) => refusing(() => {
@@ -880,6 +882,10 @@ export class PortalLink {
           return rt.facade.setCommentJudge(rt.profile, body);
         }),
       modules: () => this.#options.modules?.view(rt.profile) ?? null,
+      module_account: (name: string, id: string) => refusing(() => {
+        if (!this.#options.modules) throw new ValueError("Modules aren't available here");
+        return this.#options.modules.account(rt.profile, name, id);
+      }),
       set_module: (name: string, change: unknown) =>
         refusing(() => {
           if (!this.#options.modules) throw new ValueError("Modules aren't available here");

@@ -1843,6 +1843,19 @@ pub struct ModelSelection {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ModuleAccount {
+    #[serde(deserialize_with = "nonempty")]
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ModuleAccountLookup {
+    #[serde(deserialize_with = "nonempty")]
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct ModuleChange {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub enabled: Option<bool>,
@@ -1851,10 +1864,20 @@ pub struct ModuleChange {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ModuleDestination {
+    pub target: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct ModuleField {
     pub key: String,
     pub label: String,
     pub kind: ModuleFieldKind,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub destinations: Option<Vec<ModuleDestination>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub accounts: Option<Vec<ModuleAccount>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]

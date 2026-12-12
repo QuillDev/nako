@@ -8,7 +8,7 @@ import type { Store } from "../store/store.ts";
 
 export const MISSING_SECRETS = "The agent-secrets plugin isn't installed";
 
-type SecretsHub = Pick<Hub, "connected" | "secrets" | "secret" | "setSecret" | "removeSecret">;
+type SecretsHub = Pick<Hub, "connected" | "secrets" | "secret" | "setSecret" | "createSecret" | "removeSecret">;
 
 export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
@@ -35,6 +35,13 @@ export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Re
       await available();
       const body = await readBody(request, SecretWrite);
       await privateWrite(() => hub.setSecret(name, body.value, body.note ?? null), body.value);
+      return json({ ok: true });
+    }),
+    "POST /api/secrets/{name}/create": auth(async (request, { name }) => {
+      await available();
+      const body = await readBody(request, SecretWrite);
+      const created = await privateWrite(() => hub.createSecret(name, body.value, body.note ?? null), body.value);
+      if (!created) throw httpError(409, "Secret already exists");
       return json({ ok: true });
     }),
     "POST /api/secrets/{name}/remove": auth(async (_request, { name }) => {

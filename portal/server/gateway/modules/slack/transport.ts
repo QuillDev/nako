@@ -247,6 +247,21 @@ export type SlackHost = Pick<ModuleContext, "profile" | "access" | "log" | "vote
 /** The message as the core takes it: the module adds the profile. */
 type Inbound = Omit<InboundMessage, "profile">;
 
+export async function resolveSlackAccount(connection: Pick<SlackOptions, "apiUrl" | "fetch">, token: string | undefined, id: string) {
+  if (!token) throw new Error("Set the Slack bot token first");
+  const res = await (connection.fetch ?? fetch)(`${connection.apiUrl ?? API}/users.info`, {
+    method: "POST", headers: { Authorization: `Bearer ${token}` }, body: new URLSearchParams({ user: id }),
+    redirect: "error", signal: AbortSignal.timeout(10_000),
+  });
+  const result = res.ok && z.object({ ok: z.literal(true), user: z.object({
+    id: z.literal(id), name: z.string().min(1), real_name: z.string().optional(), is_bot: z.boolean().optional(), deleted: z.boolean().optional(),
+    profile: z.object({ display_name: z.string().optional() }).optional(),
+  }) }).safeParse(await res.json());
+  if (!result || !result.success || result.data.user.is_bot || result.data.user.deleted) throw new Error("Couldn't find an active Slack user with this ID");
+  const { name, profile, real_name } = result.data.user;
+  return [profile?.display_name || real_name, `@${name}`].filter(Boolean).join(" ");
+}
+
 export class SlackTransport {
   readonly #host: SlackHost;
   readonly #options: SlackOptions;
@@ -427,6 +442,11 @@ export class SlackTransport {
       if (!(await added)) return;
       await this.#call("reactions.remove", reaction).catch((error: unknown) => console.error("slack: clearing the seen mark failed", error));
     };
+  }
+
+  async directMessage(userId: string) {
+    const dm = await this.#call("conversations.open", { users: userId });
+    return z.object({ id: z.string().regex(/^D[A-Z0-9]+$/) }).parse(dm.channel).id;
   }
 
   /** Delivers text (cron, notifications) to `channel` or `channel:thread`, or the home channel. */

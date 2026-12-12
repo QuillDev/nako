@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { refreshAuthorization } from "@modelcontextprotocol/sdk/client/auth.js";
 import { McpTokenStore, type StoredTokens } from "../../../../agent/src/mcp/oauth.ts";
-import { HttpStatusError, type FetchLike } from "./google.ts";
+import { HttpStatusError, type FetchLike } from "./http.ts";
 
 export const DEFAULT_ERP_API_URL = "https://fms-api.fragile.co";
 export const DEFAULT_ERP_SESSION_COOKIE = "fragile-fms-session";
@@ -169,8 +169,9 @@ export class RealErpContextBackend implements ErpContextBackend {
     const url = `${this.baseUrl}${path}`;
     const res = await this.#fetch(url, {
       method: "GET",
+      redirect: "error",
       headers: {
-        Cookie: `${this.sessionCookieName}=${this.#token}`,
+        ...(this.#token ? { Cookie: `${this.sessionCookieName}=${this.#token}` } : {}),
         Accept: "application/json",
       },
     });
@@ -179,10 +180,9 @@ export class RealErpContextBackend implements ErpContextBackend {
       if (refreshed) return this.#request<T>(path, true);
     }
     if (!res.ok) {
-      const body = await res.text();
-      throw new HttpStatusError(`ERP context API error ${res.status} for ${path}: ${body.slice(0, 300)}`, {
+      await res.body?.cancel();
+      throw new HttpStatusError(`ERP context API error ${res.status} for ${path}`, {
         status: res.status,
-        body,
       });
     }
     this.#persistRotatedCookie(res.headers);
@@ -203,12 +203,19 @@ export class RealErpContextBackend implements ErpContextBackend {
   }
 }
 
+export function erpBaseUrl(profileHome: string, env: Record<string, string | undefined>, serverName: string): string {
+  const store = new McpTokenStore(join(profileHome, "mcp-tokens"), serverName);
+  const issuer = store.metadata()?.issuer;
+  return env.NAKO_ERP_API_URL?.trim() || (typeof issuer === "string" && issuer.trim()) || DEFAULT_ERP_API_URL;
+}
+
 export function buildErpBackend(
   profileHome: string,
   options: {
     env?: Record<string, string | undefined>;
     serverName?: string;
     apiUrl?: string;
+    application?: FetchLike;
     fetch?: FetchLike;
     now?: () => number;
   } = {},
@@ -216,12 +223,10 @@ export function buildErpBackend(
   const env = options.env ?? process.env;
   const serverName = options.serverName || DEFAULT_ERP_SERVER_NAME;
   const tokenStore = new McpTokenStore(join(profileHome, "mcp-tokens"), serverName);
-  const meta = tokenStore.metadata();
-  const baseUrl =
-    options.apiUrl?.trim() ||
-    env.NAKO_ERP_API_URL?.trim() ||
-    (typeof meta?.issuer === "string" ? meta.issuer.trim() : "") ||
-    DEFAULT_ERP_API_URL;
+  const baseUrl = options.apiUrl || erpBaseUrl(profileHome, env, serverName);
+  if (options.application) {
+    return { backend: new RealErpContextBackend({ baseUrl, token: "", fetch: options.application }), reason: "" };
+  }
   const sessionCookieName = env.FMS_SESSION_COOKIE_NAME?.trim() || defaultCookieNameForUrl(baseUrl);
 
   const envToken = env.NAKO_ERP_TOKEN?.trim();

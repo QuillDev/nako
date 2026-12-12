@@ -590,6 +590,11 @@ pub fn set_module(name: &str, body: ModuleChange) -> Call<Vec<ModuleInfo>> {
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 
+pub fn module_account(name: &str, body: ModuleAccountLookup) -> Call<ModuleAccount> {
+    let path = format!("/api/modules/{}/account", segment(name));
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
 pub fn remove_passkey(id: &str) -> Call<Acknowledged> {
     let path = format!("/api/passkeys/{}/remove", segment(id));
     Call::new(Method::POST, path, Body::Json(Ok(b"{}".to_vec())))
@@ -667,6 +672,11 @@ pub fn answer_request(request: &str, body: AnswerRequest) -> Call<Acknowledged> 
 
 pub fn set_secret(name: &str, body: SecretWrite) -> Call<Acknowledged> {
     let path = format!("/api/secrets/{}", segment(name));
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn create_secret(name: &str, body: SecretWrite) -> Call<Acknowledged> {
+    let path = format!("/api/secrets/{}/create", segment(name));
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 

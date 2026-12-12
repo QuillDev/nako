@@ -21,11 +21,14 @@ import { getConfigPath, setConfigPath, unsetConfigPath } from "../../../../agent
 import { desktopManager } from "../desktops/reaper.ts";
 import { runSetup } from "../desktops/setup.ts";
 import { listCachedDocs, resolveDocStoreRoot } from "../../../../agent/src/docs-view.ts";
+import { DocStore } from "../../../../agent/src/docs/store.ts";
+import { driveProvider } from "../docs/sync-drive.ts";
 import { loadSyncHealth, runDocSyncCycle } from "../docs/sync.ts";
 import { describeTarget, migrate } from "../../../../agent/src/migrate/migrator.ts";
 import type { NakoRuntime } from "../runtime.ts";
 import { SkillsStore } from "../../../../agent/src/skills/store.ts";
-import { type SlackHost, SlackTransport } from "../modules/index.ts";
+import { secretError } from "../modules/host.ts";
+import { MODULES, erpDocuments, type SlackHost, SlackTransport } from "../modules/index.ts";
 import { SecretsVault } from "../../../../agent/src/vault/vault.ts";
 import { databaseTarget, fail, pipedText, printTable, readSecretValue, when, withRuntime } from "./helpers.ts";
 
@@ -150,7 +153,20 @@ export async function configCommand(argv: string[]): Promise<void> {
       if (!path) fail("config set <path> [<value>]");
       const raw = rest.length > 0 ? rest.join(" ") : !process.stdin.isTTY ? await pipedText() : fail("config set <path> <value>");
       const value = parseConfigValue(raw, Boolean(values.string));
-      await runtime.config.update(profile, (draft) => setConfigPath(draft, path, value));
+      await runtime.config.update(profile, (draft) => {
+        const next = setConfigPath(draft, path, value);
+        const [section, selected] = path.split(".");
+        if (section === "modules") {
+          for (const module of MODULES) {
+            if (selected && selected !== module.name) continue;
+            const settings = next.modules?.[module.name]?.settings;
+            if (!settings) continue;
+            const error = secretError(module, settings, () => runtime.vault(profile));
+            if (error) throw new Error(error);
+          }
+        }
+        return next;
+      });
       console.log(JSON.stringify({ ok: true, profile, path, value }));
       return;
     }
@@ -458,7 +474,6 @@ export async function docsCommand(argv: string[]): Promise<void> {
   const profile = validateProfileName(values.profile ?? "default");
   const home = getProfileHome(profile, root);
   const env: Record<string, string | undefined> = { ...loadProfileEnv(home), ...process.env };
-  const cfg = (await withRuntime(profile, (runtime) => runtime.config.get(profile))).modules?.drive_sync?.settings;
 
   if (sub === "status") {
     const storeRoot = resolveDocStoreRoot(home, env);
@@ -473,20 +488,35 @@ export async function docsCommand(argv: string[]): Promise<void> {
   }
 
   if (sub === "sync") {
-    const res = await runDocSyncCycle({
-      profileHome: home,
-      env,
-      bootstrap: values.bootstrap ?? false,
-      account: values.account,
-      driveOnly: values["drive-only"] ?? false,
-      erpOnly: values["erp-only"] ?? false,
-      erpServerName: cfg?.erp_server as string | undefined,
-      erpApiUrl: cfg?.erp_api_url as string | undefined,
-    });
-    console.log(JSON.stringify(res, null, 2));
-    if (res.errors.length > 0) process.exitCode = 1;
+    await syncDocuments(profile, home, env, values);
     return;
   }
 
   fail(`Unknown docs command "${sub}". Use "docs sync" or "docs status".`);
+}
+
+async function syncDocuments(
+  profile: string,
+  home: string,
+  env: Record<string, string | undefined>,
+  values: { account?: string; bootstrap?: boolean; "erp-only"?: boolean; "drive-only"?: boolean },
+) {
+  const store = DocStore.forProfile(home, env);
+  const drive = values["erp-only"] ? null : await runDocSyncCycle(store, driveProvider(home, env, values));
+  const erp = values["drive-only"] ? null : await withRuntime(profile, async (runtime) => {
+    const config = await runtime.config.get(profile);
+    return runDocSyncCycle(store, erpDocuments(config, home, env, (name) => runtime.vault(profile).get(name)));
+  });
+  const runs = [drive, erp].filter((r) => r !== null);
+  const errors = runs.flatMap((r) => r.errors);
+  console.log(JSON.stringify({
+    ts: runs.at(-1)?.ts,
+    accounts: drive?.result ?? [],
+    erp_context: erp?.result ?? null,
+    warnings: runs.flatMap((r) => r.warnings),
+    errors,
+    health: loadSyncHealth(store.root),
+    alert: runs.find((r) => r.alert)?.alert ?? null,
+  }, null, 2));
+  if (errors.length > 0) process.exitCode = 1;
 }

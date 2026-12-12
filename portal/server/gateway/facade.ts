@@ -21,7 +21,7 @@ const SLACK_JUDGE_PROMPT = [
 
 type JudgeKey = "slack_judge_preset" | "comment_judge_preset";
 
-export type PortalOptions = Pick<AgentFacadeOptions, "connectMcp" | "fetch" | "baseUrls" | "agyCommand" | "onProcessExit" | "moduleTools"> &
+export type PortalOptions = Pick<AgentFacadeOptions, "connectMcp" | "fetch" | "baseUrls" | "agyCommand" | "onProcessExit" | "moduleTools" | "moduleMcp"> &
   Omit<PortalToolDeps, "access"> & { modules?: ModulePolicy };
 
 const TOOLSETS = {

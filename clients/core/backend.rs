@@ -327,11 +327,13 @@ pub enum BackendCmd {
         name: String,
         value: String,
         note: String,
+        create_form: Option<u64>,
     },
     RemoveSecret {
         name: String,
     },
     LoadModules,
+    LookupModuleAccount { name: String, id: String, request: u64 },
     /// Turns a module on or off, saves its settings (all of them), or both.
     SetModule {
         name: String,
@@ -632,12 +634,14 @@ pub enum BackendEvent {
     /// A picked icon shrunk to a small PNG, or why it couldn't be.
     ProviderIconLoaded(u64, Result<Vec<u8>, String>),
     SecretsLoaded(Option<Vec<SecretInfo>>),
+    SecretCreated(u64, Result<String, String>),
     SecretRevealed {
         name: String,
         value: String,
         copy: bool,
     },
     ModulesLoaded(Option<Vec<ModuleInfo>>),
+    ModuleAccountResolved(u64, Result<contracts::ModuleAccount, String>),
     ModuleSaved {
         name: String,
         list: Vec<ModuleInfo>,
@@ -2578,20 +2582,45 @@ async fn run_worker(
                 }
             }
 
-            BackendCmd::SaveSecret { name, value, note } => {
+            BackendCmd::SaveSecret {
+                name,
+                value,
+                note,
+                create_form,
+            } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
                         let note = (!note.is_empty()).then_some(note);
                         let body = contracts::SecretWrite { value, note };
-                        match c.call(api::set_secret(&name, body)).await {
+                        let call = if create_form.is_some() {
+                            api::create_secret(&name, body)
+                        } else {
+                            api::set_secret(&name, body)
+                        };
+                        match c.call_status(call).await {
                             Ok(_) => {
-                                emit(BackendEvent::SettingsNotice(format!("{name} saved")));
+                                if let Some(form) = create_form {
+                                    emit(BackendEvent::SecretCreated(form, Ok(name)));
+                                } else {
+                                    emit(BackendEvent::SettingsNotice(format!("{name} saved")));
+                                }
                                 if let Ok(list) = c.call(api::list_secrets()).await {
                                     emit(BackendEvent::SecretsLoaded(Some(list)));
                                 }
                             }
-                            Err(e) => emit(BackendEvent::Error(e)),
+                            Err((status, error)) => {
+                                if let Some(form) = create_form {
+                                    let message = if status == 409 {
+                                        "That name already exists. Use a different name.".to_owned()
+                                    } else {
+                                        error
+                                    };
+                                    emit(BackendEvent::SecretCreated(form, Err(message)));
+                                } else {
+                                    emit(BackendEvent::Error(error));
+                                }
+                            }
                         }
                     });
                 }
@@ -2622,6 +2651,17 @@ async fn run_worker(
                             Err((404, _)) => emit(BackendEvent::ModulesLoaded(None)),
                             Err((_, e)) => emit(BackendEvent::Error(e)),
                         }
+                    });
+                }
+            }
+
+            BackendCmd::LookupModuleAccount { name, id, request } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        let body = contracts::ModuleAccountLookup { id };
+                        let result = c.call(api::module_account(&name, body)).await;
+                        emit(BackendEvent::ModuleAccountResolved(request, result));
                     });
                 }
             }

@@ -53,29 +53,19 @@ export type ErpSyncStats = {
   duration_ms: number;
 };
 
-export type SyncHealthState = {
-  consecutive_failures: number;
-  last_alert_ts: number;
-  alerting: boolean;
-  last_error: string;
-  last_sync_at?: string;
-  last_success_at?: string;
-};
-
 export type SyncAlert = {
   kind: "failed" | "recovered";
   message: string;
 };
 
-export type DocSyncCycleResult = {
-  ts: string;
-  accounts: DriveSyncStats[];
-  erp_context: ErpSyncStats | null;
-  warnings: string[];
-  errors: string[];
-  health: SyncHealthState;
-  alert: SyncAlert | null;
+export type DocumentProvider<T> = {
+  source: string;
+  label: string;
+  configured: boolean;
+  sync(store: DocStore, report: SyncReport): Promise<T>;
 };
+
+export type SyncReport = { warnings: string[]; errors: string[] };
 
 export type QueuedFailure = {
   name?: string;

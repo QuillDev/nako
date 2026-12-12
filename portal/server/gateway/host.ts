@@ -41,7 +41,7 @@ function messageSender(deliverers: () => Record<string, ProfileDeliverer>, porta
     await deliver({ platform, chatId, threadId }, args.message, {
       id: "send_message",
       schedule: { kind: "once", run_at: new Date().toISOString() },
-    });
+    }, args.profile);
     return { ok: true, platform, chat_id: chatId };
   };
 }
@@ -91,7 +91,8 @@ function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
 function makeModules(runtime: NakoRuntime, noDocSync: boolean, portalDir: string, sendMessage: SendMessage, off: string[]): ModuleHost {
   return new ModuleHost({
     runtime,
-    modules: noDocSync ? MODULES.filter((module) => module.name !== "drive_sync") : MODULES,
+    modules: MODULES,
+    noDocSync,
     off,
     portal: makePortalCaller(portalDir),
     notify: async (profile, text) => { await sendMessage({ target: "portal:inbox", message: text, profile }); },
@@ -203,6 +204,7 @@ export function createPortalHost(runtime: NakoRuntime, options: PortalHostOption
     /** The Portal application's side of the agent facade. */
     facadeOptions: (): PortalOptions => ({
       portalDir,
+      moduleMcp: (prof, config) => modules.mcp(prof, config),
       onSendMessage: sendMessage, moduleTools: (prof, config) => modules.tools(prof, config), modules: { prompt: (prof, config, chat) => modules.prompt(prof, config, chat), restricted: (prof, config, chat) => modules.restricted(prof, config, chat) },
       slackHistory: (prof, channel, thread, limit) => modules.history("slack", prof, channel, thread, limit),
       runCronJob: (job, ctx) => (schedulers.get(ctx.profileName) ?? makeScheduler(ctx.profileName)).runJob(job as unknown as SchedulerCronJob),

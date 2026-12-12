@@ -1,7 +1,7 @@
 /** Talks with people on Discord: one bot connection per profile, which a handover passes on without dropping a message. */
 import { z } from "zod";
 import { defineModule, type ModuleActions, type ModuleChat } from "../api.ts";
-import { type DiscordOptions, type DiscordSession, DiscordTransport, discordGuest, discordGuestHint, discordSenderHint } from "./transport.ts";
+import { resolveDiscordAccount, type DiscordOptions, type DiscordSession, DiscordTransport, discordGuest, discordGuestHint, discordSenderHint } from "./transport.ts";
 
 const guestChat = async (ctx: ModuleActions, chat: ModuleChat) => chat.source === "discord" && discordGuest(chat.userId, await ctx.access("discord-owners"));
 
@@ -10,7 +10,10 @@ export function createDiscord(connection: Pick<DiscordOptions, "gatewayUrl" | "a
   return defineModule({
     name: "discord",
     title: "Discord",
-    settings: z.object({}),
+    settings: z.object({
+      my_account: z.string().regex(/^(?:[0-9]{17,20})?$/).default("").meta({ label: "My account", kind: "text" }),
+    }),
+    account: (ctx, id) => resolveDiscordAccount(connection, ctx.env("DISCORD_BOT_TOKEN"), id),
     prompt: async (ctx, chat) => {
       if (chat.source !== "discord") return undefined;
       return [discordSenderHint, await guestChat(ctx, chat) ? discordGuestHint : ""].filter(Boolean).join("\n\n");
@@ -23,6 +26,8 @@ export function createDiscord(connection: Pick<DiscordOptions, "gatewayUrl" | "a
       const link = ctx.connect("discord", {
         deliver: (to, text) => transport!.deliver(to.chatId, text),
         sink: (chatId) => transport!.resumeSink(chatId),
+        directMessage: (id) => transport!.directMessage(id),
+        dmChannel: (chatId) => chatId.split(":")[0] || null,
         channelName: (channel) => transport!.channelName(channel),
       });
       transport = new DiscordTransport({ ...ctx, bot: link.bot }, { ...connection, token, homeChannel: ctx.env("DISCORD_HOME_CHANNEL") ?? null });

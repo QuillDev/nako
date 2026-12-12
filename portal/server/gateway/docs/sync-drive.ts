@@ -1,6 +1,11 @@
 /** Google Drive doc sync: folder tree walk, bootstrap, incremental change feed, retry queue, and slide preview cache. */
+import { existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { resolveDocStoreRoot } from "../../../../agent/src/docs/index-reader.ts";
 import { extractPdfPages, extractPdfSlides, extractPptxSlides, renderPdfToPngs, type SlideMeta } from "../../../../agent/src/docs/extract.ts";
 import {
+  googleTokenPath,
+  RealGoogleBackend,
   DOC_MIME,
   FOLDER_MIME,
   PDF_MIME,
@@ -36,6 +41,7 @@ import {
   errorMessage,
   loadJsonState,
   saveJsonState,
+  type DocumentProvider,
   type DriveSyncStats,
   type QueuedDirty,
   type QueuedFailure,
@@ -891,4 +897,53 @@ export async function syncGoogleAccount(
   stats.api_calls = backend.apiCalls - callsBefore;
   stats.duration_ms = Number((performance.now() - t0).toFixed(2));
   return stats;
+}
+
+function driveConfigured(profileHome: string, env: Record<string, string | undefined>): boolean {
+  if (existsSync(join(resolveDocStoreRoot(profileHome, env), "config.json"))) return true;
+  if (existsSync(join(profileHome, "google_token.json"))) return true;
+  const gdir = join(profileHome, "google_tokens");
+  if (existsSync(gdir)) {
+    try {
+      if (readdirSync(gdir).some((f) => f.endsWith(".json") && !f.endsWith(".client.json") && !f.endsWith(".pending.json"))) {
+        return true;
+      }
+    } catch {
+      // Ignore unreadable dir.
+    }
+  }
+  return false;
+}
+
+export function driveProvider(
+  profileHome: string,
+  env: Record<string, string | undefined>,
+  options: { account?: string; bootstrap?: boolean } = {},
+): DocumentProvider<DriveSyncStats[]> {
+  return {
+    source: "gdrive",
+    label: "Google Drive",
+    configured: driveConfigured(profileHome, env),
+    async sync(store, { warnings, errors }) {
+      const accounts = options.account ? [options.account] : Object.keys(store.loadConfig().accounts);
+      const results: DriveSyncStats[] = [];
+      for (const acct of accounts) {
+        try {
+          const account = acct === "default" ? null : acct;
+          const token = googleTokenPath(profileHome, account);
+          if (!existsSync(token)) {
+            warnings.push(`${acct}: missing token file at ${token}`);
+            continue;
+          }
+          const res = await syncGoogleAccount(store, new RealGoogleBackend(profileHome, account), acct, options);
+          results.push(res);
+          if (res.dirty_skipped.length) warnings.push(`${acct}: ${res.dirty_skipped.length} dirty doc(s) skipped`);
+          if (res.errors.length) errors.push(`${acct}: ${res.errors.length} file error(s), first=${res.errors[0]?.error.slice(0, 120)}`);
+        } catch (err) {
+          errors.push(`${acct}: ${errorMessage(err)}`);
+        }
+      }
+      return results;
+    },
+  };
 }

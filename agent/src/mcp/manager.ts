@@ -20,7 +20,11 @@ export type McpServerStatus = {
   server: { name: string; version: string } | null;
 };
 
+/** A module owns this server name even when switched off (no config). Never persist its transport. */
+export type ModuleMcpServer = { name: string; config?: McpServerConfig; fetch?: FetchLike; key?: string };
+
 type ServerEntry = {
+  fetch?: FetchLike;
   config: McpServerConfig;
   state: McpServerState;
   error: string | null;
@@ -57,6 +61,7 @@ export class McpManager {
   readonly #onSaveEnabled: ((name: string, enabled: boolean) => Promise<void> | void) | undefined;
   readonly #env: Record<string, string | undefined> | undefined;
   readonly #fetch: FetchLike | undefined;
+  readonly #managed = new Map<string, string>();
   readonly #servers = new Map<string, ServerEntry>();
   readonly #refreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -64,6 +69,7 @@ export class McpManager {
     registry: ToolRegistry;
     profileHome: string;
     servers?: Record<string, McpServerConfig>;
+    modules?: ModuleMcpServer[];
     onSaveEnabled?: (name: string, enabled: boolean) => Promise<void> | void;
     env?: Record<string, string | undefined>;
     fetch?: FetchLike;
@@ -76,6 +82,36 @@ export class McpManager {
     for (const [name, config] of Object.entries(options.servers ?? {})) {
       this.#servers.set(name, { config, state: config.enabled === false ? "disabled" : "stopped", error: null, connection: null, tools: [] });
     }
+    this.useModules(options.modules ?? [], options.servers, false);
+  }
+
+  managed(name: string): boolean {
+    return this.#managed.has(name);
+  }
+
+  /** Replace only changed module connections. Removing a module gives its original server back. */
+  useModules(modules: ModuleMcpServer[], servers: Record<string, McpServerConfig> | undefined, connect: boolean) {
+    const next = new Map(modules.map((m) => [m.name, m]));
+    const starts = [];
+    for (const name of new Set([...this.#managed.keys(), ...next.keys()])) {
+      const module = next.get(name);
+      const key = module && JSON.stringify([module.key, module.config]);
+      if (this.#managed.get(name) === key) continue;
+      if (key) this.#managed.set(name, key);
+      else this.#managed.delete(name);
+      const old = this.#servers.get(name);
+      if (old) {
+        clearTimeout(this.#refreshTimers.get(name));
+        this.#refreshTimers.delete(name);
+        void this.#disconnect(name, old);
+        this.#servers.delete(name);
+      }
+      const config = module ? module.config : servers?.[name];
+      if (!config) continue;
+      this.#servers.set(name, { config, fetch: module?.fetch, state: config.enabled === false ? "disabled" : "stopped", error: null, connection: null, tools: [] });
+      if (connect && config.enabled !== false) starts.push(this.start(name));
+    }
+    return starts;
   }
 
   get #tokenDir(): string {
@@ -105,9 +141,13 @@ export class McpManager {
     entry.error = null;
     let connection: McpConnection | null = null;
     try {
-      connection = new McpConnection(name, entry.config, { tokenDir: this.#tokenDir, env: this.#currentEnv(), fetch: this.#fetch });
+      connection = new McpConnection(name, entry.config, { tokenDir: this.#tokenDir, env: this.#currentEnv(), fetch: entry.fetch ?? this.#fetch });
       await connection.connect();
       entry.tools = await connection.listTools();
+      if (this.#servers.get(name) !== entry) {
+        await connection.close();
+        return this.#statusOf(name, entry, null);
+      }
       entry.connection = connection;
       entry.state = "connected";
       this.#register(name, entry);
@@ -119,7 +159,7 @@ export class McpManager {
       entry.state = connection?.authorizationUrl ? "needs_auth" : "error";
       if (connection?.authorizationUrl) entry.error = `Sign-in needed: ${connection.authorizationUrl}`;
     }
-    this.#keepSignedIn(name);
+    if (!entry.fetch && this.#servers.get(name) === entry) this.#keepSignedIn(name);
     return this.#statusOf(name, entry, connection?.authorizationUrl ?? null);
   }
 
@@ -131,6 +171,7 @@ export class McpManager {
   #keepSignedIn(name: string): void {
     clearTimeout(this.#refreshTimers.get(name));
     this.#refreshTimers.delete(name);
+    if (!this.#servers.has(name) || this.#servers.get(name)?.fetch) return;
     const store = new McpTokenStore(this.#tokenDir, name);
     const tokens = store.tokens();
     if (!tokens?.refresh_token || tokens.expires_at === undefined) return;
@@ -176,11 +217,12 @@ export class McpManager {
           deferred: entry.config.deferred ?? true,
           source: `mcp:${name}`,
           execute: async (args, ctx) => {
-            let live = this.#servers.get(name)?.connection;
+            if (this.#servers.get(name) !== entry) return { error: "MCP connection changed" };
+            let live = entry.connection;
             if (!live?.connected || live.headersChanged(this.#currentEnv())) {
               // The server went away (crash, idle close) or its .env token changed: reconnect once before failing the call.
               const restarted = await this.start(name);
-              live = this.#servers.get(name)?.connection;
+              live = entry.connection;
               if (restarted.state !== "connected" || !live) return { error: `MCP server "${name}" is ${restarted.state}: ${restarted.error ?? ""}` };
             }
             return live.callTool(tool.name, args, ctx.signal);
@@ -232,7 +274,7 @@ export class McpManager {
   async test(name: string): Promise<{ ok: boolean; tools: string[]; error: string | null; elapsed_ms: number }> {
     const entry = this.#entry(name);
     const started = Date.now();
-    const conn = new McpConnection(name, entry.config, { tokenDir: this.#tokenDir, env: this.#currentEnv(), fetch: this.#fetch });
+    const conn = new McpConnection(name, entry.config, { tokenDir: this.#tokenDir, env: this.#currentEnv(), fetch: entry.fetch ?? this.#fetch });
     try {
       await conn.connect();
       const tools = await conn.listTools();
@@ -270,6 +312,8 @@ export class McpManager {
   async shutdown(): Promise<void> {
     for (const timer of this.#refreshTimers.values()) clearTimeout(timer);
     this.#refreshTimers.clear();
-    await Promise.allSettled([...this.#servers.entries()].map(([name, e]) => this.#disconnect(name, e)));
+    const closing = [...this.#servers.entries()].map(([name, e]) => this.#disconnect(name, e));
+    this.#servers.clear();
+    await Promise.allSettled(closing);
   }
 }

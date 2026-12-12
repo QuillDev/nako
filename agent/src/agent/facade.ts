@@ -115,6 +115,7 @@ export class CoreAgent implements CoreFacade {
   protected async getContext(profile: string): Promise<ProfileContext> {
     // Config edits in the database reach the next turn without a restart.
     const [config, auth] = await Promise.all([this.#runtime.config.get(profile), this.#getAuth()]);
+    const modules = this.#options.moduleMcp?.(profile, config) ?? [];
     let ctx = this.#contexts.get(profile);
     if (ctx) {
       if (config !== ctx.config) {
@@ -122,6 +123,8 @@ export class CoreAgent implements CoreFacade {
         ctx.registry.useConfig(config);
       }
       this.#useModuleTools(ctx);
+      const starts = ctx.mcp.useModules(modules, config.mcp_servers, this.#options.connectMcp ?? true);
+      if (starts.length) await Promise.allSettled(starts);
       return ctx;
     }
 
@@ -181,6 +184,7 @@ export class CoreAgent implements CoreFacade {
       registry: tools.registry,
       profileHome,
       servers: config.mcp_servers,
+      modules,
       onSaveEnabled: async (name, enabled) => {
         await this.#runtime.config.update(profile, (draft) => {
           draft.mcp_servers ??= {};
@@ -195,7 +199,7 @@ export class CoreAgent implements CoreFacade {
     this.#useModuleTools(ctx);
     this.#contexts.set(profile, ctx);
 
-    if ((this.#options.connectMcp ?? true) && Object.keys(config.mcp_servers ?? {}).length > 0) {
+    if ((this.#options.connectMcp ?? true) && mcp.list().length > 0) {
       void mcp
         .startAll()
         .then(() => this.#runtime.emit("mcp_changed"))
@@ -334,7 +338,7 @@ export class CoreAgent implements CoreFacade {
 
   #toolSpecs(request: TurnRequest, ctx: ProfileContext, specs: ToolSchemaSpec[], policy: TurnPolicy): ToolSchemaSpec[] {
     if (policy.guest) return specs.filter(spec => policy.tools.has(spec.name));
-    return filterToolsForToolsets(specs, request.enabledToolsets, Object.keys(ctx.config.mcp_servers ?? {}), this.#options.toolsets);
+    return filterToolsForToolsets(specs, request.enabledToolsets, ctx.mcp.list().map((s) => s.name), this.#options.toolsets);
   }
 
   #sessionPrompt(request: TurnRequest, ctx: ProfileContext, policy: TurnPolicy): Promise<string> {

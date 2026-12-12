@@ -5,10 +5,16 @@ import type { AccessList } from "../../../../agent/src/db/access.ts";
 import type { PlatformEvent } from "../../../../agent/src/db/platform-log.ts";
 import type { Vote } from "../../../../agent/src/db/votes.ts";
 import type { InboundAccepted, InboundMessage, SlackJudgeInput, SlackVerdict, TurnOutput, TurnSink } from "../runtime.ts";
+import type { ModuleMcpServer } from "../../../../agent/src/mcp/manager.ts";
 import type { RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 
 export { DOC_MIME, type DriveComment, type DriveCommentReply, type DriveFileMeta, googleBackendFor, RealGoogleBackend, SHEET_MIME, SLIDES_MIME } from "../docs/google.ts";
-export { hasDocSyncConfigured, runDocSyncCycle } from "../docs/sync.ts";
+export { DEFAULT_ERP_API_URL, DEFAULT_ERP_SERVER_NAME, erpBaseUrl } from "../docs/erp.ts";
+export type { FetchLike } from "../docs/http.ts";
+export { Fernet } from "../../../../agent/src/vault/fernet.ts";
+export { documentSettings, scheduleDocuments } from "./documents.ts";
+export { driveProvider } from "../docs/sync-drive.ts";
+export { erpProvider, erpConfigured } from "../docs/sync-erp.ts";
 export { voteOf, type Vote } from "../../../../agent/src/db/votes.ts";
 export type { InboundAccepted, InboundFile, InboundMessage, SlackJudgeInput, SlackVerdict, TurnOutput, TurnSink } from "../runtime.ts";
 export { slackSettings, type AppConfig } from "../../../../agent/src/config/index.ts";
@@ -36,6 +42,10 @@ export type ChatTarget = { chatId: string | null; threadId?: string | null };
 export type ChatConnector = {
   deliver(to: ChatTarget, text: string, blocks?: Array<Record<string, unknown>>): Promise<unknown>;
   sink(chatId: string, replyThread?: string | null): TurnSink;
+  /** A known DM's delivery channel, for connectors that offer alert destinations. */
+  dmChannel?(chatId: string): string | null;
+  /** Open the selected user's DM only when actually sending. */
+  directMessage?(userId: string): Promise<string>;
   /** A channel's display name for the Gateway log. */
   channelName?(channel: string): Promise<string | null>;
   /** A channel's or thread's recent messages straight from the platform, for history from before the Gateway log. */
@@ -107,6 +117,7 @@ export type ModuleActions<S = Record<string, unknown>> = {
 };
 
 export type ModuleContext<S = Record<string, unknown>> = ModuleActions<S> & {
+  readonly noDocSync?: boolean;
   on(event: ThreadEvent, handler: (info: ThreadEventInfo) => void | Promise<void>): void;
   /** Answers POST /modules/<module>/<path> on the local API. The request isn't authenticated: check its signature, and answer 401 when it's wrong. */
   webhook(path: string, handler: (request: Request) => Promise<Response>): void;
@@ -130,8 +141,12 @@ export type NakoModule<T extends z.ZodObject = z.ZodObject> = {
   name: string;
   title: string;
   settings: T;
+  /** Resolve a personal account without connecting or granting access. */
+  account?: (ctx: ModuleActions<z.output<T>>, id: string) => Promise<string>;
   /** Where its data already was before it was a module. */
   storePrefix?: string;
+  validate?: (ctx: ModuleActions<z.output<T>>, config: AppConfig) => string | null;
+  mcp?: (ctx: ModuleActions<z.output<T>>, config: AppConfig, enabled: boolean) => ModuleMcpServer;
   tools?: (ctx: ModuleActions<z.output<T>>) => RegisteredTool[];
   /** What Portal's own pages can ask of it. */
   methods?: (ctx: ModuleActions<z.output<T>>) => Record<string, (...args: unknown[]) => Promise<unknown>>;

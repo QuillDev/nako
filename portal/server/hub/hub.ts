@@ -522,6 +522,12 @@ export class Hub {
     await this.backend("set_secret", strOr(name), value, note);
     await this.secretsChanged();
   }
+  async createSecret(name: string, value: string, note: string | null) {
+    const created = await this.backend("create_secret", name, value, note);
+    if (typeof created !== "boolean") throw new Error("Invalid create_secret reply");
+    if (created) await this.secretsChanged();
+    return created;
+  }
   async removeSecret(name: unknown) {
     const removed = await this.backend("remove_secret", strOr(name));
     await this.secretsChanged();

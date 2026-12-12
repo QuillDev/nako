@@ -5,8 +5,9 @@ import { join } from "node:path";
 import { ensureProfileDirs } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import type { DriveComment } from "../docs/google.ts";
-import { SHEET_MIME } from "../docs/google.ts";
+import { RealGoogleBackend, SHEET_MIME } from "../docs/google.ts";
 import type { ModuleContext } from "../modules/api.ts";
+import { receive, syncSubscriptions } from "../modules/drive_comments/events.ts";
 import { createDriveComments } from "../modules/drive_comments/index.ts";
 import { checkFiles, type CommentBackend, WatchedFiles } from "../modules/drive_comments/watch.ts";
 import { ModuleHost } from "../modules/host.ts";
@@ -63,7 +64,7 @@ async function world(existing: DriveComment[] = []) {
   await watched.add({ id: FILE, name: "Financials", mime_type: SHEET_MIME, home: home.id });
   await tick();
   const homeMessages = async () => (await store.getMessages(home.id)).map((m) => m.content ?? "");
-  return { runtime, host, watched, tick, store, home, clock, comments, inbox, drive, homeMessages };
+  return { ctx, source, backend, runtime, host, watched, tick, store, home, clock, comments, inbox, drive, homeMessages };
 }
 
 test("an ask for nako reaches the home thread once, and notes or comments without nako never do", async () => {
@@ -280,4 +281,80 @@ test("a profile that never used Drive gets neither module", async () => {
   await w.runtime.config.set("default", {});
   await upgrade(w.runtime, {});
   expect((await w.runtime.config.get("default")).modules).toBeUndefined();
+});
+
+test("an event arriving during a poll delivers the later ask without waiting for another poll or repeating it", async () => {
+  const w = await world();
+  const snapshot = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const list = w.backend.listComments;
+  w.backend.listComments = async (file) => {
+    const items = await list(file);
+    snapshot.resolve();
+    await release.promise;
+    return items;
+  };
+  const poll = w.tick();
+  await snapshot.promise;
+  w.comments.push({ id: "new", content: "nako can you check the sum?" });
+  const event = checkFiles(w.ctx, w.source, FILE);
+  release.resolve();
+  await Promise.all([poll, event]);
+  expect(await w.homeMessages()).toHaveLength(1);
+  await w.tick();
+  expect(await w.homeMessages()).toHaveLength(1);
+});
+
+test("a failed Drive read leaves the event pending; a retry, duplicate and backup poll deliver one ask", async () => {
+  const w = await world();
+  writeFileSync(join(w.ctx.profileHome, "google_token.json"), JSON.stringify({ token: "test" }));
+  const acked: string[] = [];
+  const client = new RealGoogleBackend(w.ctx.profileHome, null, { fetch: async (url, init) => {
+    if (String(url).endsWith(":pull")) return Response.json({ receivedMessages: [
+      { ackId: "a", message: { attributes: { "ce-type": "google.workspace.drive.reply.v3.created" },
+        data: Buffer.from(JSON.stringify({ reply: { file_id: FILE, id: "r" } })).toString("base64") } },
+    ] });
+    if (String(url).endsWith(":acknowledge")) acked.push(...JSON.parse(String(init?.body)).ackIds);
+    return Response.json({});
+  } });
+  const pull = () => receive(w.ctx, w.source, client, "projects/sample/subscriptions/comments", new AbortController().signal);
+  w.comments.push({ id: "c", replies: [{ id: "r", content: "nako please check this reply" }] });
+  w.drive.failBackend = true;
+  await expect(pull()).rejects.toThrow("token file is unreadable");
+  expect(acked).toEqual([]);
+  w.drive.failBackend = false;
+  await pull();
+  expect(acked).toEqual(["a"]);
+  expect((await w.homeMessages())[0]).toContain("check this reply");
+  await pull();
+  await w.tick();
+  expect(await w.homeMessages()).toHaveLength(1);
+});
+
+test("Drive watches renew before expiry and removing a file leaves other topics alone", async () => {
+  const root = mkdtempSync(join(tmpdir(), "drive-events-"));
+  writeFileSync(join(root, "google_token.json"), JSON.stringify({ token: "test" }));
+  const topic = "projects/sample/topics/comments";
+  const subscriptions = new Map<string, { targetResource: string; name: string; expireTime: string; notificationEndpoint: { pubsubTopic: string } }>();
+  const client = new RealGoogleBackend(root, null, { fetch: async (url, init) => {
+    const path = new URL(url).pathname.slice(4);
+    if (init?.method === "GET") return Response.json({ subscriptions: [...subscriptions.values()] });
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    if (init?.method === "POST" && path === "subscriptions") {
+      const name = `subscriptions/${subscriptions.size}`;
+      subscriptions.set(name, { ...body, name, expireTime: new Date().toISOString() });
+    } else if (init?.method === "PATCH" && body.ttl === "0s") {
+      subscriptions.get(path)!.expireTime = "2999-01-01T00:00:00Z";
+    } else if (init?.method === "DELETE") subscriptions.delete(path);
+    return Response.json({ done: true });
+  } });
+  const sync = (files: string[]) => syncSubscriptions(client, topic, files, new AbortController().signal);
+  await sync([FILE]);
+  const first = [...subscriptions.values()][0]!;
+  expect(first.targetResource).toBe(`//drive.googleapis.com/files/${FILE}`);
+  subscriptions.set("subscriptions/other", { ...first, name: "subscriptions/other", notificationEndpoint: { pubsubTopic: topic + "-other" } });
+  await sync([FILE]);
+  expect(first.expireTime).toBe("2999-01-01T00:00:00Z");
+  await sync([]);
+  expect([...subscriptions.keys()]).toEqual(["subscriptions/other"]);
 });

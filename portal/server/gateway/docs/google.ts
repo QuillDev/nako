@@ -349,15 +349,18 @@ export class RealGoogleBackend implements GoogleBackend {
     return this.#refreshAccessToken(stored, refreshToken);
   }
 
-  async #request(url: string, options: { accept?: string } = {}): Promise<Response> {
+  async #request(url: string, options: { accept?: string; method?: string; body?: unknown; signal?: AbortSignal } = {}): Promise<Response> {
     return retryGoogleCall(
       async () => {
         const exec = async (forceRefresh: boolean): Promise<Response> => {
           this.apiCalls += 1;
           const token = await this.#accessToken(forceRefresh);
           return this.#fetch(url, {
-            method: "GET",
+            method: options.method ?? "GET",
+            signal: options.signal,
+            body: JSON.stringify(options.body),
             headers: {
+              ...(options.body ? { "Content-Type": "application/json" } : {}),
               Authorization: `Bearer ${token}`,
               ...(options.accept ? { Accept: options.accept } : {}),
             },
@@ -378,8 +381,14 @@ export class RealGoogleBackend implements GoogleBackend {
         }
         return res;
       },
-      { sleepFn: this.#sleepFn },
+      { sleepFn: this.#sleepFn, ...(options.signal ? { maxRetries: 0 } : {}) },
     );
+  }
+
+  /** Event calls retry on the listener's next pass, not inside a stopped long poll. */
+  async eventRequest<T>(service: "workspaceevents" | "pubsub", path: string, signal: AbortSignal, method = "GET", body?: unknown): Promise<T> {
+    const res = await this.#request(`https://${service}.googleapis.com/v1/${path}`, { method, body, signal });
+    return (await res.json()) as T;
   }
 
   async #getJson<T>(url: string): Promise<T> {

@@ -1,5 +1,7 @@
 /** ERP context doc sync: pull, diff, trash detection, and retry tracking. */
-import type { ErpContextBackend } from "./erp.ts";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { buildErpBackend, DEFAULT_ERP_SERVER_NAME, type ErpContextBackend } from "./erp.ts";
 import {
   chunkMarkdownDoc,
   DirtyDocError,
@@ -13,6 +15,7 @@ import {
   errorMessage,
   loadJsonState,
   saveJsonState,
+  type DocumentProvider,
   type ErpSyncStats,
   type QueuedDirty,
   type QueuedFailure,
@@ -191,4 +194,31 @@ export async function syncErpContext(
 
   stats.duration_ms = Number((performance.now() - t0).toFixed(2));
   return stats;
+}
+
+export function erpConfigured(profileHome: string, env: Record<string, string | undefined>, server?: string): boolean {
+  return Boolean(env.NAKO_ERP_TOKEN?.trim()) || existsSync(join(profileHome, "mcp-tokens", `${server || DEFAULT_ERP_SERVER_NAME}.json`));
+}
+
+export function erpProvider(
+  profileHome: string,
+  env: Record<string, string | undefined>,
+  options: { serverName?: string; apiUrl?: string },
+): DocumentProvider<ErpSyncStats | null> {
+  return {
+    source: "erp_context",
+    label: "ERP",
+    configured: erpConfigured(profileHome, env, options.serverName),
+    async sync(store, { warnings, errors }) {
+      const { backend, reason } = buildErpBackend(profileHome, { env, ...options });
+      if (!backend) {
+        warnings.push(`erp_context: skipped (${reason})`);
+        return null;
+      }
+      const res = await syncErpContext(store, backend);
+      if (res.dirty_skipped.length) warnings.push(`erp_context: ${res.dirty_skipped.length} dirty doc(s) skipped`);
+      if (res.errors.length) errors.push(`erp_context: ${res.errors.length} error(s), first=${res.errors[0]?.error.slice(0, 120)}`);
+      return res;
+    },
+  };
 }

@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { resolveDocStoreRoot } from "../../../../agent/src/docs/index-reader.ts";
+import { HttpStatusError, type FetchLike } from "./http.ts";
 
 export const FOLDER_MIME = "application/vnd.google-apps.folder";
 export const DOC_MIME = "application/vnd.google-apps.document";
@@ -13,8 +14,6 @@ export const DRIVE_META_FIELDS =
   "id,name,mimeType,parents,owners(emailAddress,displayName)," +
   "modifiedTime,version,headRevisionId,lastModifyingUser(emailAddress,displayName)," +
   "webViewLink,exportLinks,md5Checksum,size,trashed";
-
-export type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>;
 
 export type DriveFileMeta = {
   id: string;
@@ -94,20 +93,6 @@ export interface GoogleBackend {
   getSpreadsheetMeta(sheetId: string): Promise<SpreadsheetMeta>;
   batchGetSheetValues(sheetId: string, ranges: string[], valueRenderOption?: "FORMATTED_VALUE" | "FORMULA"): Promise<ValueRange[]>;
   downloadFileBytes(fileId: string): Promise<Uint8Array>;
-}
-
-export class HttpStatusError extends Error {
-  readonly status: number;
-  readonly body: string;
-  readonly retryAfterSeconds: number | null;
-
-  constructor(message: string, options: { status: number; body?: string; retryAfterSeconds?: number | null }) {
-    super(message);
-    this.name = "HttpStatusError";
-    this.status = options.status;
-    this.body = options.body ?? "";
-    this.retryAfterSeconds = options.retryAfterSeconds ?? null;
-  }
 }
 
 const RATE_LIMIT_REASONS = [

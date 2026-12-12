@@ -91,7 +91,7 @@ function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
 function makeModules(runtime: NakoRuntime, noDocSync: boolean, portalDir: string, sendMessage: SendMessage, off: string[]): ModuleHost {
   return new ModuleHost({
     runtime,
-    modules: noDocSync ? MODULES.filter((module) => module.name !== "drive_sync") : MODULES,
+    modules: noDocSync ? MODULES.filter((module) => module.name !== "drive_sync" && module.name !== "erp_sync") : MODULES,
     off,
     portal: makePortalCaller(portalDir),
     notify: async (profile, text) => { await sendMessage({ target: "portal:inbox", message: text, profile }); },

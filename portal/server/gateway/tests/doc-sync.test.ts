@@ -4,11 +4,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { listCachedDocs, readCachedDocContent, searchCachedDocs } from "../../../../agent/src/docs-view.ts";
+import { HttpStatusError } from "../docs/http.ts";
 import { buildErpBackend, RealErpContextBackend, type ErpContextBackend, type ErpContextDoc } from "../docs/erp.ts";
 import {
   DOC_MIME,
   FOLDER_MIME,
-  HttpStatusError,
   PPTX_MIME,
   RealGoogleBackend,
   retryGoogleCall,
@@ -22,8 +22,10 @@ import {
   type ValueRange,
 } from "../docs/google.ts";
 import { colToA1, DEFAULT_WORK_FOLDER_ID, DocStore } from "../../../../agent/src/docs/store.ts";
-import { loadSyncHealth, pullDriveFile, runDocSyncCycle, syncErpContext, syncGoogleAccount } from "../docs/sync.ts";
-import { syncDocs } from "../modules/drive_sync/index.ts";
+import { loadSyncHealth, runDocSyncCycle } from "../docs/sync.ts";
+import { driveProvider, pullDriveFile, syncGoogleAccount } from "../docs/sync-drive.ts";
+import { syncErpContext } from "../docs/sync-erp.ts";
+import { scheduleDocuments } from "../modules/documents.ts";
 import { McpTokenStore } from "../../../../agent/src/mcp/oauth.ts";
 import { createContextTools } from "../context.ts";
 
@@ -844,9 +846,12 @@ describe("native doc sync: health and service", () => {
     const delivered: string[] = [];
     const moduleAt = (profileHome: string) => ({
       profileHome, env: () => undefined, post: async (target: string, text: string) => void delivered.push(`${target} ${text}`),
-      settings: { interval_seconds: 120, erp_server: "", erp_api_url: "", alert_target: "slack:D123" },
+      settings: { interval_seconds: 120, alert_target: "slack:D123" },
+      every: (_ms: number, handler: () => Promise<void>) => { tick = handler; },
     });
-    await syncDocs(moduleAt(emptyHome));
+    let tick!: () => Promise<void>;
+    scheduleDocuments(moduleAt(emptyHome), (env) => driveProvider(emptyHome, env));
+    await tick();
     expect(existsSync(join(emptyHome, "doc-store"))).toBe(false);
 
     const home = makeTempHome();
@@ -865,40 +870,39 @@ describe("native doc sync: health and service", () => {
       },
     };
 
-    let clockMs = Date.parse("2026-12-06T00:00:00Z");
-    const run = () =>
-      runDocSyncCycle({
-        profileHome: home,
-        env: {},
-        nowMs: () => clockMs,
-        createErpBackend: () => ({ backend: flakyErp, reason: "" }),
-      });
+    const erp = {
+      source: "erp_context", label: "ERP", configured: true,
+      sync: (target: DocStore) => syncErpContext(target, flakyErp),
+    };
+    const run = () => runDocSyncCycle(store, erp);
 
     const f1 = await run();
     expect(f1.errors.length).toBe(1);
     expect(f1.alert).toBeNull();
     expect(listCachedDocs(home, {}).healthy).toBe(false);
 
-    clockMs += 120_000;
     const f2 = await run();
     expect(f2.alert).toBeNull();
 
-    clockMs += 120_000;
     const f3 = await run();
     expect(f3.alert?.kind).toBe("failed");
     expect(f3.alert?.message).toContain("3 times in a row");
     expect(loadSyncHealth(store.root).alerting).toBe(true);
 
+    // A healthy Drive cycle cannot clear the ERP alert or reset its cooldown.
+    const drive = await runDocSyncCycle(store, driveProvider(home, {}));
+    expect(drive.alert).toBeNull();
+    expect(listCachedDocs(home, {}).healthy).toBe(false);
+
     // 4th failure within 30m cooldown does not re-alert.
-    clockMs += 120_000;
     const f4 = await run();
     expect(f4.alert).toBeNull();
 
     // Recovery goes to the configured alert target and marks the store healthy.
     failErp = false;
-    clockMs += 120_000;
-    await syncDocs(moduleAt(home), run);
-    expect(delivered).toEqual(["slack:D123 doc sync recovered and is healthy again."]);
+    scheduleDocuments(moduleAt(home), () => erp);
+    await tick();
+    expect(delivered).toEqual(["slack:D123 ERP doc sync recovered and is healthy again."]);
     expect(listCachedDocs(home, {}).healthy).toBe(true);
   });
 

@@ -4,6 +4,7 @@
 mod auth;
 mod backend;
 mod config;
+mod contracts;
 mod dictation;
 mod icons;
 mod links;
@@ -11,6 +12,7 @@ mod model;
 mod state;
 mod theme;
 mod ui;
+mod wire;
 #[cfg(target_arch = "wasm32")]
 #[path = "../web/src/auth.rs"]
 mod web_auth;

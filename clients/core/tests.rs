@@ -1,5 +1,5 @@
 use crate::backend::{BackendBridge, BackendCmd, BackendEvent};
-use crate::model::{PortalRequest, RequestParams};
+use crate::contracts::{PortalRequest, SecretParams, ToolState};
 use crate::state::{ActiveModal, ActivePopover, ActiveRoute, AppState, SettingsPage};
 use crate::ui;
 use futures_util::{SinkExt, StreamExt};
@@ -206,15 +206,13 @@ fn interactive_composer_popups_model_picker_and_secret_dock() {
     // 4. Pending secret request takes over the composer with SecretDock.
     rt.update(|s, _| {
         if let Some(ref mut cur) = s.current {
-            cur.requests.push(PortalRequest {
+            cur.requests.push(PortalRequest::Secret {
                 id: "req-sec-1".into(),
-                method: "secret".into(),
                 answerable: true,
-                params: RequestParams {
-                    name: Some("STRIPE_API_KEY".into()),
-                    note: Some("Used for billing reconciliation".into()),
-                    replace: Some(false),
-                    ..Default::default()
+                params: SecretParams {
+                    name: "STRIPE_API_KEY".into(),
+                    note: "Used for billing reconciliation".into(),
+                    replace: false,
                 },
             });
         }
@@ -234,7 +232,7 @@ fn interactive_composer_popups_model_picker_and_secret_dock() {
             .unwrap()
             .requests
             .iter()
-            .all(|r| r.id != "req-sec-1")
+            .all(|r| r.id() != "req-sec-1")
     );
     assert!(rt.find("composer-pill").is_some());
 
@@ -386,7 +384,8 @@ async fn start_stub_portal_server() -> (String, Arc<Mutex<StubServerState>>, mps
                             "id": "ses-1",
                             "title": "Integration chat",
                             "started_at": 1730000000.0,
-                            "pinned": false,
+                            "pinned": false, "unread": false, "finished": false, "notifications": false,
+                            "preview": "", "message_count": 2, "source": "portal", "group": null,
                             "status": null
                         }
                     ]),
@@ -418,7 +417,7 @@ async fn start_stub_portal_server() -> (String, Arc<Mutex<StubServerState>>, mps
                             { "role": "user", "text": "hello stub", "row_id": 1, "timestamp": 1730000001.0 },
                             { "role": "assistant", "text": "hi from stub\nSECRET:DEMO_KEY", "row_id": 2, "timestamp": 1730000002.0 }
                         ],
-                        "start": 0,
+                        "start": 0, "gateway": true, "last_active": null, "status": null,
                         "running": false,
                         "requests": []
                     }),
@@ -689,7 +688,7 @@ fn backend_bridge_streams_live_websocket_events() {
                                 json!({ "kind": "event", "session": "ses-ws", "type": "tool", "payload": { "id": "t1", "name": "read_file", "context": "src/main.rs", "state": "done" } }),
                                 json!({ "kind": "event", "session": "ses-ws", "type": "gateway.message", "payload": { "id": "m1", "text": "streaming hello" } }),
                                 json!({ "kind": "event", "session": "ses-ws", "type": "session.title", "payload": { "title": "Renamed over WS" } }),
-                                json!({ "kind": "event", "session": "ses-ws", "type": "message.complete", "payload": {} }),
+                                json!({ "kind": "event", "session": "ses-ws", "type": "message.complete", "payload": { "status": "complete" } }),
                             ];
                             for ev in events {
                                 let _ = ws
@@ -886,7 +885,7 @@ fn session_paging_loads_earlier_pages_when_cursor_is_nonzero_and_preserves_histo
                 name: "run_command".into(),
                 context: Some(format!("step {i}")),
                 tool_call_id: Some(format!("tc-{i}")),
-                row_id: Some(Value::from(794_672 + i)),
+                row_id: Some(794_672 + i),
             })
             .collect()
     };
@@ -896,8 +895,10 @@ fn session_paging_loads_earlier_pages_when_cursor_is_nonzero_and_preserves_histo
         text: "done and pushed to PR #796.".into(),
         timestamp: Some(1_796_697_720.0),
         reasoning: Some("checked everything".into()),
+        post: None,
+        ended: None,
         label: None,
-        row_id: Some(Value::from(794_850)),
+        row_id: Some(794_850),
     });
 
     let mut rt = new_runtime(state);
@@ -969,7 +970,7 @@ fn session_paging_loads_earlier_pages_when_cursor_is_nonzero_and_preserves_histo
     for i in 0..16 {
         overflow_msgs.push(HistoryMessage::User {
             text: format!("earlier prompt {i}\nwith enough text to take vertical space in the transcript."),
-            row_id: Some(Value::from(794_500 + i * 2)),
+            row_id: Some(794_500 + i * 2),
             timestamp: Some(1_796_696_000.0 + (i as f64) * 30.0),
             images: None,
             steered: None,
@@ -980,8 +981,10 @@ fn session_paging_loads_earlier_pages_when_cursor_is_nonzero_and_preserves_histo
             text: format!("earlier reply {i}\n\nwith a couple of paragraphs so the transcript overflows the 780pt viewport."),
             timestamp: Some(1_796_696_010.0 + (i as f64) * 30.0),
             reasoning: None,
+            post: None,
+            ended: None,
             label: None,
-            row_id: Some(Value::from(794_501 + i * 2)),
+            row_id: Some(794_501 + i * 2),
         });
     }
     overflow_msgs.extend(make_tools(1..=79));
@@ -1043,7 +1046,7 @@ fn session_paging_loads_earlier_pages_when_cursor_is_nonzero_and_preserves_histo
     for i in 0..10 {
         oldest_msgs.push(HistoryMessage::User {
             text: format!("oldest prompt {i}\npushing earlier content down if unanchored"),
-            row_id: Some(Value::from(794_100 + i * 2)),
+            row_id: Some(794_100 + i * 2),
             timestamp: Some(1_796_695_000.0 + (i as f64) * 30.0),
             images: None,
             steered: None,
@@ -1096,12 +1099,14 @@ fn session_paging_loads_earlier_pages_when_cursor_is_nonzero_and_preserves_histo
                             text: "done and pushed to PR #796.".into(),
                             timestamp: Some(1_796_697_720.0),
                             reasoning: Some("checked everything".into()),
+                            post: None,
+                            ended: None,
                             label: None,
-                            row_id: Some(Value::from(794_850)),
+                            row_id: Some(794_850),
                         },
                         HistoryMessage::User {
                             text: "looks good".into(),
-                            row_id: Some(Value::from(794_851)),
+                            row_id: Some(794_851),
                             timestamp: Some(1_796_697_800.0),
                             images: None,
                             steered: None,
@@ -1132,7 +1137,7 @@ fn session_paging_loads_earlier_pages_when_cursor_is_nonzero_and_preserves_histo
     for i in 0..20 {
         tall_other.push(HistoryMessage::User {
             text: format!("other session prompt {i}\nwith multiple lines\nto fill height"),
-            row_id: Some(Value::from(900_000 + i * 2)),
+            row_id: Some(900_000 + i * 2),
             timestamp: Some(1_796_697_000.0 + (i as f64) * 30.0),
             images: None,
             steered: None,
@@ -1143,8 +1148,10 @@ fn session_paging_loads_earlier_pages_when_cursor_is_nonzero_and_preserves_histo
             text: format!("other session reply {i}\n\nanother paragraph of content"),
             timestamp: Some(1_796_697_010.0 + (i as f64) * 30.0),
             reasoning: None,
+            post: None,
+            ended: None,
             label: None,
-            row_id: Some(Value::from(900_001 + i * 2)),
+            row_id: Some(900_001 + i * 2),
         });
     }
     rt.update(|s, tx| {
@@ -1210,7 +1217,7 @@ fn switching_chats_uses_skeletons_for_uncached_and_cache_for_visited() {
                     title: "Alpha".into(),
                     messages: vec![HistoryMessage::User {
                         text: "hello from alpha".into(),
-                        row_id: Some(Value::from(100)),
+                        row_id: Some(100),
                         timestamp: Some(1_796_697_000.0),
                         images: None,
                         steered: None,
@@ -1250,7 +1257,7 @@ fn switching_chats_uses_skeletons_for_uncached_and_cache_for_visited() {
                     title: "Beta".into(),
                     messages: vec![HistoryMessage::User {
                         text: "hello from beta".into(),
-                        row_id: Some(Value::from(200)),
+                        row_id: Some(200),
                         timestamp: Some(1_796_697_100.0),
                         images: None,
                         steered: None,
@@ -1298,7 +1305,7 @@ fn turn_completed_keeps_live_reply_until_saved_session_arrives() {
         title: "Live".into(),
         messages: vec![HistoryMessage::User {
             text: "ping".into(),
-            row_id: Some(Value::from(500)),
+            row_id: Some(500),
             timestamp: Some(1_796_697_000.0),
             images: None,
             steered: None,
@@ -1353,8 +1360,10 @@ fn turn_completed_keeps_live_reply_until_saved_session_arrives() {
                         text: "pong from live stream".into(),
                         timestamp: Some(1_796_697_005.0),
                         reasoning: None,
+                        post: None,
+                        ended: None,
                         label: None,
-                        row_id: Some(Value::from(501)),
+                        row_id: Some(501),
                     }],
                     running: false,
                     refresh_from: Some(501),
@@ -1389,8 +1398,10 @@ fn unloaded_inline_image_reserves_thumbnail_height_without_layout_jump() {
             text: "Here is the screenshot:\nMEDIA:/tmp/shot.png".into(),
             timestamp: Some(1_796_697_000.0),
             reasoning: None,
+            post: None,
+            ended: None,
             label: None,
-            row_id: Some(Value::from(600)),
+            row_id: Some(600),
         }],
         ..Default::default()
     });
@@ -1564,13 +1575,13 @@ fn live_tools_render_collapsed_by_default_and_preserve_toggle_across_updates() {
                 id: "lt-1".into(),
                 name: "skill_view".into(),
                 context: "writing-software".into(),
-                state: "done".into(),
+                state: ToolState::Done,
             },
             LiveTool {
                 id: "lt-2".into(),
                 name: "agy_execute".into(),
                 context: "git status".into(),
-                state: "running".into(),
+                state: ToolState::Running,
             },
         ],
         messages: Vec::new(),
@@ -1602,7 +1613,7 @@ fn live_tools_render_collapsed_by_default_and_preserve_toggle_across_updates() {
                     id: "lt-3".into(),
                     name: "search_context".into(),
                     context: "desktop-rune".into(),
-                    state: "done".into(),
+                    state: ToolState::Done,
                 },
             },
             tx,
@@ -1629,7 +1640,7 @@ fn live_tools_render_collapsed_by_default_and_preserve_toggle_across_updates() {
                     id: "lt-4".into(),
                     name: "read_file".into(),
                     context: "chat.rs".into(),
-                    state: "running".into(),
+                    state: ToolState::Running,
                 },
             },
             tx,
@@ -3090,8 +3101,10 @@ fn long_link_in_reply_wraps_inside_the_window() {
             text: format!("open this and approve it: {url}"),
             timestamp: Some(1_796_697_000.0),
             reasoning: None,
+            post: None,
+            ended: None,
             label: None,
-            row_id: Some(Value::from(600)),
+            row_id: Some(600),
         }],
         ..Default::default()
     });

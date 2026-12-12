@@ -1,3 +1,8 @@
+pub use crate::contracts::{
+    AgentBuild, ArchivedSession, ChatGroup, HistoryMessage, Live, LiveMessage, LiveTool, Me,
+    OpenSession, PortalRequest, PullLink, QueuedMessage, SessionRow, SnoozedSession,
+};
+use crate::contracts::ToolState;
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -6,45 +11,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub const GROUP_COLORS: &[&str] = &[
     "blue", "green", "yellow", "orange", "red", "teal", "purple", "grey",
 ];
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct Me {
-    pub signed_in: bool,
-    pub has_passkeys: bool,
-    pub connected: bool,
-    pub origin: Option<String>,
-    pub name: Option<String>,
-    pub environments: Option<bool>,
-    pub machine_load: Option<bool>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct RetiringThread {
-    pub id: String,
-    pub title: String,
-    pub platform: String,
-    pub profile: String,
-    pub tools: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct RetiringSlot {
-    pub instance: String,
-    pub version: String,
-    pub threads: Vec<RetiringThread>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct AgentBuild {
-    pub version: String,
-    pub build: String,
-    pub queued: Option<String>,
-    pub retiring: Vec<RetiringSlot>,
-}
 
 fn is_semver_core(s: &str) -> bool {
     let mut parts = s.split('.');
@@ -195,16 +161,6 @@ pub struct RunningServerUpdate {
     pub to: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct ChatGroup {
-    pub id: String,
-    pub name: String,
-    pub color: String,
-    pub goal: Option<String>,
-    pub lead_session: Option<String>,
-}
-
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct PreviewLink {
@@ -295,46 +251,14 @@ pub struct GroupArchiveIdleResult {
     pub archived: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct SessionRow {
-    pub id: String,
-    pub title: String,
-    pub started_at: f64,
-    pub pinned: Option<bool>,
-    pub notifications: Option<bool>,
-    pub unread: Option<bool>,
-    pub status: Option<String>,
-    pub group_status: Option<String>,
-    pub finished: Option<bool>,
-    pub group: Option<ChatGroup>,
-}
-
 impl SessionRow {
     pub fn is_pinned(&self) -> bool {
-        self.pinned.unwrap_or(false)
+        self.pinned
     }
 
     pub fn is_notifications(&self) -> bool {
-        self.notifications.unwrap_or(false)
+        self.notifications
     }
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct ArchivedSession {
-    pub id: String,
-    pub title: String,
-    pub started_at: f64,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct SnoozedSession {
-    pub id: String,
-    pub title: String,
-    pub started_at: f64,
-    pub snoozed_until: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -360,65 +284,16 @@ pub struct CommandItem {
     pub skill: bool,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct Sender {
-    pub session: String,
-    pub title: String,
-}
+impl PortalRequest {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Approval { id, .. } | Self::Secret { id, .. } | Self::Clarify { id, .. } => id,
+        }
+    }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct Origin {
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub id: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(tag = "role")]
-pub enum HistoryMessage {
-    #[serde(rename = "user")]
-    User {
-        #[serde(default)]
-        text: String,
-        #[serde(default)]
-        row_id: Option<Value>,
-        #[serde(default)]
-        timestamp: Option<f64>,
-        #[serde(default)]
-        images: Option<Vec<String>>,
-        #[serde(default)]
-        steered: Option<bool>,
-        #[serde(default)]
-        sender: Option<Sender>,
-        #[serde(default)]
-        origin: Option<Origin>,
-    },
-    #[serde(rename = "assistant")]
-    Assistant {
-        #[serde(default)]
-        text: String,
-        #[serde(default)]
-        timestamp: Option<f64>,
-        #[serde(default)]
-        reasoning: Option<String>,
-        #[serde(default)]
-        label: Option<String>,
-        #[serde(default)]
-        row_id: Option<Value>,
-    },
-    #[serde(rename = "tool")]
-    Tool {
-        #[serde(default)]
-        name: String,
-        #[serde(default)]
-        context: Option<String>,
-        #[serde(default)]
-        tool_call_id: Option<String>,
-        #[serde(default)]
-        row_id: Option<Value>,
-    },
+    pub fn is_secret(&self) -> bool {
+        matches!(self, Self::Secret { .. })
+    }
 }
 
 impl HistoryMessage {
@@ -426,54 +301,9 @@ impl HistoryMessage {
         match self {
             Self::User { row_id, .. }
             | Self::Assistant { row_id, .. }
-            | Self::Tool { row_id, .. } => row_id_i64(row_id),
+            | Self::Tool { row_id, .. } => *row_id,
         }
     }
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct PortalRequest {
-    pub id: String,
-    pub method: String,
-    pub answerable: bool,
-    pub params: RequestParams,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct RequestParams {
-    pub description: Option<String>,
-    pub command: Option<String>,
-    pub choices: Option<Vec<String>>,
-    pub questions: Option<Vec<ClarifyQuestion>>,
-    pub name: Option<String>,
-    pub note: Option<String>,
-    pub replace: Option<bool>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct ClarifyQuestion {
-    pub qid: String,
-    pub question: String,
-    pub choices: Option<Vec<String>>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct PullLink {
-    pub key: String,
-    pub url: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct QueuedMessage {
-    pub id: String,
-    pub text: String,
-    pub timestamp: f64,
-    pub images: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -489,7 +319,7 @@ pub struct OutboxItem {
     pub text: String,
     pub timestamp: f64,
     pub delivery: OutboxDelivery,
-    pub row_id: Option<Value>,
+    pub row_id: Option<i64>,
 }
 
 pub fn upsert_queued(queued: &mut Option<Vec<QueuedMessage>>, item: QueuedMessage) {
@@ -514,7 +344,7 @@ pub fn upsert_queued(queued: &mut Option<Vec<QueuedMessage>>, item: QueuedMessag
 pub fn promote_steered_message(
     session: &mut OpenSession,
     id: &str,
-    row_id: Option<Value>,
+    row_id: Option<i64>,
     fallback: Option<OutboxItem>,
 ) {
     let promoted = session.queued.as_mut().and_then(|q| {
@@ -566,7 +396,7 @@ pub fn prune_outbox(
     queued: &[QueuedMessage],
 ) {
     let queued_ids: HashSet<&str> = queued.iter().map(|q| q.id.as_str()).collect();
-    let saved_user_rows: HashSet<&Value> = messages
+    let saved_user_rows: HashSet<&i64> = messages
         .iter()
         .filter_map(|m| match m {
             HistoryMessage::User {
@@ -602,7 +432,7 @@ pub fn prune_outbox(
             if saved_user_rows.contains(rid) {
                 return false;
             }
-            if let (Some(first_id), Some(item_id)) = (first, row_id_i64(&item.row_id))
+            if let (Some(first_id), Some(item_id)) = (first, item.row_id)
                 && item_id <= first_id
             {
                 return false;
@@ -629,7 +459,7 @@ pub fn merge_history_with_sent(
     if sent.is_empty() {
         return messages.to_vec();
     }
-    let saved_user_rows: HashSet<&Value> = messages
+    let saved_user_rows: HashSet<&i64> = messages
         .iter()
         .filter_map(|m| match m {
             HistoryMessage::User {
@@ -645,7 +475,7 @@ pub fn merge_history_with_sent(
             if saved_user_rows.contains(rid) {
                 continue;
             }
-            if let (Some(first_id), Some(item_id)) = (first, row_id_i64(&item.row_id))
+            if let (Some(first_id), Some(item_id)) = (first, item.row_id)
                 && item_id < first_id
             {
                 continue;
@@ -653,7 +483,7 @@ pub fn merge_history_with_sent(
         }
         out.push(HistoryMessage::User {
             text: item.text.clone(),
-            row_id: item.row_id.clone(),
+            row_id: item.row_id,
             timestamp: Some(item.timestamp),
             images: sent_images.get(&item.id).cloned(),
             steered: None,
@@ -684,54 +514,13 @@ pub fn pending_sending<'a>(
         .collect()
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct LiveMessage {
-    pub id: String,
-    pub text: String,
-    pub after: Option<usize>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct LiveTool {
-    pub id: String,
-    pub name: String,
-    pub context: String,
-    pub state: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct Live {
-    pub messages: Vec<LiveMessage>,
-    pub tools: Vec<LiveTool>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct OpenSession {
-    pub prs: Option<Vec<PullLink>>,
-    pub session: String,
-    pub source: Option<String>,
-    pub title: String,
-    pub messages: Vec<HistoryMessage>,
-    pub start: i64,
-    pub cursor: Option<i64>,
-    pub next: Option<i64>,
-    #[serde(rename = "refreshFrom")]
-    pub refresh_from: Option<i64>,
-    pub running: bool,
-    pub status: Option<String>,
-    pub requests: Vec<PortalRequest>,
-    pub live: Option<Live>,
-    pub queued: Option<Vec<QueuedMessage>>,
-    pub moved_to: Option<String>,
-    /// Names of the chats its messages tag or link, by session id.
-    pub chat_titles: std::collections::HashMap<String, String>,
-}
-
 impl OpenSession {
+    pub fn merge_chat_titles(&mut self, titles: Option<HashMap<String, String>>) {
+        if let Some(titles) = titles {
+            self.chat_titles.get_or_insert_default().extend(titles);
+        }
+    }
+
     pub fn is_read_only(&self) -> bool {
         self.source
             .as_deref()
@@ -1636,10 +1425,6 @@ pub enum TranscriptBlock {
     },
 }
 
-pub fn row_id_i64(v: &Option<Value>) -> Option<i64> {
-    v.as_ref().and_then(|val| val.as_i64())
-}
-
 pub fn format_time(unix_secs: f64) -> String {
     let secs = unix_secs as i64;
     chrono::DateTime::from_timestamp(secs, 0)
@@ -2074,7 +1859,7 @@ pub fn build_transcript_blocks(
                     key: tool_call_id
                         .clone()
                         .filter(|id| !id.is_empty())
-                        .or_else(|| row_id_i64(row_id).map(|r| format!("r-{r}")))
+                        .or_else(|| row_id.map(|r| format!("r-{r}")))
                         .unwrap_or_else(|| format!("tool-{idx}")),
                     name: if name.is_empty() {
                         "tool".to_owned()
@@ -2097,7 +1882,7 @@ pub fn build_transcript_blocks(
                     continue;
                 }
                 flush_tools(&mut out, &mut steps);
-                let key = row_id_i64(row_id)
+                let key = row_id
                     .map(|r| format!("a-{r}"))
                     .unwrap_or_else(|| format!("a-{idx}"));
                 if let Some(at) = *timestamp
@@ -2112,7 +1897,7 @@ pub fn build_transcript_blocks(
                 let (body, files, secrets) = split_reply_media_and_secrets(text);
                 out.push(TranscriptBlock::Assistant {
                     key,
-                    row_id: row_id_i64(row_id),
+                    row_id: *row_id,
                     text: body,
                     files,
                     secrets,
@@ -2132,7 +1917,7 @@ pub fn build_transcript_blocks(
                 origin,
             } => {
                 flush_tools(&mut out, &mut steps);
-                let key = row_id_i64(row_id)
+                let key = row_id
                     .map(|r| format!("u-{r}"))
                     .unwrap_or_else(|| format!("u-{idx}"));
                 if let Some(at) = *timestamp
@@ -2144,7 +1929,7 @@ pub fn build_transcript_blocks(
                         label: format_day(at),
                     });
                 }
-                let origin_kind = origin.as_ref().map(|o| o.kind.as_str()).unwrap_or("");
+                let origin_kind = origin.as_ref().map(|o| o.r#type.as_str()).unwrap_or("");
                 if origin_kind == "handoff" {
                     out.push(TranscriptBlock::Handoff {
                         key,
@@ -2169,7 +1954,7 @@ pub fn build_transcript_blocks(
                     let (body, files, secrets) = split_reply_media_and_secrets(text);
                     out.push(TranscriptBlock::Assistant {
                         key,
-                        row_id: row_id_i64(row_id),
+                        row_id: *row_id,
                         text: body,
                         files,
                         secrets,
@@ -2187,7 +1972,7 @@ pub fn build_transcript_blocks(
                     let (body, files, secrets) = split_reply_media_and_secrets(text);
                     out.push(TranscriptBlock::Assistant {
                         key,
-                        row_id: row_id_i64(row_id),
+                        row_id: *row_id,
                         text: body,
                         files,
                         secrets,
@@ -2207,7 +1992,7 @@ pub fn build_transcript_blocks(
                 }
                 out.push(TranscriptBlock::User {
                     key,
-                    row_id: row_id_i64(row_id),
+                    row_id: *row_id,
                     text: clean_text,
                     at: *timestamp,
                     images: all_images,
@@ -2321,7 +2106,7 @@ pub fn build_live_tail(messages: &[HistoryMessage], live: &Live, running: bool) 
                     t.name.clone()
                 },
                 context: one_line(Some(&t.context)),
-                state: t.state.clone(),
+                state: t.state.as_str().to_owned(),
             })
             .collect()
     };
@@ -2329,7 +2114,7 @@ pub fn build_live_tail(messages: &[HistoryMessage], live: &Live, running: bool) 
     let mut shown_tools = 0usize;
     let mut items = Vec::new();
     for (idx, msg) in pending.iter().enumerate() {
-        let up_to = shown_tools.max(msg.after.unwrap_or(0).min(tools.len()));
+        let up_to = shown_tools.max((msg.after.unwrap_or(0) as usize).min(tools.len()));
         let steps = steps_between(shown_tools, up_to);
         if !steps.is_empty() {
             items.push(LiveTailItem::Tools {
@@ -2356,7 +2141,7 @@ pub fn build_live_tail(messages: &[HistoryMessage], live: &Live, running: bool) 
     let show_working = running && (pending.is_empty() || shown_tools < tools.len());
     let handoff_running = tools
         .iter()
-        .any(|t| t.id == "handoff" && t.state == "running");
+        .any(|t| t.id == "handoff" && t.state == ToolState::Running);
     LiveTail {
         items,
         show_working,
@@ -2612,7 +2397,7 @@ mod tests {
         let msgs = vec![
             HistoryMessage::User {
                 text: "check tests".into(),
-                row_id: Some(Value::from(1)),
+                row_id: Some(1),
                 timestamp: Some(1_700_000_000.0),
                 images: None,
                 steered: None,
@@ -2623,20 +2408,22 @@ mod tests {
                 name: "run_command".into(),
                 context: Some("cargo test".into()),
                 tool_call_id: Some("t1".into()),
-                row_id: Some(Value::from(2)),
+                row_id: Some(2),
             },
             HistoryMessage::Tool {
                 name: "read_file".into(),
                 context: Some("src/main.rs".into()),
                 tool_call_id: Some("t2".into()),
-                row_id: Some(Value::from(3)),
+                row_id: Some(3),
             },
             HistoryMessage::Assistant {
                 text: "all green".into(),
                 timestamp: Some(1_700_000_010.0),
                 reasoning: Some("checked output".into()),
+                post: None,
+                ended: None,
                 label: None,
-                row_id: Some(Value::from(4)),
+                row_id: Some(4),
             },
         ];
 
@@ -2656,7 +2443,7 @@ mod tests {
         let msgs = vec![
             HistoryMessage::User {
                 text: "check wms".into(),
-                row_id: Some(Value::from(1)),
+                row_id: Some(1),
                 timestamp: Some(1_700_000_000.0),
                 images: None,
                 steered: None,
@@ -2667,18 +2454,20 @@ mod tests {
                 name: "agy_execute".into(),
                 context: Some("git show 5c891e776".into()),
                 tool_call_id: Some("tc-show".into()),
-                row_id: Some(Value::from(2)),
+                row_id: Some(2),
             },
             HistoryMessage::Assistant {
                 text: "yes, that makes total sense".into(),
                 timestamp: Some(1_700_000_010.0),
                 reasoning: None,
+                post: None,
+                ended: None,
                 label: None,
-                row_id: Some(Value::from(3)),
+                row_id: Some(3),
             },
             HistoryMessage::User {
                 text: "add bestEffort".into(),
-                row_id: Some(Value::from(4)),
+                row_id: Some(4),
                 timestamp: Some(1_700_000_020.0),
                 images: None,
                 steered: Some(true),
@@ -2689,11 +2478,11 @@ mod tests {
                 name: "agy_execute".into(),
                 context: Some("grep bestEffort".into()),
                 tool_call_id: Some("tc-1".into()),
-                row_id: Some(Value::from(5)),
+                row_id: Some(5),
             },
             HistoryMessage::User {
                 text: "yes please, can we do that?".into(),
-                row_id: Some(Value::from(6)),
+                row_id: Some(6),
                 timestamp: Some(1_700_000_030.0),
                 images: None,
                 steered: Some(true),
@@ -2708,19 +2497,19 @@ mod tests {
                     id: "tc-show".into(),
                     name: "agy_execute".into(),
                     context: "git show 5c891e776".into(),
-                    state: "done".into(),
+                    state: ToolState::Done,
                 },
                 LiveTool {
                     id: "tc-1".into(),
                     name: "agy_execute".into(),
                     context: "grep bestEffort".into(),
-                    state: "done".into(),
+                    state: ToolState::Done,
                 },
                 LiveTool {
                     id: "tc-new".into(),
                     name: "agy_read".into(),
                     context: "logging.ts\nline 2".into(),
-                    state: "running".into(),
+                    state: ToolState::Running,
                 },
             ],
             messages: vec![

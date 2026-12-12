@@ -1,5 +1,9 @@
 #[cfg(not(target_arch = "wasm32"))]
 use crate::auth;
+use crate::contracts::{
+    Acknowledged, ApiError, ArchiveSession, ChatStatus, CreatedSession, Delivery, Frame,
+    PinSession, RenameSession, SessionEvent, SnoozeSession, Watch,
+};
 use crate::dictation::ActiveRecorder;
 use crate::model::{
     AgentBuild, AppUpdateState, ArchivedSession, BackgroundProcess, ChatGroup, CommandItem,
@@ -408,7 +412,7 @@ pub enum MessageDelivery {
         timestamp: f64,
     },
     Started {
-        row_id: Option<Value>,
+        row_id: Option<i64>,
         timestamp: Option<f64>,
     },
     Stopped,
@@ -475,7 +479,7 @@ pub enum BackendEvent {
     },
     StatusChanged {
         session: String,
-        status: Option<String>,
+        status: Option<ChatStatus>,
         unread: bool,
     },
     RequestAdded {
@@ -523,7 +527,7 @@ pub enum BackendEvent {
     MessageSteered {
         session: String,
         id: String,
-        row_id: Option<Value>,
+        row_id: Option<i64>,
     },
     TurnSynced {
         session: String,
@@ -817,7 +821,7 @@ impl SessionCreds {
     async fn post_json<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
-        body: Value,
+        body: impl serde::Serialize,
     ) -> Result<T, String> {
         self.post_json_timeout(path, body, None).await
     }
@@ -825,7 +829,7 @@ impl SessionCreds {
     async fn post_json_timeout<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
-        body: Value,
+        body: impl serde::Serialize,
         timeout_secs: Option<u64>,
     ) -> Result<T, String> {
         let req = self.post(path).json(&body);
@@ -880,9 +884,9 @@ impl SessionCreds {
 }
 
 fn extract_error(body: &str, status: u16) -> String {
-    serde_json::from_str::<Value>(body)
+    serde_json::from_str::<ApiError>(body)
         .ok()
-        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+        .map(|v| v.error)
         .unwrap_or_else(|| {
             let trimmed = body.trim();
             if !trimmed.is_empty() && trimmed.len() < 160 && !trimmed.starts_with('<') {
@@ -1109,8 +1113,7 @@ async fn run_worker(
                             let (out_tx, out_rx) = mpsc::unbounded_channel();
                             ws_out = Some(out_tx.clone());
                             let _ = out_tx.send(
-                                json!({ "watch": watched_session, "looking": is_looking })
-                                    .to_string(),
+                                watch_frame(watched_session.clone(), is_looking),
                             );
                             let ws_creds = c.clone();
                             let ws_emit = emit.clone();
@@ -1411,7 +1414,7 @@ async fn run_worker(
                 is_looking = looking;
                 looking_flag.store(looking, std::sync::atomic::Ordering::Release);
                 if let Some(ref tx) = ws_out {
-                    let _ = tx.send(json!({ "watch": session, "looking": looking }).to_string());
+                    let _ = tx.send(watch_frame(session, looking));
                 }
             }
 
@@ -1530,35 +1533,25 @@ async fn run_worker(
                                         emit(BackendEvent::Error(error));
                                     }
                                 } else if let Some(session_id) = session {
-                                    let v =
-                                        serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
-                                    let delivery = match v.get("status").and_then(|s| s.as_str()) {
-                                        Some("stopped") => MessageDelivery::Stopped,
-                                        Some("queued") => {
-                                            let id = v
-                                                .get("id")
-                                                .and_then(|s| s.as_str())
-                                                .filter(|s| !s.is_empty())
-                                                .unwrap_or(&client_id)
-                                                .to_owned();
-                                            let timestamp = v
-                                                .get("timestamp")
-                                                .and_then(|t| t.as_f64())
-                                                .unwrap_or_else(|| {
-                                                    chrono::Utc::now().timestamp() as f64
-                                                });
-                                            MessageDelivery::Queued {
-                                                id,
-                                                text,
-                                                timestamp,
-                                            }
+                                    let delivery = match serde_json::from_str::<Delivery>(&body) {
+                                        Ok(Delivery::Stopped) => MessageDelivery::Stopped,
+                                        Ok(Delivery::Queued { id, timestamp }) => {
+                                            MessageDelivery::Queued { id, text, timestamp }
                                         }
-                                        _ => {
-                                            let row_id =
-                                                v.get("row_id").filter(|r| !r.is_null()).cloned();
-                                            let timestamp =
-                                                v.get("timestamp").and_then(|t| t.as_f64());
+                                        Ok(Delivery::Started { row_id, timestamp, .. }) => {
                                             MessageDelivery::Started { row_id, timestamp }
+                                        }
+                                        Ok(Delivery::Sent) => MessageDelivery::Started {
+                                            row_id: None,
+                                            timestamp: None,
+                                        },
+                                        Err(_) => {
+                                            emit(BackendEvent::MessageSendFailed {
+                                                session: session_id,
+                                                client_id,
+                                                error: "Could not confirm message delivery".into(),
+                                            });
+                                            return;
                                         }
                                     };
                                     emit(BackendEvent::MessageDelivered {
@@ -1566,12 +1559,15 @@ async fn run_worker(
                                         client_id,
                                         delivery,
                                     });
-                                } else if let Ok(v) = serde_json::from_str::<Value>(&body)
-                                    && let Some(new_id) = v.get("session").and_then(|s| s.as_str())
-                                {
-                                    emit(BackendEvent::SessionCreated {
-                                        session: new_id.to_owned(),
-                                    });
+                                } else {
+                                    match serde_json::from_str::<CreatedSession>(&body) {
+                                        Ok(created) => emit(BackendEvent::SessionCreated {
+                                            session: created.session,
+                                        }),
+                                        Err(_) => emit(BackendEvent::Error(
+                                            "Could not confirm chat creation".into(),
+                                        )),
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -1620,7 +1616,7 @@ async fn run_worker(
                     let emit = emit.clone();
                     spawn_task(async move {
                         let path = format!("/api/sessions/{}/stop", encode_seg(&session));
-                        if let Err(e) = c.post_json::<Value>(&path, json!({})).await {
+                        if let Err(e) = c.post_json::<Acknowledged>(&path, json!({})).await {
                             emit(BackendEvent::Error(e));
                         }
                     });
@@ -1648,7 +1644,7 @@ async fn run_worker(
                     spawn_task(async move {
                         let path = format!("/api/sessions/{}/pin", encode_seg(&session));
                         if let Err(e) = c
-                            .post_json::<Value>(&path, json!({ "pinned": pinned }))
+                            .post_json::<Acknowledged>(&path, PinSession { pinned })
                             .await
                         {
                             emit(BackendEvent::Error(e));
@@ -1667,7 +1663,7 @@ async fn run_worker(
                     spawn_task(async move {
                         let path = format!("/api/sessions/{}/archive", encode_seg(&session));
                         if let Err(e) = c
-                            .post_json::<Value>(&path, json!({ "archived": archived }))
+                            .post_json::<Acknowledged>(&path, ArchiveSession { archived })
                             .await
                         {
                             emit(BackendEvent::Error(e));
@@ -1694,7 +1690,7 @@ async fn run_worker(
                     spawn_task(async move {
                         let path = format!("/api/sessions/{}/snooze", encode_seg(&session));
                         if let Err(e) = c
-                            .post_json::<Value>(&path, json!({ "until": until }))
+                            .post_json::<Acknowledged>(&path, SnoozeSession { until })
                             .await
                         {
                             emit(BackendEvent::Error(e));
@@ -1720,7 +1716,7 @@ async fn run_worker(
                     let emit = emit.clone();
                     spawn_task(async move {
                         let path = format!("/api/sessions/{}/title", encode_seg(&session));
-                        if let Err(e) = c.post_json::<Value>(&path, json!({ "title": title })).await
+                        if let Err(e) = c.post_json::<Acknowledged>(&path, RenameSession { title }).await
                         {
                             emit(BackendEvent::Error(e));
                         } else if let Ok(rows) =
@@ -2180,7 +2176,7 @@ async fn run_worker(
                         for session in sessions {
                             let path = format!("/api/sessions/{}/archive", encode_seg(&session));
                             let _ = c
-                                .post_json::<Value>(&path, json!({ "archived": true }))
+                                .post_json::<Acknowledged>(&path, ArchiveSession { archived: true })
                                 .await;
                         }
                         let del = format!("/api/groups/{}/remove", encode_seg(&group));
@@ -4017,225 +4013,71 @@ async fn run_ws_loop(
     }
 }
 
+fn watch_frame(watch: Option<String>, looking: bool) -> String {
+    serde_json::to_string(&Watch { watch, looking }).expect("watch serializes as JSON")
+}
+
 fn handle_ws_frame(raw: &str, emit: &std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>) {
-    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+    // Ignore future or malformed frames without applying half an update.
+    let Ok(frame) = serde_json::from_str::<Frame>(raw) else {
         return;
     };
-    let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or("");
-    match kind {
-        "hub.connected" => {
-            let build = v
-                .get("hermes")
-                .and_then(|h| serde_json::from_value::<AgentBuild>(h.clone()).ok());
-            emit(BackendEvent::HubConnected(build));
-        }
-        "hub.disconnected" => emit(BackendEvent::HubDisconnected),
-        "agent.build" => {
-            if let Some(build) = v
-                .get("hermes")
-                .and_then(|h| serde_json::from_value::<AgentBuild>(h.clone()).ok())
-            {
-                emit(BackendEvent::AgentBuild(build));
-            }
-        }
-        "sessions.changed" => {
-            emit(BackendEvent::StatusChanged {
-                session: String::new(),
-                status: None,
-                unread: false,
-            });
-        }
-        "profile.changed" => emit(BackendEvent::RemoteInvalidated("profile")),
-        "secrets.changed" => emit(BackendEvent::RemoteInvalidated("secrets")),
-        "providers.changed" => emit(BackendEvent::RemoteInvalidated("providers")),
-        "mcp.changed" => emit(BackendEvent::RemoteInvalidated("mcp")),
-        "prs.changed" => emit(BackendEvent::RemoteInvalidated("prs")),
-        "status" => {
-            let session = v
-                .get("session")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .to_owned();
-            let status = v.get("status").and_then(|s| s.as_str()).map(str::to_owned);
-            let unread = v.get("unread").and_then(|b| b.as_bool()).unwrap_or(false);
-            if !session.is_empty() {
-                emit(BackendEvent::StatusChanged {
-                    session,
-                    status,
-                    unread,
-                });
-            }
-        }
-        "request" => {
-            let session = v
-                .get("session")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .to_owned();
-            if let Some(req) = v
-                .get("request")
-                .and_then(|r| serde_json::from_value::<PortalRequest>(r.clone()).ok())
-            {
-                emit(BackendEvent::RequestAdded {
-                    session,
-                    request: req,
-                });
-            }
-        }
-        "request.closed" => {
-            let session = v
-                .get("session")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .to_owned();
-            let id = v
-                .get("id")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .to_owned();
-            emit(BackendEvent::RequestClosed { session, id });
-        }
-        "alert" => {
-            let session = v.get("session").and_then(|s| s.as_str()).map(str::to_owned);
-            let title = v
-                .get("title")
-                .and_then(|s| s.as_str())
-                .unwrap_or("Nako")
-                .to_owned();
-            let body = v
-                .get("body")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .to_owned();
-            emit(BackendEvent::Alert {
+    emit(match frame {
+        Frame::HubConnected { hermes } => BackendEvent::HubConnected(hermes),
+        Frame::HubDisconnected => BackendEvent::HubDisconnected,
+        Frame::AgentBuild { hermes } => BackendEvent::AgentBuild(hermes),
+        Frame::SessionsChanged => BackendEvent::StatusChanged {
+            session: String::new(),
+            status: None,
+            unread: false,
+        },
+        Frame::ProfileChanged { .. } => BackendEvent::RemoteInvalidated("profile"),
+        Frame::SecretsChanged => BackendEvent::RemoteInvalidated("secrets"),
+        Frame::ProvidersChanged => BackendEvent::RemoteInvalidated("providers"),
+        Frame::McpChanged => BackendEvent::RemoteInvalidated("mcp"),
+        Frame::PrsChanged => BackendEvent::RemoteInvalidated("prs"),
+        Frame::Status { session, status, unread } => BackendEvent::StatusChanged { session, status, unread },
+        Frame::Request { session, request } => BackendEvent::RequestAdded { session, request },
+        Frame::RequestClosed { session, id } => BackendEvent::RequestClosed { session, id },
+        Frame::Alert { session, title, body } => BackendEvent::Alert {
+            session: Some(session),
+            title,
+            body,
+        },
+        Frame::SessionMoved { from, to } => BackendEvent::SessionMoved { from, to },
+        Frame::Event(event) => match event {
+            SessionEvent::MessageStart { session, .. } => BackendEvent::TurnStarted { session },
+            SessionEvent::GatewayMessage { session, payload } => BackendEvent::LiveMessageUpdate {
                 session,
-                title,
-                body,
-            });
-        }
-        "session.moved" => {
-            let from = v
-                .get("from")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .to_owned();
-            let to = v
-                .get("to")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .to_owned();
-            if !from.is_empty() && !to.is_empty() {
-                emit(BackendEvent::SessionMoved { from, to });
-            }
-        }
-        "event" => {
-            let session = v
-                .get("session")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .to_owned();
-            let ev_type = v.get("type").and_then(|s| s.as_str()).unwrap_or("");
-            let p = v.get("payload").cloned().unwrap_or(Value::Null);
-            match ev_type {
-                "message.start" => emit(BackendEvent::TurnStarted { session }),
-                "gateway.message" => {
-                    let message = LiveMessage {
-                        id: p
-                            .get("id")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("")
-                            .to_owned(),
-                        text: p
-                            .get("text")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("")
-                            .to_owned(),
-                        after: None,
-                    };
-                    emit(BackendEvent::LiveMessageUpdate { session, message });
-                }
-                "tool" => {
-                    let state = match p.get("state").and_then(|s| s.as_str()).unwrap_or("done") {
-                        "running" => "running",
-                        "failed" => "failed",
-                        _ => "done",
-                    };
-                    let tool = LiveTool {
-                        id: p
-                            .get("id")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("")
-                            .to_owned(),
-                        name: p
-                            .get("name")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("tool")
-                            .to_owned(),
-                        context: p
-                            .get("context")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("")
-                            .to_owned(),
-                        state: state.to_owned(),
-                    };
-                    emit(BackendEvent::LiveToolUpdate { session, tool });
-                }
-                "message.queued" => {
-                    if let Ok(item) = serde_json::from_value::<QueuedMessage>(p)
-                        && !item.id.is_empty()
-                    {
-                        emit(BackendEvent::MessageQueued { session, item });
-                    }
-                }
-                "message.steered" => {
-                    let id = p
-                        .get("id")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("")
-                        .to_owned();
-                    let row_id = p.get("row_id").filter(|r| !r.is_null()).cloned();
-                    emit(BackendEvent::MessageSteered {
-                        session,
-                        id,
-                        row_id,
-                    });
-                }
-                "turn.synced" => {
-                    let live = p
-                        .get("live")
-                        .and_then(|l| serde_json::from_value::<Live>(l.clone()).ok());
-                    let queued = p
-                        .get("queued")
-                        .and_then(|q| serde_json::from_value::<Vec<QueuedMessage>>(q.clone()).ok())
-                        .unwrap_or_default();
-                    emit(BackendEvent::TurnSynced {
-                        session,
-                        live,
-                        queued,
-                    });
-                }
-                "message.complete" => emit(BackendEvent::TurnCompleted { session }),
-                "session.title" => {
-                    if let Some(title) = p.get("title").and_then(|s| s.as_str()) {
-                        emit(BackendEvent::SessionTitleChanged {
-                            session,
-                            title: title.to_owned(),
-                        });
-                    }
-                }
-                "error" => {
-                    let msg = p
-                        .get("message")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("Something went wrong")
-                        .to_owned();
-                    emit(BackendEvent::Error(msg));
-                }
-                _ => {}
-            }
-        }
-        _ => {}
-    }
+                message: payload,
+            },
+            SessionEvent::Tool { session, payload } => BackendEvent::LiveToolUpdate {
+                session,
+                tool: payload,
+            },
+            SessionEvent::MessageQueued { session, payload } => BackendEvent::MessageQueued {
+                session,
+                item: payload,
+            },
+            SessionEvent::MessageSteered { session, payload } => BackendEvent::MessageSteered {
+                session,
+                id: payload.id,
+                row_id: payload.row_id,
+            },
+            SessionEvent::TurnSynced { session, payload } => BackendEvent::TurnSynced {
+                session,
+                live: Some(payload.live),
+                queued: payload.queued,
+            },
+            SessionEvent::MessageComplete { session, .. } => BackendEvent::TurnCompleted { session },
+            SessionEvent::SessionTitle { session, payload } => BackendEvent::SessionTitleChanged {
+                session,
+                title: payload.title,
+            },
+            SessionEvent::Error { payload, .. } => BackendEvent::Error(payload.message),
+        },
+        Frame::Sticker { .. } | Frame::StatusSynced | Frame::ModelChanged { .. } | Frame::LocationRequest => return,
+    });
 }
 
 async fn fetch_session_page(
@@ -4256,7 +4098,7 @@ async fn fetch_session_page(
         match c.get_json::<OpenSession>(&p).await {
             Ok(page) => {
                 session.messages.extend(page.messages);
-                session.chat_titles.extend(page.chat_titles);
+                session.merge_chat_titles(page.chat_titles);
                 session.title = page.title;
                 session.running = page.running;
                 session.status = page.status;

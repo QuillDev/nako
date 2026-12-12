@@ -1,4 +1,5 @@
 /** Sending messages and creating threads (`POST /api/sessions`, `POST /api/sessions/{session}/messages`). */
+import { CreatedSession, Delivery } from "../contracts.ts";
 import { basename } from "node:path";
 import { LinkConnectionError } from "../../protocol/portal-peer.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
@@ -49,10 +50,7 @@ async function readMessageForm(request: Request): Promise<{ text: string; files:
   return { text, files, clientId, modelRaw };
 }
 
-export type MessagesHub = Pick<Hub, "connected"> & {
-  create(text: unknown, files?: Upload[], title?: unknown, cwd?: unknown, yolo?: unknown, archived?: unknown, sender?: unknown, model?: unknown): Promise<unknown>;
-  send(session: string, text: unknown, files?: Upload[], sender?: unknown, clientId?: unknown): Promise<unknown>;
-};
+export type MessagesHub = Pick<Hub, "connected" | "create" | "send">;
 
 export function messageRoutes(store: Store, origin: Origin, hub: MessagesHub): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
@@ -76,7 +74,11 @@ export function messageRoutes(store: Store, origin: Origin, hub: MessagesHub): R
         }
         if (model !== null && !isRecord(model)) throw new BadRequestError("Pick model settings");
       }
-      return json(await hub.create(text, files, null, null, false, false, null, model));
+      const created = await hub.create(text, files, null, null, false, false, null, model);
+      CreatedSession.parse(created);
+      // A new chat can also carry a model confirmation instead of a delivery.
+      if (!created.confirmation) Delivery.parse(created);
+      return json(created);
     },
     "POST /api/sessions/{session}/messages": async (request, params) => {
       signedIn(request);
@@ -84,8 +86,8 @@ export function messageRoutes(store: Store, origin: Origin, hub: MessagesHub): R
       if (!SESSION_ID.test(session)) throw new BadRequestError("bad session id");
       online();
       const { text, files, clientId } = await readMessageForm(request);
-      if (clientId) return json(await hub.send(session, text, files, null, clientId));
-      return json(await hub.send(session, text, files));
+      const sent = clientId ? await hub.send(session, text, files, null, clientId) : await hub.send(session, text, files);
+      return json(Delivery.parse(sent));
     },
   };
 }

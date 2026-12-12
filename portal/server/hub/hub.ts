@@ -3,7 +3,8 @@
  */
 import { FROM_THREAD_PREVIEW, SESSION_ID, fromThreadLine, processLabel, progressView, requestView } from "../../../agent/src/transcript/transcript.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
-import type { AgentCall, Alert, ChatStatus, Frame, HubClient, Json, McpWrite, QueuedMessage, StatusFrame, StickerFrame, Upload } from "./api.ts";
+import { Delivery, OpenSession, SessionRow } from "../contracts.ts";
+import type { AgentBuild, AgentCall, Alert, ChatStatus, Frame, HubClient, ListedSession, McpWrite, Published, QueuedMessage, Sent, StatusFrame, StickerFrame, Upload } from "./api.ts";
 import { ClientRegistry, SEND_CONCURRENCY, SEND_TIMEOUT } from "./clients.ts";
 import { DONE, FAILED, MIRROR_SETTLE, NEEDS_YOU, TURN_SESSION_TTL, TurnTracker, WORKING } from "./turns.ts";
 
@@ -39,7 +40,7 @@ export class Hub {
   readonly titles = new Map<string, unknown>();
   inboxes: Set<string> | null = null;
   connected = true;
-  hermesBuild: Json = null;
+  hermesBuild: AgentBuild | null = null;
   shownSticker: StickerFrame | null = null;
   readonly tasks = new Set<Promise<void>>();
   readonly #warn: (message: string, error: unknown) => void;
@@ -61,8 +62,7 @@ export class Hub {
         titles: this.titles,
         setStatus: (session, status, archived) => this.setStatus(session, status, archived),
         broadcast: (message) => this.broadcast(message),
-        publish: (session, message) => this.publish(session, message),
-        event: (session, type, payload) => this.event(session, type, payload),
+        publish: (frame) => this.publish(frame),
         moveViewers: (from, to) => this.moveViewers(from, to),
         notify: (session, title, text) => this.notify(session, title, text),
         spawn: (work) => this.spawn(work),
@@ -174,7 +174,7 @@ export class Hub {
   }
 
   async sessions() {
-    const rows: Record<string, unknown>[] = [];
+    const rows: ListedSession[] = [];
     const inboxes = new Set<string>();
     const raw = await this.backend("sessions");
     for (const row of Array.isArray(raw) ? raw : []) {
@@ -186,10 +186,10 @@ export class Hub {
       rows.push({
         id: session,
         chat,
-        title: field(row, "title") || previewText || "Untitled",
+        title: SessionRow.shape.title.parse(field(row, "title") || previewText || "Untitled"),
         preview: previewText.replace(FROM_THREAD_PREVIEW, ""),
-        started_at: field(row, "started_at") || 0,
-        message_count: field(row, "message_count") || 0,
+        started_at: SessionRow.shape.started_at.parse(field(row, "started_at") || 0),
+        message_count: SessionRow.shape.message_count.parse(field(row, "message_count") || 0),
         source: "portal",
         notifications: chat === INBOX,
         pinned: Boolean(field(row, "pinned")),
@@ -240,7 +240,7 @@ export class Hub {
     const next = thread.next;
     const refreshFrom = thread.refreshFrom;
     const chatTitles = await this.taggedTitles(opened.messages);
-    return {
+    return OpenSession.parse({
       ...opened,
       start: 0,
       cursor: Number(thread.cursor ?? 0),
@@ -248,7 +248,7 @@ export class Hub {
       ...(next ? { next: Number(next) } : {}),
       ...(refreshFrom ? { refreshFrom: Number(refreshFrom) } : {}),
       ...(movedTo ? { moved_to: String(movedTo) } : {}),
-    };
+    });
   }
 
   /** Names of the chats these messages tag or link, which the sidebar's list may not hold. */
@@ -353,12 +353,8 @@ export class Hub {
     await this.broadcast({ kind: "sessions.changed" });
   }
 
-  async publish(session: string, message: Record<string, unknown>) {
-    await this.#clients.sendFrames(this.subscribers.get(session) ?? [], { session, ...message } as Frame);
-  }
-
-  async event(session: string, type: string, payload: unknown = null) {
-    await this.publish(session, { kind: "event", type, payload: payload ?? {} });
+  private async publish(frame: Published) {
+    await this.#clients.sendFrames(this.subscribers.get(frame.session) ?? [], frame);
   }
 
   private async moveViewers(from: string, to: string) {
@@ -396,7 +392,7 @@ export class Hub {
     return chat;
   }
 
-  async send(session: string, text: unknown, files: Upload[] = [], sender: unknown = null, clientId: unknown = null): Promise<Record<string, unknown>> {
+  async send(session: string, text: unknown, files: Upload[] = [], sender: unknown = null, clientId: unknown = null): Promise<Sent> {
     files = [...files];
     let body = strOr(text).trim();
     if (!body && !files.length) throw new BadRequestError("Nothing to send");
@@ -419,14 +415,13 @@ export class Hub {
     } else {
       ack = await this.backend("inbound", chat, body, files);
     }
-    const delivery = isRecord(ack) ? ack.delivery : null;
-    const acceptedIn = isRecord(ack) ? ack.session : null;
+    const ackRec = isRecord(ack) ? ack : {};
+    const { delivery, session: acceptedIn } = ackRec;
     if (typeof acceptedIn === "string" && acceptedIn !== session) {
       await this.moveViewers(session, acceptedIn);
       session = acceptedIn;
     }
     if (delivery === "queued") {
-      const ackRec = ack as Record<string, unknown>;
       const entry: QueuedMessage = {
         id: strOr(ackRec.id || clientId || this.#uuid()),
         text: strOr(ackRec.text || body),
@@ -439,19 +434,19 @@ export class Hub {
       if (!pending) this.queued.set(session, (pending = []));
       if (!pending.some((existing) => existing.id === entry.id)) pending.push(entry);
       await this.setStatus(session, WORKING);
-      await this.event(session, "message.queued", entry);
+      await this.publish({ session, kind: "event", type: "message.queued", payload: entry });
       return { status: "queued", id: entry.id, timestamp: entry.timestamp };
     }
     if (delivery === "started") {
-      const ackRec = ack as Record<string, unknown>;
       this.#turns.touchTurn(session);
       this.running.add(session);
       if (!this.progress.has(session)) this.progress.set(session, { messages: new Map(), tools: new Map() });
       await this.setStatus(session, WORKING);
-      const result: Record<string, unknown> = { status: "started", id: strOr(ackRec.id || clientId || "") };
-      if (ackRec.row_id !== null && ackRec.row_id !== undefined) result.row_id = ackRec.row_id;
-      if (ackRec.timestamp !== null && ackRec.timestamp !== undefined) result.timestamp = ackRec.timestamp;
-      return result;
+      return Delivery.parse({
+        status: "started", id: strOr(ackRec.id || clientId || ""),
+        ...(ackRec.row_id != null ? { row_id: ackRec.row_id } : {}),
+        ...(ackRec.timestamp != null ? { timestamp: ackRec.timestamp } : {}),
+      });
     }
     if (delivery === "stopped") return { status: "stopped" };
     this.#turns.touchTurn(session);

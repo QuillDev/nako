@@ -35,7 +35,7 @@ pub(super) fn top_section(s: &AppState, reduced_motion: bool, k: &Kit) -> Option
         return None;
     };
     if let Some(cur) = s.current.as_ref().filter(|c| &c.session == session_id)
-        && (cur.is_read_only() || cur.requests.iter().any(|r| r.method == "secret"))
+        && (cur.is_read_only() || cur.requests.iter().any(|r| r.is_secret()))
     {
         return None;
     }

@@ -8,7 +8,8 @@ import { LinkConnectionError, Peer, ValueError, type ErrorKind } from "../../pro
 import { HUB_EVENT_CALLS, OFFLINE_READS, type OfflineReadMethod } from "../../protocol/rpc.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 import { json } from "../reply.ts";
-import type { Hub, HubCall, Json } from "./api.ts";
+import { AgentBuild } from "../contracts.ts";
+import type { Hub, HubCall } from "./api.ts";
 
 export { OFFLINE_READS } from "../../protocol/rpc.ts";
 export const HUB_CALLS = HUB_EVENT_CALLS;
@@ -18,10 +19,10 @@ export const CALL_TIMEOUT_MS = 180_000;
 export const IDLE_TIMEOUT_S = 30;
 
 type Fn = (...args: unknown[]) => unknown;
-export type Build = Record<string, unknown>;
+export type Build = NonNullable<Hub["hermesBuild"]>;
 
 export type LinkHub = Pick<Hub, "broadcast" | "turnStarted" | "turnFinished" | "outgoing" | "ask" | "tool" | "messageSteered" | "syncTurns" | "snoozeWoke" | "secretsChanged" | "providersChanged" | "mcpChanged"> & {
-  hermesBuild: Json;
+  hermesBuild: Build | null;
   inboxes: Set<string> | null;
   connected: boolean;
 };
@@ -141,7 +142,7 @@ export class GatewayLink {
 
   async #notifyChange(connected: boolean) {
     const hub = this.#hub();
-    hub.hermesBuild = connected ? (this.#build as Json) : null;
+    hub.hermesBuild = connected ? this.#build : null;
     if (connected) hub.inboxes = null;
     if (this.onChange) {
       try {
@@ -187,13 +188,13 @@ export class GatewayLink {
         this.#build.queued = version;
       } else if (isRecord(version) && Array.isArray(version.retiring)) {
         if (!Object.hasOwn(version, "version") || !Object.hasOwn(version, "build")) throw new BadRequestError("missing version or build");
-        Object.assign(this.#build, { version: version.version, build: version.build, retiring: version.retiring });
+        Object.assign(this.#build, AgentBuild.parse(version));
         delete this.#build.queued;
       } else {
         return null;
       }
-      this.#hub().hermesBuild = this.#build as Json;
-      await this.#hub().broadcast({ kind: "agent.build", hermes: this.#build as Json });
+      this.#hub().hermesBuild = this.#build;
+      await this.#hub().broadcast({ kind: "agent.build", hermes: this.#build });
       return null;
     };
     const peer = new Peer((frame) => {

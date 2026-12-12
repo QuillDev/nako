@@ -1,11 +1,13 @@
 /** Public chat routes: session list, paged transcripts, chat edits, and transcript-shown files. */
+import type { z } from "zod";
+import { Acknowledged, ArchiveSession, ArchivedSession, OpenSession, PinSession, RenameSession, SessionRow, SnoozeSession, SnoozedSession } from "../contracts.ts";
 import { realpathSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import type { PortalState } from "../../../agent/src/state.ts";
 import { LinkConnectionError } from "../../protocol/portal-peer.ts";
 import { ChatRefs } from "../chat-refs.ts";
 import { BadRequestError } from "../errors.ts";
-import type { Hub } from "../hub/api.ts";
+import type { Hub, ListedSession, SessionPage } from "../hub/api.ts";
 import { fallbackThreadStatus, type GroupInspector, type Thread } from "../overview/overview.ts";
 import { httpError, json, jsonObject as object, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { StateDbPool } from "../state-db.ts";
@@ -16,15 +18,21 @@ import { fileResponse, guessType } from "./static.ts";
 
 export type SessionsHub = Pick<Hub, "connected" | "inboxes" | "requests" | "status" | "running"> & {
   backend?: Hub["backend"];
-  sessions(): Promise<Record<string, unknown>[]>;
+  sessions(): Promise<ListedSession[]>;
   archived(): Promise<unknown>;
   snoozed(): Promise<unknown>;
-  openPage(session: string, before: number | null, since: number | null): Promise<Record<string, unknown>>;
+  openPage: Hub["openPage"];
 };
 export type Inspector = Pick<GroupInspector, "available" | "inspectChats" | "sessionPullLinks">;
 export type SessionsOptions = { stateDb: StateDbPool; inspector?: Inspector | null; chatRefs?: ChatRefs | null; clock?: () => number };
 
 export const SHOWN_FILES_TTL = 30;
+
+async function bodyFor<T>(request: Request, schema: z.ZodType<T>) {
+  const result = schema.safeParse(await readJson(request));
+  if (!result.success) throw new BadRequestError("Invalid session update");
+  return result.data;
+}
 
 function parseIndex(raw: string): number {
   if (!/^\d+$/.test(raw)) throw new BadRequestError("bad transcript position");
@@ -50,7 +58,7 @@ export class ShownFiles {
   #shown = new Map<string, Map<number, { files: Set<string>; uploads: Set<string>; until: number }>>();
   constructor(private readonly clock: () => number, private readonly uploadDir?: () => string) {}
 
-  async page(hub: FileHub, session: string, before: number | null, since: number | null) {
+  async page<T extends FilePage>(hub: FileHub<T>, session: string, before: number | null, since: number | null) {
     const cache = this.#shown;
     const page = await hub.openPage(session, before, since);
     if (cache !== this.#shown) throw new LinkConnectionError("Chat source changed");
@@ -64,7 +72,7 @@ export class ShownFiles {
       if (!grants.size) cache.delete(chat);
     }
     const grants = cache.get(target) ?? new Map();
-    for (const message of page.messages as Record<string, unknown>[]) {
+    for (const message of page.messages) {
       const files = shownFiles([message]);
       const uploads = message.role === "user" ? uploadedFiles(message.text) : [];
       if (!files.size && !uploads.length) continue;
@@ -137,8 +145,8 @@ export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, s
       signedIn(request);
       const live = online();
       const query = new URL(request.url).searchParams;
-      if (query.get("archived") === "only") return json(await live.archived());
-      if (query.get("snoozed") === "only") return json(await live.snoozed());
+      if (query.get("archived") === "only") return json(ArchivedSession.array().parse(await live.archived()));
+      if (query.get("snoozed") === "only") return json(SnoozedSession.array().parse(await live.snoozed()));
       const portalState = await stateDb.portalState();
       const rows = await live.sessions();
       const known = refs.observe(rows);
@@ -146,17 +154,15 @@ export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, s
       const grouped = new Set(rows.map((row) => row.chat).filter((chat): chat is string => typeof chat === "string" && member.has(chat)));
       const inspected = grouped.size ? await inspect(grouped, portalState) : new Map<string, Thread>();
       const threadMeta = grouped.size ? await portalState.threadMetaMap() : new Map();
-      for (const row of rows) {
-        const chat = row.chat as string;
-        delete row.chat;
-        row.group = member.get(chat) ?? null;
-        if (row.group) {
-          const info = inspected.get(row.id as string);
-          row.group_status = info ? info.status : fallbackStatus(row.id as string, threadMeta.get(chat)?.task_state);
-        }
-        row.unread = Boolean(row.notifications) && Number(row.message_count ?? 0) > Number(store.meta(`seen:${row.id}`, 0));
-      }
-      return json(rows);
+      const sessions = rows.map(({ chat, ...row }): z.infer<typeof SessionRow> => {
+        const group = typeof chat === "string" ? member.get(chat) ?? null : null;
+        const unread = row.notifications && row.message_count > Number(store.meta(`seen:${row.id}`, 0));
+        if (!group) return Object.assign(row, { group, unread });
+        const info = inspected.get(row.id);
+        const status = info ? info.status : fallbackStatus(row.id, threadMeta.get(chat)?.task_state);
+        return Object.assign(row, { group, unread, group_status: SessionRow.shape.group_status.parse(status) });
+      });
+      return json(SessionRow.array().parse(sessions));
     },
     "GET /api/sessions/{session}": async (request, params) => {
       signedIn(request);
@@ -178,22 +184,19 @@ export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, s
       } catch {
         // Ignore inspector fallback errors so the thread still opens.
       }
-      return json(prs.length ? { ...opened, prs: [...new Map(prs.map((pr) => [pr.key, pr])).values()] } : opened);
+      if (!prs.length) return json(opened);
+      const links = [...new Map(prs.map((pr) => [pr.key, pr])).values()];
+      return json({ ...opened, prs: OpenSession.shape.prs.parse(links) });
     },
   };
 }
 
-export type WritesHub = Pick<Hub, "connected" | "running" | "backend"> & {
+export type WritesHub = Pick<Hub, "connected" | "running" | "backend" | "interrupt" | "archive" | "snooze" | "pin" | "rename"> & {
   sessionModel(session: string): Promise<unknown>;
   setSessionModel(session: string, body: unknown): Promise<unknown>;
   processes(session: string): Promise<unknown>;
   processLog(session: string, procId: string, lines: number): Promise<unknown>;
   command(session: string, text: string): Promise<unknown>;
-  interrupt(session: string): Promise<unknown>;
-  archive(session: string, archived: boolean): Promise<unknown>;
-  snooze(session: string, until: number | null): Promise<unknown>;
-  pin(session: string, pinned: boolean): Promise<unknown>;
-  rename(session: string, title: string): Promise<unknown>;
   answer(requestId: string, result: unknown): Promise<unknown>;
 };
 
@@ -257,35 +260,34 @@ export function sessionWriteRoutes(store: Store, origin: Origin, hub: WritesHub)
     },
     "POST /api/sessions/{session}/stop": async (request, params) => {
       signedIn(request);
-      return json(await hub.interrupt(target(params)));
+      return json(Acknowledged.parse(await hub.interrupt(target(params))));
     },
     "POST /api/sessions/{session}/archive": async (request, params) => {
       signedIn(request);
       const session = target(params);
-      const body = object(await readJson(request));
-      return json(await hub.archive(session, body.archived !== false));
+      const { archived } = await bodyFor(request, ArchiveSession);
+      return json(Acknowledged.parse(await hub.archive(session, archived)));
     },
     "POST /api/sessions/{session}/snooze": async (request, params) => {
       signedIn(request);
       const session = target(params);
-      const body = object(await readJson(request));
-      const until = body.until === null || body.until === undefined ? null : Number(body.until);
-      return json(await hub.snooze(session, until));
+      const { until } = await bodyFor(request, SnoozeSession);
+      return json(Acknowledged.parse(await hub.snooze(session, until)));
     },
     "POST /api/sessions/{session}/pin": async (request, params) => {
       signedIn(request);
       const session = target(params);
-      const body = object(await readJson(request));
-      await hub.pin(session, body.pinned !== false);
-      return json({ ok: true });
+      const { pinned } = await bodyFor(request, PinSession);
+      await hub.pin(session, pinned);
+      return json(Acknowledged.parse({ ok: true }));
     },
     "POST /api/sessions/{session}/title": async (request, params) => {
       signedIn(request);
       const session = target(params);
-      const body = object(await readJson(request));
-      const title = Array.from((typeof body.title === "string" ? body.title : "").trim()).slice(0, TITLE_MAX).join("");
+      const body = await bodyFor(request, RenameSession);
+      const title = Array.from(body.title.trim()).slice(0, TITLE_MAX).join("");
       if (!title) throw new BadRequestError("Give it a title");
-      return json(await hub.rename(session, title));
+      return json(Acknowledged.parse(await hub.rename(session, title)));
     },
     "GET /api/sessions/{session}/votes": async (request, params) => {
       signedIn(request);
@@ -369,7 +371,11 @@ function readable(path: string) {
   }
 }
 
-export type FileHub = Pick<SessionsHub, "connected" | "openPage">;
+type FilePage = Pick<SessionPage, "cursor" | "next" | "moved_to"> & { messages: Record<string, unknown>[] };
+export type FileHub<T extends FilePage = FilePage> = {
+  connected: boolean;
+  openPage(session: string, before: number | null, since: number | null): Promise<T>;
+};
 
 export function fileRoutes(store: Store, origin: Origin, hub: FileHub, shown: ShownFiles): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";

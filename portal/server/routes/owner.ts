@@ -1,4 +1,5 @@
 /** Owner identity, gateway restart panel, and profile switching routes. */
+import { Me } from "../contracts.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 import type { Frame, Hub } from "../hub/api.ts";
 import { RestartPanel, type PanelClock, type PanelPortal } from "../machine/restart_panel.ts";
@@ -43,13 +44,10 @@ export function ownerRoutes(store: Store, origin: Origin, state: OwnerState): Re
   return {
     "GET /api/me": async (request) => {
       const signed = store.login(cookies(request).get(cookie)) !== null;
-      const me: Record<string, unknown> = { signed_in: signed, has_passkeys: store.hasCredentials(), connected: hub.connected, origin: origin.origin };
-      if (signed) {
-        me.name = store.meta("name", "");
-        me.environments = state.environments !== null && state.environments !== undefined;
-        me.machine_load = state.machineLoad !== null && state.machineLoad !== undefined;
-      }
-      return json(me);
+      return json(Me.parse({
+        signed_in: signed, has_passkeys: store.hasCredentials(), connected: hub.connected, origin: origin.origin,
+        ...(signed ? { name: store.meta("name", ""), environments: state.environments != null, machine_load: state.machineLoad != null } : {}),
+      }));
     },
     "GET /api/gateway/restart": (request) => restart(request, false),
     "POST /api/gateway/restart": (request) => restart(request, true),
@@ -57,13 +55,13 @@ export function ownerRoutes(store: Store, origin: Origin, state: OwnerState): Re
       require(request);
       const body = object(await readJson(request));
       const profile = await hub.backend("use_profile", typeof body.profile === "string" ? body.profile : "");
-      if (!isRecord(profile)) throw new BadRequestError("invalid profile response");
+      if (!isRecord(profile) || typeof profile.profile !== "string") throw new BadRequestError("invalid profile response");
       const name = profile.profile;
       store.setMeta("profile", name);
       hub.inboxes = null;
       shown.clear();
       chatRefs?.clear();
-      await hub.broadcast({ kind: "profile.changed", profile: name } as Frame);
+      await hub.broadcast({ kind: "profile.changed", profile: name });
       return json(profile);
     },
   };

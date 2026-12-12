@@ -1,4 +1,5 @@
 /** Browser WebSocket client registry, per-session subscriptions, and bounded-concurrency frame delivery. */
+import { Frame as FrameSchema } from "../contracts.ts";
 import type { Frame, HubClient } from "./api.ts";
 
 export const SEND_TIMEOUT = 5;
@@ -96,7 +97,7 @@ export class ClientRegistry {
   async sendFrames(clients: Iterable<HubClient>, message: Frame) {
     const targets = [...clients];
     if (!targets.length) return;
-    const raw = JSON.stringify(message);
+    const raw = JSON.stringify(FrameSchema.parse(message));
     await Promise.all(targets.map((client) => this.#slots.run(async () => {
       try {
         await within(client.sendText(raw), this.#sendTimeout);

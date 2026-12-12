@@ -12,7 +12,7 @@ import { PhoneAlerts } from "./alerts.ts";
 import { Pusher, Vapid } from "./auth/push.ts";
 import { chatRefsForHub, type ChatRefs } from "./chat-refs.ts";
 import { BadRequestError, GatewayTimeoutError } from "./errors.ts";
-import type { Frame, Hub as HubApi } from "./hub/api.ts";
+import type { Hub as HubApi } from "./hub/api.ts";
 import { Hub, NEEDS_YOU, WORKING } from "./hub/hub.ts";
 import { GatewayLink, type GatewaySocket } from "./hub/link.ts";
 import { LocationTracker, locationRoutes } from "./location.ts";
@@ -108,7 +108,7 @@ function gatewayChanged(hub: Hub, store: Store, stateDb: StateDbPool, inspector:
     for (const [session, status] of [...hub.status]) {
       if (status !== WORKING && status !== NEEDS_YOU) continue;
       hub.status.delete(session);
-      await hub.broadcast({ kind: "status", session, status: null, unread: false } as unknown as Frame);
+      await hub.broadcast({ kind: "status", session, status: null, unread: false });
     }
     await hub.broadcast({ kind: "hub.disconnected" });
   };
@@ -227,8 +227,8 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
       machineLoad: load.available ? load : null,
     }),
     ...socketRoutes(store, origin, api, sockets),
-    ...sessionWriteRoutes(store, origin, api),
-    ...messageRoutes(store, origin, api),
+    ...sessionWriteRoutes(store, origin, hub),
+    ...messageRoutes(store, origin, hub),
     ...miscRoutes(store, origin, api, {
       machineLoad: load.available ? load : null,
       voice: new Voice(store, join(config.data, "voice")),

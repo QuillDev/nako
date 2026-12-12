@@ -329,7 +329,7 @@ test("the portal keeps streaming and accepting messages through failed and succe
   writeFileSync(join(root, "stream.release"), "");
   writeFileSync(join(root, "long.release"), "");
   await until(() => !hub.running.has(session) && !hub.running.has(stream));
-  const messages = (await hub.openPage(stream)).messages as Array<{ role: string; text: string }>;
+  const messages = (await hub.openPage(stream)).messages;
   expect(messages.filter(m => m.role === "assistant").map(m => m.text)).toEqual(["before and after"]);
   const final = frames.findLast(f => f.type === "gateway.message")?.payload?.text;
   expect(final).toContain(`long-done-on-${owner}`);

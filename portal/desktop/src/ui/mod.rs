@@ -220,7 +220,7 @@ pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
                 return true;
             }
             'b' if s.screen == Screen::Main => {
-                s.toggle_sidebar(tx);
+                toggle_chats(s, tx);
                 return true;
             }
             'n' if s.screen == Screen::Main => {
@@ -265,6 +265,10 @@ pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             s.close_popovers();
             return true;
         }
+        if s.chat_files.docked {
+            s.set_files_docked(false, tx);
+            return true;
+        }
         if s.step_back_group_dock(tx) {
             return true;
         }
@@ -274,6 +278,29 @@ pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
         }
     }
     false
+}
+
+// Keep at least a small desktop's worth of space for the conversation and files together.
+const BOTH_SIDEBARS_WIDTH: f32 = PHONE_BREAKPOINT + sidebar::SIDEBAR_WIDTH;
+
+fn show_sidebar(s: &AppState, width: f32) -> bool {
+    s.sidebar_open && (!s.files_open() || width >= BOTH_SIDEBARS_WIDTH)
+}
+
+fn toggle_chats(s: &mut AppState, tx: &mut Tx) {
+    if !s.chat_files.docked {
+        return s.toggle_sidebar(tx);
+    }
+    tx.read_layout("main-shell", |s: &mut AppState, rect, tx| {
+        // On compact desktops the two side panels take turns, without changing preferences.
+        if rect.is_some_and(|r| r[2] < BOTH_SIDEBARS_WIDTH) {
+            s.set_files_docked(false, tx);
+            if s.sidebar_open {
+                return;
+            }
+        }
+        s.toggle_sidebar(tx);
+    });
 }
 
 fn main_shell(
@@ -301,13 +328,6 @@ fn main_shell(
                 .min_h(0.0)
                 .h_full()
                 .fill(k.c.bg_base)
-                .on_drop_hover(|s: &mut AppState, hovering, _| {
-                    s.drop_hover = hovering;
-                })
-                .on_drop_file_handles(|s: &mut AppState, handles, _| {
-                    s.drop_hover = false;
-                    s.add_attachment_handles(handles);
-                })
                 .child(chat::header(s, k, cx, layer));
             // A new chat on a wide screen puts the greeting and the composer together a little
             // above the middle; on a phone the composer stays at the
@@ -331,13 +351,22 @@ fn main_shell(
                     .child(composer::view(s, k, cx, layer))
             };
 
-            let mut content = el()
+            let mut content = row()
+                .key("chat-pane")
                 .grow(1.0)
                 .min_w(0.0)
                 .min_h(0.0)
                 .w_full()
                 .h_full()
-                .child(main_col);
+                .on_drop_hover(|s: &mut AppState, hovering, _| {
+                    s.drop_hover = hovering;
+                })
+                .on_drop_file_handles(|s: &mut AppState, handles, _| {
+                    s.drop_hover = false;
+                    s.add_attachment_handles(handles);
+                })
+                .child(main_col)
+                .children((!phone && s.files_open()).then(|| chat_files::dock(s, k, cx)));
 
             if s.drop_hover {
                 let overlay = col()
@@ -373,7 +402,7 @@ fn main_shell(
         slot.initialized.set(false);
         slot.drag_active.set(false);
         let mut split = row().key("main-shell").w_full().h_full().min_h(0.0);
-        if s.sidebar_open {
+        if show_sidebar(s, vw) {
             split = split.child(sidebar::view(s, k, cx, layer, false, sidebar::SIDEBAR_WIDTH));
         }
         return split.child(right_pane);
@@ -420,6 +449,7 @@ fn main_shell(
 
     let mut drawer_panel = el()
         .key("mobile-drawer-panel")
+        .on_mount(|s: &mut AppState, _| s.chat_files.docked = false)
         .pin(Some(0.0), Some(0.0), None, Some(0.0))
         .w(drawer_w)
         .h_full()
@@ -628,9 +658,15 @@ pub fn page_header_with_back(
     }
 
     let mut insets = cx.chrome_insets();
-    if s.sidebar_open {
+    let sidebar_visible = show_sidebar(s, cx.window_size().0);
+    if sidebar_visible {
         // The sidebar already reserves the leading macOS traffic-light inset.
         insets.leading = 0.0;
+    }
+
+    if s.files_open() {
+        // The files panel owns the right edge of the window.
+        insets.trailing = 0.0;
     }
 
     let mut bar = WindowTitlebar::from_insets(insets)
@@ -641,12 +677,12 @@ pub fn page_header_with_back(
         .gap(4.0)
         .fill(k.c.bg_base);
 
-    if !s.sidebar_open {
+    if !sidebar_visible {
         bar = bar.leading(
             IconButton::new(&icons::CHEVRON_RIGHT)
                 .variant(IconButtonVariant::Ghost)
                 .label("Show chats")
-                .on_press_tx(|s: &mut AppState, tx| s.toggle_sidebar(tx))
+                .on_press_tx(toggle_chats)
                 .build(k),
         );
     }
@@ -663,7 +699,7 @@ pub fn page_header_with_back(
         bar = bar.trailing(item);
     }
 
-    if let Some(controls) = window_controls(k, needs_custom_window_controls()) {
+    if let Some(controls) = window_controls(k, !s.files_open() && needs_custom_window_controls()) {
         bar = bar.trailing(controls);
     }
 

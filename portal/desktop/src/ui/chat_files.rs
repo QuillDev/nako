@@ -6,10 +6,17 @@ use crate::model::{
     TranscriptBlock, build_transcript_blocks, chat_filename, is_image_path, previewable_file,
 };
 use crate::state::{ActiveModal, AppState, LightboxItem};
-use rune::{Align, Cursor, Cx, El, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, Kit, Placement, Popover, TextInput};
+use rune::{
+    Align, Color, Cursor, Cx, El, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, icon, row, text,
+};
+use rune_kit::{
+    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, TextInput, WindowTitlebar,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+
+const DOCK_WIDTH: f32 = 314.0;
+const DOCK_PADDING: f32 = 16.0;
 
 #[derive(Default)]
 pub(crate) struct ChatFiles {
@@ -18,6 +25,7 @@ pub(crate) struct ChatFiles {
     query: TextEdit,
     folded: [bool; 2],
     collapsed: HashMap<String, Vec<String>>,
+    pub(super) docked: bool,
     pub return_to_grid: bool,
     thumbnails: HashMap<String, Thumbnail>,
     pending: VecDeque<LightboxItem>,
@@ -71,6 +79,21 @@ fn item(session: &str, path: &str, row_id: Option<i64>) -> LightboxItem {
 }
 
 impl AppState {
+    pub(super) fn files_open(&self) -> bool {
+        self.chat_files.docked || matches!(self.modal, ActiveModal::ChatFiles)
+    }
+
+    pub(super) fn set_files_docked(&mut self, docked: bool, tx: &mut Tx) {
+        if !docked && tx.focus_within("chat-files-dock") {
+            tx.return_focus("chat-files-trigger", tx.focus_visible());
+        }
+        self.chat_files.docked = docked;
+        tx.instant();
+        if self.chat_at_bottom {
+            tx.scroll_to_bottom_instant("chat-scroll");
+        }
+    }
+
     pub fn reset_chat_files(&mut self) {
         if matches!(self.modal, ActiveModal::ChatFiles) || self.viewed_file_url().is_some() {
             self.lightbox.reset();
@@ -219,8 +242,15 @@ pub(super) fn trigger(s: &AppState, k: &Kit, phone: bool) -> El {
     } else {
         icon(&icons::FOLDER, 18.0).color(k.c.icon_base)
     };
+    let open = s.files_open();
     row()
         .key("chat-files-trigger")
+        .expanded(open)
+        .fill(if open {
+            k.c.pressed
+        } else {
+            Color::TRANSPARENT
+        })
         .role("button")
         .label("Chat files")
         .focusable(true)
@@ -234,21 +264,86 @@ pub(super) fn trigger(s: &AppState, k: &Kit, phone: bool) -> El {
         .hover_fill(k.c.hover)
         .child(folder)
         .children((!phone).then(|| text("Files").font(k.ty.ui_medium).color(k.c.text_base)))
-        .on_press(|s: &mut AppState| {
+        .on_press_tx(move |s: &mut AppState, tx| {
             s.close_popovers();
+            if s.chat_files.docked {
+                s.set_files_docked(false, tx);
+                return;
+            }
             s.chat_files.query = TextEdit::default();
             s.chat_files.folded = [false; 2];
-            s.modal = ActiveModal::ChatFiles;
+            if phone {
+                s.modal = ActiveModal::ChatFiles;
+            } else {
+                s.set_files_docked(true, tx);
+            }
         })
 }
 
-pub(super) fn panel(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
+pub(super) fn dock(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
+    let mut insets = cx.chrome_insets();
+    insets.leading = 0.0;
+    let mut header = WindowTitlebar::from_insets(insets)
+        .key("chat-files-header")
+        .height(insets.height.max(46.0))
+        .leading_padding(DOCK_PADDING)
+        .trailing_padding(10.0)
+        .fill(Color::TRANSPARENT)
+        .leading(
+            text("Chat files")
+                .font(k.ty.body_medium)
+                .color(k.c.text_base),
+        )
+        .leading(
+            IconButton::new(&icons::CLOSE)
+                .variant(IconButtonVariant::Ghost)
+                .label("Close chat files")
+                .on_press_tx(|s: &mut AppState, tx| s.set_files_docked(false, tx))
+                .build(k)
+                .key("chat-files-close"),
+        );
+    if let Some(controls) = super::window_controls(k, super::needs_custom_window_controls()) {
+        header = header.trailing(controls);
+    }
+    col()
+        .key("chat-files-dock")
+        .role("region")
+        .label("Chat files")
+        .w(DOCK_WIDTH)
+        .h_full()
+        .min_h(0.0)
+        .fill(k.c.bg_base)
+        .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
+        .child(header.build(k))
+        .child(
+            content(s, k, cx)
+                .grow(1.0)
+                .min_h(0.0)
+                .px(DOCK_PADDING)
+                .pb(DOCK_PADDING),
+        )
+        .on_mount(|s: &mut AppState, tx| {
+            // The window widened with the phone sheet still open.
+            if matches!(s.modal, ActiveModal::ChatFiles) {
+                s.close_modal();
+                s.set_files_docked(true, tx);
+            }
+        })
+}
+
+pub(super) fn sheet(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
+    Modal::new("chat-files", "Chat files")
+        .child(content(s, k, cx))
+        .build(k, cx, layer);
+}
+
+fn content(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
     let phone = super::is_phone(cx);
     let (vw, vh) = cx.window_size();
     let width = if phone {
         vw - 2.0 * MODAL_PADDING
     } else {
-        270.0
+        DOCK_WIDTH - 2.0 * DOCK_PADDING
     };
     let edge = ((width - 12.0) / 3.0).floor();
     let height = (edge * if phone { 0.96 } else { 0.90 }).round();
@@ -339,30 +434,9 @@ pub(super) fn panel(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El
                 .clamp(76.0, 514.0),
         )
     } else {
-        results.max_h((vh - 185.0).max(80.0))
+        results.grow(1.0).min_h(0.0)
     };
-    let content = col().w_full().gap(14.0).child(search).child(results);
-    if phone {
-        Modal::new("chat-files", "Chat files")
-            .child(content)
-            .build(k, cx, layer);
-    } else {
-        Popover::new("chat-files")
-            .at(
-                vw - 14.0,
-                cx.layout("chat-header")
-                    .map(|r| r[1] + r[3])
-                    .unwrap_or(46.0),
-            )
-            .title("Chat files")
-            .width(296.0)
-            .padding(13.0)
-            .placement(Placement::BottomEnd)
-            .open(true)
-            .on_close(AppState::close_modal)
-            .child(content)
-            .build_overlay(k, layer);
-    }
+    col().w_full().gap(14.0).child(search).child(results)
 }
 
 fn disclosure(label: &str, open: bool, k: &Kit) -> El {
@@ -538,12 +612,13 @@ fn tile(
     let file = file.clone();
     let images = images.clone();
     button.on_press_tx(move |s: &mut AppState, tx| {
+        let from_sheet = matches!(s.modal, ActiveModal::ChatFiles);
         if let Some(index) = images.iter().position(|img| img.url == file.url) {
             s.open_lightbox(images.as_ref().clone(), index, tx);
         } else if file.url.starts_with("/api/file?") {
             s.open_link(&format!("{}{}", s.origin_str(), file.url), tx);
         }
-        s.chat_files.return_to_grid = grid
+        s.chat_files.return_to_grid = from_sheet
             && matches!(
                 s.modal,
                 ActiveModal::Attachment(_) | ActiveModal::Lightbox { .. }

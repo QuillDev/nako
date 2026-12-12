@@ -1,10 +1,12 @@
 /** Brings Google Drive comments to Nako: asks on watched files go to each file's home thread, and Nako's replies show in the inbox. */
 import { z } from "zod";
 import { defineModule, googleBackendFor } from "../api.ts";
+import { listen } from "./events.ts";
 import { commentTools } from "./tools.ts";
 import { checkFiles, type CommentSource, watchFile, WatchedFiles } from "./watch.ts";
 
 const Settings = z.object({
+  events_topic: z.string().trim().regex(/^$|^projects\/[a-z0-9-]+\/topics\/[a-zA-Z][a-zA-Z0-9._~-]{2,254}$/).default("").meta({ label: "Dedicated Pub/Sub topic (projects/…/topics/…)", kind: "text" }),
   interval_seconds: z.number().min(30).default(120).meta({ label: "Check every (seconds)", kind: "number" }),
 });
 
@@ -26,7 +28,7 @@ export function createDriveComments(source: CommentSource) {
     }),
     start: async (ctx) => {
       ctx.every(ctx.settings.interval_seconds * 1000, () => checkFiles(ctx, source));
-      return {};
+      return ctx.settings.events_topic ? listen(ctx, source, ctx.settings.events_topic) : {};
     },
   });
 }

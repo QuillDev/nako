@@ -163,22 +163,23 @@ function madeSinceWatched(file: WatchedFile, item: DriveCommentReply): boolean {
   return Date.parse(item.createdTime ?? "") / 1000 >= file.added_at;
 }
 
-/** The pass running for each profile; turning the module off and on again mid-pass mustn't start a second. */
+/** Serialize the poller and event listener. An event may arrive after the current read took its snapshot. */
 const passes = new Map<string, Promise<void>>();
 
-/** One pass over every watched file; a pass already running is joined, not repeated. */
-export function checkFiles(ctx: ModuleActions, source: CommentSource): Promise<void> {
-  const running = passes.get(ctx.profile);
-  if (running) return running;
-  const pass = checkAll(ctx, source).finally(() => passes.delete(ctx.profile));
+export function checkFiles(ctx: ModuleActions, source: CommentSource, fileId?: string): Promise<void> {
+  const previous = passes.get(ctx.profile) ?? Promise.resolve();
+  const pass = previous.catch(() => undefined).then(() => checkAll(ctx, source, fileId)).finally(() => {
+    if (passes.get(ctx.profile) === pass) passes.delete(ctx.profile);
+  });
   passes.set(ctx.profile, pass);
   return pass;
 }
 
-async function checkAll(ctx: ModuleActions, source: CommentSource): Promise<void> {
+async function checkAll(ctx: ModuleActions, source: CommentSource, fileId?: string): Promise<void> {
   const watched = new WatchedFiles(ctx);
   let backend: CommentBackend | null | undefined;
   for (const file of await watched.list()) {
+    if (fileId && file.id !== fileId) continue;
     try {
       backend ??= source(ctx.profileHome);
       if (!backend) throw new Error("No Google sign-in for Drive on this profile");
@@ -188,6 +189,7 @@ async function checkAll(ctx: ModuleActions, source: CommentSource): Promise<void
       const message = error instanceof Error ? error.message : String(error);
       console.error(`comment watch: ${file.name} failed:`, message);
       await watched.checked(file.id, message.slice(0, 500)).catch((e: unknown) => console.error("comment watch: couldn't save the error", e));
+      if (fileId) throw error;
     }
   }
 }
@@ -296,6 +298,7 @@ function brief(file: WatchedFile, items: string[]): string {
     + "a judge already checked each item below names nako (or follows up in a thread nako is in) and asks for something. do it or answer it, then reply with what you did. "
     + "don't reply asking permission for file changes. only ask back if it's truly ambiguous, and ask quill here (not in the comment) before anything that changes the books or prod. "
     + "if it turns out to be a note with no ask, log it here and don't reply. "
+    + "for a clear request that will take time, first leave one short reply saying what you're checking, unless already acknowledged. for a quick answer just reply once. "
     + 'replies start with "nako here:", one short sentence, more detail only if asked. '
     + "keep a log here of each comment and what you did. don't post to slack for these.",
     ...items,

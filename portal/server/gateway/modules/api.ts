@@ -7,7 +7,7 @@ import type { Vote } from "../../../../agent/src/db/votes.ts";
 import type { InboundAccepted, InboundMessage, SlackJudgeInput, SlackVerdict, TurnOutput, TurnSink } from "../runtime.ts";
 import type { RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 
-export { DOC_MIME, type DriveComment, type DriveCommentReply, type DriveFileMeta, googleBackendFor, SHEET_MIME, SLIDES_MIME } from "../docs/google.ts";
+export { DOC_MIME, type DriveComment, type DriveCommentReply, type DriveFileMeta, googleBackendFor, RealGoogleBackend, SHEET_MIME, SLIDES_MIME } from "../docs/google.ts";
 export { hasDocSyncConfigured, runDocSyncCycle } from "../docs/sync.ts";
 export { voteOf, type Vote } from "../../../../agent/src/db/votes.ts";
 export type { InboundAccepted, InboundFile, InboundMessage, SlackJudgeInput, SlackVerdict, TurnOutput, TurnSink } from "../runtime.ts";

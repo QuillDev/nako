@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import { createAgentFacade } from "../src/agent/facade.ts";
+import { createAgentFacade } from "../src/portal/facade.ts";
 import { ensureProfileDirs } from "../src/config/index.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { McpManager } from "../src/mcp/manager.ts";

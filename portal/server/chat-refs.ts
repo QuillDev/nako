@@ -9,7 +9,7 @@
  * cached across requests: list/overview routes pass the fresh `(id, chat)` rows they already read,
  * and only unlisted refs (such as an archived lead) ask the gateway in one batched call.
  */
-import type { Group, PortalStateStore, SessionPr } from "../../agent/src/db/portal-state.ts";
+import type { Group, PortalState, SessionPr } from "../../agent/src/state.ts";
 import { LinkConnectionError } from "../../shared/portal-peer.ts";
 import type { BackendMethod } from "./hub/api.ts";
 import { BadRequestError } from "./errors.ts";
@@ -250,7 +250,7 @@ export class ChatRefs {
   }
 
   /** Explicit PR links attached to a chat, accepting either a live or handed-off session id. */
-  async prsForSession(portalState: PortalStateStore, session: string, known?: ReadonlyMap<string, string>): Promise<SessionPr[]> {
+  async prsForSession(portalState: PortalState, session: string, known?: ReadonlyMap<string, string>): Promise<SessionPr[]> {
     if (!(await portalState.hasSessionPrs())) return [];
     const chat = await this.toChat(session);
     const keys = chat && chat !== session ? [chat, session] : [session];
@@ -261,7 +261,7 @@ export class ChatRefs {
   }
 
   /** Idempotently rewrite legacy session-id rows in `chat_groups` and `session_prs` to stable `chat_id`s. */
-  async migrate(portalState: PortalStateStore): Promise<{ groups: number; prs: number }> {
+  async migrate(portalState: PortalState): Promise<{ groups: number; prs: number }> {
     const refs = await portalState.storedChatRefs();
     if (refs.length === 0) return { groups: 0, prs: 0 };
     const mapped = await this.toChats(refs);

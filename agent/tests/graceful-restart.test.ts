@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAgentFacade } from "../src/agent/facade.ts";
+import { createAgentFacade } from "../src/portal/facade.ts";
 import { ensureProfileDirs } from "../src/config/index.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { NakoRuntime, type TurnOutput } from "../src/runtime.ts";

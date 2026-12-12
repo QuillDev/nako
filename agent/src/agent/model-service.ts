@@ -1,8 +1,7 @@
 /** Model catalog, preset resolution, per-profile/per-session model options, and model-switch handoff tracking. */
 import { ModelCatalog } from "./model-catalog.ts";
-import { slackSettings } from "../config/index.ts";
 import { canonicalProviderId, type ModelRoute, PROVIDERS } from "../providers/registry.ts";
-import type { NakoRuntime, TurnRequest } from "../runtime.ts";
+import type { CoreRuntime, TurnRequest } from "./runtime.ts";
 import {
   type AgentFacadeOptions,
   type ContextAccess,
@@ -14,12 +13,12 @@ import {
 } from "./profile-context.ts";
 
 export class ModelService {
-  readonly #runtime: NakoRuntime;
+  readonly #runtime: CoreRuntime;
   readonly #options: AgentFacadeOptions;
   readonly catalog: ModelCatalog;
   readonly #access: ContextAccess;
 
-  constructor(runtime: NakoRuntime, options: AgentFacadeOptions, access: ContextAccess) {
+  constructor(runtime: CoreRuntime, options: AgentFacadeOptions, access: ContextAccess) {
     this.#runtime = runtime;
     this.#options = options;
     this.#access = access;
@@ -64,11 +63,11 @@ export class ModelService {
     return { provider: session.provider ?? def.provider, model: session.model ?? def.model };
   }
 
-  /** The turn's model: the request's, else the chat's, else the one `slack.channel_models` pins for its channel. */
+  /** The turn's model: the request's, else the chat's, else the application default for this conversation. */
   turnModel(request: Pick<TurnRequest, "provider" | "model"> & { session: Pick<TurnRequest["session"], "source" | "chat_id" | "provider" | "model"> }, ctx: ProfileContext) {
     const { session } = request;
-    const pinned = session.source === "slack" && !session.model && !session.provider
-      ? slackSettings(ctx.config).channelModels[(session.chat_id ?? "").split(":")[0]!]
+    const pinned = !session.model && !session.provider
+      ? this.#options.channelModel?.(session, ctx.config)
       : undefined;
     return {
       provider: request.provider ?? session.provider ?? pinned?.provider,
@@ -105,10 +104,7 @@ export class ModelService {
   }
 
   async presets(profile: string): Promise<PresetEntry[]> {
-    if (this.#options.portalApiCall) {
-      return PresetsSchema.parse(await this.#options.portalApiCall("GET", `/profiles/${encodeURIComponent(profile)}/presets`));
-    }
-    return PresetsSchema.parse((await this.#runtime.portalState.modelPicks(profile)).presets);
+    return this.#options.presets ? PresetsSchema.parse(await this.#options.presets(profile)) : [];
   }
 
   async presetSelection(profile: string, body: unknown) {

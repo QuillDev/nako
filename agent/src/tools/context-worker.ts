@@ -1,21 +1,23 @@
 /** Runs one search_context read off the gateway's thread, so a slow scan can't stall chats. */
 import { randomBytes } from "node:crypto";
 import { Database, type SQLQueryBindings } from "bun:sqlite";
-import type { ContextChannel } from "./context.ts";
+import type { ContextSource } from "./context-core.ts";
 import { escapeDocFtsQuery } from "../docs/index-reader.ts";
 
 declare const self: Worker;
 
 export type ContextJob = {
-  /** The SQLite file chats and Slack, Discord and GitHub traffic are kept in; none means docs only. */
+  /** The SQLite file chats and integration traffic are kept in; none means docs only. */
   path?: string;
   /** The active profile; every chat and platform event read is scoped to it. */
   profile: string;
+  /** The integration sources logged in platform_events that search reads; none means chats and docs only. */
+  sources: ContextSource[];
   /** The local doc store's index; only the owner gets it. */
   docsPath?: string;
   onlyUser?: string;
   query?: string;
-  channels: ContextChannel[];
+  channels: string[];
   after?: number;
   before?: number;
   sql?: string;
@@ -56,7 +58,7 @@ function forbiddenSql(query: string, rawSchema: string | null): boolean {
 }
 
 /** A copy of only the chats one person opened or wrote in within this profile, so a query can't reach anyone else's. */
-function scopedCopy(source: Database, profile: string, userId: string): Database {
+function scopedCopy(source: Database, profile: string, userId: string, sources: ContextSource[]): Database {
   const copy = new Database(":memory:");
   const tables = source.query("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name IN ('sessions', 'messages', 'platform_events', 'kv')").all() as { name: string; sql: string }[];
   for (const table of tables) copy.run(table.sql);
@@ -78,23 +80,24 @@ function scopedCopy(source: Database, profile: string, userId: string): Database
     fill("sessions", `id IN (${marks})`, ids);
     fill("messages", `session_id IN (${marks})`, ids);
   }
-  // Slack and Discord traffic: what they sent, plus everything in the DMs and threads they talk to Nako in.
-  if (tables.some((t) => t.name === "platform_events")) {
-    const chats = ids.length ? source.query(`SELECT chat_type, chat_id FROM sessions WHERE id IN (${marks}) AND source IN ('slack', 'discord')`).all(...ids) as { chat_type: string | null; chat_id: string | null }[] : [];
+  // Integration traffic: what they sent, plus everything in the DMs and threads they talk to Nako in.
+  if (sources.length && tables.some((t) => t.name === "platform_events")) {
+    const names = sources.map((s) => s.name);
+    const chats = ids.length ? source.query(`SELECT source, chat_type, chat_id FROM sessions WHERE id IN (${marks}) AND source IN (${names.map(() => "?").join(", ")})`).all(...ids, ...names) as { source: string; chat_type: string | null; chat_id: string | null }[] : [];
     const clauses = ["user_id = ?"];
-    const params: SQLQueryBindings[] = [profile, userId];
+    const params: SQLQueryBindings[] = [profile, ...names, userId];
     for (const chat of chats) {
       const [channel, thread] = (chat.chat_id ?? "").split(":");
       if (!channel) continue;
       if (thread) {
-        clauses.push("(channel = ? AND (thread_id = ? OR message_id = ?))");
-        params.push(channel, thread, thread);
+        clauses.push("(platform = ? AND channel = ? AND (thread_id = ? OR message_id = ?))");
+        params.push(chat.source, channel, thread, thread);
       } else if (chat.chat_type === "dm") {
-        clauses.push("channel = ?");
-        params.push(channel);
+        clauses.push("(platform = ? AND channel = ?)");
+        params.push(chat.source, channel);
       }
     }
-    fill("platform_events", `profile = ? AND (${clauses.join(" OR ")})`, params);
+    fill("platform_events", `profile = ? AND platform IN (${names.map(() => "?").join(", ")}) AND (${clauses.join(" OR ")})`, params);
   }
   const channelPrefix = `gateway-channel:${profile}:`;
   if (tables.some((t) => t.name === "kv")) fill("kv", "substr(key, 1, length(?)) = ?", [channelPrefix, channelPrefix]);
@@ -104,12 +107,14 @@ function scopedCopy(source: Database, profile: string, userId: string): Database
 }
 
 /** The one row shape every source is read through: the `context` view, plus one view per source keyed by its row id. */
-function defineViews(db: Database, history: boolean, docs: boolean, schema: string, profile: string): void {
+function defineViews(db: Database, history: boolean, docs: boolean, schema: string, profile: string, sources: ContextSource[]): void {
   const parts: string[] = [];
   if (history) {
     const prof = sqlString(profile);
-    // Slack and Discord chats are also in the platform log since logging began; read them from the log alone from then on.
-    db.run(`CREATE TEMP TABLE logged AS SELECT platform, MIN(at) AS since FROM ${schema}.platform_events WHERE profile = ${prof} GROUP BY platform`);
+    const names = sources.length ? sources.map((s) => sqlString(s.name)).join(", ") : "NULL";
+    const urlLinked = sources.filter((s) => s.linkFromRawUrl).map((s) => sqlString(s.name)).join(", ") || "NULL";
+    // A source's chats are also in the log since its logging began; read them from the log alone from then on.
+    db.run(`CREATE TEMP TABLE logged AS SELECT platform, MIN(at) AS since FROM ${schema}.platform_events WHERE profile = ${prof} AND platform IN (${names}) GROUP BY platform`);
     db.run(`CREATE TEMP VIEW context_chat AS
       SELECT m.id AS rid, 'chat' AS channel, m.timestamp AS at,
         CASE WHEN m.role = 'assistant' THEN 'nako' ELSE COALESCE(m.sender_id, s.user_id, 'user') END AS who,
@@ -123,9 +128,9 @@ function defineViews(db: Database, history: boolean, docs: boolean, schema: stri
       SELECT e.id AS rid, e.platform AS channel, e.at AS at,
         CASE WHEN e.kind = 'sent' THEN 'nako' ELSE COALESCE(e.user_name, e.user_id) END AS who,
         COALESCE('#' || ltrim(n.value, '#'), e.channel) AS place, e.channel AS place_id, e.thread_id AS thread, e.text AS text,
-        CASE WHEN e.platform = 'github' THEN json_extract(e.raw, '$.url') ELSE e.platform || ':' || e.channel || COALESCE('/' || e.message_id, '') END AS link, e.platform || ':' || e.id AS id, e.kind AS detail
+        CASE WHEN e.platform IN (${urlLinked}) THEN json_extract(e.raw, '$.url') ELSE e.platform || ':' || e.channel || COALESCE('/' || e.message_id, '') END AS link, e.platform || ':' || e.id AS id, e.kind AS detail
       FROM ${schema}.platform_events e LEFT JOIN ${schema}.kv n ON n.key = 'gateway-channel:' || e.profile || ':' || e.platform || ':' || e.channel
-      WHERE e.profile = ${prof} AND e.kind IN ('message', 'sent', 'edited') AND COALESCE(e.text, '') <> ''`);
+      WHERE e.profile = ${prof} AND e.platform IN (${names}) AND e.kind IN ('message', 'sent', 'edited', 'context_item') AND COALESCE(e.text, '') <> ''`);
     parts.push(`SELECT ${LIST} FROM context_chat`, `SELECT ${LIST} FROM context_event`);
   }
   if (docs) {
@@ -142,7 +147,7 @@ function defineViews(db: Database, history: boolean, docs: boolean, schema: stri
 }
 
 /** Exposes profile-scoped views of the raw history tables and hides every other table in the attached database before user SQL runs. */
-function scopeRawTables(db: Database, schema: string, profile: string): void {
+function scopeRawTables(db: Database, schema: string, profile: string, sources: ContextSource[]): void {
   const prof = sqlString(profile);
   const rows = db.query(`SELECT name FROM ${schema}.sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'`).all() as { name: string }[];
   const names = new Set(rows.map((r) => r.name));
@@ -153,7 +158,8 @@ function scopeRawTables(db: Database, schema: string, profile: string): void {
     db.run(`CREATE TEMP VIEW messages AS SELECT m.* FROM ${schema}.messages m JOIN ${schema}.sessions s ON s.id = m.session_id WHERE COALESCE(s.profile_name, 'default') = ${prof}`);
   }
   if (names.has("platform_events")) {
-    db.run(`CREATE TEMP VIEW platform_events AS SELECT * FROM ${schema}.platform_events WHERE profile = ${prof}`);
+    const allowed = sources.map(s => sqlString(s.name)).join(", ") || "NULL";
+    db.run(`CREATE TEMP VIEW platform_events AS SELECT * FROM ${schema}.platform_events WHERE profile = ${prof} AND platform IN (${allowed})`);
   }
   for (const name of names) {
     if (RESERVED_VIEWS.has(name)) continue;
@@ -176,7 +182,7 @@ function search(db: Database, job: ContextJob, history: boolean, docs: boolean, 
       FROM ${schema}.messages_fts JOIN context_chat v ON v.rid = messages_fts.rowid
       WHERE messages_fts MATCH ?1 AND ${time} ORDER BY bm25(messages_fts) LIMIT ?4`).all(...bounds) as Row[]);
   }
-  const platforms = job.channels.filter((c) => c === "slack" || c === "discord" || c === "github");
+  const platforms = job.channels.filter((c) => job.sources.some((s) => s.name === c));
   if (history && platforms.length > 0) {
     db.run("CREATE VIRTUAL TABLE temp.event_fts USING fts5(text, tokenize='porter unicode61')");
     db.query(`INSERT INTO event_fts(rowid, text) SELECT rid, text FROM context_event WHERE channel IN (${platforms.map(() => "?").join(", ")})`).run(...platforms);
@@ -211,7 +217,7 @@ export function runContextJob(job: ContextJob): ContextReply {
     const source = new Database(job.path, { readonly: true });
     source.run("PRAGMA busy_timeout = 5000");
     try {
-      db = scopedCopy(source, profile, job.onlyUser);
+      db = scopedCopy(source, profile, job.onlyUser, job.sources);
     } finally {
       source.close();
     }
@@ -226,11 +232,11 @@ export function runContextJob(job: ContextJob): ContextReply {
   try {
     const history = Boolean(job.path) && db.query(`SELECT 1 FROM ${schema}.sqlite_master WHERE name = 'platform_events'`).get() !== null;
     if (job.docsPath) db.query("ATTACH DATABASE ? AS docs").run(job.docsPath);
-    defineViews(db, history, Boolean(job.docsPath), schema, profile);
+    defineViews(db, history, Boolean(job.docsPath), schema, profile, job.sources);
     const hits = job.query?.trim() ? search(db, job, history, Boolean(job.docsPath), schema) : [];
     if (!job.sql) return { results: hits };
     if (forbiddenSql(job.sql, schema === "main" ? null : schema)) return { error: "ATTACH, PRAGMA, and internal schemas are not allowed" };
-    if (schema !== "main") scopeRawTables(db, schema, profile);
+    if (schema !== "main") scopeRawTables(db, schema, profile, job.sources);
 
     db.run(`CREATE TEMP TABLE hits (rank, ${LIST.replace("text", "snippet")})`);
     const insert = db.prepare(`INSERT INTO hits VALUES (${Array(COLUMNS.length + 1).fill("?").join(", ")})`);

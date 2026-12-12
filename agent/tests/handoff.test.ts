@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAgentFacade } from "../src/agent/facade.ts";
+import { createAgentFacade } from "../src/portal/facade.ts";
 import { type AppConfig, ensureProfileDirs } from "../src/config/index.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { readThreadPage } from "../src/transports/thread-page.ts";
@@ -178,7 +178,7 @@ test("a thread that was already handed off is not continued a second time", asyn
 test("stale session ids keep resolving to the live thread across handoffs", async () => {
   const { PortalLink } = await import("../src/transports/portal-link.ts");
   const { createGroupTools } = await import("../src/tools/groups.ts");
-  const { readTaskOrigin, writeTaskOrigin } = await import("../src/agent/task-origin.ts");
+  const { readTaskOrigin, writeTaskOrigin } = await import("../src/portal/task-origin.ts");
   const { runtime, first } = await setup();
   await runtime.store.appendMessage({ sessionId: first.id, role: "user", content: "findable_pre_handoff_marker" });
   await writeTaskOrigin(runtime.store, first.id, { replyTo: "slack:C1:1.0", rules: "keep it short" });

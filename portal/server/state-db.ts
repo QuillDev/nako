@@ -1,24 +1,12 @@
 /**
- * Shared AppDatabase handle for the portal server (SQLite or Postgres).
- * Opens the agent's unified database lazily for the active home and runs the one-time
- * idempotent migration of legacy chat groups, thread meta, PR links, and model picks from portal.db.
+ * Agent state for the portal server, reopened when the active home moves to another database.
+ * Goes through the agent's public state API; the legacy portal.db migration runs once per open.
  */
-import type { Database as BunSqlite } from "bun:sqlite";
-import { resolveDatabaseTarget } from "../../agent/src/config/index.ts";
-import { openDatabase, type AppDatabase } from "../../agent/src/db/database.ts";
-import { PortalStateStore, migratePortalStateFromSqlite, type PortalStateOptions } from "../../agent/src/db/portal-state.ts";
-import { SessionStore } from "../../agent/src/db/sessions.ts";
+import { openState, stateForDatabase, stateTarget, type AgentState, type AppDatabase, type OpenStateOptions, type PortalState, type PortalStateOptions, type SessionReads } from "../../agent/src/state.ts";
 
-export type StateHandle = {
-  readonly target: string;
-  readonly appDb: AppDatabase;
-  readonly sessions: SessionStore;
-  readonly portalState: PortalStateStore;
-};
+export type StateHandle = AgentState & { readonly target: string };
 
-export type StateDbPoolOptions = PortalStateOptions & {
-  portalDb?: BunSqlite;
-};
+export type StateDbPoolOptions = OpenStateOptions;
 
 export class StateDbPool {
   readonly #home: () => string;
@@ -31,14 +19,7 @@ export class StateDbPool {
     this.#home = typeof home === "function" ? home : () => home;
     this.#options = options;
     this.#owned = !fixed;
-    if (fixed) {
-      this.#current = {
-        target: "<injected>",
-        appDb: fixed,
-        sessions: new SessionStore(fixed),
-        portalState: new PortalStateStore(fixed, options),
-      };
-    }
+    if (fixed) this.#current = { target: "<injected>", ...stateForDatabase(fixed, options) };
   }
 
   static forDatabase(appDb: AppDatabase, options: PortalStateOptions = {}): StateDbPool {
@@ -47,7 +28,7 @@ export class StateDbPool {
 
   target(): string {
     if (!this.#owned && this.#current) return this.#current.target;
-    return resolveDatabaseTarget(this.#home());
+    return stateTarget(this.#home());
   }
 
   async get(): Promise<StateHandle> {
@@ -58,20 +39,10 @@ export class StateDbPool {
 
     const prev = this.#current;
     const promise = (async () => {
-      const appDb = await openDatabase(target);
-      const sessions = new SessionStore(appDb);
-      const portalState = new PortalStateStore(appDb, this.#options);
-      if (this.#options.portalDb) {
-        try {
-          await migratePortalStateFromSqlite(this.#options.portalDb, portalState);
-        } catch (error) {
-          console.warn("portal: migrating legacy portal.db state failed:", error);
-        }
-      }
-      const handle: StateHandle = { target, appDb, sessions, portalState };
+      const handle: StateHandle = { target, ...(await openState(target, this.#options)) };
       this.#current = handle;
       if (prev && prev.target !== target) {
-        await prev.appDb.close().catch(() => {});
+        await prev.close().catch(() => {});
       }
       return handle;
     })().finally(() => {
@@ -82,11 +53,11 @@ export class StateDbPool {
     return promise;
   }
 
-  async portalState(): Promise<PortalStateStore> {
+  async portalState(): Promise<PortalState> {
     return (await this.get()).portalState;
   }
 
-  async sessions(): Promise<SessionStore> {
+  async sessions(): Promise<SessionReads> {
     return (await this.get()).sessions;
   }
 
@@ -102,6 +73,6 @@ export class StateDbPool {
     }
     const handle = this.#current;
     this.#current = null;
-    if (this.#owned && handle) await handle.appDb.close();
+    if (this.#owned && handle) await handle.close();
   }
 }

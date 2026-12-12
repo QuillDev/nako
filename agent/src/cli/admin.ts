@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import process from "node:process";
 import { parseArgs } from "node:util";
 import { z } from "zod";
-import { createAgentFacade } from "../agent/facade.ts";
+import { createAgentFacade } from "../portal/facade.ts";
 import { backfillSlack } from "../backfill/slack.ts";
 import {
   ensureProfileDirs,

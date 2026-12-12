@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main as runCli } from "../bin/nako-bun.ts";
-import { createAgentFacade } from "../src/agent/facade.ts";
+import { createAgentFacade } from "../src/portal/facade.ts";
 import { resolveDatabaseTarget } from "../src/config/index.ts";
 import { openDatabase } from "../src/db/database.ts";
 import type { FetchLike } from "../src/providers/http.ts";

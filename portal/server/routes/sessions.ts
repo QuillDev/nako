@@ -1,7 +1,7 @@
 /** Public chat routes: session list, paged transcripts, chat edits, and transcript-shown files. */
 import { realpathSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import type { PortalStateStore } from "../../../agent/src/db/portal-state.ts";
+import type { PortalState } from "../../../agent/src/state.ts";
 import { LinkConnectionError } from "../../../shared/portal-peer.ts";
 import { ChatRefs } from "../chat-refs.ts";
 import { BadRequestError } from "../errors.ts";
@@ -123,7 +123,7 @@ export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, s
     });
   }
 
-  async function inspect(chats: Set<string>, portalState: PortalStateStore) {
+  async function inspect(chats: Set<string>, portalState: PortalState) {
     if (!chats.size || inspector === null || !inspector.available) return new Map<string, Thread>();
     try {
       return await inspector.inspectChats([...chats], { statusOnly: true, hub_status: new Map(hub.status), request_sessions: [...requestSessions()], thread_meta: await portalState.threadMetaMap() });

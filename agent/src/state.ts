@@ -1,0 +1,89 @@
+/**
+ * Public storage API for the Portal application layer: chat groups, thread meta, PR links, model picks,
+ * and the session reads Portal serves while no gateway is connected. Opens the agent's unified database
+ * directly (SQLite or Postgres), so offline reads need no network hop.
+ */
+import type { Database as BunSqlite } from "bun:sqlite";
+import { join } from "node:path";
+import { getProfileHome, resolveDatabaseTarget } from "./config/index.ts";
+import { openDatabase, type AppDatabase } from "./db/database.ts";
+import { migratePortalStateFromSqlite, PortalStateStore, type PortalStateOptions } from "./db/portal-state.ts";
+import type { SessionRow } from "./db/schemas.ts";
+import { SessionStore } from "./db/sessions.ts";
+import { readThreadPage, readThreadStatus } from "./transports/thread-page.ts";
+
+export type { AppDatabase } from "./db/database.ts";
+export type { Group, ModelPreset, PortalStateOptions, SessionPr, ThreadMeta } from "./db/portal-state.ts";
+export type { SessionRow } from "./db/schemas.ts";
+
+/** Portal-owned rows in the agent database, without the raw query handle. */
+export type PortalState = Omit<PortalStateStore, "db">;
+
+/** The session reads Portal needs; writes stay with the agent. */
+export type SessionReads = Pick<
+  SessionStore,
+  "getSession" | "liveSession" | "chatsOf" | "liveSessionsOf" | "displayTitle" | "displayTitles" | "searchPortalSessions"
+> & {
+  /** A transcript page of the chat's live session, with `moved_to` when the session was handed off. */
+  threadPage(row: SessionRow, before: number | null, since: number | null): Promise<Awaited<ReturnType<typeof readThreadPage>> & { moved_to?: string }>;
+  /** Live turn status of the chat's live session. */
+  threadStatus(row: SessionRow, last: number, tools: number): ReturnType<typeof readThreadStatus>;
+};
+
+export type AgentState = {
+  readonly portalState: PortalState;
+  readonly sessions: SessionReads;
+  close(): Promise<void>;
+};
+
+export type OpenStateOptions = PortalStateOptions & {
+  /** Legacy portal.db whose groups, thread meta, PR links and model picks are copied in once. */
+  portalDb?: BunSqlite;
+};
+
+/** Where the agent database for this root home lives (NAKO_DATABASE_URL or `<root>/state.db`). */
+export function stateTarget(rootHome: string): string {
+  return resolveDatabaseTarget(rootHome);
+}
+
+/** The profile's attachments folder under the root home. */
+export function attachmentsDir(profile: string, rootHome: string): string {
+  return join(getProfileHome(profile, rootHome), "attachments");
+}
+
+function sessionReads(store: SessionStore): SessionReads {
+  return {
+    getSession: (id) => store.getSession(id),
+    liveSession: (idOrRow) => store.liveSession(idOrRow),
+    chatsOf: (ids, options) => store.chatsOf(ids, options),
+    liveSessionsOf: (refs, options) => store.liveSessionsOf(refs, options),
+    displayTitle: (row) => store.displayTitle(row),
+    displayTitles: (rows) => store.displayTitles(rows),
+    searchPortalSessions: (query, profileName, limit) => store.searchPortalSessions(query, profileName, limit),
+    threadPage: async (row, before, since) => {
+      const target = (await store.liveSession(row)) ?? row;
+      const page = await readThreadPage(store, target, before, since);
+      return target.id !== row.id ? { ...page, moved_to: target.id } : page;
+    },
+    threadStatus: async (row, last, tools) => readThreadStatus(store, (await store.liveSession(row)) ?? row, last, tools),
+  };
+}
+
+/** Opens the agent database at `target` and runs the one-time idempotent portal.db migration. */
+export async function openState(target: string, options: OpenStateOptions = {}): Promise<AgentState> {
+  const appDb = await openDatabase(target);
+  const portalState = new PortalStateStore(appDb, options);
+  if (options.portalDb) {
+    try {
+      await migratePortalStateFromSqlite(options.portalDb, portalState);
+    } catch (error) {
+      console.warn("portal: migrating legacy portal.db state failed:", error);
+    }
+  }
+  return { portalState, sessions: sessionReads(new SessionStore(appDb)), close: () => appDb.close() };
+}
+
+/** State over a database the caller already opened and keeps owning (test fixtures). */
+export function stateForDatabase(appDb: AppDatabase, options: PortalStateOptions = {}): AgentState {
+  return { portalState: new PortalStateStore(appDb, options), sessions: sessionReads(new SessionStore(appDb)), close: async () => {} };
+}

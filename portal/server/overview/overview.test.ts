@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../../../agent/src/db/database.ts";
+import { SessionStore } from "../../../agent/src/db/sessions.ts";
 import type { Hub as HubApi } from "../hub/api.ts";
 import { Hub, WORKING } from "../hub/hub.ts";
 import { portal, portalOrigin, requireLogin } from "../reply.ts";
@@ -56,7 +57,8 @@ test("group overview, group list, and sessions ignore stale saved working in bot
   const appDb = await openDatabase(join(dir, "state.db"));
   cleanups.push(() => appDb.close());
   const stateDb = StateDbPool.forDatabase(appDb);
-  const { sessions, portalState } = await stateDb.get();
+  const { portalState } = await stateDb.get();
+  const sessions = new SessionStore(appDb);
 
   const store = new Store(join(dir, "portal.db"));
   cleanups.push(() => store.close());

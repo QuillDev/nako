@@ -6,7 +6,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import type { SessionStore } from "../db/sessions.ts";
-import { readTaskOrigin, writeTaskOrigin } from "../agent/task-origin.ts";
+import { readTaskOrigin, writeTaskOrigin } from "../portal/task-origin.ts";
 import { defineTool, type RegisteredTool } from "./registry.ts";
 
 const COLORS = ["blue", "green", "yellow", "orange", "red", "teal", "purple", "grey"] as const;

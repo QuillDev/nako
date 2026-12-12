@@ -484,8 +484,12 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                             .hover_fill(if active { k.c.pressed } else { k.c.hover })
                             .on_press(move |s: &mut AppState| {
                                 if let ActiveModal::EditPreset(ref mut ed) = s.modal {
+                                    if ed.pick.provider != p || ed.pick.model != mn {
+                                        ed.pick.speed.clear();
+                                    }
                                     ed.pick.provider = p.clone();
                                     ed.pick.model = mn.clone();
+                                    s.load_preset_speeds();
                                 }
                             });
                         if let Some(mark) = icons::provider_mark(s, &prov.provider, 13.0, k) {
@@ -566,6 +570,27 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                         .child(text("Effort").font(k.ty.small_medium).color(k.c.text_muted))
                         .child(effort_seg),
                 )
+                .children((s.settings.preset_speeds.len() > 1).then(|| {
+                    let speeds = &s.settings.preset_speeds;
+                    let selected = speeds.iter().position(|v| *v == preset.pick.speed);
+                    let control = SegmentedControl::new(speeds, selected)
+                        .label("Speed")
+                        .fit()
+                        .on_pick(|s: &mut AppState, i, _| {
+                            if let ActiveModal::EditPreset(ref mut ed) = s.modal
+                                && let Some(speed) = s.settings.preset_speeds.get(i)
+                            {
+                                ed.pick.speed.clone_from(speed);
+                            }
+                        })
+                        .build(k);
+                    row()
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .child(text("Speed").font(k.ty.small_medium).color(k.c.text_muted))
+                        .child(control)
+                }))
                 .child(
                     TextArea::new(&s.settings.preset_instructions_input)
                         .width(None)

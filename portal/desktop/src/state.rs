@@ -343,6 +343,7 @@ pub struct SettingsState {
     pub preset_name_input: TextEdit,
     pub preset_icon_input: TextEdit,
     pub preset_model_filter: TextEdit,
+    pub preset_speeds: Vec<String>,
     pub preset_instructions_input: TextEdit,
     // Errors
     pub errors: Vec<AgentErrorRow>,
@@ -2761,6 +2762,27 @@ impl AppState {
         self.settings.preset_model_filter = TextEdit::default();
         self.settings.preset_editor_from_manage = matches!(self.modal, ActiveModal::ManagePresets);
         self.modal = ActiveModal::EditPreset(base);
+        self.load_preset_speeds();
+    }
+
+    pub fn load_preset_speeds(&mut self) {
+        let ActiveModal::EditPreset(preset) = &self.modal else {
+            return;
+        };
+        let pick = &preset.pick;
+        self.settings.preset_speeds.clear();
+        if let Some(default) = &self.default_model
+            && default.provider == pick.provider
+            && default.model == pick.model
+            && let Some(speeds) = &default.speeds
+        {
+            self.settings.preset_speeds.clone_from(speeds);
+        } else if !pick.provider.is_empty() && !pick.model.is_empty() {
+            self.send_cmd(BackendCmd::LoadPresetSpeeds {
+                provider: pick.provider.clone(),
+                model: pick.model.clone(),
+            });
+        }
     }
 
     pub fn open_manage_presets(&mut self) {
@@ -2958,6 +2980,21 @@ impl AppState {
             }
             BackendEvent::DefaultModelLoaded(choice) => {
                 self.default_model = Some(choice);
+            }
+            BackendEvent::PresetSpeedsLoaded {
+                provider,
+                model,
+                speeds,
+            } => {
+                if let ActiveModal::EditPreset(preset) = &self.modal
+                    && preset.pick.provider == provider
+                    && preset.pick.model == model
+                {
+                    match speeds {
+                        Ok(speeds) => self.settings.preset_speeds = speeds,
+                        Err(error) => self.banner_error = Some(error),
+                    }
+                }
             }
             BackendEvent::ModelPicksLoaded(picks) => {
                 self.model_picks = picks;

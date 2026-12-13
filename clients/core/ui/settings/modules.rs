@@ -1,4 +1,3 @@
-use super::models::pill_trigger;
 use super::setting_row;
 use crate::backend::BackendCmd;
 use crate::icons;
@@ -7,11 +6,11 @@ use crate::state::AppState;
 use crate::ui::modal::{MODAL_PADDING, Modal};
 use crate::ui::slide_confirm::slide_to_confirm;
 use crate::ui::{is_phone, skeleton};
+use nako_rune_ui::{dropdown, dropdown_trigger};
 use rune::{Cx, El, InputMode, Key, TextEdit, col, el, icon, row, text};
 use rune_kit::headless::TextField;
 use rune_kit::{
-    Button, ButtonVariant, Combobox, ComboboxOption, ControlSize, Kit, Placement, Switch,
-    TextArea, TextInput,
+    Button, ButtonVariant, ComboboxOption, ControlSize, Kit, Switch, TextArea, TextInput,
 };
 
 /// Settings > Modules: what this profile has turned on; a row opens that module's settings.
@@ -234,59 +233,58 @@ fn picker(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> El
     } else {
         current
     };
-    // A pick that's gone still shows what was saved.
-    let shown = options
-        .iter()
-        .find(|o| Some(o.id.as_str()) == current)
-        .map(|o| o.label.clone())
-        .or_else(|| current.map(str::to_owned));
-    let label = if field.accounts.is_some() {
-        match (form.account_lookup.is_some(), current) {
-            (true, _) => "Looking up…",
-            (_, Some(_)) => "Change",
-            _ => "Choose",
-        }.to_owned()
-    } else {
-        shown.clone().unwrap_or_else(|| "Choose".to_owned())
-    };
-    let leading = current
-        .filter(|_| field.destinations.is_some())
-        .and_then(|id| icons::source_mark(s, platform(id), 14.0, k));
-    let trigger =
-        pill_trigger(&format!("module-pick-trigger-{}", field.key), &field.label, label, leading, k);
     let state = form.pickers.get(&field.key).cloned().unwrap_or_default();
     let (state_key, pick_key) = (field.key.clone(), field.key.clone());
     let account = field.accounts.is_some();
-    let mut picker = Combobox::new(
-        format!("module-pick-{}", field.key),
+    let mut picker = dropdown(
+        k,
+        &format!("module-pick-{}", field.key),
+        &field.label,
+        current,
         &state,
         &options,
         move |s: &mut AppState| s.settings.module_form.pickers.entry(state_key.clone()).or_default(),
     )
-    .label(&field.label)
-    .current(current)
-    .trigger(trigger)
-    .filter(|option, query| {
-        option.label.to_ascii_lowercase().contains(&query.trim().to_ascii_lowercase())
-    })
-    .placement(Placement::BottomEnd)
-    .menu_width(260.0)
-    .surface_fill(k.c.surface_float)
-    .on_choose(move |s: &mut AppState, id, _| {
-        if account {
-            s.lookup_module_account(pick_key.clone(), id.to_owned());
-        } else {
-            s.settings.module_form.values.insert(pick_key.clone(), Some(ModuleValue::Text(id.to_owned())));
-        }
+    .configure(|menu| {
+        menu.menu_width(260.0).on_choose(move |s: &mut AppState, id, _| {
+            if account {
+                s.lookup_module_account(pick_key.clone(), id.to_owned());
+            } else {
+                s.settings.module_form.values.insert(pick_key.clone(), Some(ModuleValue::Text(id.to_owned())));
+            }
+        })
     });
+    // A pick that's gone still shows what was saved.
+    let shown = || current.map(|id| {
+        options.iter().find(|o| o.id == id).map_or(id, |o| o.label.as_str())
+    });
+    if account || field.destinations.is_some() {
+        let label = if account {
+            match (form.account_lookup.is_some(), current) {
+                (true, _) => "Looking up…",
+                (_, Some(_)) => "Change",
+                _ => "Choose",
+            }
+        } else {
+            shown().unwrap_or("Choose")
+        };
+        let leading = current
+            .filter(|_| field.destinations.is_some())
+            .and_then(|id| icons::source_mark(s, platform(id), 14.0, k));
+        picker = picker.configure(|menu| menu.trigger(dropdown_trigger(
+            &format!("module-pick-trigger-{}", field.key), &field.label, label, leading, k,
+        )));
+    }
     if field.destinations.is_some() {
         let mut marks = std::collections::HashMap::new();
         for option in &options {
             let name = platform(&option.id);
             marks.entry(name.to_owned()).or_insert_with(|| icons::source_mark(s, name, 14.0, k));
         }
-        picker = picker.search_placeholder("Search destinations").option_leading(move |option| {
-            marks.get(platform(&option.id)).cloned().flatten()
+        picker = picker.configure(|menu| {
+            menu.search_placeholder("Search destinations").option_leading(move |option| {
+                marks.get(platform(&option.id)).cloned().flatten()
+            })
         });
     }
     if account || field.kind == ModuleFieldKind::Secret {
@@ -320,22 +318,25 @@ fn picker(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> El
                 .on_press(move |s: &mut AppState| s.lookup_module_account(key.clone(), id.clone()))
                 .build(k);
             let trigger = picker
-                .disabled(form.saving || form.account_lookup.is_some())
-                .menu_width(320.0)
-                .search_placeholder("Search accounts or paste an ID")
-                .footer(actions.child(lookup))
+                .configure(|menu| {
+                    menu.disabled(form.saving || form.account_lookup.is_some())
+                        .menu_width(320.0)
+                        .search_placeholder("Search accounts or paste an ID")
+                        .footer(actions.child(lookup))
+                })
                 .build(k, layer);
             return col().w_full().child(setting_row(&field.label, k, trigger)).children(
-                shown.map(|label| text(label).font(k.ty.text_small).color(k.c.text_base).wrap()),
+                shown().map(|label| text(label).font(k.ty.text_small).color(k.c.text_base).wrap()),
             );
         }
         let create = field.key.clone();
-        picker = picker.footer(actions.child(
+        let footer = actions.child(
             Button::new("Create secret")
                 .variant(ButtonVariant::Ghost)
                 .on_press(move |s: &mut AppState| s.open_module_secret(create.clone()))
                 .build(k),
-        ));
+        );
+        picker = picker.configure(|menu| menu.footer(footer));
     }
     picker.build(k, layer)
 }

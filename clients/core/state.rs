@@ -349,6 +349,8 @@ pub struct SettingsState {
     pub preset_name_input: TextEdit,
     pub preset_icon_input: TextEdit,
     pub preset_model_filter: TextEdit,
+    pub preset_effort: ComboboxState,
+    pub preset_speed: ComboboxState,
     pub preset_instructions_input: TextEdit,
     // Errors
     pub errors: Vec<AgentErrorRow>,
@@ -3227,6 +3229,8 @@ impl AppState {
         self.settings.preset_instructions_input =
             TextEdit::new(base.instructions.clone().unwrap_or_default());
         self.settings.preset_model_filter = TextEdit::default();
+        self.settings.preset_effort.close();
+        self.settings.preset_speed.close();
         self.settings.preset_editor_from_manage = matches!(self.modal, ActiveModal::ManagePresets);
         self.modal = ActiveModal::EditPreset(base);
     }

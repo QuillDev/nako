@@ -147,6 +147,13 @@ pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             s.close_popovers();
             return true;
         }
+        if matches!(s.modal, ActiveModal::EditPreset(_))
+            && (s.settings.preset_effort.is_open() || s.settings.preset_speed.is_open())
+        {
+            s.settings.preset_effort.close();
+            s.settings.preset_speed.close();
+            return true;
+        }
         if matches!(s.modal, ActiveModal::ModuleSettings { .. })
             && let Some(open) = s.settings.module_form.pickers.values_mut().find(|p| p.is_open())
         {

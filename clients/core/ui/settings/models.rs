@@ -5,6 +5,7 @@ use crate::icons;
 use crate::model::{DictationState, DictationStatus, DictationUpdate, ModelChoice, ModelPreset, ModelSelection};
 use crate::state::{ActivePopover, AppState, short_model_name};
 use crate::ui::preset_picker::{self, PresetPickerConfig, PresetPickerReset};
+use nako_rune_ui::dropdown_trigger;
 use rune::{Color, El, ScrollSpec, TextEdit, col, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover,
@@ -62,7 +63,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             })
             .unwrap_or_else(|| "Loading...".to_owned())
     };
-    let def_trigger = pill_trigger(
+    let def_trigger = dropdown_trigger(
         "default-model-trigger",
         "Choose default preset",
         def_label,
@@ -97,7 +98,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let judge_label = judge_preset
         .map(|p| p.name.clone())
         .unwrap_or_else(|| "Chat's model".to_owned());
-    let judge_trigger = pill_trigger(
+    let judge_trigger = dropdown_trigger(
         "slack-judge-trigger",
         "Choose Slack judge preset",
         judge_label,
@@ -366,34 +367,6 @@ fn replies_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     out
 }
 
-/// A rounded field trigger with a chevron, shared by every picker on this page.
-pub(super) fn pill_trigger(key: &str, a11y: &str, label: String, leading: Option<El>, k: &Kit) -> El {
-    let mut t = row()
-        .key(key)
-        .role("button")
-        .label(a11y)
-        .focusable(true)
-        .center_y()
-        .gap(6.0)
-        .h(30.0)
-        .px(12.0)
-        .radius(15.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_base)
-        .hover_fill(k.c.hover);
-    if let Some(glyph) = leading {
-        t = t.child(glyph);
-    }
-    t.child(
-        text(label)
-            .font(k.ty.text_small)
-            .color(k.c.text_base)
-            .max_w(220.0)
-            .truncate(),
-    )
-    .child(icon(&icons::CHEVRON_DOWN, 12.0).color(k.c.icon_muted))
-}
-
 /// Opens `which` unless it's already open; returns whether it's now open.
 fn toggle_popover(s: &mut AppState, which: ActivePopover) -> bool {
     let next = s.popover != which;
@@ -417,7 +390,7 @@ struct Dropdown {
 
 fn dropdown(s: &AppState, k: &Kit, layer: &mut Vec<El>, d: Dropdown) -> El {
     let which = d.popover.clone();
-    let trigger = pill_trigger(&format!("{}-trigger", d.key), d.a11y, d.label, None, k)
+    let trigger = dropdown_trigger(&format!("{}-trigger", d.key), d.a11y, d.label, None, k)
         .on_press(move |s: &mut AppState| {
             toggle_popover(s, which.clone());
         });
@@ -556,7 +529,7 @@ fn dictation_model_row(
     }
 
     let open = matches!(s.popover, ActivePopover::DictationModelPicker);
-    let trigger = pill_trigger(
+    let trigger = dropdown_trigger(
         "dictation-model-trigger",
         "Choose dictation model",
         current_label,

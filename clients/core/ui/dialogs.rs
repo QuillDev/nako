@@ -2,8 +2,9 @@ use crate::backend::BackendCmd;
 use crate::contracts::ProviderKind;
 use crate::icons;
 use crate::model::{
-    AppUpdateState, ProviderInfo, SecretInfo, SnoozePresetKind, format_datetime, format_short_age,
-    format_snooze_time, note_title, snooze_presets, update_label,
+    AppUpdateState, ModelPresetPick, ProviderInfo, SecretInfo, SnoozePresetKind, format_datetime,
+    format_short_age, format_snooze_time, model_provider_key, note_title, snooze_presets,
+    update_label,
 };
 use crate::state::{
     ActiveModal, ActivePopover, AppState, ModelConfirmState, SearchRow, SearchSection, short_model_name,
@@ -11,11 +12,12 @@ use crate::state::{
 use crate::theme::{danger_submit_kit, group_color};
 use crate::ui::modal::Modal;
 use crate::ui::{is_phone, skeleton};
+use nako_rune_ui::dropdown;
 use rune::{Color, Cx, El, Key, ScrollSpec, Span, SurfaceFit, TextEdit, col, el, icon, row, text};
 use rune_kit::search::Fold;
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl,
-    Menu, MenuItem, Placement, TextArea, TextInput,
+    Button, ButtonVariant, ComboboxOption, ComboboxState, ControlSize, IconButton,
+    IconButtonVariant, Kit, Menu, MenuItem, Placement, TextArea, TextInput,
 };
 
 pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
@@ -475,8 +477,9 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                         {
                             continue;
                         }
-                        let active =
-                            preset.pick.model == *m && preset.pick.provider == prov.provider;
+                        let active = preset.pick.model == *m
+                            && model_provider_key(&preset.pick.provider)
+                                == model_provider_key(&prov.provider);
                         let p = prov.provider.clone();
                         let mn = m.clone();
                         let mut r = row()
@@ -496,9 +499,8 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                             })
                             .hover_fill(if active { k.c.pressed } else { k.c.hover })
                             .on_press(move |s: &mut AppState| {
-                                if let ActiveModal::EditPreset(ref mut ed) = s.modal {
-                                    ed.pick.provider = p.clone();
-                                    ed.pick.model = mn.clone();
+                                if !active && let ActiveModal::EditPreset(ref mut ed) = s.modal {
+                                    ed.pick.select_model(&p, &mn, s.default_model.as_ref());
                                 }
                             });
                         if let Some(mark) = icons::provider_mark(s, &prov.provider, 13.0, k) {
@@ -519,21 +521,8 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 }
             }
 
-            let effort_opts = ["", "low", "medium", "high"];
-            let effort_labels = ["default", "low", "medium", "high"];
-            let effort_idx = effort_opts.iter().position(|&o| o == preset.pick.effort);
-            let effort_seg = SegmentedControl::new(&effort_labels, effort_idx)
-                .label("Effort")
-                .fit()
-                .on_pick(move |s: &mut AppState, i, _| {
-                    if let ActiveModal::EditPreset(ref mut ed) = s.modal
-                        && let Some(&val) = effort_opts.get(i)
-                    {
-                        ed.pick.effort = val.to_owned();
-                    }
-                })
-                .build(k);
-
+            let model = preset.pick.catalog_model(s.default_model.as_ref());
+            let mut menus = Vec::new();
             let body = col()
                 .w_full()
                 .gap(10.0)
@@ -571,14 +560,30 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                         .build(k),
                 )
                 .child(model_list)
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .child(text("Effort").font(k.ty.small_medium).color(k.c.text_muted))
-                        .child(effort_seg),
-                )
+                .children(model.filter(|m| !m.efforts.is_empty()).map(|m| {
+                    preset_row(
+                        k,
+                        &mut menus,
+                        "Effort",
+                        &m.efforts,
+                        &preset.pick.effort,
+                        &s.settings.preset_effort,
+                        |s| &mut s.settings.preset_effort,
+                        |p| &mut p.effort,
+                    )
+                }))
+                .children(model.filter(|m| m.speeds.len() > 1).map(|m| {
+                    preset_row(
+                        k,
+                        &mut menus,
+                        "Speed",
+                        &m.speeds,
+                        &preset.pick.speed,
+                        &s.settings.preset_speed,
+                        |s| &mut s.settings.preset_speed,
+                        |p| &mut p.speed,
+                    )
+                }))
                 .child(
                     TextArea::new(&s.settings.preset_instructions_input)
                         .width(None)
@@ -614,6 +619,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .footer(footer)
                 .on_close(|s: &mut AppState| s.close_preset_editor())
                 .build(k, cx, layer);
+            layer.extend(menus);
         }
 
         // 6b. Manage presets: the full list, so the Models page never grows with it.
@@ -901,6 +907,36 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
             }
         }
     }
+}
+
+fn preset_row(
+    k: &Kit,
+    menus: &mut Vec<El>,
+    label: &str,
+    options: &[String],
+    selected: &str,
+    state: &ComboboxState,
+    access: fn(&mut AppState) -> &mut ComboboxState,
+    field: fn(&mut ModelPresetPick) -> &mut String,
+) -> El {
+    let choices: Vec<_> = std::iter::once(ComboboxOption::new("", "default"))
+        .chain(options.iter().map(|v| ComboboxOption::new(v, v)))
+        .collect();
+    let select = dropdown(k, &format!("preset-{label}"), label, Some(selected), state, &choices, access)
+        .configure(|menu| {
+            menu.menu_width(200.0).on_choose(move |s, value, _| {
+                if let ActiveModal::EditPreset(ed) = &mut s.modal {
+                    value.clone_into(field(&mut ed.pick));
+                }
+            })
+        })
+        .build(k, menus);
+    row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .child(text(label).font(k.ty.small_medium).color(k.c.text_muted))
+        .child(select)
 }
 
 fn build_provider_detail_dialog(

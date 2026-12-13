@@ -573,6 +573,35 @@ impl From<ModelPreset> for SaveModelPreset {
     }
 }
 
+impl ModelPresetPick {
+    pub fn catalog_model<'a>(
+        &self,
+        default: Option<&'a ModelChoice>,
+    ) -> Option<&'a crate::contracts::CatalogModel> {
+        let key = model_provider_key(&self.provider);
+        default?
+            .providers
+            .as_ref()?
+            .iter()
+            .find(|p| model_provider_key(&p.provider) == key)?
+            .catalog
+            .iter()
+            .find(|m| m.id == self.model)
+    }
+
+    pub fn select_model(&mut self, provider: &str, model: &str, default: Option<&ModelChoice>) {
+        provider.clone_into(&mut self.provider);
+        model.clone_into(&mut self.model);
+        let options = self.catalog_model(default);
+        if !options.is_some_and(|m| m.efforts.contains(&self.effort)) {
+            self.effort.clear();
+        }
+        if !options.is_some_and(|m| m.speeds.len() > 1 && m.speeds.contains(&self.speed)) {
+            self.speed.clear();
+        }
+    }
+}
+
 impl ModelPreset {
     pub fn details(&self) -> String {
         let mut parts = vec![self.pick.model.clone()];

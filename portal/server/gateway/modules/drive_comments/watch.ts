@@ -25,7 +25,7 @@ const WatchedFileSchema = z.object({
 const CheckSchema = z.object({ checked_at: z.number().nullable(), error: z.string().nullable() });
 export type WatchedFile = z.infer<typeof WatchedFileSchema> & z.infer<typeof CheckSchema> & { url: string };
 
-export type CommentBackend = Pick<RealGoogleBackend, "getFileMeta" | "listComments" | "accountEmail" | "sharedDriveIds" | "getStartPageToken" | "listChanges" | "watchChanges" | "sharedWithMe" | "eventRequest">;
+export type CommentBackend = Pick<RealGoogleBackend, "getFileMeta" | "listFolderChildren" | "listComments" | "accountEmail" | "sharedDriveIds" | "getStartPageToken" | "listChanges" | "watchChanges" | "sharedWithMe" | "eventRequest">;
 
 /** Reads a profile's Drive, or null when it isn't signed in. */
 export type CommentSource = (profileHome: string) => CommentBackend | null;

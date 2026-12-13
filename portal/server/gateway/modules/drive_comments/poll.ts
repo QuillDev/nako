@@ -5,7 +5,7 @@ export type Discovery = { userOnly?: boolean; changed: (file?: DriveFileMeta) =>
 
 function discoverChange(change: DriveChange, discovery: Discovery) {
   if (change.changeType === "drive" || change.removed || change.file?.trashed) discovery.changed();
-  else if (change.file?.sharedWithMeTime) discovery.changed(change.file);
+  else if (change.file?.sharedWithMeTime || change.file?.parents?.length) discovery.changed(change.file);
 }
 
 /** Changes missed by the user feed can appear only in a shared drive's own feed. Never advance

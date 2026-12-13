@@ -93,6 +93,8 @@ test("a 0.3.12 home updated straight to this release keeps its database, setting
 
 test("a database that already held settings keeps them over any old config.yaml, explicit offs stay off, and new homes turn nothing on", async () => {
   const home = mkdtempSync(join(tmpdir(), "nako-upgraded-"));
+  mkdirSync(join(home, "desktops", "main"), { recursive: true });
+  writeFileSync(join(home, "desktops", "main", "env"), "PINNED=1\n");
   mkdirSync(join(home, "profiles", "work"), { recursive: true });
   writeFileSync(join(home, "config.yaml"), `database:\n  url: ${join(home, "gone.db")}\nmodel:\n  provider: anthropic\n  default: stale\n`);
   writeFileSync(join(home, "profiles", "work", "config.yaml"), "model:\n  default: stale\n");
@@ -109,11 +111,12 @@ test("a database that already held settings keeps them over any old config.yaml,
 
   expect(nako(home, "status")).toContain(join(home, "state.db"));
   await start();
-  expect(config(home)).toEqual({ terminal: { cwd: "/w" }, modules: { slack: { enabled: false }, discord: { enabled: true } } });
+  expect(config(home)).toEqual({ terminal: { cwd: "/w" }, modules: { slack: { enabled: false }, discord: { enabled: true }, desktops: { enabled: true } } });
   expect(config(home, "work")).toEqual({});
 
   // A module the user removes after the upgrade isn't turned back on by the next start.
   nako(home, "config", "unset", "modules.discord");
+  nako(home, "config", "unset", "modules.desktops");
   await start();
   expect(config(home)).toEqual({ terminal: { cwd: "/w" }, modules: { slack: { enabled: false } } });
 

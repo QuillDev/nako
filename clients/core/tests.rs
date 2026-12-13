@@ -128,7 +128,6 @@ fn interactive_navigation_sidebar_docs_and_all_settings_pages() {
         SettingsPage::Performance,
         SettingsPage::Usage,
         SettingsPage::Logs,
-        SettingsPage::Desktops,
         SettingsPage::Environments,
     ];
     for page in all_pages {

@@ -13,6 +13,7 @@ type Target = { id: string; type: string; url: string; title: string; webSocketD
 /** Minimal Chrome DevTools Protocol driver: one page connection at a time, Chrome launched on demand. */
 export class CdpBrowser {
   readonly #endpoint: string;
+  readonly #desktop: boolean;
   readonly #profileDir: string;
   readonly #chromePath: string | undefined;
   #ws: WebSocket | null = null;
@@ -22,7 +23,8 @@ export class CdpBrowser {
   readonly #waiters = new Map<string, Set<() => void>>();
   #launched: ReturnType<typeof Bun.spawn> | null = null;
 
-  constructor(options: { endpoint?: string; profileHome: string; chromePath?: string }) {
+  constructor(options: { endpoint?: string; profileHome: string; chromePath?: string; desktop?: boolean }) {
+    this.#desktop = Boolean(options.desktop);
     this.#endpoint = (options.endpoint ?? "http://127.0.0.1:9222").replace(/\/$/, "");
     this.#profileDir = join(options.profileHome, "browser", "chrome-profile");
     this.#chromePath = options.chromePath;
@@ -45,6 +47,7 @@ export class CdpBrowser {
 
   async #ensureChrome(): Promise<void> {
     if (await this.#reachable()) return;
+    if (this.#desktop) throw new Error("Desktop Chrome is not reachable. Open the desktop first.");
     let chrome = this.#chromePath ?? ["google-chrome", "chromium", "chromium-browser", "google-chrome-stable"].map(which).find(Boolean);
     if (!chrome) {
       for (const root of [join(this.#profileDir, "..", "..", "tools"), join(homedir(), ".nako", "tools"), join(homedir(), ".hermes", "tools")]) {
@@ -224,7 +227,7 @@ export type BrowserDeps = {
   endpoint?: string;
   chromePath?: string;
   /** The CDP url of a Nako desktop by name (and marks it used), or null when there is none. */
-  desktopEndpoint?: (name: string) => string | null | Promise<string | null>;
+  desktopEndpoint?: (name: string, sessionId: string) => Promise<{ endpoint: string; instance: string } | null>;
 };
 
 /** Live browser connections and their code workers, so the host can close them on exit. */
@@ -245,11 +248,13 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
   const pool = sessions.pool;
   const screenshots = new Map<string, string[]>();
   const workspace = join(deps.profileHome, "browser", "workspace");
+  const desktopSessions = new Map<string, string>();
   const browserFor = (session: string, endpoint?: string) => {
-    let b = browsers.get(session);
+    const key = endpoint ? `desktop:${session}` : `browser:${session}`;
+    let b = browsers.get(key);
     if (!b) {
-      b = new CdpBrowser({ endpoint: endpoint ?? deps.endpoint ?? process.env.NAKO_BROWSER_CDP_URL, profileHome: deps.profileHome, chromePath: deps.chromePath });
-      browsers.set(session, b);
+      b = new CdpBrowser({ desktop: Boolean(endpoint), endpoint: endpoint ?? deps.endpoint ?? process.env.NAKO_BROWSER_CDP_URL, profileHome: deps.profileHome, chromePath: deps.chromePath });
+      browsers.set(key, b);
     }
     return b;
   };
@@ -265,15 +270,26 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
       desktop: z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/).optional(),
       timeout_s: z.number().int().min(1).max(1800).default(300),
     }),
-    execute: async ({ code, language, session: named, desktop, timeout_s }) => {
+    execute: async ({ code, language, session: named, desktop, timeout_s }, ctx) => {
+      let session = named;
       let endpoint: string | undefined;
       if (desktop) {
-        const found = await deps.desktopEndpoint?.(desktop);
+        const found = await deps.desktopEndpoint?.(desktop, ctx.sessionId);
         if (!found) return { error: `no desktop ${desktop}; open it with the desktop tool first` };
-        endpoint = found;
+        // Names and ports can both be reused after deletion. Keep workers only for this allocation.
+        endpoint = found.endpoint;
+        session = `desktop.${desktop}-${new URL(endpoint).port}-${found.instance}`;
+        const previous = desktopSessions.get(desktop);
+        if (previous && previous !== session) {
+          browsers.get(`desktop:${previous}`)?.close();
+          browsers.delete(`desktop:${previous}`);
+          for (const lang of ["python", "bun"]) {
+            pool.reset(`${previous}:${lang}`);
+            screenshots.delete(`${previous}:${lang}`);
+          }
+        }
+        desktopSessions.set(desktop, session);
       }
-      // Keyed by port too, so a desktop purged and opened again on another slot gets a fresh connection.
-      const session = desktop && endpoint ? `desk-${desktop}-${new URL(endpoint).port}` : named;
       const browser = browserFor(session, endpoint);
       const dir = join(workspace, session);
       mkdirSync(dir, { recursive: true });

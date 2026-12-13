@@ -53,6 +53,7 @@ pub fn header(
             })
             .unwrap_or_else(|| "Chat".to_owned()),
         ActiveRoute::Settings(page) => format!("Settings · {}", page.label()),
+        ActiveRoute::Desktops => "Desktops".to_owned(),
         ActiveRoute::Docs => "Docs".to_owned(),
     };
 
@@ -60,6 +61,7 @@ pub fn header(
         ActiveRoute::Chat(id) => format!("{}/#/c/{id}", s.origin_str()),
         ActiveRoute::NewChat => format!("{}/#/new", s.origin_str()),
         ActiveRoute::Settings(_) => format!("{}/#/settings", s.origin_str()),
+        ActiveRoute::Desktops => format!("{}/#/desktops", s.origin_str()),
         ActiveRoute::Docs => format!("{}/#/docs", s.origin_str()),
     };
 
@@ -444,7 +446,7 @@ pub fn body(s: &AppState, k: &Kit, cx: &Cx<AppState>, _layer: &mut Vec<El>) -> E
                 outer.child(empty_new_chat(s, k, true, phone))
             }
         }
-        ActiveRoute::Settings(_) | ActiveRoute::Docs => outer,
+        ActiveRoute::Settings(_) | ActiveRoute::Desktops | ActiveRoute::Docs => outer,
     }
 }
 
@@ -1607,7 +1609,7 @@ fn portal_link_style(
                 LinkPaint::new().color(text_base).underline(hover_ul),
             ))
         }
-        PortalTarget::NewChat | PortalTarget::Docs { .. } | PortalTarget::Settings(_) => None,
+        PortalTarget::NewChat | PortalTarget::Desktops | PortalTarget::Docs { .. } | PortalTarget::Settings(_) => None,
     }
 }
 
@@ -1619,6 +1621,7 @@ fn portal_link_help(url: &str, refs: &RefLookup) -> Option<String> {
         }),
         PortalTarget::Group(id) => Some(format!("Open group · {}", refs.group_label(&id))),
         PortalTarget::NewChat => Some("Open new chat".to_owned()),
+        PortalTarget::Desktops => Some("Open desktops".to_owned()),
         PortalTarget::Docs { .. } => Some("Open docs".to_owned()),
         PortalTarget::Settings(page) => Some(format!("Open Settings · {}", page.label())),
     }

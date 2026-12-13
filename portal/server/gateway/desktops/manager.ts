@@ -7,6 +7,7 @@
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { z } from "zod";
 import { run, which } from "../../../../agent/src/tools/shared.ts";
 
 export type DesktopsConfig = {
@@ -35,14 +36,25 @@ export type DesktopsConfig = {
   novnc_dir?: string;
 };
 
+export const desktopLabels = z.object({
+  task: z.string().trim().min(1).max(120).refine((v) => !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(v), "Use a single line").optional(),
+  stack: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/).optional(),
+});
+type DesktopLabels = z.infer<typeof desktopLabels>;
+type OpenOptions = DesktopLabels & { createOnly?: boolean };
+
 export type Desktop = {
   name: string;
+  instance?: string;
   kind: string;
   display: number | null;
   vncPort: number | null;
   viewerPort: number;
   cdpPort: number;
   owner: string | null;
+  task?: string | null;
+  stack?: string | null;
+  pinned?: boolean;
   createdAt: number | null;
   lastUsed: number | null;
   target: string;
@@ -176,6 +188,35 @@ export function findSessionCommand(configured?: string): string | null {
 
 const bin = (name: string) => which(name) ?? `/usr/bin/${name}`;
 
+const previews = new Map<string, Promise<string | null>>();
+
+async function capturePreview(d: Desktop, prefix: string): Promise<string | null> {
+  const env: NodeJS.ProcessEnv = { ...process.env, MAGICK_THREAD_LIMIT: "1" };
+  let cmd: string[];
+  if (d.kind === "x11") {
+    if (d.display === null) return null;
+    env.DISPLAY = `:${d.display}`;
+    cmd = ["import", "-silent", "-window", "root", "-thumbnail", "480x480>", "-strip", "-quality", "65", "jpeg:-"];
+  } else {
+    // Custom Wayland units publish their socket name here. Never fall back to the host display.
+    if (!env.XDG_RUNTIME_DIR) return null;
+    const socket = readFileSync(join(env.XDG_RUNTIME_DIR, `${prefix}-${d.name}.wl`), "utf8").trim();
+    if (!/^[a-zA-Z0-9_-]+$/.test(socket)) return null;
+    env.WAYLAND_DISPLAY = socket;
+    cmd = ["grim", "-s", "0.25", "-t", "jpeg", "-q", "65", "-"];
+  }
+  const limit = 128 * 1024;
+  const proc = Bun.spawn(cmd, { env, stdout: "pipe", stderr: "ignore", timeout: 2_000, killSignal: "SIGKILL", maxBuffer: limit });
+  const [bytes, code] = await Promise.all([Bun.readableStreamToBytes(proc.stdout), proc.exited]);
+  if (code !== 0 || !bytes.length || bytes.length > limit) return null;
+  const image = new Bun.Image(bytes);
+  const { format, width, height } = await image.metadata();
+  if (format !== "jpeg") return null;
+  if (width <= 480 && height <= 480) return Buffer.from(bytes).toString("base64");
+  const resized = await image.resize(480, 480, { fit: "inside" }).jpeg({ quality: 65 }).buffer();
+  return resized.length <= limit ? resized.toString("base64") : null;
+}
+
 export class DesktopManager {
   readonly root: string;
   readonly unitDir: string;
@@ -212,14 +253,19 @@ export class DesktopManager {
     if (!existsSync(path)) return null;
     const env = parseEnv(readFileSync(path, "utf8"));
     const kind = env.KIND ?? "x11";
+    const task = env.DESK_TASK_B64 ? Buffer.from(env.DESK_TASK_B64, "base64url").toString() : undefined;
     return {
       name,
       kind,
+      instance: z.uuid().safeParse(env.DESK_ID).data,
       display: num(env.DISP),
       vncPort: num(env.VNC_PORT),
       viewerPort: num(env.NOVNC_PORT) ?? 0,
       cdpPort: num(env.CDP_PORT) ?? 0,
       owner: env.OWNER_SESSION || null,
+      task: desktopLabels.shape.task.safeParse(task).data ?? null,
+      stack: desktopLabels.shape.stack.safeParse(env.DESK_STACK).data ?? null,
+      pinned: env.PINNED === "1",
       createdAt: num(env.CREATED_AT),
       lastUsed: num(env.LAST_USED),
       target: env.TARGET || `${this.prefix}@${name}.target`,
@@ -306,7 +352,7 @@ export class DesktopManager {
     }
   }
 
-  async #allocate(name: string, owner: string | null): Promise<Desktop> {
+  async #allocate(name: string, owner: string | null, { task, stack }: DesktopLabels): Promise<Desktop> {
     await sweepStaleDisplays();
     const taken = this.list();
     const displays = new Set(taken.map((d) => d.display));
@@ -320,10 +366,11 @@ export class DesktopManager {
       if (existsSync(`/tmp/.X11-unix/X${display}`) || lockAlive(`/tmp/.X${display}-lock`)) continue;
       if (!(await portFree(vnc)) || !(await portFree(viewer)) || !(await portFree(cdp))) continue;
       const dir = this.#dir(name);
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      mkdirSync(dir, { mode: 0o700 });
       const now = String(Math.floor(Date.now() / 1000));
       this.#update(name, {
         DESK_NAME: name,
+        DESK_ID: crypto.randomUUID(),
         KIND: "x11",
         DISP: String(display),
         VNC_PORT: String(vnc),
@@ -335,7 +382,9 @@ export class DesktopManager {
         WEB: join(this.root, "web"),
         CREATED_AT: now,
         LAST_USED: now,
-        OWNER_SESSION: owner,
+        OWNER_SESSION: task ? null : owner,
+        DESK_TASK_B64: task ? Buffer.from(task).toString("base64url") : null,
+        DESK_STACK: stack ?? null,
       });
       return this.read(name)!;
     }
@@ -415,11 +464,30 @@ export class DesktopManager {
     if (res.exitCode !== 0) throw new Error(`systemctl --user ${args.join(" ")}: ${res.stderr.trim() || res.stdout.trim()}`);
   }
 
+  async #resolve(name: string, owner: string | null, options: OpenOptions): Promise<Desktop> {
+    const { task, stack } = desktopLabels.parse(options);
+    const d = this.read(name);
+    if (!d) {
+      if (options.createOnly === false) throw new Error("No desktop with that name");
+      // Never put profiles under the viewer's public web root or take over another folder.
+      if (name === "web" || existsSync(this.#dir(name))) throw new Error(`Desktop name "${name}" is reserved; choose another name`);
+      return this.#allocate(name, owner, { task, stack });
+    }
+    if (options.createOnly) throw new Error(`Desktop "${name}" already exists`);
+    if (owner && !task && owner !== d.owner) throw new Error(`${name} doesn't belong to this chat`);
+    if (task && (d.pinned || d.owner || d.task !== task)) throw new Error(`${name} doesn't belong to task "${task}"`);
+    if (stack && d.stack !== stack) {
+      if (d.stack || d.pinned || (!owner && !task)) throw new Error(`Cannot attach ${name} to stack "${stack}"; open with the matching task or choose a different desktop`);
+      this.#update(name, { DESK_STACK: stack });
+      d.stack = stack;
+    }
+    return d;
+  }
+
   /** Creates the desktop when it doesn't exist, starts it, publishes its viewer and waits for Chrome. */
-  async open(name: string, owner: string | null): Promise<DesktopStatus> {
+  async open(name: string, owner: string | null, options: OpenOptions = {}): Promise<DesktopStatus> {
     desktopName(name);
-    let d = this.read(name);
-    if (!d) d = await this.#locked(async () => this.read(name) ?? (await this.#allocate(name, owner)));
+    const d = await this.#locked(() => this.#resolve(name, owner, options));
     if (d.kind === "x11") {
       this.#ensureWeb();
       if (this.writeUnits()) await this.#systemctl("daemon-reload");
@@ -439,7 +507,9 @@ export class DesktopManager {
   }
 
   setOwner(name: string, owner: string | null) {
-    if (!this.read(name)) throw new Error(`no desktop ${name}`);
+    const d = this.read(name);
+    if (!d) throw new Error(`no desktop ${name}`);
+    if (d.task || d.pinned) throw new Error(`${name} is persistent`);
     this.#update(name, { OWNER_SESSION: owner });
   }
 
@@ -455,12 +525,28 @@ export class DesktopManager {
   }
 
   /** Stops the desktop and deletes its folder, Chrome profile included. */
-  async purge(name: string): Promise<void> {
+  async purge(name: string, expectedOwner?: string): Promise<void> {
+    await this.#locked(async () => {
+      const d = this.read(name);
+      if (!d) throw new Error(`no desktop ${name}`);
+      if (d.pinned) throw new Error(`${name} is pinned`);
+      if (expectedOwner && (d.task || d.owner !== expectedOwner)) throw new Error(`${name} no longer belongs to this chat`);
+      await this.stop(name);
+      if (this.config.unexpose_command) await run(fill(this.config.unexpose_command, d).split(/\s+/).filter(Boolean), { timeoutMs: 30_000 }).catch(() => null);
+      rmSync(this.#dir(name), { recursive: true, force: true });
+    });
+  }
+
+  /** Share concurrent captures but never cache a frame or reset the idle timer. */
+  async preview(name: string): Promise<string | null> {
     const d = this.read(name);
-    if (!d) throw new Error(`no desktop ${name}`);
-    await this.stop(name);
-    if (this.config.unexpose_command) await run(fill(this.config.unexpose_command, d).split(/\s+/).filter(Boolean), { timeoutMs: 30_000 }).catch(() => null);
-    rmSync(this.#dir(name), { recursive: true, force: true });
+    if (!d) return null;
+    const key = this.#envPath(name);
+    const pending = previews.get(key);
+    if (pending) return pending;
+    const frame = capturePreview(d, this.prefix).catch(() => null).finally(() => previews.delete(key));
+    previews.set(key, frame);
+    return frame;
   }
 
   async screenshot(name: string, out: string): Promise<string> {
@@ -474,11 +560,17 @@ export class DesktopManager {
 }
 
 export type ChatLiveness = {
-  /** The chat's live session after following handoffs; null when the chat is gone or finished. */
-  live(sessionId: string): Promise<{ id: string } | null>;
+  /** The chat's live session after following handoffs; null when finished, undefined for another profile. */
+  live(sessionId: string): Promise<{ id: string } | null | undefined>;
   /** Unix seconds of the chat's newest message. */
   lastActivity(sessionId: string): Promise<number | null>;
 };
+
+export async function assertDesktopAccess(d: Desktop, sessionId: string, chats?: Pick<ChatLiveness, "live">) {
+  if (d.owner && d.owner !== sessionId && (await chats?.live(d.owner))?.id !== sessionId) {
+    throw new Error(`${d.name} belongs to another chat`);
+  }
+}
 
 export type ReapResult = { stopped: string[]; purged: string[] };
 
@@ -489,10 +581,11 @@ export type ReapResult = { stopped: string[]; purged: string[] };
 export async function reapDesktops(manager: DesktopManager, chats: ChatLiveness, now = Date.now() / 1000): Promise<ReapResult> {
   const result: ReapResult = { stopped: [], purged: [] };
   for (const d of manager.list()) {
-    if (!d.owner) continue;
+    if (!d.owner || d.task || d.pinned) continue;
     const live = await chats.live(d.owner);
+    if (live === undefined) continue;
     if (!live) {
-      await manager.purge(d.name).then(() => result.purged.push(d.name), (e: unknown) => console.error(`desktops: couldn't purge ${d.name}`, e));
+      await manager.purge(d.name, d.owner).then(() => result.purged.push(d.name), (e: unknown) => console.error(`desktops: couldn't purge ${d.name}`, e));
       continue;
     }
     if (manager.idleSeconds <= 0) continue;

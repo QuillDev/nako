@@ -45,7 +45,6 @@ const NAV_GROUPS: &[(&str, &[(SettingsPage, &Icon)])] = &[
     (
         "Machines",
         &[
-            (SettingsPage::Desktops, &icons::MONITOR),
             (SettingsPage::Environments, &icons::BOXES),
         ],
     ),
@@ -64,16 +63,6 @@ pub fn view(
 
     let mut trailing = Vec::new();
     if show_detail {
-        if phone && page == SettingsPage::Desktops {
-            trailing.push(
-                IconButton::new(&icons::PLUS)
-                    .variant(IconButtonVariant::Ghost)
-                    .label("New desktop")
-                    .on_press(|s: &mut AppState| s.open_create_desktop())
-                    .build(k)
-                    .key("desktops-new-btn-mobile"),
-            );
-        }
         trailing.push(
             IconButton::new(&icons::REFRESH)
                 .variant(IconButtonVariant::Ghost)
@@ -123,36 +112,12 @@ pub fn view(
     }
 
     if !phone {
-        if page == SettingsPage::Desktops {
-            content_col = content_col.child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .pb(6.0)
-                    .child(
-                        text(page.label())
-                            .font(k.ty.body_medium)
-                            .color(k.c.text_base),
-                    )
-                    .child(
-                        Button::new("New")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Small)
-                            .leading(icon(&icons::PLUS, 13.0).color(k.c.icon_base))
-                            .on_press(|s: &mut AppState| s.open_create_desktop())
-                            .build(k)
-                            .key("desktops-new-btn"),
-                    ),
-            );
-        } else {
-            content_col = content_col.child(
-                text(page.label())
-                    .font(k.ty.body_medium)
-                    .color(k.c.text_base)
-                    .pb(6.0),
-            );
-        }
+        content_col = content_col.child(
+            text(page.label())
+                .font(k.ty.body_medium)
+                .color(k.c.text_base)
+                .pb(6.0),
+        );
     }
 
     if let Some(ref err) = s.banner_error {
@@ -226,7 +191,6 @@ pub fn view(
         SettingsPage::Secrets => integrations::secrets_page(s, k),
         SettingsPage::Mcp => integrations::mcp_page(s, k),
         SettingsPage::Modules => modules::modules_page(s, k),
-        SettingsPage::Desktops => integrations::desktops_page(s, k),
         SettingsPage::Environments => integrations::environments_page(s, k),
     };
     content_col = content_col.child(page_body.key(format!("settings-page-{}", page.label())));

@@ -7,7 +7,11 @@ import type { Vote } from "../../../../agent/src/db/votes.ts";
 import type { InboundAccepted, InboundMessage, SlackJudgeInput, SlackVerdict, TurnOutput, TurnSink } from "../runtime.ts";
 import type { ModuleMcpServer } from "../../../../agent/src/mcp/manager.ts";
 import type { RegisteredTool } from "../../../../agent/src/tools/registry.ts";
+import type { ChatLiveness } from "../desktops/manager.ts";
 
+export { reapDesktops } from "../desktops/manager.ts";
+export { desktopManager } from "../desktops/reaper.ts";
+export { createDesktopTools } from "../tools/desktop.ts";
 export { DOC_MIME, type DriveComment, type DriveCommentReply, type DriveFileMeta, googleBackendFor, RealGoogleBackend, SHEET_MIME, SLIDES_MIME } from "../docs/google.ts";
 export { DEFAULT_ERP_API_URL, DEFAULT_ERP_SERVER_NAME, erpBaseUrl } from "../docs/erp.ts";
 export type { FetchLike } from "../docs/http.ts";
@@ -86,6 +90,8 @@ export type ModuleStore = {
 export type ModuleActions<S = Record<string, unknown>> = {
   readonly profile: string;
   readonly profileHome: string;
+  readonly rootHome: string;
+  readonly chatLiveness: ChatLiveness;
   readonly settings: S;
   readonly store: ModuleStore;
   /** A vault secret one of this module's `secret` settings names. */
@@ -149,7 +155,7 @@ export type NakoModule<T extends z.ZodObject = z.ZodObject> = {
   mcp?: (ctx: ModuleActions<z.output<T>>, config: AppConfig, enabled: boolean) => ModuleMcpServer;
   tools?: (ctx: ModuleActions<z.output<T>>) => RegisteredTool[];
   /** What Portal's own pages can ask of it. */
-  methods?: (ctx: ModuleActions<z.output<T>>) => Record<string, (...args: unknown[]) => Promise<unknown>>;
+  methods?: (ctx: ModuleActions<z.output<T>>, config: AppConfig) => Record<string, (...args: unknown[]) => Promise<unknown>>;
   /** Text added to the system prompt of a chat; the module checks the chat's source itself. */
   prompt?: (ctx: ModuleActions<z.output<T>>, chat: ModuleChat) => string | undefined | Promise<string | undefined>;
   /** Whether a chat gets only guest tools and no owner-only instructions; asked whether or not the module is on. */

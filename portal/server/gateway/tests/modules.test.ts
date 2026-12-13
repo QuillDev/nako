@@ -7,11 +7,14 @@ import { z } from "zod";
 import { ensureProfileDirs } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { defineModule, defineTool, type ModuleContext } from "../modules/api.ts";
+import { desktops } from "../modules/desktops/index.ts";
 import { erp } from "../modules/erp/index.ts";
 import { ModuleHost } from "../modules/host.ts";
 import { createReview } from "../modules/review/index.ts";
 import { checkWatch, type ReviewContext, Watches } from "../modules/review/watches.ts";
 import { NakoRuntime } from "../runtime.ts";
+import { desktopManager } from "../desktops/reaper.ts";
+import { createBuiltinTools } from "../tools/index.ts";
 import { upgrade } from "../upgrades.ts";
 import { createApi } from "../api.ts";
 import type { Check, GitHub, Item, Pull } from "../modules/review/github.ts";
@@ -84,6 +87,46 @@ test("a module answers its webhook and gives its tools only while it's on, with 
   expect((await w.post("/modules/echo/in", "")).status).toBe(404);
   expect(await w.tools()).toHaveLength(0);
   w.host.stop();
+});
+
+test("a chat can keep using its desktop after handoff, but other chats and turns that outlive the module can't", async () => {
+  const w = await world([desktops]);
+  const { rootHome, runtime } = w;
+  const owner = await w.thread();
+  const next = await runtime.store.handOff(owner.id);
+  if (!next) throw new Error("handoff failed");
+  const dir = join(rootHome, "desktops", "reports");
+  mkdirSync(dir, { recursive: true });
+  const idle = `OWNER_SESSION=${owner.id}\nCDP_PORT=12345\nLAST_USED=1\n`;
+  writeFileSync(join(dir, "env"), idle);
+  await w.host.set("default", "desktops", { enabled: true });
+  const liveConfig = () => runtime.config.get("default");
+  const config = await liveConfig();
+  const tools = createBuiltinTools({ profileHome: rootHome, rootHome, sessions: runtime.store, config, liveConfig });
+  try {
+    tools.registry.registerAll(await w.tools());
+    const ctx = { sessionId: next.id, profileName: "default", profileHome: rootHome, cwd: rootHome };
+    const run = (sessionId: string, code = "console.log(state.report ?? 'empty')") =>
+      tools.registry.call("browser_exec", { desktop: "reports", language: "bun", code }, { ...ctx, sessionId });
+    await run(owner.id, "state.report = 'weekly'");
+    expect(await run(next.id)).toMatchObject({ stdout: "weekly\n" });
+    writeFileSync(join(dir, "env"), idle);
+    const other = await w.thread();
+    expect(await run(other.id)).toMatchObject({ error: expect.stringContaining("another chat") });
+    expect(desktopManager(config, rootHome).read("reports")?.lastUsed).toBe(1);
+    // A newly allocated desktop can have the same name and port as a deleted one.
+    writeFileSync(join(dir, "env"), `OWNER_SESSION=${other.id}\nCDP_PORT=12345\nDESK_ID=${crypto.randomUUID()}\n`);
+    expect(await run(other.id)).toMatchObject({ stdout: "empty\n" });
+    writeFileSync(join(dir, "env"), idle);
+    await w.host.set("default", "desktops", { enabled: false });
+    expect(await run(next.id)).toMatchObject({ error: expect.stringContaining("off") });
+    expect(await tools.registry.call("desktop", { action: "info", name: "missing" }, ctx)).toMatchObject({ error: expect.stringContaining("off") });
+    expect(desktopManager(config, rootHome).read("reports")?.lastUsed).toBe(1);
+  } finally {
+    tools.shutdown();
+    w.host.stop();
+    await runtime.close();
+  }
 });
 
 test("settings a running module can't use are refused and the old ones stay", async () => {

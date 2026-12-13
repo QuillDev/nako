@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { SessionStore } from "../../../../agent/src/db/sessions.ts";
+import { ToolRegistry } from "../../../../agent/src/tools/registry.ts";
+import { createDesktopTools } from "../tools/desktop.ts";
 import { DesktopManager, reapDesktops } from "../desktops/manager.ts";
 import { chatLiveness } from "../desktops/reaper.ts";
 import { checkDesktopDeps } from "../desktops/setup.ts";
@@ -14,6 +16,11 @@ const prefix = `nako-dt${process.pid}`;
 const manager = new DesktopManager({ root, unit_prefix: prefix, display_base: 700, port_base: 27000, max_slots: 10, idle_minutes: 30 }, root);
 const ready = (await checkDesktopDeps(manager)).filter((c) => !c.name.startsWith("screenshots")).every((c) => c.ok);
 const cdpUp = (port: number) => fetch(`http://127.0.0.1:${port}/json/version`).then((r) => r.ok, () => false);
+
+const tools = new ToolRegistry();
+tools.registerAll(createDesktopTools({ profileHome: root, rootHome: root, config: () => ({ desktops: manager.config }) }));
+const desktop = (sessionId: string, name: string, action: string, labels = {}) =>
+  tools.call("desktop", { action, name, ...labels }, { sessionId, profileHome: root, profileName: "default", cwd: root });
 
 afterAll(async () => {
   for (const d of manager.list()) {
@@ -40,6 +47,8 @@ describe.if(ready)("desktops", () => {
     expect(desk.state).toBe("running");
     expect(await cdpUp(desk.cdpPort)).toBe(true);
     expect((await fetch(`http://127.0.0.1:${desk.viewerPort}/vnc.html`)).ok).toBe(true);
+    expect(await desktop("other", "work", "release")).toMatchObject({ error: expect.stringContaining("another chat") });
+    expect(await desktop(chat.id, "work", "open", { task: "Recurring" })).toHaveProperty("error");
     expect(manager.read("work")?.owner).toBe(chat.id);
 
     const chats = chatLiveness(store);
@@ -56,6 +65,20 @@ describe.if(ready)("desktops", () => {
     expect(await reapDesktops(manager, chats)).toEqual({ stopped: [], purged: ["work"] });
     expect(manager.read("work")).toBeNull();
     await db.close();
+  }, 90_000);
+
+  test("a recurring task keeps its desktop and stack across runs, even after the first chat is gone", async () => {
+    const labels = { task: "Weekly reports", stack: "shop-pr-42" };
+    expect(await desktop("first", "reports", "open", labels)).toMatchObject({ state: "running", owner: null, ...labels });
+    expect(await desktop("first", "reports", "release")).toHaveProperty("error");
+    expect(await desktop("first", "reports", "stop")).toEqual({ stopped: "reports" });
+    await reapDesktops(manager, { live: async () => null, lastActivity: async () => null });
+
+    expect(await desktop("next", "reports", "open", { task: "Other" })).toHaveProperty("error");
+    expect(await desktop("next", "reports", "open", { stack: "other" })).toHaveProperty("error");
+    expect(await desktop("next", "reports", "info")).toMatchObject({ state: "stopped", ...labels });
+    expect(await desktop("next", "reports", "open")).toMatchObject({ state: "running", owner: null, ...labels });
+    await manager.purge("reports");
   }, 90_000);
 
   test("desktops nobody owns are never reaped, and can still be purged explicitly", async () => {

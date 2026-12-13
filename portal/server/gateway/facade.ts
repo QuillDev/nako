@@ -28,6 +28,7 @@ const TOOLSETS = {
   browser_vault: "browser",
   preset_manage: "presets",
   browser_exec: "browser",
+  desktop: "browser",
   computer_use: "computer_use",
   image_generate: "image_gen",
   cronjob_manage: "cronjob",
@@ -51,9 +52,10 @@ const TOOLSETS = {
 export function createAgentFacade(runtime: NakoRuntime, options: PortalOptions = {}): AgentRuntimeFacade {
   const { portalDir, portalApiCall, onSendMessage, slackHistory, runCronJob, modules, ...core } = options;
   const state = new PortalStateStore(runtime.database);
+  const createTools = createPortalToolsFactory({ access: runtime.access, portalDir, portalApiCall, onSendMessage, slackHistory, runCronJob });
   return new PortalAgent(runtime, {
     ...core,
-    createTools: createPortalToolsFactory({ access: runtime.access, portalDir, portalApiCall, onSendMessage, slackHistory, runCronJob }),
+    createTools: (deps) => createTools({ ...deps, rootHome: runtime.rootHome }),
     toolsets: TOOLSETS,
     policy: (turn, config) => turnPolicy(runtime, turn, config, modules),
     autoApprove: async ({ session, profile }) => session.source === "portal" && await runtime.store.getKv(`yolo:portal:${profile}:${session.chat_id ?? session.id}`) === "1",

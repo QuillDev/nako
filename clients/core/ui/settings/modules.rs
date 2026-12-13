@@ -61,6 +61,7 @@ pub fn modules_page(s: &AppState, k: &Kit) -> El {
                         .hide_label()
                         .on_toggle(move |s: &mut AppState| {
                             s.send_cmd(BackendCmd::SetModule {
+                                generation: s.settings.modules_generation,
                                 name: toggle.clone(),
                                 enabled: Some(next),
                                 settings: None,

@@ -79,7 +79,7 @@ async function world(existing: DriveComment[] = [], settings = {}) {
   return { other, get ctx() { return got.ctx!; }, source, backend, runtime, host, watched, tick, store, home, clock, comments, inbox, drive, homeMessages };
 }
 
-test("an unwatched file gets its own chat on the first new mention and keeps it for follow-ups", async () => {
+test("a new Drive mention and its follow-ups share one chat and appear once in the gateway log", async () => {
   const w = await world([], { agent_name: "@Pip" });
   const author = { me: true };
   const comments: DriveComment[] = [
@@ -110,6 +110,16 @@ test("an unwatched file gets its own chat on the first new mention and keeps it 
   expect(await chats()).toHaveLength(1);
   expect(await w.homeMessages()).toEqual([]);
   expect((await w.watched.list()).map((f) => f.id)).toEqual([FILE]);
+
+  const view = w.runtime.gatewayView;
+  const { rows } = await view.stream("default", { platform: "drive" });
+  expect(rows.map((r) => [r.channel_name, r.text, r.nako, r.session])).toEqual([
+    ["Financials", "what about the subtitle?", false, chat.id],
+    ["Financials", "Pip here, checked", true, chat.id],
+    ["Financials", "@pIP, check the title?", false, chat.id],
+  ]);
+  const addressed = await view.stream("default", { platform: "drive", to: true });
+  expect(addressed.rows.map((r) => r.message_id)).toEqual(["next", "ask"]);
 });
 
 test("assigning a home overrides the file chat until removed, without replaying either chat's requests", async () => {

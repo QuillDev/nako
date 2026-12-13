@@ -644,10 +644,12 @@ export class PortalLink {
     const rt = this.runtime;
     const db = rt.store.db;
     return {
-      gateway_log: (filters?: Record<string, unknown> | null) => {
+      gateway_log: async (filters?: Record<string, unknown> | null) => {
         const f = filters ?? {};
-        return rt.gatewayView.stream(rt.profile, { platform: strs(f.platform), channel: str(f.channel), user: strs(f.user), kind: str(f.kind),
+        const profile = rt.profile;
+        const page = await rt.gatewayView.stream(profile, { platform: strs(f.platform), channel: str(f.channel), user: strs(f.user), kind: str(f.kind),
           text: str(f.text), to: f.to === true, before: typeof f.before === "number" ? f.before : null });
+        return { ...page, sources: this.#options.modules?.logSources(profile) ?? [] };
       },
       gateway_filters: () => rt.gatewayView.filters(rt.profile),
       gateway_message: async (platform: string, channel: string, messageId: string) => {

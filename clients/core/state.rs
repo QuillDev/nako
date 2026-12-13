@@ -379,6 +379,9 @@ pub struct SettingsState {
     pub log_before: Option<f64>,
     pub log_loading: bool,
     pub log_platform: String,
+    pub log_picker: ComboboxState,
+    pub log_sources: Vec<contracts::GatewayLogSource>,
+    log_generation: u64,
     pub log_kind: String,
     pub log_text: TextEdit,
     pub log_to_nako: bool,
@@ -1961,10 +1964,7 @@ impl AppState {
                     });
                 }
             }
-            SettingsPage::Logs => {
-                self.settings.log_loading = true;
-                self.trigger_gateway_log_load(None);
-            }
+            SettingsPage::Logs => self.trigger_gateway_log_load(None),
             SettingsPage::Providers => {
                 self.send_cmd(BackendCmd::LoadProviders);
             }
@@ -1988,7 +1988,14 @@ impl AppState {
 
     pub fn trigger_gateway_log_load(&mut self, before: Option<f64>) {
         self.settings.log_loading = true;
+        self.settings.log_generation += 1;
+        if before.is_none() {
+            self.settings.log_before = None;
+            self.settings.log_rows.clear();
+            self.settings.log_selected_key = None;
+        }
         self.send_cmd(BackendCmd::LoadGatewayLog {
+            generation: self.settings.log_generation,
             platform: (!self.settings.log_platform.is_empty())
                 .then(|| self.settings.log_platform.clone()),
             kind: (!self.settings.log_kind.is_empty()).then(|| self.settings.log_kind.clone()),
@@ -2337,6 +2344,12 @@ impl AppState {
     }
 
     fn reset_modules(&mut self) {
+        self.settings.log_generation += 1;
+        self.settings.log_sources.clear();
+        self.settings.log_platform.clear();
+        self.settings.log_picker = ComboboxState::default();
+        self.settings.log_rows.clear();
+        self.settings.log_before = None;
         self.settings.modules_generation += 1;
         self.settings.modules = None;
         self.settings.modules_unavailable = false;
@@ -3993,6 +4006,9 @@ impl AppState {
                     self.send_cmd(BackendCmd::LoadProfiles);
                     self.reset_modules();
                     self.load_modules();
+                    if self.route == ActiveRoute::Settings(SettingsPage::Logs) {
+                        self.trigger_gateway_log_load(None);
+                    }
                 }
                 "secrets" => self.send_cmd(BackendCmd::LoadSecrets),
                 "providers" => self.send_cmd(BackendCmd::LoadProviders),
@@ -4018,6 +4034,9 @@ impl AppState {
                     Err(error) => self.banner_error = Some(error),
                 }
                 self.reload_usage_for_profile();
+                if self.route == ActiveRoute::Settings(SettingsPage::Logs) {
+                    self.trigger_gateway_log_load(None);
+                }
             }
             BackendEvent::ProfilesLoaded(p) => {
                 self.settings.profiles = Some(p);
@@ -4134,8 +4153,27 @@ impl AppState {
                     Err(error) => self.banner_error = Some(error),
                 }
             }
-            BackendEvent::GatewayLogLoaded { page, append } => {
+            BackendEvent::GatewayLogLoaded { generation, result, append } => {
+                if generation != self.settings.log_generation {
+                    return;
+                }
                 self.settings.log_loading = false;
+                let page = match result {
+                    Ok(page) => page,
+                    Err(error) => {
+                        self.banner_error = Some(error);
+                        return;
+                    }
+                };
+                self.settings.log_sources = page.sources.unwrap_or_default();
+                let selected = &self.settings.log_platform;
+                if !selected.is_empty() && selected != "portal"
+                    && !self.settings.log_sources.iter().any(|source| source.id == *selected)
+                {
+                    self.settings.log_platform.clear();
+                    self.trigger_gateway_log_load(None);
+                    return;
+                }
                 if append {
                     self.settings.log_rows.extend(page.rows);
                 } else {

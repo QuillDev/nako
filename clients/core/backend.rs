@@ -298,6 +298,7 @@ pub enum BackendCmd {
         grant: String,
     },
     LoadGatewayLog {
+        generation: u64,
         platform: Option<String>,
         kind: Option<String>,
         text: Option<String>,
@@ -633,7 +634,8 @@ pub enum BackendEvent {
     },
     UsageReset(u64, Result<UsageData, String>),
     GatewayLogLoaded {
-        page: GatewayLogPage,
+        generation: u64,
+        result: Result<GatewayLogPage, String>,
         append: bool,
     },
     ProvidersLoaded(Option<Vec<ProviderInfo>>),
@@ -2441,6 +2443,7 @@ async fn run_worker(
             }
 
             BackendCmd::LoadGatewayLog {
+                generation,
                 platform,
                 kind,
                 text,
@@ -2463,10 +2466,8 @@ async fn run_worker(
                             to: to_nako.then(|| "nako".to_owned()),
                             before: before.map(|b| b.to_string()),
                         };
-                        match c.call(api::get_gateway_log(query)).await {
-                            Ok(page) => emit(BackendEvent::GatewayLogLoaded { page, append }),
-                            Err(e) => emit(BackendEvent::Error(e)),
-                        }
+                        let result = c.call(api::get_gateway_log(query)).await;
+                        emit(BackendEvent::GatewayLogLoaded { generation, result, append });
                     });
                 }
             }

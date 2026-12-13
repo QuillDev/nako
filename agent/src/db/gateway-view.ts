@@ -47,7 +47,7 @@ function outcomeOf(decisions: EventRow[]): string | null {
   const last = decisions.at(-1);
   if (!last) return null;
   if (last.detail === "ignored") return last.reason === "no access" ? "No access" : "Ignored";
-  return ({ "judge skip": "Judge skip", "no reply": "No reply", "turn failed": "Failed", turn: "Turn", "joined turn": "Turn",
+  return ({ notify: "Notified", "judge skip": "Judge skip", "no reply": "No reply", "turn failed": "Failed", turn: "Turn", "joined turn": "Turn",
     "judge respond": "Turn", "judge undecided": "Turn", "judge failed": "Turn", "stopped turn": "Stopped" } as Record<string, string>)[last.detail ?? ""] ?? null;
 }
 
@@ -176,7 +176,8 @@ export class GatewayView {
         // Slack DM channel ids start with D; a Discord message from outside a server carries no guild.
         eb.and([eb("platform", "=", "slack"), eb("channel", "like", "D%")]),
         eb.and([eb("platform", "=", "discord"), eb("raw", "not like", '%"guild_id":"%')]),
-        this.#namesNako(),
+        eb("detail", "=", "addressed"),
+        eb.and([eb("platform", "!=", "drive"), this.#namesNako()]),
         ...bots.map((b) => eb.and([eb("platform", "=", b.platform),
           eb.or([`%<@${b.user}>%`, `%<@${b.user}|%`, `%<@!${b.user}>%`].map((p) => eb("text", "like", p)))])),
       ]));
@@ -219,14 +220,14 @@ export class GatewayView {
     const names = await this.#channelNames(profile, logRows.map((r) => [r.platform, r.channel]));
     const rows: StreamRow[] = logRows.map((r) => {
       const about = related.filter((x) => x.platform === r.platform && x.channel === r.channel && (x.target_id === r.message_id || x.message_id === r.message_id));
-      const edits = about.filter((x) => x.kind === "edited" && x.message_id === r.message_id);
+      const edits = r.kind === "sent" && r.platform !== "drive" ? [] : about.filter((x) => x.kind === "edited" && x.message_id === r.message_id);
       const nako = r.kind === "sent";
       return {
         key: `${r.platform}:${r.channel}:${r.message_id}`, platform: r.platform, channel: r.channel,
         channel_name: names.get(channelNameKey(profile, r.platform, r.channel)) ?? null, message_id: r.message_id!, user_id: r.user_id,
-        user_name: nako ? "Nako" : r.user_name, nako, text: (!nako && edits.at(-1)?.text) || r.text || "", at: Number(r.at),
+        user_name: nako ? "Nako" : r.user_name, nako, text: edits.at(-1)?.text || r.text || "", at: Number(r.at),
         outcome: nako ? null : outcomeOf(about.filter((x) => x.kind === "decision" && x.target_id === r.message_id && x.detail !== null)),
-        reactions: standing(about.filter((x) => x.kind.startsWith("reaction_"))), edited: !nako && edits.length > 0,
+        reactions: standing(about.filter((x) => x.kind.startsWith("reaction_"))), edited: edits.length > 0,
         deleted: about.some((x) => x.kind === "deleted" && x.message_id === r.message_id), session: r.session_id, backfilled: Number(r.backfilled) === 1,
       };
     });
@@ -284,8 +285,8 @@ export class GatewayView {
       ...rows.filter((r) => r.kind === "decision" && r.target_id === messageId && r.detail !== "replied")
         .map((r) => ({ kind: "decision", at: Number(r.at), detail: r.detail, reason: r.reason })),
       ...replies.map((r) => ({ kind: "replied", at: Number(r.at), text: r.text })),
-      // Nako's own edits are a reply streaming in, not a change of mind.
-      ...(nako ? [] : rows.filter((r) => r.kind === "edited" && r.message_id === messageId).map((r) => ({ kind: "edited", at: Number(r.at), text: r.text }))),
+      // Outside Drive, Nako's own edits are a reply streaming in.
+      ...(nako && platform !== "drive" ? [] : rows.filter((r) => r.kind === "edited" && r.message_id === messageId).map((r) => ({ kind: "edited", at: Number(r.at), text: r.text }))),
       ...rows.filter((r) => r.kind === "deleted" && r.message_id === messageId).map((r) => ({ kind: "deleted", at: Number(r.at) })),
     ].toSorted((a, b) => a.at - b.at);
     const seen = new Map<string, { emoji: string; user: string | null; removed: boolean }>();
@@ -310,11 +311,11 @@ export class GatewayView {
       .where("channel", "=", channel).where("message_id", "=", messageId).where("kind", "in", ["message", "sent"])
       .orderBy("id").executeTakeFirst()) as unknown as EventRow | undefined;
     if (!self) return null;
-    const thread = self.thread_id && self.thread_id !== self.message_id ? self.thread_id : null;
+    const thread = platform !== "drive" && self.thread_id === self.message_id ? null : self.thread_id;
     const base = () => {
       let q = this.#db.selectFrom("platform_events").selectAll().where("profile", "=", profile).where("platform", "=", platform)
         .where("channel", "=", channel).where("kind", "in", ["message", "sent"]);
-      if (platform === "slack" || platform === "github") {
+      if (platform === "slack" || platform === "github" || platform === "drive") {
         q = thread
           ? q.where((eb) => eb.or([eb("thread_id", "=", thread), eb("message_id", "=", thread)]))
           : q.where((eb) => eb.or([eb("thread_id", "is", null), eb("thread_id", "=", eb.ref("message_id"))]));
@@ -344,7 +345,7 @@ export class GatewayView {
       newer: dir !== "older" && after.length > keep,
       rows: rows.map((r) => {
         const nako = r.kind === "sent";
-        const edits = nako ? [] : changes.filter((c) => c.kind === "edited" && c.message_id === r.message_id);
+        const edits = nako && platform !== "drive" ? [] : changes.filter((c) => c.kind === "edited" && c.message_id === r.message_id);
         return {
           message_id: r.message_id!, user_name: nako ? "Nako" : r.user_name ?? (r.user_id ? names.get(r.user_id) ?? r.user_id : null), nako,
           text: edits.at(-1)?.text || r.text || "", at: Number(r.at), edited: edits.length > 0,

@@ -3,10 +3,11 @@ use crate::icons;
 use crate::model::{format_datetime, format_duration_ms};
 use crate::state::AppState;
 use crate::ui::skeleton;
+use nako_rune_ui::dropdown;
 use rune::{Color, El, col, el, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Progress, SegmentedControl,
-    Switch, TextInput,
+    ComboboxOption, Placement, Switch, TextInput,
 };
 
 pub fn errors_page(s: &AppState, k: &Kit) -> El {
@@ -493,29 +494,35 @@ pub fn usage_page(s: &AppState, k: &Kit) -> El {
     out
 }
 
-/// Settings > Logs: platform segmented control, search, and flat rows with real SourceMarks.
-pub fn logs_page(s: &AppState, k: &Kit) -> El {
-    let plat_idx = match s.settings.log_platform.as_str() {
-        "slack" => 1,
-        "discord" => 2,
-        "github" => 3,
-        _ => 0,
-    };
-    let plat_seg = SegmentedControl::new(&["All", "Slack", "Discord", "GitHub"], Some(plat_idx))
-        .label("Platform filter")
-        .fit()
-        .on_pick(|s: &mut AppState, idx, _| {
-            s.settings.log_platform = match idx {
-                1 => "slack".into(),
-                2 => "discord".into(),
-                3 => "github".into(),
-                _ => String::new(),
-            };
-            if !s.demo_mode {
-                s.trigger_gateway_log_load(None);
-            }
-        })
-        .build(k);
+pub fn logs_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
+    let mut options = vec![
+        ComboboxOption::new("", "All channels"),
+        ComboboxOption::new("portal", "Portal"),
+    ];
+    options.extend(s.settings.log_sources.iter().map(|source| {
+        ComboboxOption::new(&source.id, &source.label)
+    }));
+    let channel = dropdown(
+        k,
+        "gateway-channel",
+        "Platform filter",
+        Some(&s.settings.log_platform),
+        &s.settings.log_picker,
+        &options,
+        |s: &mut AppState| &mut s.settings.log_picker,
+    )
+    .configure(|menu| {
+        menu.placement(Placement::BottomStart)
+            .menu_width(220.0)
+            .search_placeholder("Search channels")
+            .on_choose(|s: &mut AppState, id, _| {
+                s.settings.log_platform = id.to_owned();
+                if !s.demo_mode {
+                    s.trigger_gateway_log_load(None);
+                }
+            })
+    })
+    .build(k, layer);
 
     let filters = col()
         .w_full()
@@ -528,7 +535,7 @@ pub fn logs_page(s: &AppState, k: &Kit) -> El {
                 .center_y()
                 .justify_between()
                 .gap(8.0)
-                .child(plat_seg)
+                .child(channel)
                 .child(
                     row()
                         .center_y()
@@ -641,8 +648,8 @@ pub fn logs_page(s: &AppState, k: &Kit) -> El {
             }
 
             hdr = hdr
-                .child(text(chan).font(k.ty.small_medium).color(k.c.text_muted))
-                .child(text(who).font(k.ty.small).color(k.c.text_base))
+                .child(text(chan).font(k.ty.small_medium).color(k.c.text_muted).min_w(0.0).truncate())
+                .child(text(who).font(k.ty.small).color(k.c.text_base).min_w(0.0).truncate())
                 .child(
                     text(format_datetime(row_item.at))
                         .font(k.ty.small)

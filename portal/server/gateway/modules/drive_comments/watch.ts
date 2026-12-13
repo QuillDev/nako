@@ -144,7 +144,7 @@ export class WatchedFiles {
   }
 }
 
-type Candidate = { comment: DriveComment; item: DriveCommentReply; text: string; thread: string };
+type Candidate = { comment: DriveComment; item: DriveCommentReply; text: string; thread: string; addressed: boolean; reason?: string };
 
 function madeSinceWatched(file: FileInfo, item: DriveCommentReply): boolean {
   return Date.parse(item.createdTime ?? "") / 1000 >= file.added_at;
@@ -233,8 +233,7 @@ type FileInfo = Pick<WatchedFile, "id" | "name" | "mime_type" | "added_at"> & { 
 /** Walk each thread in order: a later signature doesn't turn earlier messages into follow-ups. */
 async function collect(comments: DriveComment[], seen: Set<string>, file: FileInfo, name: string, backend: CommentBackend) {
   let email: string | undefined;
-  const fresh: string[] = [];
-  const candidates: Candidate[] = [];
+  const fresh: Candidate[] = [];
   for (const comment of comments) {
     let thread = "";
     let participating = false;
@@ -248,13 +247,11 @@ async function collect(comments: DriveComment[], seen: Set<string>, file: FileIn
       }
       if (seen.has(item.id) || !madeSinceWatched(file, item) || (item === comment && comment.resolved)) continue;
       if (file.home) email ??= (await backend.accountEmail()).toLowerCase();
-      if (participating || saysName(item.content, [name]) || (email && item.content.toLowerCase().includes(email))) {
-        candidates.push({ comment, item, text: item.content, thread: previous });
-      } else if (!file.home) continue;
-      fresh.push(item.id);
+      const addressed = participating || saysName(item.content, [name]) || Boolean(email && item.content.toLowerCase().includes(email));
+      if (addressed || file.home) fresh.push({ comment, item, text: item.content, thread: previous, addressed });
     }
   }
-  return { fresh, candidates };
+  return fresh;
 }
 
 async function checkFile(ctx: ModuleContext, watched: WatchedFiles, backend: CommentBackend, file: FileInfo) {
@@ -264,12 +261,22 @@ async function checkFile(ctx: ModuleContext, watched: WatchedFiles, backend: Com
   if (!comments.length) return;
   await pingReplies(ctx, watched, file, comments, name);
   const seen = await watched.seen(file.id) ?? new Set<string>();
-  const { fresh, candidates } = await collect(comments, seen, file, name, backend);
-  if (!fresh.length) return;
-  const { asks, notices } = await judged(ctx, file, name, candidates);
-  if (asks.length || notices.length) {
-    const chat = createHash("sha256").update(`drive:${ctx.profile}:${file.id}`).digest("hex");
-    const home = file.home ?? (await ctx.chats.ensure("portal", chat, { title: `Drive: ${file.name}` })).id;
+  const items = await collect(comments, seen, file, name, backend);
+  if (!items.length) return;
+  const fresh = items.map(({ item }) => item.id);
+  const { asks, notices } = await judged(ctx, file, name, items.filter((c) => c.addressed));
+  const deliver = asks.length > 0 || notices.length > 0;
+  const home = await fileChat(ctx, file, deliver);
+  for (const c of items) {
+    const { comment, item, text, addressed, reason } = c;
+    const event = { platform: "drive", channel: file.id, threadId: comment.id, sessionId: home };
+    await ctx.log({ ...event, kind: "message", channelName: file.name, messageId: item.id, text,
+      userName: item.author?.displayName ?? (item.author?.me ? "You" : "Someone"),
+      detail: addressed ? "addressed" : null, raw: { url: commentUrl(file, comment.id) } });
+    const detail = !addressed ? "ignored" : asks.includes(c) ? "turn" : notices.includes(c) ? "notify" : "judge skip";
+    await ctx.log({ ...event, kind: "decision", targetId: item.id, detail, reason });
+  }
+  if (deliver && home) {
     const messages: Delivery["messages"] = [];
     if (asks.length) messages.push({ text: brief(file, asks, name), key: deliveryKey(file, asks) });
     if (notices.length) {
@@ -299,10 +306,18 @@ async function judged(ctx: ModuleActions, file: FileInfo, name: string, candidat
   for (const c of candidates) {
     const verdict = await ctx.judge({ session: file.home ?? "", instructions: judgePrompt(name), text: `[comment thread so far]\n${c.thread || "(none)"}\n\n[new text]\n${c.text}` });
     log(ctx.profileHome, { file: file.name, comment: c.comment.id, item: c.item.id, text: c.text.slice(0, 300), verdict: verdict?.respond === false ? "SKIP" : "RESPOND", why: verdict?.reason });
+    c.reason = verdict?.reason;
     if (verdict?.respond === false) continue;
     (c.item.author?.me ? asks : notices).push(c);
   }
   return { asks, notices };
+}
+
+async function fileChat(ctx: ModuleContext, file: FileInfo, create: boolean) {
+  if (file.home) return file.home;
+  const chat = createHash("sha256").update(`drive:${ctx.profile}:${file.id}`).digest("hex");
+  if (create) return (await ctx.chats.ensure("portal", chat, { title: `Drive: ${file.name}` })).id;
+  return (await ctx.chats.find("portal", chat))?.id;
 }
 
 function deliveryKey(file: FileInfo, items: Candidate[]) {
@@ -310,10 +325,10 @@ function deliveryKey(file: FileInfo, items: Candidate[]) {
 }
 
 /** Pings the inbox for each Nako reply that is new or edited since the last check; the first check skips ones made before the file was watched. */
-async function pingReplies(ctx: ModuleActions, watched: WatchedFiles, file: FileInfo, comments: DriveComment[], name: string) {
+async function pingReplies(ctx: ModuleContext, watched: WatchedFiles, file: FileInfo, comments: DriveComment[], name: string) {
   const before = await watched.posted(file.id);
   const now: Record<string, string> = {};
-  const pings: Array<{ id: string; text: string; ping: string }> = [];
+  const pings: Array<{ id: string; text: string; ping: string; thread: string; edited: boolean }> = [];
   for (const comment of comments) {
     for (const reply of comment.replies ?? []) {
       if (!signed(reply, name)) continue;
@@ -321,7 +336,7 @@ async function pingReplies(ctx: ModuleActions, watched: WatchedFiles, file: File
       const told = before?.[reply.id];
       if (told !== text && (madeSinceWatched(file, reply) || (file.home && told !== undefined))) {
         const verb = told === undefined ? "replied" : "edited a reply";
-        pings.push({ id: reply.id, text, ping: `${name} ${verb} on ${file.name}:\n\n${text}\n\n${commentUrl(file, comment.id)}` });
+        pings.push({ id: reply.id, text, thread: comment.id, edited: told !== undefined, ping: `${name} ${verb} on ${file.name}:\n\n${text}\n\n${commentUrl(file, comment.id)}` });
         if (told !== undefined) now[reply.id] = told;
       } else {
         now[reply.id] = text;
@@ -331,7 +346,11 @@ async function pingReplies(ctx: ModuleActions, watched: WatchedFiles, file: File
   // Each reply counts as told only once its ping went out, so a failed ping is retried and a sent one isn't repeated.
   if (!before && !pings.length && !Object.keys(now).length) return;
   await watched.setPosted(file.id, now);
-  for (const { id, text, ping } of pings) {
+  if (!pings.length) return;
+  const sessionId = await fileChat(ctx, file, false);
+  for (const { id, text, ping, thread, edited } of pings) {
+    await ctx.log({ platform: "drive", channel: file.id, channelName: file.name, kind: edited ? "edited" : "sent",
+      messageId: id, threadId: thread, text, sessionId, raw: { url: commentUrl(file, thread) } });
     await ctx.notify(ping);
     now[id] = text;
     await watched.setPosted(file.id, now);

@@ -29,6 +29,7 @@ const Settings = z.object({
 export function createDriveComments(source: CommentSource) {
   return defineModule({
     name: "drive_comments",
+    logSource: { id: "drive", label: "Google Drive" },
     title: "Google Drive Comment Channel",
     settings: Settings,
     storePrefix: "comment_watch:",

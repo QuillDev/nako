@@ -993,6 +993,8 @@ pub struct GatewayLogPage {
     pub rows: Vec<GatewayLogRow>,
     #[serde(deserialize_with = "required")]
     pub before: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub sources: Option<Vec<GatewayLogSource>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -1036,6 +1038,12 @@ pub struct GatewayLogRow {
     #[serde(deserialize_with = "required")]
     pub session: Option<String>,
     pub backfilled: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct GatewayLogSource {
+    pub id: String,
+    pub label: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

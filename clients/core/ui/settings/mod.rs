@@ -186,7 +186,7 @@ pub fn view(
         SettingsPage::Errors => observability::errors_page(s, k),
         SettingsPage::Performance => observability::performance_page(s, k),
         SettingsPage::Usage => observability::usage_page(s, k),
-        SettingsPage::Logs => observability::logs_page(s, k),
+        SettingsPage::Logs => observability::logs_page(s, k, layer),
         SettingsPage::Providers => integrations::providers_page(s, k),
         SettingsPage::Secrets => integrations::secrets_page(s, k),
         SettingsPage::Mcp => integrations::mcp_page(s, k),

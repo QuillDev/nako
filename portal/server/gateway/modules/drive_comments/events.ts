@@ -31,12 +31,16 @@ const Watch = z.object({
 type Watch = z.infer<typeof Watch>;
 type Delivery = { ackId: string; message: { attributes?: Record<string, string>; data?: string } };
 
-/** Workspace Events has no user-wide target. A folder or shared drive covers its descendants,
- * but a direct share outside those trees needs a target of its own. */
+/** Workspace Events rejects the My Drive root itself. Its immediate children cover
+ * loose files and entire folder trees; the root ID still identifies the account. */
 async function discover(drive: CommentBackend) {
-  const [root, drives, shared] = await Promise.allSettled([drive.getFileMeta("root"), drive.sharedDriveIds(), drive.sharedWithMe()]);
+  const [root, children, drives, shared] = await Promise.allSettled([
+    drive.getFileMeta("root"), drive.listFolderChildren("root"), drive.sharedDriveIds(), drive.sharedWithMe(),
+  ]);
   const targets = new Map<string, boolean>();
-  if (root.status === "fulfilled") targets.set(FILE + root.value.id, true);
+  if (children.status === "fulfilled") {
+    for (const file of children.value) targets.set(FILE + file.id, file.mimeType === FOLDER_MIME);
+  }
   if (drives.status === "fulfilled") for (const id of drives.value) targets.set(DRIVE + id, true);
   if (shared.status === "fulfilled") {
     for (const file of shared.value) {
@@ -44,7 +48,8 @@ async function discover(drive: CommentBackend) {
       targets.set(FILE + file.id, file.mimeType === FOLDER_MIME);
     }
   }
-  return { targets, root: root.status === "fulfilled" ? root.value.id : undefined, failure: [root, drives, shared].find((result) => result.status === "rejected") };
+  const failure = [root, children, drives, shared].find((result) => result.status === "rejected");
+  return { targets, root: root.status === "fulfilled" ? root.value.id : undefined, failure };
 }
 
 function queueFor(topic: string) {
@@ -328,6 +333,9 @@ export function listen(ctx: ModuleContext, source: CommentSource, topic: string)
       if (requested && !stop.signal.aborted) schedule();
     }
   }
+  function needsWatch(file: DriveFileMeta) {
+    return file.sharedWithMeTime || (discovery?.root && file.parents?.includes(discovery.root));
+  }
   async function reconcile() {
     const files = (await new WatchedFiles(ctx).list()).map(({ id }) => id);
     const key = JSON.stringify(files);
@@ -342,6 +350,7 @@ export function listen(ctx: ModuleContext, source: CommentSource, topic: string)
       if (discovery.failure) refreshAt = Date.now() + 60_000;
     }
     for (const file of added.values()) {
+      if (!needsWatch(file)) continue;
       if (!file.driveId || !discovery.targets.has(DRIVE + file.driveId)) discovery.targets.set(FILE + file.id, file.mimeType === FOLDER_MIME);
     }
     added.clear();
@@ -360,6 +369,7 @@ export function listen(ctx: ModuleContext, source: CommentSource, topic: string)
     }, Math.max(0, writesAfter - Date.now()));
   }
   function changed(file?: DriveFileMeta) {
+    if (file && discovery?.root && !needsWatch(file)) return;
     if (file && (discovery?.targets.has(FILE + file.id) || (file.driveId && discovery?.targets.has(DRIVE + file.driveId)))) return;
     if (file) added.set(file.id, file);
     else refreshAt = 0;

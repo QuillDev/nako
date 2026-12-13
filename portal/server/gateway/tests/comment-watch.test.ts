@@ -37,6 +37,7 @@ async function world(existing: DriveComment[] = [], settings = {}) {
     getStartPageToken: async () => "start",
     listChanges: async () => ({}),
     sharedWithMe: async () => [],
+    listFolderChildren: async () => [],
     eventRequest: async () => { throw new Error("unexpected event request"); },
     watchChanges: async () => { throw new Error("unexpected changes watch"); },
     accountEmail: async () => "nako@example.com",
@@ -475,13 +476,20 @@ test("Drive watches omitted from the list renew before expiry and removing a fil
     subscriptions.set(name, { ...body, name, state: "ACTIVE", expireTime: soon });
     return Response.json({ done: true, response: subscriptions.get(name) });
   }
+  const topLevel = [{ id: "loose" }, { id: "projects", mimeType: FOLDER_MIME }];
+  function listFiles(searchParams: URLSearchParams) {
+    if (searchParams.get("q")?.includes("'root' in parents")) {
+      return Response.json({ files: topLevel });
+    }
+    return Response.json(searchParams.get("pageToken") === "more"
+      ? { files: [{ id: "folder", mimeType: FOLDER_MIME }] }
+      : { files: [{ id: "direct" }, { id: "in-team", driveId: "team" }], nextPageToken: "more" });
+  }
   const client = new RealGoogleBackend(root, null, { fetch: async (url, init) => {
     const { pathname, searchParams } = new URL(url);
     if (pathname === "/drive/v3/files/root") return Response.json({ id: "my-drive" });
     if (pathname === "/drive/v3/drives") return Response.json({ drives: [{ id: "team" }] });
-    if (pathname === "/drive/v3/files") return Response.json(searchParams.get("pageToken") === "more"
-      ? { files: [{ id: "folder", mimeType: FOLDER_MIME }] }
-      : { files: [{ id: "direct" }, { id: "in-team", driveId: "team" }], nextPageToken: "more" });
+    if (pathname === "/drive/v3/files") return listFiles(searchParams);
     if (pathname.endsWith(":pull")) return Response.json({ receivedMessages: [legacy, other].map(({ name }) => ({
       ackId: name, message: { attributes: { "ce-type": "google.workspace.events.subscription.v1.expirationReminder", "ce-source": `//workspaceevents.googleapis.com/${name}` } },
     })) });
@@ -512,7 +520,8 @@ test("Drive watches omitted from the list renew before expiry and removing a fil
   expect(subscriptions.get(other.name)?.expireTime).toBe(soon);
   const ours = [...subscriptions.values()].filter((sub) => sub.notificationEndpoint.pubsubTopic === topic);
   expect(Object.fromEntries(ours.map((sub) => [sub.targetResource, sub.driveOptions?.includeDescendants ?? false]))).toEqual({
-    "//drive.googleapis.com/files/my-drive": true,
+    "//drive.googleapis.com/files/loose": false,
+    "//drive.googleapis.com/files/projects": true,
     "//drive.googleapis.com/drives/team": true,
     "//drive.googleapis.com/files/folder": true,
     "//drive.googleapis.com/files/direct": false,
@@ -541,18 +550,20 @@ test("a restart between posting and recording a batch doesn't resend an ask alon
   w.host.stop();
 });
 
-test("a verified Drive wake-up subscribes a new share and delivers its first ask without a timer", async () => {
+test("a verified Drive wake-up covers new My Drive items and delivers a new share’s first ask without a timer", async () => {
   const w = await world();
   const address = "https://example.com/modules/drive_comments/changes";
   const topic = "projects/sample/topics/comments";
   const posted = Promise.withResolvers<void>();
   const channel = Promise.withResolvers<{ id: string; token: string }>();
-  const targets = [`//drive.googleapis.com/files/${FILE}`, "//drive.googleapis.com/files/root"];
+  const targets = [`//drive.googleapis.com/files/${FILE}`];
   const initialRead = Promise.withResolvers<void>();
   const delivered = Promise.withResolvers<void>();
   const root = w.ctx.profileHome;
   writeFileSync(join(root, "google_token.json"), JSON.stringify({ token: "test" }));
   const shared = { id: "new-share", sharedWithMeTime: createdTime, mimeType: SHEET_MIME };
+  const loose = { id: "new-file", parents: ["my-drive"], mimeType: SHEET_MIME };
+  const nested = { id: "nested", parents: ["projects"], mimeType: SHEET_MIME };
   let visible = false;
   const google = new RealGoogleBackend(root, null, { fetch: async (url, init) => {
     const { pathname, searchParams } = new URL(url);
@@ -562,7 +573,7 @@ test("a verified Drive wake-up subscribes a new share and delivers its first ask
       return Response.json({ id: body.id, resourceId: "feed", expiration: body.expiration });
     }
     if (pathname.endsWith("/changes")) {
-      if (visible && searchParams.get("pageToken") === "start") return Response.json({ changes: [{ file: shared }], newStartPageToken: "after" });
+      if (visible && searchParams.get("pageToken") === "start") return Response.json({ changes: [{ file: shared }, { file: loose }, { file: nested }], newStartPageToken: "after" });
       initialRead.resolve();
       return Response.json({});
     }
@@ -579,6 +590,7 @@ test("a verified Drive wake-up subscribes a new share and delivers its first ask
     })) });
     throw new Error(`unexpected request ${pathname}`);
   } });
+  w.backend.getFileMeta = async (fileId) => ({ id: fileId === "root" ? "my-drive" : fileId });
   w.backend.watchChanges = google.watchChanges.bind(google);
   w.backend.eventRequest = google.eventRequest.bind(google);
   w.backend.sharedWithMe = google.sharedWithMe.bind(google);
@@ -607,6 +619,6 @@ test("a verified Drive wake-up subscribes a new share and delivers its first ask
   const chats = (await w.store.listSessions({ source: "portal" })).filter((s) => s.id !== w.home.id);
   expect(chats).toHaveLength(1);
   expect((await w.store.getMessages(chats[0]!.id)).map((m) => m.content)).toEqual([expect.stringContaining("check this share?")]);
-  expect(targets.filter((target) => target.endsWith("/new-share"))).toHaveLength(1);
+  expect(targets.toSorted()).toEqual([FILE, "new-share", "new-file"].map((fileId) => `//drive.googleapis.com/files/${fileId}`).toSorted());
   w.host.stop();
 });

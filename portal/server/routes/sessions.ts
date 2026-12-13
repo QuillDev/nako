@@ -310,7 +310,7 @@ export function sessionWriteRoutes(store: Store, origin: Origin, hub: WritesHub)
   };
 }
 
-const MAX_SHOWN_FILE = 25 * 1024 * 1024;
+const MAX_PREVIEW_SIZE = 25 * 1024 * 1024;
 const SHOWN_FILE_CACHE = "private, max-age=86400";
 
 export function windowsName(raw: string) {
@@ -353,13 +353,13 @@ function shownFileResponse(request: Request, path: string, raw: string, download
     "Cache-Control": SHOWN_FILE_CACHE,
     "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": kind === "text/html" && !download ? "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'self'" : "sandbox",
-  });
+  }, download);
 }
 
-function readable(path: string) {
+function readable(path: string, download: boolean) {
   try {
     const st = statSync(path);
-    return st.isFile() && st.size <= MAX_SHOWN_FILE;
+    return st.isFile() && (download || st.size <= MAX_PREVIEW_SIZE);
   } catch {
     return false;
   }
@@ -388,8 +388,9 @@ export function fileRoutes(store: Store, origin: Origin, hub: FileHub, shown: Sh
         await shown.page(hub, session, before, null);
         if (!shown.has(session, raw)) throw httpError(404);
       }
-      if (!readable(path)) throw httpError(404);
-      return shownFileResponse(request, path, raw, query.download === "1");
+      const download = query.download === "1";
+      if (!readable(path, download)) throw httpError(404);
+      return shownFileResponse(request, path, raw, download);
     },
   };
 }

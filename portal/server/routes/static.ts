@@ -1,5 +1,6 @@
 /** Static file serving for the web app, with ETag, Range, and precompressed siblings. */
-import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync, type BigIntStats } from "node:fs";
+import { closeSync, createReadStream, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync, type BigIntStats } from "node:fs";
+import { Readable } from "node:stream";
 import { resolve } from "node:path";
 import { BadRequestError } from "../errors.ts";
 import { bareResponse, httpError, type Handler } from "../reply.ts";
@@ -74,8 +75,8 @@ function readRange(fd: number, start: number, count: number) {
   return out.subarray(0, done);
 }
 
-export function fileResponse(request: Request, path: string, headers: Record<string, string>) {
-  const accept = (request.headers.get("Accept-Encoding") ?? "").toLowerCase();
+export function fileResponse(request: Request, path: string, headers: Record<string, string>, download = false) {
+  const accept = download ? "" : (request.headers.get("Accept-Encoding") ?? "").toLowerCase();
   let file = path, encoding: string | null = null, st: BigIntStats;
   try {
     for (const [ext, name] of [[".br", "br"], [".gz", "gzip"]] as const) {
@@ -106,7 +107,7 @@ export function fileResponse(request: Request, path: string, headers: Record<str
   const modified = httpDate(request.headers.get("If-Modified-Since"));
   if (modified !== null && ifNoneMatch === null && mtimeOf(st!) <= modified) return notModified();
 
-  let fd: number;
+  let fd: number | undefined;
   try {
     fd = openSync(file, "r");
   } catch (error) {
@@ -141,9 +142,15 @@ export function fileResponse(request: Request, path: string, headers: Record<str
     Object.assign(out, { ETag: `"${etagOf(st)}"`, "Last-Modified": httpTime(mtime), "Content-Length": String(count), "Accept-Ranges": "bytes" });
     if (status === 206) out["Content-Range"] = `bytes ${start}-${start! + count - 1n}/${size}`;
     if (count === 0n || request.method === "HEAD") return new Response(null, { status, headers: out });
+    if (download) {
+      const offset = Number(start ?? 0n);
+      const stream = createReadStream(file, { fd, start: offset, end: offset + Number(count) - 1 });
+      fd = undefined; // The stream owns the descriptor until completion or cancellation.
+      return new Response(Readable.toWeb(stream) as unknown as ReadableStream, { status, headers: out });
+    }
     return new Response(readRange(fd, Number(start ?? 0n), Number(count)), { status, headers: out });
   } finally {
-    closeSync(fd);
+    if (fd !== undefined) closeSync(fd);
   }
 }
 

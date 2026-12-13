@@ -81,6 +81,11 @@ pub enum DesktopAction {
     Purge,
 }
 
+#[cfg(target_arch = "wasm32")]
+type DownloadTarget = String;
+#[cfg(not(target_arch = "wasm32"))]
+type DownloadTarget = rune::FileHandle;
+
 #[derive(Debug)]
 pub enum BackendCmd {
     Connect {
@@ -190,6 +195,10 @@ pub enum BackendCmd {
         url: String,
         thumbnail: bool,
         request: std::sync::Arc<()>,
+    },
+    DownloadFile {
+        url: String,
+        target: DownloadTarget,
     },
     FetchFile {
         url: String,
@@ -574,6 +583,7 @@ pub enum BackendEvent {
         url: String,
         bytes: Vec<u8>,
     },
+    DownloadFailed(String),
     FileFailed {
         url: String,
     },
@@ -744,6 +754,54 @@ pub(crate) struct SessionCreds {
     http: reqwest::Client,
     // Keep a slower page read from overwriting a refresh or a saved default.
     default_model_lock: tokio::sync::Mutex<()>,
+}
+
+async fn download_file(
+    creds: Option<&SessionCreds>,
+    url: &str,
+    target: DownloadTarget,
+) -> Result<(), String> {
+    let creds = creds.ok_or("Not connected.")?;
+    let unavailable = "Could not download this file.";
+    let call = api::file_link(url).ok_or(unavailable)?;
+    #[cfg(target_arch = "wasm32")]
+    let req = creds.http
+        .head(format!("{}{}", creds.origin, call.path()))
+        .fetch_credentials_include();
+    #[cfg(not(target_arch = "wasm32"))]
+    let req = call.request(&creds.http, &creds.origin)?
+        .timeout(Duration::from_secs(3600));
+    let response = req.send().await.map_err(|_| unavailable)?;
+    if !response.status().is_success() {
+        return Err(match response.status().as_u16() {
+            404 => "This file is no longer available.",
+            401 => "Sign in again to download this file.",
+            _ => unavailable,
+        }.to_owned());
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        // Let the browser stream the GET directly to disk instead of buffering it in WASM.
+        use wasm_bindgen::JsCast;
+        let document = web_sys::window().and_then(|w| w.document()).ok_or(unavailable)?;
+        let link: web_sys::HtmlAnchorElement = document.create_element("a")
+            .map_err(crate::web_auth::js_error)?.unchecked_into();
+        link.set_href(url);
+        link.set_download(&target);
+        link.click();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::io::Write;
+        let mut response = response;
+        let save_error = |err| format!("Could not save file: {err}");
+        let mut writer = target.writer().map_err(save_error)?;
+        while let Some(chunk) = response.chunk().await.map_err(|_| unavailable)? {
+            writer.write_all(&chunk).map_err(save_error)?;
+        }
+        writer.flush().map_err(save_error)?;
+    }
+    Ok(())
 }
 
 async fn fetch_chat_file(
@@ -1731,6 +1789,16 @@ async fn run_worker(
                 spawn_task(async move {
                     let bytes = fetch_chat_file(creds.as_deref(), &url, thumbnail).await;
                     emit(BackendEvent::PreviewFetched { request, bytes });
+                });
+            }
+
+            BackendCmd::DownloadFile { url, target } => {
+                let creds = creds.clone();
+                let emit = emit.clone();
+                spawn_task(async move {
+                    if let Err(error) = download_file(creds.as_deref(), &url, target).await {
+                        emit(BackendEvent::DownloadFailed(error));
+                    }
                 });
             }
 

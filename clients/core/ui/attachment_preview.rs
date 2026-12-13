@@ -97,10 +97,12 @@ impl AppState {
     }
 
     pub fn save_preview(&mut self, tx: &mut rune::Tx) {
-        if let ActiveModal::Attachment(p) = &self.modal
-            && let Some(bytes) = &p.bytes
-        {
-            Self::save_file(bytes.clone(), p.name.clone(), tx);
+        if let ActiveModal::Attachment(p) = &self.modal {
+            if let Some(bytes) = &p.bytes {
+                Self::save_file(bytes.clone(), p.name.clone(), tx);
+            } else if let Some(url) = &p.url {
+                self.download_chat_file(url.clone(), p.name.clone(), tx);
+            }
         }
     }
 
@@ -146,7 +148,7 @@ impl Preview {
     }
 
     pub fn downloadable(&self) -> bool {
-        self.url.is_some() && self.bytes.is_some() && !matches!(self.content, Content::Loading)
+        self.url.is_some() && !matches!(self.content, Content::Loading)
     }
 
     fn load(&mut self, file: Option<FileHandle>, index: usize) {

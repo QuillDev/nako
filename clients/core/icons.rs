@@ -86,11 +86,18 @@ pub fn provider_mark(s: &AppState, slug: &str, size: f32, k: &Kit) -> Option<El>
     }
 }
 
-/// Renders the source platform mark (Slack, Discord, GitHub, or Nako Portal avatar).
+pub static SOURCE_DRIVE: Icon = Icon {
+    name: "source-drive",
+    view: 24.0,
+    body: r#"<path fill="currentColor" fill-rule="evenodd" d="M8 2h8l8 14-4 7H4l-4-7zm4 7-4 7h8z"/>"#,
+};
+
+/// Renders the source platform mark.
 pub fn source_mark(s: &AppState, platform: &str, size: f32, k: &Kit) -> Option<El> {
     match platform.to_ascii_lowercase().as_str() {
         "slack" => Some(icon(&SOURCE_SLACK, size).color(k.c.text_muted)),
         "discord" => Some(icon(&SOURCE_DISCORD, size).color(k.c.text_muted)),
+        "drive" => Some(icon(&SOURCE_DRIVE, size).color(k.c.text_muted)),
         "github" => Some(icon(&SOURCE_GITHUB, size).color(k.c.text_muted)),
         "portal" => Some(crate::ui::avatar_el(s, size)),
         _ => None,

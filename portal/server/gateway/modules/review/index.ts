@@ -17,6 +17,7 @@ const READ_FAILS = 3;
 export function createReview(github: GitHub) {
   return defineModule({
     name: "review",
+    logSource: { id: "github", label: "GitHub" },
     title: "Pull request reviews",
     settings: ReviewSettings,
     tools: (ctx) => reviewTools(ctx, github),

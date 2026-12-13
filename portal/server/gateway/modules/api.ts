@@ -37,7 +37,7 @@ export type ThreadEventInfo = { session: string; to?: string; outcome?: string }
 /** The chat a turn runs in, as a module's prompt hint sees it. */
 export type ModuleChat = { session: string; source: string; chatId: string | null; userId: string | null };
 
-export type LogEvent = Omit<PlatformEvent, "profile">;
+export type LogEvent = Omit<PlatformEvent, "profile"> & { channelName?: string };
 
 /** Where a message for a chat platform goes; no chat means the platform's home channel. */
 export type ChatTarget = { chatId: string | null; threadId?: string | null };
@@ -147,6 +147,8 @@ export type NakoModule<T extends z.ZodObject = z.ZodObject> = {
   name: string;
   title: string;
   settings: T;
+  /** A log source that is not a chat connector. */
+  logSource?: { id: string; label: string };
   /** Resolve a personal account without connecting or granting access. */
   account?: (ctx: ModuleActions<z.output<T>>, id: string) => Promise<string>;
   /** Where its data already was before it was a module. */

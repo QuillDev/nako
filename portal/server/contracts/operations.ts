@@ -51,7 +51,8 @@ export const GatewayLogRow = z.object({
   user_name: text.nullable(), nako: flag, text, at: time, outcome: text.nullable(), reactions: text.array(), edited: flag,
   deleted: flag, session: text.nullable(), backfilled: flag,
 }).meta({ rustDefault: true });
-export const GatewayLogPage = z.object({ rows: GatewayLogRow.array(), before: time.nullable() });
+export const GatewayLogSource = z.object({ id: text, label: text });
+export const GatewayLogPage = z.object({ rows: GatewayLogRow.array(), before: time.nullable(), sources: GatewayLogSource.array().optional() });
 
 export const GatewayChannel = z.object({ platform: text, channel: text, name: text.nullable() });
 export const GatewayPerson = z.object({ platform: text, user: text, name: text.nullable() });

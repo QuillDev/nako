@@ -1,4 +1,5 @@
 /** Runs the modules each profile has turned on, and carries out what they ask of the core. */
+import { channelNameKey } from "../../../../agent/src/db/gateway-view.ts";
 import type { SecretsVault } from "../../../../agent/src/vault/vault.ts";
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -489,6 +490,14 @@ export class ModuleHost {
     return (own ?? all.find(([, c]) => c.has(platform)))?.[1].get(platform);
   }
 
+  logSources(profile: string) {
+    const sources = Array.from(this.#connectors(profile), ([id, { title }]) => ({ id, label: title }));
+    for (const module of this.#deps.modules) {
+      if (module.logSource && this.#running.get(`${profile}:${module.name}`)?.module) sources.push(module.logSource);
+    }
+    return sources.toSorted((a, b) => a.label.localeCompare(b.label));
+  }
+
   /** The chat platforms modules connect right now. */
   platforms(): string[] {
     const names = new Set<string>();
@@ -568,12 +577,13 @@ export class ModuleHost {
         if (!own) throw new Error(`${platform} isn't connected for this profile`);
         await this.deliver(platform!, profile, { chatId: rest.join(":") || null }, text);
       },
-      log: async (event) => {
+      log: async ({ channelName, ...event }) => {
         const { messageId, platform, channel } = event;
         if (messageId && (event.kind === "message" || event.kind === "sent")) {
           const known = await runtime.platformLog.message(profile, platform, channel, messageId);
           if (known.some((row) => row.message_id === messageId && row.kind === event.kind)) return;
         }
+        if (channelName) await runtime.store.setKv(channelNameKey(profile, platform, channel), channelName);
         await runtime.platformLog.record({ ...event, profile });
       },
     };

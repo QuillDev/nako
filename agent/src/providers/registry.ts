@@ -368,6 +368,7 @@ export async function* streamWithFallback(
         // A dropped connection usually clears in a moment, so the same route gets another try first.
         if (error instanceof TypeError && attempt < CONNECTION_RETRY_MS.length) {
           await Bun.sleep(CONNECTION_RETRY_MS[attempt]!);
+          req.signal?.throwIfAborted();
           continue;
         }
         if (i === routes.length - 1) throw error;

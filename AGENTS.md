@@ -1,5 +1,6 @@
 # Agent guide
 
+- Before submitting or approving a change, check the [personal data and identity rules](README.md#contributing). Block violations.
 - CI runs `agent` and `portal/server` checks on pull requests (`.github/workflows/check.yml`). Before merging, run the checks for what you changed: `bun run check` in `agent/` or `portal/server/`, `cargo test` in `clients/`. `bun run check` at the root runs the agent and portal server checks.
 - Write no frontend tests. Check UI changes by using them.
 - Open every PR against `develop` and squash merge it. Releases go `develop` to `main` through a PR merged with a merge commit. Never push to either branch directly.

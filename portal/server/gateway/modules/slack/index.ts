@@ -35,7 +35,7 @@ export function createSlack(connection: Pick<SlackOptions, "apiUrl" | "fetch"> =
         history: (channel, thread, limit) => transport!.history(channel, thread, limit),
       });
       const slack = new SlackTransport({ ...ctx, bot: link.bot }, {
-        ...connection, botToken, appToken,
+        ...connection, botToken, appToken, myAccount: ctx.settings.my_account,
         homeChannel: ctx.env("SLACK_HOME_CHANNEL") ?? null,
         homeThread: ctx.env("SLACK_HOME_CHANNEL_THREAD_ID") ?? null,
         live: async () => slackSettings(await ctx.config()),

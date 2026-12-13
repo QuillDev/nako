@@ -25,7 +25,10 @@ function fakeSlack() {
   const server = Bun.serve<undefined>({ port: 0, hostname: "127.0.0.1",
     async fetch(req, srv) {
       const url = new URL(req.url);
-      if (url.pathname === "/users.info" && (await req.formData()).get("user") === "U123") return Response.json({ ok: true, user: { id: "U123", name: "sky" } });
+      if (url.pathname === "/users.info") {
+        const id = (await req.formData()).get("user");
+        if (id === "U123" || id === "U456") return Response.json({ ok: true, user: { id, name: "sky" } });
+      }
       if (url.pathname === "/conversations.open" && (await req.json()).users === "U123") return Response.json({ ok: true, channel: { id: "D9" } });
       if (url.pathname === "/socket" && srv.upgrade(req)) return;
       if (url.pathname === "/auth.test") return Response.json({ ok: true, user_id: "UBOT" });
@@ -45,10 +48,10 @@ function fakeSlack() {
   });
   cleanups.push(() => void server.stop(true));
   let n = 0;
-  const say = (channel: string, ts: string, text: string, thread?: string) => {
+  const say = (channel: string, ts: string, text: string, thread?: string, user = "U123") => {
     expect(sockets).toHaveLength(1);
     sockets[0]!.send(JSON.stringify({ type: "events_api", envelope_id: `e${++n}`, payload: { event: {
-      type: "message", user: "UQUILL", channel, channel_type: channel.startsWith("D") ? "im" : "channel", text, ts, thread_ts: thread,
+      type: "message", user, channel, channel_type: channel.startsWith("D") ? "im" : "channel", text, ts, thread_ts: thread,
     } } }));
   };
   return { sockets, opened: () => opened, posts, say, connection: { apiUrl: `http://127.0.0.1:${server.port}` } };
@@ -57,9 +60,9 @@ function fakeSlack() {
 async function setup() {
   const root = mkdtempSync(join(tmpdir(), "nako-slack-module-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
-  let turns = 0;
+  const prompts: string[] = [];
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), facade: {
-    ...createStubFacade(), runTurn: async () => ({ text: `reply ${++turns}`, outcome: "success" }),
+    ...createStubFacade(), runTurn: async (req) => ({ text: `reply ${prompts.push(req.text)}`, outcome: "success" }),
   } });
   cleanups.push(() => runtime.close());
   process.env.SLACK_BOT_TOKEN = "xoxb-test";
@@ -71,7 +74,7 @@ async function setup() {
     cleanups.push(() => made.stop());
     return made;
   };
-  return { runtime, slack, host };
+  return { runtime, slack, host, prompts };
 }
 
 test("Slack connects only while the profile has it on, --no-slack keeps it off, and turning it back on opens one connection", async () => {
@@ -158,4 +161,19 @@ test("my Slack account comes from this profile, and a failed lookup leaves DM me
   await expect(live.set("default", "slack", { settings: { my_account: "U999" } })).rejects.toThrow();
   await live.deliver("slack", "default", { chatId: "me" }, "private");
   expect(slack.posts).toEqual([{ channel: "D9", text: "private" }]);
+});
+
+test("Slack identifies the linked account, not an admin with the same display name", async () => {
+  const { runtime, slack, host, prompts } = await setup();
+  await runtime.access.add("default", "slack-admins", ["U456"]);
+  const live = host();
+  live.start();
+  await live.set("default", "slack", { enabled: true, settings: { my_account: "U123" } });
+  await until(() => slack.sockets.length === 1);
+  slack.say("D1", "1.0", "hello");
+  await until(() => slack.posts.length === 1);
+  slack.say("D2", "2.0", "hello", undefined, "U456");
+  await until(() => slack.posts.length === 2);
+  expect(prompts[0]).toContain("<@U123>, the profile owner (sky)");
+  expect(prompts[1]).toContain("<@U456> (sky)");
 });

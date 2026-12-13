@@ -98,12 +98,12 @@ describe("MCP stdio servers", () => {
       {
         calls: [
           { name: "mcp__local__add", arguments: { a: 2, b: 3 } },
-          { name: "mcp__local__greet_user", arguments: { name: "quill" } },
+          { name: "mcp__local__greet_user", arguments: { name: "alex" } },
         ],
       },
       ctx(home),
     )) as { results: unknown[] };
-    expect(called.results).toEqual(["5", "hello quill from nako"]);
+    expect(called.results).toEqual(["5", "hello alex from nako"]);
     expect(registry.has("mcp__local__explode")).toBe(false);
     expect(manager.tools("local").find((t) => t.name === "explode")?.enabled).toBe(false);
 
@@ -158,7 +158,7 @@ describe("MCP Streamable HTTP servers with OAuth", () => {
           if (req.headers.get("authorization") !== "Bearer fresh-token") return new Response("unauthorized", { status: 401 });
           const mcp = new McpServer({ name: "remote", version: "0.0.1" });
           mcp.registerTool("whoami", { description: "Who the token belongs to", inputSchema: {} }, async () => ({
-            content: [{ type: "text", text: "quill" }],
+            content: [{ type: "text", text: "alex" }],
           }));
           const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
           await mcp.connect(transport);
@@ -201,7 +201,7 @@ describe("MCP Streamable HTTP servers with OAuth", () => {
 
     // deferred: false puts the tool straight into the model's tool list.
     expect(registry.specs().map((s) => s.name)).toContain("mcp__remote__whoami");
-    expect(await registry.call("mcp__remote__whoami", {}, ctx(home))).toBe("quill");
+    expect(await registry.call("mcp__remote__whoami", {}, ctx(home))).toBe("alex");
   }, 30_000);
 });
 
@@ -293,7 +293,7 @@ function oauthServer() {
       if (url.pathname === "/mcp") {
         if (!req.headers.get("authorization")?.startsWith("Bearer session-")) return new Response("unauthorized", { status: 401 });
         const mcp = new McpServer({ name: "erp", version: "0.0.1" });
-        mcp.registerTool("whoami", { description: "Who is signed in", inputSchema: {} }, async () => ({ content: [{ type: "text", text: "quill" }] }));
+        mcp.registerTool("whoami", { description: "Who is signed in", inputSchema: {} }, async () => ({ content: [{ type: "text", text: "alex" }] }));
         const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
         await mcp.connect(transport);
         return transport.handleRequest(req);

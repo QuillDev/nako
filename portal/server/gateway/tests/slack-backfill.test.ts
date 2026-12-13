@@ -16,24 +16,24 @@ function fakeSlack() {
   const history: Record<string, Array<Record<string, unknown>>> = {
     C1: [
       { ts: ts(T - 2 * DAY), user: "UOLD", text: "too old to keep" },
-      { ts: ts(T - DAY / 2), user: "UQUILL", text: "is the deploy green?", reactions: [{ name: "turtle", users: ["USAM", "UBOT"] }] },
+      { ts: ts(T - DAY / 2), user: "UALEX", text: "is the deploy green?", reactions: [{ name: "turtle", users: ["USAM", "UBOT"] }] },
       { ts: ts(T), user: "UBOT", bot_id: "BBOT", text: "yes, all green", reply_count: 1, reply_users: ["USAM"] },
       { ts: ts(T + 10), user: "USAM", text: "nice", subtype: undefined },
       { ts: ts(T + 20), user: "USAM", subtype: "channel_join", text: "<@USAM> has joined" },
     ],
     C2: [
-      { ts: ts(T - 5 * DAY), user: "UQUILL", text: "chatter nobody asked the bot about" },
-      { ts: ts(T - 3 * DAY), user: "UQUILL", text: "can someone check the replay?", reply_count: 4, reply_users: ["UQUILL", "UBOT"] },
+      { ts: ts(T - 5 * DAY), user: "UALEX", text: "chatter nobody asked the bot about" },
+      { ts: ts(T - 3 * DAY), user: "UALEX", text: "can someone check the replay?", reply_count: 4, reply_users: ["UALEX", "UBOT"] },
     ],
   };
   const replies: Record<string, Array<Record<string, unknown>>> = {
-    [`C1:${ts(T)}`]: [history.C1![2]!, { ts: ts(T + 30), thread_ts: ts(T), user: "USAM", text: "and staging?", reactions: [{ name: "rocket", users: ["UQUILL"] }] }],
+    [`C1:${ts(T)}`]: [history.C1![2]!, { ts: ts(T + 30), thread_ts: ts(T), user: "USAM", text: "and staging?", reactions: [{ name: "rocket", users: ["UALEX"] }] }],
     [`C2:${ts(T - 3 * DAY)}`]: [
       history.C2![1]!,
-      { ts: ts(T - 2 * DAY), thread_ts: ts(T - 3 * DAY), user: "UQUILL", text: "stale bump" },
-      { ts: ts(T + 200), thread_ts: ts(T - 3 * DAY), user: "UQUILL", text: "bump" },
+      { ts: ts(T - 2 * DAY), thread_ts: ts(T - 3 * DAY), user: "UALEX", text: "stale bump" },
+      { ts: ts(T + 200), thread_ts: ts(T - 3 * DAY), user: "UALEX", text: "bump" },
       { ts: ts(T + 300), thread_ts: ts(T - 3 * DAY), user: "UBOT", bot_id: "BBOT", text: "0 mismatches" },
-      { ts: ts(T + 400), thread_ts: ts(T - 3 * DAY), user: "UQUILL", text: "thanks" },
+      { ts: ts(T + 400), thread_ts: ts(T - 3 * DAY), user: "UALEX", text: "thanks" },
     ],
   };
   let rateLimited = false;
@@ -78,19 +78,19 @@ test("a backfill keeps chats the bot posted in from a day before its first post,
   rows.sort((x, y) => x.channel.localeCompare(y.channel) || Number(x.message_id ?? x.target_id) - Number(y.message_id ?? y.target_id) || x.kind.localeCompare(y.kind));
   expect(rows.map((r) => [r.channel, r.kind, r.message_id ?? r.target_id, r.user_id, r.detail ?? r.text, Number(r.backfilled)])).toEqual([
     // C1: from a day before the bot's first top-level post; the older message and the join notice stay out.
-    ["C1", "message", ts(T - DAY / 2), "UQUILL", "is the deploy green?", 1],
+    ["C1", "message", ts(T - DAY / 2), "UALEX", "is the deploy green?", 1],
     ["C1", "reaction_added", ts(T - DAY / 2), "USAM", "turtle", 1],
     ["C1", "sent", ts(T), "UBOT", "yes, all green", 1],
     ["C1", "message", ts(T + 10), "USAM", "nice", 1],
     ["C1", "message", ts(T + 30), "USAM", "and staging?", 0],
-    ["C1", "reaction_added", ts(T + 30), "UQUILL", "rocket", 1],
+    ["C1", "reaction_added", ts(T + 30), "UALEX", "rocket", 1],
     // C2: only the thread the bot replied in, from a day before its reply; channel chatter and older thread replies stay out.
-    ["C2", "message", ts(T + 200), "UQUILL", "bump", 1],
+    ["C2", "message", ts(T + 200), "UALEX", "bump", 1],
     ["C2", "sent", ts(T + 300), "UBOT", "0 mismatches", 1],
-    ["C2", "message", ts(T + 400), "UQUILL", "thanks", 1],
+    ["C2", "message", ts(T + 400), "UALEX", "thanks", 1],
   ]);
   // Backfilled rows keep the message's own time and sender name.
-  expect(rows.find((r) => r.message_id === ts(T - DAY / 2))).toMatchObject({ at: T - DAY / 2 + 0.0001, user_name: "quill" });
+  expect(rows.find((r) => r.message_id === ts(T - DAY / 2))).toMatchObject({ at: T - DAY / 2 + 0.0001, user_name: "alex" });
 
   expect(await run()).toEqual({ conversations: 2, threads: 2, messages: 0, sent: 0, reactions: 0, skipped: 7 });
   expect(await store.db.selectFrom("platform_events").select("id").execute()).toHaveLength(9);

@@ -204,9 +204,9 @@ describe("search_context", () => {
     await store.appendMessage({ sessionId: portal.id, role: "user", content: "what did we decide on the vintage curve", timestamp: 1_000 });
     const slackChat = await store.createSession({ source: "slack", userId: "U1", chatId: "C1:1.0" });
     const log = new PlatformLog(store);
-    await log.record({ profile: "default", platform: "slack", kind: "message", channel: "C1", messageId: "1.0", userId: "U1", userName: "kalen", text: "vintage curve looks off" });
+    await log.record({ profile: "default", platform: "slack", kind: "message", channel: "C1", messageId: "1.0", userId: "U1", userName: "robin", text: "vintage curve looks off" });
     await store.appendMessage({ sessionId: slackChat.id, role: "user", content: "vintage curve looks off", sender: { type: "user", id: "U1" } });
-    await store.setKv("gateway-channel:default:slack:C1", "eng-backend");
+    await store.setKv("gateway-channel:default:slack:C1", "demo-project");
 
     const built = createBuiltinTools({ profileHome: home, sessions: store, access, historyPath: path });
     cleanups.push(() => built.shutdown());
@@ -219,10 +219,10 @@ describe("search_context", () => {
       ["chat", "p1"],
       ["doc", "Close Schedule"],
       ["doc", "Op Model Logic"],
-      ["slack", "#eng-backend"],
+      ["slack", "#demo-project"],
     ]);
     const slack = all.results.find((r: any) => r.channel === "slack");
-    expect(slack).toMatchObject({ who: "kalen", place_id: "C1", link: "slack:C1/1.0" });
+    expect(slack).toMatchObject({ who: "robin", place_id: "C1", link: "slack:C1/1.0" });
     expect(all.results.find((r: any) => r.place === "Op Model Logic").link).toBe("https://docs.google.com/document/d/doc1/edit#heading=h.vintages");
 
     // Channel and date filters narrow it.
@@ -276,8 +276,8 @@ describe("search_context", () => {
 
     const defSlack = await store.createSession({ source: "slack", userId: "U1", chatId: "C1:1.0", profileName: "default" });
     const workSlack = await store.createSession({ source: "slack", userId: "U1", chatId: "C9:9.0", profileName: "work" });
-    await log.record({ profile: "default", platform: "slack", kind: "message", channel: "C1", messageId: "1.0", userId: "U1", userName: "kalen", text: "lantern slack default" });
-    await log.record({ profile: "work", platform: "slack", kind: "message", channel: "C9", messageId: "9.0", userId: "U1", userName: "kalen", text: "lantern slack work" });
+    await log.record({ profile: "default", platform: "slack", kind: "message", channel: "C1", messageId: "1.0", userId: "U1", userName: "robin", text: "lantern slack default" });
+    await log.record({ profile: "work", platform: "slack", kind: "message", channel: "C9", messageId: "9.0", userId: "U1", userName: "robin", text: "lantern slack work" });
     await store.appendMessage({ sessionId: defSlack.id, role: "user", content: "lantern slack default", sender: { type: "user", id: "U1" } });
     await store.appendMessage({ sessionId: workSlack.id, role: "user", content: "lantern slack work", sender: { type: "user", id: "U1" } });
 

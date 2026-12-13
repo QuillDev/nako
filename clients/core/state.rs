@@ -4357,11 +4357,11 @@ impl AppState {
             has_passkeys: true,
             connected: true,
             origin: Some(DEFAULT_ORIGIN.to_owned()),
-            name: Some("Quill".into()),
+            name: Some("Alex".into()),
             environments: Some(true),
             machine_load: Some(true),
         });
-        self.settings.name_input = TextEdit::new("Quill");
+        self.settings.name_input = TextEdit::new("Alex");
         self.agent = Some(AgentBuild {
             version: "0.4.12".into(),
             build: "0.4.12+345d3b3".into(),
@@ -4652,7 +4652,7 @@ impl AppState {
                 accounts: Some(vec![ProviderAccount {
                     id: "claude-1".into(),
                     label: "Primary".into(),
-                    email: "quill@nako.bot".into(),
+                    email: "alex@example.com".into(),
                     plan: "Max".into(),
                     signed_in: true,
                     removable: Some(true),
@@ -4677,7 +4677,7 @@ impl AppState {
                 accounts: Some(vec![ProviderAccount {
                     id: "openai-1".into(),
                     label: "Work".into(),
-                    email: "quill@tryfragile.com".into(),
+                    email: "alex@work.example".into(),
                     plan: "Pro".into(),
                     signed_in: true,
                     removable: Some(true),
@@ -4702,7 +4702,7 @@ impl AppState {
                 accounts: Some(vec![ProviderAccount {
                     id: "agy-1".into(),
                     label: "Personal".into(),
-                    email: "quill@gmail.com".into(),
+                    email: "alex@personal.example".into(),
                     plan: "Ultra".into(),
                     signed_in: true,
                     removable: Some(true),
@@ -4757,7 +4757,7 @@ impl AppState {
                     provider: "claude-subscription-directsdk-experimental".into(),
                     label: "Claude".into(),
                     accounts: vec![UsageAccount {
-                        label: "quill@nako.bot".into(),
+                        label: "alex@example.com".into(),
                         note: None,
                         windows: vec![
                             UsageWindow {
@@ -4790,7 +4790,7 @@ impl AppState {
                     provider: "openai-codex".into(),
                     label: "ChatGPT / Codex".into(),
                     accounts: vec![UsageAccount {
-                        label: "quill@tryfragile.com".into(),
+                        label: "alex@work.example".into(),
                         note: None,
                         windows: vec![
                             UsageWindow {
@@ -4815,7 +4815,7 @@ impl AppState {
                     provider: "antigravity".into(),
                     label: "Google Antigravity".into(),
                     accounts: vec![UsageAccount {
-                        label: "quill@gmail.com".into(),
+                        label: "alex@personal.example".into(),
                         note: None,
                         windows: vec![
                             UsageWindow {
@@ -4839,12 +4839,12 @@ impl AppState {
             GatewayLogRow {
                 key: "log-1".into(),
                 platform: "slack".into(),
-                channel: "C01ENG".into(),
-                channel_name: Some("#engineering".into()),
-                message_id: "1796681000.001".into(),
-                user_name: Some("corey".into()),
+                channel: "C01DEMO".into(),
+                channel_name: Some("#demo-project".into()),
+                message_id: "1700001000.001".into(),
+                user_name: Some("jules".into()),
                 nako: false,
-                text: "can nako check why wms#785 failed ci?".into(),
+                text: "can nako check why demo#42 failed ci?".into(),
                 at: now - 420.0,
                 outcome: Some("answered".into()),
                 session: Some("ses-3".into()),
@@ -4854,9 +4854,9 @@ impl AppState {
                 key: "log-2".into(),
                 platform: "discord".into(),
                 channel: "D01DM".into(),
-                channel_name: Some("DM · kalen".into()),
-                message_id: "1796680500.002".into(),
-                user_name: Some("kalen".into()),
+                channel_name: Some("DM · robin".into()),
+                message_id: "1700000500.002".into(),
+                user_name: Some("robin".into()),
                 nako: false,
                 text: "desktop rune canary looks way cleaner".into(),
                 at: now - 1100.0,
@@ -4869,8 +4869,8 @@ impl AppState {
                 platform: "portal".into(),
                 channel: "portal".into(),
                 channel_name: Some("Portal".into()),
-                message_id: "1796679900.003".into(),
-                user_name: Some("Quill".into()),
+                message_id: "1699999900.003".into(),
+                user_name: Some("Alex".into()),
                 nako: false,
                 text: "port the nako desktop ui onto rune".into(),
                 at: now - 1800.0,

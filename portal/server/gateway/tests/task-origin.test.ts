@@ -13,9 +13,9 @@ afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()?.();
 });
 
-const REQUEST = "slack:C1:1796435313.161589";
-const RULES = "build long's asks right away; hold the PR for quill's review; ask access questions in the slack thread";
-const QUESTION = "quill, can i open a route to this stack for long only?";
+const REQUEST = "slack:C1:1700000000.000001";
+const RULES = "build sam's asks right away; hold the PR for alex's review; ask access questions in the slack thread";
+const QUESTION = "alex, can i open a route to this stack for sam only?";
 const PRIVATE = "the gate key lives in the local config";
 
 type Step = { text: string } | { call: string; args: unknown };
@@ -91,8 +91,8 @@ test("after two handoffs, a blocker reaches the Slack request once, with the req
     return [{ text: "continuing the build" }];
   });
 
-  // Long asks in Slack; that chat starts a Portal thread for the request.
-  await runtime.handleInbound({ platform: "slack", chatId: "C1:1796435313.161589", text: "build the department mapping", userId: "U_LONG" });
+  // Sam asks in Slack; that chat starts a Portal thread for the request.
+  await runtime.handleInbound({ platform: "slack", chatId: "C1:1700000000.000001", text: "build the department mapping", userId: "U_SAM" });
   const first = (await runtime.findChat("portal", "build"))!;
 
   // Two handoffs. Nothing is owed yet, so nothing goes to Slack.
@@ -112,7 +112,7 @@ test("after two handoffs, a blocker reaches the Slack request once, with the req
   expect(out.text).toBe(`blocked on access. ${PRIVATE}`);
   expect(systems[0]).toContain(RULES);
 
-  // The check stays out of the Portal transcript; the reply to Quill there is still drawn.
+  // The check stays out of the Portal transcript; the reply to Alex there is still drawn.
   const drawn = (await readThreadPage(runtime.store, third, null, null)).messages.map(m => String(m.text));
   expect(drawn.some(text => text.includes("posted nothing to") || text.trim() === "NO_REPLY")).toBe(false);
   expect(drawn).toContain(`blocked on access. ${PRIVATE}`);
@@ -139,13 +139,13 @@ test("a thread working for one request isn't steered by another request, and a n
     if (last.includes("posted nothing to")) return [{ text: "NO_REPLY" }];
     return [{ text: "ok" }];
   });
-  await runtime.handleInbound({ platform: "slack", chatId: "C1:1796435313.161589", text: "first ask", userId: "U_LONG" });
+  await runtime.handleInbound({ platform: "slack", chatId: "C1:1700000000.000001", text: "first ask", userId: "U_SAM" });
   target = (await runtime.findChat("portal", "build"))!.id;
 
   await runtime.handleInbound({ platform: "slack", chatId: "C1:999.000", text: "other ask", userId: "U_OTHER" });
   expect(steered).toEqual([]);
 
-  await runtime.handleInbound({ platform: "slack", chatId: "C1:1796435313.161589", text: "new rule please", userId: "U_QUILL" });
+  await runtime.handleInbound({ platform: "slack", chatId: "C1:1700000000.000001", text: "new rule please", userId: "U_ALEX" });
   expect(steered).toEqual([`/sessions/${target}/messages`]);
   systems.length = 0;
   await runtime.handleInbound({ platform: "portal", chatId: "build", text: "keep going" });

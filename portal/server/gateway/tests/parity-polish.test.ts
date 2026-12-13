@@ -410,7 +410,7 @@ describe("portal schema parity", () => {
       expect(new URL(target.url).searchParams.get("home")).toBe(dir);
 
       const session = await runtime.ensureChat("portal", "chat-1", { title: "PR chat" });
-      await runtime.store.appendMessage({ sessionId: session.id, role: "user", content: "working on https://github.com/QuillDev/nako-bun/pull/5" });
+      await runtime.store.appendMessage({ sessionId: session.id, role: "user", content: "working on https://github.com/ExampleOrg/nako-bun/pull/5" });
 
       // Run Portal's exact read-only group_overview.py & prs.py SQL queries directly against Bun's state.db.
       const { Database: BunSqlite } = await import("bun:sqlite");
@@ -435,7 +435,7 @@ describe("portal schema parity", () => {
           .query(
             "SELECT s.id AS sid FROM messages_fts f JOIN messages m ON m.id = f.rowid JOIN sessions s ON s.id = m.session_id WHERE messages_fts MATCH ?",
           )
-          .all('"github.com/QuillDev/nako-bun/pull/5"');
+          .all('"github.com/ExampleOrg/nako-bun/pull/5"');
         expect(ftsRows).toHaveLength(1);
       } finally {
         ro.close();

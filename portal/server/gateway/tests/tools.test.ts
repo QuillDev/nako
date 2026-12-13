@@ -79,7 +79,7 @@ describe("files", () => {
 
     const db = new Database(join(work, "app.db"));
     db.run("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)");
-    db.run("INSERT INTO users (name) VALUES ('quill'), ('nako')");
+    db.run("INSERT INTO users (name) VALUES ('alex'), ('nako')");
     db.close();
     const described = (await call("read_file", { path: "app.db" })).content as string;
     expect(described).toContain("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)");

@@ -70,9 +70,9 @@ async function world(existing: DriveComment[] = []) {
 test("an ask for nako reaches the home thread once, and notes or comments without nako never do", async () => {
   const w = await world();
   w.comments.push(
-    { id: "c1", author: { displayName: "Kalen" }, content: "nako can you check row 12?", createdTime: "2026-12-10T00:00:00Z", replies: [] },
-    { id: "c2", author: { displayName: "Kalen" }, content: "fix this later", createdTime: "2026-12-10T00:00:00Z", replies: [] },
-    { id: "c3", author: { displayName: "Kalen" }, content: "nako thanks!", createdTime: "2026-12-10T00:00:00Z", replies: [] },
+    { id: "c1", author: { displayName: "Robin" }, content: "nako can you check row 12?", createdTime: "2026-12-10T00:00:00Z", replies: [] },
+    { id: "c2", author: { displayName: "Robin" }, content: "fix this later", createdTime: "2026-12-10T00:00:00Z", replies: [] },
+    { id: "c3", author: { displayName: "Robin" }, content: "nako thanks!", createdTime: "2026-12-10T00:00:00Z", replies: [] },
   );
 
   await w.tick();
@@ -87,12 +87,12 @@ test("an ask for nako reaches the home thread once, and notes or comments withou
 
 test("a follow-up in a thread nako replied in reaches the home thread without naming nako", async () => {
   const w = await world();
-  w.comments.push({ id: "c1", author: { displayName: "Kalen" }, content: "nako what is this?", createdTime: "t", replies: [
+  w.comments.push({ id: "c1", author: { displayName: "Robin" }, content: "nako what is this?", createdTime: "t", replies: [
     { id: "r1", author: { displayName: "Robert", me: true }, content: "nako here: it's rent", createdTime: "t" },
   ] });
   await w.tick();
 
-  w.comments[0]!.replies!.push({ id: "r2", author: { displayName: "Kalen" }, content: "which month?", createdTime: "t" });
+  w.comments[0]!.replies!.push({ id: "r2", author: { displayName: "Robin" }, content: "which month?", createdTime: "t" });
   await w.tick();
 
   const sent = await w.homeMessages();
@@ -103,7 +103,7 @@ test("a follow-up in a thread nako replied in reaches the home thread without na
 
 test("a send that fails is retried and lands once", async () => {
   const w = await world();
-  w.comments.push({ id: "c1", author: { displayName: "Kalen" }, content: "nako please add a total", createdTime: "t", replies: [] });
+  w.comments.push({ id: "c1", author: { displayName: "Robin" }, content: "nako please add a total", createdTime: "t", replies: [] });
 
   w.drive.failSend = true;
   await w.tick();
@@ -120,7 +120,7 @@ test("a send that fails is retried and lands once", async () => {
 
 test("a send the home thread got, but whose answer was lost, isn't sent again", async () => {
   const w = await world();
-  w.comments.push({ id: "c1", author: { displayName: "Kalen" }, content: "nako please add a total", createdTime: "t", replies: [] });
+  w.comments.push({ id: "c1", author: { displayName: "Robin" }, content: "nako please add a total", createdTime: "t", replies: [] });
 
   w.drive.loseAck = true;
   await w.tick();
@@ -132,7 +132,7 @@ test("a send the home thread got, but whose answer was lost, isn't sent again", 
 });
 
 test("the inbox hears about each new or edited nako reply with a link to its comment", async () => {
-  const w = await world([{ id: "c1", author: { displayName: "Kalen" }, content: "a note", createdTime: "t", replies: [
+  const w = await world([{ id: "c1", author: { displayName: "Robin" }, content: "a note", createdTime: "t", replies: [
     { id: "r0", author: { displayName: "Robert", me: true }, content: "nako here: old reply", createdTime: "2020-01-01T00:00:00Z" },
     { id: "early", author: { displayName: "Robert", me: true }, content: "nako here: reply before the first check", createdTime: "2999-01-01T00:00:00Z" },
   ] }]);
@@ -154,7 +154,7 @@ test("the inbox hears about each new or edited nako reply with a link to its com
 
 test("an inbox ping that fails is sent on the next check, once", async () => {
   const w = await world();
-  w.comments.push({ id: "c1", author: { displayName: "Kalen" }, content: "a note", createdTime: "t", replies: [] });
+  w.comments.push({ id: "c1", author: { displayName: "Robin" }, content: "a note", createdTime: "t", replies: [] });
   await w.tick();
 
   w.comments[0]!.replies!.push({ id: "r1", author: { displayName: "Robert", me: true }, content: "nako here: added it", createdTime: "t" });
@@ -170,18 +170,18 @@ test("an inbox ping that fails is sent on the next check, once", async () => {
 
 test("comments older than the watch aren't sent, and ones made before its first check are", async () => {
   const w = await world([
-    { id: "old", author: { displayName: "Kalen" }, content: "nako check row 3", createdTime: "2020-01-01T00:00:00Z", replies: [
-      { id: "late-reply", author: { displayName: "Kalen" }, content: "nako check row 6", createdTime: "2999-01-01T00:00:00Z" },
+    { id: "old", author: { displayName: "Robin" }, content: "nako check row 3", createdTime: "2020-01-01T00:00:00Z", replies: [
+      { id: "late-reply", author: { displayName: "Robin" }, content: "nako check row 6", createdTime: "2999-01-01T00:00:00Z" },
     ] },
-    { id: "late", author: { displayName: "Kalen" }, content: "nako check row 5", createdTime: "2999-01-01T00:00:00Z", replies: [] },
+    { id: "late", author: { displayName: "Robin" }, content: "nako check row 5", createdTime: "2999-01-01T00:00:00Z", replies: [] },
   ]);
 
-  w.comments.push({ id: "new", author: { displayName: "Kalen" }, content: "nako check row 9", createdTime: "t", replies: [] });
+  w.comments.push({ id: "new", author: { displayName: "Robin" }, content: "nako check row 9", createdTime: "t", replies: [] });
   await w.tick();
 
   const sent = await w.homeMessages();
   expect(sent).toHaveLength(2);
-  expect(sent[0]).toContain("new comment late by Kalen");
+  expect(sent[0]).toContain("new comment late by Robin");
   expect(sent[0]).toContain("new reply late-reply on comment old");
   expect(sent[0]).not.toContain("new comment old");
   expect(sent[1]).toContain("row 9");
@@ -190,7 +190,7 @@ test("comments older than the watch aren't sent, and ones made before its first 
 test("an ask the home thread can't take for an hour goes to the inbox", async () => {
   const w = await world();
   w.drive.failSend = true;
-  w.comments.push({ id: "c1", author: { displayName: "Kalen" }, content: "nako please add a total", createdTime: "t", replies: [] });
+  w.comments.push({ id: "c1", author: { displayName: "Robin" }, content: "nako please add a total", createdTime: "t", replies: [] });
   await w.tick();
   expect(w.inbox).toHaveLength(0);
 
@@ -209,7 +209,7 @@ test("a check that can't read its list doesn't stop the next one", async () => {
   await w.tick().catch(() => undefined);
   w.store.getKv = getKv;
 
-  w.comments.push({ id: "c1", author: { displayName: "Kalen" }, content: "nako check row 4", createdTime: "t", replies: [] });
+  w.comments.push({ id: "c1", author: { displayName: "Robin" }, content: "nako check row 4", createdTime: "t", replies: [] });
   await w.tick();
 
   expect(await w.homeMessages()).toHaveLength(1);
@@ -236,7 +236,7 @@ test("a Drive sign-in that fails to load shows as the file's last error, and the
   expect((await w.watched.list())[0]!.error).toContain("token file is unreadable");
 
   w.drive.failBackend = false;
-  w.comments.push({ id: "c1", author: { displayName: "Kalen" }, content: "nako check row 4", createdTime: "t", replies: [] });
+  w.comments.push({ id: "c1", author: { displayName: "Robin" }, content: "nako check row 4", createdTime: "t", replies: [] });
   await w.tick();
 
   expect(await w.homeMessages()).toHaveLength(1);
@@ -246,10 +246,10 @@ test("a Drive sign-in that fails to load shows as the file's last error, and the
 test("a file removed and added again doesn't send what came in while it wasn't watched", async () => {
   const w = await world();
   await w.watched.remove(FILE);
-  w.comments.push({ id: "c2", author: { displayName: "Kalen" }, content: "nako while unwatched", createdTime: "2020-01-01T00:00:00Z", replies: [] });
+  w.comments.push({ id: "c2", author: { displayName: "Robin" }, content: "nako while unwatched", createdTime: "2020-01-01T00:00:00Z", replies: [] });
   await w.watched.add({ id: FILE, name: "Financials", mime_type: SHEET_MIME, home: w.home.id });
   await w.tick();
-  w.comments.push({ id: "c3", author: { displayName: "Kalen" }, content: "nako after re-adding", createdTime: "t", replies: [] });
+  w.comments.push({ id: "c3", author: { displayName: "Robin" }, content: "nako after re-adding", createdTime: "t", replies: [] });
   await w.tick();
 
   const sent = await w.homeMessages();

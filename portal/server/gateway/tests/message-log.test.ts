@@ -27,7 +27,7 @@ const row = { profile: "default", platform: "slack", channel: "C1", thread_id: n
 
 test("the log answers queries by channel, thread, kind and text, and one message comes back with everything about it", async () => {
   const { log, read } = await world();
-  await log.record({ ...base, kind: "message", messageId: "1.0", userId: "UQUILL", text: "is the deploy green?" });
+  await log.record({ ...base, kind: "message", messageId: "1.0", userId: "UALEX", text: "is the deploy green?" });
   await log.record({ ...base, kind: "decision", targetId: "1.0", detail: "turn" });
   await log.record({ ...base, kind: "sent", messageId: "2.0", threadId: "1.0", userId: "UBOT", text: "yes, all green" });
   await log.record({ ...base, kind: "decision", messageId: "2.0", targetId: "1.0", detail: "replied" });

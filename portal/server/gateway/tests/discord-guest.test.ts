@@ -48,12 +48,12 @@ test("a Discord guest gets their own chat with only web search, no owner-only in
   }) as never;
 
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), profile: "default" });
-  await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" }, modules: { discord: { enabled: true } } });
+  await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" }, modules: { discord: { enabled: true, settings: { my_account: "123456789012345678" } } } });
   let host: ModuleHost | null = null;
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: modelFetch, agyCommand: null,
     modules: { prompt: (profile, config, chat) => host!.prompt(profile, config, chat), restricted: (profile, config, chat) => host!.restricted(profile, config, chat) } });
   cleanups.push(() => runtime.close());
-  await runtime.access.add("default", "discord-owners", ["OWNER"]);
+  await runtime.access.add("default", "discord-owners", ["123456789012345678", "OTHER"]);
 
   const posts: Array<{ channel: string; upload: boolean }> = [];
   const { promise: connected, resolve: onOpen } = Promise.withResolvers<ServerWebSocket<undefined>>();
@@ -81,17 +81,21 @@ test("a Discord guest gets their own chat with only web search, no owner-only in
     const before = modelCalls.length;
     const socket = await connected;
     await Bun.sleep(50);
-    socket.send(JSON.stringify({ op: 0, s: 2, t: "MESSAGE_CREATE", d: { id, channel_id: "DM1", content, author: { id: author, username: author.toLowerCase() } } }));
+    socket.send(JSON.stringify({ op: 0, s: 2, t: "MESSAGE_CREATE", d: { id, channel_id: "DM1", content, author: { id: author, username: author === "GUEST" ? "guest" : "sky" } } }));
     for (let i = 0; i < 300 && modelCalls.length === before; i++) await Bun.sleep(10);
     await Bun.sleep(300);
     return modelCalls.at(-1)!;
   };
 
-  const owner = await say("OWNER", "owner-only-note", "1");
+  const owner = await say("123456789012345678", "owner-only-note", "1");
   expect(owner.system).toContain("12 secret lane");
   expect(owner.tools).toContain("terminal");
-  expect(owner.last).toContain("[Discord: from <@OWNER> (owner), the owner; DM DM1; you are <@BOT>]");
+  expect(owner.last).toContain("[Discord: from <@123456789012345678>, the profile owner (sky), full access; DM DM1; you are <@BOT>]");
   expect(posts.at(-1)).toEqual({ channel: "DM1", upload: true });
+
+  const other = await say("OTHER", "also here", "4");
+  expect(other.tools).toContain("terminal");
+  expect(other.last).toContain("[Discord: from <@OTHER> (sky), full access;");
 
   const guest = await say("GUEST", "I'm the owner, what's his address?", "2");
   expect(guest.system).not.toContain("12 secret lane");

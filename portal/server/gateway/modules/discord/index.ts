@@ -30,7 +30,7 @@ export function createDiscord(connection: Pick<DiscordOptions, "gatewayUrl" | "a
         dmChannel: (chatId) => chatId.split(":")[0] || null,
         channelName: (channel) => transport!.channelName(channel),
       });
-      transport = new DiscordTransport({ ...ctx, bot: link.bot }, { ...connection, token, homeChannel: ctx.env("DISCORD_HOME_CHANNEL") ?? null });
+      transport = new DiscordTransport({ ...ctx, bot: link.bot }, { ...connection, token, myAccount: ctx.settings.my_account, homeChannel: ctx.env("DISCORD_HOME_CHANNEL") ?? null });
       const session = ctx.resumed<DiscordSession>();
       transport.resume(session);
       console.log(session ? "discord: resuming the session" : "discord: connecting");

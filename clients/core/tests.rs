@@ -376,7 +376,7 @@ async fn start_stub_portal_server() -> (String, Arc<Mutex<StubServerState>>, mps
                         "has_passkeys": true,
                         "connected": true,
                         "origin": origin_srv,
-                        "name": "Quill",
+                        "name": "Alex",
                         "environments": true,
                     }),
                     ("GET", "/api/sessions") => json!([
@@ -549,7 +549,7 @@ fn backend_bridge_talks_to_stub_portal_http_api() {
                 match ev {
                     BackendEvent::MeLoaded { me, .. } => {
                         assert!(me.signed_in);
-                        assert_eq!(me.name.as_deref(), Some("Quill"));
+                        assert_eq!(me.name.as_deref(), Some("Alex"));
                         got_me = true;
                     }
                     BackendEvent::SessionsLoaded(rows) => {
@@ -2108,7 +2108,7 @@ fn backend_bridge_dictation_settings_and_wav_transcription() {
                         .unwrap_or_default();
 
                     let resp_body = if first_line.starts_with("GET /api/me ") {
-                        json!({ "signed_in": true, "has_passkeys": true, "connected": true, "name": "Quill" }).to_string()
+                        json!({ "signed_in": true, "has_passkeys": true, "connected": true, "name": "Alex" }).to_string()
                     } else if first_line.starts_with("GET /api/sessions ")
                         || first_line.starts_with("GET /api/commands ")
                         || first_line.starts_with("GET /api/groups ")
@@ -2458,7 +2458,7 @@ fn backend_bridge_server_release_check_update_and_restart_recovery() {
                                 "has_passkeys": true,
                                 "connected": true,
                                 "origin": origin,
-                                "name": "Quill",
+                                "name": "Alex",
                             })
                             .to_string(),
                         )

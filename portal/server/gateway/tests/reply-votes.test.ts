@@ -163,7 +163,7 @@ test("thumbs on the bot's Discord replies count as votes, and taking one off tak
   await Bun.sleep(50);
   const dispatch = (t: string, d: unknown) => socket.send(JSON.stringify({ op: 0, s: 2, t, d }));
 
-  dispatch("MESSAGE_CREATE", { id: "u1", channel_id: "DM1", content: "move the cron", author: { id: "OWNER", username: "quill" } });
+  dispatch("MESSAGE_CREATE", { id: "u1", channel_id: "DM1", content: "move the cron", author: { id: "OWNER", username: "alex" } });
   await until(() => Object.keys(sent).length === 1);
   await Bun.sleep(50);
 

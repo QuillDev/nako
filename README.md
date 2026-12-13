@@ -37,3 +37,11 @@ for nightly on windows:
 ```
 
 dev setup and rolling releases live in [docs/development.md](docs/development.md).
+
+## contributing
+
+never hardcode personal names, email addresses, account ids or channel details in code, prompts or defaults. read them from the active profile or module settings. use fictional data in tests, demos and examples.
+
+on slack and discord, identify the profile owner by matching the sender’s platform id to “my account” in that module. a display name or admin role is not proof of identity, and linking an account grants no permissions.
+
+reviewers: block changes that break these rules.

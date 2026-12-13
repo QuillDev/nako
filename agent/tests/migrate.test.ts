@@ -70,7 +70,7 @@ function buildFixture(): Fixture {
   const prefix = randomBytes(4).toString("hex");
   write(join(root, "SOUL.md"), "be direct\n");
   write(join(root, "memories", "MEMORY.md"), "fact one\n§\nfact two\n");
-  write(join(root, "memories", "USER.md"), "Quill\n");
+  write(join(root, "memories", "USER.md"), "Alex\n");
   write(join(root, "skills", "devops", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: ship it\n---\nsteps\n");
   write(join(root, "skills", "devops", "deploy", "references", "notes.md"), "pitfalls\n");
   write(join(root, "cron", "jobs.json"), JSON.stringify({ jobs: [{ id: "j1", prompt: "hi", schedule: { kind: "interval", minutes: 5 } }] }));

@@ -230,3 +230,39 @@ test("stale session ids keep resolving to the live thread across handoffs", asyn
   expect(postedPath).toBe(`/sessions/${encodeURIComponent(live.id)}/messages`);
   expect(await readTaskOrigin(runtime.store, live.id)).toEqual({ replyTo: "slack:C1:1.0", rules: "updated rule" });
 });
+
+test("archived chats stay out of the sidebar after a handoff", async () => {
+  const { runtime, first } = await setup();
+  await runtime.store.setArchived(first.id, true);
+  await runtime.handleInbound({ platform: "portal", chatId: "chat-1", text: "/handoff" });
+  const next = (await runtime.findChat("portal", "chat-1"))!;
+  expect(next.parent_session_id).toBe(first.id);
+  expect(await runtime.store.listSessions({ source: "portal" })).toHaveLength(0);
+  expect((await runtime.store.listSessions({ source: "portal", archived: true })).map(s => s.id)).toEqual([next.id]);
+});
+
+test("helpers for archived chats or Slack requests start archived unless explicitly made visible", async () => {
+  const { createGroupTools } = await import("../tools/groups.ts");
+  const { runtime, first } = await setup();
+  const spawn = createGroupTools({
+    portalDir: runtime.rootHome,
+    sessions: runtime.store,
+    call: async (_method, _path, body) => {
+      const { title, archived } = body as { title: string; archived: boolean };
+      const child = await runtime.store.createSession({ source: "portal", chatId: title, title, archived });
+      return { session: child.id };
+    },
+  }).find(t => t.name === "spawn_thread")!;
+  const ctx = { sessionId: first.id, profileName: "default", profileHome: runtime.rootHome, cwd: runtime.rootHome, platform: "portal" };
+  const task = { brief: "format the sheet", preset: "Coding" };
+  await spawn.execute({ ...task, title: "ordinary" }, ctx);
+  const slack = await spawn.execute({ ...task, title: "request", reply_to: "slack:C1:1.0" }, ctx) as { session_id: string };
+  const request = await runtime.store.getSession(slack.session_id);
+  expect(request?.archived).toBe(1);
+  await runtime.store.setArchived(slack.session_id, false);
+  await spawn.execute({ ...task, title: "helper" }, { ...ctx, sessionId: slack.session_id });
+  await runtime.store.setArchived(first.id, true);
+  await spawn.execute({ ...task, title: "background" }, ctx);
+  await spawn.execute({ ...task, title: "visible", archived: false }, ctx);
+  expect((await runtime.store.listSessions({ source: "portal" })).map(s => s.title).toSorted()).toEqual(["ordinary", "request", "visible"]);
+});

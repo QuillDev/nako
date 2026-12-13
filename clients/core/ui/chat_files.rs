@@ -547,6 +547,15 @@ fn tile(
         || s.fetched_images
             .get(&file.url)
             .is_some_and(|img| img.error().is_some());
+    let browser_preview = file.name.rsplit_once('.').is_some_and(|(_, ext)| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "html" | "htm" | "mp4" | "mov" | "avi" | "mkv" | "webm" | "3gp" | "mp3"
+                | "wav" | "ogg" | "opus" | "m4a" | "flac"
+        )
+    });
+    let download = failed || (!previewable_file(&file.name) && !browser_preview);
+    let action = if download { "Download" } else { "View" };
     let mut button = col()
         .key(if grid {
             format!("grid-{}", file.url)
@@ -558,7 +567,7 @@ fn tile(
         .role("button")
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .label(format!("View {}", file.name))
+        .label(format!("{action} {}", file.name))
         .radius(8.0)
         .hover_fill(k.c.hover);
     let visual = if let Some(img) = s
@@ -613,7 +622,9 @@ fn tile(
     let images = images.clone();
     button.on_press_tx(move |s: &mut AppState, tx| {
         let from_sheet = matches!(s.modal, ActiveModal::ChatFiles);
-        if let Some(index) = images.iter().position(|img| img.url == file.url) {
+        if download {
+            s.download_chat_file(file.url.clone(), file.name.clone(), tx);
+        } else if let Some(index) = images.iter().position(|img| img.url == file.url) {
             s.open_lightbox(images.as_ref().clone(), index, tx);
         } else if crate::api::is_file(&file.url) {
             s.open_link(&format!("{}{}", s.origin_str(), file.url), tx);

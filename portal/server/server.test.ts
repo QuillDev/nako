@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BadRequestError } from "./errors.ts";
@@ -140,7 +140,7 @@ test("model reads follow the agent catalog and only signed-in refreshes fetch ne
   }
 });
 
-test("chat files serve a shown upload but not other profiles, examples, unlisted files or symlinks", async () => {
+test("chat files serve a large download and a shown upload but not other profiles, examples, unlisted files or symlinks", async () => {
   const root = mkdtempSync(join(tmpdir(), "portal-files-"));
   const store = new Store(join(root, "portal.db"));
   try {
@@ -159,13 +159,26 @@ test("chat files serve a shown upload but not other profiles, examples, unlisted
     for (const path of [outside, example, unlisted, raw]) writeFileSync(path, "private");
     symlinkSync(outside, link);
     const text = ["```", `[attached: ${example}]`, "```", ...[upload, outside, traversal, link, raw].map((p) => `[attached: ${p}]`)].join("\n");
-    const hub = { connected: true, openPage: async () => ({ messages: [{ role: "user", text }] }) };
+    const archive = join(root, "report.zip");
+    writeFileSync(archive, "report");
+    const size = 26 * 1024 * 1024;
+    truncateSync(archive, size);
+    const messages = [{ role: "user", text }, { role: "assistant", text: `MEDIA:${archive}` }];
+    const hub = { connected: true, openPage: async () => ({ messages }) };
     const origin = portalOrigin("https://portal.example.test");
     const app = portal(origin, fileRoutes(store, origin, hub, new ShownFiles(() => 100, () => dir)));
     const key = new Uint8Array([1]);
     store.addCredential(key, new Uint8Array([2]), 0, "dev");
     const headers = { Host: "portal.example.test", Cookie: `__Host-portal=${store.startLogin(key)}` };
-    const get = (path: string) => app(new Request(`${origin.origin}/api/file?session=chat&path=${encodeURIComponent(path)}`, { headers }));
+    const get = (path: string, query = "") => app(new Request(`${origin.origin}/api/file?session=chat&path=${encodeURIComponent(path)}${query}`, { headers }));
+    expect((await get(archive)).status).toBe(404);
+    expect((await get(unlisted, "&download=1")).status).toBe(404);
+    const download = await get(archive, "&download=1");
+    expect(download.status).toBe(200);
+    expect(download.headers.get("Content-Disposition")).toContain('attachment; filename="report.zip"');
+    const bytes = await download.bytes();
+    expect(bytes.length).toBe(size);
+    expect(new TextDecoder().decode(bytes.subarray(0, 6))).toBe("report");
     const response = await get(upload);
     expect(await response.text()).toBe("trail notes");
     for (const path of [outside, traversal, link, example, unlisted, raw]) expect((await get(path)).status).toBe(404);

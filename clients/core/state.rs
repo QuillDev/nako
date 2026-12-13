@@ -1467,11 +1467,40 @@ impl AppState {
 
     pub fn download_lightbox_image(&mut self, url: String, name: String, tx: &mut Tx) {
         let Some(bytes) = self.fetched_image_bytes.get(&url).cloned() else {
-            let full = format!("{}{}&download=1", self.origin_str(), url);
-            let _ = tx.open_url(&full);
+            self.download_chat_file(url, name, tx);
             return;
         };
         Self::save_file(bytes, name, tx);
+    }
+
+    pub fn download_chat_file(&mut self, url: String, name: String, tx: &mut Tx) {
+        if !crate::api::is_file(&url) {
+            return;
+        }
+        let url = format!("{url}&download=1");
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = tx;
+            self.send_cmd(BackendCmd::DownloadFile { url, target: name });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut opts = FileDialogOptions::new();
+            opts.file_name = Some(name);
+            tx.pick_save_file(opts, move |s: &mut AppState, res, _| match res {
+                Ok(Some(handle)) => s.send_cmd(BackendCmd::DownloadFile { url, target: handle }),
+                Ok(None) => {}
+                Err(err) => s.download_failed(format!("Could not save file: {err}")),
+            });
+        }
+    }
+
+    fn download_failed(&mut self, error: String) {
+        if matches!(self.modal, ActiveModal::ChatFiles | ActiveModal::Attachment(_) | ActiveModal::Lightbox { .. }) {
+            self.chat_files.return_to_grid = false;
+            self.close_modal();
+        }
+        self.banner_error = Some(error);
     }
 
     pub fn save_file<T: AsRef<[u8]> + Send + Sync + ?Sized + 'static>(
@@ -1483,25 +1512,20 @@ impl AppState {
         opts.file_name = Some(name);
         tx.pick_save_file(opts, move |s: &mut AppState, res, _| match res {
             Ok(Some(handle)) => {
+                let finish = |result: std::io::Result<()>| {
+                    if let Err(err) = result && let Some(app) = crate::WAKE_SLOT.get() {
+                        app.update(move |s, _| s.download_failed(format!("Could not save file: {err}")));
+                    }
+                };
                 #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = s;
-                    wasm_bindgen_futures::spawn_local(async move {
-                        let _ = handle.write(bytes.as_ref().as_ref()).await;
-                    });
-                }
+                wasm_bindgen_futures::spawn_local(async move {
+                    finish(handle.write(bytes.as_ref().as_ref()).await);
+                });
                 #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let _ = s;
-                    std::thread::spawn(move || {
-                        let _ = handle.write_bytes(bytes.as_ref().as_ref());
-                    });
-                }
+                std::thread::spawn(move || finish(handle.write_bytes(bytes.as_ref().as_ref())));
             }
             Ok(None) => {}
-            Err(err) => {
-                s.banner_error = Some(format!("Could not save file: {err}"));
-            }
+            Err(err) => s.download_failed(format!("Could not save file: {err}")),
         });
     }
 
@@ -3939,6 +3963,7 @@ impl AppState {
                     self.receive_preview(request, bytes);
                 }
             }
+            BackendEvent::DownloadFailed(error) => self.download_failed(error),
             BackendEvent::FileFetched { url, bytes } => {
                 self.inflight_images.remove(&url);
                 self.failed_images.remove(&url);

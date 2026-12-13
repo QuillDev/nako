@@ -97,7 +97,7 @@ test("a chat can keep using its desktop after handoff, but other chats and turns
   if (!next) throw new Error("handoff failed");
   const dir = join(rootHome, "desktops", "reports");
   mkdirSync(dir, { recursive: true });
-  const idle = `OWNER_SESSION=${owner.id}\nCDP_PORT=12345\nLAST_USED=1\n`;
+  const idle = `KIND=wayland\nOWNER_SESSION=${owner.id}\nCDP_PORT=12345\nLAST_USED=1\n`;
   writeFileSync(join(dir, "env"), idle);
   await w.host.set("default", "desktops", { enabled: true });
   const liveConfig = () => runtime.config.get("default");
@@ -115,7 +115,7 @@ test("a chat can keep using its desktop after handoff, but other chats and turns
     expect(await run(other.id)).toMatchObject({ error: expect.stringContaining("another chat") });
     expect(desktopManager(config, rootHome).read("reports")?.lastUsed).toBe(1);
     // A newly allocated desktop can have the same name and port as a deleted one.
-    writeFileSync(join(dir, "env"), `OWNER_SESSION=${other.id}\nCDP_PORT=12345\nDESK_ID=${crypto.randomUUID()}\n`);
+    writeFileSync(join(dir, "env"), `KIND=wayland\nOWNER_SESSION=${other.id}\nCDP_PORT=12345\nDESK_ID=${crypto.randomUUID()}\n`);
     expect(await run(other.id)).toMatchObject({ stdout: "empty\n" });
     writeFileSync(join(dir, "env"), idle);
     await w.host.set("default", "desktops", { enabled: false });

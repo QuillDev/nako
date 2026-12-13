@@ -12,7 +12,6 @@ const shown = (s: DesktopStatus) => ({
   state: s.state,
   viewer: s.viewer,
   cdp: s.cdp,
-  display: s.display === null ? null : `:${s.display}`,
   owner: s.owner,
   task: s.task,
   stack: s.stack,
@@ -30,7 +29,7 @@ export function createDesktopTools(deps: {
     defineTool({
       name: "desktop",
       description:
-        "Virtual desktops with separate displays and Chrome profiles, not OS sandboxes. Open by name for a viewer link and CDP URL. Drive Chrome with browser_exec(desktop=name). New desktops belong to this chat (idle stop, deleted when the chat ends) unless you set task for recurring work. Reopen the same name on later runs. Add stack to link a development environment. stop keeps the profile; release deletes only this chat's desktop. screenshot captures the whole screen. list / info.",
+        "Wayland desktops with separate displays and Chrome profiles, not OS sandboxes. Open by name for a viewer link and CDP URL. Drive Chrome with browser_exec(desktop=name). New desktops belong to this chat (idle stop, deleted when the chat ends) unless you set task for recurring work. Reopen the same name on later runs. Add stack to link a development environment. stop keeps the profile; release deletes only this chat's desktop. screenshot captures the whole screen. list / info.",
       parameters: z.object({
         action: z.enum(["open", "info", "list", "screenshot", "stop", "release"]),
         name: z.string().optional(),

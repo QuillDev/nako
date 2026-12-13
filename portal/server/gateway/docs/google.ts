@@ -16,6 +16,8 @@ export const DRIVE_META_FIELDS =
   "webViewLink,exportLinks,md5Checksum,size,trashed";
 
 export type DriveFileMeta = {
+  sharedWithMeTime?: string;
+  driveId?: string;
   id: string;
   name?: string;
   mimeType?: string;
@@ -33,6 +35,7 @@ export type DriveFileMeta = {
 };
 
 export type DriveChange = {
+  changeType?: string;
   fileId?: string;
   removed?: boolean;
   file?: DriveFileMeta;
@@ -115,6 +118,10 @@ function classifyRetryableError(err: unknown): { retryable: boolean; retryAfterS
     }
   }
   return { retryable: false, retryAfterSeconds: null };
+}
+
+export function inaccessibleDriveItem(error: unknown): boolean {
+  return error instanceof HttpStatusError && (error.status === 404 || (error.status === 403 && !classifyRetryableError(error).retryable));
 }
 
 export async function retryGoogleCall<T>(
@@ -408,14 +415,49 @@ export class RealGoogleBackend implements GoogleBackend {
     return out;
   }
 
-  async getStartPageToken(): Promise<string> {
+  async sharedDriveIds(): Promise<string[]> {
+    const ids: string[] = [];
+    const query = new URLSearchParams({ fields: "nextPageToken,drives(id)", pageSize: "100" });
+    for (;;) {
+      const page = await this.#getJson<{ drives?: { id: string }[]; nextPageToken?: string }>(`https://www.googleapis.com/drive/v3/drives?${query}`);
+      for (const drive of page.drives ?? []) ids.push(drive.id);
+      if (!page.nextPageToken) return ids;
+      query.set("pageToken", page.nextPageToken);
+    }
+  }
+
+  async sharedWithMe(): Promise<DriveFileMeta[]> {
+    const files: DriveFileMeta[] = [];
+    const query = new URLSearchParams({
+      q: "sharedWithMe and trashed = false", fields: "nextPageToken,files(id,mimeType,driveId)", pageSize: "1000",
+      supportsAllDrives: "true", includeItemsFromAllDrives: "true",
+    });
+    for (;;) {
+      const page = await this.#getJson<{ files?: DriveFileMeta[]; nextPageToken?: string }>(`https://www.googleapis.com/drive/v3/files?${query}`);
+      files.push(...(page.files ?? []));
+      if (!page.nextPageToken) return files;
+      query.set("pageToken", page.nextPageToken);
+    }
+  }
+
+  async getStartPageToken(driveId?: string): Promise<string> {
+    const query = new URLSearchParams({ supportsAllDrives: "true" });
+    if (driveId) query.set("driveId", driveId);
     const res = await this.#getJson<{ startPageToken: string }>(
-      "https://www.googleapis.com/drive/v3/changes/startPageToken?supportsAllDrives=true",
+      `https://www.googleapis.com/drive/v3/changes/startPageToken?${query}`,
     );
     return res.startPageToken;
   }
 
-  async listChanges(pageToken: string): Promise<DriveChangesPage> {
+  async watchChanges(pageToken: string, channel: { address: string; id: string; token: string; expiration: string }, signal: AbortSignal) {
+    const params = new URLSearchParams({ pageToken, spaces: "drive", supportsAllDrives: "true", includeItemsFromAllDrives: "true" });
+    const response = await this.#request(`https://www.googleapis.com/drive/v3/changes/watch?${params}`, {
+      method: "POST", body: { ...channel, type: "web_hook" }, signal,
+    });
+    return await response.json() as { id: string; resourceId: string; expiration: string };
+  }
+
+  async listChanges(pageToken: string, driveId?: string): Promise<DriveChangesPage> {
     const params = new URLSearchParams({
       pageToken,
       spaces: "drive",
@@ -423,8 +465,9 @@ export class RealGoogleBackend implements GoogleBackend {
       supportsAllDrives: "true",
       includeRemoved: "true",
       pageSize: "200",
-      fields: `nextPageToken,newStartPageToken,changes(fileId,removed,file(${DRIVE_META_FIELDS}))`,
+      fields: `nextPageToken,newStartPageToken,changes(changeType,fileId,removed,file(sharedWithMeTime,driveId,${DRIVE_META_FIELDS}))`,
     });
+    if (driveId) params.set("driveId", driveId);
     return this.#getJson<DriveChangesPage>(`https://www.googleapis.com/drive/v3/changes?${params.toString()}`);
   }
 
@@ -494,7 +537,7 @@ export class RealGoogleBackend implements GoogleBackend {
     return res.user?.emailAddress ?? "";
   }
 
-  async listComments(fileId: string): Promise<DriveComment[]> {
+  async listComments(fileId: string, startModifiedTime?: string): Promise<DriveComment[]> {
     const out: DriveComment[] = [];
     let pageToken: string | undefined;
     while (true) {
@@ -503,6 +546,7 @@ export class RealGoogleBackend implements GoogleBackend {
         fields: `nextPageToken,comments(${COMMENT_FIELDS},resolved,replies(${COMMENT_FIELDS},action))`,
       });
       if (pageToken) params.set("pageToken", pageToken);
+      if (startModifiedTime) params.set("startModifiedTime", startModifiedTime);
       const res = await this.#getJson<{ comments?: DriveComment[]; nextPageToken?: string }>(
         `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/comments?${params.toString()}`,
       );

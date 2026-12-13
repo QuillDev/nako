@@ -8,7 +8,7 @@ export function commentTools(ctx: ModuleActions, source: CommentSource): Registe
     defineTool({
       name: "drive_comments_watch",
       description:
-        "Watch Google Drive files (sheets, docs, slides) for comments that ask Nako something. New asks go to the file's home thread, which is this chat unless `home` names another portal session. list shows every watched file; add takes a Drive link or file id; remove stops watching one.",
+        "Assign a Portal chat to a Google Drive file. Mentions and follow-ups elsewhere in Drive get a chat per file. Only requests from the connected Google account start turns. list shows explicit watches; add takes a Drive link or file id and defaults to this chat; remove returns to automatic routing.",
       parameters: z.object({
         action: z.enum(["list", "add", "remove"]),
         file: z.string().optional().describe("Drive link or file id, for add and remove"),

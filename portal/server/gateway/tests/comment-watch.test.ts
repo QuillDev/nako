@@ -449,11 +449,29 @@ test("a failed Drive read leaves the event pending; a retry, duplicate and backu
   expect(await w.homeMessages()).toHaveLength(1);
 });
 
-test("Drive watches renew before expiry and removing a file leaves other topics alone", async () => {
-  const root = mkdtempSync(join(tmpdir(), "drive-events-"));
+test("Drive watches omitted from the list renew before expiry and removing a file leaves other topics alone", async () => {
+  const { ctx, source } = await world();
+  const root = ctx.profileHome;
   writeFileSync(join(root, "google_token.json"), JSON.stringify({ token: "test" }));
   const topic = "projects/sample/topics/comments";
-  const subscriptions = new Map<string, { targetResource: string; driveOptions?: { includeDescendants: boolean }; name: string; expireTime: string; notificationEndpoint: { pubsubTopic: string } }>();
+  const soon = new Date(Date.now() + 3600_000).toISOString();
+  const legacy = {
+    name: "subscriptions/legacy", targetResource: "//drive.googleapis.com/files/direct", state: "ACTIVE", expireTime: soon,
+    eventTypes: ["google.workspace.drive.comment.v3.created", "google.workspace.drive.reply.v3.created"],
+    notificationEndpoint: { pubsubTopic: topic },
+  };
+  const other = { ...legacy, name: "subscriptions/other", targetResource: "//drive.googleapis.com/files/other", notificationEndpoint: { pubsubTopic: topic + "-other" } };
+  const subscriptions = new Map<string, typeof legacy & { driveOptions?: { includeDescendants: boolean } }>([[legacy.name, legacy], [other.name, other]]);
+  const duplicates: string[] = [];
+  function create(body: typeof legacy) {
+    if ([...subscriptions.values()].some((sub) => sub.targetResource === body.targetResource)) {
+      duplicates.push(body.targetResource);
+      return Response.json({ error: { status: "ALREADY_EXISTS" } }, { status: 409 });
+    }
+    const name = `subscriptions/${subscriptions.size}`;
+    subscriptions.set(name, { ...body, name, state: "ACTIVE", expireTime: soon });
+    return Response.json({ done: true, response: subscriptions.get(name) });
+  }
   const client = new RealGoogleBackend(root, null, { fetch: async (url, init) => {
     const { pathname, searchParams } = new URL(url);
     if (pathname === "/drive/v3/files/root") return Response.json({ id: "my-drive" });
@@ -461,25 +479,34 @@ test("Drive watches renew before expiry and removing a file leaves other topics 
     if (pathname === "/drive/v3/files") return Response.json(searchParams.get("pageToken") === "more"
       ? { files: [{ id: "folder", mimeType: FOLDER_MIME }] }
       : { files: [{ id: "direct" }, { id: "in-team", driveId: "team" }], nextPageToken: "more" });
+    if (pathname.endsWith(":pull")) return Response.json({ receivedMessages: [legacy, other].map(({ name }) => ({
+      ackId: name, message: { attributes: { "ce-type": "google.workspace.events.subscription.v1.expirationReminder", "ce-source": `//workspaceevents.googleapis.com/${name}` } },
+    })) });
+    if (pathname.endsWith(":acknowledge")) return Response.json({});
     const path = pathname.slice(4);
-    if (init?.method === "GET") return Response.json({ subscriptions: [...subscriptions.values()] });
+    const method = init?.method;
+    if (method === "GET") {
+      if (path === "subscriptions") return Response.json({ subscriptions: [...subscriptions.values()].filter((sub) => sub.targetResource.endsWith("/team")) });
+      return Response.json(subscriptions.get(path) ?? {}, { status: subscriptions.has(path) ? 200 : 404 });
+    }
     const body = JSON.parse(String(init?.body ?? "{}"));
-    if (init?.method === "POST" && path === "subscriptions") {
-      const name = `subscriptions/${subscriptions.size}`;
-      subscriptions.set(name, { ...body, name, expireTime: new Date().toISOString() });
-    } else if (init?.method === "PATCH" && body.ttl === "0s") {
-      subscriptions.get(path)!.expireTime = "2999-01-01T00:00:00Z";
-    } else if (init?.method === "DELETE") subscriptions.delete(path);
-    return Response.json({ done: true });
+    if (method === "POST" && path === "subscriptions") return create(body);
+    if (method === "PATCH" && body.ttl === "0s") subscriptions.get(path)!.expireTime = createdTime;
+    if (method === "DELETE") subscriptions.delete(path);
+    return Response.json({ done: true, response: subscriptions.get(path) });
   } });
-  const sync = (files: string[]) => syncSubscriptions(client, topic, files, new AbortController().signal);
+  const signal = new AbortController().signal;
+  const sync = (files: string[]) => syncSubscriptions(client, topic, files, signal, ctx.store);
   await sync([FILE]);
   const first = [...subscriptions.values()].find((sub) => sub.targetResource === `//drive.googleapis.com/files/${FILE}`)!;
-  subscriptions.set("subscriptions/other", { ...first, name: "subscriptions/other", notificationEndpoint: { pubsubTopic: topic + "-other" } });
   await sync([FILE]);
-  expect(first.expireTime).toBe("2999-01-01T00:00:00Z");
+  expect(first.expireTime).toBe(createdTime);
+  expect(duplicates).toEqual([legacy.targetResource]);
+  expect(legacy.expireTime).toBe(soon);
+  await receive(ctx, source, client, "projects/sample/subscriptions/comments", signal);
   await sync([]);
-  expect(subscriptions.has("subscriptions/other")).toBe(true);
+  expect(legacy.expireTime).toBe(createdTime);
+  expect(subscriptions.get(other.name)?.expireTime).toBe(soon);
   const ours = [...subscriptions.values()].filter((sub) => sub.notificationEndpoint.pubsubTopic === topic);
   expect(Object.fromEntries(ours.map((sub) => [sub.targetResource, sub.driveOptions?.includeDescendants ?? false]))).toEqual({
     "//drive.googleapis.com/files/my-drive": true,
@@ -540,9 +567,10 @@ test("a verified Drive wake-up subscribes a new share and delivers its first ask
     if (pathname.endsWith("/subscriptions") && init?.method === "POST") {
       targets.push(body.targetResource);
       if (body.targetResource.endsWith("/new-share")) posted.resolve();
-      return Response.json({ done: true });
+      return Response.json({ done: true, response: { ...body, name: `subscriptions/${targets.length}`, state: "ACTIVE", expireTime: createdTime } });
     }
-    if (pathname.endsWith("/subscriptions")) return Response.json({ subscriptions: targets.map((targetResource) => ({
+    if (pathname.endsWith("/subscriptions")) return Response.json({ subscriptions: targets.map((targetResource, i) => ({
+      name: `subscriptions/${i}`, state: "ACTIVE",
       targetResource, eventTypes: ["google.workspace.drive.comment.v3.created", "google.workspace.drive.reply.v3.created"],
       notificationEndpoint: { pubsubTopic: topic }, driveOptions: { includeDescendants: true }, expireTime: createdTime,
     })) });

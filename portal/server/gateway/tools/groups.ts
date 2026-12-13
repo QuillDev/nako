@@ -63,6 +63,12 @@ async function followUpThread(
   return { session_id: target };
 }
 
+async function backgroundCaller(sessions: SessionStore | undefined, from: string | undefined): Promise<boolean> {
+  if (!sessions || !from) return false;
+  if ((await sessions.getSession(from))?.archived) return true;
+  return (await readTaskOrigin(sessions, from))?.replyTo.startsWith("slack:") ?? false;
+}
+
 export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall; sessions?: SessionStore }): RegisteredTool[] {
   const call = deps.call ?? makePortalCaller(deps.portalDir);
 
@@ -201,8 +207,11 @@ export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall
         const from = ctx.sessionId || undefined;
         if (to) return followUpThread(call, deps.sessions, { to, brief, from, replyTo: reply_to, rules });
         if (!preset) throw new Error("Choose a preset for the new thread");
-        // Review threads and threads started for a Slack request start archived.
-        const archive = archived ?? (ctx.platform === "slack" || /\b(re-?)?review/.test(`${title ?? ""}\n${brief.slice(0, 400)}`.toLowerCase()));
+        const archive = archived ?? (
+          ctx.platform === "slack" || reply_to?.startsWith("slack:") ||
+          /\b(re-?)?review/.test(`${title ?? ""}\n${brief.slice(0, 400)}`.toLowerCase()) ||
+          await backgroundCaller(deps.sessions, from)
+        );
         const started = (await call("POST", "/sessions", { text: brief, preset, profile: ctx.profileName, title, cwd, yolo: true, archived: archive, from })) as { session?: string };
         if (!started.session) throw new Error("Portal returned no session id");
         if (reply_to && deps.sessions) await writeTaskOrigin(deps.sessions, started.session, { replyTo: reply_to, rules });

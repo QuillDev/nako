@@ -27,7 +27,7 @@ export { chunkText, extractMediaLines, TURN_FAILED_NOTE } from "../transports/te
 export { saysName, slackNames } from "../transports/slack-names.ts";
 export { SLACK_NO_REPLY, slackSenderHint, slackSilenceHint } from "../transports/slack-silence.ts";
 
-/** How Portal shows a setting; set with `.meta({ label, kind })` as the last call on the field. */
+/** How Portal shows a setting; set with `.meta({ label, kind })` as the last call on the field. Add a static `setupPrompt` for Copy and Ask. */
 export type FieldKind = "text" | "longtext" | "number" | "switch" | "list" | "secret" | "preset";
 
 export type ThreadEvent = "turn_finished" | "session_archived" | "session_moved";

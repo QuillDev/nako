@@ -1,8 +1,8 @@
-use super::setting_row;
+use super::control_row;
 use crate::backend::BackendCmd;
 use crate::icons;
 use crate::model::{ModuleField, ModuleFieldKind, ModuleInfo, ModuleValue};
-use crate::state::AppState;
+use crate::state::{ActiveModal, AppState};
 use crate::ui::modal::{MODAL_PADDING, Modal};
 use crate::ui::slide_confirm::slide_to_confirm;
 use crate::ui::{is_phone, skeleton};
@@ -10,7 +10,8 @@ use nako_rune_ui::{dropdown, dropdown_trigger};
 use rune::{Cx, El, InputMode, Key, TextEdit, col, el, icon, row, text};
 use rune_kit::headless::TextField;
 use rune_kit::{
-    Button, ButtonVariant, ComboboxOption, ControlSize, Kit, Switch, TextArea, TextInput,
+    Button, ButtonVariant, ComboboxOption, ControlSize, IconButton, IconButtonVariant, Kit,
+    Switch, TextArea, TextInput,
 };
 
 /// Settings > Modules: what this profile has turned on; a row opens that module's settings.
@@ -147,7 +148,7 @@ fn field_el(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> 
                     s.settings.module_form.values.insert(key.clone(), Some(ModuleValue::Flag(!on)));
                 })
                 .build(k);
-            setting_row(&field.label, k, switch)
+            control_row(field_label(field, k), switch)
         }
         ModuleFieldKind::Number => {
             let input = TextInput::new(&edit)
@@ -165,9 +166,11 @@ fn field_el(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> 
                     }
                 })
                 .build(k);
-            setting_row(&field.label, k, input)
+            control_row(field_label(field, k), input)
         }
-        ModuleFieldKind::Secret | ModuleFieldKind::Preset => setting_row(&field.label, k, picker(s, field, k, layer)),
+        ModuleFieldKind::Secret | ModuleFieldKind::Preset => {
+            control_row(field_label(field, k), picker(s, field, k, layer))
+        }
         ModuleFieldKind::List => labeled(field, k, list_box(s, field, k)),
         ModuleFieldKind::Longtext => labeled(
             field,
@@ -181,7 +184,7 @@ fn field_el(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> 
         ),
         ModuleFieldKind::Text if field.accounts.is_some() => picker(s, field, k, layer),
         ModuleFieldKind::Text if field.destinations.is_some() => {
-            setting_row(&field.label, k, picker(s, field, k, layer))
+            control_row(field_label(field, k), picker(s, field, k, layer))
         }
         ModuleFieldKind::Text => labeled(
             field,
@@ -191,11 +194,36 @@ fn field_el(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> 
     }
 }
 
+fn field_label(field: &ModuleField, k: &Kit) -> El {
+    let label = text(&field.label).font(k.ty.ui).color(k.c.text_base);
+    let Some(prompt) = field.setup_prompt.clone() else { return label };
+    let title = field.label.clone();
+    let help = IconButton::new(&icons::CIRCLE_HELP)
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .label(format!("Setup help for {}", field.label))
+        .on_press(move |s: &mut AppState| {
+            let ActiveModal::ModuleSettings { name } = &s.modal else { return };
+            if s.settings.module_form.saving {
+                return;
+            }
+            s.modal = ActiveModal::ModuleSetup {
+                name: name.clone(),
+                label: title.clone(),
+                prompt: prompt.clone(),
+                copied: false,
+            };
+        })
+        .build(k)
+        .key(format!("module-setup-{}", field.key));
+    row().shrink().min_w(0.0).center_y().gap(4.0).child(label.shrink().min_w(0.0).wrap()).child(help)
+}
+
 fn labeled(field: &ModuleField, k: &Kit, control: El) -> El {
     col()
         .w_full()
         .gap(6.0)
-        .child(text(&field.label).font(k.ty.ui).color(k.c.text_base))
+        .child(field_label(field, k))
         .child(control)
 }
 
@@ -325,7 +353,7 @@ fn picker(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> El
                         .footer(actions.child(lookup))
                 })
                 .build(k, layer);
-            return col().w_full().child(setting_row(&field.label, k, trigger)).children(
+            return col().w_full().child(control_row(field_label(field, k), trigger)).children(
                 shown().map(|label| text(label).font(k.ty.text_small).color(k.c.text_base).wrap()),
             );
         }

@@ -16,7 +16,7 @@ export const ModuleFieldKind = z.enum(["text", "longtext", "number", "switch", "
 export const ModuleDestination = z.object({ target: text, label: text });
 export const ModuleAccount = z.object({ id, label: text });
 export const ModuleAccountLookup = z.object({ id });
-export const ModuleField = z.object({ key: text, label: text, kind: ModuleFieldKind, destinations: ModuleDestination.array().optional(), accounts: ModuleAccount.array().optional() });
+export const ModuleField = z.object({ key: text, label: text, kind: ModuleFieldKind, setup_prompt: text.optional(), destinations: ModuleDestination.array().optional(), accounts: ModuleAccount.array().optional() });
 /** A module setting's value: text, longtext, secret and preset are text, switch a flag, list a list of text. */
 export const ModuleValue = z.union([text, z.number(), flag, text.array()]);
 /** `settings` holds null for a setting with no saved value and no default. */

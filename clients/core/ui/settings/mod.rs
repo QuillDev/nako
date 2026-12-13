@@ -337,13 +337,17 @@ pub(super) fn section_heading(title: &str, k: &Kit) -> El {
 
 /// Flat label-left, control-right row (36pt minimum height).
 pub(super) fn setting_row(label: &str, k: &Kit, control: El) -> El {
+    control_row(text(label).font(k.ty.ui).color(k.c.text_base), control)
+}
+
+fn control_row(label: El, control: El) -> El {
     row()
         .w_full()
         .min_h(36.0)
         .center_y()
         .justify_between()
         .gap(16.0)
-        .child(text(label).font(k.ty.ui).color(k.c.text_base))
+        .child(label)
         .child(control)
 }
 

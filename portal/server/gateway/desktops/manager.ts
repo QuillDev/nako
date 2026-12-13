@@ -1,23 +1,21 @@
 /**
- * Virtual desktops: an Xvfb display with a window manager, a real Chrome on a CDP port and a noVNC
- * viewer, run as systemd user units. Each desktop is a folder under the root holding an `env` file
- * the units read, plus its Chrome profile. The env file also records which chat owns the desktop and
- * when it was last used, so idle desktops and desktops of finished chats get closed.
+ * Each desktop runs a Wayland session, Chrome and a Waymote viewer in a systemd user service.
+ * Its folder holds a Chrome profile and the service's `env` file, including the chat owner
+ * and last use so idle desktops and desktops of finished chats can be closed.
  */
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { run, which } from "../../../../agent/src/tools/shared.ts";
+import { run } from "../../../../agent/src/tools/shared.ts";
 
 export type DesktopsConfig = {
-  /** Where desktops keep their env files, profiles and the viewer page. */
   root?: string;
-  /** Where the generated unit files go; must be on systemd's user unit path. */
-  unit_dir?: string;
-  /** Unit name prefix: `<prefix>@<name>.target` and `<prefix>-xvfb@<name>.service` etc. */
+  /** Socket names are published in $XDG_RUNTIME_DIR/<prefix>-<name>.wl. */
   unit_prefix?: string;
-  /** Viewer link template; `{name}` and `{port}` are filled in. Unset means the loopback noVNC address. */
+  /** Host service prefix for new desktops. `<service>@<name>.service` reads the desktop env file. */
+  wayland_service?: string;
+  /** Viewer link template; `{name}` and `{port}` are filled in. Unset means the loopback viewer address. */
   viewer_url?: string;
   /** Command run after a desktop starts to publish its viewer (e.g. a reverse proxy alias); `{name}` and `{port}` are filled in. */
   expose_command?: string;
@@ -25,15 +23,9 @@ export type DesktopsConfig = {
   unexpose_command?: string;
   /** Minutes a chat's desktop may sit unused before it is stopped. 0 turns idle stops off. */
   idle_minutes?: number;
-  /** First display is display_base + 1; at most `max_slots` desktops. */
-  display_base?: number;
-  /** VNC ports start at port_base + 1, noVNC at port_base + max_slots + 1, CDP at port_base + 2 * max_slots + 1. */
+  /** Stream ports start at port_base + 1, viewers at port_base + max_slots + 1, CDP at port_base + 2 * max_slots + 1. */
   port_base?: number;
   max_slots?: number;
-  geometry?: string;
-  chrome?: string;
-  session_command?: string;
-  novnc_dir?: string;
 };
 
 export const desktopLabels = z.object({
@@ -47,8 +39,7 @@ export type Desktop = {
   name: string;
   instance?: string;
   kind: string;
-  display: number | null;
-  vncPort: number | null;
+  streamPort: number | null;
   viewerPort: number;
   cdpPort: number;
   owner: string | null;
@@ -72,7 +63,6 @@ export type DesktopStatus = Desktop & {
 
 export const DEFAULT_IDLE_MINUTES = 120;
 const NAME = /^[a-z0-9][a-z0-9-]{0,30}$/;
-const X11_PARTS = ["xvfb", "session", "chrome", "vnc", "novnc"] as const;
 
 export function desktopName(name: string): string {
   if (!NAME.test(name)) throw new Error("desktop names are lowercase letters, digits and dashes, up to 31 characters");
@@ -89,30 +79,6 @@ function parseEnv(text: string): Record<string, string> {
 }
 
 const num = (v: string | undefined) => (v !== undefined && /^\d+$/.test(v) ? Number(v) : null);
-
-/** Removes X sockets and locks left by Xvfbs that died without cleaning up, so their displays count as free again. */
-export async function sweepStaleDisplays(socketDir = "/tmp/.X11-unix", lockDir = "/tmp"): Promise<number[]> {
-  if (!existsSync(socketDir)) return [];
-  const listening = new Set<string>();
-  const ss = await run(["ss", "-xlH"]).catch(() => null);
-  for (const m of ss?.stdout.matchAll(/\/tmp\/\.X11-unix\/X(\d+)/g) ?? []) listening.add(m[1]!);
-  const uid = process.getuid?.();
-  const swept: number[] = [];
-  for (const entry of readdirSync(socketDir)) {
-    const m = /^X(\d+)$/.exec(entry);
-    if (!m) continue;
-    const n = m[1]!;
-    const path = join(socketDir, entry);
-    const st = statSync(path, { throwIfNoEntry: false });
-    if (!st || (uid !== undefined && st.uid !== uid)) continue;
-    if (listening.has(n)) continue;
-    if (lockAlive(join(lockDir, `.X${n}-lock`))) continue;
-    rmSync(path, { force: true });
-    rmSync(join(lockDir, `.X${n}-lock`), { force: true });
-    swept.push(Number(n));
-  }
-  return swept;
-}
 
 function lockAlive(path: string): boolean {
   let pid: number;
@@ -153,85 +119,45 @@ function fill(template: string, d: Pick<Desktop, "name" | "viewerPort">): string
   return template.replaceAll("{name}", d.name).replaceAll("{port}", String(d.viewerPort));
 }
 
-export function findNovnc(configured?: string): string | null {
-  for (const dir of [configured, "/usr/share/novnc", "/usr/share/webapps/novnc", "/usr/local/share/novnc", "/opt/homebrew/share/novnc"]) {
-    if (dir && existsSync(join(dir, "vnc.html"))) return dir;
-  }
-  return null;
-}
-
-/** Ubuntu's chromium package is a shell stub that only runs the snap; without snapd it isn't a browser. */
-function snapStub(path: string): boolean {
-  try {
-    const head = readFileSync(path).subarray(0, 400).toString("utf8");
-    const snap = /\/snap\/bin\/[\w-]+/.exec(head)?.[0];
-    return head.startsWith("#!") && snap !== undefined && !existsSync(snap);
-  } catch {
-    return false;
-  }
-}
-
-export function findChrome(configured?: string): string | null {
-  if (configured) return existsSync(configured) ? configured : which(configured);
-  for (const name of ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]) {
-    const found = which(name);
-    if (found && !snapStub(found)) return found;
-  }
-  return null;
-}
-
-export function findSessionCommand(configured?: string): string | null {
-  if (configured) return configured;
-  for (const name of ["openbox-session", "startxfce4", "fluxbox", "icewm-session"]) if (which(name)) return name;
-  return null;
-}
-
-const bin = (name: string) => which(name) ?? `/usr/bin/${name}`;
-
 const previews = new Map<string, Promise<string | null>>();
 
+// A missing socket must never capture the host display instead.
+function waylandEnv(d: Desktop, prefix: string) {
+  const dir = process.env.XDG_RUNTIME_DIR;
+  if (!dir) throw new Error("XDG_RUNTIME_DIR is not set");
+  const socket = readFileSync(join(dir, `${prefix}-${d.name}.wl`), "utf8").trim();
+  if (!/^[a-zA-Z0-9_-]+$/.test(socket)) throw new Error(`Invalid Wayland socket for ${d.name}`);
+  return { WAYLAND_DISPLAY: socket, WAYLAND_SOCKET: undefined };
+}
+
 async function capturePreview(d: Desktop, prefix: string): Promise<string | null> {
-  const env: NodeJS.ProcessEnv = { ...process.env, MAGICK_THREAD_LIMIT: "1" };
-  let cmd: string[];
-  if (d.kind === "x11") {
-    if (d.display === null) return null;
-    env.DISPLAY = `:${d.display}`;
-    cmd = ["import", "-silent", "-window", "root", "-thumbnail", "480x480>", "-strip", "-quality", "65", "jpeg:-"];
-  } else {
-    // Custom Wayland units publish their socket name here. Never fall back to the host display.
-    if (!env.XDG_RUNTIME_DIR) return null;
-    const socket = readFileSync(join(env.XDG_RUNTIME_DIR, `${prefix}-${d.name}.wl`), "utf8").trim();
-    if (!/^[a-zA-Z0-9_-]+$/.test(socket)) return null;
-    env.WAYLAND_DISPLAY = socket;
-    cmd = ["grim", "-s", "0.25", "-t", "jpeg", "-q", "65", "-"];
-  }
-  const limit = 128 * 1024;
-  const proc = Bun.spawn(cmd, { env, stdout: "pipe", stderr: "ignore", timeout: 2_000, killSignal: "SIGKILL", maxBuffer: limit });
+  const env = { ...process.env, ...waylandEnv(d, prefix) };
+  // Some distros build grim without JPEG support.
+  const cmd = ["grim", "-s", "0.25", "-t", "png", "-"];
+  const maxBuffer = 1024 * 1024;
+  const proc = Bun.spawn(cmd, { env, stdout: "pipe", stderr: "ignore", timeout: 2_000, killSignal: "SIGKILL", maxBuffer });
   const [bytes, code] = await Promise.all([Bun.readableStreamToBytes(proc.stdout), proc.exited]);
-  if (code !== 0 || !bytes.length || bytes.length > limit) return null;
+  if (code !== 0 || !bytes.length || bytes.length > maxBuffer) return null;
   const image = new Bun.Image(bytes);
-  const { format, width, height } = await image.metadata();
-  if (format !== "jpeg") return null;
-  if (width <= 480 && height <= 480) return Buffer.from(bytes).toString("base64");
-  const resized = await image.resize(480, 480, { fit: "inside" }).jpeg({ quality: 65 }).buffer();
-  return resized.length <= limit ? resized.toString("base64") : null;
+  const { width, height } = await image.metadata();
+  const thumbnail = width <= 480 && height <= 480 ? image : image.resize(480, 480, { fit: "inside" });
+  const resized = await thumbnail.jpeg({ quality: 65 }).buffer();
+  return resized.length <= 128 * 1024 ? resized.toString("base64") : null;
 }
 
 export class DesktopManager {
   readonly root: string;
-  readonly unitDir: string;
+  readonly service: string;
   readonly prefix: string;
   readonly config: DesktopsConfig;
-  readonly #displayBase: number;
   readonly #portBase: number;
   readonly #maxSlots: number;
 
   constructor(config: DesktopsConfig = {}, rootHome = join(homedir(), ".nako-bun")) {
     this.config = config;
     this.root = config.root ?? join(rootHome, "desktops");
-    this.unitDir = config.unit_dir ?? join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "systemd", "user");
+    this.service = config.wayland_service ?? "nako-waydesk";
     this.prefix = config.unit_prefix ?? "nako-desk";
-    this.#displayBase = config.display_base ?? 100;
     this.#portBase = config.port_base ?? 16000;
     this.#maxSlots = config.max_slots ?? 400;
   }
@@ -252,15 +178,15 @@ export class DesktopManager {
     const path = this.#envPath(name);
     if (!existsSync(path)) return null;
     const env = parseEnv(readFileSync(path, "utf8"));
-    const kind = env.KIND ?? "x11";
+    const kind = env.KIND;
+    if (kind !== "wayland" && kind !== "hypr") return null;
     const task = env.DESK_TASK_B64 ? Buffer.from(env.DESK_TASK_B64, "base64url").toString() : undefined;
     return {
       name,
       kind,
       instance: z.uuid().safeParse(env.DESK_ID).data,
-      display: num(env.DISP),
-      vncPort: num(env.VNC_PORT),
-      viewerPort: num(env.NOVNC_PORT) ?? 0,
+      streamPort: num(env.STREAM_PORT),
+      viewerPort: num(env.VIEWER_PORT) ?? num(env.STREAM_WEB_PORT) ?? 0,
       cdpPort: num(env.CDP_PORT) ?? 0,
       owner: env.OWNER_SESSION || null,
       task: desktopLabels.shape.task.safeParse(task).data ?? null,
@@ -268,7 +194,7 @@ export class DesktopManager {
       pinned: env.PINNED === "1",
       createdAt: num(env.CREATED_AT),
       lastUsed: num(env.LAST_USED),
-      target: env.TARGET || `${this.prefix}@${name}.target`,
+      target: env.TARGET || `${this.service}@${name}.service`,
     };
   }
 
@@ -353,33 +279,25 @@ export class DesktopManager {
   }
 
   async #allocate(name: string, owner: string | null, { task, stack }: DesktopLabels): Promise<Desktop> {
-    await sweepStaleDisplays();
-    const taken = this.list();
-    const displays = new Set(taken.map((d) => d.display));
-    const ports = new Set(taken.flatMap((d) => [d.vncPort, d.viewerPort, d.cdpPort]));
+    const ports = new Set(this.list().flatMap((d) => [d.streamPort, d.viewerPort, d.cdpPort]));
     for (let i = 1; i <= this.#maxSlots; i++) {
-      const display = this.#displayBase + i;
-      const vnc = this.#portBase + i;
+      const stream = this.#portBase + i;
       const viewer = this.#portBase + this.#maxSlots + i;
       const cdp = this.#portBase + 2 * this.#maxSlots + i;
-      if (displays.has(display) || [vnc, viewer, cdp].some((p) => ports.has(p))) continue;
-      if (existsSync(`/tmp/.X11-unix/X${display}`) || lockAlive(`/tmp/.X${display}-lock`)) continue;
-      if (!(await portFree(vnc)) || !(await portFree(viewer)) || !(await portFree(cdp))) continue;
+      if ([stream, viewer, cdp].some((p) => ports.has(p))) continue;
+      if (!(await portFree(stream)) || !(await portFree(viewer)) || !(await portFree(cdp))) continue;
       const dir = this.#dir(name);
       mkdirSync(dir, { mode: 0o700 });
       const now = String(Math.floor(Date.now() / 1000));
       this.#update(name, {
         DESK_NAME: name,
         DESK_ID: crypto.randomUUID(),
-        KIND: "x11",
-        DISP: String(display),
-        VNC_PORT: String(vnc),
-        NOVNC_PORT: String(viewer),
+        KIND: "wayland",
+        TARGET: `${this.service}@${name}.service`,
+        STREAM_PORT: String(stream),
+        VIEWER_PORT: String(viewer),
         CDP_PORT: String(cdp),
-        SESSION_CMD: findSessionCommand(this.config.session_command) ?? "openbox-session",
-        GEOM: this.config.geometry ?? "1440x900x24",
         PROFILE: join(dir, "chrome-profile"),
-        WEB: join(this.root, "web"),
         CREATED_AT: now,
         LAST_USED: now,
         OWNER_SESSION: task ? null : owner,
@@ -389,74 +307,6 @@ export class DesktopManager {
       return this.read(name)!;
     }
     throw new Error(`no free desktop slot (${this.#maxSlots} max)`);
-  }
-
-  /** The X11 unit files, written when missing or different. Returns whether anything changed. */
-  writeUnits(): boolean {
-    const chrome = findChrome(this.config.chrome);
-    if (!chrome) throw new Error("no Chrome or Chromium found; run `nako desktop setup`");
-    const p = this.prefix;
-    const env = `EnvironmentFile=${this.root}/%i/env`;
-    const part = (desc: string, body: string[], extra: string[] = []) =>
-      ["[Unit]", `Description=nako desktop %i: ${desc}`, `PartOf=${p}@%i.target`, ...extra, "[Service]", env, ...body, ""].join("\n");
-    const waitX = "ExecStartPre=/bin/sh -c 'for i in $$(seq 100); do [ -S /tmp/.X11-unix/X$${DISP} ] && exit 0; sleep 0.1; done; exit 1'";
-    const needsX = [`Requires=${p}-xvfb@%i.service`, `After=${p}-xvfb@%i.service`];
-    const files: Record<string, string> = {
-      [`${p}@.target`]: ["[Unit]", "Description=nako desktop %i", `Wants=${X11_PARTS.map((s) => `${p}-${s}@%i.service`).join(" ")}`, "[Install]", "WantedBy=default.target", ""].join("\n"),
-      [`${p}-xvfb@.service`]: part("virtual display", [
-        // A killed Xvfb leaves its socket and lock behind, and the next start on that display fails.
-        "ExecStartPre=/bin/sh -c 'p=$$(tr -d \" \" </tmp/.X$${DISP}-lock 2>/dev/null); [ -n \"$$p\" ] && kill -0 \"$$p\" 2>/dev/null || rm -f /tmp/.X11-unix/X$${DISP} /tmp/.X$${DISP}-lock'",
-        `ExecStart=${bin("Xvfb")} :\${DISP} -screen 0 \${GEOM} -nolisten tcp`,
-        "Restart=on-failure",
-      ]),
-      [`${p}-session@.service`]: part("window manager", [waitX, `ExecStart=/bin/sh -c 'export DISPLAY=:$DISP; exec ${bin("dbus-run-session")} -- $SESSION_CMD'`, "Restart=always", "RestartSec=2", "KillMode=control-group"], needsX),
-      [`${p}-chrome@.service`]: part(
-        "chrome",
-        [
-          waitX,
-          `ExecStart=/bin/sh -c 'export DISPLAY=:$DISP; exec ${chrome} --user-data-dir=$PROFILE --remote-debugging-port=$CDP_PORT --remote-debugging-address=127.0.0.1 --no-first-run --no-default-browser-check --start-maximized'`,
-          "Restart=always",
-          "RestartSec=2",
-          "KillMode=control-group",
-        ],
-        [...needsX, `After=${p}-session@%i.service`],
-      ),
-      [`${p}-vnc@.service`]: part(
-        "vnc (loopback)",
-        [
-          // x11vnc exits when it sees a Wayland session in its environment.
-          "UnsetEnvironment=WAYLAND_DISPLAY XDG_SESSION_TYPE",
-          waitX,
-          `ExecStart=${bin("x11vnc")} -display :\${DISP} -localhost -rfbport \${VNC_PORT} -nopw -forever -shared -quiet`,
-          "Restart=on-failure",
-        ],
-        needsX,
-      ),
-      [`${p}-novnc@.service`]: part("noVNC viewer", [`ExecStart=${bin("websockify")} --web \${WEB} 127.0.0.1:\${NOVNC_PORT} 127.0.0.1:\${VNC_PORT}`, "Restart=on-failure"]),
-    };
-    mkdirSync(this.unitDir, { recursive: true });
-    let changed = false;
-    for (const [file, text] of Object.entries(files)) {
-      const path = join(this.unitDir, file);
-      if (existsSync(path) && readFileSync(path, "utf8") === text) continue;
-      writeFileSync(path, text);
-      changed = true;
-    }
-    return changed;
-  }
-
-  /** The noVNC files plus an index page that connects straight away. */
-  #ensureWeb() {
-    const web = join(this.root, "web");
-    if (existsSync(join(web, "index.html"))) return;
-    const novnc = findNovnc(this.config.novnc_dir);
-    if (!novnc) throw new Error("noVNC isn't installed; run `nako desktop setup`");
-    mkdirSync(web, { recursive: true });
-    for (const entry of readdirSync(novnc)) if (entry !== "index.html" && !existsSync(join(web, entry))) symlinkSync(join(novnc, entry), join(web, entry));
-    writeFileSync(
-      join(web, "index.html"),
-      `<!doctype html><meta charset="utf-8"><title>desktop</title>\n<script>location.replace('vnc.html?autoconnect=1&resize=scale&reconnect=1&reconnect_delay=1000&path=websockify')</script>\n`,
-    );
   }
 
   async #systemctl(...args: string[]) {
@@ -469,7 +319,7 @@ export class DesktopManager {
     const d = this.read(name);
     if (!d) {
       if (options.createOnly === false) throw new Error("No desktop with that name");
-      // Never put profiles under the viewer's public web root or take over another folder.
+      if (existsSync(this.#envPath(name))) throw new Error(`${name} is unsupported. Only Wayland desktops can be opened.`);
       if (name === "web" || existsSync(this.#dir(name))) throw new Error(`Desktop name "${name}" is reserved; choose another name`);
       return this.#allocate(name, owner, { task, stack });
     }
@@ -488,11 +338,6 @@ export class DesktopManager {
   async open(name: string, owner: string | null, options: OpenOptions = {}): Promise<DesktopStatus> {
     desktopName(name);
     const d = await this.#locked(() => this.#resolve(name, owner, options));
-    if (d.kind === "x11") {
-      this.#ensureWeb();
-      if (this.writeUnits()) await this.#systemctl("daemon-reload");
-      await sweepStaleDisplays();
-    }
     await this.#systemctl("start", d.target);
     this.touch(name);
     const ownViewer = Boolean(parseEnv(readFileSync(this.#envPath(name), "utf8")).VIEWER_URL);
@@ -517,11 +362,6 @@ export class DesktopManager {
     const d = this.read(name);
     if (!d) throw new Error(`no desktop ${name}`);
     await this.#systemctl("stop", d.target);
-    if (d.kind !== "x11") return;
-    const parts = X11_PARTS.map((s) => `${this.prefix}-${s}@${name}.service`);
-    await this.#systemctl("stop", ...parts);
-    // x11vnc exits with an error when its display goes away; don't leave that as a failed unit.
-    await run(["systemctl", "--user", "reset-failed", ...parts]);
   }
 
   /** Stops the desktop and deletes its folder, Chrome profile included. */
@@ -552,9 +392,9 @@ export class DesktopManager {
   async screenshot(name: string, out: string): Promise<string> {
     const d = this.read(name);
     if (!d) throw new Error(`no desktop ${name}`);
-    if (d.kind !== "x11" || d.display === null) throw new Error(`${name} isn't an X11 desktop; screenshot its Chrome with browser_exec instead`);
-    const res = await run(["import", "-window", "root", out], { env: { ...process.env, DISPLAY: `:${d.display}` }, timeoutMs: 30_000 });
-    if (res.exitCode !== 0) throw new Error(res.stderr.trim() || "import failed (is ImageMagick installed?)");
+    const env = { ...process.env, ...waylandEnv(d, this.prefix) };
+    const res = await run(["grim", "-t", "png", out], { env, timeoutMs: 30_000 });
+    if (res.exitCode !== 0) throw new Error(res.stderr.trim() || "grim failed");
     return out;
   }
 }

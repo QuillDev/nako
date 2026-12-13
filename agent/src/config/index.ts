@@ -59,19 +59,14 @@ const SlackSchema = z.object({
 
 const DesktopsSchema = z.object({
   root: z.string().optional(),
-  unit_dir: z.string().optional(),
   unit_prefix: z.string().optional(),
+  wayland_service: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/).optional(),
   viewer_url: z.string().optional(),
   expose_command: z.string().optional(),
   unexpose_command: z.string().optional(),
   idle_minutes: z.number().min(0).optional(),
-  display_base: z.number().int().positive().optional(),
   port_base: z.number().int().positive().optional(),
   max_slots: z.number().int().positive().optional(),
-  geometry: z.string().optional(),
-  chrome: z.string().optional(),
-  session_command: z.string().optional(),
-  novnc_dir: z.string().optional(),
 });
 
 /** Which modules a profile runs, and each one's settings; a module checks its own. */

@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
@@ -8,13 +8,23 @@ import { ToolRegistry } from "../../../../agent/src/tools/registry.ts";
 import { createDesktopTools } from "../tools/desktop.ts";
 import { DesktopManager, reapDesktops } from "../desktops/manager.ts";
 import { chatLiveness } from "../desktops/reaper.ts";
-import { checkDesktopDeps } from "../desktops/setup.ts";
 
-// These run real Xvfb/Chrome desktops as systemd user units under a test-only unit prefix and port range.
 const root = mkdtempSync(join(tmpdir(), "nako-desktops-test-"));
-const prefix = `nako-dt${process.pid}`;
-const manager = new DesktopManager({ root, unit_prefix: prefix, display_base: 700, port_base: 27000, max_slots: 10, idle_minutes: 30 }, root);
-const ready = (await checkDesktopDeps(manager)).filter((c) => !c.name.startsWith("screenshots")).every((c) => c.ok);
+const service = `test-${crypto.randomUUID()}`;
+const manager = new DesktopManager({ root, wayland_service: service, port_base: 27000, max_slots: 10, idle_minutes: 30 }, root);
+const systemctl = (...args: string[]) => Bun.spawnSync(["systemctl", "--user", ...args]).exitCode === 0;
+const ready = Boolean(Bun.which("systemctl") && systemctl("show", "-p", "Version"));
+// Exercise real unit lifecycle without requiring a compositor or starting a user's browser.
+if (ready) {
+  const unit = join(root, `${service}@.service`);
+  writeFileSync(join(root, "session.ts"), `
+    for (const port of [process.env.CDP_PORT, process.env.VIEWER_PORT]) {
+      Bun.serve({ hostname: "127.0.0.1", port: Number(port), fetch: () => new Response("ok") });
+    }
+  `);
+  writeFileSync(unit, `[Service]\nEnvironmentFile=${root}/%i/env\nExecStart=${process.execPath} ${root}/session.ts\n`);
+  if (!systemctl("link", "--runtime", unit)) throw new Error("Couldn't link test desktop service");
+}
 const cdpUp = (port: number) => fetch(`http://127.0.0.1:${port}/json/version`).then((r) => r.ok, () => false);
 
 const tools = new ToolRegistry();
@@ -26,27 +36,32 @@ afterAll(async () => {
   for (const d of manager.list()) {
     await manager.purge(d.name).catch(() => undefined);
   }
-  for (const f of ["", "-xvfb", "-session", "-chrome", "-vnc", "-novnc"]) rmSync(join(manager.unitDir, `${prefix}${f}@.${f ? "service" : "target"}`), { force: true });
-  Bun.spawnSync(["systemctl", "--user", "daemon-reload"]);
+  if (ready) systemctl("disable", "--runtime", `${service}@.service`);
   rmSync(root, { recursive: true, force: true });
 });
 
-describe.if(ready)("desktops", () => {
-  test("a chat's desktop comes up on a stale display slot, is stopped when idle and purged when its chat is archived", async () => {
-    // A dead Xvfb left display :701's socket and lock behind (lock names a pid that no longer runs).
-    const dead = Bun.spawnSync(["python3", "-c", "import socket;s=socket.socket(socket.AF_UNIX);s.bind('/tmp/.X11-unix/X701')"]);
-    expect(dead.exitCode).toBe(0);
-    writeFileSync("/tmp/.X701-lock", "999999999\n");
+test("retired desktops cannot be opened or replaced with a new desktop of the same name", async () => {
+  const dir = join(root, "retired");
+  mkdirSync(dir);
+  const env = join(dir, "env");
+  const original = "KIND=x11\nCDP_PORT=12345\n";
+  writeFileSync(env, original);
+  expect(manager.list().map((d) => d.name)).not.toContain("retired");
+  await expect(manager.open("retired", "new-chat")).rejects.toThrow();
+  expect(readFileSync(env, "utf8")).toBe(original);
+});
 
+describe.if(ready)("desktops", () => {
+  test("a chat's desktop is stopped when idle and purged when its chat is archived", async () => {
     const db = await openDatabase(":memory:");
     const store = new SessionStore(db);
     const chat = await store.createSession({ source: "portal", chatId: "c1", profileName: "default" });
 
     const desk = await manager.open("work", chat.id);
-    expect(desk.display).toBe(701);
+    expect(desk.kind).toBe("wayland");
     expect(desk.state).toBe("running");
     expect(await cdpUp(desk.cdpPort)).toBe(true);
-    expect((await fetch(`http://127.0.0.1:${desk.viewerPort}/vnc.html`)).ok).toBe(true);
+    expect((await fetch(`http://127.0.0.1:${desk.viewerPort}/`)).ok).toBe(true);
     expect(await desktop("other", "work", "release")).toMatchObject({ error: expect.stringContaining("another chat") });
     expect(await desktop(chat.id, "work", "open", { task: "Recurring" })).toHaveProperty("error");
     expect(manager.read("work")?.owner).toBe(chat.id);

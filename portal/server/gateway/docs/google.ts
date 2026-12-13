@@ -77,6 +77,7 @@ export type DriveCommentReply = {
 };
 
 export type DriveComment = DriveCommentReply & {
+  quotedFileContent?: { value?: string };
   resolved?: boolean;
   replies?: DriveCommentReply[];
 };
@@ -543,7 +544,7 @@ export class RealGoogleBackend implements GoogleBackend {
     while (true) {
       const params = new URLSearchParams({
         pageSize: "100",
-        fields: `nextPageToken,comments(${COMMENT_FIELDS},resolved,replies(${COMMENT_FIELDS},action))`,
+        fields: `nextPageToken,comments(${COMMENT_FIELDS},quotedFileContent(value),resolved,replies(${COMMENT_FIELDS},action))`,
       });
       if (pageToken) params.set("pageToken", pageToken);
       if (startModifiedTime) params.set("startModifiedTime", startModifiedTime);

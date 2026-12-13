@@ -1830,9 +1830,10 @@ fn secret_share_card(s: &AppState, name: &str, k: &Kit) -> El {
                 .fill(k.c.layer_02)
                 .child(
                     text(val)
+                        .w_full()
                         .font(k.ty.mono)
                         .color(k.c.text_base)
-                        .wrap()
+                        .wrap_anywhere()
                         .selectable(true),
                 ),
         );

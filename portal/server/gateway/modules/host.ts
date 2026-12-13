@@ -25,7 +25,7 @@ type OutboxEntry = z.infer<typeof OutboxSchema>;
 
 type Account = { id: string; label: string };
 type Destination = { target: string; label: string };
-export type ModuleField = { key: string; label: string; kind: FieldKind; destinations?: Destination[]; accounts?: Account[] };
+export type ModuleField = { key: string; label: string; kind: FieldKind; setup_prompt?: string; destinations?: Destination[]; accounts?: Account[] };
 /** A module as Portal's settings show it. */
 export type ModuleView = { name: string; title: string; enabled: boolean; error: string | null; fields: ModuleField[]; settings: Record<string, unknown> };
 
@@ -78,8 +78,10 @@ export function secretError(module: NakoModule, settings: Record<string, unknown
 
 function fieldsOf(module: NakoModule, destinations?: Destination[], accounts?: Account[]): ModuleField[] {
   return Object.entries(module.settings.shape).map(([key, schema]) => {
-    const meta = (schema as z.ZodType).meta() as { label?: string; kind?: FieldKind; destinations?: boolean } | undefined;
+    const meta = schema.meta() as { label?: string; kind?: FieldKind; destinations?: boolean; setupPrompt?: string } | undefined;
     const field: ModuleField = { key, label: meta?.label ?? key, kind: meta?.kind ?? "text" };
+    const prompt = meta?.setupPrompt?.trim();
+    if (prompt) field.setup_prompt = prompt;
     if (meta?.destinations && destinations) field.destinations = destinations;
     if (key === "my_account" && accounts) field.accounts = accounts;
     return field;

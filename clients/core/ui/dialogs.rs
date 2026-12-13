@@ -16,7 +16,7 @@ use nako_rune_ui::dropdown;
 use rune::{Color, Cx, El, Key, ScrollSpec, Span, SurfaceFit, TextEdit, col, el, icon, row, text};
 use rune_kit::search::Fold;
 use rune_kit::{
-    Button, ButtonVariant, ComboboxOption, ComboboxState, ControlSize, IconButton,
+    Button, ButtonVariant, ComboboxOption, ComboboxState, ControlSize, CopyButton, IconButton,
     IconButtonVariant, Kit, Menu, MenuItem, Placement, TextArea, TextInput,
 };
 
@@ -766,6 +766,35 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
             if let Some(module) = modules.iter().find(|m| m.name == *name) {
                 crate::ui::settings::module_dialog(s, module, k, cx, layer);
             }
+        }
+
+        ActiveModal::ModuleSetup { label, prompt, copied, .. } => {
+            let copy = CopyButton::new(prompt)
+                .show_label(true)
+                .control_size(ControlSize::Large)
+                .copied(*copied)
+                .on_copy(|s: &mut AppState, _| {
+                    if let ActiveModal::ModuleSetup { copied, .. } = &mut s.modal {
+                        *copied = true;
+                    }
+                })
+                .build(k)
+                .key("module-setup-copy");
+            let ask = Button::new("Ask")
+                .icon(&icons::MESSAGE_SQUARE)
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Large)
+                .help("Send this prompt in a new chat")
+                .disabled(!s.connected && !s.demo_mode)
+                .on_press_tx(AppState::ask_for_setup)
+                .build(k)
+                .key("module-setup-ask");
+            Modal::new("module-setup", label)
+                .back_button()
+                .width(520.0)
+                .child(text(prompt).font(k.ty.ui).color(k.c.text_base).w_full().wrap())
+                .footer(row().w_full().justify_end().gap(8.0).child(copy).child(ask))
+                .build(k, cx, layer);
         }
 
         // 11. Background process log viewer dialog

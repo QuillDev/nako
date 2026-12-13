@@ -5,6 +5,12 @@ use rune_kit::Kit;
 
 pub const ANTIGRAVITY_SVG: &[u8] = include_bytes!("../assets/provider-marks/antigravity-color.svg");
 
+pub static CIRCLE_HELP: Icon = Icon {
+    name: "circle-help",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><path d="M9 9a3 3 0 1 1 4.5 2.6Q12 12.4 12 14M12 17h.01"/></g>"#,
+};
+
 /// Muted, optically sized chat icon for inline `@session:` pills.
 pub static CHAT_PILL: Icon = Icon {
     name: "nako-chat-pill",

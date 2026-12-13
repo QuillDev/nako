@@ -1881,6 +1881,8 @@ pub struct ModuleField {
     pub label: String,
     pub kind: ModuleFieldKind,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub setup_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub destinations: Option<Vec<ModuleDestination>>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub accounts: Option<Vec<ModuleAccount>>,

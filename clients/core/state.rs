@@ -185,6 +185,12 @@ pub enum ActiveModal {
     ModuleSettings {
         name: String,
     },
+    ModuleSetup {
+        name: String,
+        label: String,
+        prompt: String,
+        copied: bool,
+    },
     ProcessLog {
         pid: String,
         output: String,
@@ -990,6 +996,10 @@ impl AppState {
     }
 
     pub fn close_modal(&mut self) {
+        if let ActiveModal::ModuleSetup { name, .. } = &self.modal {
+            self.modal = ActiveModal::ModuleSettings { name: name.clone() };
+            return;
+        }
         if matches!(self.popover, ActivePopover::SnoozedActions(_)) {
             self.close_popovers();
         }
@@ -2337,7 +2347,9 @@ impl AppState {
         if matches!(self.popover, ActivePopover::DesktopActions(_)) {
             self.close_popovers();
         }
-        if matches!(self.modal, ActiveModal::CreateDesktop | ActiveModal::ConfirmPurgeDesktop { .. } | ActiveModal::ModuleSettings { .. }) {
+        if matches!(self.modal, ActiveModal::ModuleSetup { .. }) {
+            self.modal = ActiveModal::None;
+        } else if matches!(self.modal, ActiveModal::CreateDesktop | ActiveModal::ConfirmPurgeDesktop { .. } | ActiveModal::ModuleSettings { .. }) {
             self.close_modal();
         }
     }
@@ -2575,6 +2587,19 @@ impl AppState {
             return;
         }
 
+        self.send_chat_message(text, files, tx);
+    }
+
+    pub fn ask_for_setup(&mut self, tx: &mut Tx) {
+        let ActiveModal::ModuleSetup { prompt, .. } = &self.modal else { return };
+        let prompt = prompt.clone();
+        self.modal = ActiveModal::None;
+        self.open_new_chat(tx);
+        // Only the displayed prompt belongs in this chat, never a pending draft or attachment.
+        self.send_chat_message(prompt, Vec::new(), tx);
+    }
+
+    fn send_chat_message(&mut self, text: String, files: Vec<UploadFile>, tx: &mut Tx) {
         let client_id = format!(
             "rune-{}-{}",
             chrono::Utc::now().timestamp_millis(),
@@ -5197,6 +5222,7 @@ impl AppState {
                 key: key.into(),
                 label: label.into(),
                 kind,
+                setup_prompt: None,
                 destinations: None,
                 accounts: None,
             })

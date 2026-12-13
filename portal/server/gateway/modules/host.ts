@@ -19,7 +19,7 @@ const THREAD = "module-thread:";
 
 const OutboxSchema = z.object({
   module: z.string(), profile: z.string(), session: z.string(), text: z.string(), marker: z.string(),
-  since: z.number(), giveUpAfterMs: z.number(),
+  since: z.number(), giveUpAfterMs: z.number(), notifyOnly: z.boolean().optional(),
 });
 type OutboxEntry = z.infer<typeof OutboxSchema>;
 
@@ -554,7 +554,7 @@ export class ModuleHost {
         const row = await runtime.store.getSession(session);
         return row?.source === "portal" && Boolean(row.chat_id);
       },
-      sendToThread: (session, text, key, options) => this.#send(module.name, profile, session, text, key, options?.giveUpAfterMs ?? GIVE_UP_MS),
+      sendToThread: (session, text, key, options) => this.#send(module.name, profile, session, text, key, options),
       startThread: (thread) => this.#startThread(module.name, profile, thread),
       judge: (ask) => this.#deps.judge(profile, ask),
       config: () => runtime.config.get(profile),
@@ -585,12 +585,12 @@ export class ModuleHost {
     await this.#deps.notify(profile, text).catch((error: unknown) => console.error("modules: couldn't post to the inbox:", error));
   }
 
-  async #send(module: string, profile: string, session: string, text: string, key: string, giveUpAfterMs: number) {
+  async #send(module: string, profile: string, session: string, text: string, key: string, { giveUpAfterMs = GIVE_UP_MS, notifyOnly }: Parameters<ModuleActions["sendToThread"]>[3] = {}) {
     const { store } = this.#deps.runtime;
     const id = digest(JSON.stringify([module, profile, key]));
     if (await store.getKv(SENT + id) || await store.getKv(OUTBOX + id)) return;
     const marker = `${module}:${id}`;
-    const entry: OutboxEntry = { module, profile, session, text: `${text}\n\n(${marker})`, marker, since: this.#now(), giveUpAfterMs };
+    const entry: OutboxEntry = { module, profile, session, text: `${text}\n\n(${marker})`, marker, since: this.#now(), giveUpAfterMs, notifyOnly };
     await store.setKv(OUTBOX + id, JSON.stringify(entry));
     await this.#deliver(id);
   }
@@ -621,7 +621,8 @@ export class ModuleHost {
       const live = await store.liveSession(entry.session);
       if (!live) throw new Error("that thread doesn't exist");
       if (!(await this.#chatHas(live, entry.marker))) {
-        await this.#deps.portal("POST", `/sessions/${encodeURIComponent(live.id)}/messages`, { text: entry.text });
+        if (entry.notifyOnly) await this.#deps.post(entry.profile, `portal:${live.id}`, entry.text);
+        else await this.#deps.portal("POST", `/sessions/${encodeURIComponent(live.id)}/messages`, { text: entry.text });
       }
     } catch (error) {
       if (this.#now() - entry.since < entry.giveUpAfterMs) return;

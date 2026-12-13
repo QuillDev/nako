@@ -12,7 +12,7 @@ import type { ChatLiveness } from "../desktops/manager.ts";
 export { reapDesktops } from "../desktops/manager.ts";
 export { desktopManager } from "../desktops/reaper.ts";
 export { createDesktopTools } from "../tools/desktop.ts";
-export { DOC_MIME, type DriveComment, type DriveCommentReply, type DriveFileMeta, googleBackendFor, RealGoogleBackend, SHEET_MIME, SLIDES_MIME } from "../docs/google.ts";
+export { DOC_MIME, type DriveChange, type DriveComment, type DriveCommentReply, type DriveFileMeta, FOLDER_MIME, googleBackendFor, inaccessibleDriveItem, RealGoogleBackend, SHEET_MIME, SLIDES_MIME } from "../docs/google.ts";
 export { DEFAULT_ERP_API_URL, DEFAULT_ERP_SERVER_NAME, erpBaseUrl } from "../docs/erp.ts";
 export type { FetchLike } from "../docs/http.ts";
 export { Fernet } from "../../../../agent/src/vault/fernet.ts";
@@ -63,7 +63,7 @@ export type ModuleChats = {
   /** Saves the message to its chat without a turn. */
   record(message: Omit<InboundMessage, "profile">): Promise<void>;
   find(platform: string, chatId: string): Promise<{ id: string } | null>;
-  ensure(platform: string, chatId: string, options?: { chatType?: string }): Promise<{ id: string }>;
+  ensure(platform: string, chatId: string, options?: { chatType?: string; title?: string }): Promise<{ id: string }>;
 };
 
 /** Raw kv rows a module kept before it was a module, read and written as they are so a rollback still finds them; only keys that start with its name. */
@@ -105,9 +105,9 @@ export type ModuleActions<S = Record<string, unknown>> = {
   /**
    * Sends a message into a thread, or the thread it was handed off to. Resolves once the message is
    * saved for delivery, which is retried; each key goes out once. A thread that refuses it for
-   * `giveUpAfterMs` loses it to the inbox.
+   * `giveUpAfterMs` loses it to the inbox. `notifyOnly` posts without starting a turn.
    */
-  sendToThread(session: string, text: string, key: string, options?: { giveUpAfterMs?: number }): Promise<void>;
+  sendToThread(session: string, text: string, key: string, options?: { giveUpAfterMs?: number; notifyOnly?: boolean }): Promise<void>;
   /** Starts a thread and returns its session id; the same key returns the thread it already started. */
   startThread(thread: { key: string; title: string; text: string; preset: string; archived?: boolean }): Promise<string>;
   /** Asks the comment judge picked in Settings, else the session's own model, whether to act on something; null when it couldn't decide. */

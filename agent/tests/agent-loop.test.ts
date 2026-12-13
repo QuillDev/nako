@@ -5,7 +5,7 @@ import { type AppDatabase, openDatabase } from "../src/db/database.ts";
 import { SessionStore } from "../src/db/sessions.ts";
 import { toAnthropicMessages } from "../src/providers/anthropic.ts";
 import { PromptByteLimitError, ProviderHttpError } from "../src/providers/http.ts";
-import { OpenAIChatClient } from "../src/providers/openai.ts";
+import { OpenAIChatClient, OpenAIResponsesClient } from "../src/providers/openai.ts";
 import type { ModelRoute } from "../src/providers/registry.ts";
 import type { CompletionRequest, ProviderClient, StreamEvent, ToolCall } from "../src/providers/types.ts";
 
@@ -294,6 +294,37 @@ describe("runAgentTurn: tools, steering, cancellation", () => {
     expect(last).toMatchObject({ role: "tool", tool_call_id: "t1", content: "Error: interrupted by the user" });
   });
 
+});
+
+const frame = (data: object) => `data: ${JSON.stringify(data)}\n\n`;
+
+test("a Codex reset while thinking retries the reply without repeating a finished tool", async () => {
+  const { store, sessionId } = await freshStore();
+  const completed = frame({ type: "response.completed" });
+  const requests: RequestInit["body"][] = [];
+  let writes = 0;
+  const client = new OpenAIResponsesClient({
+    codex: true,
+    credentials: { get: async () => ({ kind: "api-key", apiKey: "k", source: "test" }) },
+    fetch: async (_, init) => {
+      requests.push(init?.body);
+      if (requests.length === 1) return new Response(frame({ type: "response.output_item.done",
+        item: { type: "function_call", call_id: "one", name: "save", arguments: "{}" } }) + completed);
+      if (requests.length === 2) return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(frame({ type: "response.reasoning_summary_text.delta", delta: "abandoned" })));
+        },
+        pull() { throw new TypeError("ECONNRESET: The socket connection was closed unexpectedly"); },
+      }, { highWaterMark: 0 }));
+      return new Response(frame({ type: "response.output_text.delta", delta: "Saved." }) + completed);
+    },
+  });
+  const result = await runAgentTurn({ store, sessionId, routes: [route(client, client.id)], systemPrompt: "sys",
+    userMessage: "Save it", toolContext, executor: tools({ save: async () => ++writes }) });
+  expect(result).toMatchObject({ status: "completed", text: "Saved." });
+  expect(requests[2]).toEqual(requests[1]);
+  expect(writes).toBe(1);
+  expect((await store.getMessages(sessionId)).at(-1)?.reasoning).toBeNull();
 });
 
 describe("runAgentTurn: fallback, compaction, guardrails", () => {

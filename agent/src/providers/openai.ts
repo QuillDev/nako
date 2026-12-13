@@ -155,6 +155,8 @@ export type OpenAIResponsesOptions = OpenAIClientOptions & {
   codex?: boolean;
 };
 
+const CODEX_IDLE_MINUTES = 4;
+
 export class OpenAIResponsesClient implements ProviderClient {
   readonly id: string;
   readonly #baseUrl: string;
@@ -194,6 +196,37 @@ export class OpenAIResponsesClient implements ProviderClient {
     if (req.maxTokens !== undefined && !this.#codex) body.max_output_tokens = req.maxTokens;
     if (req.temperature !== undefined) body.temperature = req.temperature;
 
+    if (!this.#codex) return yield* this.#responses(req, body);
+
+    // Keep leading reasoning local so a disconnect can retry without replaying a partial reply.
+    const idle = new AbortController();
+    const signal = req.signal ? AbortSignal.any([req.signal, idle.signal]) : idle.signal;
+    const timer = setTimeout(() => {
+      idle.abort(new TypeError(`Codex stalled for ${CODEX_IDLE_MINUTES} minutes before answering`));
+    }, CODEX_IDLE_MINUTES * 60_000);
+    let pending: StreamEvent[] | undefined = [];
+    const onProgress = () => { if (pending) timer.refresh(); };
+    try {
+      for await (const event of this.#responses({ ...req, signal }, body, onProgress)) {
+        if (pending) {
+          if (event.type === "reasoning-delta") {
+            pending.push(event);
+            continue;
+          }
+          clearTimeout(timer);
+          yield* pending;
+          pending = undefined;
+        }
+        yield event;
+      }
+    } catch (error) {
+      throw signal.aborted ? signal.reason : error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async *#responses(req: CompletionRequest, body: Json, onProgress?: () => void): AsyncGenerator<StreamEvent> {
     const res = await openWithRefresh(this.#fetch, this.id, `${this.#baseUrl}/responses`, this.#credentials, (c) => ({
       ...responsesHeaders(c, this.#codex, req.sessionId), accept: "text/event-stream", ...this.#headers,
     }), body, req.signal);
@@ -201,6 +234,7 @@ export class OpenAIResponsesClient implements ProviderClient {
     const decoder = new ResponsesStreamDecoder(this.id);
     for await (const sse of readSse(res.body)) {
       if (sse.data === "[DONE]") break;
+      onProgress?.();
       yield* decoder.handle(sse.data, sse.event);
     }
     yield* decoder.finish();

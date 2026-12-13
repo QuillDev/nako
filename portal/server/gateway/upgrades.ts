@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { databaseTargetPath, getProfileHome, listProfiles, loadProfileEnv, oldDatabaseTarget, pickActiveConfig, readOldConfig, slackSettings } from "../../../agent/src/config/index.ts";
 import { docIndexPath, resolveDocStoreRoot } from "../../../agent/src/docs/index-reader.ts";
+import { desktopManager } from "./desktops/reaper.ts";
 import { prefixedStore, queueMarked } from "./modules/host.ts";
 import { legacyErp, WatchSchema } from "./modules/index.ts";
 import type { NakoRuntime } from "./runtime.ts";
@@ -164,6 +165,17 @@ const STEPS: Step[] = [
     run: async (runtime, profile, env) => {
       if (!env.DISCORD_BOT_TOKEN) return;
       await runtime.config.update(profile, (draft) => { draft.modules = { discord: { enabled: true }, ...draft.modules }; });
+    },
+  },
+  {
+    // The old default root is shared. Its desktops don't opt every new profile in.
+    done: (profile) => `upgrade:desktops-module:${profile}`,
+    profiles: "all",
+    run: async (runtime, profile) => {
+      const config = await runtime.config.get(profile);
+      if (config.modules?.desktops) return;
+      if (!config.desktops && (profile !== "default" || !desktopManager(config, runtime.rootHome).names().length)) return;
+      await runtime.config.update(profile, (draft) => { draft.modules = { desktops: { enabled: true }, ...draft.modules }; });
     },
   },
 ];

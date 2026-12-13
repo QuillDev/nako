@@ -145,7 +145,7 @@ async function serve(argv: string[], agentDir: string) {
   });
 
   const host = createPortalHost(runtime, {
-    values, env, rootHome: root, profile, portalDir,
+    values, env, profile, portalDir,
     gateway: {
       retired: () => handover.retired,
       state: () => handover.state(),

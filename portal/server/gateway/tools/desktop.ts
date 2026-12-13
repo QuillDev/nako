@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { readFileSync, rmSync } from "node:fs";
 import { z } from "zod";
 import type { AppConfig } from "../../../../agent/src/config/index.ts";
-import { DesktopManager, type DesktopStatus } from "../desktops/manager.ts";
+import { assertDesktopAccess, type ChatLiveness, desktopLabels, DesktopManager, type DesktopStatus } from "../desktops/manager.ts";
 import { desktopsConfig } from "../desktops/reaper.ts";
 import { defineTool, type ContentResult, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import { scratchDir } from "../../../../agent/src/tools/shared.ts";
@@ -14,27 +14,38 @@ const shown = (s: DesktopStatus) => ({
   cdp: s.cdp,
   display: s.display === null ? null : `:${s.display}`,
   owner: s.owner,
+  task: s.task,
+  stack: s.stack,
   since: s.since,
 });
 
-export function createDesktopTools(deps: { profileHome: string; rootHome: string; config: () => AppConfig | undefined | Promise<AppConfig | undefined> }): RegisteredTool[] {
+export function createDesktopTools(deps: {
+  profileHome: string;
+  rootHome: string;
+  config: () => AppConfig | undefined | Promise<AppConfig | undefined>;
+  chats?: Pick<ChatLiveness, "live">;
+}): RegisteredTool[] {
   const manager = async () => new DesktopManager(desktopsConfig(await deps.config()), deps.rootHome);
   return [
     defineTool({
       name: "desktop",
       description:
-        "Virtual desktops with a real Chrome (for sites that block headless browsers, or when the user must watch or type something live). open: create or start one owned by this chat; returns its viewer link for the user and its CDP url. Drive its Chrome with browser_exec(desktop=name). screenshot: the whole screen, popups included. release: stop and delete it when done. stop: stop but keep its Chrome profile. list / info. A chat's desktops close on their own once the chat ends or sits idle; desktops nobody owns stay until stopped or deleted.",
+        "Virtual desktops with separate displays and Chrome profiles, not OS sandboxes. Open by name for a viewer link and CDP URL. Drive Chrome with browser_exec(desktop=name). New desktops belong to this chat (idle stop, deleted when the chat ends) unless you set task for recurring work. Reopen the same name on later runs. Add stack to link a development environment. stop keeps the profile; release deletes only this chat's desktop. screenshot captures the whole screen. list / info.",
       parameters: z.object({
         action: z.enum(["open", "info", "list", "screenshot", "stop", "release"]),
         name: z.string().optional(),
+        task: desktopLabels.shape.task.describe("Open: recurring task label, e.g. Weekly reports. Keeps this desktop across chats until explicitly deleted."),
+        stack: desktopLabels.shape.stack.describe("Open: attach to this environment name without changing the stack or desktop lifetime."),
       }),
-      execute: async ({ action, name }, ctx): Promise<unknown> => {
+      execute: async ({ action, name, task, stack }, ctx): Promise<unknown> => {
+        if (action !== "open" && (task || stack)) return { error: "task and stack are only for open" };
         const m = await manager();
         if (action === "list") return { desktops: (await m.statuses()).map(shown) };
         if (!name) return { error: `${action} needs a desktop name` };
         const existing = m.read(name);
+        if (existing && action !== "info") await assertDesktopAccess(existing, ctx.sessionId, deps.chats);
         if (action === "open") {
-          const opened = await m.open(name, existing ? existing.owner : ctx.sessionId);
+          const opened = await m.open(name, existing ? existing.owner : ctx.sessionId, { task, stack, createOnly: !existing });
           return { ...shown(opened), note: opened.state === "running" ? undefined : "Chrome hasn't opened its CDP port yet; retry info in a few seconds" };
         }
         if (!existing) return { error: `no desktop ${name}` };
@@ -44,8 +55,8 @@ export function createDesktopTools(deps: { profileHome: string; rootHome: string
           return { stopped: name };
         }
         if (action === "release") {
-          if (!existing.owner) return { error: `${name} isn't owned by a chat; delete it from settings or the CLI` };
-          await m.purge(name);
+          if (!existing.owner) return { error: `${name} isn't owned by a chat; delete it from Desktops or the CLI` };
+          await m.purge(name, existing.owner);
           return { released: name };
         }
         m.touch(name);

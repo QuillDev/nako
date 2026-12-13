@@ -73,6 +73,14 @@ where
     wasm_bindgen_futures::spawn_local(fut);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopAction {
+    Create,
+    Start,
+    Stop,
+    Purge,
+}
+
 #[derive(Debug)]
 pub enum BackendCmd {
     Connect {
@@ -332,10 +340,11 @@ pub enum BackendCmd {
     RemoveSecret {
         name: String,
     },
-    LoadModules,
+    LoadModules(u64),
     LookupModuleAccount { name: String, id: String, request: u64 },
     /// Turns a module on or off, saves its settings (all of them), or both.
     SetModule {
+        generation: u64,
         name: String,
         enabled: Option<bool>,
         settings: Option<HashMap<String, ModuleValue>>,
@@ -368,13 +377,11 @@ pub enum BackendCmd {
         args: Vec<String>,
         token: Option<String>,
     },
-    LoadDesktops,
-    CreateDesktop {
-        name: String,
-    },
+    LoadDesktops(u64),
     DesktopAction {
+        generation: u64,
         name: String,
-        action: String,
+        action: DesktopAction,
     },
     LoadEnvironments,
     StopEnvironment {
@@ -640,13 +647,15 @@ pub enum BackendEvent {
         value: String,
         copy: bool,
     },
-    ModulesLoaded(Option<Vec<ModuleInfo>>),
+    ModulesLoaded(u64, Result<Option<Vec<ModuleInfo>>, String>),
     ModuleAccountResolved(u64, Result<contracts::ModuleAccount, String>),
     ModuleSaved {
+        generation: u64,
         name: String,
         list: Vec<ModuleInfo>,
     },
     ModuleSaveFailed {
+        generation: u64,
         name: String,
         turning_on: bool,
         error: String,
@@ -657,7 +666,13 @@ pub enum BackendEvent {
         name: String,
         result: McpTestResult,
     },
-    DesktopsLoaded(Vec<DesktopInfo>),
+    DesktopsLoaded(u64, Result<Vec<DesktopInfo>, String>),
+    DesktopActionDone {
+        generation: u64,
+        name: String,
+        action: DesktopAction,
+        result: Result<(), String>,
+    },
     EnvironmentsLoaded(Option<EnvironmentsData>),
     /// The server's memory and CPU use; `None` when the install doesn't report it.
     MachineLoadLoaded(Option<MachineLoad>),
@@ -2642,15 +2657,16 @@ async fn run_worker(
                 }
             }
 
-            BackendCmd::LoadModules => {
+            BackendCmd::LoadModules(generation) => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        match c.call_status(api::list_modules()).await {
-                            Ok(list) => emit(BackendEvent::ModulesLoaded(Some(list))),
-                            Err((404, _)) => emit(BackendEvent::ModulesLoaded(None)),
-                            Err((_, e)) => emit(BackendEvent::Error(e)),
-                        }
+                        let list = match c.call_status(api::list_modules()).await {
+                            Ok(list) => Ok(Some(list)),
+                            Err((404, _)) => Ok(None),
+                            Err((_, error)) => Err(error),
+                        };
+                        emit(BackendEvent::ModulesLoaded(generation, list));
                     });
                 }
             }
@@ -2667,6 +2683,7 @@ async fn run_worker(
             }
 
             BackendCmd::SetModule {
+                generation,
                 name,
                 enabled,
                 settings,
@@ -2677,9 +2694,10 @@ async fn run_worker(
                         let from_form = settings.is_some();
                         let body = contracts::ModuleChange { enabled, settings };
                         match c.call(api::set_module(&name, body)).await {
-                            Ok(list) if from_form => emit(BackendEvent::ModuleSaved { name, list }),
-                            Ok(list) => emit(BackendEvent::ModulesLoaded(Some(list))),
+                            Ok(list) if from_form => emit(BackendEvent::ModuleSaved { generation, name, list }),
+                            Ok(list) => emit(BackendEvent::ModulesLoaded(generation, Ok(Some(list)))),
                             Err(error) => emit(BackendEvent::ModuleSaveFailed {
+                                generation,
                                 name,
                                 turning_on: enabled == Some(true),
                                 error,
@@ -2827,61 +2845,33 @@ async fn run_worker(
                 }
             }
 
-            BackendCmd::LoadDesktops => {
+            BackendCmd::LoadDesktops(generation) => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        match c.call(api::list_desktops()).await {
-                            Ok(rows) => emit(BackendEvent::DesktopsLoaded(rows)),
-                            Err(e) => emit(BackendEvent::Error(e)),
-                        }
+                        let list = c.call(api::list_desktops()).await;
+                        emit(BackendEvent::DesktopsLoaded(generation, list));
                     });
                 }
             }
 
-            BackendCmd::CreateDesktop { name } => {
+            BackendCmd::DesktopAction { generation, name, action } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        if let Err(e) = c
-                            .call_timeout(
-                                api::create_desktop(contracts::CreateDesktop { name }),
-                                Some(60),
-                            )
-                            .await
-                        {
-                            emit(BackendEvent::Error(e));
-                        } else {
-                            match c.call(api::list_desktops()).await {
-                                Ok(rows) => emit(BackendEvent::DesktopsLoaded(rows)),
-                                Err(e) => emit(BackendEvent::Error(e)),
-                            }
-                        }
-                    });
-                }
-            }
-
-            BackendCmd::DesktopAction { name, action } => {
-                if let Some(c) = creds.clone() {
-                    let emit = emit.clone();
-                    spawn_task(async move {
-                        let done = match action.as_str() {
-                            "start" => c
+                        let result = match action {
+                            DesktopAction::Create => c
+                                .call_timeout(api::create_desktop(contracts::CreateDesktop { name: name.clone() }), Some(60))
+                                .await
+                                .map(|_| ()),
+                            DesktopAction::Start => c
                                 .call_timeout(api::start_desktop(&name), Some(60))
                                 .await
                                 .map(|_| ()),
-                            "stop" => c.call(api::stop_desktop(&name)).await,
-                            "purge" => c.call(api::purge_desktop(&name)).await,
-                            other => Err(format!("Unknown desktop action: {other}")),
+                            DesktopAction::Stop => c.call(api::stop_desktop(&name)).await,
+                            DesktopAction::Purge => c.call(api::purge_desktop(&name)).await,
                         };
-                        if let Err(e) = done {
-                            emit(BackendEvent::Error(e));
-                        } else {
-                            match c.call(api::list_desktops()).await {
-                                Ok(rows) => emit(BackendEvent::DesktopsLoaded(rows)),
-                                Err(e) => emit(BackendEvent::Error(e)),
-                            }
-                        }
+                        emit(BackendEvent::DesktopActionDone { generation, name, action, result });
                     });
                 }
             }

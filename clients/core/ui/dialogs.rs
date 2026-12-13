@@ -6,7 +6,7 @@ use crate::model::{
     format_snooze_time, note_title, snooze_presets, update_label,
 };
 use crate::state::{
-    ActiveModal, AppState, ModelConfirmState, SearchRow, SearchSection, short_model_name,
+    ActiveModal, ActivePopover, AppState, ModelConfirmState, SearchRow, SearchSection, short_model_name,
 };
 use crate::theme::{danger_submit_kit, group_color};
 use crate::ui::modal::Modal;
@@ -15,7 +15,7 @@ use rune::{Color, Cx, El, Key, ScrollSpec, Span, SurfaceFit, TextEdit, col, el, 
 use rune_kit::search::Fold;
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl,
-    TextArea, TextInput,
+    Menu, MenuItem, Placement, TextArea, TextInput,
 };
 
 pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
@@ -367,21 +367,21 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
 
         // 5a. New desktop dialog
         ActiveModal::CreateDesktop => {
-            let can_submit = !s.settings.new_desktop_name.text.trim().is_empty();
+            let can_submit = !s.desktops.new_desktop_name.text.trim().is_empty();
             let mut field = col().w_full().gap(6.0).child(
-                TextInput::new(&s.settings.new_desktop_name)
+                TextInput::new(&s.desktops.new_desktop_name)
                     .width(None)
                     .large()
                     .placeholder("e.g. billing")
                     .label("Desktop name")
-                    .invalid(s.settings.new_desktop_error.is_some())
-                    .on_edit(|s: &mut AppState| &mut s.settings.new_desktop_name)
-                    .on_change(|s: &mut AppState, _| s.settings.new_desktop_error = None)
+                    .invalid(s.desktops.new_desktop_error.is_some())
+                    .on_edit(|s: &mut AppState| &mut s.desktops.new_desktop_name)
+                    .on_change(|s: &mut AppState, _| s.desktops.new_desktop_error = None)
                     .on_submit(|s: &mut AppState, _| s.submit_create_desktop())
                     .build(k)
                     .key("desktop-create-input"),
             );
-            if let Some(ref err) = s.settings.new_desktop_error {
+            if let Some(ref err) = s.desktops.new_desktop_error {
                 field = field.child(text(err).font(k.ty.small).color(k.c.danger.fg).wrap());
             }
             let actions = row()
@@ -414,26 +414,38 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
 
         // 5b. Desktop delete confirmation dialog
         ActiveModal::ConfirmPurgeDesktop { name } => {
-            let actions = row()
-                .w_full()
-                .justify_end()
-                .gap(8.0)
-                .child(
-                    Button::new("Cancel")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Large)
-                        .on_press(|s: &mut AppState| s.close_modal())
-                        .build(k)
-                        .key("desktop-delete-cancel"),
+            let actions = if is_phone(cx) {
+                super::slide_confirm::slide_to_confirm(
+                    "desktop-delete-slide",
+                    "Slide to delete",
+                    false,
+                    cx.window_size().0 - super::modal::MODAL_PADDING * 2.0,
+                    &danger_submit_kit(k),
+                    cx,
+                    AppState::confirm_purge_desktop,
                 )
-                .child(
-                    Button::new("Delete")
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Large)
-                        .on_press(|s: &mut AppState| s.confirm_purge_desktop())
-                        .build(&danger_submit_kit(k))
-                        .key("desktop-delete-confirm"),
-                );
+            } else {
+                row()
+                    .w_full()
+                    .justify_end()
+                    .gap(8.0)
+                    .child(
+                        Button::new("Cancel")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Large)
+                            .on_press(|s: &mut AppState| s.close_modal())
+                            .build(k)
+                            .key("desktop-delete-cancel"),
+                    )
+                    .child(
+                        Button::new("Delete")
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Large)
+                            .on_press(|s: &mut AppState| s.confirm_purge_desktop())
+                            .build(&danger_submit_kit(k))
+                            .key("desktop-delete-confirm"),
+                    )
+            };
             Modal::new("desktop-delete-dialog", format!("Delete {name}?"))
                 .description("Its Chrome profile goes with it.")
                 .width(380.0)
@@ -1895,6 +1907,7 @@ fn search_dialog(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) 
             )
         });
     }
+    let mut menus = Vec::new();
     let mut section = None;
     for (i, row) in rows.iter().enumerate() {
         if section != Some(row.section) {
@@ -1913,7 +1926,18 @@ fn search_dialog(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) 
                 .pb(4.0),
             );
         }
-        results = results.child(search_row(row, i == s.search_sel, query, k));
+        let result = search_row(row, i == s.search_sel, query, k);
+        results = if row.snoozed_until.is_some() {
+            results.child(
+                rune::row()
+                    .w_full()
+                    .center_y()
+                    .child(result.grow(1.0).min_w(0.0))
+                    .child(snoozed_actions(s, row, k, &mut menus)),
+            )
+        } else {
+            results.child(result)
+        };
     }
 
     let mut input = TextInput::new(&s.search_input)
@@ -1990,4 +2014,60 @@ fn search_dialog(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) 
         .content(panel)
         .on_close(|s: &mut AppState| s.close_modal())
         .build(layer);
+    layer.extend(menus);
+}
+
+fn snoozed_actions(s: &AppState, r: &SearchRow, k: &Kit, layer: &mut Vec<El>) -> El {
+    let id = r.id.clone();
+    let open = matches!(&s.popover, ActivePopover::SnoozedActions(chat) if chat == &id);
+    let id_un = r.id.clone();
+    let id_res = r.id.clone();
+    let id_ren = r.id.clone();
+    let id_arc = r.id.clone();
+
+    Menu::new(format!("snoozed-actions-{}", r.id))
+        .open(open)
+        .placement(Placement::BottomEnd)
+        .standard()
+        .trigger(
+            IconButton::new(&icons::MORE)
+                .variant(IconButtonVariant::Ghost)
+                .label(format!("Actions for {}", r.title))
+                .on_press(move |s: &mut AppState| {
+                    s.popover = ActivePopover::SnoozedActions(id.clone());
+                })
+                .build(k),
+        )
+        .item(
+            MenuItem::new("Unsnooze")
+                .icon(&icons::BELL)
+                .on_select(move |s: &mut AppState| s.unsnooze_session(id_un.clone())),
+        )
+        .item(
+            MenuItem::new("Snooze…")
+                .icon(&icons::CLOCK)
+                .on_select(move |s: &mut AppState| s.start_snooze(id_res.clone())),
+        )
+        .item(
+            MenuItem::new("Rename")
+                .icon(&icons::PENCIL)
+                .on_select(move |s: &mut AppState| s.start_rename(id_ren.clone())),
+        )
+        .separator()
+        .item(
+            MenuItem::new("Archive")
+                .icon(&icons::ARCHIVE)
+                .on_select(move |s: &mut AppState| {
+                    s.close_popovers();
+                    s.snoozed_sessions.retain(|x| x.id != id_arc);
+                    s.search_hits.retain(|hit| hit.id != id_arc);
+                    s.invalidate_cached_session(&id_arc);
+                    s.send_cmd(BackendCmd::ArchiveSession {
+                        session: id_arc.clone(),
+                        archived: true,
+                    });
+                }),
+        )
+        .on_close(|s: &mut AppState| s.close_popovers())
+        .build(k, layer)
 }

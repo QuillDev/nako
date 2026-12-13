@@ -1,5 +1,5 @@
 use crate::backend::{
-    BackendBridge, BackendCmd, BackendEvent, MessageDelivery, UploadFile, sent_image_url,
+    BackendBridge, BackendCmd, BackendEvent, DesktopAction, MessageDelivery, UploadFile, sent_image_url,
 };
 use crate::contracts::{
     self, ApprovalParams, ChatStatus, CustomProviderInput, GroupStatus, ProviderKind, RequestAnswer, ToolState, UpdateGroup,
@@ -56,7 +56,6 @@ pub enum SettingsPage {
     Secrets,
     Mcp,
     Modules,
-    Desktops,
     Environments,
 }
 
@@ -75,7 +74,6 @@ impl SettingsPage {
             Self::Secrets => "Secrets",
             Self::Mcp => "MCP servers",
             Self::Modules => "Modules",
-            Self::Desktops => "Desktops",
             Self::Environments => "Environments",
         }
     }
@@ -86,6 +84,7 @@ pub enum ActiveRoute {
     NewChat,
     Chat(String),
     Settings(SettingsPage),
+    Desktops,
     Docs,
 }
 
@@ -207,10 +206,8 @@ pub enum ActivePopover {
         session_id: String,
         point: PointerPress,
     },
-    SnoozedChatContext {
-        session_id: String,
-        point: PointerPress,
-    },
+    SnoozedActions(String),
+    DesktopActions(String),
     GroupContext {
         group_id: String,
         point: PointerPress,
@@ -412,6 +409,7 @@ pub struct SettingsState {
     new_secret_form: u64,
     // Modules
     pub modules: Option<Vec<ModuleInfo>>,
+    pub modules_generation: u64,
     pub modules_unavailable: bool,
     pub module_form: ModuleForm,
     account_request: u64,
@@ -427,16 +425,24 @@ pub struct SettingsState {
     pub mcp_custom_url: TextEdit,
     pub mcp_custom_cmd: TextEdit,
     pub mcp_custom_token: TextEdit,
-    // Desktops
-    pub desktops: Vec<DesktopInfo>,
-    pub desktops_loaded: bool,
-    pub desktops_busy: HashSet<String>,
-    pub desktops_creating: HashSet<String>,
-    pub new_desktop_name: TextEdit,
-    pub new_desktop_error: Option<String>,
     // Environments
     pub environments: Option<EnvironmentsData>,
     pub environments_loaded: bool,
+}
+
+#[derive(Default)]
+pub struct DesktopsState {
+    pub rows: Vec<DesktopInfo>,
+    pub previews: HashMap<String, Image>,
+    pub loaded: bool,
+    pub busy: HashSet<String>,
+    pub new_desktop_name: TextEdit,
+    pub new_desktop_error: Option<String>,
+    pub load_error: Option<String>,
+    pub error: Option<String>,
+    generation: u64,
+    loading: bool,
+    refresh_at: f64,
 }
 
 pub struct DocsState {
@@ -529,7 +535,6 @@ pub struct AppState {
     pub settings_mobile_detail: bool,
     pub sessions: Vec<SessionRow>,
     pub snoozed_sessions: Vec<SnoozedSession>,
-    pub snoozed_expanded: bool,
     pub archived_sessions: Vec<ArchivedSession>,
     pub sessions_loaded: bool,
     pub groups: Vec<ChatGroup>,
@@ -612,6 +617,7 @@ pub struct AppState {
     // Settings & Docs
     pub settings: SettingsState,
     pub docs: DocsState,
+    pub desktops: DesktopsState,
 
     // Images (bundled avatar + antigravity SVG + fetched authenticated chat media)
     pub image_cache: ImageCache,
@@ -686,7 +692,6 @@ impl AppState {
             banner_error: None,
             sessions: Vec::new(),
             snoozed_sessions: Vec::new(),
-            snoozed_expanded: false,
             archived_sessions: Vec::new(),
             sessions_loaded: false,
             groups: Vec::new(),
@@ -754,6 +759,7 @@ impl AppState {
             lightbox: LightboxState::new(),
             settings: SettingsState::default(),
             docs: DocsState::default(),
+            desktops: DesktopsState::default(),
             image_cache,
             avatar_image,
             antigravity_image,
@@ -946,6 +952,7 @@ impl AppState {
     }
 
     pub fn sign_out(&mut self) {
+        self.reset_modules();
         self.clear_usage();
         self.config.cookie = None;
         self.config.last_session = None;
@@ -981,6 +988,9 @@ impl AppState {
     }
 
     pub fn close_modal(&mut self) {
+        if matches!(self.popover, ActivePopover::SnoozedActions(_)) {
+            self.close_popovers();
+        }
         if let ActiveModal::NewSecret { module_field } = &self.modal {
             if self.settings.new_secret_saving {
                 return;
@@ -1305,6 +1315,7 @@ impl AppState {
         let settings = form.settings();
         let enabled = form.turn_on.then_some(true);
         self.send_cmd(BackendCmd::SetModule {
+            generation: self.settings.modules_generation,
             name,
             enabled,
             settings: Some(settings),
@@ -1696,7 +1707,7 @@ impl AppState {
         }
     }
 
-    pub fn open_docs(&mut self, tx: &mut Tx) {
+    fn open_page(&mut self, route: ActiveRoute, title: &str, tx: &mut Tx) {
         if self.dictation_is_capturing() {
             self.cancel_dictation();
         }
@@ -1706,11 +1717,20 @@ impl AppState {
         self.save_current_draft();
         self.mobile_drawer_open = false;
         self.reset_chat_files();
-        self.route = ActiveRoute::Docs;
+        self.route = route;
         self.close_popovers();
         tx.settle();
-        tx.set_title("Docs - Nako");
+        tx.set_title(format!("{title} - Nako"));
         self.show_route_in_address();
+    }
+
+    pub fn open_desktops(&mut self, tx: &mut Tx) {
+        self.open_page(ActiveRoute::Desktops, "Desktops", tx);
+        self.refresh_desktops();
+    }
+
+    pub fn open_docs(&mut self, tx: &mut Tx) {
+        self.open_page(ActiveRoute::Docs, "Docs", tx);
         if !self.demo_mode && self.docs.list.is_none() && !self.docs.loading_list {
             self.docs.loading_list = true;
             self.send_cmd(BackendCmd::LoadDocsList);
@@ -1786,6 +1806,7 @@ impl AppState {
             Some(crate::links::PortalTarget::Group(id)) => self.open_group(&id, tx),
             Some(crate::links::PortalTarget::NewChat) => self.open_new_chat(tx),
             Some(crate::links::PortalTarget::Settings(page)) => self.open_settings(page, tx),
+            Some(crate::links::PortalTarget::Desktops) => self.open_desktops(tx),
             Some(crate::links::PortalTarget::Docs { id, tab }) => {
                 self.open_docs(tx);
                 if let Some(doc_id) = id {
@@ -1811,6 +1832,7 @@ impl AppState {
 
     pub fn switch_profile(&mut self, profile: String) {
         self.clear_usage();
+        self.reset_modules();
         self.settings.switching_profile = true;
         self.send_cmd(BackendCmd::SetProfile { profile });
     }
@@ -1944,10 +1966,7 @@ impl AppState {
                 }
             }
             SettingsPage::Modules => {
-                self.send_cmd(BackendCmd::LoadModules);
-            }
-            SettingsPage::Desktops => {
-                self.send_cmd(BackendCmd::LoadDesktops);
+                self.load_modules();
             }
             SettingsPage::Environments => {
                 self.send_cmd(BackendCmd::LoadEnvironments);
@@ -1976,7 +1995,7 @@ impl AppState {
         match &self.route {
             ActiveRoute::NewChat => Some("new".to_owned()),
             ActiveRoute::Chat(id) => Some(id.clone()),
-            ActiveRoute::Settings(_) | ActiveRoute::Docs => None,
+            ActiveRoute::Settings(_) | ActiveRoute::Desktops | ActiveRoute::Docs => None,
         }
     }
 
@@ -2195,7 +2214,7 @@ impl AppState {
                 }
                 Some(base)
             }
-            ActiveRoute::Settings(_) | ActiveRoute::Docs => self.default_model.clone(),
+            ActiveRoute::Settings(_) | ActiveRoute::Desktops | ActiveRoute::Docs => self.default_model.clone(),
         }
     }
 
@@ -2305,72 +2324,156 @@ impl AppState {
         }
     }
 
+    fn reset_modules(&mut self) {
+        self.settings.modules_generation += 1;
+        self.settings.modules = None;
+        self.settings.modules_unavailable = false;
+        self.desktops = DesktopsState {
+            generation: self.desktops.generation + 1,
+            ..Default::default()
+        };
+        if matches!(self.popover, ActivePopover::DesktopActions(_)) {
+            self.close_popovers();
+        }
+        if matches!(self.modal, ActiveModal::CreateDesktop | ActiveModal::ConfirmPurgeDesktop { .. } | ActiveModal::ModuleSettings { .. }) {
+            self.close_modal();
+        }
+    }
+
+    fn load_modules(&self) {
+        if !self.settings.switching_profile {
+            self.send_cmd(BackendCmd::LoadModules(self.settings.modules_generation));
+        }
+    }
+
+    pub fn desktops_enabled(&self) -> bool {
+        self.settings.modules.as_ref().is_some_and(|modules| {
+            modules.iter().any(|m| m.name == "desktops" && m.enabled)
+        })
+    }
+
+    fn desktops_visible(&self, tx: &Tx) -> bool {
+        self.screen == Screen::Main
+            && self.route == ActiveRoute::Desktops
+            && tx.window_visible()
+            && self.connected
+            && self.running_server_update.is_none()
+            && !matches!(self.app_update, AppUpdateState::Installing { .. })
+            && self.desktops_enabled()
+    }
+
+    pub fn refresh_desktops(&mut self) {
+        if !self.demo_mode && !self.desktops_enabled() {
+            self.load_modules();
+        }
+        self.desktops.error = None;
+        self.desktops.load_error = None;
+        self.desktops.refresh_at = 0.0;
+    }
+
+    pub fn hide_desktops(&mut self) {
+        if self.desktops.loading || self.desktops.loaded || self.desktops.refresh_at > 0.0 {
+            self.desktops.generation += 1;
+            self.desktops.loading = false;
+            self.desktops.loaded = false;
+            self.desktops.rows.clear();
+            self.desktops.previews.clear();
+            self.desktops.load_error = None;
+            self.desktops.refresh_at = 0.0;
+        }
+    }
+
+    pub fn poll_desktops(&mut self, tx: &mut Tx) {
+        if self.demo_mode {
+            return;
+        }
+        if !self.desktops_visible(tx) {
+            self.hide_desktops();
+        } else if !self.desktops.loading && self.desktops.busy.is_empty()
+            && tx.clock() >= self.desktops.refresh_at
+        {
+            self.desktops.loading = true;
+            self.send_cmd(BackendCmd::LoadDesktops(self.desktops.generation));
+        }
+    }
+
+    fn set_desktops(&mut self, mut rows: Vec<DesktopInfo>) {
+        use base64::Engine;
+        self.desktops.load_error = None;
+        self.desktops.previews = rows.iter_mut().filter_map(|desktop| {
+            let data = desktop.preview.take()?;
+            let jpeg = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+            Some((desktop.name.clone(), self.image_cache.load(jpeg)))
+        }).collect();
+        self.desktops.rows = rows;
+        self.desktops.loaded = true;
+    }
+
+    fn desktop_action(&mut self, name: String, action: DesktopAction) {
+        if self.desktops_enabled() && self.desktops.busy.insert(name.clone()) {
+            self.desktops.error = None;
+            self.desktops.generation += 1;
+            self.desktops.loading = false;
+            self.send_cmd(BackendCmd::DesktopAction {
+                generation: self.settings.modules_generation,
+                name,
+                action,
+            });
+        }
+    }
+
     pub fn open_create_desktop(&mut self) {
-        self.settings.new_desktop_name = TextEdit::default();
-        self.settings.new_desktop_error = None;
+        self.desktops.new_desktop_name = TextEdit::default();
+        self.desktops.new_desktop_error = None;
         self.modal = ActiveModal::CreateDesktop;
     }
 
     pub fn submit_create_desktop(&mut self) {
         let name = self
-            .settings
+            .desktops
             .new_desktop_name
             .text
             .trim()
             .to_ascii_lowercase();
         if !valid_desktop_name(&name) {
-            self.settings.new_desktop_error =
+            self.desktops.new_desktop_error =
                 Some("Use lowercase letters, numbers, and dashes.".to_owned());
             return;
         }
-        if self.settings.desktops.iter().any(|d| d.name == name) {
-            self.settings.new_desktop_error = Some(format!("Desktop \"{name}\" already exists."));
+        if self.desktops.busy.contains(&name) || self.desktops.rows.iter().any(|d| d.name == name) {
+            self.desktops.new_desktop_error = Some(format!("Desktop \"{name}\" already exists."));
             return;
         }
-        self.settings.new_desktop_error = None;
+        self.desktops.new_desktop_error = None;
         self.modal = ActiveModal::None;
-        if self.demo_mode {
-            let now = chrono::Utc::now().timestamp() as f64;
-            self.settings.desktops.push(DesktopInfo {
-                name: name.clone(),
-                state: DesktopState::Running,
-                since: Some(now),
-                viewer: format!("https://desk-{name}.agent.nako.bot/"),
-                cdp: String::new(),
-                owner: None,
-                owner_chat: None,
-            });
-            self.settings.desktops.sort_by(|a, b| a.name.cmp(&b.name));
-            return;
-        }
-        self.settings.desktops.push(DesktopInfo {
+        self.desktops.loaded = true;
+        self.desktops.rows.push(DesktopInfo {
             name: name.clone(),
-            state: DesktopState::Starting,
+            state: if self.demo_mode { DesktopState::Running } else { DesktopState::Starting },
             since: None,
             viewer: String::new(),
             cdp: String::new(),
             owner: None,
             owner_chat: None,
+            task: None,
+            stack: None,
+            preview: None,
         });
-        self.settings.desktops.sort_by(|a, b| a.name.cmp(&b.name));
-        self.settings.desktops_busy.insert(name.clone());
-        self.settings.desktops_creating.insert(name.clone());
-        self.send_cmd(BackendCmd::CreateDesktop { name });
+        self.desktops.rows.sort_by(|a, b| a.name.cmp(&b.name));
+        if !self.demo_mode {
+            self.desktop_action(name, DesktopAction::Create);
+        }
     }
 
     pub fn start_desktop(&mut self, name: String) {
         if self.demo_mode {
-            if let Some(d) = self.settings.desktops.iter_mut().find(|d| d.name == name) {
+            if let Some(d) = self.desktops.rows.iter_mut().find(|d| d.name == name) {
                 d.state = DesktopState::Running;
                 d.since = Some(chrono::Utc::now().timestamp() as f64);
             }
             return;
         }
-        self.settings.desktops_busy.insert(name.clone());
-        self.send_cmd(BackendCmd::DesktopAction {
-            name,
-            action: "start".to_owned(),
-        });
+        self.desktop_action(name, DesktopAction::Start);
     }
 
     pub fn open_confirm_purge_desktop(&mut self, name: String) {
@@ -2379,29 +2482,21 @@ impl AppState {
 
     pub fn stop_desktop(&mut self, name: String) {
         if self.demo_mode {
-            if let Some(d) = self.settings.desktops.iter_mut().find(|d| d.name == name) {
+            if let Some(d) = self.desktops.rows.iter_mut().find(|d| d.name == name) {
                 d.state = DesktopState::Stopped;
                 d.since = None;
             }
             return;
         }
-        self.settings.desktops_busy.insert(name.clone());
-        self.send_cmd(BackendCmd::DesktopAction {
-            name,
-            action: "stop".to_owned(),
-        });
+        self.desktop_action(name, DesktopAction::Stop);
     }
 
     pub fn confirm_purge_desktop(&mut self) {
         if let ActiveModal::ConfirmPurgeDesktop { name } = std::mem::take(&mut self.modal) {
             if self.demo_mode {
-                self.settings.desktops.retain(|d| d.name != name);
+                self.desktops.rows.retain(|d| d.name != name);
             } else {
-                self.settings.desktops_busy.insert(name.clone());
-                self.send_cmd(BackendCmd::DesktopAction {
-                    name,
-                    action: "purge".to_owned(),
-                });
+                self.desktop_action(name, DesktopAction::Purge);
             }
         }
     }
@@ -2585,7 +2680,7 @@ impl AppState {
                 }
                 tx.scroll_to_bottom("chat-scroll");
             }
-            ActiveRoute::Settings(_) | ActiveRoute::Docs => {}
+            ActiveRoute::Settings(_) | ActiveRoute::Desktops | ActiveRoute::Docs => {}
         }
     }
 
@@ -2852,8 +2947,8 @@ impl AppState {
         self.send_cmd(BackendCmd::Search { query: q });
     }
 
-    /// What the chat search lists: chats and archived chats whose title holds the query (all of
-    /// them when it's empty), then chats a message matched in that aren't listed already.
+    /// Title matches, then message matches not already shown. Find is the only place to
+    /// browse snoozed chats, so include all of them when the query is empty.
     pub fn search_rows(&self) -> Vec<SearchRow> {
         let fold = rune_kit::search::Fold::default();
         let q = self.search_input.text.trim();
@@ -2875,9 +2970,6 @@ impl AppState {
             .collect();
         let mut seen: HashSet<&str> = self.sessions.iter().map(|r| r.id.as_str()).collect();
         for sn in &self.snoozed_sessions {
-            if rows.len() >= 2 * SEARCH_SECTION_ROWS {
-                break;
-            }
             if fold.contains(&sn.title, q) && seen.insert(&sn.id) {
                 rows.push(SearchRow {
                     section: SearchSection::Snoozed,
@@ -2891,8 +2983,9 @@ impl AppState {
                 });
             }
         }
+        let archived_limit = rows.len() + SEARCH_SECTION_ROWS;
         for arc in &self.archived_sessions {
-            if rows.len() >= 3 * SEARCH_SECTION_ROWS {
+            if rows.len() >= archived_limit {
                 break;
             }
             if fold.contains(&arc.title, q) && seen.insert(&arc.id) {
@@ -2918,7 +3011,7 @@ impl AppState {
                     title: hit.title.clone(),
                     snippet: Some(hit.snippet.clone()),
                     archived: hit.archived,
-                    snoozed_until: None,
+                    snoozed_until: hit.snoozed_until,
                     notifications: false,
                     at: hit.at,
                 });
@@ -3037,6 +3130,9 @@ impl AppState {
     pub fn unsnooze_session(&mut self, session_id: String) {
         self.close_popovers();
         self.snoozed_sessions.retain(|x| x.id != session_id);
+        for hit in self.search_hits.iter_mut().filter(|hit| hit.id == session_id) {
+            hit.snoozed_until = None;
+        }
         self.send_cmd(BackendCmd::SnoozeSession {
             session: session_id,
             until: None,
@@ -3216,6 +3312,7 @@ impl AppState {
                 self.settings.name_input = TextEdit::new(name);
             }
             BackendEvent::SignedOut => {
+                self.reset_modules();
                 self.clear_usage();
                 self.config.cookie = None;
                 self.config.save();
@@ -3280,6 +3377,7 @@ impl AppState {
                 if build.is_some() {
                     self.agent = build;
                 }
+                self.load_modules();
                 self.send_cmd(BackendCmd::RefreshSessions);
                 if let ActiveRoute::Chat(ref id) = self.route {
                     self.refresh_session(id.clone());
@@ -3288,6 +3386,7 @@ impl AppState {
             }
             BackendEvent::HubDisconnected => {
                 self.connected = false;
+                self.hide_desktops();
                 self.connection_settled = true;
                 self.agent = None;
             }
@@ -3863,9 +3962,8 @@ impl AppState {
                     self.reload_usage_for_profile();
                     self.send_cmd(BackendCmd::RefreshSessions);
                     self.send_cmd(BackendCmd::LoadProfiles);
-                    if self.settings.modules.is_some() {
-                        self.send_cmd(BackendCmd::LoadModules);
-                    }
+                    self.reset_modules();
+                    self.load_modules();
                 }
                 "secrets" => self.send_cmd(BackendCmd::LoadSecrets),
                 "providers" => self.send_cmd(BackendCmd::LoadProviders),
@@ -3885,6 +3983,7 @@ impl AppState {
             }
             BackendEvent::ProfileSwitched(result) => {
                 self.settings.switching_profile = false;
+                self.load_modules();
                 match result {
                     Ok(p) => self.settings.profiles = Some(p),
                     Err(error) => self.banner_error = Some(error),
@@ -4048,9 +4147,23 @@ impl AppState {
                     self.revealed_secrets.insert(name, value);
                 }
             }
-            BackendEvent::ModulesLoaded(list) => {
-                self.settings.modules_unavailable = list.is_none();
-                self.settings.modules = list;
+            BackendEvent::ModulesLoaded(generation, result) => {
+                if generation != self.settings.modules_generation {
+                    return;
+                }
+                match result {
+                    Ok(list) => {
+                        self.settings.modules_unavailable = list.is_none();
+                        self.settings.modules = list;
+                        tx.request_poll();
+                    }
+                    Err(error) => {
+                        self.settings.modules_unavailable = self.settings.modules.is_none();
+                        if self.route == ActiveRoute::Settings(SettingsPage::Modules) {
+                            self.banner_error = Some(error);
+                        }
+                    }
+                }
             }
             BackendEvent::ModuleAccountResolved(request, result) => {
                 let form = &mut self.settings.module_form;
@@ -4072,17 +4185,19 @@ impl AppState {
                     form.account_lookup = None;
                 }
             }
-            BackendEvent::ModuleSaved { name, list } => {
+            BackendEvent::ModuleSaved { generation, name, list } => {
+                if generation != self.settings.modules_generation {
+                    return;
+                }
                 self.settings.modules = Some(list);
                 if self.editing_module(&name) {
                     self.close_modal();
                 }
             }
-            BackendEvent::ModuleSaveFailed {
-                name,
-                turning_on,
-                error,
-            } => {
+            BackendEvent::ModuleSaveFailed { generation, name, turning_on, error } => {
+                if generation != self.settings.modules_generation {
+                    return;
+                }
                 if self.editing_module(&name) {
                     self.settings.module_form.saving = false;
                     self.settings.module_form.error = Some(error);
@@ -4103,11 +4218,38 @@ impl AppState {
                 self.settings.mcp_testing.remove(&name);
                 self.settings.mcp_tests.insert(name, result);
             }
-            BackendEvent::DesktopsLoaded(rows) => {
-                self.settings.desktops = rows;
-                self.settings.desktops_loaded = true;
-                self.settings.desktops_busy.clear();
-                self.settings.desktops_creating.clear();
+            BackendEvent::DesktopsLoaded(generation, result) => {
+                if generation != self.desktops.generation {
+                    return;
+                }
+                self.desktops.loading = false;
+                if !self.desktops_visible(tx) || !self.desktops.busy.is_empty() {
+                    return;
+                }
+                self.desktops.refresh_at = tx.clock() + 5.0;
+                tx.wake_at(self.desktops.refresh_at);
+                match result {
+                    Ok(rows) => self.set_desktops(rows),
+                    Err(error) => {
+                        self.desktops.previews.clear();
+                        self.desktops.load_error = Some(error);
+                        self.load_modules();
+                    }
+                }
+            }
+            BackendEvent::DesktopActionDone { generation, name, action, result } => {
+                if generation != self.settings.modules_generation {
+                    return;
+                }
+                self.desktops.busy.remove(&name);
+                if let Err(error) = result {
+                    if action == DesktopAction::Create {
+                        self.desktops.rows.retain(|row| row.name != name);
+                    }
+                    self.desktops.error = Some(error);
+                }
+                self.desktops.refresh_at = 0.0;
+                tx.request_poll();
             }
             BackendEvent::EnvironmentsLoaded(data) => {
                 self.settings.environments = data;
@@ -4222,11 +4364,6 @@ impl AppState {
                 self.settings.errors_loading = false;
                 self.settings.timings_loading = false;
                 self.settings.log_loading = false;
-                if !self.settings.desktops_creating.is_empty() {
-                    let failed = std::mem::take(&mut self.settings.desktops_creating);
-                    self.settings.desktops.retain(|d| !failed.contains(&d.name));
-                }
-                self.settings.desktops_busy.clear();
                 self.docs.loading_list = false;
                 self.docs.loading_doc = false;
                 self.docs.searching = false;
@@ -4944,36 +5081,56 @@ impl AppState {
             kind: "tool_error".into(),
             detail: "exit status 1: cargo clippy failed on unused import".into(),
         }];
-        self.settings.desktops = vec![
+        self.set_desktops(vec![
             DesktopInfo {
-                name: "fedex".into(),
+                name: "orders".into(),
                 state: DesktopState::Running,
-                since: Some(now - 23.0 * 86_400.0),
-                viewer: "https://desk-fedex.agent.nako.bot/".into(),
+                since: Some(now - 12.0 * 60.0),
+                viewer: "https://orders.example.test/".into(),
+                cdp: String::new(),
+                owner: None,
+                owner_chat: None,
+                task: Some("Daily order check".into()),
+                stack: None,
+                preview: None,
+            },
+            DesktopInfo {
+                name: "checkout".into(),
+                state: DesktopState::Running,
+                since: Some(now - 7.0 * 60.0),
+                viewer: "https://checkout.example.test/".into(),
+                cdp: String::new(),
+                owner: None,
+                owner_chat: None,
+                task: None,
+                stack: Some("shop-pr-42".into()),
+                preview: None,
+            },
+            DesktopInfo {
+                name: "build-check".into(),
+                state: DesktopState::Running,
+                since: Some(now - 3.0 * 60.0),
+                viewer: "https://build-check.example.test/".into(),
                 cdp: String::new(),
                 owner: None,
                 owner_chat: Some("ses-3".into()),
+                task: None,
+                stack: None,
+                preview: None,
             },
             DesktopInfo {
-                name: "main".into(),
-                state: DesktopState::Running,
-                since: Some(now - (26.0 * 3600.0 + 44.0 * 60.0)),
-                viewer: "https://desktop.agent.nako.bot/".into(),
-                cdp: String::new(),
-                owner: None,
-                owner_chat: None,
-            },
-            DesktopInfo {
-                name: "ramp".into(),
+                name: "reports".into(),
                 state: DesktopState::Stopped,
                 since: None,
-                viewer: "https://desk-ramp.agent.nako.bot/".into(),
+                viewer: "https://reports.example.test/".into(),
                 cdp: String::new(),
                 owner: None,
                 owner_chat: None,
+                task: Some("Weekly reports".into()),
+                stack: None,
+                preview: None,
             },
-        ];
-        self.settings.desktops_loaded = true;
+        ]);
         self.settings.environments_loaded = true;
         let demo_models = vec![
             DictationModel {
@@ -5012,6 +5169,13 @@ impl AppState {
             level: 0.0,
         };
         self.settings.modules = Some(vec![ModuleInfo {
+            name: "desktops".into(),
+            title: "Desktops".into(),
+            enabled: true,
+            error: None,
+            fields: Vec::new(),
+            settings: HashMap::new(),
+        }, ModuleInfo {
             name: "review".into(),
             title: "Pull request reviews".into(),
             enabled: true,

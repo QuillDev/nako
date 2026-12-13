@@ -1,6 +1,5 @@
 /** The Portal application host: messaging, transports, modules and scheduling, run by the gateway's newest Nako. */
 import { type CronJob as SchedulerCronJob, CronScheduler, type Deliverer } from "./cron/scheduler.ts";
-import { DesktopReaper } from "./desktops/reaper.ts";
 import type { GatewayState } from "./handover.ts";
 import { type HandedOver, ModuleHost } from "./modules/host.ts";
 import { MODULES } from "./modules/index.ts";
@@ -115,7 +114,6 @@ export type HostGateway = {
 export type PortalHostOptions = {
   values: { "no-portal"?: boolean; "no-cron"?: boolean; "no-doc-sync"?: boolean; "no-discord"?: boolean; "no-slack"?: boolean };
   env: Record<string, string | undefined>;
-  rootHome: string;
   profile: string;
   portalDir: string;
   gateway: HostGateway;
@@ -123,8 +121,7 @@ export type PortalHostOptions = {
 
 /** Builds the Portal application host for one gateway process; nothing connects or ticks until `takeIngress`. */
 export function createPortalHost(runtime: NakoRuntime, options: PortalHostOptions) {
-  const { values, env, rootHome, profile, portalDir, gateway } = options;
-  const profileHome = runtime.profileHome(profile);
+  const { values, env, profile, portalDir, gateway } = options;
   const deliverers: Record<string, ProfileDeliverer> = {};
   const schedulers = new Map<string, CronScheduler>();
   // Platforms a module connects are reached through it, whenever it is connected.
@@ -132,7 +129,6 @@ export function createPortalHost(runtime: NakoRuntime, options: PortalHostOption
     [name, async (to, text, _job, prof) => { await modules.deliver(name, prof, to, text); }])) });
   const sendMessage = messageSender(liveDeliverers, () => portal, () => modules);
   const modules = makeModules(runtime, Boolean(values["no-doc-sync"]), portalDir, sendMessage, [...(values["no-discord"] ? ["discord"] : []), ...(values["no-slack"] ? ["slack"] : [])]);
-  const desktopReaper = new DesktopReaper({ profileHome, rootHome, store: runtime.store, config: () => runtime.config.get(profile) });
 
   const makeScheduler = (prof: string): CronScheduler => {
     const home = runtime.profileHome(prof);
@@ -186,13 +182,11 @@ export function createPortalHost(runtime: NakoRuntime, options: PortalHostOption
       const enabled = [...schedulers.values()].reduce((n, s) => n + s.listJobs().filter((j) => j.enabled !== false).length, 0);
       console.log(`cron: ${enabled} enabled jobs across ${schedulers.size} profile(s)`);
     }
-    desktopReaper.start();
   };
 
   const stopBackground = () => {
     for (const scheduler of schedulers.values()) scheduler.stop();
     modules.stop();
-    desktopReaper.stop();
   };
 
   return {

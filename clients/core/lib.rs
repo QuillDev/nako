@@ -29,7 +29,7 @@ pub mod updater;
 mod tests;
 
 use crate::backend::BackendBridge;
-use crate::state::{AppState, SettingsPage};
+use crate::state::{ActiveRoute, AppState, SettingsPage};
 use rune::{App, AppHandle, AppSpec, TextEdit};
 use std::sync::{Arc, OnceLock};
 
@@ -82,12 +82,16 @@ pub fn start() {
                 s.load_demo_settings(SettingsPage::Modules);
                 s.open_module_settings("review".into(), false);
             }),
-            ("settings-desktops", |s| s.load_demo_settings(SettingsPage::Desktops)),
+            ("desktops", |s| {
+                s.load_demo_chat(false, false);
+                s.route = ActiveRoute::Desktops;
+            }),
             ("docs", |s| s.load_demo_docs()),
             ("lightbox", |s| s.load_demo_lightbox(false)),
             ("lightbox-gallery", |s| s.load_demo_lightbox(true)),
         ],
         poll: Some(|s, now, tx| {
+            s.poll_desktops(tx);
             s.finish_preview_decode(tx) || (s.lightbox.animating() && s.lightbox.poll(now, tx))
         }),
         ..AppSpec::new("Nako", (1180.0, 780.0), init_state, ui::view)
@@ -136,9 +140,14 @@ pub fn start() {
     };
 
     #[cfg(target_os = "android")]
-    let app = app
-        .on_open_url(|s, url, tx| s.open_notification(url, tx))
-        .on_visibility(|s, visible, _| s.set_on_screen(visible));
+    let app = app.on_open_url(|s, url, tx| s.open_notification(url, tx));
+    let app = app.on_visibility(|s, visible, _| {
+        if !visible {
+            s.hide_desktops();
+        }
+        #[cfg(target_os = "android")]
+        s.set_on_screen(visible);
+    });
 
     let handle = app.handle();
     let _ = WAKE_SLOT.set(handle.clone());

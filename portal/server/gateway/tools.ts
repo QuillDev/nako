@@ -1,15 +1,13 @@
 import type { AccessStore } from "../../../agent/src/db/access.ts";
 import type { ToolContext } from "../../../agent/src/providers/types.ts";
-import { getRootHome } from "../../../agent/src/config/index.ts";
-import { DesktopManager } from "./desktops/manager.ts";
-import { desktopsConfig } from "./desktops/reaper.ts";
+import { assertDesktopAccess } from "./desktops/manager.ts";
+import { chatLiveness, desktopManager } from "./desktops/reaper.ts";
 import { createAccessTools } from "./tools/access.ts";
 import { BrowserSessions, createBrowserTools } from "./tools/browser.ts";
 import { createComputerUseTools } from "./tools/computer_use.ts";
 import { type BuiltinTools, type CoreToolDeps, createCoreTools, registerBuiltinTools } from "../../../agent/src/tools/core.ts";
 import { type CronJob, createCronTools } from "./tools/cron.ts";
 import { portalContextPolicy } from "./context.ts";
-import { createDesktopTools } from "./tools/desktop.ts";
 import { createGroupTools, type PortalApiCall } from "./tools/groups.ts";
 import { createImageGenTools } from "./tools/image_gen.ts";
 import { createLocationTools } from "./tools/location.ts";
@@ -22,7 +20,6 @@ import { createWakeTools } from "./tools/wake.ts";
 const DEFERRED = new Set([
   "browser_vault",
   "computer_use",
-  "desktop",
   "image_generate",
   "access_manage",
   "message_log",
@@ -52,24 +49,20 @@ export type PortalToolDeps = {
   runCronJob?: (job: CronJob, ctx: ToolContext) => Promise<unknown>;
 };
 
-/** Browser, desktop, computer use and image generation: integrations the Portal machine provides. */
+/** Browser, computer use and image generation: integrations the Portal machine provides. */
 function integrationTools(core: CoreToolDeps, browserSessions: BrowserSessions): RegisteredTool[] {
   const env = core.env ?? process.env;
   const browserCfg = core.config?.browser ?? {};
-  const rootHome = core.rootHome ?? getRootHome();
-  const desktopConfig = async () => {
-    try {
-      return core.liveConfig ? await core.liveConfig() : core.config;
-    } catch {
-      return core.config;
-    }
-  };
-  const desktopEndpoint = async (name: string) => {
-    const manager = new DesktopManager(desktopsConfig(await desktopConfig()), rootHome);
+  const chats = core.sessions && chatLiveness(core.sessions);
+  const desktopEndpoint = async (name: string, sessionId: string) => {
+    const config = core.liveConfig ? await core.liveConfig() : core.config;
+    if (!config?.modules?.desktops?.enabled) throw new Error("Desktops is off");
+    const manager = desktopManager(config, core.rootHome);
     const desk = manager.read(name);
     if (!desk) return null;
+    await assertDesktopAccess(desk, sessionId, chats);
     manager.touch(name);
-    return `http://127.0.0.1:${desk.cdpPort}`;
+    return { endpoint: `http://127.0.0.1:${desk.cdpPort}`, instance: desk.instance ?? "legacy" };
   };
   return [
     ...createBrowserTools({
@@ -80,7 +73,6 @@ function integrationTools(core: CoreToolDeps, browserSessions: BrowserSessions):
       chromePath: typeof browserCfg.chrome_path === "string" ? browserCfg.chrome_path : undefined,
       desktopEndpoint,
     }),
-    ...createDesktopTools({ profileHome: core.profileHome, rootHome, config: desktopConfig }),
     ...createComputerUseTools({ profileHome: core.profileHome }),
     ...createImageGenTools({ profileHome: core.profileHome, env, providerKey: core.providerKey, config: core.config?.image_gen }),
   ];

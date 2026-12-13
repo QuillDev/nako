@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { type AppConfig, loadProfileEnv } from "../../../../agent/src/config/index.ts";
 import type { NakoRuntime, ThreadSignal, TurnSink } from "../runtime.ts";
+import { chatLiveness } from "../desktops/reaper.ts";
 import type { PortalApiCall } from "../tools/groups.ts";
 import type { RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import type { ChatConnector, ChatTarget, FieldKind, ModuleActions, ModuleChat, ModuleContext, ModuleStore, NakoModule, ThreadEvent } from "./api.ts";
@@ -367,7 +368,8 @@ export class ModuleHost {
       if (error) return [];
       const tools = module.tools(this.#actions(profile, module, settings));
       for (const tool of tools) {
-        if (!tool.name.startsWith(`${module.name}_`)) throw new Error(`Module ${module.name}'s tool ${tool.name} must start with ${module.name}_`);
+        const legacyDesktop = module.name === "desktops" && tool.name === "desktop";
+        if (!legacyDesktop && !tool.name.startsWith(`${module.name}_`)) throw new Error(`Module ${module.name}'s tool ${tool.name} must start with ${module.name}_`);
         Object.assign(tool, { deferred: true, source: `module:${module.name}` });
       }
       return tools;
@@ -381,7 +383,7 @@ export class ModuleHost {
     if (!module || !config.modules?.[name]?.enabled) throw new Error(`${module?.title ?? name} is off`);
     const { settings, error } = this.#check(profile, module, config);
     if (error) throw new Error(error);
-    const run = module.methods?.(this.#actions(profile, module, settings))[method];
+    const run = module.methods?.(this.#actions(profile, module, settings), config)[method];
     if (!run) throw new Error(`${module.title} has no ${method}`);
     return run(...args);
   }
@@ -538,6 +540,8 @@ export class ModuleHost {
     return {
       profile,
       profileHome,
+      rootHome: runtime.rootHome,
+      chatLiveness: chatLiveness(runtime.store, profile),
       settings,
       store: prefixedStore(runtime.store, `${module.storePrefix ?? `module:${module.name}:`}${profile}:`),
       secret: (name) => {

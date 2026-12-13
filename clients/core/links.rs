@@ -15,6 +15,7 @@ pub enum PortalTarget {
     Chat(String),
     Group(String),
     NewChat,
+    Desktops,
     Docs {
         id: Option<String>,
         tab: Option<String>,
@@ -266,6 +267,7 @@ pub fn route_hash(route: &crate::state::ActiveRoute) -> String {
         ActiveRoute::NewChat => "#/new".to_owned(),
         ActiveRoute::Chat(id) => format!("{CHAT_HREF}{id}"),
         ActiveRoute::Settings(page) => format!("#/settings/{}", settings_slug(*page)),
+        ActiveRoute::Desktops => "#/desktops".to_owned(),
         ActiveRoute::Docs => "#/docs".to_owned(),
     }
 }
@@ -285,7 +287,6 @@ fn settings_slug(page: SettingsPage) -> &'static str {
         SettingsPage::Secrets => "secrets",
         SettingsPage::Mcp => "mcp",
         SettingsPage::Modules => "modules",
-        SettingsPage::Desktops => "desktops",
         SettingsPage::Environments => "environments",
     }
 }
@@ -304,7 +305,6 @@ fn settings_page_from_slug(slug: &str) -> Option<SettingsPage> {
         "secrets" => Some(SettingsPage::Secrets),
         "mcp" => Some(SettingsPage::Mcp),
         "modules" => Some(SettingsPage::Modules),
-        "desktops" => Some(SettingsPage::Desktops),
         "environments" => Some(SettingsPage::Environments),
         _ => None,
     }
@@ -375,6 +375,9 @@ pub fn parse_portal_target(href: &str, origin: &str) -> Option<PortalTarget> {
     }
     if hash == "#/new" {
         return Some(PortalTarget::NewChat);
+    }
+    if matches!(hash.as_str(), "#/desktops" | "#/settings/desktops") {
+        return Some(PortalTarget::Desktops);
     }
     if hash == "#/environments" {
         return Some(PortalTarget::Settings(SettingsPage::Environments));

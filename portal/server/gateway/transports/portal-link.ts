@@ -18,8 +18,7 @@ import { UNTITLED } from "../../../../agent/src/db/sessions.ts";
 import type { MessageSender } from "../../../../agent/src/db/sessions.ts";
 import type { GatewayState } from "../handover.ts";
 import type { ActiveTurnSnapshot, InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
-import { desktopName, type DesktopManager } from "../desktops/manager.ts";
-import { desktopManager } from "../desktops/reaper.ts";
+import type { DesktopStatus } from "../desktops/manager.ts";
 import { DocNotFoundError, listCachedDocs, readCachedDocContent, resolveCachedDocAsset, searchCachedDocs } from "../../../../agent/src/docs-view.ts";
 import { startTally } from "../../../../agent/src/trace.ts";
 import { groupBy, phasesOf, timedTurns, turnSteps } from "../../../../agent/src/trace-report.ts";
@@ -681,19 +680,13 @@ export class PortalLink {
           throw error;
         }
       },
-      desktops: async () => {
-        const rows = await (await this.#desktops()).statuses();
-        // The owner's chat as the portal links it: the live session after handoffs, when it's a portal chat.
-        const ownerChat = async (owner: string | null) => {
-          const live = owner ? await this.#livePortalSession(owner) : null;
-          return live?.source === "portal" ? live.id : null;
-        };
-        return Promise.all(rows.map(async (d) => ({ name: d.name, state: d.state, since: d.since, viewer: d.viewer, cdp: d.cdp,
-          owner: d.owner, owner_chat: await ownerChat(d.owner) })));
+      desktops: () => this.#listDesktops(),
+      desktop_open: async (name: string, createOnly?: boolean) => {
+        const { state, since, viewer, cdp, owner } = await this.#desktop(rt.profile, "open", name, Boolean(createOnly)) as DesktopStatus;
+        return { name, state, since, viewer, cdp, owner };
       },
-      desktop_open: (name: string, createOnly?: boolean) => this.#desktopOpen(name, Boolean(createOnly)),
-      desktop_stop: (name: string) => this.#desktopAction(name, (m) => m.stop(String(name))),
-      desktop_purge: (name: string) => this.#desktopAction(name, (m) => m.purge(String(name))),
+      desktop_stop: (name: string) => this.#desktop(rt.profile, "stop", name),
+      desktop_purge: (name: string) => this.#desktop(rt.profile, "purge", name),
       chat_votes: async (session: string) => {
         const row = await this.#portalSession(String(session));
         return row ? rt.votes.portalVotes(row.id) : {};
@@ -716,38 +709,29 @@ export class PortalLink {
     };
   }
 
-  async #desktops() {
-    return desktopManager(await this.runtime.config.get(this.runtime.profile), this.runtime.rootHome);
+  #desktop(profile: string, method: string, ...args: unknown[]) {
+    return refusing(() => {
+      if (!this.#options.modules) throw new ValueError("Modules aren't available here");
+      return this.#options.modules.call(profile, "desktops", method, ...args);
+    });
   }
 
-  async #desktopOpen(name: string, createOnly: boolean) {
-    const manager = await this.#desktops();
-    let deskName: string;
-    try {
-      deskName = desktopName(String(name ?? ""));
-    } catch (error) {
-      throw new ValueError(error instanceof Error ? error.message : String(error));
+  async #listDesktops() {
+    const profile = this.runtime.profile;
+    const rows = await this.#desktop(profile, "list") as DesktopStatus[];
+    const result = [];
+    // Limit simultaneous screen captures. A missing screenshot must not hide the desktop controls.
+    for (let i = 0; i < rows.length; i += 4) {
+      const batch = rows.slice(i, i + 4);
+      result.push(...await Promise.all(batch.map(async ({ name, state, since, viewer, cdp, owner, task, stack }) => {
+        const live = owner ? await this.#livePortalSession(owner) : null;
+        const preview = state === "running" ? await this.#desktop(profile, "preview", name).catch(() => null) : null;
+        return { name, state, since, viewer, cdp, owner, owner_chat: live?.source === "portal" ? live.id : null,
+          task: task ?? undefined, stack: stack ?? undefined, preview: preview ?? undefined };
+      })));
     }
-    const existing = manager.read(deskName);
-    if (createOnly && existing) throw new ValueError(`Desktop "${deskName}" already exists`);
-    if (!createOnly && !existing) throw new ValueError("No desktop with that name");
-    try {
-      const status = await manager.open(deskName, existing ? existing.owner : null);
-      return { name: status.name, state: status.state, since: status.since, viewer: status.viewer, cdp: status.cdp, owner: status.owner };
-    } catch (error) {
-      throw new ValueError(error instanceof Error ? error.message : String(error));
-    }
-  }
-
-  async #desktopAction(name: string, act: (manager: DesktopManager) => Promise<void>) {
-    const manager = await this.#desktops();
-    if (!manager.read(String(name))) throw new ValueError("No desktop with that name");
-    try {
-      await act(manager);
-    } catch (error) {
-      throw new ValueError(error instanceof Error ? error.message : String(error));
-    }
-    return null;
+    if (this.runtime.profile !== profile) throw new ValueError("Profile changed while listing desktops");
+    return result;
   }
 
   #settingsMethods() {

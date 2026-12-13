@@ -3,6 +3,7 @@ mod chat;
 pub(crate) mod chat_files;
 mod composer;
 mod connect;
+mod desktops;
 mod dialogs;
 mod docs;
 mod group_dock;
@@ -142,6 +143,10 @@ pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             s.cancel_dictation();
             return true;
         }
+        if matches!(s.popover, ActivePopover::SnoozedActions(_)) {
+            s.close_popovers();
+            return true;
+        }
         if matches!(s.modal, ActiveModal::ModuleSettings { .. })
             && let Some(open) = s.settings.module_form.pickers.values_mut().find(|p| p.is_open())
         {
@@ -213,6 +218,7 @@ fn main_shell(
 
     let right_pane = match s.route {
         ActiveRoute::Settings(page) => settings::view(s, page, k, cx, layer),
+        ActiveRoute::Desktops => desktops::view(s, k, cx, layer),
         ActiveRoute::Docs => docs::view(s, k, cx),
         ActiveRoute::NewChat | ActiveRoute::Chat(_) => {
             let main_col = col()

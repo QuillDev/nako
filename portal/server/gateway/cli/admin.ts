@@ -209,6 +209,7 @@ export async function desktopCommand(argv: string[]): Promise<void> {
   const profile = validateProfileName(values.profile ?? "default");
   const root = getRootHome();
   const cfg = await withRuntime(profile, (runtime) => runtime.config.get(profile));
+  if (!cfg.modules?.desktops?.enabled) fail(`Desktops is off. Enable it with nako config set modules.desktops.enabled true --profile ${profile}`);
   const manager = desktopManager(cfg, root);
   if (sub === "setup") {
     const report = await runSetup(manager, { install: Boolean(values.install), test: !values["no-test"], log: (line) => console.log(line) });

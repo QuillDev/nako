@@ -13,7 +13,9 @@ export const CreateDesktop = z.object({ name: text });
 export const OpenedDesktop = z.object({
   name: text, state: DesktopState, since: time.nullable(), viewer: text, cdp: text, owner: text.nullable(),
 });
-export const DesktopInfo = OpenedDesktop.extend({ owner_chat: text.nullable() });
+export const DesktopInfo = OpenedDesktop.extend({
+  owner_chat: text.nullable(), task: text.optional(), stack: text.optional(), preview: text.optional(),
+});
 
 export const EnvironmentStatus = z.enum(["running", "starting", "partial", "stopped"]);
 export const EnvLink = z.object({ label: text, url: text });

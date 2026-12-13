@@ -81,7 +81,7 @@ async function world(existing: DriveComment[] = [], settings = {}) {
 
 test("a new Drive mention and its follow-ups share one chat and appear once in the gateway log", async () => {
   const w = await world([], { agent_name: "@Pip" });
-  const author = { me: true };
+  const author = { me: true, displayName: "Alex Green" };
   const comments: DriveComment[] = [
     { id: "old", createdTime: "2020-01-01T00:00:00Z", author, content: "pip, old request" },
     { id: "noise", createdTime, author, content: "nako or pippin?" },
@@ -91,7 +91,7 @@ test("a new Drive mention and its follow-ups share one chat and appear once in t
   const chats = async () => (await w.store.listSessions({ source: "portal" })).filter((s) => s.id !== w.home.id);
   await check();
   expect(await chats()).toHaveLength(0);
-  comments.push({ id: "ask", createdTime, author, content: "@pIP, check the title?", replies: [] });
+  comments.push({ id: "ask", createdTime, author, content: "@pIP, check the title?", quotedFileContent: { value: "Quarterly plan" }, replies: [] });
   await check();
   const chat = (await chats())[0]!;
   comments[2]!.replies!.push(
@@ -103,10 +103,15 @@ test("a new Drive mention and its follow-ups share one chat and appear once in t
   await check();
   const messages = await w.store.getMessages(chat.id);
   expect(messages).toHaveLength(2);
-  expect(messages[0]).toMatchObject({ role: "user", content: expect.stringContaining("check the title?") });
-  expect(messages[1]!.content).toContain("what about the subtitle?");
-  expect(messages[1]!.content).not.toContain("new reply first");
-  expect(messages[1]!.content).not.toContain("new reply mine");
+  expect(messages[0]!.role).toBe("user");
+  expect(messages[0]!.content).toContain("check the title?");
+  expect(messages[1]!.content?.match(/^Request: .+$/gm)).toEqual(["Request: what about the subtitle?"]);
+  expect(messages[0]!.content).toContain("Alex Green");
+  expect(messages[0]!.content).toContain("nako@example.com");
+  expect(messages[0]!.content).toContain("Financials");
+  expect(messages[1]!.content).toContain("Quarterly plan");
+  expect(messages[1]!.content).toContain("Pip here, checked");
+  expect(messages[1]!.content).toContain("/notes/edit?disco=ask");
   expect(await chats()).toHaveLength(1);
   expect(await w.homeMessages()).toEqual([]);
   expect((await w.watched.list()).map((f) => f.id)).toEqual([FILE]);
@@ -149,7 +154,7 @@ test("outside requests are links, never turns or instructions, even alongside an
   w.other.set("shared", [{ ...external, replies: [
     { id: "later", createdTime, content: "what about this?", author: { me: true } },
   ] }]);
-  w.comments.push(external, { id: "owner", createdTime, content: "NAKO check the sum?", author: { me: true } });
+  w.comments.push({ ...external, replies: [{ id: "owner", createdTime, content: "NAKO check the sum?", author: { me: true } }] });
   w.drive.failSend = true;
   await checkFiles(w.ctx, w.source, "shared");
   await w.tick();
@@ -216,7 +221,7 @@ test("a follow-up in a thread nako replied in reaches the home thread without na
   const sent = await w.homeMessages();
   expect(sent).toHaveLength(2);
   expect(sent[1]).toContain("which month?");
-  expect(sent[1]).not.toContain("new comment c1");
+  expect(sent[1]).toContain("nako what is this?");
 });
 
 test("a send that fails is retried and lands once", async () => {
@@ -299,9 +304,7 @@ test("comments older than the watch aren't sent, and ones made before its first 
 
   const sent = await w.homeMessages();
   expect(sent).toHaveLength(2);
-  expect(sent[0]).toContain("new comment late at");
-  expect(sent[0]).toContain("new reply late-reply on comment old");
-  expect(sent[0]).not.toContain("new comment old");
+  expect(sent[0]!.match(/^Request: .+$/gm)?.toSorted()).toEqual(["Request: nako check row 5", "Request: nako check row 6"]);
   expect(sent[1]).toContain("row 9");
 });
 

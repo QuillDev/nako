@@ -6,7 +6,7 @@ import type { SessionStore } from "../../../agent/src/db/sessions.ts";
  * Kept beside the thread, not in its transcript, so a handoff note can't drop or rewrite it.
  */
 export const TaskOriginSchema = z.object({
-  /** Where questions, blockers and results go, e.g. `slack:C123:1796435313.161589`. */
+  /** Where questions, blockers and results go, e.g. `slack:C123:1700000000.000001`. */
   replyTo: z.string().min(1),
   /** Standing rules from the person who asked, word for word (approvals, review holds, where to ask). */
   rules: z.string().optional(),

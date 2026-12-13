@@ -254,7 +254,7 @@ export class DocStore {
     if (!existsSync(join(this.repoDir, ".git"))) {
       this.git(["init", "-b", "main"]);
       this.git(["config", "user.name", "Nako Doc Sync"]);
-      this.git(["config", "user.email", "nako@quill.moe"]);
+      this.git(["config", "user.email", "doc-sync@nako.invalid"]);
       this.git(["config", "commit.gpgsign", "false"]);
       writeFileSync(
         join(this.repoDir, "README.md"),

@@ -296,7 +296,7 @@ function brief(file: WatchedFile, items: string[]): string {
   return [
     `new comment activity on ${file.name} (${file.url}). you are this file's one home thread. `
     + "a judge already checked each item below names nako (or follows up in a thread nako is in) and asks for something. do it or answer it, then reply with what you did. "
-    + "don't reply asking permission for file changes. only ask back if it's truly ambiguous, and ask quill here (not in the comment) before anything that changes the books or prod. "
+    + "don't reply asking permission for file changes. only ask back if it's truly ambiguous, and ask the profile owner here (not in the comment) before anything that changes the books or prod. "
     + "if it turns out to be a note with no ask, log it here and don't reply. "
     + "for a clear request that will take time, first leave one short reply saying what you're checking, unless already acknowledged. for a quick answer just reply once. "
     + 'replies start with "nako here:", one short sentence, more detail only if asked. '

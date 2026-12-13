@@ -73,7 +73,7 @@ test("migratePortalStateFromSqlite copies legacy portal.db rows once and is idem
   legacy.run("INSERT INTO chat_groups VALUES ('g1', 'Ops', 'teal', 'Keep it up', 'chat-a', 100)");
   legacy.run("INSERT INTO chat_group_members VALUES ('chat-a', 'g1')");
   legacy.run("INSERT INTO chat_thread_meta VALUES ('chat-a', 'working', 'Checking logs', '[]', 101)");
-  legacy.run("INSERT INTO session_prs VALUES ('chat-a', 'QuillDev/nako', 99, 'https://github.com/QuillDev/nako/pull/99', 'Cleanup', 'main', 'develop', 'open', 102)");
+  legacy.run("INSERT INTO session_prs VALUES ('chat-a', 'ExampleOrg/nako', 99, 'https://github.com/ExampleOrg/nako/pull/99', 'Cleanup', 'main', 'develop', 'open', 102)");
   legacy.run("INSERT INTO meta VALUES ('model_presets', ?)", [JSON.stringify([{ id: "p1", name: "Daily", icon: "", pick: { provider: "openai", model: "gpt-5", effort: "", speed: "" } }])]);
   legacy.run("INSERT INTO meta VALUES ('model_presets:work', ?)", [JSON.stringify([{ id: "p2", name: "Work", icon: "", pick: { provider: "anthropic", model: "claude", effort: "", speed: "" } }])]);
   legacy.run("INSERT INTO meta VALUES ('model_favorites', ?)", [JSON.stringify([{ provider: "openai", model: "gpt-5" }])]);

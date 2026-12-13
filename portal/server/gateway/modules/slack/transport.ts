@@ -74,6 +74,7 @@ const ReactionEventSchema = z.looseObject({
 });
 
 export type SlackOptions = {
+  myAccount?: string;
   botToken: string;
   appToken: string;
   /** In channels, hear only messages that tag or name the bot, or are inside a thread the bot is already in. */
@@ -821,7 +822,8 @@ export class SlackTransport {
     const sender = event.user ? `<@${event.user}>` : `bot ${event.bot_id}`;
     const where = event.channel_type === "im" ? `DM ${event.channel}`
       : `${event.thread_ts ? `thread ${event.thread_ts}` : "top-level"} in channel ${event.channel}${this.#mentioned(event) ? " (mentioned you)" : await this.#freeResponse(event) ? " (free-response: reply only if relevant, else NO_REPLY)" : ""}`;
-    return `[Slack: from ${sender}${name ? ` (${name})` : ""}${event.bot_id ? ", a bot" : ""}; ${where}; you are <@${this.#botUserId ?? "unknown"}>]\n`;
+    const owner = !event.bot_id && event.user && event.user === this.#options.myAccount;
+    return `[Slack: from ${sender}${owner ? ", the profile owner" : ""}${name ? ` (${name})` : ""}${event.bot_id ? ", a bot" : ""}; ${where}; you are <@${this.#botUserId ?? "unknown"}>]\n`;
   }
 
   /** Logs a message from someone else, then the chat it continues; null, with the reason logged, when it gets none. */

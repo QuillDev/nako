@@ -91,7 +91,7 @@ test("group lead, overview, archive-idle and PR links stay intact after thread h
   const { runtime, portalState, pub, loc } = await harness();
 
   const lead1 = await runtime.ensureChat("portal", "leadchat00000001", { title: "WMS Lead" });
-  await runtime.store.appendMessage({ sessionId: lead1.id, role: "user", content: "tracking https://github.com/QuillDev/nako/pull/101" });
+  await runtime.store.appendMessage({ sessionId: lead1.id, role: "user", content: "tracking https://github.com/ExampleOrg/nako/pull/101" });
   await runtime.store.appendMessage({ sessionId: lead1.id, role: "assistant", content: "on it" });
 
   const child = await runtime.ensureChat("portal", "childchat0000001", { title: "WMS Worker" });
@@ -106,7 +106,7 @@ test("group lead, overview, archive-idle and PR links stay intact after thread h
   expect((await portalState.group(groupId)).lead_session).toBe("leadchat00000001");
 
   await pub("POST", `/api/sessions/${child.id}/group`, { group: groupId });
-  const attached = await loc("POST", `/sessions/${lead1.id}/prs`, { pr: "QuillDev/nako#202", title: "Fix handoff" });
+  const attached = await loc("POST", `/sessions/${lead1.id}/prs`, { pr: "ExampleOrg/nako#202", title: "Fix handoff" });
   expect(attached.status).toBe(200);
   expect((attached.data as { session: string }).session).toBe(lead1.id);
 
@@ -136,7 +136,7 @@ test("group lead, overview, archive-idle and PR links stay intact after thread h
   };
   expect(overview.lead_session).toBe(lead3.id);
   expect(overview.lead?.id).toBe(lead3.id);
-  expect(overview.lead?.prs.map((p) => p.key)).toContain("QuillDev/nako#101");
+  expect(overview.lead?.prs.map((p) => p.key)).toContain("ExampleOrg/nako#101");
   expect(overview.threads.map((t) => t.id).sort()).toEqual([child.id, lead3.id].sort());
 
   // Archive-idle spares the live lead after handoff and only targets the idle child.
@@ -147,13 +147,13 @@ test("group lead, overview, archive-idle and PR links stay intact after thread h
 
   // Opening the live session (or the stale old session) keeps both explicit and transcript PR links.
   const opened = (await pub("GET", `/api/sessions/${lead3.id}`)).data as { prs?: Array<{ key: string }> };
-  expect(opened.prs?.map((p) => p.key)).toEqual(["QuillDev/nako#202", "QuillDev/nako#101"]);
+  expect(opened.prs?.map((p) => p.key)).toEqual(["ExampleOrg/nako#202", "ExampleOrg/nako#101"]);
   const openedOld = (await pub("GET", `/api/sessions/${lead1.id}`)).data as { moved_to?: string; prs?: Array<{ key: string }> };
   expect(openedOld.moved_to).toBe(lead3.id);
-  expect(openedOld.prs?.map((p) => p.key)).toEqual(["QuillDev/nako#202", "QuillDev/nako#101"]);
+  expect(openedOld.prs?.map((p) => p.key)).toEqual(["ExampleOrg/nako#202", "ExampleOrg/nako#101"]);
 
   const localPrs = (await loc("GET", `/sessions/${lead3.id}/prs`)).data as Array<{ session: string; repo: string; number: number }>;
-  expect(localPrs).toMatchObject([{ session: lead3.id, repo: "QuillDev/nako", number: 202 }]);
+  expect(localPrs).toMatchObject([{ session: lead3.id, repo: "ExampleOrg/nako", number: 202 }]);
 
   // Moving the live lead out of the group clears lead_session cleanly.
   await pub("POST", `/api/sessions/${lead3.id}/group`, { group: null });
@@ -178,9 +178,9 @@ test("migrating legacy session ids to chat ids is idempotent, merges duplicate P
   const archivedGroup = await portalState.createGroup("Archived Group", "green", "", arch1.id);
   await portalState.setChatGroup("archivedlead0001", archivedGroup.id);
 
-  await portalState.attachSessionPr(lead1.id, { repo: "QuillDev/nako", number: 50, url: "https://github.com/QuillDev/nako/pull/50", title: "Old title", state: "open" });
-  await portalState.attachSessionPr(lead2.id, { repo: "QuillDev/nako", number: 50, url: "https://github.com/QuillDev/nako/pull/50", title: "New title", state: "merged" });
-  await portalState.attachSessionPr(lead1.id, { repo: "QuillDev/nako", number: 51, url: "https://github.com/QuillDev/nako/pull/51", title: "Earlier PR", state: "open" });
+  await portalState.attachSessionPr(lead1.id, { repo: "ExampleOrg/nako", number: 50, url: "https://github.com/ExampleOrg/nako/pull/50", title: "Old title", state: "open" });
+  await portalState.attachSessionPr(lead2.id, { repo: "ExampleOrg/nako", number: 50, url: "https://github.com/ExampleOrg/nako/pull/50", title: "New title", state: "merged" });
+  await portalState.attachSessionPr(lead1.id, { repo: "ExampleOrg/nako", number: 51, url: "https://github.com/ExampleOrg/nako/pull/51", title: "Earlier PR", state: "open" });
 
   // First migration converts both groups and all PR rows; repeating it is a no-op.
   expect(await chatRefs.migrate(portalState)).toEqual({ groups: 2, prs: 3 });

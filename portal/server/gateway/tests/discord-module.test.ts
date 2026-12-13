@@ -54,7 +54,7 @@ function fakeDiscord() {
   cleanups.push(() => void server.stop(true));
   const say = (id: string, content: string) => {
     expect(sockets).toHaveLength(1);
-    sockets[0]!.send(JSON.stringify({ op: 0, s: 3, t: "MESSAGE_CREATE", d: { id, channel_id: "DM1", content, author: { id: "OWNER", username: "quill" } } }));
+    sockets[0]!.send(JSON.stringify({ op: 0, s: 3, t: "MESSAGE_CREATE", d: { id, channel_id: "DM1", content, author: { id: "OWNER", username: "alex" } } }));
   };
   return { sockets, opened, closed, posts, say, connection: { gatewayUrl: `ws://127.0.0.1:${server.port}/gateway`, apiUrl: `http://127.0.0.1:${server.port}` } };
 }

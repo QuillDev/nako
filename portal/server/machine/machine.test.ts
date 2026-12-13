@@ -63,7 +63,7 @@ test("ReleaseUpdate detects available updates and commit notes", async () => {
   try {
     mkdirSync(join(root, "current/scripts"), { recursive: true });
     writeFileSync(join(root, "current/VERSION"), "0.4.0-nightly.20261201.aaaaaaa\n");
-    writeFileSync(join(root, "current/scripts/install.sh"), "repo=https://github.com/QuillDev/nako/releases\n");
+    writeFileSync(join(root, "current/scripts/install.sh"), "repo=https://github.com/ExampleOrg/nako/releases\n");
     expect(ref("0.4.0-nightly.20261201.aaaaaaa")).toBe("aaaaaaa");
     expect(ref("0.4.0")).toBe("v0.4.0");
 

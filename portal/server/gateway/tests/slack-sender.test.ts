@@ -19,7 +19,7 @@ test("every Slack message the agent sees names its real sender, and so does the 
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), facade: {
     ...createStubFacade(), runTurn: async req => { prompts.push(req.text); return { text: "ok", outcome: "success" }; },
   } });
-  const names: Record<string, string> = { UOWNER: "Quill", UCOWORKER: "Corey" };
+  const names: Record<string, string> = { UOWNER: "Alex", UCOWORKER: "Jules" };
   const thread = [{ ts: "50.1", user: "UBOT", text: "vps-4 is in stock" }, { ts: "50.2", user: "UOWNER", text: "nice" }];
   let sockets: ServerWebSocket<undefined>[] = [];
   const server = Bun.serve<undefined>({ port: 0, hostname: "127.0.0.1",
@@ -38,16 +38,16 @@ test("every Slack message the agent sees names its real sender, and so does the 
   });
   const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}`, freeResponseChannels: ["CFREE"] });
   const cases: Array<[Record<string, unknown>, string]> = [
-    [{ user: "UCOWORKER", channel: "D1", channel_type: "im", text: "hi", ts: "1.0" }, "[Slack: from <@UCOWORKER> (Corey); DM D1; you are <@UBOT>]"],
-    [{ user: "UCOWORKER", channel: "D1", channel_type: "im", text: "in a dm thread", ts: "1.1", thread_ts: "1.0" }, "[Slack: from <@UCOWORKER> (Corey); DM D1; you are <@UBOT>]"],
-    [{ user: "UCOWORKER", channel: "G1", channel_type: "mpim", text: "<@UBOT> group dm", ts: "2.0" }, "[Slack: from <@UCOWORKER> (Corey); top-level in channel G1 (mentioned you); you are <@UBOT>]"],
-    [{ user: "UCOWORKER", channel: "C1", channel_type: "channel", text: "<@UBOT> did you buy it?", ts: "3.0" }, "[Slack: from <@UCOWORKER> (Corey); top-level in channel C1 (mentioned you); you are <@UBOT>]"],
-    [{ user: "UOWNER", channel: "C1", channel_type: "channel", text: "untagged reply", ts: "3.1", thread_ts: "3.0" }, "[Slack: from <@UOWNER> (Quill); thread 3.0 in channel C1; you are <@UBOT>]"],
-    [{ user: "UCOWORKER", channel: "CFREE", channel_type: "channel", text: "chatter", ts: "4.0" }, "[Slack: from <@UCOWORKER> (Corey); top-level in channel CFREE (free-response: reply only if relevant, else NO_REPLY); you are <@UBOT>]"],
-    [{ user: "UCOWORKER", channel: "CFREE", channel_type: "channel", text: "<@UBOT> did you see this?", ts: "4.1" }, "[Slack: from <@UCOWORKER> (Corey); top-level in channel CFREE (mentioned you); you are <@UBOT>]"],
-    [{ user: "UCOWORKER", channel: "CFREE", channel_type: "channel", text: "<@UBOT> all approved", ts: "4.2", thread_ts: "4.0" }, "[Slack: from <@UCOWORKER> (Corey); thread 4.0 in channel CFREE (mentioned you); you are <@UBOT>]"],
+    [{ user: "UCOWORKER", channel: "D1", channel_type: "im", text: "hi", ts: "1.0" }, "[Slack: from <@UCOWORKER> (Jules); DM D1; you are <@UBOT>]"],
+    [{ user: "UCOWORKER", channel: "D1", channel_type: "im", text: "in a dm thread", ts: "1.1", thread_ts: "1.0" }, "[Slack: from <@UCOWORKER> (Jules); DM D1; you are <@UBOT>]"],
+    [{ user: "UCOWORKER", channel: "G1", channel_type: "mpim", text: "<@UBOT> group dm", ts: "2.0" }, "[Slack: from <@UCOWORKER> (Jules); top-level in channel G1 (mentioned you); you are <@UBOT>]"],
+    [{ user: "UCOWORKER", channel: "C1", channel_type: "channel", text: "<@UBOT> did you buy it?", ts: "3.0" }, "[Slack: from <@UCOWORKER> (Jules); top-level in channel C1 (mentioned you); you are <@UBOT>]"],
+    [{ user: "UOWNER", channel: "C1", channel_type: "channel", text: "untagged reply", ts: "3.1", thread_ts: "3.0" }, "[Slack: from <@UOWNER> (Alex); thread 3.0 in channel C1; you are <@UBOT>]"],
+    [{ user: "UCOWORKER", channel: "CFREE", channel_type: "channel", text: "chatter", ts: "4.0" }, "[Slack: from <@UCOWORKER> (Jules); top-level in channel CFREE (free-response: reply only if relevant, else NO_REPLY); you are <@UBOT>]"],
+    [{ user: "UCOWORKER", channel: "CFREE", channel_type: "channel", text: "<@UBOT> did you see this?", ts: "4.1" }, "[Slack: from <@UCOWORKER> (Jules); top-level in channel CFREE (mentioned you); you are <@UBOT>]"],
+    [{ user: "UCOWORKER", channel: "CFREE", channel_type: "channel", text: "<@UBOT> all approved", ts: "4.2", thread_ts: "4.0" }, "[Slack: from <@UCOWORKER> (Jules); thread 4.0 in channel CFREE (mentioned you); you are <@UBOT>]"],
     [{ bot_id: "BSENTRY", username: "Sentry", subtype: "bot_message", channel: "C1", channel_type: "channel", text: "<@UBOT> alert", ts: "5.0" }, "[Slack: from bot BSENTRY (Sentry), a bot; top-level in channel C1 (mentioned you); you are <@UBOT>]"],
-    [{ user: "UCOWORKER", channel: "C1", channel_type: "channel", text: "<@UBOT> did you buy it?", ts: "50.3", thread_ts: "50.1" }, "[Slack: from <@UCOWORKER> (Corey); thread 50.1 in channel C1 (mentioned you); you are <@UBOT>]"],
+    [{ user: "UCOWORKER", channel: "C1", channel_type: "channel", text: "<@UBOT> did you buy it?", ts: "50.3", thread_ts: "50.1" }, "[Slack: from <@UCOWORKER> (Jules); thread 50.1 in channel C1 (mentioned you); you are <@UBOT>]"],
   ];
   try {
     await slack.start(); await until(() => sockets.length === 1);
@@ -56,13 +56,13 @@ test("every Slack message the agent sees names its real sender, and so does the 
       await until(() => prompts.length > i);
     }
     expect(prompts.map((p) => p.split("\n")[0])).toEqual(cases.map(([, origin]) => origin));
-    expect(prompts.at(-1)).toContain("you (bot): vps-4 is in stock\n<@UOWNER> (Quill): nice\n");
+    expect(prompts.at(-1)).toContain("you (bot): vps-4 is in stock\n<@UOWNER> (Alex): nice\n");
   } finally { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
 test("names and ids the model writes around a tag post as one real Slack tag", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-slack-tags-"));
-  const reply = "@Corey (U0COWORKER1) hi. <@U0COWORKER1> (Corey) again, @U0COWORKER1 once more, <@U0OTHER001> (the reviewer) stays";
+  const reply = "@Jules (U0COWORKER1) hi. <@U0COWORKER1> (Jules) again, @U0COWORKER1 once more, <@U0OTHER001> (the reviewer) stays";
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), facade: {
     ...createStubFacade(), runTurn: async () => ({ text: reply, outcome: "success" }),
   } });
@@ -74,7 +74,7 @@ test("names and ids the model writes around a tag post as one real Slack tag", a
       if (url.pathname === "/socket" && local.upgrade(req)) return;
       if (url.pathname === "/auth.test") return Response.json({ ok: true, user_id: "UBOT" });
       if (url.pathname === "/apps.connections.open") return Response.json({ ok: true, url: `ws://${url.host}/socket` });
-      if (url.pathname === "/users.info") return Response.json({ ok: true, user: { profile: { display_name: "Corey" } } });
+      if (url.pathname === "/users.info") return Response.json({ ok: true, user: { profile: { display_name: "Jules" } } });
       if (url.pathname === "/chat.postMessage") posts.push(((await req.json()) as { text: string }).text);
       return Response.json({ ok: true, ts: `${Date.now()}` });
     }, websocket: { open(ws) { sockets = [...sockets, ws]; ws.send(JSON.stringify({ type: "hello" })); }, message() {} },

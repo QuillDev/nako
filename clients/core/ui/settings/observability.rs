@@ -314,6 +314,7 @@ pub fn usage_page(s: &AppState, k: &Kit) -> El {
 
     let mut out = col().w_full().gap(18.0);
     for (idx, prov) in usage.providers.iter().enumerate() {
+        let agy = prov.provider == "antigravity";
         let is_last = idx + 1 == usage.providers.len();
         let is_active =
             active_provider == Some(crate::model::model_provider_key(&prov.provider));
@@ -362,7 +363,7 @@ pub fn usage_page(s: &AppState, k: &Kit) -> El {
             for win in &acct.windows {
                 let pct = win.used_percent.clamp(0.0, 100.0);
                 let frac = (pct / 100.0) as f32;
-                let short_lbl = usage_period_label(&win.label);
+                let short_lbl = if agy { &win.label } else { usage_period_label(&win.label) };
                 let mut wcol = col().w_full().gap(4.0).child(
                     row()
                         .w_full()
@@ -372,7 +373,7 @@ pub fn usage_page(s: &AppState, k: &Kit) -> El {
                             text(short_lbl)
                                 .font(k.ty.ui)
                                 .color(k.c.text_base)
-                                .w(56.0),
+                                .w(if agy { 104.0 } else { 56.0 }),
                         )
                         .child(
                             el().grow(1.0)
@@ -389,7 +390,7 @@ pub fn usage_page(s: &AppState, k: &Kit) -> El {
                                 }),
                         ),
                 );
-                if short_lbl == "Weekly"
+                if (agy || short_lbl == "Weekly")
                     && let Some(ref raw) = win.resets_at
                     && let Some(formatted) = format_reset_time(raw)
                 {

@@ -92,7 +92,8 @@ pub fn start() {
         ],
         poll: Some(|s, now, tx| {
             s.poll_desktops(tx);
-            s.finish_preview_decode(tx) || (s.lightbox.animating() && s.lightbox.poll(now, tx))
+            let feedback_changed = s.poll_feedback(now);
+            s.finish_preview_decode(tx) || (s.lightbox.animating() && s.lightbox.poll(now, tx)) || feedback_changed
         }),
         ..AppSpec::new("Nako", (1180.0, 780.0), init_state, ui::view)
     };

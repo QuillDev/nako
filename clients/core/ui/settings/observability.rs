@@ -1,10 +1,10 @@
-use crate::backend::BackendCmd;
+use crate::backend::{BackendCmd, Setting};
 use crate::icons;
 use crate::model::{format_datetime, format_duration_ms};
-use crate::state::AppState;
+use crate::state::{AppState, Feedback};
 use crate::ui::skeleton;
 use nako_rune_ui::dropdown;
-use rune::{Color, El, col, el, row, text};
+use rune::{Color, El, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Progress, SegmentedControl,
     ComboboxOption, Placement, Switch, TextInput,
@@ -428,9 +428,11 @@ pub fn usage_page(s: &AppState, k: &Kit) -> El {
                 );
             }
 
-            if let Some(ref resets) = acct.resets
-                && resets.usable
-            {
+            let feedback = acct.resets.as_ref().and_then(|resets| {
+                s.settings.feedback.get(&Setting::Reset(prov.provider.clone(), resets.account.clone()))
+            });
+            let applied = matches!(feedback, Some(Feedback::Done(_)));
+            if let Some(ref resets) = acct.resets && (resets.usable || applied) {
                 let mut rbar = row()
                     .w_full()
                     .center_y()
@@ -454,7 +456,9 @@ pub fn usage_page(s: &AppState, k: &Kit) -> El {
                 );
                 let acct_name = resets.account.clone();
                 let mut btns = row().flex_wrap().gap(6.0);
-                if let Some(ref opts) = resets.options {
+                if applied {
+                    btns = btns.min_h(26.0).center_y().child(icon(&icons::CHECK, 16.0).color(k.c.success.icon));
+                } else if let Some(ref opts) = resets.options {
                     for opt in opts.iter().filter(|o| o.usable) {
                         let p = prov.provider.clone();
                         let a = acct_name.clone();
@@ -463,7 +467,7 @@ pub fn usage_page(s: &AppState, k: &Kit) -> El {
                             Button::new(format!("Use {}", opt.label.to_ascii_lowercase()))
                                 .variant(ButtonVariant::Neutral)
                                 .control_size(ControlSize::Small)
-                                .disabled(s.settings.usage_resetting)
+                                .disabled(s.settings.usage_resetting.is_some())
                                 .on_press(move |s: &mut AppState| {
                                     s.redeem_usage_reset(p.clone(), a.clone(), g.clone());
                                 })
@@ -477,14 +481,14 @@ pub fn usage_page(s: &AppState, k: &Kit) -> El {
                         Button::new("Use reset")
                             .variant(ButtonVariant::Neutral)
                             .control_size(ControlSize::Small)
-                            .disabled(s.settings.usage_resetting)
+                            .disabled(s.settings.usage_resetting.is_some())
                             .on_press(move |s: &mut AppState| {
                                 s.redeem_usage_reset(p.clone(), a.clone(), String::new());
                             })
                             .build(k),
                     );
                 }
-                acol = acol.child(rbar.child(btns));
+                acol = acol.child(rbar.child(btns)).children(super::action_error(feedback, k));
             }
 
             section = section.child(acol);

@@ -1,4 +1,4 @@
-use crate::backend::BackendCmd;
+use crate::backend::{BackendCmd, Setting};
 use crate::contracts::ProviderKind;
 use crate::icons;
 use crate::model::{
@@ -11,6 +11,7 @@ use crate::state::{
 };
 use crate::theme::{danger_submit_kit, group_color};
 use crate::ui::modal::Modal;
+use crate::ui::settings::{form_error, inline_error};
 use crate::ui::{is_phone, skeleton};
 use nako_rune_ui::dropdown;
 use rune::{Color, Cx, El, Key, ScrollSpec, Span, SurfaceFit, TextEdit, col, el, icon, row, text};
@@ -609,13 +610,15 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                     Button::new("Save preset")
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Large)
-                        .on_press(|s: &mut AppState| s.save_editing_preset())
+                        .disabled(s.settings.saving)
+                        .on_press_tx(AppState::save_editing_preset)
                         .build(k),
                 );
 
+            let body = if s.settings.saving { body.inert() } else { body };
             Modal::new("preset-editor-dialog", "Model preset")
                 .width(480.0)
-                .child(body)
+                .child(body.children(form_error(s, k)))
                 .footer(footer)
                 .on_close(|s: &mut AppState| s.close_preset_editor())
                 .build(k, cx, layer);
@@ -649,6 +652,17 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
             }
         }
 
+        ActiveModal::Confirmed { key, width, title, message, .. } => {
+            Modal::new(*key, title)
+                .width(*width)
+                .child(
+                    row().w_full().center_y().gap(8.0)
+                        .child(icon(&icons::CHECK, 18.0).color(k.c.success.icon))
+                        .child(text(*message).font(k.ty.ui_medium).color(k.c.text_base)),
+                )
+                .footer(row().w_full())
+                .build(k, cx, layer);
+        }
         ActiveModal::AgySignin(step) => agy_signin_dialog(s, step, k, cx, layer),
 
         // 8. Add provider picker dialog
@@ -675,7 +689,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
 
         // 10. New secret dialog
         ActiveModal::NewSecret { .. } => {
-            let saving = s.settings.new_secret_saving;
+            let saving = s.settings.saving;
             let body = col()
                 .w_full()
                 .gap(10.0)
@@ -747,18 +761,13 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Large)
                         .disabled(saving)
-                        .on_press(|s: &mut AppState| s.save_new_secret())
+                        .on_press_tx(AppState::save_new_secret)
                         .build(k),
                 );
 
             Modal::new("new-secret-dialog", "Add secret")
                 .width(420.0)
-                .child(body.children(s.settings.new_secret_error.as_ref().map(|error| {
-                    rune_kit::headless::TextField::error_live_region(text(error))
-                        .font(k.ty.text_small)
-                        .color(k.c.danger.fg)
-                        .wrap()
-                })))
+                .child(body.children(form_error(s, k)))
                 .footer(footer)
                 .build(k, cx, layer);
         }
@@ -1016,7 +1025,11 @@ fn agy_signin_dialog(
             }
         }
     };
-    body = body.child(text(message).font(k.ty.text_small).color(k.c.text_muted).wrap());
+    body = body.child(if matches!(step, AgySignin::Failed(_)) {
+        inline_error(message, k)
+    } else {
+        text(message).font(k.ty.text_small).color(k.c.text_muted).wrap()
+    });
     if matches!(step, AgySignin::Ready { opened: true, .. }) {
         body = body.child(
             TextInput::new(&s.settings.agy_code)
@@ -1152,8 +1165,6 @@ fn build_provider_detail_dialog(
                 .build(k),
         );
     } else if prov.kind == ProviderKind::Key {
-        let slug_save = prov.slug.clone();
-        let slug_save_btn = prov.slug.clone();
         let slug_rem = prov.slug.clone();
         let slug_rep = prov.slug.clone();
 
@@ -1186,17 +1197,8 @@ fn build_provider_detail_dialog(
                                     .secure()
                                     .revealed(s.settings.provider_key_revealed)
                                     .on_edit(|s: &mut AppState| &mut s.settings.provider_key_input)
-                                    .on_submit(move |s: &mut AppState, _| {
-                                        let val =
-                                            s.settings.provider_key_input.text.trim().to_owned();
-                                        if !val.is_empty() {
-                                            s.close_modal();
-                                            s.send_cmd(BackendCmd::SetProviderKey {
-                                                slug: slug_save.clone(),
-                                                value: val,
-                                            });
-                                        }
-                                    })
+                                    .read_only(s.settings.saving)
+                                    .on_submit(AppState::save_provider_key)
                                     .build(k),
                             ),
                         )
@@ -1244,16 +1246,8 @@ fn build_provider_detail_dialog(
                     Button::new("Save key")
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Large)
-                        .on_press(move |s: &mut AppState| {
-                            let val = s.settings.provider_key_input.text.trim().to_owned();
-                            if !val.is_empty() {
-                                s.close_modal();
-                                s.send_cmd(BackendCmd::SetProviderKey {
-                                    slug: slug_save_btn.clone(),
-                                    value: val,
-                                });
-                            }
-                        })
+                        .disabled(s.settings.saving || s.settings.provider_key_input.text.trim().is_empty())
+                        .on_press_tx(AppState::save_provider_key)
                         .build(k),
                 );
         } else {
@@ -1317,7 +1311,7 @@ fn build_provider_detail_dialog(
 
     Modal::new("provider-detail-dialog", &prov.label)
         .width(440.0)
-        .child(body)
+        .child(body.children(form_error(s, k)))
         .footer(footer_row)
         .build(k, cx, layer);
 }
@@ -1635,7 +1629,7 @@ fn build_custom_provider_dialog(
                 .child(models),
         );
     if let Some(ref err) = st.custom_error {
-        body = body.child(text(err).font(k.ty.small).color(k.c.danger.fg).wrap());
+        body = body.child(inline_error(err, k));
     }
 
     let mut footer = row().w_full().center_y().gap(8.0);
@@ -1689,7 +1683,7 @@ fn build_custom_provider_dialog(
         saved.map_or("OpenAI-compatible", |p| p.label.as_str()),
     )
     .width(460.0)
-    .child(body)
+    .child(if st.custom_saving { body.inert() } else { body })
     .footer(footer)
     .build(k, cx, layer);
 }
@@ -1706,6 +1700,15 @@ fn build_secret_detail_dialog(
     let n_rev = sec.name.clone();
     let n_copy = sec.name.clone();
     let n_del = sec.name.clone();
+    let copied = matches!(
+        s.settings.feedback.get(&Setting::CopySecret(sec.name.clone())),
+        Some(crate::state::Feedback::Done(_))
+    );
+    let copy = if copied {
+        IconButton::from_el(icon(&icons::CHECK, 16.0).color(k.c.success.icon))
+    } else {
+        IconButton::new(&icons::COPY)
+    };
     let n_rep = sec.name.clone();
     let n_save = sec.name.clone();
     let note_save = sec.note.clone();
@@ -1726,6 +1729,7 @@ fn build_secret_detail_dialog(
                             .label(format!("New value for {}", sec.name))
                             .secure()
                             .revealed(s.settings.secret_replace_revealed)
+                            .read_only(s.settings.saving)
                             .on_edit(|s: &mut AppState| &mut s.settings.secret_replace_input)
                             .build(k),
                     ),
@@ -1795,12 +1799,12 @@ fn build_secret_detail_dialog(
                     .build(k),
                 )
                 .child(
-                    IconButton::new(&icons::COPY)
+                    copy
                         .variant(IconButtonVariant::Ghost)
                         .label(format!("Copy {}", sec.name))
-                        .on_press(move |s: &mut AppState| {
+                        .on_press_tx(move |s: &mut AppState, tx| {
                             if s.demo_mode {
-                                s.settings.notice = Some(format!("Copied {}", n_copy));
+                                s.setting_result(Setting::CopySecret(n_copy.clone()), Ok(()), tx);
                             } else {
                                 s.send_cmd(BackendCmd::RevealSecret {
                                     name: n_copy.clone(),
@@ -1835,6 +1839,7 @@ fn build_secret_detail_dialog(
             Button::new("Delete")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Large)
+                .disabled(s.settings.saving)
                 .leading(icon(&icons::TRASH, 13.0).color(k.c.danger.fg))
                 .on_press(move |s: &mut AppState| {
                     if let Some(ref mut list) = s.settings.secrets {
@@ -1859,35 +1864,17 @@ fn build_secret_detail_dialog(
                 Button::new("Cancel")
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Large)
-                    .on_press(move |s: &mut AppState| {
-                        s.modal = ActiveModal::SecretDetail {
-                            name: name_cancel.clone(),
-                            replacing: false,
-                        };
-                    })
+                    .disabled(s.settings.saving)
+                    .on_press(move |s: &mut AppState| s.open_secret_detail(name_cancel.clone()))
                     .build(k),
             )
             .child(
                 Button::new("Save")
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Large)
-                    .on_press(move |s: &mut AppState| {
-                        let val = s.settings.secret_replace_input.text.clone();
-                        if !val.is_empty() {
-                            s.settings.secret_replace_input = TextEdit::default();
-                            s.modal = ActiveModal::SecretDetail {
-                                name: n_save.clone(),
-                                replacing: false,
-                            };
-                            if !s.demo_mode {
-                                s.send_cmd(BackendCmd::SaveSecret {
-                                    name: n_save.clone(),
-                                    value: val,
-                                    note: note_save.clone(),
-                                    create_form: None,
-                                });
-                            }
-                        }
+                    .disabled(s.settings.saving || s.settings.secret_replace_input.text.is_empty())
+                    .on_press_tx(move |s: &mut AppState, tx| {
+                        s.replace_secret(n_save.clone(), note_save.clone(), tx);
                     })
                     .build(k),
             );
@@ -1897,6 +1884,7 @@ fn build_secret_detail_dialog(
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Large)
                 .on_press(move |s: &mut AppState| {
+                    s.settings.form_error = None;
                     s.settings.secret_replace_input = TextEdit::default();
                     s.modal = ActiveModal::SecretDetail {
                         name: n_rep.clone(),
@@ -1909,7 +1897,7 @@ fn build_secret_detail_dialog(
 
     Modal::new("secret-detail-dialog", &sec.name)
         .width(440.0)
-        .child(body)
+        .child(body.children(form_error(s, k)))
         .footer(footer)
         .build(k, cx, layer);
 }

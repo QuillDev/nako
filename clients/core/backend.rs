@@ -183,6 +183,7 @@ pub enum BackendCmd {
     },
     RefreshModelPicks,
     SaveModelPreset {
+        form: u64,
         preset: ModelPreset,
     },
     RemoveModelPreset {
@@ -321,6 +322,7 @@ pub enum BackendCmd {
     FinishAgySignin { attempt: String, code: String },
     CancelAgySignin(String),
     SetProviderKey {
+        form: u64,
         slug: String,
         value: String,
     },
@@ -348,7 +350,8 @@ pub enum BackendCmd {
         name: String,
         value: String,
         note: String,
-        create_form: Option<u64>,
+        form: u64,
+        create: bool,
     },
     RemoveSecret {
         name: String,
@@ -357,6 +360,7 @@ pub enum BackendCmd {
     LookupModuleAccount { name: String, id: String, request: u64 },
     /// Turns a module on or off, saves its settings (all of them), or both.
     SetModule {
+        form: Option<u64>,
         generation: u64,
         name: String,
         enabled: Option<bool>,
@@ -372,6 +376,7 @@ pub enum BackendCmd {
         name: String,
     },
     SetMcpTools {
+        tool: String,
         name: String,
         tools: Vec<String>,
         on: Vec<String>,
@@ -442,6 +447,17 @@ pub enum MessageDelivery {
         timestamp: Option<f64>,
     },
     Stopped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Setting {
+    Name,
+    Notifications,
+    CopySecret(String),
+    Reset(String, String),
+    McpTool(String, String),
+    Install(String),
+    AddServer,
 }
 
 #[derive(Debug)]
@@ -659,6 +675,7 @@ pub enum BackendEvent {
     ProviderIconLoaded(u64, Result<Vec<u8>, String>),
     SecretsLoaded(Option<Vec<SecretInfo>>),
     SecretCreated(u64, Result<String, String>),
+    SecretReadFailed(String, String),
     SecretRevealed {
         name: String,
         value: String,
@@ -667,11 +684,13 @@ pub enum BackendEvent {
     ModulesLoaded(u64, Result<Option<Vec<ModuleInfo>>, String>),
     ModuleAccountResolved(u64, Result<contracts::ModuleAccount, String>),
     ModuleSaved {
+        form: u64,
         generation: u64,
         name: String,
         list: Vec<ModuleInfo>,
     },
     ModuleSaveFailed {
+        form: Option<u64>,
         generation: u64,
         name: String,
         turning_on: bool,
@@ -695,7 +714,8 @@ pub enum BackendEvent {
     MachineLoadLoaded(Option<MachineLoad>),
     /// Providers whose cache hit rate over six hours is under the warning line.
     CacheWarningsLoaded(Vec<CacheRate>),
-    SettingsNotice(String),
+    SettingChanged(Setting, Result<(), String>),
+    FormSaved(u64, Result<(), String>),
 
     // Docs events
     DocsListLoaded(DocsListResponse),
@@ -1742,16 +1762,16 @@ async fn run_worker(
                 }
             }
 
-            BackendCmd::SaveModelPreset { preset } => {
+            BackendCmd::SaveModelPreset { form, preset } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
                         match c.call(api::save_model_preset(preset.into())).await {
                             Ok(picks) => {
                                 emit(BackendEvent::ModelPicksLoaded(picks));
-                                emit(BackendEvent::SettingsNotice("Preset saved".to_owned()));
+                                emit(BackendEvent::FormSaved(form, Ok(())));
                             }
-                            Err(e) => emit(BackendEvent::Error(e)),
+                            Err(e) => emit(BackendEvent::FormSaved(form, Err(e))),
                         }
                     });
                 }
@@ -2133,9 +2153,8 @@ async fn run_worker(
                         {
                             Ok(v) => {
                                 emit(BackendEvent::NameSaved(v.name));
-                                emit(BackendEvent::SettingsNotice("Name saved".to_owned()));
                             }
-                            Err(e) => emit(BackendEvent::Error(e)),
+                            Err(e) => emit(BackendEvent::SettingChanged(Setting::Name, Err(e))),
                         }
                     });
                 }
@@ -2158,12 +2177,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        match enable_push(&c).await {
-                            Ok(()) => emit(BackendEvent::SettingsNotice(
-                                "Notifications are on".to_owned(),
-                            )),
-                            Err(e) => emit(BackendEvent::Error(e)),
-                        }
+                        emit(BackendEvent::SettingChanged(Setting::Notifications, enable_push(&c).await));
                     });
                 }
             }
@@ -2173,9 +2187,8 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        if let Err(e) = c.call(api::test_wake()).await {
-                            emit(BackendEvent::Error(e));
-                        }
+                        let result = c.call(api::test_wake()).await;
+                        emit(BackendEvent::SettingChanged(Setting::Notifications, result.map(|_| ())));
                     });
                 }
             }
@@ -2587,7 +2600,7 @@ async fn run_worker(
                     });
                 }
             }
-            BackendCmd::SetProviderKey { slug, value } => {
+            BackendCmd::SetProviderKey { form, slug, value } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
@@ -2596,12 +2609,12 @@ async fn run_worker(
                             .await
                         {
                             Ok(_) => {
-                                emit(BackendEvent::SettingsNotice("API key saved".to_owned()));
+                                emit(BackendEvent::FormSaved(form, Ok(())));
                                 if let Ok(list) = c.call(api::get_providers()).await {
                                     emit(BackendEvent::ProvidersLoaded(Some(list)));
                                 }
                             }
-                            Err(e) => emit(BackendEvent::Error(e)),
+                            Err(e) => emit(BackendEvent::FormSaved(form, Err(e))),
                         }
                     });
                 }
@@ -2693,7 +2706,7 @@ async fn run_worker(
                                 value: secret.value,
                                 copy,
                             }),
-                            Err(e) => emit(BackendEvent::Error(e)),
+                            Err(e) => emit(BackendEvent::SecretReadFailed(name, e)),
                         }
                     });
                 }
@@ -2703,40 +2716,33 @@ async fn run_worker(
                 name,
                 value,
                 note,
-                create_form,
+                form,
+                create,
             } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
                         let note = (!note.is_empty()).then_some(note);
                         let body = contracts::SecretWrite { value, note };
-                        let call = if create_form.is_some() {
+                        let call = if create {
                             api::create_secret(&name, body)
                         } else {
                             api::set_secret(&name, body)
                         };
                         match c.call_status(call).await {
                             Ok(_) => {
-                                if let Some(form) = create_form {
-                                    emit(BackendEvent::SecretCreated(form, Ok(name)));
-                                } else {
-                                    emit(BackendEvent::SettingsNotice(format!("{name} saved")));
-                                }
+                                emit(BackendEvent::SecretCreated(form, Ok(name)));
                                 if let Ok(list) = c.call(api::list_secrets()).await {
                                     emit(BackendEvent::SecretsLoaded(Some(list)));
                                 }
                             }
                             Err((status, error)) => {
-                                if let Some(form) = create_form {
-                                    let message = if status == 409 {
-                                        "That name already exists. Use a different name.".to_owned()
-                                    } else {
-                                        error
-                                    };
-                                    emit(BackendEvent::SecretCreated(form, Err(message)));
+                                let message = if create && status == 409 {
+                                    "That name already exists. Use a different name.".to_owned()
                                 } else {
-                                    emit(BackendEvent::Error(error));
-                                }
+                                    error
+                                };
+                                emit(BackendEvent::SecretCreated(form, Err(message)));
                             }
                         }
                     });
@@ -2785,6 +2791,7 @@ async fn run_worker(
             }
 
             BackendCmd::SetModule {
+                form,
                 generation,
                 name,
                 enabled,
@@ -2793,12 +2800,12 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let from_form = settings.is_some();
                         let body = contracts::ModuleChange { enabled, settings };
-                        match c.call(api::set_module(&name, body)).await {
-                            Ok(list) if from_form => emit(BackendEvent::ModuleSaved { generation, name, list }),
-                            Ok(list) => emit(BackendEvent::ModulesLoaded(generation, Ok(Some(list)))),
-                            Err(error) => emit(BackendEvent::ModuleSaveFailed {
+                        match (form, c.call(api::set_module(&name, body)).await) {
+                            (Some(form), Ok(list)) => emit(BackendEvent::ModuleSaved { form, generation, name, list }),
+                            (None, Ok(list)) => emit(BackendEvent::ModulesLoaded(generation, Ok(Some(list)))),
+                            (form, Err(error)) => emit(BackendEvent::ModuleSaveFailed {
+                                form,
                                 generation,
                                 name,
                                 turning_on: enabled == Some(true),
@@ -2852,26 +2859,21 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        match c.call(api::test_mcp_server(&name)).await {
-                            Ok(result) => emit(BackendEvent::McpTested { name, result }),
-                            Err(e) => emit(BackendEvent::Error(e)),
-                        }
+                        let result = c.call(api::test_mcp_server(&name)).await.unwrap_or_else(|error| {
+                            McpTestResult { ok: false, error, tools: Vec::new() }
+                        });
+                        emit(BackendEvent::McpTested { name, result });
                     });
                 }
             }
 
-            BackendCmd::SetMcpTools { name, tools, on } => {
+            BackendCmd::SetMcpTools { name, tool, tools, on } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
                         let body = contracts::McpToolSelection { tools, on };
-                        if let Err(e) = c.call(api::set_mcp_server_tools(&name, body)).await {
-                            emit(BackendEvent::Error(e));
-                        } else {
-                            emit(BackendEvent::SettingsNotice(format!(
-                                "Updated tools for {name}"
-                            )));
-                        }
+                        let result = c.call(api::set_mcp_server_tools(&name, body)).await;
+                        emit(BackendEvent::SettingChanged(Setting::McpTool(name, tool), result.map(|_| ())));
                     });
                 }
             }
@@ -2896,7 +2898,7 @@ async fn run_worker(
                         let body = contracts::McpInstall { env: Some(env) };
                         match c.call(api::install_mcp_catalog(&name, body)).await {
                             Ok(_) => {
-                                emit(BackendEvent::SettingsNotice(format!("Installed {name}")));
+                                emit(BackendEvent::SettingChanged(Setting::Install(name), Ok(())));
                                 if let Ok(list) = c.call(api::list_mcp_servers()).await {
                                     emit(BackendEvent::McpLoaded(Some(list)));
                                 }
@@ -2904,7 +2906,7 @@ async fn run_worker(
                                     emit(BackendEvent::McpCatalogLoaded(cat));
                                 }
                             }
-                            Err(e) => emit(BackendEvent::Error(e)),
+                            Err(e) => emit(BackendEvent::SettingChanged(Setting::Install(name), Err(e))),
                         }
                     });
                 }
@@ -2936,12 +2938,12 @@ async fn run_worker(
                         };
                         match c.call(api::add_mcp_server(body)).await {
                             Ok(_) => {
-                                emit(BackendEvent::SettingsNotice(format!("Added {name}")));
+                                emit(BackendEvent::SettingChanged(Setting::AddServer, Ok(())));
                                 if let Ok(list) = c.call(api::list_mcp_servers()).await {
                                     emit(BackendEvent::McpLoaded(Some(list)));
                                 }
                             }
-                            Err(e) => emit(BackendEvent::Error(e)),
+                            Err(e) => emit(BackendEvent::SettingChanged(Setting::AddServer, Err(e))),
                         }
                     });
                 }

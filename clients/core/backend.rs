@@ -317,6 +317,9 @@ pub enum BackendCmd {
 
     // Settings: Providers, Secrets, MCP, Desktops, Environments
     LoadProviders,
+    StartAgySignin(u64),
+    FinishAgySignin { attempt: String, code: String },
+    CancelAgySignin(String),
     SetProviderKey {
         slug: String,
         value: String,
@@ -649,6 +652,8 @@ pub enum BackendEvent {
         append: bool,
     },
     ProvidersLoaded(Option<Vec<ProviderInfo>>),
+    AgySigninStarted(u64, Result<contracts::AccountSigninPrompt, String>),
+    AgySigninFinished(String, Result<(), String>),
     CustomProviderSaved(u64, Result<(), String>),
     /// A picked icon shrunk to a small PNG, or why it couldn't be.
     ProviderIconLoaded(u64, Result<Vec<u8>, String>),
@@ -2554,6 +2559,34 @@ async fn run_worker(
                 }
             }
 
+            BackendCmd::StartAgySignin(form) => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        let body = contracts::AccountSigninStart { target: None };
+                        let result = c.call(api::start_account_signin("antigravity", body)).await;
+                        emit(BackendEvent::AgySigninStarted(form, result));
+                    });
+                }
+            }
+            BackendCmd::FinishAgySignin { attempt, code } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        let body = contracts::AccountSigninCode { code };
+                        let call = api::finish_account_signin("antigravity", &attempt, body);
+                        let result = c.call_timeout(call, Some(100)).await.map(|_| ());
+                        emit(BackendEvent::AgySigninFinished(attempt, result));
+                    });
+                }
+            }
+            BackendCmd::CancelAgySignin(attempt) => {
+                if let Some(c) = creds.clone() {
+                    spawn_task(async move {
+                        let _ = c.call(api::cancel_account_signin("antigravity", &attempt)).await;
+                    });
+                }
+            }
             BackendCmd::SetProviderKey { slug, value } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();

@@ -70,14 +70,15 @@ export class CoreAgent implements CoreFacade {
   readonly #models: ModelService;
   readonly #mcp: McpService;
 
-  readonly signIns = new ProviderSignIns(() => {
-    this.#reloadAuth();
-    this.#runtime.emit("providers_changed");
-  });
+  readonly signIns: ProviderSignIns;
 
   constructor(runtime: CoreRuntime, options: AgentFacadeOptions = {}) {
     this.#runtime = runtime;
     this.#options = options;
+    this.signIns = new ProviderSignIns(() => {
+      this.#reloadAuth();
+      this.#runtime.emit("providers_changed");
+    }, { antigravity: options.agyCommand });
     this.#claudeResets = new ClaudeResets(options.fetch ?? fetch);
     const access = {
       getContext: (profile: string) => this.getContext(profile),

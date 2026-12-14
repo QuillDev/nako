@@ -338,6 +338,44 @@ test("Portal and chats use the provider catalog for six hours, refresh on demand
   expect((await codex())?.models).not.toContain(model);
 });
 
+test("Portal connects Antigravity only after Google sign-in succeeds in the host CLI", async () => {
+  const root = makeTempDir("nako-agy-login-");
+  ensureProfileDirs(root);
+  const agy = join(root, "agy");
+  writeFileSync(agy, `#!/bin/sh
+if [ "$2" = --status ]; then test -f "$0.connected"; exit $?; fi
+[ "$1 $2" = 'login --no-browser' ] || exit 1
+echo '  https://accounts.google.com/o/oauth2/auth?state=test'
+read -r code
+[ "$code" = incomplete ] && exit 0
+[ "$code" = 'https://antigravity.google/oauth-callback?code=approved' ] || exit 1
+touch "$0.connected"
+`, { mode: 0o700 });
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: agy });
+  cleanups.push(() => runtime.close());
+  const rpc = new PortalLink(runtime).methods();
+  const slug = "antigravity";
+  const start = rpc.start_account_signin as (slug: string) => Promise<{ attempt: string }>;
+  const cancel = rpc.cancel_account_signin as (slug: string, attempt: string) => Promise<void>;
+  const finish = rpc.finish_account_signin as (slug: string, attempt: string, code: string) => Promise<unknown>;
+  const providers = rpc.providers as () => Promise<Array<{ slug: string; connected: boolean }>>;
+  const connected = async () => (await providers()).find(p => p.slug === slug)?.connected;
+  const callback = "https://antigravity.google/oauth-callback?code=approved";
+  const cancelled = await start(slug);
+  await cancel(slug, cancelled.attempt);
+  await expect(finish(slug, cancelled.attempt, callback)).rejects.toThrow("expired");
+  const rejected = await start(slug);
+  await expect(finish(slug, rejected.attempt, "invalid")).rejects.toThrow("did not complete");
+  const incomplete = await start(slug);
+  await expect(finish(slug, incomplete.attempt, "incomplete")).rejects.toThrow("not signed in");
+  expect(await connected()).toBe(false);
+  const prompt = await start(slug);
+  expect(prompt).toMatchObject({ mode: "paste", url: "https://accounts.google.com/o/oauth2/auth?state=test" });
+  await finish(slug, prompt.attempt, callback);
+  expect(await connected()).toBe(true);
+});
+
 describe("Plan usage over the Portal link", () => {
   test("reports ChatGPT and Antigravity usage independently and shows when Antigravity needs sign-in", async () => {
     const root = makeTempDir("nako-usage-");
@@ -398,7 +436,7 @@ console.log(JSON.stringify({ status: "SUCCESS", num_turns: 0, command: { name: "
     expect(await read()).toEqual(usage);
     writeFileSync(join(root, "signed-out"), "");
     expect(await read("antigravity")).toEqual([
-      { provider: "antigravity", label: "Antigravity", accounts: [{ label: "", windows: [], note: "Signed out. Run agy login on the host to reconnect." }] },
+      { provider: "antigravity", label: "Antigravity", accounts: [{ label: "", windows: [], note: "Signed out. Go to Settings > Providers > Add > Antigravity to reconnect." }] },
     ]);
 
     const redeem = new PortalLink(runtime).methods().use_reset as (provider: string, account: string, force: boolean) => Promise<unknown>;

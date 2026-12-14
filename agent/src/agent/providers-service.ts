@@ -7,6 +7,7 @@ import type { UsageWindow } from "../providers/claude-pool.ts";
 import { claudeResetLogin } from "../providers/claude-resets.ts";
 import { type CustomProvider, CustomProviderInput, customSlug, providerSecret } from "../providers/custom.ts";
 import { canonicalProviderId } from "../providers/registry.ts";
+import { agySignedIn } from "../providers/signin.ts";
 import { agyUsage, codexResetAccount, codexUsage, elevenLabsUsage, openRouterUsage, redeemCodexReset } from "../providers/usage.ts";
 import type { ModelCatalog } from "./model-catalog.ts";
 import type { CoreRuntime } from "./runtime.ts";
@@ -196,6 +197,8 @@ export class ProvidersService {
   async providers(profile: string): Promise<unknown[]> {
     const ctx = await this.#access.getContext(profile);
     const voice = this.#runtime.vault(profile).about(ELEVENLABS.env_var) !== null;
+    const agy = ctx.auth.peek("antigravity");
+    const connected = agy?.kind === "cli" && await agySignedIn(agy.command);
     return [
       ...ctx.registry.status().map((s) => {
         const meta = PROVIDER_META[s.id];
@@ -205,7 +208,7 @@ export class ProvidersService {
           description: meta?.description ?? s.label,
           kind: meta?.kind ?? "key",
           command: meta?.command ?? "",
-          connected: s.configured,
+          connected: s.id === "antigravity" ? connected : s.configured,
           source: s.source ?? "",
           env_var: meta?.envVar ?? "",
           env_vars: meta?.envVars ?? [],

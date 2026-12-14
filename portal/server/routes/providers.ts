@@ -80,7 +80,7 @@ export function providersRoutes(store: Store, origin: Origin, hub: ProvidersHub)
     }),
     "POST /api/providers/{slug}/accounts/signin/{attempt}/code": auth(async (request, { slug, attempt }) => {
       const active = online();
-      const { code } = await readBody(request, AccountSigninCode, "Paste the code from Claude");
+      const { code } = await readBody(request, AccountSigninCode, "Paste the authorization code");
       return signin(() => active.finishAccountSignin(slug, attempt, code), "account sign-in failed", "That sign-in failed", [code]);
     }),
     "POST /api/providers/{slug}/accounts/signin/{attempt}/cancel": auth(async (_request, { slug, attempt }) => {

@@ -65,6 +65,13 @@ pub fn providers_page(s: &AppState, k: &Kit) -> El {
             let slug = prov.slug.clone();
             let subtitle = if prov.kind == ProviderKind::Custom {
                 "OpenAI-compatible"
+            } else if prov.slug == "antigravity" {
+                prov.accounts
+                    .as_ref()
+                    .and_then(|accounts| accounts.first())
+                    .map(|account| account.email.as_str())
+                    .filter(|email| !email.is_empty())
+                    .unwrap_or("signed in")
             } else if prov.kind == ProviderKind::Key {
                 "API key"
             } else if prov

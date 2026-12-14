@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { agyAccount } from "./signin.ts";
 import type { Credential } from "./auth.ts";
 import type { FetchLike } from "./http.ts";
 import { CODEX_BASE_URL, OPENROUTER_BASE_URL } from "./openai.ts";
@@ -168,16 +169,38 @@ export function agyWindows(body: Json): UsageWindow[] {
   return windows;
 }
 
+function parseAgyWindows(text: string): UsageWindow[] {
+  try {
+    return agyWindows(object(JSON.parse(text)));
+  } catch {
+    return [];
+  }
+}
+
 async function runAgy(command: string, args: string[], cwd: string, timeoutMs: number) {
   const proc = Bun.spawn([command, ...args], {
     cwd, env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" }, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    timeout: timeoutMs, killSignal: "SIGKILL",
   });
-  const timer = setTimeout(() => proc.kill("SIGKILL"), timeoutMs);
+  const stderr = new Response(proc.stderr).text();
   try {
-    const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-    return { text: code === 0 ? stdout : "", signedOut: code === 1 && /please sign in|not signed in/i.test(stderr) };
+    let text = "";
+    const decoder = new TextDecoder();
+    for await (const chunk of proc.stdout) {
+      text += decoder.decode(chunk, { stream: true });
+      // agy can keep running after printing its single JSON response.
+      if (args[0] === "usage" && text.trimEnd().endsWith("}")) {
+        const windows = parseAgyWindows(text);
+        if (windows.length) return { text, windows, signedOut: false };
+      }
+    }
+    const code = await proc.exited;
+    const signedOut = code === 1 && /please sign in|not signed in/i.test(await stderr);
+    text = code === 0 ? text + decoder.decode() : "";
+    return { text, windows: args[0] === "-p" ? parseAgyWindows(text) : [], signedOut };
   } finally {
-    clearTimeout(timer);
+    if (proc.exitCode === null) proc.kill("SIGKILL");
+    await Promise.all([proc.exited, stderr]);
   }
 }
 
@@ -190,10 +213,9 @@ export async function agyUsage(command: string) {
     if (!version || !Bun.semver.satisfies(version, ">=1.1.11")) throw new Error("Unsupported agy version");
     const args = Bun.semver.satisfies(version, ">=1.5.22") ? ["usage", "--json"]
       : ["-p", "/usage", "--output-format", "json", "--print-timeout", "6s"];
-    const { text, signedOut } = await runAgy(command, args, cwd, 8_000);
+    const [{ windows, signedOut }, account] = await Promise.all([runAgy(command, args, cwd, 8_000), agyAccount(command)]);
     if (signedOut) return { label: "", windows: [], note: "Signed out. Go to Settings > Providers > Add > Antigravity to reconnect." };
-    const windows = agyWindows(object(JSON.parse(text)));
-    return { label: "", windows, note: windows.length ? null : "Usage could not be read from Antigravity" };
+    return { label: account?.email ?? "", windows, note: windows.length ? null : "Usage could not be read from Antigravity" };
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

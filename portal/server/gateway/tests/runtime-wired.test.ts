@@ -343,7 +343,11 @@ test("Portal connects Antigravity only after Google sign-in succeeds in the host
   ensureProfileDirs(root);
   const agy = join(root, "agy");
   writeFileSync(agy, `#!/bin/sh
-if [ "$2" = --status ]; then test -f "$0.connected"; exit $?; fi
+if [ "$2" = --status ]; then
+  test -f "$0.connected" || exit 1
+  echo 'Signed in as alex@example.test (Google OAuth).'
+  exit 0
+fi
 [ "$1 $2" = 'login --no-browser' ] || exit 1
 echo '  https://accounts.google.com/o/oauth2/auth?state=test'
 read -r code
@@ -360,7 +364,7 @@ touch "$0.connected"
   const cancel = rpc.cancel_account_signin as (slug: string, attempt: string) => Promise<void>;
   const finish = rpc.finish_account_signin as (slug: string, attempt: string, code: string) => Promise<unknown>;
   const providers = rpc.providers as () => Promise<Array<{ slug: string; connected: boolean }>>;
-  const connected = async () => (await providers()).find(p => p.slug === slug)?.connected;
+  const antigravity = async () => (await providers()).find(p => p.slug === slug);
   const callback = "https://antigravity.google/oauth-callback?code=approved";
   const cancelled = await start(slug);
   await cancel(slug, cancelled.attempt);
@@ -369,11 +373,13 @@ touch "$0.connected"
   await expect(finish(slug, rejected.attempt, "invalid")).rejects.toThrow("did not complete");
   const incomplete = await start(slug);
   await expect(finish(slug, incomplete.attempt, "incomplete")).rejects.toThrow("not signed in");
-  expect(await connected()).toBe(false);
+  expect((await antigravity())?.connected).toBe(false);
   const prompt = await start(slug);
   expect(prompt).toMatchObject({ mode: "paste", url: "https://accounts.google.com/o/oauth2/auth?state=test" });
   await finish(slug, prompt.attempt, callback);
-  expect(await connected()).toBe(true);
+  expect(await antigravity()).toMatchObject({
+    connected: true, accounts: [{ email: "alex@example.test", signed_in: true, removable: false }],
+  });
 });
 
 describe("Plan usage over the Portal link", () => {
@@ -397,15 +403,24 @@ describe("Plan usage over the Portal link", () => {
     const agy = join(root, "agy");
     writeFileSync(agy, `#!/usr/bin/env bun
 if (process.argv[2] === "--version") { console.log("agy 1.5.30"); process.exit(0); }
-if (process.argv[2] !== "usage") process.exit(1);
 if (await Bun.file(import.meta.dir + "/signed-out").exists()) {
   console.error("Error: Please sign in to view account usage. private diagnostic");
   process.exit(1);
 }
-console.log(JSON.stringify({ status: "SUCCESS", num_turns: 0, command: { name: "usage", data: { groups: [
+if (process.argv[2] === "login") {
+  console.log("Signed in as alex@example.test (Google OAuth).");
+  process.exit(0);
+}
+if (process.argv[2] !== "usage") process.exit(1);
+const result = JSON.stringify({ status: "SUCCESS", num_turns: 0, command: { name: "usage", data: { groups: [
   { name: "Gemini Models", buckets: [{ window: "weekly", remaining_fraction: 0.75, reset_time: "2026-12-03T07:02:25Z" }, { window: "5h", remaining_fraction: 0.5, reset_time: "2026-11-28T02:40:10Z" }] },
   { name: "Claude and GPT models", buckets: [{ window: "5h", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" }, { window: "weekly" }] },
-] } } }));
+] } } });
+process.stdout.write(result.slice(0, 40));
+await Bun.sleep(10);
+console.log(result.slice(40));
+// agy can stay open long after printing the complete quota response.
+await Bun.sleep(12000);
 `, { mode: 0o700 });
 
     const db = await openDatabase(":memory:");
@@ -426,7 +441,7 @@ console.log(JSON.stringify({ status: "SUCCESS", num_turns: 0, command: { name: "
       { provider: "openai-codex", label: "ChatGPT (Codex)", accounts: [{ label: "", note: null, resets: { available: 4, usable: true, account: "acct-1" }, windows: [
         { label: "Current week", used_percent: 80, resets_at: "2026-12-02T06:11:01.000Z" },
       ] }] },
-      { provider: "antigravity", label: "Antigravity", accounts: [{ label: "", note: null, windows: [
+      { provider: "antigravity", label: "Antigravity", accounts: [{ label: "alex@example.test", note: null, windows: [
         { label: "Gemini 7d", used_percent: 25, resets_at: "2026-12-03T07:02:25.000Z" },
         { label: "Gemini 5h", used_percent: 50, resets_at: "2026-11-28T02:40:10.000Z" },
         { label: "Claude/GPT 5h", used_percent: 0, resets_at: null },

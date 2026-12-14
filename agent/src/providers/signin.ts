@@ -35,15 +35,18 @@ function parsePrompt(provider: SigninProvider, attempt: string, output: string):
   return undefined;
 }
 
-export async function agySignedIn(command: string) {
+export async function agyAccount(command: string) {
   try {
     const proc = Bun.spawn([command, "login", "--status"], {
       env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
-      stdin: "ignore", stdout: "ignore", stderr: "ignore", timeout: 3_000, killSignal: "SIGKILL",
+      stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: 3_000, killSignal: "SIGKILL",
     });
-    return await proc.exited === 0;
+    const [code, output] = await Promise.all([proc.exited, new Response(proc.stdout).text()]);
+    if (code !== 0) return null;
+    const email = stripVTControlCharacters(output).match(/^Signed in as ([^\s@]+@[^\s@]+)(?:\s|$)/im)?.[1] ?? "";
+    return { id: "antigravity", label: "Antigravity", email, plan: "", signed_in: true, removable: false };
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -132,9 +135,12 @@ export class ProviderSignIns {
       clearTimeout(finishTimer);
       try {
         if (exitCode !== 0 || !shown) throw new Error("Sign-in did not complete. Start it again.");
-        if (agy && (!submitted || !await agySignedIn(command))) throw new Error("Antigravity is not signed in. Try again.");
+        const account = agy && submitted ? await agyAccount(command) : null;
+        if (agy && !account) throw new Error("Antigravity is not signed in. Try again.");
         if (!this.#attempts.has(id)) throw new Error("This sign-in expired or was cancelled");
-        const result: LoginResult = agy ? { label: "Antigravity", email: "", plan: "", outcome: "refreshed" } : saveLogin(home, provider, directory);
+        const result: LoginResult = agy
+          ? { label: "Antigravity", email: account?.email ?? "", plan: "", outcome: "refreshed" }
+          : saveLogin(home, provider, directory);
         attempt.state = { status: "done", result };
         this.changed(home);
       } catch (error) {

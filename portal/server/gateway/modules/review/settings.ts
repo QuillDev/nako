@@ -10,6 +10,7 @@ export const ReviewSettings = z.object({
   webhook_secret: z.string({ error: "Pick a secret" }).min(1, "Pick a secret").meta({ label: "Webhook secret", kind: "secret" }),
   preset: z.string({ error: "Pick a preset" }).min(1, "Pick a preset").meta({ label: "Preset", kind: "preset" }),
   repos: names([]).meta({ label: "Only these repos", kind: "list" }),
+  skip_repos: names([]).meta({ label: "Skip repos", kind: "list" }),
   mention: z.string().default("").meta({ label: "Tag that asks for a review", kind: "text" }),
   skip_authors: names([]).meta({ label: "Skip authors", kind: "list" }),
   skip_bases: names(["main", "master", "production"]).meta({ label: "Skip releases into", kind: "list" }),

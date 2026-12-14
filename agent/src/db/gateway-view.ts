@@ -40,6 +40,17 @@ type EventRow = {
 /** The kv key holding a channel's display name, written by the transports as they see channels. */
 export const channelNameKey = (profile: string, platform: string, channel: string) => `gateway-channel:${profile}:${platform}:${channel}`;
 
+/** Slack and Discord record the chat on the decision linking a question to its reply. */
+function messageSession(message: EventRow, related: EventRow[]): string | null {
+  if (message.session_id) return message.session_id;
+  const decision = related.find((r) => {
+    if (r.kind !== "decision" || !r.session_id) return false;
+    if (message.kind === "sent") return r.detail === "replied" && r.message_id === message.message_id;
+    return r.target_id === message.message_id;
+  });
+  return decision?.session_id ?? null;
+}
+
 /** What happened to a message, from its decision rows, as one word for the stream. */
 function outcomeOf(decisions: EventRow[]): string | null {
   const details = decisions.map((d) => d.detail ?? "");
@@ -215,7 +226,7 @@ export class GatewayView {
     const portal = await this.#portalRows(profile, f, limit);
     const ids = logRows.map((r) => r.message_id!).filter(Boolean);
     const related = ids.length === 0 ? [] : (await this.#db.selectFrom("platform_events").selectAll().where("profile", "=", profile)
-      .where((eb) => eb.or([eb("target_id", "in", ids), eb.and([eb("message_id", "in", ids), eb("kind", "in", ["edited", "deleted"])])]))
+      .where((eb) => eb.or([eb("target_id", "in", ids), eb.and([eb("message_id", "in", ids), eb("kind", "in", ["edited", "deleted", "decision"])])]))
       .orderBy("id").execute()) as unknown as EventRow[];
     const names = await this.#channelNames(profile, logRows.map((r) => [r.platform, r.channel]));
     const rows: StreamRow[] = logRows.map((r) => {
@@ -228,7 +239,7 @@ export class GatewayView {
         user_name: nako ? "Nako" : r.user_name, nako, text: edits.at(-1)?.text || r.text || "", at: Number(r.at),
         outcome: nako ? null : outcomeOf(about.filter((x) => x.kind === "decision" && x.target_id === r.message_id && x.detail !== null)),
         reactions: standing(about.filter((x) => x.kind.startsWith("reaction_"))), edited: edits.length > 0,
-        deleted: about.some((x) => x.kind === "deleted" && x.message_id === r.message_id), session: r.session_id, backfilled: Number(r.backfilled) === 1,
+        deleted: about.some((x) => x.kind === "deleted" && x.message_id === r.message_id), session: messageSession(r, about), backfilled: Number(r.backfilled) === 1,
       };
     });
     const votes = portal.length === 0 ? [] : await this.#db.selectFrom("reply_votes").select(["message_id", "vote"]).where("platform", "=", "portal")
@@ -295,7 +306,7 @@ export class GatewayView {
     return {
       platform, channel, channel_name: names2.get(channelNameKey(profile, platform, channel)) ?? null, message_id: messageId,
       user_name: nako ? "Nako" : nameOf(self), nako, text: self.text ?? "", at: Number(self.at), backfilled: Number(self.backfilled) === 1,
-      session: self.session_id ?? replies.find((r) => r.session_id)?.session_id ?? null,
+      session: messageSession(self, rows) ?? replies.find((r) => r.session_id)?.session_id ?? null,
       in_reply_to: source ? { user_name: source.user_name, text: source.text } : null, events, reactions: [...seen.values()],
     };
   }

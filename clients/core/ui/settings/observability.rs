@@ -7,7 +7,7 @@ use nako_rune_ui::{TextInput, dropdown};
 use rune::{Color, El, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Progress, SegmentedControl,
-    ComboboxOption, Placement, Switch,
+    ComboboxOption, IconButton, IconButtonVariant, Placement, Switch,
 };
 
 pub fn errors_page(s: &AppState, k: &Kit) -> El {
@@ -627,45 +627,36 @@ pub fn logs_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .as_deref()
                 .unwrap_or(&row_item.channel);
 
-            let mut hdr = row()
-                .role("button")
-                .label(format!("{who} in {chan}"))
-                .focusable(true)
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .on_press(move |s: &mut AppState| {
-                    if s.settings.log_selected_key.as_deref() == Some(key_toggle.as_str()) {
-                        s.settings.log_selected_key = None;
-                    } else {
-                        s.settings.log_selected_key = Some(key_toggle.clone());
-                    }
-                });
-
+            let mut source = row().center_y().gap(8.0).min_w(0.0);
             if let Some(mark) = icons::source_mark(s, &row_item.platform, 14.0, k) {
-                hdr = hdr.child(mark);
+                source = source.child(mark);
             } else {
-                hdr = hdr.child(
+                source = source.child(
                     Badge::new(&row_item.platform)
                         .variant(BadgeVariant::Subtle)
                         .build(k),
                 );
             }
 
-            hdr = hdr
+            source = source
                 .child(text(chan).font(k.ty.small_medium).color(k.c.text_muted).min_w(0.0).truncate())
-                .child(text(who).font(k.ty.small).color(k.c.text_base).min_w(0.0).truncate())
-                .child(
-                    text(format_datetime(row_item.at))
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .grow(1.0),
-                )
-                .child(if let Some(ref out) = row_item.outcome {
-                    Badge::new(out).variant(BadgeVariant::Subtle).build(k)
-                } else {
-                    el().fill(Color::TRANSPARENT)
-                });
+                .child(text(who).font(k.ty.small).color(k.c.text_base).min_w(0.0).truncate());
+            let mut details = row().center_y().gap(8.0).grow(1.0).child(
+                text(format_datetime(row_item.at))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .grow(1.0),
+            );
+            if let Some(out) = &row_item.outcome {
+                details = details.child(Badge::new(out).variant(BadgeVariant::Subtle).build(k));
+            }
+            let hdr = row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .flex_wrap()
+                .child(source)
+                .child(details);
 
             let body = |shown: &str| {
                 text(shown)
@@ -673,18 +664,22 @@ pub fn logs_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     .color(k.c.text_base)
                     .wrap()
             };
-            let mut item_col = col()
-                .w_full()
+            let content = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(44.0)
                 .gap(4.0)
-                .px(8.0)
-                .py(8.0)
-                .radius(6.0)
-                .fill(if selected {
-                    k.c.layer_03
-                } else {
-                    Color::TRANSPARENT
+                .role("button")
+                .label(format!("{who} in {chan}"))
+                .focusable(true)
+                .expanded(selected)
+                .on_press(move |s: &mut AppState| {
+                    if s.settings.log_selected_key.as_deref() == Some(key_toggle.as_str()) {
+                        s.settings.log_selected_key = None;
+                    } else {
+                        s.settings.log_selected_key = Some(key_toggle.clone());
+                    }
                 })
-                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
                 .child(hdr)
                 .child(if selected {
                     body(&row_item.text)
@@ -698,23 +693,34 @@ pub fn logs_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     body(&lines.join("\n")).max_lines(4)
                 });
 
-            if selected
-                && let Some(ref sid) = row_item.session
-            {
+            let mut item = row()
+                .w_full()
+                .gap(8.0)
+                .px(8.0)
+                .py(8.0)
+                .radius(6.0)
+                .fill(if selected {
+                    k.c.layer_03
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+                .child(content);
+            if let Some(sid) = &row_item.session {
                 let open_sid = sid.clone();
-                item_col = item_col.child(
-                    row().pt(4.0).child(
-                        Button::new("Open chat")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
-                                s.open_session(open_sid.clone(), tx);
-                            })
-                            .build(k),
-                    ),
+                item = item.child(
+                    IconButton::new(&icons::MESSAGE_SQUARE)
+                        .label("Open chat")
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Large)
+                        .side(44.0)
+                        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                            s.open_session(open_sid.clone(), tx);
+                        })
+                        .build(k),
                 );
             }
-            list = list.child(item_col);
+            list = list.child(item);
         }
 
         if let Some(before) = s.settings.log_before {

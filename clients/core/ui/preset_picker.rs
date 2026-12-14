@@ -1,8 +1,9 @@
 use crate::icons;
 use crate::model::{ModelPreset, ModelProvider, model_provider_key};
 use crate::state::{AppState, SettingsPage};
+use nako_rune_ui::TextInput;
 use rune::{Color, El, ScrollSpec, TextEdit, col, el, icon, row, text};
-use rune_kit::{Kit, TextInput};
+use rune_kit::Kit;
 
 pub struct PresetPickerReset {
     pub key: &'static str,
@@ -47,7 +48,7 @@ pub fn preset_icon_el(raw: &str, k: &Kit) -> Option<El> {
 /// Renders the compact single-line preset menu body (flush top search + single-line rows with
 /// right-aligned model details + optional inset divider and "Manage presets" menu action).
 pub fn body(s: &AppState, k: &Kit, cfg: PresetPickerConfig<'_>) -> El {
-    let mut search = TextInput::new(cfg.filter)
+    let mut search = TextInput::new(cfg.input_key, cfg.filter)
         .plain()
         .width(None)
         .height(36.0)
@@ -225,7 +226,7 @@ pub fn body(s: &AppState, k: &Kit, cfg: PresetPickerConfig<'_>) -> El {
                     .px(8.0)
                     .radius(6.0)
                     .hover_fill(k.c.hover)
-                    .on_press_tx(|s: &mut AppState, tx| {
+                    .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                         s.open_settings(SettingsPage::Models, tx);
                     })
                     .child(icon(&icons::SLIDERS_HORIZONTAL, 13.0).color(k.c.icon_muted))

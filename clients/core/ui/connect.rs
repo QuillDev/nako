@@ -2,8 +2,9 @@ use crate::icons;
 use crate::links::AuthLink;
 use crate::state::AppState;
 use crate::ui::{avatar_el, is_phone, needs_custom_window_controls, window_controls};
+use nako_rune_ui::TextInput;
 use rune::{Align, Cx, El, Family, Span, TextStyle, col, el, icon, rich, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner, TextInput, WindowTitlebar};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner, WindowTitlebar};
 
 pub fn connect_screen(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
     let safe = cx.safe_area();
@@ -41,7 +42,7 @@ pub fn connect_screen(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
                         .color(k.c.text_muted),
                 )
                 .child(
-                    TextInput::new(&s.origin_input)
+                    TextInput::new("origin-input", &s.origin_input)
                         .width(None)
                         .placeholder("https://portal.nako.bot")
                         .label("Portal server URL")

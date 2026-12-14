@@ -13,12 +13,12 @@ use crate::theme::{danger_submit_kit, group_color};
 use crate::ui::modal::Modal;
 use crate::ui::settings::{form_error, inline_error};
 use crate::ui::{is_phone, skeleton};
-use nako_rune_ui::dropdown;
+use nako_rune_ui::{TextArea, TextInput, dropdown};
 use rune::{Color, Cx, El, Key, ScrollSpec, Span, SurfaceFit, TextEdit, col, el, icon, row, text};
 use rune_kit::search::Fold;
 use rune_kit::{
     Button, ButtonVariant, ComboboxOption, ComboboxState, ControlSize, CopyButton, IconButton,
-    IconButtonVariant, Kit, Menu, MenuItem, Placement, TextArea, TextInput,
+    IconButtonVariant, Kit, Menu, MenuItem, Placement,
 };
 
 pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
@@ -30,14 +30,13 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
 
         // 2. Rename chat dialog
         ActiveModal::RenameChat { .. } => {
-            let body = TextInput::new(&s.rename_input)
+            let body = TextInput::new("rename-dialog-input", &s.rename_input)
                 .width(None)
                 .placeholder("Chat title")
                 .label("Chat title")
                 .on_edit(|s: &mut AppState| &mut s.rename_input)
                 .on_submit(|s: &mut AppState, _| s.commit_rename())
-                .build(k)
-                .key("rename-dialog-input");
+                .build(k);
 
             let footer = row()
                 .w_full()
@@ -110,28 +109,26 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .gap(8.0)
                 .child(
                     el().grow(1.0).min_w(0.0).child(
-                        TextInput::new(&s.snooze_date_input)
+                        TextInput::new("snooze-date-input", &s.snooze_date_input)
                             .width(None)
                             .placeholder("YYYY-MM-DD")
                             .label("Wake date")
                             .on_edit(|s: &mut AppState| &mut s.snooze_date_input)
                             .on_change(|s: &mut AppState, _| s.snooze_error = None)
                             .on_submit(|s: &mut AppState, _| s.commit_custom_snooze())
-                            .build(k)
-                            .key("snooze-date-input"),
+                            .build(k),
                     ),
                 )
                 .child(
                     el().w(96.0).child(
-                        TextInput::new(&s.snooze_time_input)
+                        TextInput::new("snooze-time-input", &s.snooze_time_input)
                             .width(None)
                             .placeholder("09:00")
                             .label("Wake time")
                             .on_edit(|s: &mut AppState| &mut s.snooze_time_input)
                             .on_change(|s: &mut AppState, _| s.snooze_error = None)
                             .on_submit(|s: &mut AppState, _| s.commit_custom_snooze())
-                            .build(k)
-                            .key("snooze-time-input"),
+                            .build(k),
                     ),
                 )
                 .child(
@@ -257,7 +254,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                     .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
                     .child(
                         el().grow(1.0).min_w(0.0).child(
-                            TextInput::new(&s.group_picker_input)
+                            TextInput::new("group-picker-input", &s.group_picker_input)
                                 .width(None)
                                 .placeholder("New group name...")
                                 .label("New group name")
@@ -303,7 +300,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
 
         // 4. Group rename dialog
         ActiveModal::RenameGroup { .. } => {
-            let body = TextInput::new(&s.group_rename_input)
+            let body = TextInput::new("group-rename-input", &s.group_rename_input)
                 .width(None)
                 .placeholder("Group name")
                 .label("Group name")
@@ -372,7 +369,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
         ActiveModal::CreateDesktop => {
             let can_submit = !s.desktops.new_desktop_name.text.trim().is_empty();
             let mut field = col().w_full().gap(6.0).child(
-                TextInput::new(&s.desktops.new_desktop_name)
+                TextInput::new("desktop-create-input", &s.desktops.new_desktop_name)
                     .width(None)
                     .large()
                     .placeholder("e.g. billing")
@@ -381,8 +378,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                     .on_edit(|s: &mut AppState| &mut s.desktops.new_desktop_name)
                     .on_change(|s: &mut AppState, _| s.desktops.new_desktop_error = None)
                     .on_submit(|s: &mut AppState, _| s.submit_create_desktop())
-                    .build(k)
-                    .key("desktop-create-input"),
+                    .build(k),
             );
             if let Some(ref err) = s.desktops.new_desktop_error {
                 field = field.child(text(err).font(k.ty.small).color(k.c.danger.fg).wrap());
@@ -533,7 +529,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                         .gap(8.0)
                         .child(
                             el().w(68.0).child(
-                                TextInput::new(&s.settings.preset_icon_input)
+                                TextInput::new("settings-preset-icon-input", &s.settings.preset_icon_input)
                                     .width(None)
                                     .placeholder("Icon")
                                     .label("Preset icon")
@@ -543,7 +539,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                         )
                         .child(
                             el().grow(1.0).min_w(0.0).child(
-                                TextInput::new(&s.settings.preset_name_input)
+                                TextInput::new("settings-preset-name-input", &s.settings.preset_name_input)
                                     .width(None)
                                     .placeholder("Preset name")
                                     .label("Preset name")
@@ -553,7 +549,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                         ),
                 )
                 .child(
-                    TextInput::new(&s.settings.preset_model_filter)
+                    TextInput::new("settings-preset-model-filter", &s.settings.preset_model_filter)
                         .width(None)
                         .placeholder("Filter models...")
                         .label("Filter preset models")
@@ -586,7 +582,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                     )
                 }))
                 .child(
-                    TextArea::new(&s.settings.preset_instructions_input)
+                    TextArea::new("settings-preset-instructions-input", &s.settings.preset_instructions_input)
                         .width(None)
                         .placeholder("Optional extra instructions for this preset...")
                         .label("Preset instructions")
@@ -611,7 +607,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Large)
                         .disabled(s.settings.saving)
-                        .on_press_tx(AppState::save_editing_preset)
+                        .on_press(AppState::save_editing_preset)
                         .build(k),
                 );
 
@@ -694,7 +690,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .w_full()
                 .gap(10.0)
                 .child(
-                    TextInput::new(&s.settings.new_secret_name)
+                    TextInput::new("settings-new-secret-name", &s.settings.new_secret_name)
                         .width(None)
                         .placeholder("SECRET_NAME")
                         .label("Secret name")
@@ -703,7 +699,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                         .build(k),
                 )
                 .child(
-                    TextInput::new(&s.settings.new_secret_note)
+                    TextInput::new("settings-new-secret-note", &s.settings.new_secret_note)
                         .width(None)
                         .placeholder("What it's for")
                         .label("Secret note")
@@ -718,7 +714,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                         .gap(6.0)
                         .child(
                             el().grow(1.0).min_w(0.0).child(
-                                TextInput::new(&s.settings.new_secret_value)
+                                TextInput::new("settings-new-secret-value", &s.settings.new_secret_value)
                                     .width(None)
                                     .placeholder("Paste the value")
                                     .label("Secret value")
@@ -761,7 +757,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Large)
                         .disabled(saving)
-                        .on_press_tx(AppState::save_new_secret)
+                        .on_press(AppState::save_new_secret)
                         .build(k),
                 );
 
@@ -797,7 +793,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .control_size(ControlSize::Large)
                 .help("Send this prompt in a new chat")
                 .disabled(!s.connected && !s.demo_mode)
-                .on_press_tx(AppState::ask_for_setup)
+                .on_press(AppState::ask_for_setup)
                 .build(k)
                 .key("module-setup-ask");
             Modal::new("module-setup", label)
@@ -1007,7 +1003,7 @@ fn agy_signin_dialog(
                     .variant(if *opened { ButtonVariant::Ghost } else { ButtonVariant::Submit })
                     .control_size(ControlSize::Large)
                     .leading(icon(&icons::EXTERNAL, 13.0).color(if *opened { k.c.icon_base } else { k.c.submit_icon }))
-                    .on_press_tx(AppState::open_agy_google)
+                    .on_press(AppState::open_agy_google)
                     .build(k).key("agy-open"),
             );
             if *opened {
@@ -1032,14 +1028,14 @@ fn agy_signin_dialog(
     });
     if matches!(step, AgySignin::Ready { opened: true, .. }) {
         body = body.child(
-            TextInput::new(&s.settings.agy_code)
+            TextInput::new("agy-code", &s.settings.agy_code)
                 .width(None)
                 .placeholder("Code or callback URL")
                 .label("Google authorization code or callback URL")
                 .secure()
                 .on_edit(|s: &mut AppState| &mut s.settings.agy_code)
                 .on_submit(|s: &mut AppState, _| s.finish_agy_signin())
-                .build(k).key("agy-code"),
+                .build(k),
         );
     }
     Modal::new("agy-signin", "Google Antigravity")
@@ -1159,7 +1155,7 @@ fn build_provider_detail_dialog(
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Large)
                 .leading(icon(&icons::EXTERNAL, 13.0).color(k.c.icon_base))
-                .on_press_tx(move |_: &mut AppState, tx| {
+                .on_press(move |_: &mut AppState, tx: &mut rune::Tx| {
                     let _ = tx.open_url(&url);
                 })
                 .build(k),
@@ -1187,7 +1183,7 @@ fn build_provider_detail_dialog(
                         .gap(6.0)
                         .child(
                             el().grow(1.0).min_w(0.0).child(
-                                TextInput::new(&s.settings.provider_key_input)
+                                TextInput::new("settings-provider-key-input", &s.settings.provider_key_input)
                                     .width(None)
                                     .placeholder(format!(
                                         "Paste {}",
@@ -1226,7 +1222,7 @@ fn build_provider_detail_dialog(
                         ))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |_: &mut AppState, tx| {
+                        .on_press(move |_: &mut AppState, tx: &mut rune::Tx| {
                             let _ = tx.open_url(&signup);
                         })
                         .build(k),
@@ -1247,7 +1243,7 @@ fn build_provider_detail_dialog(
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Large)
                         .disabled(s.settings.saving || s.settings.provider_key_input.text.trim().is_empty())
-                        .on_press_tx(AppState::save_provider_key)
+                        .on_press(AppState::save_provider_key)
                         .build(k),
                 );
         } else {
@@ -1302,7 +1298,7 @@ fn build_provider_detail_dialog(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Large)
                 .leading(icon(&icons::EXTERNAL, 13.0).color(k.c.submit_icon))
-                .on_press_tx(move |_: &mut AppState, tx| {
+                .on_press(move |_: &mut AppState, tx: &mut rune::Tx| {
                     let _ = tx.open_url(&url);
                 })
                 .build(k),
@@ -1407,7 +1403,7 @@ fn build_add_provider_dialog(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &m
         .w_full()
         .gap(10.0)
         .child(
-            TextInput::new(&s.settings.add_provider_filter)
+            TextInput::new("settings-add-provider-filter", &s.settings.add_provider_filter)
                 .width(None)
                 .placeholder("Search providers")
                 .label("Search providers")
@@ -1457,7 +1453,7 @@ fn build_custom_provider_dialog(
         .center()
         .border(1.0, k.c.border_base)
         .hover_fill(k.c.hover)
-        .on_press_tx(|s: &mut AppState, tx| s.pick_custom_provider_icon(tx))
+        .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.pick_custom_provider_icon(tx))
         .child(match st.custom_icon_image {
             Some(ref img) if !st.custom_icon.is_empty() => {
                 el().size(24.0, 24.0).pixels_fit(img.pixels(), SurfaceFit::Fit)
@@ -1472,14 +1468,13 @@ fn build_custom_provider_dialog(
         .child(icon_tile)
         .child(
             el().grow(1.0).min_w(0.0).child(
-                TextInput::new(&st.custom_name)
+                TextInput::new("custom-provider-name", &st.custom_name)
                     .width(None)
                     .large()
                     .placeholder("Provider name")
                     .label("Provider name")
                     .on_edit(|s: &mut AppState| &mut s.settings.custom_name)
-                    .build(k)
-                    .key("custom-provider-name"),
+                    .build(k),
             ),
         );
     if !st.custom_icon.is_empty() {
@@ -1497,7 +1492,7 @@ fn build_custom_provider_dialog(
 
     let mut key_row = row().w_full().center_y().gap(6.0).child(
         el().grow(1.0).min_w(0.0).child(
-            TextInput::new(&st.custom_key)
+            TextInput::new("custom-provider-key", &st.custom_key)
                 .width(None)
                 .large()
                 .placeholder(if has_saved_key {
@@ -1509,8 +1504,7 @@ fn build_custom_provider_dialog(
                 .secure()
                 .revealed(st.custom_key_revealed)
                 .on_edit(|s: &mut AppState| &mut s.settings.custom_key)
-                .build(k)
-                .key("custom-provider-key"),
+                .build(k),
         ),
     );
     key_row = key_row.child(
@@ -1549,14 +1543,13 @@ fn build_custom_provider_dialog(
                 .gap(6.0)
                 .child(
                     el().grow(1.0).min_w(0.0).child(
-                        TextInput::new(m)
+                        TextInput::new(format!("custom-provider-model-{i}"), m)
                             .width(None)
                             .large()
                             .placeholder("model-id")
                             .label("Model ID")
                             .on_edit(move |s: &mut AppState| &mut s.settings.custom_models[i])
-                            .build(k)
-                            .key(format!("custom-provider-model-{i}")),
+                            .build(k),
                     ),
                 )
                 .child(
@@ -1578,7 +1571,7 @@ fn build_custom_provider_dialog(
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .leading(icon(&icons::PLUS, 13.0).color(k.c.icon_base))
-                .on_press_tx(|s: &mut AppState, tx| {
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                     s.settings.custom_models.push(TextEdit::default());
                     let i = s.settings.custom_models.len() - 1;
                     tx.focus_when_shown(&format!("custom-provider-model-{i}"), false);
@@ -1604,14 +1597,13 @@ fn build_custom_provider_dialog(
                 .gap(6.0)
                 .child(field_label("Base URL", false, k))
                 .child(
-                    TextInput::new(&st.custom_url)
+                    TextInput::new("custom-provider-url", &st.custom_url)
                         .width(None)
                         .large()
                         .placeholder("https://api.example.com/v1")
                         .label("Base URL")
                         .on_edit(|s: &mut AppState| &mut s.settings.custom_url)
-                        .build(k)
-                        .key("custom-provider-url"),
+                        .build(k),
                 ),
         )
         .child(
@@ -1723,7 +1715,7 @@ fn build_secret_detail_dialog(
                 .gap(6.0)
                 .child(
                     el().grow(1.0).min_w(0.0).child(
-                        TextInput::new(&s.settings.secret_replace_input)
+                        TextInput::new("settings-secret-replace-input", &s.settings.secret_replace_input)
                             .width(None)
                             .placeholder("Paste new value")
                             .label(format!("New value for {}", sec.name))
@@ -1802,7 +1794,7 @@ fn build_secret_detail_dialog(
                     copy
                         .variant(IconButtonVariant::Ghost)
                         .label(format!("Copy {}", sec.name))
-                        .on_press_tx(move |s: &mut AppState, tx| {
+                        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                             if s.demo_mode {
                                 s.setting_result(Setting::CopySecret(n_copy.clone()), Ok(()), tx);
                             } else {
@@ -1873,7 +1865,7 @@ fn build_secret_detail_dialog(
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Large)
                     .disabled(s.settings.saving || s.settings.secret_replace_input.text.is_empty())
-                    .on_press_tx(move |s: &mut AppState, tx| {
+                    .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                         s.replace_secret(n_save.clone(), note_save.clone(), tx);
                     })
                     .build(k),
@@ -1975,7 +1967,7 @@ fn search_row(row: &SearchRow, selected: bool, query: &str, k: &Kit) -> El {
             Color::TRANSPARENT
         })
         .hover_fill(k.c.hover)
-        .on_press_tx(move |s: &mut AppState, tx| s.open_search_row(&picked, tx))
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| s.open_search_row(&picked, tx))
         .child(
             icon(glyph, 14.0)
                 .color(if row.archived {
@@ -2061,7 +2053,7 @@ fn search_dialog(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) 
         };
     }
 
-    let mut input = TextInput::new(&s.search_input)
+    let mut input = TextInput::new("search-input", &s.search_input)
         .width(None)
         .height(44.0)
         .plain()

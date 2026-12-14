@@ -3,11 +3,11 @@ use crate::icons;
 use crate::model::{format_datetime, format_duration_ms};
 use crate::state::{AppState, Feedback};
 use crate::ui::skeleton;
-use nako_rune_ui::dropdown;
+use nako_rune_ui::{TextInput, dropdown};
 use rune::{Color, El, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Progress, SegmentedControl,
-    ComboboxOption, Placement, Switch, TextInput,
+    ComboboxOption, Placement, Switch,
 };
 
 pub fn errors_page(s: &AppState, k: &Kit) -> El {
@@ -95,7 +95,7 @@ pub fn errors_page(s: &AppState, k: &Kit) -> El {
                                 Button::new(title)
                                     .variant(ButtonVariant::Ghost)
                                     .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut AppState, tx| {
+                                    .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                                         s.open_session(sid.clone(), tx);
                                     })
                                     .build(k),
@@ -570,7 +570,7 @@ pub fn logs_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .gap(8.0)
                 .child(
                     el().grow(1.0).min_w(0.0).child(
-                        TextInput::new(&s.settings.log_text)
+                        TextInput::new("settings-log-text", &s.settings.log_text)
                             .width(None)
                             .placeholder("Filter log text...")
                             .label("Filter gateway log")
@@ -707,7 +707,7 @@ pub fn logs_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                         Button::new("Open chat")
                             .variant(ButtonVariant::Neutral)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut AppState, tx| {
+                            .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                                 s.open_session(open_sid.clone(), tx);
                             })
                             .build(k),

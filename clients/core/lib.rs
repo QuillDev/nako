@@ -30,7 +30,7 @@ mod tests;
 
 use crate::backend::BackendBridge;
 use crate::state::{ActiveRoute, AppState, SettingsPage};
-use rune::{App, AppHandle, AppSpec, TextEdit};
+use rune::{AppHandle, AppSpec, TextEdit};
 use std::sync::{Arc, OnceLock};
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
@@ -112,7 +112,7 @@ pub fn start() {
         rune::fast_exit(updater::finish_pending_relaunch);
     }
 
-    let app = App::new(spec).on_key_capture(ui::handle_global_keys);
+    let app = nako_rune_ui::input_app(spec).on_key_capture(ui::handle_global_keys);
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     let app = {
         let mut app = app

@@ -421,7 +421,7 @@ pub fn page_header_with_back(
             IconButton::new(&icons::CHEVRON_RIGHT)
                 .variant(IconButtonVariant::Ghost)
                 .label("Show chats")
-                .on_press_tx(toggle_chats)
+                .on_press(toggle_chats)
                 .build(k),
         );
     }
@@ -475,15 +475,15 @@ pub fn window_controls(k: &Kit, show_controls: bool) -> Option<El> {
             .pl(4.0)
             .child(
                 btn("win-min", &icons::WIN_MINIMIZE, "Minimize", false)
-                    .on_press_tx(|_: &mut AppState, tx| tx.minimize()),
+                    .on_press(|_: &mut AppState, tx: &mut rune::Tx| tx.minimize()),
             )
             .child(
                 btn("win-max", &icons::WIN_MAXIMIZE, "Maximize", false)
-                    .on_press_tx(|_: &mut AppState, tx| tx.toggle_maximized()),
+                    .on_press(|_: &mut AppState, tx: &mut rune::Tx| tx.toggle_maximized()),
             )
             .child(
                 btn("win-close", &icons::WIN_CLOSE, "Close", true)
-                    .on_press_tx(|_: &mut AppState, tx| tx.close_window()),
+                    .on_press(|_: &mut AppState, tx: &mut rune::Tx| tx.close_window()),
             ),
     )
 }

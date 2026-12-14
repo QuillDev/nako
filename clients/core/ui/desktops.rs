@@ -67,7 +67,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
                 )
                 .child(
                     Button::new("Manage modules")
-                        .on_press_tx(|s: &mut AppState, tx| {
+                        .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                             s.open_settings(SettingsPage::Modules, tx)
                         })
                         .build(k),
@@ -188,7 +188,7 @@ fn desktop(
             .role("button")
             .focusable(compact)
             .label(format!("{} {}", action.label(), d.name))
-            .on_press_tx(move |s: &mut AppState, tx| action.run(s, tx));
+            .on_press(move |s: &mut AppState, tx: &mut rune::Tx| action.run(s, tx));
     }
     let mut details = row()
         .grow(1.0)
@@ -206,7 +206,7 @@ fn desktop(
             }
             details = details.child(
                 button
-                    .on_press_tx(move |s: &mut AppState, tx| action.run(s, tx))
+                    .on_press(move |s: &mut AppState, tx: &mut rune::Tx| action.run(s, tx))
                     .build(k),
             );
         }
@@ -283,7 +283,7 @@ fn description(
                 .help(&d.name),
         );
     if compact && let Some(action) = action {
-        title = title.on_press_tx(move |s: &mut AppState, tx| action.run(s, tx));
+        title = title.on_press(move |s: &mut AppState, tx: &mut rune::Tx| action.run(s, tx));
     }
     let mut info = col().grow(1.0).min_w(0.0).gap(4.0).child(title);
     let meta = |glyph: &'static Icon, label: &str| {
@@ -321,7 +321,7 @@ fn description(
                 .focusable(true)
                 .radius(4.0)
                 .hover_fill(k.c.hover)
-                .on_press_tx(move |s: &mut AppState, tx| s.open_session(id.clone(), tx)),
+                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| s.open_session(id.clone(), tx)),
         );
     }
     if let Some(stack) = &d.stack {

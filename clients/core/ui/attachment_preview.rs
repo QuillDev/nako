@@ -320,7 +320,7 @@ impl Preview {
                 IconButton::new(&icons::MESSAGE_SQUARE)
                     .variant(IconButtonVariant::Ghost)
                     .label("Show in chat")
-                    .on_press_tx(AppState::show_in_chat)
+                    .on_press(AppState::show_in_chat)
                     .build(k)
                     .key("show-in-chat"),
             );
@@ -331,7 +331,7 @@ impl Preview {
                 IconButton::new(&icons::ARROW_DOWN_TO_LINE)
                     .variant(IconButtonVariant::Ghost)
                     .label("Download")
-                    .on_press_tx(|s: &mut AppState, tx| s.save_preview(tx))
+                    .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.save_preview(tx))
                     .build(k)
                     .key("download-preview"),
             );

@@ -6,12 +6,12 @@ use crate::state::{ActiveModal, AppState};
 use crate::ui::modal::{MODAL_PADDING, Modal};
 use crate::ui::slide_confirm::slide_to_confirm;
 use crate::ui::{is_phone, skeleton};
-use nako_rune_ui::{dropdown, dropdown_trigger};
+use nako_rune_ui::{TextArea, TextInput, dropdown, dropdown_trigger};
 use rune::{Cx, El, InputMode, Key, TextEdit, col, el, icon, row, text};
 use rune_kit::headless::TextField;
 use rune_kit::{
     Button, ButtonVariant, ComboboxOption, ControlSize, IconButton, IconButtonVariant, Kit,
-    Switch, TextArea, TextInput,
+    Switch,
 };
 
 /// Settings > Modules: what this profile has turned on; a row opens that module's settings.
@@ -147,7 +147,7 @@ fn field_el(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> 
             control_row(field_label(field, k), switch)
         }
         ModuleFieldKind::Number => {
-            let input = TextInput::new(&edit)
+            let input = TextInput::new(format!("module-{}", field.key), &edit)
                 .width(Some(96.0))
                 .label(&field.label)
                 .input_mode(InputMode::Numeric)
@@ -171,7 +171,7 @@ fn field_el(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> 
         ModuleFieldKind::Longtext => labeled(
             field,
             k,
-            TextArea::new(&edit)
+            TextArea::new(format!("module-{}", field.key), &edit)
                 .width(None)
                 .label(&field.label)
                 .auto_grow(3, 12)
@@ -185,7 +185,11 @@ fn field_el(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> 
         ModuleFieldKind::Text => labeled(
             field,
             k,
-            TextInput::new(&edit).width(None).label(&field.label).on_edit(edit_of).build(k),
+            TextInput::new(format!("module-{}", field.key), &edit)
+                .width(None)
+                .label(&field.label)
+                .on_edit(edit_of)
+                .build(k),
         ),
     }
 }
@@ -424,7 +428,7 @@ fn list_box(s: &AppState, field: &ModuleField, k: &Kit) -> El {
 
     let keys = [(); 5].map(|()| field.key.clone());
     let [edit_key, change_key, submit_key, blur_key, back_key] = keys;
-    let input = TextInput::new(&edit)
+    let input = TextInput::new(format!("module-{}", field.key), &edit)
         .plain()
         .width(None)
         .height(24.0)

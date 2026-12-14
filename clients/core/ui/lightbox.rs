@@ -42,7 +42,7 @@ pub fn build_lightbox(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<
                 16.0,
                 "Show in chat",
             )
-            .on_press_tx(AppState::show_in_chat),
+            .on_press(AppState::show_in_chat),
         );
     }
     if let Some(item) = item.filter(|_| !failed) {
@@ -56,7 +56,7 @@ pub fn build_lightbox(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<
                 16.0,
                 format!("Download {}", item.name),
             )
-            .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 s.download_lightbox_image(dl_url.clone(), dl_name.clone(), tx);
             }),
         );
@@ -71,7 +71,7 @@ pub fn build_lightbox(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<
                 16.0,
                 "Download",
             )
-            .on_press_tx(|s: &mut AppState, tx| s.save_preview(tx)),
+            .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.save_preview(tx)),
         );
     }
 

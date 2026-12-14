@@ -111,7 +111,21 @@ pub fn view(
         content_col = content_col.max_w(576.0);
     }
 
-    if !phone {
+    if page == SettingsPage::Environments {
+        let mut header = row().w_full().center_y().justify_between();
+        if !phone {
+            header = header.child(text(page.label()).font(k.ty.body_medium).color(k.c.text_base));
+        }
+        content_col = content_col.child(header.child(
+            TextInput::new("settings-environment-filter", &s.settings.environment_filter)
+                .width((!phone).then_some(178.0))
+                .leading_icon(&icons::SEARCH)
+                .placeholder("Search all")
+                .label("Search all environments")
+                .on_edit(|s: &mut AppState| &mut s.settings.environment_filter)
+                .build(k),
+        ));
+    } else if !phone {
         content_col = content_col.child(
             text(page.label())
                 .font(k.ty.body_medium)
@@ -137,7 +151,7 @@ pub fn view(
         SettingsPage::Secrets => integrations::secrets_page(s, k),
         SettingsPage::Mcp => integrations::mcp_page(s, k),
         SettingsPage::Modules => modules::modules_page(s, k),
-        SettingsPage::Environments => integrations::environments_page(s, k),
+        SettingsPage::Environments => integrations::environments_page(s, k, phone),
     };
     content_col = content_col.child(page_body.key(format!("settings-page-{}", page.label())));
 

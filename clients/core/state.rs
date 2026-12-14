@@ -466,6 +466,9 @@ pub struct SettingsState {
     // Environments
     pub environments: Option<EnvironmentsData>,
     pub environments_loaded: bool,
+    pub environment_filter: TextEdit,
+    pub expanded_environment: Option<String>,
+    pub show_stopped: bool,
 }
 
 #[derive(Default)]

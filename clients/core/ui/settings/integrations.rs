@@ -1,10 +1,11 @@
-use crate::backend::BackendCmd;
+use super::{action_button, action_error, inline_error};
+use crate::backend::{BackendCmd, Setting};
 use crate::contracts::ProviderKind;
 use crate::icons;
 use crate::model::{McpStatus, format_datetime};
-use crate::state::AppState;
+use crate::state::{AppState, Feedback};
 use crate::ui::skeleton;
-use rune::{El, TextEdit, col, el, icon, row, text};
+use rune::{El, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
     SegmentedControl, Switch, TextInput,
@@ -300,6 +301,9 @@ fn mcp_installed(s: &AppState, k: &Kit) -> El {
         let name_rem = srv.name.clone();
         let testing = s.settings.mcp_testing.contains(&srv.name);
         let test_res = s.settings.mcp_tests.get(&srv.name);
+        let pending = s.settings.feedback.iter().any(|(key, f)| {
+            matches!(key, Setting::McpTool(name, _) if name == &srv.name) && matches!(f, Feedback::Pending)
+        });
 
         let mut item = col()
             .w_full()
@@ -346,6 +350,7 @@ fn mcp_installed(s: &AppState, k: &Kit) -> El {
                         Button::new(if testing { "Testing..." } else { "Test" })
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
+                            .disabled(testing || pending)
                             .on_press(move |s: &mut AppState| {
                                 s.settings.mcp_testing.insert(name_test.clone());
                                 s.send_cmd(BackendCmd::TestMcp {
@@ -383,7 +388,7 @@ fn mcp_installed(s: &AppState, k: &Kit) -> El {
             );
 
         if !srv.error.is_empty() {
-            item = item.child(text(&srv.error).font(k.ty.small).color(k.c.danger.fg).wrap());
+            item = item.child(inline_error(&srv.error, k));
         }
 
         if let Some(res) = test_res {
@@ -404,6 +409,8 @@ fn mcp_installed(s: &AppState, k: &Kit) -> El {
                 for tool in &res.tools {
                     let sname = srv.name.clone();
                     let tname = tool.name.clone();
+                    let key = Setting::McpTool(sname.clone(), tname.clone());
+                    let feedback = s.settings.feedback.get(&key);
                     let all_t = all_tool_names.clone();
                     let mut next_on = currently_on.clone();
                     if tool.on {
@@ -424,8 +431,12 @@ fn mcp_installed(s: &AppState, k: &Kit) -> El {
                                     .grow(1.0)
                                     .truncate(),
                             )
+                            .children(matches!(feedback, Some(Feedback::Done(_))).then(|| {
+                                icon(&icons::CHECK, 16.0).color(k.c.success.icon)
+                            }))
                             .child(
                                 Switch::new(tool.on)
+                                    .disabled(testing || pending)
                                     .label(format!("Toggle tool {}", tool.name))
                                     .hide_label()
                                     .on_toggle(move |s: &mut AppState| {
@@ -435,7 +446,9 @@ fn mcp_installed(s: &AppState, k: &Kit) -> El {
                                         {
                                             t.on = !t.on;
                                         }
+                                        s.settings.feedback.insert(key.clone(), Feedback::Pending);
                                         s.send_cmd(BackendCmd::SetMcpTools {
+                                            tool: tname.clone(),
                                             name: sname.clone(),
                                             tools: all_t.clone(),
                                             on: next_on.clone(),
@@ -443,11 +456,11 @@ fn mcp_installed(s: &AppState, k: &Kit) -> El {
                                     })
                                     .build(k),
                             ),
-                    );
+                    ).children(action_error(feedback, k));
                 }
                 item = item.child(tools_col);
             } else {
-                item = item.child(text(&res.error).font(k.ty.small).color(k.c.danger.fg).wrap());
+                item = item.child(inline_error(&res.error, k));
             }
         }
 
@@ -477,6 +490,8 @@ fn mcp_catalog(s: &AppState, k: &Kit) -> El {
             || e.description.to_ascii_lowercase().contains(&q)
     }) {
         let name = entry.name.clone();
+        let key = Setting::Install(name.clone());
+        let feedback = s.settings.feedback.get(&key);
         out = out.child(
             row()
                 .w_full()
@@ -497,15 +512,14 @@ fn mcp_catalog(s: &AppState, k: &Kit) -> El {
                                 .wrap(),
                         ),
                 )
-                .child(if entry.installed {
+                .child(if entry.installed && !matches!(feedback, Some(Feedback::Done(_))) {
                     Badge::new("installed")
                         .variant(BadgeVariant::Subtle)
                         .build(k)
                 } else {
-                    Button::new("Install")
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Small)
+                    action_button("Install", ButtonVariant::Submit, feedback, k)
                         .on_press(move |s: &mut AppState| {
+                            s.settings.feedback.insert(key.clone(), Feedback::Pending);
                             s.send_cmd(BackendCmd::InstallMcpCatalog {
                                 name: name.clone(),
                                 env: HashMap::new(),
@@ -513,12 +527,14 @@ fn mcp_catalog(s: &AppState, k: &Kit) -> El {
                         })
                         .build(k)
                 }),
-        );
+        ).children(action_error(feedback, k));
     }
     out
 }
 
 fn mcp_custom_form(s: &AppState, k: &Kit) -> El {
+    let feedback = s.settings.feedback.get(&Setting::AddServer);
+    let pending = matches!(feedback, Some(Feedback::Pending | Feedback::Done(_)));
     col()
         .w_full()
         .gap(8.0)
@@ -527,6 +543,7 @@ fn mcp_custom_form(s: &AppState, k: &Kit) -> El {
                 .width(None)
                 .placeholder("Server name")
                 .label("MCP server name")
+                .read_only(pending)
                 .on_edit(|s: &mut AppState| &mut s.settings.mcp_custom_name)
                 .build(k),
         )
@@ -535,6 +552,7 @@ fn mcp_custom_form(s: &AppState, k: &Kit) -> El {
                 .width(None)
                 .placeholder("https://... (for HTTP MCP)")
                 .label("MCP URL")
+                .read_only(pending)
                 .on_edit(|s: &mut AppState| &mut s.settings.mcp_custom_url)
                 .build(k),
         )
@@ -543,6 +561,7 @@ fn mcp_custom_form(s: &AppState, k: &Kit) -> El {
                 .width(None)
                 .placeholder("Command + args (for stdio MCP)")
                 .label("MCP command")
+                .read_only(pending)
                 .on_edit(|s: &mut AppState| &mut s.settings.mcp_custom_cmd)
                 .build(k),
         )
@@ -552,18 +571,17 @@ fn mcp_custom_form(s: &AppState, k: &Kit) -> El {
                 .placeholder("Optional bearer token")
                 .label("MCP token")
                 .secure()
+                .read_only(pending)
                 .on_edit(|s: &mut AppState| &mut s.settings.mcp_custom_token)
                 .build(k),
         )
         .child(
             row().w_full().justify_end().pt(4.0).child(
-                Button::new("Add server")
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut AppState| {
+                action_button("Add server", ButtonVariant::Submit, feedback, k)
+                    .on_press_tx(|s: &mut AppState, tx| {
                         let name = s.settings.mcp_custom_name.text.trim().to_owned();
                         if name.is_empty() {
-                            s.banner_error = Some("Enter a server name.".to_owned());
+                            s.setting_result(Setting::AddServer, Err("Enter a server name.".to_owned()), tx);
                             return;
                         }
                         let url_raw = s.settings.mcp_custom_url.text.trim().to_owned();
@@ -572,11 +590,7 @@ fn mcp_custom_form(s: &AppState, k: &Kit) -> El {
                         let mut parts = cmd_raw.split_whitespace();
                         let command = parts.next().map(str::to_owned);
                         let args: Vec<String> = parts.map(str::to_owned).collect();
-                        s.settings.mcp_custom_name = TextEdit::default();
-                        s.settings.mcp_custom_url = TextEdit::default();
-                        s.settings.mcp_custom_cmd = TextEdit::default();
-                        s.settings.mcp_custom_token = TextEdit::default();
-                        s.settings.mcp_tab = 0;
+                        s.settings.feedback.insert(Setting::AddServer, Feedback::Pending);
                         s.send_cmd(BackendCmd::AddCustomMcp {
                             name,
                             url: (!url_raw.is_empty()).then_some(url_raw),
@@ -588,6 +602,7 @@ fn mcp_custom_form(s: &AppState, k: &Kit) -> El {
                     .build(k),
             ),
         )
+        .children(action_error(feedback, k))
         .child(
             text("Provide either an HTTP URL or a stdio command.")
                 .font(k.ty.small)

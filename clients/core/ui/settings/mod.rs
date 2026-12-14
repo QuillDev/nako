@@ -5,11 +5,10 @@ mod modules;
 pub use modules::module_dialog;
 mod observability;
 
-use crate::backend::BackendCmd;
+use crate::backend::{BackendCmd, BackendEvent, Setting};
 use crate::config::ThemePref;
 use crate::icons;
-use crate::state::{AppState, SettingsPage};
-use crate::theme::accent_soft;
+use crate::state::{AppState, Feedback, SettingsPage};
 use crate::ui::{is_phone, page_header, page_header_with_back, skeleton};
 use rune::{Color, Cx, El, Icon, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
@@ -120,62 +119,8 @@ pub fn view(
         );
     }
 
-    if let Some(ref err) = s.banner_error {
-        content_col = content_col.child(
-            row()
-                .key("settings-banner-error")
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .px(12.0)
-                .py(8.0)
-                .radius(8.0)
-                .fill(k.c.danger.bg)
-                .border(1.0, k.c.danger.border)
-                .child(
-                    text(err)
-                        .font(k.ty.text_small)
-                        .color(k.c.danger.fg)
-                        .grow(1.0)
-                        .wrap(),
-                )
-                .child(
-                    IconButton::new(&icons::CLOSE)
-                        .variant(IconButtonVariant::Ghost)
-                        .label("Dismiss error")
-                        .on_press(|s: &mut AppState| s.banner_error = None)
-                        .build(k),
-                ),
-        );
-    }
-
-    if let Some(ref notice) = s.settings.notice {
-        content_col = content_col.child(
-            row()
-                .key("settings-notice")
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .px(12.0)
-                .py(8.0)
-                .radius(8.0)
-                .fill(accent_soft(k))
-                .border(1.0, k.c.bg_accent.alpha(0.35))
-                .child(
-                    text(notice)
-                        .font(k.ty.text_small)
-                        .color(k.c.text_base)
-                        .grow(1.0)
-                        .wrap(),
-                )
-                .child(
-                    IconButton::new(&icons::CLOSE)
-                        .variant(IconButtonVariant::Ghost)
-                        .label("Dismiss notice")
-                        .on_press(|s: &mut AppState| s.settings.notice = None)
-                        .build(k),
-                ),
-        );
+    if let Some(error) = &s.settings.page_error {
+        content_col = content_col.child(inline_error(error, k));
     }
 
     let page_body = match page {
@@ -362,6 +307,58 @@ pub(super) fn kv_row(label: &str, value: impl Into<String>, k: &Kit) -> El {
         .child(text(value.into()).font(k.ty.mono).color(k.c.text_base).truncate())
 }
 
+pub(super) fn inline_error(error: &str, k: &Kit) -> El {
+    row().w_full().center_y().gap(8.0)
+        .child(icon(&icons::CIRCLE_ALERT, 16.0).color(k.c.danger.icon))
+        .child(
+            rune_kit::headless::TextField::error_live_region(text(error))
+                .font(k.ty.text_small)
+                .color(k.c.text_base)
+                .grow(1.0).min_w(0.0).wrap(),
+        )
+}
+
+pub(super) fn form_error(s: &AppState, k: &Kit) -> Option<El> {
+    s.settings.form_error.as_deref().map(|e| inline_error(e, k))
+}
+
+fn action_error(feedback: Option<&Feedback>, k: &Kit) -> Option<El> {
+    match feedback {
+        Some(Feedback::Error(error)) => Some(inline_error(error, k)),
+        _ => None,
+    }
+}
+
+fn action_button(label: &'static str, variant: ButtonVariant, feedback: Option<&Feedback>, k: &Kit) -> Button {
+    let button = Button::new(label).control_size(ControlSize::Small);
+    match feedback {
+        Some(Feedback::Pending) => button.variant(variant).disabled(true),
+        Some(Feedback::Done(_)) => {
+            let color = k.c.success.icon;
+            button.variant(ButtonVariant::Neutral).disabled(true).label_with(move |font, ink| {
+                // Keep the label's measured width while showing the check.
+                row().child(text(label).font(font).color(ink.alpha(0.0)))
+                    .child(row().absolute(0.0, 0.0).w_full().h_full().center()
+                        .child(icon(&icons::CHECK, 16.0).color(color)))
+            })
+        }
+        _ => button.variant(variant),
+    }
+}
+
+fn save_name(s: &mut AppState, tx: &mut rune::Tx) {
+    let name = s.settings.name_input.text.trim().to_owned();
+    if name.is_empty() || matches!(s.settings.feedback.get(&Setting::Name), Some(Feedback::Pending)) {
+        return;
+    }
+    if s.demo_mode {
+        s.apply_event(BackendEvent::NameSaved(name), tx);
+    } else {
+        s.settings.feedback.insert(Setting::Name, Feedback::Pending);
+        s.send_cmd(BackendCmd::SetName { name });
+    }
+}
+
 fn general_page(s: &AppState, k: &Kit) -> El {
     let theme_idx = match s.config.theme {
         ThemePref::System => 0,
@@ -381,6 +378,7 @@ fn general_page(s: &AppState, k: &Kit) -> El {
         })
         .build(k);
 
+    let feedback = s.settings.feedback.get(&Setting::Name);
     let name_control = row()
         .center_y()
         .gap(6.0)
@@ -391,40 +389,16 @@ fn general_page(s: &AppState, k: &Kit) -> El {
                     .placeholder("for the greeting")
                     .label("Your name")
                     .on_edit(|s: &mut AppState| &mut s.settings.name_input)
-                    .on_submit(|s: &mut AppState, _| {
-                        let name = s.settings.name_input.text.trim().to_owned();
-                        if !name.is_empty() {
-                            if s.demo_mode {
-                                if let Some(ref mut me) = s.me {
-                                    me.name = Some(name);
-                                }
-                                s.settings.notice = Some("Saved".to_owned());
-                            } else {
-                                s.send_cmd(BackendCmd::SetName { name });
-                            }
-                        }
-                    })
+                    .read_only(matches!(feedback, Some(Feedback::Pending)))
+                    .on_change(|s: &mut AppState, _| { s.settings.feedback.remove(&Setting::Name); })
+                    .on_submit(save_name)
                     .build(k)
                     .key("settings-name-input"),
             ),
         )
         .child(
-            Button::new("Save")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut AppState| {
-                    let name = s.settings.name_input.text.trim().to_owned();
-                    if !name.is_empty() {
-                        if s.demo_mode {
-                            if let Some(ref mut me) = s.me {
-                                me.name = Some(name);
-                            }
-                            s.settings.notice = Some("Saved".to_owned());
-                        } else {
-                            s.send_cmd(BackendCmd::SetName { name });
-                        }
-                    }
-                })
+            action_button("Save", ButtonVariant::Neutral, feedback, k)
+                .on_press_tx(save_name)
                 .build(k),
         );
 
@@ -447,6 +421,7 @@ fn general_page(s: &AppState, k: &Kit) -> El {
         .gap(6.0)
         .child(setting_row("Theme", k, theme_seg))
         .child(setting_row("Your name", k, name_control))
+        .children(action_error(feedback, k))
         .child(section_heading("Server & client", k))
         .child(kv_row("Portal server", s.origin_str(), k))
         .child(kv_row("Nako build", build, k))
@@ -474,26 +449,38 @@ fn general_page(s: &AppState, k: &Kit) -> El {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn notifications_page(_: &AppState, k: &Kit) -> El {
+fn notifications_page(s: &AppState, k: &Kit) -> El {
+    let feedback = s.settings.feedback.get(&Setting::Notifications);
     use crate::web_push::{PushState, push_state};
     let status = |label: &str| text(label).font(k.ty.text_small).color(k.c.text_muted);
-    let control = match push_state() {
+    let state = match (push_state(), feedback) {
+        (PushState::On, Some(Feedback::Error(_))) => PushState::Off,
+        (state, _) => state,
+    };
+    let control = match state {
+        PushState::On if matches!(feedback, Some(Feedback::Done(_))) => {
+            icon(&icons::CHECK, 16.0).color(k.c.success.icon)
+        }
         PushState::On => status("On"),
         PushState::Blocked => status("Blocked in your browser"),
         PushState::Unsupported => status("Not available in this browser"),
-        PushState::Off => Button::new("Turn on")
-            .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Small)
-            .on_press(|s: &mut AppState| s.send_cmd(BackendCmd::EnablePush))
+        PushState::Off => action_button("Turn on", ButtonVariant::Neutral, feedback, k)
+            .on_press(|s: &mut AppState| {
+                s.settings.feedback.insert(Setting::Notifications, Feedback::Pending);
+                s.send_cmd(BackendCmd::EnablePush);
+            })
             .build(k),
     };
     col()
         .w_full()
+        .gap(8.0)
         .child(setting_row("Notifications", k, control))
+        .children(action_error(feedback, k))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn notifications_page(s: &AppState, k: &Kit) -> El {
+    let feedback = s.settings.feedback.get(&Setting::Notifications);
     let (label, about) = if cfg!(target_os = "android") {
         (
             "Notifications",
@@ -526,10 +513,11 @@ fn notifications_page(s: &AppState, k: &Kit) -> El {
     let base = if s.config.notifications {
         base.child(
             row().pt(6.0).child(
-                Button::new("Test alarm")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut AppState| s.send_cmd(BackendCmd::TestWake))
+                action_button("Test alarm", ButtonVariant::Neutral, feedback, k)
+                    .on_press(|s: &mut AppState| {
+                        s.settings.feedback.insert(Setting::Notifications, Feedback::Pending);
+                        s.send_cmd(BackendCmd::TestWake);
+                    })
                     .build(k),
             ),
         )
@@ -540,24 +528,20 @@ fn notifications_page(s: &AppState, k: &Kit) -> El {
     #[cfg(not(target_os = "android"))]
     let base = base.child(
         row().pt(6.0).child(
-            Button::new("Send test notification")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut AppState| {
+            action_button("Send test notification", ButtonVariant::Neutral, feedback, k)
+                .on_press_tx(|s: &mut AppState, tx| {
                     let note = rune_notify::Notification::new("nako-test", "Nako Desktop")
                         .body("Native notifications are working.")
                         .sound(true);
-                    if rune_notify::post(&note) {
-                        s.settings.notice = Some("Test notification sent".to_owned());
-                    } else {
-                        s.banner_error = Some("Desktop notification was not delivered".to_owned());
-                    }
+                    let result = rune_notify::post(&note).then_some(())
+                        .ok_or_else(|| "Desktop notification was not delivered".to_owned());
+                    s.setting_result(Setting::Notifications, result, tx);
                 })
                 .build(k),
         ),
     );
 
-    base
+    base.children(action_error(feedback, k))
 }
 
 fn account_page(s: &AppState, k: &Kit) -> El {

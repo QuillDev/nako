@@ -37,7 +37,7 @@ pub fn modules_page(s: &AppState, k: &Kit) -> El {
                 .truncate(),
         );
         if let Some(ref error) = module.error {
-            title = title.child(text(error).font(k.ty.small).color(k.c.danger.fg).wrap());
+            title = title.child(super::inline_error(error, k));
         }
         list = list.child(
             row()
@@ -61,6 +61,7 @@ pub fn modules_page(s: &AppState, k: &Kit) -> El {
                         .hide_label()
                         .on_toggle(move |s: &mut AppState| {
                             s.send_cmd(BackendCmd::SetModule {
+                                form: None,
                                 generation: s.settings.modules_generation,
                                 name: toggle.clone(),
                                 enabled: Some(next),
@@ -92,12 +93,7 @@ pub fn module_dialog(
     let name = module.name.clone();
     let busy = form.saving || form.account_lookup.is_some();
     let save = move |s: &mut AppState| s.save_module_settings(name.clone());
-    let error = form.error.as_ref().map(|error| {
-        TextField::error_live_region(text(error))
-            .font(k.ty.text_small)
-            .color(k.c.danger.fg)
-            .wrap()
-    });
+    let error = form.error.as_deref().map(|error| super::inline_error(error, k));
     let footer = if is_phone(cx) {
         let label = if form.turn_on { "Slide to turn on" } else { "Slide to save" };
         let width = cx.window_size().0 - MODAL_PADDING * 2.0;
@@ -121,7 +117,7 @@ pub fn module_dialog(
 
     Modal::new("module-dialog", &module.title)
         .width(480.0)
-        .child(body)
+        .child(if form.saving { body.inert() } else { body })
         .footer(footer)
         .build(k, cx, layer);
     layer.append(&mut popovers);

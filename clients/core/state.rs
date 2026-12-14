@@ -1,5 +1,5 @@
 use crate::backend::{
-    BackendBridge, BackendCmd, BackendEvent, DesktopAction, MessageDelivery, UploadFile, sent_image_url,
+    BackendBridge, BackendCmd, BackendEvent, DesktopAction, MessageDelivery, Setting, UploadFile, sent_image_url,
 };
 use crate::contracts::{
     self, ApprovalParams, ChatStatus, CustomProviderInput, GroupStatus, ProviderKind, RequestAnswer, ToolState, UpdateGroup,
@@ -179,6 +179,14 @@ pub enum ActiveModal {
         replacing: bool,
     },
     AgySignin(AgySignin),
+    Confirmed {
+        key: &'static str,
+        width: f32,
+        title: String,
+        message: &'static str,
+        until: f64,
+        back_to_presets: bool,
+    },
     AddProvider,
     /// Add (no slug) or edit an OpenAI-compatible provider.
     CustomProvider {
@@ -341,9 +349,19 @@ impl ModuleForm {
     }
 }
 
+pub enum Feedback {
+    Pending,
+    Done(f64),
+    Error(String),
+}
+
 #[derive(Default)]
 pub struct SettingsState {
-    pub notice: Option<String>,
+    pub feedback: HashMap<Setting, Feedback>,
+    pub page_error: Option<String>,
+    pub form_error: Option<String>,
+    pub saving: bool,
+    form: u64,
     // General
     pub name_input: TextEdit,
     // Account
@@ -381,7 +399,7 @@ pub struct SettingsState {
     // Usage
     pub usage: Option<UsageData>,
     pub usage_error: Option<String>,
-    pub usage_resetting: bool,
+    pub usage_resetting: Option<Setting>,
     usage_generation: u64,
     // Gateway Logs
     pub log_rows: Vec<GatewayLogRow>,
@@ -426,9 +444,6 @@ pub struct SettingsState {
     pub new_secret_note: TextEdit,
     pub new_secret_value: TextEdit,
     pub new_secret_revealed: bool,
-    pub new_secret_error: Option<String>,
-    pub new_secret_saving: bool,
-    new_secret_form: u64,
     // Modules
     pub modules: Option<Vec<ModuleInfo>>,
     pub modules_generation: u64,
@@ -1010,7 +1025,82 @@ impl AppState {
         self.version_popover_hovered = false;
     }
 
+    fn confirm(&mut self, message: &'static str, tx: &mut Tx) {
+        let (key, title, width) = match &self.modal {
+            ActiveModal::AgySignin(_) => ("agy-signin", "Google Antigravity", 440.0),
+            ActiveModal::EditPreset(_) => ("preset-editor-dialog", "Model preset", 480.0),
+            ActiveModal::NewSecret { .. } => ("new-secret-dialog", "Add secret", 420.0),
+            ActiveModal::SecretDetail { name, .. } => ("secret-detail-dialog", name.as_str(), 440.0),
+            ActiveModal::ProviderDetail { slug, .. } => {
+                let provider = self.settings.providers.iter().flatten().find(|p| p.slug == *slug);
+                ("provider-detail-dialog", provider.map_or(slug.as_str(), |p| &p.label), 440.0)
+            }
+            ActiveModal::CustomProvider { slug } => {
+                let provider = self.settings.providers.iter().flatten().find(|p| Some(&p.slug) == slug.as_ref());
+                ("custom-provider-dialog", provider.map_or("OpenAI-compatible", |p| p.label.as_str()), 460.0)
+            }
+            ActiveModal::ModuleSettings { name } => {
+                let module = self.settings.modules.iter().flatten().find(|m| m.name == *name);
+                ("module-dialog", module.map_or(name.as_str(), |m| &m.title), 480.0)
+            }
+            _ => return,
+        };
+        let title = title.to_owned();
+        let back_to_presets = matches!(self.modal, ActiveModal::EditPreset(_))
+            && std::mem::take(&mut self.settings.preset_editor_from_manage);
+        // Closing an active sign-in cancels the attempt. It has already succeeded.
+        if !matches!(self.modal, ActiveModal::AgySignin(_)) {
+            self.close_modal();
+        }
+        let until = tx.clock() + 1.0;
+        self.modal = ActiveModal::Confirmed { key, width, title, message, until, back_to_presets };
+        tx.announce(message, rune::LiveRegion::Polite);
+        tx.wake_at(until);
+    }
+
+    pub fn poll_feedback(&mut self, now: f64) -> bool {
+        let count = self.settings.feedback.len();
+        if self.route == ActiveRoute::Settings(SettingsPage::Mcp) && self.settings.mcp_tab == 2
+            && matches!(self.settings.feedback.get(&Setting::AddServer), Some(Feedback::Done(until)) if now >= *until)
+        {
+            self.settings.mcp_tab = 0;
+        }
+        self.settings.feedback.retain(|_, f| !matches!(f, Feedback::Done(until) if now >= *until));
+        if matches!(self.modal, ActiveModal::Confirmed { until, .. } if now >= until) {
+            self.close_modal();
+            return true;
+        }
+        count != self.settings.feedback.len()
+    }
+
+    pub fn setting_result(&mut self, setting: Setting, result: Result<(), String>, tx: &mut Tx) {
+        let feedback = match result {
+            Ok(()) => {
+                let until = tx.clock() + 1.0;
+                tx.wake_at(until);
+                Feedback::Done(until)
+            }
+            Err(error) => Feedback::Error(error),
+        };
+        self.settings.feedback.insert(setting, feedback);
+    }
+
+    // A late save must not complete a different edit, even of the same item.
+    fn reset_form(&mut self) {
+        self.settings.form += 1;
+        self.settings.saving = false;
+        self.settings.form_error = None;
+    }
+
     pub fn close_modal(&mut self) {
+        if matches!(self.modal, ActiveModal::Confirmed { back_to_presets: true, .. }) {
+            self.open_manage_presets();
+            return;
+        }
+        if matches!(self.modal, ActiveModal::NewSecret { module_field: Some(_) }) && self.settings.saving {
+            return;
+        }
+        self.reset_form();
         if let ActiveModal::ModuleSetup { name, .. } = &self.modal {
             self.modal = ActiveModal::ModuleSettings { name: name.clone() };
             return;
@@ -1019,9 +1109,6 @@ impl AppState {
             self.close_popovers();
         }
         if let ActiveModal::NewSecret { module_field } = &self.modal {
-            if self.settings.new_secret_saving {
-                return;
-            }
             let back = module_field.as_ref().map(|(name, _)| name.clone());
             self.settings.new_secret_value = TextEdit::default();
             self.settings.new_secret_revealed = false;
@@ -1031,6 +1118,12 @@ impl AppState {
             }
         }
         self.close_agy_signin();
+        if matches!(self.modal, ActiveModal::ProviderDetail { .. }) {
+            self.settings.provider_key_input = TextEdit::default();
+        }
+        if matches!(self.modal, ActiveModal::SecretDetail { .. }) {
+            self.settings.secret_replace_input = TextEdit::default();
+        }
         if matches!(self.modal, ActiveModal::CustomProvider { .. }) {
             self.settings.custom_key = TextEdit::default();
         }
@@ -1212,7 +1305,22 @@ impl AppState {
         self.modal = ActiveModal::AgySignin(AgySignin::Finishing(attempt.clone()));
     }
 
+    pub fn save_provider_key(&mut self, tx: &mut Tx) {
+        let ActiveModal::ProviderDetail { slug, .. } = &self.modal else { return };
+        let value = self.settings.provider_key_input.text.trim().to_owned();
+        if value.is_empty() || self.settings.saving { return; }
+        self.settings.saving = true;
+        self.settings.form_error = None;
+        let form = self.settings.form;
+        if self.demo_mode {
+            self.apply_event(BackendEvent::FormSaved(form, Ok(())), tx);
+        } else {
+            self.send_cmd(BackendCmd::SetProviderKey { form, slug: slug.clone(), value });
+        }
+    }
+
     pub fn open_provider_detail(&mut self, slug: String) {
+        self.reset_form();
         if slug == "antigravity" {
             self.start_agy_signin();
             return;
@@ -1348,7 +1456,24 @@ impl AppState {
         }
     }
 
+    pub fn replace_secret(&mut self, name: String, note: String, tx: &mut Tx) {
+        let value = self.settings.secret_replace_input.text.clone();
+        if value.is_empty() || self.settings.saving {
+            return;
+        }
+        self.settings.saving = true;
+        self.settings.form_error = None;
+        let form = self.settings.form;
+        if self.demo_mode {
+            self.apply_event(BackendEvent::SecretCreated(form, Ok(name)), tx);
+        } else {
+            self.send_cmd(BackendCmd::SaveSecret { name, value, note, form, create: false });
+        }
+    }
+
     pub fn open_secret_detail(&mut self, name: String) {
+        self.reset_form();
+        self.settings.feedback.remove(&Setting::CopySecret(name.clone()));
         self.settings.secret_replace_input = TextEdit::default();
         self.settings.secret_replace_revealed = false;
         self.modal = ActiveModal::SecretDetail {
@@ -1370,6 +1495,7 @@ impl AppState {
             self.send_cmd(BackendCmd::RefreshModelPicks);
         }
         self.settings.module_form = ModuleForm::new(module, turn_on);
+        self.reset_form();
         self.modal = ActiveModal::ModuleSettings { name };
     }
 
@@ -1393,6 +1519,7 @@ impl AppState {
         let settings = form.settings();
         let enabled = form.turn_on.then_some(true);
         self.send_cmd(BackendCmd::SetModule {
+            form: Some(self.settings.form),
             generation: self.settings.modules_generation,
             name,
             enabled,
@@ -1409,9 +1536,7 @@ impl AppState {
         self.settings.new_secret_note = TextEdit::default();
         self.settings.new_secret_value = TextEdit::default();
         self.settings.new_secret_revealed = false;
-        self.settings.new_secret_error = None;
-        self.settings.new_secret_saving = false;
-        self.settings.new_secret_form += 1;
+        self.reset_form();
         self.modal = ActiveModal::NewSecret { module_field: None };
     }
 
@@ -1429,26 +1554,26 @@ impl AppState {
         };
     }
 
-    pub fn save_new_secret(&mut self) {
+    pub fn save_new_secret(&mut self, tx: &mut Tx) {
         let ActiveModal::NewSecret { module_field } = &self.modal else {
             return;
         };
-        if self.settings.new_secret_saving {
+        if self.settings.saving {
             return;
         }
         let name = self.settings.new_secret_name.text.trim().to_owned();
         let value = self.settings.new_secret_value.text.clone();
         let note = self.settings.new_secret_note.text.trim().to_owned();
-        let create_form = module_field.as_ref().map(|_| self.settings.new_secret_form);
+        let create = module_field.is_some();
         if name.is_empty() || value.is_empty() {
-            self.settings.new_secret_error = Some("Enter both a secret name and value.".to_owned());
+            self.settings.form_error = Some("Enter both a secret name and value.".to_owned());
             return;
         }
-        self.settings.new_secret_error = None;
+        self.settings.form_error = None;
         if self.demo_mode {
             let list = self.settings.secrets.get_or_insert_with(Vec::new);
-            if create_form.is_some() && list.iter().any(|secret| secret.name == name) {
-                self.settings.new_secret_error = Some("That name already exists.".to_owned());
+            if create && list.iter().any(|secret| secret.name == name) {
+                self.settings.form_error = Some("That name already exists.".to_owned());
                 return;
             }
             let now = chrono::Utc::now().timestamp() as f64;
@@ -1459,23 +1584,17 @@ impl AppState {
                 created_at: now,
                 updated_at: now,
             });
-            self.finish_new_secret(name);
+            self.revealed_secrets.remove(&name);
+            self.finish_new_secret(name, tx);
         } else {
-            if create_form.is_some() {
-                self.settings.new_secret_saving = true;
-            } else {
-                self.close_modal();
-            }
+            self.settings.saving = true;
             self.send_cmd(BackendCmd::SaveSecret {
-                name,
-                value,
-                note,
-                create_form,
+                name, value, note, create, form: self.settings.form,
             });
         }
     }
 
-    fn finish_new_secret(&mut self, name: String) {
+    fn finish_new_secret(&mut self, name: String, tx: &mut Tx) {
         if let ActiveModal::NewSecret {
             module_field: Some((_, field)),
         } = &self.modal
@@ -1484,8 +1603,10 @@ impl AppState {
                 .module_form
                 .values
                 .insert(field.clone(), Some(ModuleValue::Text(name)));
+            self.close_modal();
+        } else {
+            self.confirm("Secret saved", tx);
         }
-        self.close_modal();
     }
 
     pub fn open_lightbox(&mut self, items: Vec<LightboxItem>, index: usize, tx: &mut Tx) {
@@ -1799,7 +1920,8 @@ impl AppState {
         self.settings_mobile_detail = mobile_detail;
         self.reset_chat_files();
         self.route = ActiveRoute::Settings(page);
-        self.settings.notice = None;
+        self.settings.page_error = None;
+        self.settings.feedback.retain(|_, f| matches!(f, Feedback::Pending));
         self.close_popovers();
         tx.settle();
         tx.set_title(format!("Settings · {} - Nako", page.label()));
@@ -1929,7 +2051,8 @@ impl AppState {
         self.settings.usage_generation += 1;
         self.settings.usage = None;
         self.settings.usage_error = None;
-        self.settings.usage_resetting = false;
+        self.settings.usage_resetting = None;
+        self.settings.feedback.retain(|key, _| !matches!(key, Setting::Reset(..)));
     }
 
     pub fn switch_profile(&mut self, profile: String) {
@@ -1947,7 +2070,9 @@ impl AppState {
     }
 
     pub fn redeem_usage_reset(&mut self, provider: String, account: String, grant: String) {
-        self.settings.usage_resetting = true;
+        let key = Setting::Reset(provider.clone(), account.clone());
+        self.settings.feedback.remove(&key);
+        self.settings.usage_resetting = Some(key);
         self.send_cmd(BackendCmd::RedeemUsageReset {
             generation: self.settings.usage_generation,
             provider,
@@ -2005,6 +2130,9 @@ impl AppState {
     }
 
     pub fn load_settings_page(&mut self, page: SettingsPage, manual: bool) {
+        if manual {
+            self.settings.page_error = None;
+        }
         match page {
             SettingsPage::General => {
                 let name = self
@@ -2042,7 +2170,7 @@ impl AppState {
                 self.load_timings(None);
             }
             SettingsPage::Usage => {
-                if !self.settings.usage_resetting && !self.settings.switching_profile {
+                if self.settings.usage_resetting.is_none() && !self.settings.switching_profile {
                     self.settings.usage_generation += 1;
                     self.settings.usage_error = None;
                     self.send_cmd(BackendCmd::LoadUsage {
@@ -3334,6 +3462,7 @@ impl AppState {
     }
 
     pub fn start_edit_preset(&mut self, existing: Option<ModelPreset>) {
+        self.reset_form();
         let base = existing.unwrap_or_else(|| {
             let def = self.default_model.clone().unwrap_or_default();
             let id = format!("preset-{}", chrono::Utc::now().timestamp_millis());
@@ -3368,6 +3497,7 @@ impl AppState {
 
     /// Closes the preset editor, back to Manage presets when it was opened from there.
     pub fn close_preset_editor(&mut self) {
+        self.reset_form();
         if std::mem::take(&mut self.settings.preset_editor_from_manage) {
             self.open_manage_presets();
         } else {
@@ -3375,20 +3505,21 @@ impl AppState {
         }
     }
 
-    pub fn save_editing_preset(&mut self) {
+    pub fn save_editing_preset(&mut self, tx: &mut Tx) {
+        if self.settings.saving { return; }
         let ActiveModal::EditPreset(mut preset) = self.modal.clone() else {
             return;
         };
         let name = self.settings.preset_name_input.text.trim().to_owned();
         if name.is_empty() {
-            self.banner_error = Some("Give the preset a name.".to_owned());
+            self.settings.form_error = Some("Give the preset a name.".to_owned());
             return;
         }
         preset.name = name;
         preset.icon = self.settings.preset_icon_input.text.trim().to_owned();
         let instr = self.settings.preset_instructions_input.text.trim().to_owned();
         preset.instructions = (!instr.is_empty()).then_some(instr);
-        self.close_preset_editor();
+        self.settings.form_error = None;
         if self.demo_mode {
             if let Some(existing) = self
                 .model_picks
@@ -3400,9 +3531,11 @@ impl AppState {
             } else {
                 self.model_picks.presets.push(preset);
             }
+            self.confirm("Preset saved", tx);
             return;
         }
-        self.send_cmd(BackendCmd::SaveModelPreset { preset });
+        self.settings.saving = true;
+        self.send_cmd(BackendCmd::SaveModelPreset { form: self.settings.form, preset });
     }
 
     pub fn apply_event(&mut self, event: BackendEvent, tx: &mut Tx) {
@@ -3440,6 +3573,7 @@ impl AppState {
                     me.name = Some(name.clone());
                 }
                 self.settings.name_input = TextEdit::new(name);
+                self.setting_result(Setting::Name, Ok(()), tx);
             }
             BackendEvent::SignedOut => {
                 self.reset_modules();
@@ -4120,7 +4254,7 @@ impl AppState {
                 self.load_modules();
                 match result {
                     Ok(p) => self.settings.profiles = Some(p),
-                    Err(error) => self.banner_error = Some(error),
+                    Err(error) => self.settings.page_error = Some(error),
                 }
                 self.reload_usage_for_profile();
                 if self.route == ActiveRoute::Settings(SettingsPage::Logs) {
@@ -4231,15 +4365,15 @@ impl AppState {
                 if generation != self.settings.usage_generation {
                     return;
                 }
-                self.settings.usage_resetting = false;
+                let Some(key) = self.settings.usage_resetting.take() else { return };
                 match result {
                     Ok(usage) => {
                         self.settings.usage_generation += 1;
                         self.settings.usage_error = None;
                         self.settings.usage = Some(usage);
-                        self.settings.notice = Some("Usage reset applied".to_owned());
+                        self.setting_result(key, Ok(()), tx);
                     }
-                    Err(error) => self.banner_error = Some(error),
+                    Err(error) => self.setting_result(key, Err(error), tx),
                 }
             }
             BackendEvent::GatewayLogLoaded { generation, result, append } => {
@@ -4250,7 +4384,7 @@ impl AppState {
                 let page = match result {
                     Ok(page) => page,
                     Err(error) => {
-                        self.banner_error = Some(error);
+                        self.settings.page_error = Some(error);
                         return;
                     }
                 };
@@ -4291,8 +4425,7 @@ impl AppState {
                 }
                 match result {
                     Ok(()) => {
-                        self.modal = ActiveModal::None;
-                        self.settings.notice = Some("Signed in to Antigravity".into());
+                        self.confirm("Signed in", tx);
                         self.send_cmd(BackendCmd::LoadProviders);
                         self.send_cmd(BackendCmd::LoadDefaultModel { force_refresh: true });
                         self.reload_usage_for_profile();
@@ -4315,20 +4448,35 @@ impl AppState {
                 self.settings.secrets = list;
             }
             BackendEvent::SecretCreated(form, result) => {
-                if form == self.settings.new_secret_form
-                    && matches!(self.modal, ActiveModal::NewSecret { module_field: Some(_) })
+                if let Ok(name) = &result {
+                    self.revealed_secrets.remove(name);
+                }
+                if form == self.settings.form && self.settings.saving
+                    && matches!(self.modal, ActiveModal::NewSecret { .. } | ActiveModal::SecretDetail { replacing: true, .. })
                 {
-                    self.settings.new_secret_saving = false;
+                    self.settings.saving = false;
                     match result {
-                        Ok(name) => self.finish_new_secret(name),
-                        Err(error) => self.settings.new_secret_error = Some(error),
+                        Ok(name) => self.finish_new_secret(name, tx),
+                        Err(error) => self.settings.form_error = Some(error),
                     }
                 }
             }
+            BackendEvent::SecretReadFailed(name, error) => {
+                if matches!(&self.modal, ActiveModal::SecretDetail { name: open, replacing: false } if *open == name) {
+                    self.settings.form_error = Some(error);
+                } else if !matches!(self.route, ActiveRoute::Settings(_)) {
+                    self.banner_error = Some(error);
+                }
+            }
             BackendEvent::SecretRevealed { name, value, copy } => {
+                if matches!(&self.modal, ActiveModal::SecretDetail { name: open, replacing: false } if *open == name) {
+                    self.settings.form_error = None;
+                }
                 if copy {
                     tx.copy(value);
-                    self.settings.notice = Some(format!("Copied {name}"));
+                    if matches!(self.modal, ActiveModal::SecretDetail { .. }) {
+                        self.setting_result(Setting::CopySecret(name), Ok(()), tx);
+                    }
                 } else {
                     self.revealed_secrets.insert(name, value);
                 }
@@ -4346,7 +4494,7 @@ impl AppState {
                     Err(error) => {
                         self.settings.modules_unavailable = self.settings.modules.is_none();
                         if self.route == ActiveRoute::Settings(SettingsPage::Modules) {
-                            self.banner_error = Some(error);
+                            self.settings.page_error = Some(error);
                         }
                     }
                 }
@@ -4371,17 +4519,18 @@ impl AppState {
                     form.account_lookup = None;
                 }
             }
-            BackendEvent::ModuleSaved { generation, name, list } => {
+            BackendEvent::ModuleSaved { form, generation, name, list } => {
                 if generation != self.settings.modules_generation {
                     return;
                 }
                 self.settings.modules = Some(list);
-                if self.editing_module(&name) {
-                    self.close_modal();
+                if form == self.settings.form && self.editing_module(&name) {
+                    self.settings.module_form.saving = false;
+                    self.confirm("Settings saved", tx);
                 }
             }
-            BackendEvent::ModuleSaveFailed { generation, name, turning_on, error } => {
-                if generation != self.settings.modules_generation {
+            BackendEvent::ModuleSaveFailed { form, generation, name, turning_on, error } => {
+                if generation != self.settings.modules_generation || form.is_some_and(|id| id != self.settings.form) {
                     return;
                 }
                 if self.editing_module(&name) {
@@ -4390,7 +4539,7 @@ impl AppState {
                 } else if turning_on && matches!(self.modal, ActiveModal::None) {
                     self.open_module_settings(name, true);
                 } else {
-                    self.banner_error = Some(error);
+                    self.settings.page_error = Some(error);
                 }
             }
             BackendEvent::McpLoaded(list) => {
@@ -4445,17 +4594,12 @@ impl AppState {
                 if result.is_ok() {
                     self.send_cmd(BackendCmd::LoadDefaultModel { force_refresh: false });
                 }
-                if form != self.settings.custom_form {
+                if form != self.settings.custom_form || !matches!(self.modal, ActiveModal::CustomProvider { .. }) {
                     return;
                 }
                 self.settings.custom_saving = false;
                 match result {
-                    Ok(()) => {
-                        if matches!(self.modal, ActiveModal::CustomProvider { .. }) {
-                            self.close_modal();
-                        }
-                        self.settings.notice = Some("Provider saved".to_owned());
-                    }
+                    Ok(()) => self.confirm("Provider saved", tx),
                     Err(msg) => self.settings.custom_error = Some(msg),
                 }
             }
@@ -4474,8 +4618,32 @@ impl AppState {
                     Err(msg) => self.settings.custom_error = Some(msg),
                 }
             }
-            BackendEvent::SettingsNotice(msg) => {
-                self.settings.notice = Some(msg);
+            BackendEvent::FormSaved(form, result) => {
+                if self.settings.form != form || !self.settings.saving { return; }
+                self.settings.saving = false;
+                if let Err(error) = result {
+                    self.settings.form_error = Some(error);
+                } else if matches!(self.modal, ActiveModal::ProviderDetail { .. }) {
+                    self.confirm("API key saved", tx);
+                } else if matches!(self.modal, ActiveModal::EditPreset(_)) {
+                    self.confirm("Preset saved", tx);
+                }
+            }
+            BackendEvent::SettingChanged(setting, result) => {
+                if let Setting::McpTool(name, tool) = &setting
+                    && result.is_err()
+                    && let Some(test) = self.settings.mcp_tests.get_mut(name)
+                    && let Some(tool) = test.tools.iter_mut().find(|t| t.name == *tool)
+                {
+                    tool.on = !tool.on;
+                }
+                if setting == Setting::AddServer && result.is_ok() {
+                    self.settings.mcp_custom_name = TextEdit::default();
+                    self.settings.mcp_custom_url = TextEdit::default();
+                    self.settings.mcp_custom_cmd = TextEdit::default();
+                    self.settings.mcp_custom_token = TextEdit::default();
+                }
+                self.setting_result(setting, result, tx);
             }
 
             // Docs events
@@ -4553,7 +4721,11 @@ impl AppState {
                 self.docs.loading_list = false;
                 self.docs.loading_doc = false;
                 self.docs.searching = false;
-                self.banner_error = Some(msg);
+                if matches!(self.route, ActiveRoute::Settings(_)) {
+                    self.settings.page_error = Some(msg);
+                } else {
+                    self.banner_error = Some(msg);
+                }
             }
         }
     }

@@ -93,7 +93,11 @@ pub fn start() {
         poll: Some(|s, now, tx| {
             s.poll_desktops(tx);
             let feedback_changed = s.poll_feedback(now);
-            s.finish_preview_decode(tx) || (s.lightbox.animating() && s.lightbox.poll(now, tx)) || feedback_changed
+            let video_changed = s.poll_video(tx);
+            s.finish_preview_decode(tx)
+                || (s.lightbox.animating() && s.lightbox.poll(now, tx))
+                || video_changed
+                || feedback_changed
         }),
         ..AppSpec::new("Nako", (1180.0, 780.0), init_state, ui::view)
     };
@@ -145,6 +149,7 @@ pub fn start() {
     let app = app.on_visibility(|s, visible, _| {
         if !visible {
             s.hide_desktops();
+            s.hide_video();
         }
         #[cfg(target_os = "android")]
         s.set_on_screen(visible);

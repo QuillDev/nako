@@ -213,6 +213,7 @@ pub enum ActiveModal {
         output: String,
     },
     ChatFiles,
+    Video,
     Attachment(Box<crate::ui::attachment_preview::Preview>),
     Lightbox {
         items: Vec<LightboxItem>,
@@ -1128,10 +1129,13 @@ impl AppState {
             self.settings.custom_key = TextEdit::default();
         }
         self.lightbox.reset();
+        if matches!(self.modal, ActiveModal::Video) {
+            self.chat_files.video = None;
+        }
         self.modal = if self.chat_files.return_to_grid
             && matches!(
                 self.modal,
-                ActiveModal::Lightbox { .. } | ActiveModal::Attachment(_)
+                ActiveModal::Lightbox { .. } | ActiveModal::Attachment(_) | ActiveModal::Video
             ) {
             ActiveModal::ChatFiles
         } else {
@@ -1680,7 +1684,10 @@ impl AppState {
     }
 
     fn download_failed(&mut self, error: String) {
-        if matches!(self.modal, ActiveModal::ChatFiles | ActiveModal::Attachment(_) | ActiveModal::Lightbox { .. }) {
+        if matches!(
+            self.modal,
+            ActiveModal::ChatFiles | ActiveModal::Attachment(_) | ActiveModal::Lightbox { .. } | ActiveModal::Video
+        ) {
             self.chat_files.return_to_grid = false;
             self.close_modal();
         }
@@ -2022,7 +2029,11 @@ impl AppState {
     pub fn open_link(&mut self, url: &str, tx: &mut Tx) {
         let origin = self.origin_str();
         if let Some((path, name)) = crate::links::preview_link(url, &origin) {
-            self.preview_chat_file(path, name);
+            if crate::model::is_video_path(&name) {
+                self.play_video(LightboxItem { url: path, name }, true);
+            } else {
+                self.preview_chat_file(path, name);
+            }
             return;
         }
         match crate::links::parse_portal_target(url, &origin) {
@@ -4153,6 +4164,12 @@ impl AppState {
                     self.search_hits = hits;
                     self.search_loading = false;
                 }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            BackendEvent::PreviewFetched { request, bytes }
+                if self.chat_files.video.as_ref().is_some_and(|v| v.waiting_for(&request)) =>
+            {
+                self.receive_video(bytes);
             }
             BackendEvent::PreviewFetched { request, bytes } => {
                 if self.chat_files.is_thumbnail(&request) {

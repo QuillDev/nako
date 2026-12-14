@@ -1113,6 +1113,10 @@ pub fn is_image_path(path: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
+pub fn is_video_path(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("mp4"))
+}
+
 /// Plain-text files whose first lines make a readable preview.
 pub fn is_text_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
@@ -1180,7 +1184,11 @@ pub fn split_reply_media_and_secrets(text: &str) -> (String, Vec<String>, Vec<St
 
 pub fn previewable_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    is_image_path(name) || is_text_path(name) || lower.ends_with(".pdf") || lower.ends_with(".xlsx")
+    is_image_path(name)
+        || is_video_path(name)
+        || is_text_path(name)
+        || lower.ends_with(".pdf")
+        || lower.ends_with(".xlsx")
 }
 
 /// The agent stores user uploads as `attachments/<8 hex digits>-<original name>`.

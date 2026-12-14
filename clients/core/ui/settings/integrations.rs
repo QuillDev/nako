@@ -1,6 +1,6 @@
 use super::{action_button, action_error, inline_error};
 use crate::backend::{BackendCmd, Setting};
-use crate::contracts::ProviderKind;
+use crate::contracts::{EnvironmentItem, EnvironmentStatus, ProviderKind};
 use crate::icons;
 use crate::model::{McpStatus, format_datetime};
 use crate::state::{AppState, Feedback};
@@ -618,86 +618,156 @@ fn mcp_custom_form(s: &AppState, k: &Kit) -> El {
         )
 }
 
-pub fn environments_page(s: &AppState, k: &Kit) -> El {
-    let mut body = col().w_full().gap(2.0);
+pub fn environments_page(s: &AppState, k: &Kit, phone: bool) -> El {
     if !s.settings.environments_loaded && !s.demo_mode {
-        body = body.child(skeleton::list_rows(3, true, k));
-    } else if let Some(ref data) = s.settings.environments {
-        if data.environments.is_empty() {
-            body = body.child(
-                text("No active environments.")
-                    .font(k.ty.text_small)
-                    .color(k.c.text_muted),
-            );
-        } else {
-            for env in &data.environments {
-                let mut links = row().flex_wrap().gap(6.0);
-                for l in &env.links {
-                    let u = l.url.clone();
-                    links = links.child(
-                        Button::new(&l.label)
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |_: &mut AppState, tx: &mut rune::Tx| {
-                                let _ = tx.open_url(&u);
-                            })
-                            .build(k),
-                    );
-                }
-                let mut r = row()
-                    .w_full()
-                    .center_y()
-                    .gap(8.0)
-                    .py(10.0)
-                    .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(
-                                row()
-                                    .center_y()
-                                    .gap(6.0)
-                                    .child(text(&env.name).font(k.ty.ui_medium).color(k.c.text_base))
-                                    .child(
-                                        Badge::new(env.status.as_str())
-                                            .variant(BadgeVariant::Subtle)
-                                            .build(k),
-                                    ),
-                            )
-                            .child(
-                                text(env.detail.as_deref().unwrap_or(""))
-                                    .font(k.ty.small)
-                                    .color(k.c.text_muted)
-                                    .truncate(),
-                            )
-                            .child(links),
-                    );
-                if data.can_stop {
-                    let ename = env.name.clone();
-                    r = r.child(
-                        Button::new("Stop")
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |s: &mut AppState| {
-                                s.send_cmd(BackendCmd::StopEnvironment {
-                                    name: ename.clone(),
-                                });
-                            })
-                            .build(k),
-                    );
-                }
-                body = body.child(r);
-            }
-        }
-    } else {
-        body = body.child(
-            text("Environments are not configured on this server.")
-                .font(k.ty.text_small)
-                .color(k.c.text_muted),
-        );
+        return skeleton::list_rows(3, true, k);
+    }
+    let message = |label: &str| text(label).font(k.ty.text_small).color(k.c.text_muted);
+    let Some(data) = &s.settings.environments else {
+        return message("Environments are not configured on this server.");
+    };
+    if data.environments.is_empty() {
+        return message("No active environments.");
     }
 
+    let query = s.settings.environment_filter.text.trim().to_lowercase();
+    let (stopped, active): (Vec<_>, Vec<_>) = data.environments.iter()
+        .filter(|env| query.is_empty() || env.name.to_lowercase().contains(&query))
+        .partition(|env| env.status == EnvironmentStatus::Stopped);
+    if active.is_empty() && stopped.is_empty() {
+        return message("No matching environments.");
+    }
+
+    let item = |env| environment_row(env, s, k, phone, data.can_stop);
+    let mut body = col().w_full().children(active.into_iter().map(item));
+    if !stopped.is_empty() {
+        let open = s.settings.show_stopped || !query.is_empty();
+        let label = format!("Stopped  {}", stopped.len());
+        let mut header = row().key("environments-stopped").center_y().gap(9.0).h(44.0);
+        if query.is_empty() {
+            header = header
+                .role("button").focusable(true).label(&label).expanded(open)
+                .on_press(|s: &mut AppState| s.settings.show_stopped = !s.settings.show_stopped)
+                .child(chevron(open, k));
+        }
+        body = body.child(header.child(message(&label)));
+        if open {
+            body = body.children(stopped.into_iter().map(item));
+        }
+    }
     body
+}
+
+fn chevron(open: bool, k: &Kit) -> El {
+    icon(if open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 14.0)
+        .color(k.c.icon_muted)
+}
+
+fn environment_row(env: &EnvironmentItem, s: &AppState, k: &Kit, phone: bool, can_stop: bool) -> El {
+    let stopped = env.status == EnvironmentStatus::Stopped;
+    let expandable = !env.links.is_empty() || env.session.is_some();
+    let open = expandable && s.settings.expanded_environment.as_ref() == Some(&env.name);
+    let status = match env.status {
+        EnvironmentStatus::Running => k.c.success.icon,
+        EnvironmentStatus::Starting | EnvironmentStatus::Partial => k.c.warning.icon,
+        EnvironmentStatus::Stopped => k.c.text_muted,
+    };
+    let mut summary = row().grow(1.0).min_w(0.0).center_y().gap(if phone { 5.0 } else { 9.0 });
+    if expandable {
+        let name = env.name.clone();
+        summary = summary
+            .key(format!("summary-{name}"))
+            .role("button").focusable(true).expanded(open)
+            .label(format!("{name}, {}", env.status.as_str()))
+            .radius(6.0).hover_fill(k.c.hover)
+            .on_press(move |s: &mut AppState| {
+                s.settings.expanded_environment = (!open).then(|| name.clone());
+            })
+            .child(chevron(open, k));
+    }
+    let mut info = col().grow(1.0).min_w(0.0).gap(2.0).child(
+        row().center_y().gap(8.0)
+            .child(el().size(7.0, 7.0).radius(3.5).fill(status))
+            .child(text(&env.name).font(k.ty.ui_medium).color(k.c.text_base).shrink().min_w(0.0).wrap_anywhere()),
+    );
+    let warning = matches!(env.status, EnvironmentStatus::Starting | EnvironmentStatus::Partial);
+    if let Some(detail) = env.detail.as_deref().or_else(|| warning.then(|| env.status.as_str())) {
+        info = info.child(
+            text(detail).font(k.ty.text_small)
+                .color(if warning { k.c.warning.fg } else { k.c.text_muted })
+                .pl(15.0).wrap_anywhere(),
+        );
+    }
+    let mut line = row().w_full().center_y().gap(if phone { 10.0 } else { 18.0 })
+        .child(summary.min_h(if stopped && !phone { 28.0 } else { 44.0 }).child(info));
+    if !stopped {
+        if let Some(bytes) = env.memory {
+            line = line.child(text(format!("{:.2} GiB", bytes / 1024f64.powi(3)))
+                .font(k.ty.small).color(k.c.text_muted));
+        }
+        if can_stop {
+            let name = env.name.clone();
+            line = line.child(
+                Button::new("Stop")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(if phone { ControlSize::Large } else { ControlSize::Regular })
+                    .on_press(move |s: &mut AppState| {
+                        s.send_cmd(BackendCmd::StopEnvironment { name: name.clone() });
+                    })
+                    .build(k),
+            );
+        }
+    }
+    let mut body = col()
+        .key(format!("environment-{}", env.name))
+        .w_full().py(8.0).gap(5.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+        .child(line);
+    if open {
+        body = body.child(environment_links(env, k, phone));
+    }
+    body
+}
+
+fn environment_links(env: &EnvironmentItem, k: &Kit, phone: bool) -> El {
+    let mut links = row().w_full().center_y().flex_wrap().pl(if phone { 0.0 } else { 28.0 });
+    for link in &env.links {
+        let url = link.url.clone();
+        let label = link.label.clone();
+        let mut button = Button::new(&link.label)
+            .label_with(move |font, ink| text(label).font(font).color(ink).max_w(220.0).truncate())
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(move |_: &mut AppState, tx: &mut rune::Tx| {
+                let _ = tx.open_url(&url);
+            });
+        if !phone {
+            button = button.trailing(icon(&icons::ARROW_UP_RIGHT, 12.0).color(k.c.icon_muted));
+        }
+        let mut action = button.build(k);
+        if phone {
+            action = action.h(44.0).min_w(44.0).px(7.0);
+        }
+        links = links.child(action);
+    }
+    if let Some(session) = env.session.clone() {
+        let open_chat = move |s: &mut AppState, tx: &mut rune::Tx| s.open_session(session.clone(), tx);
+        let chat = if phone {
+            IconButton::new(&icons::MESSAGE_SQUARE)
+                .variant(IconButtonVariant::Ghost)
+                .size_px(44.0, 44.0)
+                .label("Open chat")
+                .on_press(open_chat)
+                .build(k)
+        } else {
+            Button::new("Chat")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .leading(icon(&icons::MESSAGE_SQUARE, 14.0).color(k.c.icon_muted))
+                .on_press(open_chat)
+                .build(k)
+        };
+        links = links.child(el().grow(1.0)).child(chat);
+    }
+    links
 }

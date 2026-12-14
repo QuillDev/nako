@@ -143,18 +143,18 @@ test("in a free-response channel the judge picks which untagged messages get a t
   } finally { await world.stop(); }
 });
 
-test("a tag goes through the judge, and a judge that can't answer lets the message through", async () => {
+test("only judge-approved messages get eyes, even when other messages get a reply", async () => {
   const world = await slackWorld();
   try {
     world.send({ user: "UALEX", channel: "CFREE", text: "<@UBOT> lunch plans?" });
     await until(() => world.judged.length === 1);
     world.send({ user: "UALEX", channel: "CFREE", text: "<@UBOT> is prod up?" });
     await until(() => world.posts.length === 1);
-    expect(world.eyes).toEqual(["100.2"]);
-
     world.send({ user: "UALEX", channel: "CFREE", text: "JUDGE-DOWN is staging up?" });
     await until(() => world.posts.length === 2);
-    expect(world.eyes).toEqual(["100.2", "100.3"]);
+    world.send({ user: "UALEX", channel: "DUSER", channel_type: "im", text: "what about dev?" });
+    await until(() => world.posts.length === 3);
+    expect(world.eyes).toEqual(["100.2"]);
   } finally { await world.stop(); }
 });
 

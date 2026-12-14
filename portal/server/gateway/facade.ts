@@ -100,7 +100,7 @@ class PortalAgent extends CoreAgent {
         source,
         systemPrompt,
         messages: [{ role: "user", content: prompt }],
-        maxTokens: 200,
+        maxTokens: source === "slack" ? 2048 : 200,
         reasoningEffort: effort || undefined,
         signal: AbortSignal.timeout(SLACK_JUDGE_TIMEOUT_MS),
       })) {

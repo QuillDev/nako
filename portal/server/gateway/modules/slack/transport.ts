@@ -5,7 +5,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { z } from "zod";
-import { chunkText, extractMediaLines, type InboundMessage, type LogEvent, type ModuleContext, saysName, SLACK_NO_REPLY, slackNames, TURN_FAILED_NOTE, type TurnSink, voteOf } from "../api.ts";
+import { chunkText, extractMediaLines, type InboundMessage, type LogEvent, type ModuleContext, saysName, SLACK_NO_REPLY, slackNames, type SlackVerdict, TURN_FAILED_NOTE, type TurnSink, voteOf } from "../api.ts";
 
 const API = "https://slack.com/api";
 const FILES_ORIGIN = "https://files.slack.com";
@@ -764,9 +764,9 @@ export class SlackTransport {
    * Asks the judge whether a message is worth a turn. Anything it can't decide (no model,
    * an error, a reply it can't read) goes through, so a broken judge never makes the bot go quiet.
    */
-  async #judged(event: SlackMessage, message: Inbound): Promise<boolean> {
+  async #judged(event: SlackMessage, message: Inbound): Promise<SlackVerdict | null> {
     const judge = this.#host.judgeSlack;
-    if (!judge) return true;
+    if (!judge) return null;
     try {
       const session = await this.#overheard(event, message)
         ? await this.#host.chats.ensure("slack", message.chatId, { chatType: message.chatType })
@@ -778,11 +778,11 @@ export class SlackTransport {
       const verdict = await judge({ sessionId: session?.id ?? null, chatId: message.chatId, channel: event.channel, recent: recent.join("\n"), message: message.text, tagged: this.#mentioned(event) });
       console.log(`slack judge: ${verdict ? (verdict.respond ? "respond" : "skip") : "undecided, passing through"} ${event.channel}/${event.ts}${verdict?.reason ? `: ${verdict.reason}` : ""}`);
       await this.#decided(event, verdict ? (verdict.respond ? "judge respond" : "judge skip") : "judge undecided", verdict?.reason);
-      return verdict?.respond ?? true;
+      return verdict;
     } catch (error) {
       console.error("slack judge: failed, passing the message through", error);
       await this.#decided(event, "judge failed", String(error));
-      return true;
+      return null;
     }
   }
 
@@ -886,16 +886,16 @@ export class SlackTransport {
   /**
    * Hands a message to the runtime and waits for the turn that answers it, whether it started that
    * turn or joined it. A DM or a command goes straight through; anything else asks the judge first,
-   * and a message it skips is at most saved to the chat. A message that gets a turn wears :eyes:
-   * for as long as that turn runs.
+   * and a message it skips is at most saved to the chat. Only an explicit RESPOND gets :eyes:.
    */
   async #settled(event: SlackMessage, message: Inbound, sink: TurnSink, command: boolean): Promise<void> {
     const direct = command || event.channel_type === "im";
-    if (!direct && !(await this.#judged(event, message))) {
+    const verdict = direct ? null : await this.#judged(event, message);
+    if (verdict?.respond === false) {
       if (await this.#overheard(event, message)) await this.#host.chats.record(message);
       return;
     }
-    const clearSeen = this.#markSeen(event);
+    const clearSeen = verdict?.respond ? this.#markSeen(event) : null;
     try {
       const { accepted, done } = await this.#host.chats.accept(message, sink);
       await this.#decided(event, accepted.delivery === "started" ? "turn" : accepted.delivery === "queued" ? "joined turn" : "stopped turn");

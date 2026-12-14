@@ -82,6 +82,7 @@ export async function handleDelivery(ctx: ReviewContext, github: GitHub, event: 
   const payload = PayloadSchema.parse(JSON.parse(body));
   const repo = payload.repository?.full_name;
   if (!repo || (ctx.settings.repos.length > 0 && !ctx.settings.repos.includes(repo))) return [];
+  if (ctx.settings.skip_repos.some((name) => name.toLowerCase() === repo.toLowerCase())) return touchedBy(event, repo, payload);
   if (event === "pull_request" && FIRST_REVIEW.has(payload.action ?? "")) {
     await firstReview(ctx, github, repo, PullSchema.parse(payload.pull_request));
   } else if (event === "issue_comment" || event === "pull_request_review_comment") {

@@ -7,7 +7,7 @@ use crate::model::{
     update_label,
 };
 use crate::state::{
-    ActiveModal, ActivePopover, AppState, ModelConfirmState, SearchRow, SearchSection, short_model_name,
+    ActiveModal, ActivePopover, AgySignin, AppState, ModelConfirmState, SearchRow, SearchSection, short_model_name,
 };
 use crate::theme::{danger_submit_kit, group_color};
 use crate::ui::modal::Modal;
@@ -649,6 +649,8 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
             }
         }
 
+        ActiveModal::AgySignin(step) => agy_signin_dialog(s, step, k, cx, layer),
+
         // 8. Add provider picker dialog
         ActiveModal::AddProvider => {
             build_add_provider_dialog(s, k, cx, layer);
@@ -966,6 +968,72 @@ fn preset_row(
         .justify_between()
         .child(text(label).font(k.ty.small_medium).color(k.c.text_muted))
         .child(select)
+}
+
+fn agy_signin_dialog(
+    s: &AppState,
+    step: &AgySignin,
+    k: &Kit,
+    cx: &Cx<AppState>,
+    layer: &mut Vec<El>,
+) {
+    let mut body = col().w_full().gap(12.0);
+    let mut footer = row().w_full().center_y().justify_end().gap(8.0);
+    let message = match step {
+        AgySignin::Starting(_) => "Getting your Google sign-in link…",
+        AgySignin::Finishing(_) => "Checking your sign-in…",
+        AgySignin::Failed(error) => {
+            footer = footer.child(
+                Button::new("Try again")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Large)
+                    .on_press(|s: &mut AppState| s.start_agy_signin())
+                    .build(k).key("agy-retry"),
+            );
+            error.as_str()
+        }
+        AgySignin::Ready { opened, .. } => {
+            footer = footer.child(
+                Button::new(if *opened { "Reopen Google" } else { "Sign in with Google" })
+                    .variant(if *opened { ButtonVariant::Ghost } else { ButtonVariant::Submit })
+                    .control_size(ControlSize::Large)
+                    .leading(icon(&icons::EXTERNAL, 13.0).color(if *opened { k.c.icon_base } else { k.c.submit_icon }))
+                    .on_press_tx(AppState::open_agy_google)
+                    .build(k).key("agy-open"),
+            );
+            if *opened {
+                footer = footer.child(
+                    Button::new("Finish sign-in")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Large)
+                        .disabled(s.settings.agy_code.text.trim().is_empty())
+                        .on_press(|s: &mut AppState| s.finish_agy_signin())
+                        .build(k).key("agy-finish"),
+                );
+                "Paste the code from Google or the full callback URL."
+            } else {
+                "Sign in with Google, then come back here with the code. All profiles use this account."
+            }
+        }
+    };
+    body = body.child(text(message).font(k.ty.text_small).color(k.c.text_muted).wrap());
+    if matches!(step, AgySignin::Ready { opened: true, .. }) {
+        body = body.child(
+            TextInput::new(&s.settings.agy_code)
+                .width(None)
+                .placeholder("Code or callback URL")
+                .label("Google authorization code or callback URL")
+                .secure()
+                .on_edit(|s: &mut AppState| &mut s.settings.agy_code)
+                .on_submit(|s: &mut AppState, _| s.finish_agy_signin())
+                .build(k).key("agy-code"),
+        );
+    }
+    Modal::new("agy-signin", "Google Antigravity")
+        .width(440.0)
+        .child(body)
+        .footer(footer)
+        .build(k, cx, layer);
 }
 
 fn build_provider_detail_dialog(

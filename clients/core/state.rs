@@ -142,6 +142,14 @@ pub struct LightboxItem {
     pub name: String,
 }
 
+#[derive(Clone, Debug)]
+pub enum AgySignin {
+    Starting(u64),
+    Ready { attempt: String, url: String, opened: bool },
+    Finishing(String),
+    Failed(String),
+}
+
 #[derive(Clone, Debug, Default)]
 pub enum ActiveModal {
     #[default]
@@ -170,6 +178,7 @@ pub enum ActiveModal {
         slug: String,
         replacing: bool,
     },
+    AgySignin(AgySignin),
     AddProvider,
     /// Add (no slug) or edit an OpenAI-compatible provider.
     CustomProvider {
@@ -389,6 +398,8 @@ pub struct SettingsState {
     // Providers
     pub providers: Option<Vec<ProviderInfo>>,
     pub providers_unavailable: bool,
+    agy_form: u64,
+    pub agy_code: TextEdit,
     pub provider_key_input: TextEdit,
     pub provider_key_revealed: bool,
     pub add_provider_filter: TextEdit,
@@ -963,6 +974,7 @@ impl AppState {
     }
 
     pub fn sign_out(&mut self) {
+        self.close_agy_signin();
         self.reset_modules();
         self.clear_usage();
         self.config.cookie = None;
@@ -1018,6 +1030,7 @@ impl AppState {
                 return;
             }
         }
+        self.close_agy_signin();
         if matches!(self.modal, ActiveModal::CustomProvider { .. }) {
             self.settings.custom_key = TextEdit::default();
         }
@@ -1153,7 +1166,57 @@ impl AppState {
         }
     }
 
+    fn close_agy_signin(&mut self) {
+        if let ActiveModal::AgySignin(AgySignin::Ready { attempt, .. } | AgySignin::Finishing(attempt)) = &self.modal {
+            self.send_cmd(BackendCmd::CancelAgySignin(attempt.clone()));
+            self.settings.agy_code = TextEdit::default();
+        }
+    }
+
+    pub fn start_agy_signin(&mut self) {
+        self.settings.agy_form += 1;
+        self.settings.agy_code = TextEdit::default();
+        self.modal = ActiveModal::AgySignin(AgySignin::Starting(self.settings.agy_form));
+        self.send_cmd(BackendCmd::StartAgySignin(self.settings.agy_form));
+    }
+
+    pub fn open_agy_google(&mut self, tx: &mut Tx) {
+        let ActiveModal::AgySignin(AgySignin::Ready { attempt, url, .. }) = &self.modal else { return };
+        let id = attempt.clone();
+        let open = tx.open_url_then(url, move |s: &mut AppState, result, tx| {
+            let ActiveModal::AgySignin(AgySignin::Ready { attempt, opened, .. }) = &mut s.modal else { return };
+            if *attempt != id { return; }
+            if result.is_ok() {
+                *opened = true;
+                tx.focus_when_shown("agy-code", false);
+            } else {
+                s.agy_signin_failed("Could not open Google in your browser.".into());
+            }
+        });
+        if open.is_err() {
+            self.agy_signin_failed("Invalid Google sign-in link.".into());
+        }
+    }
+
+    fn agy_signin_failed(&mut self, error: String) {
+        self.close_agy_signin();
+        self.modal = ActiveModal::AgySignin(AgySignin::Failed(error));
+    }
+
+    pub fn finish_agy_signin(&mut self) {
+        let ActiveModal::AgySignin(AgySignin::Ready { attempt, .. }) = &self.modal else { return };
+        let code = self.settings.agy_code.text.trim().to_owned();
+        if code.is_empty() { return; }
+        self.settings.agy_code = TextEdit::default();
+        self.send_cmd(BackendCmd::FinishAgySignin { attempt: attempt.clone(), code });
+        self.modal = ActiveModal::AgySignin(AgySignin::Finishing(attempt.clone()));
+    }
+
     pub fn open_provider_detail(&mut self, slug: String) {
+        if slug == "antigravity" {
+            self.start_agy_signin();
+            return;
+        }
         self.settings.provider_key_input = TextEdit::default();
         self.settings.provider_key_revealed = false;
         self.modal = ActiveModal::ProviderDetail {
@@ -2976,6 +3039,7 @@ impl AppState {
     }
 
     pub fn open_search(&mut self) {
+        self.close_agy_signin();
         self.mobile_drawer_open = false;
         self.close_popovers();
         self.modal = ActiveModal::Search;
@@ -4205,6 +4269,36 @@ impl AppState {
                     self.settings.log_rows = page.rows;
                 }
                 self.settings.log_before = page.before;
+            }
+            BackendEvent::AgySigninStarted(form, result) => {
+                if !matches!(self.modal, ActiveModal::AgySignin(AgySignin::Starting(id)) if id == form) {
+                    if let Ok(contracts::AccountSigninPrompt::Paste { attempt, .. }) = result {
+                        self.send_cmd(BackendCmd::CancelAgySignin(attempt));
+                    }
+                    return;
+                }
+                self.modal = ActiveModal::AgySignin(match result {
+                    Ok(contracts::AccountSigninPrompt::Paste { attempt, url }) => {
+                        AgySignin::Ready { attempt, url, opened: false }
+                    }
+                    Ok(_) => AgySignin::Failed("Expected a Google sign-in link.".into()),
+                    Err(error) => AgySignin::Failed(error),
+                });
+            }
+            BackendEvent::AgySigninFinished(attempt, result) => {
+                if !matches!(&self.modal, ActiveModal::AgySignin(AgySignin::Finishing(id)) if *id == attempt) {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        self.modal = ActiveModal::None;
+                        self.settings.notice = Some("Signed in to Antigravity".into());
+                        self.send_cmd(BackendCmd::LoadProviders);
+                        self.send_cmd(BackendCmd::LoadDefaultModel { force_refresh: true });
+                        self.reload_usage_for_profile();
+                    }
+                    Err(error) => self.agy_signin_failed(error),
+                }
             }
             BackendEvent::ProvidersLoaded(list) => {
                 if let Some(providers) = &list {

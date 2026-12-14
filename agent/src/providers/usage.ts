@@ -191,7 +191,7 @@ export async function agyUsage(command: string) {
     const args = Bun.semver.satisfies(version, ">=1.5.22") ? ["usage", "--json"]
       : ["-p", "/usage", "--output-format", "json", "--print-timeout", "6s"];
     const { text, signedOut } = await runAgy(command, args, cwd, 8_000);
-    if (signedOut) return { label: "", windows: [], note: "Signed out. Run agy login on the host to reconnect." };
+    if (signedOut) return { label: "", windows: [], note: "Signed out. Go to Settings > Providers > Add > Antigravity to reconnect." };
     const windows = agyWindows(object(JSON.parse(text)));
     return { label: "", windows, note: windows.length ? null : "Usage could not be read from Antigravity" };
   } finally {

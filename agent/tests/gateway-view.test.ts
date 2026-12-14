@@ -51,6 +51,24 @@ test("the stream holds every message said on Slack, Discord and in portal chats,
   expect(rows.find((r) => r.platform === "slack")?.channel_name).toBe("#deploys");
 });
 
+test("a question and its reply both open the session recorded on the reply decision, even on separate pages", async () => {
+  const { view, store } = await seeded();
+  const log = new PlatformLog(store);
+  const channel = { profile: "default", platform: "discord", channel: "D1" };
+  await log.record({ ...channel, kind: "message", messageId: "10", text: "ready?" });
+  await log.record({ ...channel, kind: "sent", messageId: "11", text: "yes" });
+  await log.record({ ...channel, kind: "decision", detail: "replied", targetId: "10", messageId: "11", sessionId: "S-chat" });
+  await log.record({ ...channel, channel: "D2", kind: "decision", detail: "replied", targetId: "9", messageId: "12", sessionId: "S-other" });
+
+  for (const [kind, id] of [["people", "10"], ["nako", "11"]] as const) {
+    const { rows } = await view.stream("default", { platform: "discord", kind, limit: 1 });
+    expect(rows[0]).toMatchObject({ message_id: id, session: "S-chat" });
+    expect((await view.message("default", "discord", "D1", id))?.session).toBe("S-chat");
+  }
+  const ignored = await view.stream("default", { platform: "discord", kind: "ignored" });
+  expect(ignored.rows[0]).toMatchObject({ message_id: "9", session: null });
+});
+
 test("the stream narrows by platform, channel, person, kind and text, and pages back by time", async () => {
   const { view, chat } = await seeded();
   const texts = async (f: Parameters<GatewayView["stream"]>[1]) => (await view.stream("default", f)).rows.map((r) => r.text);

@@ -115,3 +115,39 @@ pub static MONITOR_OFF: Icon = Icon {
     view: 24.0,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v4"/><path d="M17 17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 1.184-1.826"/><path d="m2 2 20 20"/><path d="M8 21h8"/><path d="M8.656 3H20a2 2 0 0 1 2 2v10a2 2 0 0 1-.293 1.042"/></g>"#,
 };
+
+pub static PLAY: Icon = Icon {
+    name: "play",
+    view: 24.0,
+    body: r#"<path fill="currentColor" d="M6 4a1 1 0 0 1 1.5-.87l14 8a1 1 0 0 1 0 1.74l-14 8A1 1 0 0 1 6 20Z"/>"#,
+};
+
+pub static PAUSE: Icon = Icon {
+    name: "pause",
+    view: 24.0,
+    body: r#"<path fill="currentColor" d="M5 4h5v16H5zM14 4h5v16h-5z"/>"#,
+};
+
+pub static FILM: Icon = Icon {
+    name: "film",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 4v16M18 4v16M2 9h4m12 0h4M2 15h4m12 0h4"/></g>"#,
+};
+
+pub static EXPAND: Icon = Icon {
+    name: "expand",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M4 9V4h5m6 0h5v5m0 6v5h-5M9 20H4v-5"/>"#,
+};
+
+pub static SOUND: Icon = Icon {
+    name: "sound",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" d="M3 9h4l5-4v14l-5-4H3zM16 9q3 3 0 6M19 6q6 6 0 12"/>"#,
+};
+
+pub static MUTED: Icon = Icon {
+    name: "muted",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" d="M3 9h4l5-4v14l-5-4H3zM16 10l5 5m0-5-5 5"/>"#,
+};

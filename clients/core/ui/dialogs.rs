@@ -845,6 +845,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 super::chat_files::sheet(s, k, cx, layer);
             }
         }
+        ActiveModal::Video => super::video::fullscreen(s, k, cx, layer),
         ActiveModal::Attachment(preview) => preview.build(s, k, cx, layer),
         ActiveModal::Lightbox { .. } => crate::ui::lightbox::build_lightbox(s, k, cx, layer),
 

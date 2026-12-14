@@ -14,7 +14,7 @@ path = "desktop/main.rs"
 
 [dependencies]
 nako-rune-ui = { git = "https://github.com/QuillDev/nako-rune-ui", rev = "cf36d83641b35ff9dfedaa78bf8fa8c6745cde9d" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b", default-features = false, features = ["accessibility", "embedded-fonts", "jspi", "metal-backend", "png", "jpeg", "gif", "webp", "svg"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b", default-features = false, features = ["accessibility", "embedded-fonts", "jspi", "metal-backend", "macos-media", "png", "jpeg", "gif", "webp", "svg"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b", features = ["markdown", "syntax", "mermaid"] }
 
 zip = { version = "=9.9.0", default-features = false }
@@ -56,7 +56,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686a
 cpal = "0.18"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b", default-features = false, features = ["webgl"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b", default-features = false, features = ["webgl", "web-video"] }
 chrono = { version = "0.4", default-features = false, features = ["wasmbind"] }
 js-sys = "0.3"
 wasm-bindgen = "0.2"

@@ -13,6 +13,7 @@ mod preset_picker;
 mod settings;
 mod sidebar;
 mod skeleton;
+mod video;
 use nako_rune_ui::slide_confirm;
 
 use crate::icons;

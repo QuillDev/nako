@@ -3,7 +3,8 @@ use super::modal::{MODAL_PADDING, Modal};
 use crate::backend::{BackendCmd, file_api_url};
 use crate::icons;
 use crate::model::{
-    TranscriptBlock, build_transcript_blocks, chat_filename, is_image_path, previewable_file,
+    TranscriptBlock, build_transcript_blocks, chat_filename, is_image_path, is_video_path,
+    previewable_file,
 };
 use crate::state::{ActiveModal, AppState, LightboxItem};
 use nako_rune_ui::TextInput;
@@ -28,6 +29,7 @@ pub(crate) struct ChatFiles {
     collapsed: HashMap<String, Vec<String>>,
     pub(super) docked: bool,
     pub return_to_grid: bool,
+    pub video: Option<super::video::Video>,
     thumbnails: HashMap<String, Thumbnail>,
     pending: VecDeque<LightboxItem>,
     request: Option<Arc<()>>,
@@ -178,6 +180,7 @@ impl AppState {
     pub(super) fn viewed_file_url(&self) -> Option<&str> {
         match &self.modal {
             ActiveModal::Lightbox { items, index } => items.get(*index).map(|i| i.url.as_str()),
+            ActiveModal::Video => self.chat_files.video.as_ref().map(|v| v.file.url.as_str()),
             ActiveModal::Attachment(p) => p.url.as_deref(),
             _ => None,
         }
@@ -501,6 +504,9 @@ pub(super) fn media_strip(
                 .key("toggle-files")
                 .on_press(move |s: &mut AppState| {
                     if s.chat_files.collapsed.remove(&key).is_none() {
+                        if s.chat_files.video.as_ref().is_some_and(|v| group.contains(&v.file.url)) {
+                            s.chat_files.video = None;
+                        }
                         s.chat_files.collapsed.insert(key.clone(), group.clone());
                     }
                 }),
@@ -511,6 +517,15 @@ pub(super) fn media_strip(
     }
     if files.len() == 1 && images.len() == 1 {
         return tile(s, &files[0], &images, Tile::Single, k);
+    }
+    let (videos, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| {
+        is_video_path(&f.name) && crate::api::is_file(&f.url)
+    });
+    for file in videos {
+        reel = reel.child(super::video::inline(s, k, &file).key(inline_key(&file)));
+    }
+    if files.is_empty() {
+        return reel;
     }
     let (w, h) = if user { (117.0, 78.0) } else { (156.0, 104.0) };
     let mut strip = row()
@@ -551,7 +566,7 @@ fn tile(
     let browser_preview = file.name.rsplit_once('.').is_some_and(|(_, ext)| {
         matches!(
             ext.to_ascii_lowercase().as_str(),
-            "html" | "htm" | "mp4" | "mov" | "avi" | "mkv" | "webm" | "3gp" | "mp3"
+            "html" | "htm" | "mov" | "avi" | "mkv" | "webm" | "3gp" | "mp3"
                 | "wav" | "ogg" | "opus" | "m4a" | "flac"
         )
     });
@@ -584,6 +599,9 @@ fn tile(
                 SurfaceFit::Fill
             },
         )
+    } else if is_video_path(&file.name) {
+        el().size(w, h).fill(k.c.layer_02).center()
+            .child(icon(&icons::PLAY, 24.0).color(k.c.icon_base))
     } else if let Some(thumb) = s.chat_files.thumbnails.get(&file.url) {
         thumb.render(k, w, h)
     } else if failed || !previewable_file(&file.name) {
@@ -633,7 +651,7 @@ fn tile(
         s.chat_files.return_to_grid = from_sheet
             && matches!(
                 s.modal,
-                ActiveModal::Attachment(_) | ActiveModal::Lightbox { .. }
+                ActiveModal::Attachment(_) | ActiveModal::Lightbox { .. } | ActiveModal::Video
             );
     })
 }

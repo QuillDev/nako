@@ -4,14 +4,14 @@ use crate::icons;
 use crate::model::{PortalRequest, source_display_name};
 use crate::state::{ATTACHMENT_THUMB_PT, ActivePopover, ActiveRoute, AppState, DictationPhase};
 use crate::ui::preset_picker::{self, PresetPickerConfig, PresetPickerReset};
+use nako_rune_ui::{TextArea, TextInput};
 use rune::{
     Color, Cx, El, FileDialogOptions, Key, KeyEvent, SurfaceFit, TextEdit, TextStyle, Tx, col, el,
     icon, row,
     text,
 };
 use rune_kit::{
-    IconButton, IconButtonVariant, Kit, Placement, Popover, PopupItem, PopupList, TextArea,
-    TextInput,
+    IconButton, IconButtonVariant, Kit, Placement, Popover, PopupItem, PopupList,
 };
 
 #[derive(Clone)]
@@ -423,7 +423,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         "Message".to_owned()
     };
 
-    let editor = TextArea::new(&s.composer)
+    let editor = TextArea::new("composer-input", &s.composer)
         .width(None)
         .placeholder(placeholder)
         .label("Message composer")
@@ -432,19 +432,23 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         .max_height(180.0)
         .scroll_bar(true)
         .on_edit(|s: &mut AppState| &mut s.composer)
+        .on_paste_files(|s: &mut AppState, files| {
+            if s.can_paste_attachment() {
+                s.add_attachment_handles(files);
+            }
+        })
         .on_input_paste(|s: &mut AppState, content, _| s.handle_clipboard_paste(content))
         .on_change(|s: &mut AppState, _| {
             s.composer_menu_idx = 0;
         })
         .on_key_preview(handle_composer_keys)
         .on_submit(|s: &mut AppState, tx| s.send_composer(tx))
-        .build(k)
-        .key("composer-input");
+        .build(k);
 
     let attach_btn = IconButton::new(&icons::PAPERCLIP)
         .variant(IconButtonVariant::Ghost)
         .label("Attach files")
-        .on_press_tx(|_: &mut AppState, tx| {
+        .on_press(|_: &mut AppState, tx: &mut rune::Tx| {
             tx.pick_files(FileDialogOptions::default(), |s: &mut AppState, res, _| {
                 match res {
                     Ok(Some(handles)) => s.add_attachment_handles(&handles),
@@ -504,7 +508,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         } else {
             k.c.layer_02
         })
-        .on_press_tx(move |s: &mut AppState, tx| {
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
             if send_enabled {
                 s.send_composer(tx);
             }
@@ -579,7 +583,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
                     .center()
                     .fill(k.c.bg_accent)
                     .hover_fill(k.c.bg_accent.alpha(0.88))
-                    .on_press_tx(|s: &mut AppState, tx| s.finish_dictation(tx))
+                    .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.finish_dictation(tx))
                     .child(icon(&icons::CHECK, 15.0).color(k.c.submit_icon));
 
                 right_btns = right_btns
@@ -756,7 +760,7 @@ fn secret_dock_view(
             .build(k),
     );
 
-    let input = TextInput::new(&s.secret_dock_input)
+    let input = TextInput::new("secret-dock-input", &s.secret_dock_input)
         .width(None)
         .placeholder("Paste the secret")
         .label(format!("Secret value for {name}"))

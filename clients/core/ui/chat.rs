@@ -10,6 +10,7 @@ use crate::model::{
 use crate::state::{ActivePopover, ActiveRoute, AppState};
 use crate::theme::{group_color, user_bubble};
 use crate::ui::{page_header, skeleton};
+use nako_rune_ui::TextInput;
 use rune::{
     Color, Cx, Easing, El, Link, LinkPaint, LoopSpec, PillStyle, Pixels, ScrollSpec, Span,
     TextStyle, col, el, icon, rich, row, text,
@@ -18,7 +19,7 @@ use rune_kit::markdown::{Block as MdBlock, Inline as MdInline, Style as MdStyle}
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Collapsible, ControlSize, CopyButton, FindBar,
     FindBarAppearance, IconButton, IconButtonVariant, Kit, Markdown, MarkdownStyle, Placement,
-    Popover, Spinner, TextInput, TextRole, scroll_bar,
+    Popover, Spinner, TextRole, scroll_bar,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -96,7 +97,7 @@ pub fn header(
                 .variant(IconButtonVariant::Ghost)
                 .pressed(s.chat_find_open)
                 .label("Find in chat")
-                .on_press_tx(|s: &mut AppState, tx| {
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                     s.chat_find_open = !s.chat_find_open;
                     s.chat_find_idx = 0;
                     if s.chat_find_open {
@@ -125,7 +126,7 @@ pub fn header(
         IconButton::new(&icons::EXTERNAL)
             .variant(IconButtonVariant::Ghost)
             .label("Open in browser")
-            .on_press_tx(move |_: &mut AppState, tx| {
+            .on_press(move |_: &mut AppState, tx: &mut rune::Tx| {
                 let _ = tx.open_url(&open_in_browser_url);
             })
             .build(k)
@@ -188,7 +189,7 @@ fn chat_actions(s: &AppState, url: String, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(
             action("Open in browser", &icons::EXTERNAL)
                 .key("chat-header-open")
-                .on_press_tx(move |s: &mut AppState, tx| {
+                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                     s.close_popovers();
                     let _ = tx.open_url(&url);
                 }),
@@ -211,7 +212,7 @@ fn group_back_chip(group: &ChatGroup, lead_session: &str, k: &Kit) -> El {
         .px(8.0)
         .radius(6.0)
         .hover_fill(k.c.hover)
-        .on_press_tx(move |s: &mut AppState, tx| s.open_session(target.clone(), tx))
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| s.open_session(target.clone(), tx))
         .child(icon(&icons::ARROW_UP, 12.0).color(k.c.icon_muted))
         .child(
             el().size(6.0, 6.0)
@@ -619,7 +620,7 @@ fn transcript_view(
                     Button::new("Open thread")
                         .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut AppState, tx| {
+                        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                             s.open_session(next_id.clone(), tx)
                         })
                         .build(k),
@@ -1426,7 +1427,7 @@ fn render_pill_inline(
         .spans
         .iter()
         .filter(|(_, _, st)| matches!(st, MdStyle::Code | MdStyle::CodePad | MdStyle::Link))
-        .map(|&(a, b, _)| (a, b))
+        .map(|&(a, b, _)| (a as usize, b as usize))
         .collect();
     protected.sort_unstable();
 
@@ -1509,6 +1510,7 @@ fn render_pill_inline(
 
     // Inline formatting spans from parsed markdown.
     for &(orig_a, orig_b, st) in &inl.spans {
+        let (orig_a, orig_b) = (orig_a as usize, orig_b as usize);
         let a = offset_map[orig_a];
         let b = offset_map[orig_b];
         if a >= b {
@@ -2122,7 +2124,7 @@ fn render_request(s: &AppState, req: &PortalRequest, k: &Kit) -> El {
                 let qid_e = q.qid.clone();
                 let rid_s = id.clone();
                 qcol = qcol.child(
-                    TextInput::new(&edit)
+                    TextInput::new(format!("clarify-{id}-{}", q.qid), &edit)
                         .width(None)
                         .placeholder("Type your answer...")
                         .label(&q.question)

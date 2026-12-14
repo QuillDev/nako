@@ -4,10 +4,11 @@ use crate::links::RefLookup;
 use crate::model::{DocContentResponse, DocSummary};
 use crate::state::AppState;
 use crate::ui::{chat, is_phone, page_header, page_header_with_back, skeleton};
+use nako_rune_ui::TextInput;
 use rune::{Color, Cx, El, Icon, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Collapsible, ControlSize, IconButton,
-    IconButtonVariant, Kit, SegmentedControl, TextInput, scroll_bar,
+    IconButtonVariant, Kit, SegmentedControl, scroll_bar,
 };
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -144,7 +145,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
 
 fn docs_rail(s: &AppState, k: &Kit, phone: bool, safe_bottom: f32) -> El {
     let search = el().w_full().px(12.0).pt(4.0).pb(8.0).child(
-        TextInput::new(&s.docs.search_input)
+        TextInput::new("docs-search-input", &s.docs.search_input)
             .width(None)
             .placeholder("Search docs")
             .label("Search docs")
@@ -208,7 +209,7 @@ fn docs_rail(s: &AppState, k: &Kit, phone: bool, safe_bottom: f32) -> El {
                             Color::TRANSPARENT
                         })
                         .hover_fill(k.c.hover)
-                        .on_press_tx(move |s: &mut AppState, tx| {
+                        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                             s.docs.active_doc_id = Some(doc_id.clone());
                             s.docs.loading_doc = true;
                             tx.settle();
@@ -303,7 +304,7 @@ fn docs_rail(s: &AppState, k: &Kit, phone: bool, safe_bottom: f32) -> El {
                                 Color::TRANSPARENT
                             })
                             .hover_fill(k.c.hover)
-                            .on_press_tx(move |s: &mut AppState, tx| {
+                            .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                                 s.docs.active_doc_id = Some(id.clone());
                                 tx.settle();
                                 if !s.demo_mode {
@@ -463,7 +464,7 @@ fn render_doc_content(s: &AppState, mut col_el: El, content: &DocContentResponse
             Button::new(&remote.label)
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |_: &mut AppState, tx| {
+                .on_press(move |_: &mut AppState, tx: &mut rune::Tx| {
                     let _ = tx.open_url(&url);
                 })
                 .build(k),

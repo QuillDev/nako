@@ -179,7 +179,7 @@ fn addon_header(
         .h(34.0)
         .center_y()
         .gap(8.0)
-        .on_press_tx(|s: &mut AppState, tx| s.toggle_group_dock_list(tx))
+        .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.toggle_group_dock_list(tx))
         .child(
             el().size(10.0, 10.0)
                 .radius(3.0)
@@ -275,7 +275,7 @@ fn addon_header(
             .radius(6.0)
             .center()
             .hover_fill(k.c.hover)
-            .on_press_tx(|s: &mut AppState, tx| s.toggle_group_dock_list(tx))
+            .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.toggle_group_dock_list(tx))
             .child(
                 icon(
                     if expanded {
@@ -358,7 +358,7 @@ fn thread_row(thread: &GroupThread, now: f64, k: &Kit) -> El {
         .grow(1.0)
         .min_w(0.0)
         .gap(10.0)
-        .on_press_tx(move |s: &mut AppState, tx| s.open_mini_thread(tid_mini.clone(), tx))
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| s.open_mini_thread(tid_mini.clone(), tx))
         .child(
             el().pt(5.0).child(
                 el().size(6.0, 6.0)
@@ -377,7 +377,7 @@ fn thread_row(thread: &GroupThread, now: f64, k: &Kit) -> El {
         .radius(6.0)
         .center()
         .hover_fill(k.c.hover)
-        .on_press_tx(move |s: &mut AppState, tx| s.open_session(tid_open.clone(), tx))
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| s.open_session(tid_open.clone(), tx))
         .child(icon(&icons::ARROW_UP_RIGHT, 14.0).color(k.c.icon_muted));
 
     row()
@@ -474,7 +474,7 @@ fn stage_mini_chat(s: &AppState, thread: &GroupThread, reduced_motion: bool, k: 
                 .radius(6.0)
                 .center()
                 .hover_fill(k.c.hover)
-                .on_press_tx(|s: &mut AppState, tx| s.close_mini_to_list(tx))
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.close_mini_to_list(tx))
                 .child(icon(&icons::ARROW_LEFT, 14.0).color(k.c.icon_muted)),
         )
         .child(
@@ -498,7 +498,7 @@ fn stage_mini_chat(s: &AppState, thread: &GroupThread, reduced_motion: bool, k: 
                 .radius(6.0)
                 .center()
                 .hover_fill(k.c.hover)
-                .on_press_tx(move |s: &mut AppState, tx| s.open_session(tid_open.clone(), tx))
+                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| s.open_session(tid_open.clone(), tx))
                 .child(icon(&icons::ARROW_UP_RIGHT, 14.0).color(k.c.icon_muted)),
         )
         .child(
@@ -510,7 +510,7 @@ fn stage_mini_chat(s: &AppState, thread: &GroupThread, reduced_motion: bool, k: 
                 .radius(6.0)
                 .center()
                 .hover_fill(k.c.hover)
-                .on_press_tx(|s: &mut AppState, tx| s.collapse_group_dock(tx))
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.collapse_group_dock(tx))
                 .child(icon(&icons::CHEVRON_DOWN, 14.0).color(k.c.icon_muted)),
         );
 

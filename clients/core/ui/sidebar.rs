@@ -53,7 +53,7 @@ pub fn view(
             IconButton::new(&icons::PLUS)
                 .variant(IconButtonVariant::Ghost)
                 .label("New chat")
-                .on_press_tx(|s: &mut AppState, tx| s.open_new_chat(tx))
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.open_new_chat(tx))
                 .build(k),
         );
     if !phone {
@@ -61,7 +61,7 @@ pub fn view(
             IconButton::new(&icons::CHEVRON_LEFT)
                 .variant(IconButtonVariant::Ghost)
                 .label("Hide chats")
-                .on_press_tx(|s: &mut AppState, tx| s.toggle_sidebar(tx))
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.toggle_sidebar(tx))
                 .build(k),
         );
     }
@@ -590,7 +590,7 @@ fn footer(s: &AppState, k: &Kit, layer: &mut Vec<El>, phone: bool, safe_bottom: 
             .variant(IconButtonVariant::Ghost)
             .pressed(settings_active)
             .label("Settings")
-            .on_press_tx(move |s: &mut AppState, tx| {
+            .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                 if phone {
                     s.open_settings_menu(tx);
                 } else {
@@ -774,7 +774,7 @@ fn machine_details(s: &AppState, l: &MachineLoad, k: &Kit) -> El {
         Button::new(format!("Open {title}"))
             .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Small)
-            .on_press_tx(|s: &mut AppState, tx| {
+            .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                 s.close_popovers();
                 s.open_settings(SettingsPage::Environments, tx);
             })

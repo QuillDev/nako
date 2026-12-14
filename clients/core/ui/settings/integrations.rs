@@ -5,10 +5,11 @@ use crate::icons;
 use crate::model::{McpStatus, format_datetime};
 use crate::state::{AppState, Feedback};
 use crate::ui::skeleton;
+use nako_rune_ui::TextInput;
 use rune::{El, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
-    SegmentedControl, Switch, TextInput,
+    SegmentedControl, Switch,
 };
 use std::collections::HashMap;
 
@@ -149,7 +150,7 @@ pub fn secrets_page(s: &AppState, k: &Kit) -> El {
         .pb(4.0)
         .child(
             el().grow(1.0).min_w(0.0).child(
-                TextInput::new(&s.settings.secrets_filter)
+                TextInput::new("settings-secrets-filter", &s.settings.secrets_filter)
                     .width(None)
                     .placeholder("Search secrets")
                     .label("Search secrets")
@@ -478,7 +479,7 @@ fn mcp_installed(s: &AppState, k: &Kit) -> El {
 
 fn mcp_catalog(s: &AppState, k: &Kit) -> El {
     let mut out = col().w_full().gap(6.0).child(
-        TextInput::new(&s.settings.mcp_catalog_filter)
+        TextInput::new("settings-mcp-catalog-filter", &s.settings.mcp_catalog_filter)
             .width(None)
             .placeholder("Filter catalog...")
             .label("Filter MCP catalog")
@@ -546,7 +547,7 @@ fn mcp_custom_form(s: &AppState, k: &Kit) -> El {
         .w_full()
         .gap(8.0)
         .child(
-            TextInput::new(&s.settings.mcp_custom_name)
+            TextInput::new("settings-mcp-custom-name", &s.settings.mcp_custom_name)
                 .width(None)
                 .placeholder("Server name")
                 .label("MCP server name")
@@ -555,7 +556,7 @@ fn mcp_custom_form(s: &AppState, k: &Kit) -> El {
                 .build(k),
         )
         .child(
-            TextInput::new(&s.settings.mcp_custom_url)
+            TextInput::new("settings-mcp-custom-url", &s.settings.mcp_custom_url)
                 .width(None)
                 .placeholder("https://... (for HTTP MCP)")
                 .label("MCP URL")
@@ -564,7 +565,7 @@ fn mcp_custom_form(s: &AppState, k: &Kit) -> El {
                 .build(k),
         )
         .child(
-            TextInput::new(&s.settings.mcp_custom_cmd)
+            TextInput::new("settings-mcp-custom-cmd", &s.settings.mcp_custom_cmd)
                 .width(None)
                 .placeholder("Command + args (for stdio MCP)")
                 .label("MCP command")
@@ -573,7 +574,7 @@ fn mcp_custom_form(s: &AppState, k: &Kit) -> El {
                 .build(k),
         )
         .child(
-            TextInput::new(&s.settings.mcp_custom_token)
+            TextInput::new("settings-mcp-custom-token", &s.settings.mcp_custom_token)
                 .width(None)
                 .placeholder("Optional bearer token")
                 .label("MCP token")
@@ -585,7 +586,7 @@ fn mcp_custom_form(s: &AppState, k: &Kit) -> El {
         .child(
             row().w_full().justify_end().pt(4.0).child(
                 action_button("Add server", ButtonVariant::Submit, feedback, k)
-                    .on_press_tx(|s: &mut AppState, tx| {
+                    .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                         let name = s.settings.mcp_custom_name.text.trim().to_owned();
                         if name.is_empty() {
                             s.setting_result(Setting::AddServer, Err("Enter a server name.".to_owned()), tx);
@@ -637,7 +638,7 @@ pub fn environments_page(s: &AppState, k: &Kit) -> El {
                         Button::new(&l.label)
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |_: &mut AppState, tx| {
+                            .on_press(move |_: &mut AppState, tx: &mut rune::Tx| {
                                 let _ = tx.open_url(&u);
                             })
                             .build(k),

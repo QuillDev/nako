@@ -5,11 +5,11 @@ use crate::icons;
 use crate::model::{DictationState, DictationStatus, DictationUpdate, ModelChoice, ModelPreset, ModelSelection};
 use crate::state::{ActivePopover, AppState, short_model_name};
 use crate::ui::preset_picker::{self, PresetPickerConfig, PresetPickerReset};
-use nako_rune_ui::dropdown_trigger;
+use nako_rune_ui::{TextInput, dropdown_trigger};
 use rune::{Color, El, ScrollSpec, TextEdit, col, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover,
-    Switch, TextInput,
+    Switch,
 };
 
 /// The presets dialog shows five rows and half of a sixth, fading under the edge, so a longer
@@ -649,7 +649,7 @@ fn dictation_model_list(s: &AppState, dict: &DictationState, k: &Kit) -> El {
         .w_full()
         .gap(8.0)
         .child(
-            TextInput::new(&s.settings.dictation_model_filter)
+            TextInput::new("settings-dictation-model-filter", &s.settings.dictation_model_filter)
                 .width(None)
                 .placeholder("Filter dictation models...")
                 .label("Filter dictation models")

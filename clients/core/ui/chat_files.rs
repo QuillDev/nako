@@ -6,11 +6,12 @@ use crate::model::{
     TranscriptBlock, build_transcript_blocks, chat_filename, is_image_path, previewable_file,
 };
 use crate::state::{ActiveModal, AppState, LightboxItem};
+use nako_rune_ui::TextInput;
 use rune::{
     Align, Color, Cursor, Cx, El, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, icon, row, text,
 };
 use rune_kit::{
-    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, TextInput, WindowTitlebar,
+    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, WindowTitlebar,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -264,7 +265,7 @@ pub(super) fn trigger(s: &AppState, k: &Kit, phone: bool) -> El {
         .hover_fill(k.c.hover)
         .child(folder)
         .children((!phone).then(|| text("Files").font(k.ty.ui_medium).color(k.c.text_base)))
-        .on_press_tx(move |s: &mut AppState, tx| {
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
             s.close_popovers();
             if s.chat_files.docked {
                 s.set_files_docked(false, tx);
@@ -298,7 +299,7 @@ pub(super) fn dock(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
             IconButton::new(&icons::CLOSE)
                 .variant(IconButtonVariant::Ghost)
                 .label("Close chat files")
-                .on_press_tx(|s: &mut AppState, tx| s.set_files_docked(false, tx))
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.set_files_docked(false, tx))
                 .build(k)
                 .key("chat-files-close"),
         );
@@ -416,7 +417,7 @@ fn content(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
             .key("files-older"),
         );
     }
-    let search = TextInput::new(&files.query)
+    let search = TextInput::new("files-query", &files.query)
         .width(None)
         .leading_icon(&icons::SEARCH)
         .label("Find a file")
@@ -620,7 +621,7 @@ fn tile(
     }
     let file = file.clone();
     let images = images.clone();
-    button.on_press_tx(move |s: &mut AppState, tx| {
+    button.on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
         let from_sheet = matches!(s.modal, ActiveModal::ChatFiles);
         if download {
             s.download_chat_file(file.url.clone(), file.name.clone(), tx);

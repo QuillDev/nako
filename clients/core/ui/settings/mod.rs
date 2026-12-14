@@ -10,10 +10,11 @@ use crate::config::ThemePref;
 use crate::icons;
 use crate::state::{AppState, Feedback, SettingsPage};
 use crate::ui::{is_phone, page_header, page_header_with_back, skeleton};
+use nako_rune_ui::TextInput;
 use rune::{Color, Cx, El, Icon, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
-    SegmentedControl, TextInput, scroll_bar,
+    SegmentedControl, scroll_bar,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use rune_kit::Switch;
@@ -225,7 +226,7 @@ fn nav_rail(
                     Color::TRANSPARENT
                 })
                 .hover_fill(k.c.hover)
-                .on_press_tx(move |s: &mut AppState, tx| s.open_settings(page, tx))
+                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| s.open_settings(page, tx))
                 .child(
                     icon(glyph, 15.0).color(if active {
                         k.c.text_base
@@ -384,7 +385,7 @@ fn general_page(s: &AppState, k: &Kit) -> El {
         .gap(6.0)
         .child(
             el().w(180.0).child(
-                TextInput::new(&s.settings.name_input)
+                TextInput::new("settings-name-input", &s.settings.name_input)
                     .width(None)
                     .placeholder("for the greeting")
                     .label("Your name")
@@ -392,13 +393,12 @@ fn general_page(s: &AppState, k: &Kit) -> El {
                     .read_only(matches!(feedback, Some(Feedback::Pending)))
                     .on_change(|s: &mut AppState, _| { s.settings.feedback.remove(&Setting::Name); })
                     .on_submit(save_name)
-                    .build(k)
-                    .key("settings-name-input"),
+                    .build(k),
             ),
         )
         .child(
             action_button("Save", ButtonVariant::Neutral, feedback, k)
-                .on_press_tx(save_name)
+                .on_press(save_name)
                 .build(k),
         );
 
@@ -529,7 +529,7 @@ fn notifications_page(s: &AppState, k: &Kit) -> El {
     let base = base.child(
         row().pt(6.0).child(
             action_button("Send test notification", ButtonVariant::Neutral, feedback, k)
-                .on_press_tx(|s: &mut AppState, tx| {
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                     let note = rune_notify::Notification::new("nako-test", "Nako Desktop")
                         .body("Native notifications are working.")
                         .sound(true);
@@ -615,7 +615,7 @@ fn account_page(s: &AppState, k: &Kit) -> El {
                 Button::new("Add passkey")
                     .variant(ButtonVariant::Neutral)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |_: &mut AppState, tx| {
+                    .on_press(move |_: &mut AppState, tx: &mut rune::Tx| {
                         let _ = tx.open_url(&browser_url);
                     })
                     .build(k),

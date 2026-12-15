@@ -566,7 +566,7 @@ fn tile(
     let browser_preview = file.name.rsplit_once('.').is_some_and(|(_, ext)| {
         matches!(
             ext.to_ascii_lowercase().as_str(),
-            "html" | "htm" | "mov" | "avi" | "mkv" | "webm" | "3gp" | "mp3"
+            "html" | "htm" | "avi" | "mkv" | "webm" | "3gp" | "mp3"
                 | "wav" | "ogg" | "opus" | "m4a" | "flac"
         )
     });

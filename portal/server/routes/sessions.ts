@@ -363,7 +363,7 @@ function shownFileResponse(request: Request, path: string, raw: string, download
   return fileResponse(request, path, {
     "Content-Type": kind === "text/html" ? "text/html; charset=utf-8" : kind,
     "Content-Disposition": `${disposition}; filename="${plain}"; filename*=UTF-8''${quoteAll(name)}`,
-    "Cache-Control": kind === "video/mp4" ? "private, no-store" : SHOWN_FILE_CACHE,
+    "Cache-Control": kind === "video/mp4" || kind === "video/quicktime" ? "private, no-store" : SHOWN_FILE_CACHE,
     "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": kind === "text/html" && !download ? "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'self'" : "sandbox",
   }, download);

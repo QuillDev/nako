@@ -71,13 +71,11 @@ impl AppState {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn receive_video(&mut self, bytes: Option<Vec<u8>>) {
         if let Some(v) = &mut self.chat_files.video {
-            v.playback = match bytes {
-                Some(data) => Playback::start(Player::stream(rune::MediaStream::from_bytes(
-                    data.into(),
-                    "video/mp4",
-                    "mp4",
-                ))),
-                None => Playback::Unavailable,
+            v.playback = match (bytes, crate::model::video_format(&v.file.name)) {
+                (Some(data), Some((mime, ext))) => Playback::start(Player::stream(
+                    rune::MediaStream::from_bytes(data.into(), mime, ext),
+                )),
+                _ => Playback::Unavailable,
             };
         }
     }

@@ -36,6 +36,9 @@ enum ComposerPopupItem {
 }
 
 fn active_popup_items(s: &AppState) -> Vec<ComposerPopupItem> {
+    if !s.owner() {
+        return Vec::new();
+    }
     let raw = &s.composer.text;
     let in_chat = matches!(s.route, ActiveRoute::Chat(_));
 
@@ -461,14 +464,18 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         })
         .build(k);
 
-    let model_btn = model_trigger(s, k, vw, layer, running);
+    let model_btn = if s.owner() {
+        model_trigger(s, k, vw, layer, running)
+    } else {
+        text(s.active_model_label()).font(k.ty.small).color(k.c.text_muted).truncate()
+    };
 
     let left_controls = row()
         .min_w(0.0)
         .shrink()
         .center_y()
         .gap(4.0)
-        .child(attach_btn)
+        .children(s.owner().then_some(attach_btn))
         .child(model_btn);
 
     let mut right_btns = row().center_y().gap(6.0);

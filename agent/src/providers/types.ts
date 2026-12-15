@@ -93,6 +93,8 @@ export interface ProviderClient {
 export type ToolContext = {
   sessionId: string;
   profileName: string;
+  /** A restricted turn must never fall back to an unrestricted context reader. */
+  restricted?: boolean;
   profileHome: string;
   cwd: string;
   platform?: string;

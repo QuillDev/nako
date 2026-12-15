@@ -15,7 +15,7 @@ const TEXT_TYPE = "text/plain; charset=utf-8";
 
 const tooLarge = (text: string) => new HttpError(new Response(text, { status: 413, headers: { "Content-Type": TEXT_TYPE } }));
 
-async function readMessageForm(request: Request): Promise<{ text: string; files: Upload[]; clientId: string | null; modelRaw: string | null }> {
+export async function readMessageForm(request: Request): Promise<{ text: string; files: Upload[]; clientId: string | null; modelRaw: string | null }> {
   const ct = (request.headers.get("Content-Type") ?? "").split(";")[0]!.trim().toLowerCase();
   if (ct !== "multipart/form-data" && ct !== "application/x-www-form-urlencoded") {
     return { text: "", files: [], clientId: null, modelRaw: null };

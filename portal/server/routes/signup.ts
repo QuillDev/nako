@@ -18,33 +18,33 @@ export function signupRoutes(store: Store, origin: Origin, ceremonies: Ceremonie
   const secure = origin.scheme === "https";
   const cookie = secure ? "__Host-portal" : "portal";
   const origins = new Set([origin.origin]);
-  const signedIn = (request: Request) => store.login(cookies(request).get(cookie));
-  const handoffs = new Map<string, { challenge: string; credential: Uint8Array; expires: number }>();
+  const login = (request: Request) => cookies(request).get(cookie) ?? "";
+  const handoffs = new Map<string, { challenge: string; login: string; expires: number }>();
   const clock = store.clock;
   const redirect = (location: string) => new Response(null, { status: 303, headers: { Location: location } });
 
   return {
     "POST /api/register/options": async (request) => {
-      const body = await readBody(request, RegisterOptionsRequest);
-      const setup = body.setup || null;
-      const owner = signedIn(request);
-      if (owner === null && !store.setupLinkValid(setup)) throw httpError(403, "This setup link is invalid or used up.");
-      let userId = store.meta("user_id");
+      const { setup } = await readBody(request, RegisterOptionsRequest);
+      const profile = setup == null ? store.account(requireLogin(store, request, cookie)).profile : store.setupProfile(setup);
+      if (!profile) throw httpError(403, "This setup link is invalid or used up.");
+      const key = profile === "default" ? "user_id" : `user_id:${profile}`;
+      let userId = store.meta(key);
       if (userId === null) {
         userId = b64url(randomBytes(16));
-        store.setMeta("user_id", userId);
+        store.setMeta(key, userId);
       }
-      const { id, challenge } = ceremonies.start("register", owner === null ? setup : null);
+      const { id, challenge } = ceremonies.start("register", setup == null ? { profile, login: login(request) } : { profile, setup });
       return json({
         challenge_id: id,
         publicKey: {
           challenge: b64url(challenge),
           rp: { id: origin.hostname, name: "Nako" },
-          user: { id: userId, name: "owner", displayName: "Nako" },
+          user: { id: userId, name: profile === "default" ? "owner" : profile, displayName: profile === "default" ? "Nako" : `Nako (${profile})` },
           pubKeyCredParams: [{ type: "public-key", alg: ES256 }, { type: "public-key", alg: RS256 }],
           authenticatorSelection: { residentKey: "required", userVerification: "required" },
           attestation: "none",
-          excludeCredentials: store.credentials().map((c) => ({ type: "public-key", id: b64url(c.id) })),
+          excludeCredentials: store.credentials(profile).map((c) => ({ type: "public-key", id: b64url(c.id) })),
           timeout: CHALLENGE_TTL * 1000,
         },
       });
@@ -52,8 +52,8 @@ export function signupRoutes(store: Store, origin: Origin, ceremonies: Ceremonie
     "POST /api/register/finish": async (request) => {
       const body = await readBody(request, RegisterFinish);
       const entry = ceremonies.take(body.challenge_id, "register");
-      const setup = typeof entry.setup === "string" ? entry.setup : null;
-      if (setup === null && signedIn(request) === null) throw httpError(403);
+      const registration = entry.registration;
+      if (!registration) throw httpError(403);
       const given = body.credential;
       const registered = verifyRegistration({
         clientDataJSON: unb64url(given.clientDataJSON),
@@ -62,21 +62,29 @@ export function signupRoutes(store: Store, origin: Origin, ceremonies: Ceremonie
         origins,
         rpId: origin.hostname,
       });
-      if (setup !== null && !store.useSetupLink(setup)) throw httpError(403, "This setup link was already used.");
       const label = Array.from(body.label || "passkey").slice(0, LABEL_MAX).join("");
-      store.addCredential(registered.credentialId, registered.coseKey, registered.signCount, label);
+      const token = store.transaction(() => {
+        const { profile } = registration;
+        if ("setup" in registration) {
+          if (!store.useSetupLink(registration.setup, profile)) throw httpError(403, "This setup link is invalid or used up.");
+        } else if (login(request) !== registration.login || !store.login(registration.login)) {
+          throw httpError(403);
+        }
+        store.addCredential(registered.credentialId, registered.coseKey, registered.signCount, label, profile);
+        return store.startLogin(registered.credentialId);
+      });
       const response = json({ ok: true });
-      setCookie(response, cookie, store.startLogin(registered.credentialId), { maxAge: LOGIN_TTL, secure });
+      setCookie(response, cookie, token, { maxAge: LOGIN_TTL, secure });
       return response;
     },
     "POST /api/desktop/link": async (request) => {
-      const credential = requireLogin(store, request, cookie);
       const { challenge } = await readBody(request, DesktopLinkRequest, "That sign-in request is malformed");
+      requireLogin(store, request, cookie);
       if (!PKCE_CHALLENGE.test(challenge)) throw new BadRequestError("That sign-in request is malformed");
       const now = clock();
       for (const [code, entry] of handoffs) if (entry.expires < now) handoffs.delete(code);
       const code = randomBytes(32).toString("base64url");
-      handoffs.set(code, { challenge, credential, expires: now + HANDOFF_TTL });
+      handoffs.set(code, { challenge, login: login(request), expires: now + HANDOFF_TTL });
       return json({ code });
     },
     "GET /api/desktop/session": (request) => {
@@ -87,11 +95,14 @@ export function signupRoutes(store: Store, origin: Origin, ceremonies: Ceremonie
       const proof = Buffer.from(b64url(createHash("sha256").update(verifier, "utf8").digest()));
       const challenge = Buffer.from(entry?.challenge ?? "");
       const valid = entry !== undefined && entry.expires >= clock()
-        && proof.length === challenge.length && timingSafeEqual(proof, challenge)
-        && store.credential(entry.credential) !== null;
-      if (!valid) return redirect("/#signin=failed");
+        && proof.length === challenge.length && timingSafeEqual(proof, challenge);
+      const token = valid && store.transaction(() => {
+        const credential = store.login(entry.login);
+        return credential && store.startLogin(credential);
+      });
+      if (!token) return redirect("/#signin=failed");
       const response = redirect("/");
-      setCookie(response, cookie, store.startLogin(entry.credential), { maxAge: LOGIN_TTL, secure });
+      setCookie(response, cookie, token, { maxAge: LOGIN_TTL, secure });
       return response;
     },
   };

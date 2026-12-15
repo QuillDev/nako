@@ -5,6 +5,12 @@ use rune_kit::Kit;
 
 pub const ANTIGRAVITY_SVG: &[u8] = include_bytes!("../assets/provider-marks/antigravity-color.svg");
 
+pub static USERS: Icon = Icon {
+    name: "users",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><path d="M16 3.128a4 4 0 0 1 0 7.744"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><circle cx="9" cy="7" r="4"/></g>"#,
+};
+
 pub static CIRCLE_HELP: Icon = Icon {
     name: "circle-help",
     view: 24.0,

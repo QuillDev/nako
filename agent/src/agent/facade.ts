@@ -9,7 +9,7 @@ import { AuthLoader } from "../providers/auth.ts";
 import { MACHINE_SOURCES } from "../providers/claude-cache-warmer.ts";
 import type { ClaudePool } from "../providers/claude-pool.ts";
 import { ClaudeResets } from "../providers/claude-resets.ts";
-import { ProviderRegistry, streamWithFallback } from "../providers/registry.ts";
+import { isCompletionRoute, ProviderRegistry, streamWithFallback } from "../providers/registry.ts";
 import { ProviderSignIns } from "../providers/signin.ts";
 import type { AgentToolHost, ToolCall, ToolSchemaSpec } from "../providers/types.ts";
 import type { CoreFacade, CommandInfo, CoreRuntime, TurnCallbacks, TurnOutput, TurnRequest } from "./runtime.ts";
@@ -113,18 +113,19 @@ export class CoreAgent implements CoreFacade {
   protected get runtime() { return this.#runtime; }
   protected get modelsService() { return this.#models; }
 
-  protected async getContext(profile: string): Promise<ProfileContext> {
+  protected async getContext(profile: string, isolated = false): Promise<ProfileContext> {
     // Config edits in the database reach the next turn without a restart.
     const [config, auth] = await Promise.all([this.#runtime.config.get(profile), this.#getAuth()]);
-    const modules = this.#options.moduleMcp?.(profile, config) ?? [];
+    const modules = isolated ? [] : this.#options.moduleMcp?.(profile, config) ?? [];
+    const connect = !isolated && (this.#options.connectMcp ?? true);
     let ctx = this.#contexts.get(profile);
     if (ctx) {
       if (config !== ctx.config) {
         ctx.config = config;
         ctx.registry.useConfig(config);
       }
-      this.#useModuleTools(ctx);
-      const starts = ctx.mcp.useModules(modules, config.mcp_servers, this.#options.connectMcp ?? true);
+      if (!isolated) this.#useModuleTools(ctx);
+      const starts = ctx.mcp.useModules(modules, config.mcp_servers, connect);
       if (starts.length) await Promise.allSettled(starts);
       return ctx;
     }
@@ -142,7 +143,7 @@ export class CoreAgent implements CoreFacade {
     });
     this.#claudePool ??= registry.claude.pool;
     registry.claude.warmer.onEdge = (sessionId) => void this.#runtime.whenIdle(sessionId, () => this.#compactAtCacheEdge(profile, sessionId));
-    foldMemoryIntoSoul(profileHome);
+    if (!isolated) foldMemoryIntoSoul(profileHome);
     const skills = new SkillsStore(profileHome);
     const vault = this.#runtime.vault(profile);
 
@@ -197,10 +198,10 @@ export class CoreAgent implements CoreFacade {
     });
 
     ctx = { profile, profileHome, config, env, auth, registry, claudeResets: this.#claudeResets, skills, tools, mcp };
-    this.#useModuleTools(ctx);
+    if (!isolated) this.#useModuleTools(ctx);
     this.#contexts.set(profile, ctx);
 
-    if ((this.#options.connectMcp ?? true) && mcp.list().length > 0) {
+    if (connect && mcp.list().length > 0) {
       void mcp
         .startAll()
         .then(() => this.#runtime.emit("mcp_changed"))
@@ -338,11 +339,12 @@ export class CoreAgent implements CoreFacade {
   }
 
   #toolSpecs(request: TurnRequest, ctx: ProfileContext, specs: ToolSchemaSpec[], policy: TurnPolicy): ToolSchemaSpec[] {
-    if (policy.guest) return specs.filter(spec => policy.tools.has(spec.name));
+    if (policy.guest) return specs.filter(spec => policy.tools.has(spec.name) && (!policy.isolated || ctx.tools.registry.get(spec.name)?.source === "builtin"));
     return filterToolsForToolsets(specs, request.enabledToolsets, ctx.mcp.list().map((s) => s.name), this.#options.toolsets);
   }
 
   #sessionPrompt(request: TurnRequest, ctx: ProfileContext, policy: TurnPolicy): Promise<string> {
+    if (policy.guest && policy.isolated) return Promise.resolve(policy.instructions ?? "");
     const build = () => buildSystemPrompt({
       profileHome: request.profileHome,
       soul: policy.guest ? request.systemPrompt.split(OWNER_ONLY_MARK)[0]!.trimEnd() : request.systemPrompt,
@@ -402,29 +404,30 @@ export class CoreAgent implements CoreFacade {
   }
 
   async #prepareTurn(turn: TurnRequest) {
-    const ctx = await this.getContext(turn.profile);
-    const policy: TurnPolicy = this.#options.policy ? await this.#options.policy(turn, ctx.config) : { guest: false };
+    const policy: TurnPolicy = this.#options.policy ? await this.#options.policy(turn, await this.#runtime.config.get(turn.profile)) : { guest: false };
     const { guest } = policy;
     const request = guest ? { ...turn, enabledToolsets: [] } : turn;
-    const slash = await this.#handleSlashCommand(request, ctx, policy);
-    if (!slash && !guest) await this.#loadNamedSkills(request, ctx);
-    return { ctx, policy, request, slash };
+    const isolated = guest && policy.isolated;
+    const ctx = await this.getContext(turn.profile, isolated);
+    const slash = isolated ? null : await this.#handleSlashCommand(request, ctx, policy);
+    if (slash) return { reply: slash };
+    if (!guest) await this.#loadNamedSkills(request, ctx);
+    const { pick, preset } = await this.#models.turnPreset(request, ctx, guest);
+    const routes = isolated
+      ? this.#models.resolveRoutes(ctx).filter(isCompletionRoute)
+      : this.#models.resolveRoutes(ctx, pick.provider, pick.model);
+    if (routes.length === 0) {
+      const text = isolated ? "This chat needs an API model configured by the owner." : "no model provider is configured yet. check .env, auth.json, or claude-logins.";
+      return { reply: { text, outcome: "failure" as const } };
+    }
+    return { ctx, policy, request, isolated, pick, preset, routes };
   }
 
   async runTurn(turn: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
-    const { ctx, policy, request, slash } = await this.#prepareTurn(turn);
+    const prepared = await this.#prepareTurn(turn);
+    if (prepared.reply) return prepared.reply;
+    const { ctx, policy, request, isolated, pick, preset, routes } = prepared;
     const { guest } = policy;
-    if (slash) return slash;
-
-    const { pick, preset } = await this.#models.turnPreset(request, ctx, guest);
-    const routes = this.#models.resolveRoutes(ctx, pick.provider, pick.model);
-    if (routes.length === 0) {
-      return {
-        text: "no model provider is configured yet. check .env, auth.json, or claude-logins.",
-        outcome: "failure",
-      };
-    }
-
     const cwd = request.workdir || request.session.cwd || ctx.config.terminal?.cwd || process.cwd();
     // Read every turn rather than frozen in the prompt snapshot, so a later rule from the requester applies.
     const systemPrompt = [await span("build prompt", () => this.#sessionPrompt(request, ctx, policy)), guest ? "" : policy.turnInstructions].filter(Boolean).join("\n\n");
@@ -448,11 +451,12 @@ export class CoreAgent implements CoreFacade {
         agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, cwd, callbacks, policy) : undefined,
         executor: {
           // Enforce the guest allowlist even for calls the model invented. Owners may invoke deferred tools directly.
-          execute: (call: ToolCall, toolCtx) => callable.has(call.name) || !guest
+          execute: (call: ToolCall, toolCtx) => !guest || (callable.has(call.name) && (!isolated || ctx.tools.registry.get(call.name)?.source === "builtin"))
             ? ctx.tools.registry.call(call.name, call.arguments, toolCtx)
             : Promise.resolve({ error: `"${call.name}" isn't available here` }),
         },
         toolContext: {
+          restricted: isolated,
           profileName: request.profile,
           profileHome: request.profileHome,
           cwd,
@@ -497,6 +501,7 @@ export class CoreAgent implements CoreFacade {
       if (result.status === "paused") return { text: "", outcome: "cancelled", persisted: true, paused: true };
       const outcome = result.status === "completed" ? "success" : result.status === "interrupted" ? "cancelled" : "failure";
       if (outcome === "failure") {
+        if (isolated) return { text: "The chat could not complete this request.", outcome };
         const reason = result.error ?? (result.status === "max-turns" ? "Reached the tool-round limit" : result.status);
         return { text: `The turn failed: ${reason}`, outcome, persisted: false };
       }

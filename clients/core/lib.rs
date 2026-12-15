@@ -4,6 +4,7 @@
 mod auth;
 #[path = "transport.rs"]
 mod api;
+mod access;
 mod backend;
 mod config;
 #[allow(dead_code)]
@@ -164,6 +165,12 @@ pub fn start() {
     {
         let hash_handle = handle.clone();
         web_auth::on_page_hash_change(move |hash| {
+            if matches!(links::parse_auth_hash(&hash), Some(links::AuthLink::Setup(_))) {
+                if let Some(window) = web_sys::window() {
+                    let _ = window.location().reload();
+                }
+                return;
+            }
             hash_handle.update(move |s, tx| {
                 if s.screen == crate::state::Screen::Main {
                     s.open_address(&hash, tx);
@@ -264,7 +271,7 @@ fn setup_tray(handle: AppHandle<AppState>) -> Option<Tray> {
             "signout" => {
                 handle.show();
                 handle.focus();
-                handle.update(|s, _| s.sign_out());
+                handle.update(|s, tx| s.sign_out(tx));
             }
             "quit" => {
                 handle.quit();

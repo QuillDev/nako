@@ -24,6 +24,7 @@ use rune_kit::{
 pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
     match &s.modal {
         ActiveModal::None => {}
+        ActiveModal::Access(dialog) => super::settings::access::dialog(s, dialog, k, cx, layer),
 
         // 1. Chat search (Ctrl/Cmd+K): chats by title, archived ones too, then message matches.
         ActiveModal::Search => search_dialog(s, k, cx, layer),

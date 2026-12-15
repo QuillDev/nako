@@ -145,6 +145,11 @@ export function generateSessionId(now = new Date()): string {
   return `${stamp}_${randomBytes(4).toString("hex")}`;
 }
 
+/** A Portal chat keeps one sharing decision across all its handoffs. */
+export function publicationKey(row: Pick<SessionRow, "id" | "chat_id" | "profile_name">): string {
+  return `portal:published:${JSON.stringify([row.profile_name ?? "default", row.chat_id || row.id])}`;
+}
+
 export type TranscriptRow = Pick<MessageRow, "id" | "role" | "content" | "tool_calls" | "tool_call_id" | "tool_name" | "display_kind" | "finish_reason" | "reasoning" | "timestamp" | "sender_type" | "sender_id">;
 const transcriptFields = ["id", "role", "tool_calls", "tool_call_id", "tool_name", "display_kind", "finish_reason", "reasoning", "timestamp", "sender_type", "sender_id"] as const;
 
@@ -205,7 +210,21 @@ export class SessionStore {
       snoozed_until: null,
       woke_at: null,
     };
-    await this.#appDb.db.insertInto("sessions").values(row).execute();
+    if (row.source === "portal" && row.chat_id && row.chat_id !== "inbox" && !row.parent_session_id) {
+      await this.db.transaction().execute(async (db) => {
+        await db.insertInto("sessions").values(row).execute();
+        const store = new SessionStore({ ...this.#appDb, db });
+        const profile = row.profile_name ?? "default";
+        const role = await store.getKv(`portal:role:${profile}`);
+        const owner = row.user_id !== "member" && role === null;
+        const member = row.user_id === "member" && (role === "admin" || role === "user");
+        if (!owner && !member) return;
+        const sharing = await store.getKv(`portal:publish-default:${owner ? "default" : profile}`);
+        if (sharing === "1") await store.setKv(publicationKey(row), "1");
+      });
+    } else {
+      await this.db.insertInto("sessions").values(row).execute();
+    }
     return row;
   }
 

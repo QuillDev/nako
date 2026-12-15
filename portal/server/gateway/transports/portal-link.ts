@@ -9,6 +9,7 @@
 import { readThreadPage, readThreadStatus } from "../../../../agent/src/transcript/thread-page.ts";
 export { projectThread } from "../../../../agent/src/transcript/thread-page.ts";
 import { randomUUID } from "node:crypto";
+import { contextWindowFor } from "../../../../agent/src/providers/registry.ts";
 import { readBuildInfo } from "../../../../agent/src/build-info.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -65,6 +66,11 @@ export type PortalLinkOptions = {
 };
 
 export type PortalFile = { filename: string; content_type?: string; data: string };
+
+function memberThread(row: SessionRow) {
+  return row.source === "portal" && row.user_id === "member" && !!row.chat_id
+    && row.chat_id !== HOME_CHANNEL && !row.hidden && row.ended_at === null;
+}
 
 function readTrimmed(path: string): string | null {
   return existsSync(path) ? readFileSync(path, "utf8").trim() || null : null;
@@ -464,8 +470,8 @@ export class PortalLink {
     }));
   }
 
-  async #startTurn(chat: string, text: string, files: InboundFile[], id?: string, sender?: MessageSender): Promise<Record<string, unknown>> {
-    const profile = await this.#chatProfile(chat);
+  async #startTurn(chat: string, text: string, files: InboundFile[], id?: string, sender?: MessageSender, memberProfile?: string): Promise<Record<string, unknown>> {
+    const profile = memberProfile ?? await this.#chatProfile(chat);
     const existing = await this.runtime.findChat("portal", chat, profile);
     if (existing?.snoozed_until !== null && existing?.snoozed_until !== undefined) {
       await this.runtime.store.setSnoozedUntil(existing.id, null);
@@ -473,7 +479,7 @@ export class PortalLink {
       void this.#checkSnoozes();
     }
     const { accepted, done } = await this.runtime.acceptInbound(
-      { platform: "portal", chatId: chat, text, id, files, profile, userId: "owner", displayName: "you", sender },
+      { platform: "portal", chatId: chat, text, id, files, profile, userId: memberProfile ? "member" : "owner", displayName: "you", sender },
       this.sinkFor(chat),
     );
     void done.catch((error: unknown) => console.error(`portal: the turn in ${chat} failed`, error));
@@ -635,8 +641,68 @@ export class PortalLink {
         refusing(async () => rt.facade.setSessionModel(await this.#profileOf(String(session)), String(session), body)),
       active_turns: () => this.#activeTurns(),
       ...this.#voteMethods(),
+      ...this.#memberMethods(),
     };
     return methods;
+  }
+
+  // Separate calls keep older gateways from silently accepting member input as the owner.
+  #memberMethods() {
+    const rt = this.runtime;
+    const check = async (profile: string) => {
+      const role = await rt.store.getKv(`portal:role:${profile}`);
+      if ((role !== "user" && role !== "admin") || profile === "default" || !rt.profiles().includes(profile)) {
+        throw new ValueError("Member profile unavailable");
+      }
+    };
+    const thread = async (profile: string, id: string) => {
+      const row = await rt.store.liveSession(id);
+      if (!row || row.profile_name !== profile || !memberThread(row)) {
+        throw new ValueError("No such chat");
+      }
+      return row;
+    };
+    return {
+      member_profiles: () => ({ profile: rt.profile, profiles: rt.profiles() }),
+      member_sessions: async (profile: string, archived = false) => {
+        await check(profile);
+        const rows = await rt.store.listSessions({ source: "portal", profileName: profile, archived, limit: 300 });
+        return this.#listRows(rows.filter(memberThread));
+      },
+      member_model: async (profile: string, session?: string) => {
+        await check(profile);
+        // Model discovery can start local provider CLIs. Show only the configured route.
+        const row = session ? await thread(profile, session) : null;
+        const config = (await rt.config.get(profile)).model;
+        const model = row?.model ?? config?.default ?? "";
+        return {
+          model, provider: row?.provider ?? config?.provider ?? "", effort: config?.reasoning_effort,
+          speed: config?.service_tier === "priority" ? "fast" : config?.service_tier ?? "",
+          overridden: Boolean(row?.provider || row?.model), contextWindow: contextWindowFor(model),
+          efforts: [], speeds: [], providers: [], cacheRates6h: [],
+        };
+      },
+      member_edit: async (profile: string, session: string, key: string, value: unknown) => {
+        await check(profile);
+        const { id } = await thread(profile, session);
+        if (key === "title" && typeof value === "string") await rt.store.setTitle(id, value);
+        else if (key === "pin" && typeof value === "boolean") await rt.store.setPinned(id, value);
+        else if (key === "archive" && typeof value === "boolean") {
+          await rt.store.setArchived(id, value);
+          if (value) rt.emitThread({ event: "session_archived", profile, session: id });
+        } else throw new ValueError("Invalid chat update");
+        return id;
+      },
+      member_inbound: async (profile: string, session: string | null, text: string, clientId?: string) => {
+        await check(profile);
+        const body = text.trim();
+        if (!body || (/^(?:\/|!model(?:\s|$))/.test(body) && !(session && body === "/stop"))) throw new ValueError("Send text only");
+        const row = session === null
+          ? await rt.ensureChat("portal", randomUUID().replaceAll("-", ""), { profile, userId: "member" })
+          : await thread(profile, session);
+        return this.#startTurn(row.chat_id!, body, [], clientId, undefined, profile);
+      },
+    };
   }
 
   /** The gateway log and the owner's own thumbs in a portal chat. */
@@ -738,17 +804,23 @@ export class PortalLink {
 
   #settingsMethods() {
     const rt = this.runtime;
+    const ownerProfiles = async () => {
+      const profiles = rt.profiles();
+      const roles = await Promise.all(profiles.map(name => rt.store.getKv(`portal:role:${name}`)));
+      return { profile: rt.profile, profiles: profiles.filter((_, i) => roles[i] === null) };
+    };
     const signIns = () => {
       if (!rt.facade.signIns) throw new ValueError("Provider sign-in is unavailable");
       return rt.facade.signIns;
     };
     return {
-      profiles: () => ({ profile: rt.profile, profiles: rt.profiles() }),
+      profiles: ownerProfiles,
       use_profile: async (name: string) => {
+        if (await rt.store.getKv(`portal:role:${name}`) !== null) throw new ValueError("This profile belongs to a member");
         await refusing(() => rt.useProfile(String(name)));
         await rt.ensureChat("portal", HOME_CHANNEL, { title: CHANNELS[HOME_CHANNEL] });
         void this.#checkSnoozes();
-        return { profile: rt.profile, profiles: rt.profiles() };
+        return ownerProfiles();
       },
       models: (forceRefresh?: boolean) => rt.facade.models(rt.profile, forceRefresh === true),
       model: () => rt.facade.model(rt.profile),

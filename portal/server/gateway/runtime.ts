@@ -1,8 +1,10 @@
 /** Gateway runtime. Standalone callers use CoreRuntime directly. */
-import { CoreRuntime, type ActiveTurnSnapshot, type CoreFacade, type CoreRuntimeOptions } from "../../../agent/src/agent/runtime.ts";
+import { CoreRuntime, type ActiveTurnSnapshot, type CoreFacade, type CoreRuntimeOptions, type InboundMessage, type TurnSink } from "../../../agent/src/agent/runtime.ts";
 import { GatewayView } from "../../../agent/src/db/gateway-view.ts";
 import { VoteStore } from "../../../agent/src/db/votes.ts";
 import { AccessStore } from "../../../agent/src/db/access.ts";
+
+import { memberChat } from "./policy.ts";
 
 export * from "../../../agent/src/agent/runtime.ts";
 
@@ -36,6 +38,20 @@ export class NakoRuntime extends CoreRuntime {
     this.gatewayView = new GatewayView(this.store);
     this.votes = new VoteStore(this.store);
     this.access = new AccessStore(this.store);
+  }
+
+  // Steering an active turn skips the facade, so check before saving files, joining or relaying.
+  override async acceptInbound(message: InboundMessage, sink?: TurnSink) {
+    const profile = message.profile ?? this.profile;
+    if (await memberChat(this, profile, message.platform, message.userId ?? null, message.chatId)) {
+      const command = message.text.trim();
+      if (!message.profile || message.files?.length || message.sender || message.workdir || message.provider || message.model || message.preset ||
+          message.enabledToolsets || message.reasoningEffort ||
+          (command !== "/stop" && /^(?:\/|!model(?:\s|$))/.test(command))) throw new Error("Send text only");
+      const session = await this.findChat("portal", message.chatId, profile);
+      if (session && (session.user_id !== "member" || session.hidden)) throw new Error("Member chat unavailable");
+    }
+    return super.acceptInbound({ ...message, profile }, sink);
   }
 
   protected override sourcePolicy(platform: string) {

@@ -173,10 +173,10 @@ export class Hub {
     return this.backend("search_sessions", query);
   }
 
-  async sessions() {
+  async sessions(memberProfile?: string) {
     const rows: ListedSession[] = [];
     const inboxes = new Set<string>();
-    const raw = await this.backend("sessions");
+    const raw = memberProfile === undefined ? await this.backend("sessions") : await this.backend("member_sessions", memberProfile);
     for (const row of Array.isArray(raw) ? raw : []) {
       const session = String(field(row, "id") ?? "");
       this.titles.set(session, field(row, "title") || "");
@@ -197,7 +197,7 @@ export class Hub {
         finished: this.unread.has(session),
       });
     }
-    this.inboxes = inboxes;
+    if (memberProfile === undefined) this.inboxes = inboxes;
     return rows;
   }
 
@@ -207,8 +207,8 @@ export class Hub {
     }
   }
 
-  async archived() {
-    const raw = await this.backend("archived_sessions");
+  async archived(memberProfile?: string) {
+    const raw = memberProfile === undefined ? await this.backend("archived_sessions") : await this.backend("member_sessions", memberProfile, true);
     return (Array.isArray(raw) ? raw : []).map((row) => ({
       id: field(row, "id"),
       title: field(row, "title") || field(row, "preview") || "Untitled",
@@ -415,6 +415,18 @@ export class Hub {
     } else {
       ack = await this.backend("inbound", chat, body, files);
     }
+    return this.delivery(session, body, clientId, ack);
+  }
+
+  async memberSend(profile: string, session: string | null, text: string, clientId: string | null) {
+    const ack = await this.backend("member_inbound", profile, session, text, clientId);
+    if (!isRecord(ack) || typeof ack.session !== "string") throw new BadRequestError("Message not accepted");
+    const submitted = await this.delivery(session ?? ack.session, text, clientId, ack);
+    if (session === null) await this.broadcast({ kind: "sessions.changed" });
+    return { session: ack.session, ...submitted };
+  }
+
+  private async delivery(session: string, body: string, clientId: unknown, ack: unknown): Promise<Sent> {
     const ackRec = isRecord(ack) ? ack : {};
     const { delivery, session: acceptedIn } = ackRec;
     if (typeof acceptedIn === "string" && acceptedIn !== session) {

@@ -27,6 +27,16 @@ pub fn list_comment_watches() -> Call<Vec<CommentWatch>> {
     Call::new(Method::GET, path, Body::None)
 }
 
+pub fn list_context(query: ContextQuery) -> Call<Vec<ContextItem>> {
+    let mut path = "/api/context".to_owned();
+    let mut params = url::form_urlencoded::Serializer::new(String::new());
+    if let Some(value) = &query.q { params.append_pair("q", value); }
+    if let Some(value) = &query.before { params.append_pair("before", value); }
+    let query = params.finish();
+    if !query.is_empty() { path.push('?'); path.push_str(&query); }
+    Call::new(Method::GET, path, Body::None)
+}
+
 pub fn desktop_session(query: DesktopSessionQuery) -> Call<Raw> {
     let mut path = "/api/desktop/session".to_owned();
     let mut params = url::form_urlencoded::Serializer::new(String::new());
@@ -362,6 +372,15 @@ pub fn get_slack_judge() -> Call<SlackJudge> {
     Call::new(Method::GET, path, Body::None)
 }
 
+pub fn list_snapshots(query: SnapshotQuery) -> Call<Vec<SnapshotItem>> {
+    let mut path = "/api/snapshots".to_owned();
+    let mut params = url::form_urlencoded::Serializer::new(String::new());
+    if let Some(value) = &query.q { params.append_pair("q", value); }
+    let query = params.finish();
+    if !query.is_empty() { path.push('?'); path.push_str(&query); }
+    Call::new(Method::GET, path, Body::None)
+}
+
 pub fn list_timings(query: TimingsQuery) -> Call<TimingsPage> {
     let mut path = "/api/timings".to_owned();
     let mut params = url::form_urlencoded::Serializer::new(String::new());
@@ -383,6 +402,11 @@ pub fn get_usage(query: UsageQuery) -> Call<UsageData> {
     if let Some(value) = &query.provider { params.append_pair("provider", value); }
     let query = params.finish();
     if !query.is_empty() { path.push('?'); path.push_str(&query); }
+    Call::new(Method::GET, path, Body::None)
+}
+
+pub fn list_users() -> Call<PortalUsers> {
+    let path = "/api/users".to_owned();
     Call::new(Method::GET, path, Body::None)
 }
 
@@ -417,6 +441,11 @@ pub fn set_comment_judge(body: ModelSelection) -> Call<CommentJudge> {
 
 pub fn add_comment_watch(body: AddCommentWatch) -> Call<CommentWatch> {
     let path = "/api/comment-watch".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn publish_context(session: &str, body: Publication) -> Call<Publication> {
+    let path = format!("/api/context/{}", segment(session));
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 
@@ -557,6 +586,11 @@ pub fn cancel_mcp_signin(flow: &str) -> Call<Acknowledged> {
 
 pub fn set_owner_name(body: SetOwnerName) -> Call<OwnerName> {
     let path = "/api/me/name".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn set_publish_default(body: Publication) -> Call<Publication> {
+    let path = "/api/me/publishing".to_owned();
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 
@@ -758,8 +792,28 @@ pub fn set_slack_judge(body: SlackJudgeUpdate) -> Call<SlackJudge> {
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 
+pub fn share_snapshot(body: ShareSnapshot) -> Call<Publication> {
+    let path = "/api/snapshots".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
 pub fn reset_usage(body: UsageResetRequest) -> Call<UsageResetResult> {
     let path = "/api/usage/reset".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn invite_user(body: InviteUser) -> Call<InviteLink> {
+    let path = "/api/users/invite".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn revoke_user(profile: &str) -> Call<Acknowledged> {
+    let path = format!("/api/users/{}/revoke", segment(profile));
+    Call::new(Method::POST, path, Body::Json(Ok(b"{}".to_vec())))
+}
+
+pub fn change_role(profile: &str, body: ChangeRole) -> Call<Acknowledged> {
+    let path = format!("/api/users/{}/role", segment(profile));
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 

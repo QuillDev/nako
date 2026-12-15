@@ -318,9 +318,10 @@ pub enum BackendCmd {
 
     // Settings: Providers, Secrets, MCP, Desktops, Environments
     LoadProviders,
-    StartAgySignin(u64),
-    FinishAgySignin { attempt: String, code: String },
-    CancelAgySignin(String),
+    StartAccountSignin { form: u64, slug: String },
+    PollAccountSignin { slug: String, attempt: String },
+    FinishAccountSignin { slug: String, attempt: String, code: String },
+    CancelAccountSignin { slug: String, attempt: String },
     SetProviderKey {
         form: u64,
         slug: String,
@@ -668,8 +669,8 @@ pub enum BackendEvent {
         append: bool,
     },
     ProvidersLoaded(Option<Vec<ProviderInfo>>),
-    AgySigninStarted(u64, Result<contracts::AccountSigninPrompt, String>),
-    AgySigninFinished(String, Result<(), String>),
+    AccountSigninStarted(u64, String, Result<contracts::AccountSigninPrompt, String>),
+    AccountSigninProgress(String, Result<contracts::AccountSigninState, String>),
     CustomProviderSaved(u64, Result<(), String>),
     /// A picked icon shrunk to a small PNG, or why it couldn't be.
     ProviderIconLoaded(u64, Result<Vec<u8>, String>),
@@ -2572,31 +2573,41 @@ async fn run_worker(
                 }
             }
 
-            BackendCmd::StartAgySignin(form) => {
+            BackendCmd::StartAccountSignin { form, slug } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
                         let body = contracts::AccountSigninStart { target: None };
-                        let result = c.call(api::start_account_signin("antigravity", body)).await;
-                        emit(BackendEvent::AgySigninStarted(form, result));
+                        let result = c.call(api::start_account_signin(&slug, body)).await;
+                        emit(BackendEvent::AccountSigninStarted(form, slug, result));
                     });
                 }
             }
-            BackendCmd::FinishAgySignin { attempt, code } => {
+            BackendCmd::PollAccountSignin { slug, attempt } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        let result = c.call(api::get_account_signin(&slug, &attempt)).await;
+                        emit(BackendEvent::AccountSigninProgress(attempt, result));
+                    });
+                }
+            }
+            BackendCmd::FinishAccountSignin { slug, attempt, code } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
                         let body = contracts::AccountSigninCode { code };
-                        let call = api::finish_account_signin("antigravity", &attempt, body);
-                        let result = c.call_timeout(call, Some(100)).await.map(|_| ());
-                        emit(BackendEvent::AgySigninFinished(attempt, result));
+                        let call = api::finish_account_signin(&slug, &attempt, body);
+                        let result = c.call_timeout(call, Some(100)).await
+                            .map(|result| contracts::AccountSigninState::Done { result });
+                        emit(BackendEvent::AccountSigninProgress(attempt, result));
                     });
                 }
             }
-            BackendCmd::CancelAgySignin(attempt) => {
+            BackendCmd::CancelAccountSignin { slug, attempt } => {
                 if let Some(c) = creds.clone() {
                     spawn_task(async move {
-                        let _ = c.call(api::cancel_account_signin("antigravity", &attempt)).await;
+                        let _ = c.call(api::cancel_account_signin(&slug, &attempt)).await;
                     });
                 }
             }

@@ -92,6 +92,7 @@ pub fn start() {
         ],
         poll: Some(|s, now, tx| {
             s.poll_desktops(tx);
+            s.poll_account_signin(now);
             let feedback_changed = s.poll_feedback(now);
             let video_changed = s.poll_video(tx);
             s.finish_preview_decode(tx)

@@ -1118,7 +1118,18 @@ pub fn is_image_path(path: &str) -> bool {
 }
 
 pub fn is_video_path(path: &str) -> bool {
-    path.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("mp4"))
+    video_format(path).is_some()
+}
+
+pub fn video_format(path: &str) -> Option<(&'static str, &'static str)> {
+    let (_, ext) = path.rsplit_once('.')?;
+    if ext.eq_ignore_ascii_case("mp4") {
+        Some(("video/mp4", "mp4"))
+    } else if ext.eq_ignore_ascii_case("mov") {
+        Some(("video/quicktime", "mov"))
+    } else {
+        None
+    }
 }
 
 /// Plain-text files whose first lines make a readable preview.

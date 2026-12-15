@@ -786,7 +786,7 @@ fn render_block(
                     },
                 );
 
-            if images.len() > 1 {
+            if images.len() > 1 || images.first().is_some_and(|p| crate::model::is_video_path(p)) {
                 bubble = bubble.w_full();
             }
             if !body.is_empty() {

@@ -661,8 +661,10 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         .w_full()
         .center_y()
         .gap(6.0)
-        .px(6.0)
-        .py(4.0)
+        .pl(4.0)
+        .pr(1.0)
+        .pt(4.0)
+        .pb(1.0)
         .child(left_controls)
         .child(el().grow(1.0))
         .child(right_btns);

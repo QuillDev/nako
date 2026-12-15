@@ -390,6 +390,9 @@ pub struct SettingsState {
     form: u64,
     // General
     pub name_input: TextEdit,
+    pub editing_server: bool,
+    pub server_input: TextEdit,
+    pub build_copy: rune_kit::CopyButtonState,
     // Account
     pub passkeys: Vec<Passkey>,
     pub passkeys_loaded: bool,
@@ -1011,6 +1014,32 @@ impl AppState {
         self.send_cmd(BackendCmd::CancelSignIn);
     }
 
+    pub fn save_server(&mut self, _tx: &mut Tx) {
+        let raw = self.settings.server_input.text.trim();
+        let origin = normalize_origin(raw);
+        if raw.split_once("://").is_some_and(|(scheme, _)| !matches!(scheme, "http" | "https"))
+            || !url::Url::parse(&origin).is_ok_and(|url| url.has_host() && matches!(url.scheme(), "http" | "https"))
+        {
+            self.settings.page_error = Some("Enter a valid portal server URL.".into());
+            return;
+        }
+        self.settings.editing_server = false;
+        self.settings.page_error = None;
+        if origin == self.origin_str() {
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Err(err) = _tx.open_url_same_tab(&origin) {
+            self.settings.page_error = Some(err.to_string());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.sign_out();
+            self.origin_input = TextEdit::new(origin);
+            self.start_browser_signin();
+        }
+    }
+
     pub fn change_server(&mut self) {
         self.signing_in = false;
         self.send_cmd(BackendCmd::CancelSignIn);
@@ -1099,7 +1128,7 @@ impl AppState {
             self.close_modal();
             return true;
         }
-        count != self.settings.feedback.len()
+        self.settings.build_copy.poll(now) || count != self.settings.feedback.len()
     }
 
     pub fn setting_result(&mut self, setting: Setting, result: Result<(), String>, tx: &mut Tx) {
@@ -2199,6 +2228,7 @@ impl AppState {
         }
         match page {
             SettingsPage::General => {
+                self.settings.editing_server = false;
                 let name = self
                     .me
                     .as_ref()

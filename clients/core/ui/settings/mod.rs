@@ -8,6 +8,7 @@ mod observability;
 use crate::backend::{BackendCmd, BackendEvent, Setting};
 use crate::config::ThemePref;
 use crate::icons;
+use crate::model::{build_commit, build_kind, is_semver_core};
 use crate::state::{AppState, Feedback, SettingsPage};
 use crate::ui::{is_phone, page_header, page_header_with_back, skeleton};
 use nako_rune_ui::TextInput;
@@ -374,6 +375,104 @@ fn save_name(s: &mut AppState, tx: &mut rune::Tx) {
     }
 }
 
+fn server_row(s: &AppState, k: &Kit) -> El {
+    let mut controls = row().grow(1.0).min_w(0.0).justify_end().center_y().gap(6.0);
+    if s.settings.editing_server {
+        controls = controls
+            .child(el().grow(1.0).min_w(0.0).child(
+                TextInput::new("settings-server-input", &s.settings.server_input)
+                    .width(None)
+                    .label("Portal server URL")
+                    .input_mode(rune::InputMode::Url)
+                    .on_edit(|s: &mut AppState| &mut s.settings.server_input)
+                    .on_change(|s, _| s.settings.page_error = None)
+                    .on_submit(AppState::save_server)
+                    .build(k),
+            ))
+            .child(
+                IconButton::new(&icons::CLOSE)
+                    .variant(IconButtonVariant::Ghost)
+                    .label("Cancel server edit")
+                    .on_press(|s: &mut AppState| {
+                        s.settings.editing_server = false;
+                        s.settings.page_error = None;
+                    })
+                    .build(k),
+            )
+            .child(
+                IconButton::new(&icons::CHECK)
+                    .variant(IconButtonVariant::Ghost)
+                    .label("Change server")
+                    .on_press(AppState::save_server)
+                    .build(k),
+            );
+    } else {
+        controls = controls
+            .child(text(s.origin_str()).font(k.ty.mono).color(k.c.text_base).min_w(0.0).truncate())
+            .child(
+                IconButton::new(&icons::PENCIL)
+                    .variant(IconButtonVariant::Ghost)
+                    .label("Edit portal server")
+                    .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                        s.settings.server_input = rune::TextEdit::new(s.origin_str());
+                        s.settings.editing_server = true;
+                        tx.focus_when_shown("settings-server-input", false);
+                    })
+                    .build(k),
+            );
+    }
+    control_row(text("Portal server").font(k.ty.text_small).color(k.c.text_muted), controls)
+}
+
+fn build_row(s: &AppState, k: &Kit) -> El {
+    let Some(agent) = &s.agent else {
+        return kv_row("Nako build", "disconnected", k);
+    };
+    let version = agent.version.as_str();
+    let repo = env!("CARGO_PKG_REPOSITORY");
+    let release = version.strip_prefix(['v', 'V']).unwrap_or(version);
+    let (label, value, kind, url) = if let Some(sha) = build_commit(version) {
+        let channel = build_kind(version).unwrap_or("Local").trim_end_matches(" build");
+        (format!("{channel} {}", &sha[..7]), sha, "commit", format!("{repo}/commit/{sha}"))
+    } else if is_semver_core(release) {
+        let tag = format!("v{release}");
+        (tag, release, "release", format!("{repo}/releases/tag/v{release}"))
+    } else {
+        return kv_row("Nako build", version, k);
+    };
+    let value = value.to_owned();
+    let copy_icon = if s.settings.build_copy.is_copied() {
+        icon(&icons::CHECK, 14.0).color(k.c.success.icon)
+    } else {
+        icon(&icons::COPY, 14.0).color(k.c.icon_muted)
+    };
+    let controls = row().center_y()
+        .child(
+            Button::new(label)
+                .help(format!("Copy {kind}"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .trailing(copy_icon)
+                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                    tx.copy(value.clone());
+                    s.settings.build_copy.trigger_tx(1.5, tx);
+                    tx.announce("Copied", rune::LiveRegion::Polite);
+                })
+                .build(k),
+        )
+        .child(
+            IconButton::new(&icons::EXTERNAL)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .label(format!("Open {kind} on GitHub"))
+                .on_press(move |_: &mut AppState, tx: &mut rune::Tx| {
+                    let _ = tx.open_url(&url);
+                })
+                .build(k),
+        );
+    control_row(text("Nako build").font(k.ty.text_small).color(k.c.text_muted), controls)
+}
+
 fn general_page(s: &AppState, k: &Kit) -> El {
     let theme_idx = match s.config.theme {
         ThemePref::System => 0,
@@ -416,20 +515,6 @@ fn general_page(s: &AppState, k: &Kit) -> El {
                 .build(k),
         );
 
-    let build = s
-        .agent
-        .as_ref()
-        .map(|a| format!("{} ({})", a.version, a.build))
-        .unwrap_or_else(|| "disconnected".to_owned());
-
-    let conn_status = if s.connected && s.linked {
-        "connected"
-    } else if s.connected {
-        "linking..."
-    } else {
-        "offline"
-    };
-
     col()
         .w_full()
         .gap(6.0)
@@ -437,21 +522,12 @@ fn general_page(s: &AppState, k: &Kit) -> El {
         .child(setting_row("Your name", k, name_control))
         .children(action_error(feedback, k))
         .child(section_heading("Server & client", k))
-        .child(kv_row("Portal server", s.origin_str(), k))
-        .child(kv_row("Nako build", build, k))
-        .child(kv_row("Connection", conn_status, k))
+        .child(server_row(s, k))
+        .child(build_row(s, k))
         .child(
             row()
                 .w_full()
-                .gap(8.0)
                 .pt(6.0)
-                .child(
-                    Button::new("Change server")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut AppState| s.change_server())
-                        .build(k),
-                )
                 .child(
                     Button::new("Sign out")
                         .variant(ButtonVariant::Ghost)

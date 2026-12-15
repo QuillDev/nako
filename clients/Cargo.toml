@@ -4,6 +4,7 @@ version = "0.1.0-canary.1"
 edition = "2024"
 license = "MIT"
 description = "Native desktop client for Nako Portal built with Rune"
+repository = "https://github.com/QuillDev/nako"
 
 [lib]
 path = "core/lib.rs"

@@ -138,15 +138,9 @@ fn active_popup_items(s: &AppState) -> Vec<ComposerPopupItem> {
 }
 
 fn last_token_starting_with(text: &str, sigil: char) -> Option<(usize, &str)> {
-    if text.ends_with(char::is_whitespace) {
-        return None;
-    }
-    let start = text
-        .rfind(char::is_whitespace)
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let token = &text[start..];
-    token.strip_prefix(sigil).map(|rest| (start, rest))
+    let token = text.rsplit(char::is_whitespace).next()?;
+    let rest = token.strip_prefix(sigil)?;
+    Some((text.len() - token.len(), rest))
 }
 
 fn apply_popup_item(s: &mut AppState, item: &ComposerPopupItem) {

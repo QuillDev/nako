@@ -3206,6 +3206,11 @@ impl AppState {
         let mut attached = false;
         if !content.files().is_empty() {
             self.add_attachments(content.files());
+            if let [file] = content.files()
+                && file.file_name().is_some_and(|name| name == content.text())
+            {
+                return true;
+            }
             attached = true;
         } else if let Some(img) = content.image() {
             #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]

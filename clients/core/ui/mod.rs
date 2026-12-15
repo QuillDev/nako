@@ -223,6 +223,14 @@ fn show_sidebar(s: &AppState, width: f32) -> bool {
     s.sidebar_open && (!s.files_open() || width >= BOTH_SIDEBARS_WIDTH)
 }
 
+fn sidebar_toggle(k: &Kit, label: &'static str) -> El {
+    IconButton::new(&icons::PANEL_LEFT)
+        .variant(IconButtonVariant::Ghost)
+        .label(label)
+        .on_press(toggle_chats)
+        .build(k)
+}
+
 fn toggle_chats(s: &mut AppState, tx: &mut Tx) {
     if !s.chat_files.docked {
         return s.toggle_sidebar(tx);
@@ -446,13 +454,7 @@ pub fn page_header_with_back(
         .fill(k.c.bg_base);
 
     if !sidebar_visible {
-        bar = bar.leading(
-            IconButton::new(&icons::CHEVRON_RIGHT)
-                .variant(IconButtonVariant::Ghost)
-                .label("Show chats")
-                .on_press(toggle_chats)
-                .build(k),
-        );
+        bar = bar.leading(sidebar_toggle(k, "Show chats"));
     }
 
     bar = bar.tabs(

@@ -8,11 +8,11 @@ use crate::model::{
 };
 use crate::state::{ActiveModal, ActivePopover, ActiveRoute, AppState, SettingsPage};
 use crate::theme::group_color;
-use crate::ui::{avatar_el, skeleton};
+use crate::ui::{sidebar_toggle, skeleton};
 use rune::{Color, Cx, El, TextStyle, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, MenuItem, Placement, Popover, Sidebar, SidebarRow,
-    context_menu,
+    WindowTitlebar, context_menu,
 };
 
 pub const SIDEBAR_WIDTH: f32 = 256.0;
@@ -25,46 +25,13 @@ pub fn view(
     phone: bool,
     width: f32,
 ) -> El {
-    let insets = cx.chrome_insets();
     let safe = cx.safe_area();
-    let top_pad = if phone {
-        10.0 + safe[0]
-    } else if insets.leading > 0.0 {
-        insets.height.max(36.0) + 4.0
-    } else {
-        10.0 + safe[0]
-    };
-
-    // Portal web sidebar top bar: Avatar + "Nako" + New Chat (+) + Hide chats (< on desktop).
-    let mut top_bar = row()
-        .key("sidebar-top-bar")
-        .w_full()
-        .center_y()
-        .gap(6.0)
-        .pl(4.0)
-        .child(avatar_el(s, 22.0))
-        .child(
-            text("Nako")
-                .font(k.ty.body_medium)
-                .color(k.c.text_base)
-                .grow(1.0),
-        )
-        .child(
-            IconButton::new(&icons::PLUS)
-                .variant(IconButtonVariant::Ghost)
-                .label("New chat")
-                .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.open_new_chat(tx))
-                .build(k),
-        );
-    if !phone {
-        top_bar = top_bar.window_drag().child(
-            IconButton::new(&icons::CHEVRON_LEFT)
-                .variant(IconButtonVariant::Ghost)
-                .label("Hide chats")
-                .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.toggle_sidebar(tx))
-                .build(k),
-        );
-    }
+    let new_chat = SidebarRow::new("New chat")
+        .icon(&icons::PLUS)
+        .height(32.0)
+        .on_select(AppState::open_new_chat)
+        .build(k)
+        .key("sidebar-new-chat");
 
     // Full-width quiet Find button row.
     let shortcut_hint = if cfg!(target_os = "macos") {
@@ -110,10 +77,22 @@ pub fn view(
         .label("Chats")
         .inset(8.0)
         .header_gap(4.0)
-        .header_padding(top_pad, 6.0)
-        .row_gap(2.0)
-        .header(top_bar)
-        .header(find_row);
+        .header_padding(if phone { 10.0 + safe[0] } else { 0.0 }, 6.0)
+        .row_gap(2.0);
+    if !phone {
+        let mut insets = cx.chrome_insets();
+        insets.trailing = 0.0;
+        sb = sb.header(
+            WindowTitlebar::from_insets(insets)
+                .key("sidebar-top-bar")
+                .height(insets.height.max(46.0))
+                .leading_padding(4.0)
+                .fill(k.c.bg_base)
+                .leading(sidebar_toggle(k, "Hide chats"))
+                .build(k),
+        );
+    }
+    sb = sb.header(new_chat).header(find_row);
 
     // Notifications & Docs always sit quietly at the top of the list.
     if let Some(inbox) = buckets.inbox {

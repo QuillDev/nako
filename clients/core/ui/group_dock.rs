@@ -83,10 +83,7 @@ pub(super) fn top_section(s: &AppState, reduced_motion: bool, k: &Kit) -> Option
 
     if expanded {
         let mut list = col().w_full();
-        for (idx, thread) in active.iter().enumerate() {
-            if idx > 0 {
-                list = list.child(el().w_full().h(1.0).fill(k.c.border_base.alpha(0.5)));
-            }
+        for thread in &active {
             list = list.child(thread_row(thread, data.now, k));
         }
         if active.is_empty() {
@@ -105,17 +102,13 @@ pub(super) fn top_section(s: &AppState, reduced_motion: bool, k: &Kit) -> Option
                     .px(12.0)
                     .py(5.0)
                     .fill(k.c.layer_02.alpha(0.45))
-                    .border_sides([1.0, 0.0, 1.0, 0.0], k.c.border_base.alpha(0.6))
                     .child(
                         text("Archived & background")
                             .font(k.ty.small)
                             .color(k.c.text_muted),
                     ),
             );
-            for (idx, thread) in archived.iter().enumerate() {
-                if idx > 0 {
-                    list = list.child(el().w_full().h(1.0).fill(k.c.border_base.alpha(0.5)));
-                }
+            for thread in &archived {
                 list = list.child(thread_row(thread, data.now, k));
             }
         }
@@ -176,7 +169,7 @@ fn addon_header(
         .focusable(true)
         .grow(1.0)
         .min_w(0.0)
-        .h(34.0)
+        .h(44.0)
         .center_y()
         .gap(8.0)
         .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.toggle_group_dock_list(tx))
@@ -272,7 +265,7 @@ fn addon_header(
             })
             .focusable(true)
             .size(24.0, 24.0)
-            .radius(6.0)
+            .radius(12.0)
             .center()
             .hover_fill(k.c.hover)
             .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.toggle_group_dock_list(tx))
@@ -291,10 +284,11 @@ fn addon_header(
 
     row()
         .w_full()
-        .h(34.0)
+        .h(44.0)
         .center_y()
         .gap(8.0)
-        .px(14.0)
+        .pl(17.0)
+        .pr(10.0)
         .fill(k.c.layer_02.alpha(0.55))
         .hover_fill(if expanded {
             k.c.layer_02.alpha(0.55)
@@ -360,7 +354,7 @@ fn thread_row(thread: &GroupThread, now: f64, k: &Kit) -> El {
         .gap(10.0)
         .on_press(move |s: &mut AppState, tx: &mut rune::Tx| s.open_mini_thread(tid_mini.clone(), tx))
         .child(
-            el().pt(5.0).child(
+            el().pt(3.0).child(
                 el().size(6.0, 6.0)
                     .radius(3.0)
                     .fill(status_dot_color(thread.status, k)),
@@ -374,7 +368,7 @@ fn thread_row(thread: &GroupThread, now: f64, k: &Kit) -> El {
         .label(format!("Open {} in full view", thread.title))
         .focusable(true)
         .size(24.0, 24.0)
-        .radius(6.0)
+        .radius(12.0)
         .center()
         .hover_fill(k.c.hover)
         .on_press(move |s: &mut AppState, tx: &mut rune::Tx| s.open_session(tid_open.clone(), tx))
@@ -384,7 +378,8 @@ fn thread_row(thread: &GroupThread, now: f64, k: &Kit) -> El {
         .w_full()
         .center_y()
         .gap(6.0)
-        .px(12.0)
+        .pl(19.0)
+        .pr(10.0)
         .py(8.0)
         .hover_fill(k.c.hover)
         .child(main_btn)

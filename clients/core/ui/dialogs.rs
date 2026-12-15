@@ -7,7 +7,7 @@ use crate::model::{
     update_label,
 };
 use crate::state::{
-    ActiveModal, ActivePopover, AgySignin, AppState, ModelConfirmState, SearchRow, SearchSection, short_model_name,
+    ActiveModal, ActivePopover, AccountSignin, AppState, ModelConfirmState, SearchRow, SearchSection, short_model_name,
 };
 use crate::theme::{danger_submit_kit, group_color};
 use crate::ui::modal::Modal;
@@ -659,7 +659,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .footer(row().w_full())
                 .build(k, cx, layer);
         }
-        ActiveModal::AgySignin(step) => agy_signin_dialog(s, step, k, cx, layer),
+        ActiveModal::AccountSignin { slug, step } => account_signin_dialog(s, slug, step, k, cx, layer),
 
         // 8. Add provider picker dialog
         ActiveModal::AddProvider => {
@@ -976,70 +976,101 @@ fn preset_row(
         .child(select)
 }
 
-fn agy_signin_dialog(
+fn account_signin_dialog(
     s: &AppState,
-    step: &AgySignin,
+    slug: &str,
+    step: &AccountSignin,
     k: &Kit,
     cx: &Cx<AppState>,
     layer: &mut Vec<El>,
 ) {
     let mut body = col().w_full().gap(12.0);
     let mut footer = row().w_full().center_y().justify_end().gap(8.0);
+    let google = slug == "antigravity";
     let message = match step {
-        AgySignin::Starting(_) => "Getting your Google sign-in link…",
-        AgySignin::Finishing(_) => "Checking your sign-in…",
-        AgySignin::Failed(error) => {
+        AccountSignin::Starting(_) => "Getting your sign-in link…",
+        AccountSignin::Finishing(_) => "Checking your sign-in…",
+        AccountSignin::Failed(error) => {
+            let slug = slug.to_owned();
             footer = footer.child(
                 Button::new("Try again")
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Large)
-                    .on_press(|s: &mut AppState| s.start_agy_signin())
-                    .build(k).key("agy-retry"),
+                    .on_press(move |s: &mut AppState| s.start_account_signin(slug.clone()))
+                    .build(k).key("signin-retry"),
             );
             error.as_str()
         }
-        AgySignin::Ready { opened, .. } => {
+        AccountSignin::Device { code, .. } => {
+            body = body.child(
+                row().key("signin-device-code").center_y().gap(8.0)
+                    .child(text(code).font(k.ty.ui_medium).color(k.c.text_base))
+                    .child(CopyButton::new(code.clone()).label("Copy code").build(k)),
+            );
             footer = footer.child(
-                Button::new(if *opened { "Reopen Google" } else { "Sign in with Google" })
+                Button::new("Open sign-in page")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Large)
+                    .leading(icon(&icons::EXTERNAL, 13.0).color(k.c.submit_icon))
+                    .on_press(AppState::open_account_link)
+                    .build(k).key("signin-open"),
+            );
+            "Enter this code on the sign-in page. We’ll check for approval automatically."
+        }
+        AccountSignin::Paste { opened, .. } => {
+            let label = match (google, opened) {
+                (true, true) => "Reopen Google",
+                (true, false) => "Sign in with Google",
+                (false, true) => "Reopen page",
+                (false, false) => "Open sign-in page",
+            };
+            footer = footer.child(
+                Button::new(label)
                     .variant(if *opened { ButtonVariant::Ghost } else { ButtonVariant::Submit })
                     .control_size(ControlSize::Large)
                     .leading(icon(&icons::EXTERNAL, 13.0).color(if *opened { k.c.icon_base } else { k.c.submit_icon }))
-                    .on_press(AppState::open_agy_google)
-                    .build(k).key("agy-open"),
+                    .on_press(AppState::open_account_link)
+                    .build(k).key("signin-open"),
             );
             if *opened {
                 footer = footer.child(
                     Button::new("Finish sign-in")
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Large)
-                        .disabled(s.settings.agy_code.text.trim().is_empty())
-                        .on_press(|s: &mut AppState| s.finish_agy_signin())
-                        .build(k).key("agy-finish"),
+                        .disabled(s.settings.signin_code.text.trim().is_empty())
+                        .on_press(|s: &mut AppState| s.finish_account_signin())
+                        .build(k).key("signin-finish"),
                 );
-                "Paste the code from Google or the full callback URL."
-            } else {
+                if google {
+                    "Paste the code from Google or the full callback URL."
+                } else {
+                    "Paste the authorization code from the sign-in page."
+                }
+            } else if google {
                 "Sign in with Google, then come back here with the code. All profiles use this account."
+            } else {
+                "Sign in, then come back here with the authorization code."
             }
         }
     };
-    body = body.child(if matches!(step, AgySignin::Failed(_)) {
+    body = body.child(if matches!(step, AccountSignin::Failed(_)) {
         inline_error(message, k)
     } else {
         text(message).font(k.ty.text_small).color(k.c.text_muted).wrap()
     });
-    if matches!(step, AgySignin::Ready { opened: true, .. }) {
+    if matches!(step, AccountSignin::Paste { opened: true, .. }) {
         body = body.child(
-            TextInput::new("agy-code", &s.settings.agy_code)
+            TextInput::new("signin-code", &s.settings.signin_code)
                 .width(None)
-                .placeholder("Code or callback URL")
-                .label("Google authorization code or callback URL")
+                .placeholder(if google { "Code or callback URL" } else { "Authorization code" })
+                .label(if google { "Google authorization code or callback URL" } else { "Authorization code" })
                 .secure()
-                .on_edit(|s: &mut AppState| &mut s.settings.agy_code)
-                .on_submit(|s: &mut AppState, _| s.finish_agy_signin())
+                .on_edit(|s: &mut AppState| &mut s.settings.signin_code)
+                .on_submit(|s: &mut AppState, _| s.finish_account_signin())
                 .build(k),
         );
     }
-    Modal::new("agy-signin", "Google Antigravity")
+    Modal::new("account-signin", s.signin_title(slug))
         .width(440.0)
         .child(body)
         .footer(footer)
@@ -1070,7 +1101,8 @@ fn build_provider_detail_dialog(
     );
     body = body.child(hdr);
 
-    if let Some(ref accounts) = prov.accounts {
+    if prov.accounts.is_some() || prov.kind == ProviderKind::Signin || prov.login.is_some() {
+        let accounts = prov.accounts.as_deref().unwrap_or_default();
         let mut alist = col().w_full().gap(4.0);
         if accounts.is_empty() {
             alist = alist.child(
@@ -1150,15 +1182,12 @@ fn build_provider_detail_dialog(
         }
         body = body.child(alist);
 
-        let url = format!("{}/#/settings/providers", s.origin_str());
+        let slug = prov.slug.clone();
         footer_row = footer_row.justify_end().child(
-            Button::new("Add an account in browser")
+            Button::new("Add an account")
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Large)
-                .leading(icon(&icons::EXTERNAL, 13.0).color(k.c.icon_base))
-                .on_press(move |_: &mut AppState, tx: &mut rune::Tx| {
-                    let _ = tx.open_url(&url);
-                })
+                .on_press(move |s: &mut AppState| s.start_account_signin(slug.clone()))
                 .build(k),
         );
     } else if prov.kind == ProviderKind::Key {
@@ -1287,23 +1316,10 @@ fn build_provider_detail_dialog(
                 );
         }
     } else {
-        let url = format!("{}/#/settings/providers", s.origin_str());
-        body = body.child(
-            text("Manage account sign-in for this provider in your browser.")
-                .font(k.ty.text_small)
-                .color(k.c.text_muted)
-                .wrap(),
-        );
-        footer_row = footer_row.justify_end().child(
-            Button::new("Open in browser")
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Large)
-                .leading(icon(&icons::EXTERNAL, 13.0).color(k.c.submit_icon))
-                .on_press(move |_: &mut AppState, tx: &mut rune::Tx| {
-                    let _ = tx.open_url(&url);
-                })
-                .build(k),
-        );
+        let command = prov.command.as_deref().filter(|cmd| !cmd.is_empty());
+        let message = command.map_or_else(|| "Sign-in is unavailable for this provider.".to_owned(),
+            |cmd| format!("Run {cmd} on the host to sign in."));
+        body = body.child(text(message).font(k.ty.text_small).color(k.c.text_muted).wrap());
     }
 
     Modal::new("provider-detail-dialog", &prov.label)

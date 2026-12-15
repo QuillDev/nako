@@ -2,7 +2,8 @@ use crate::backend::{
     BackendBridge, BackendCmd, BackendEvent, DesktopAction, MessageDelivery, Setting, UploadFile, sent_image_url,
 };
 use crate::contracts::{
-    self, ApprovalParams, ChatStatus, CustomProviderInput, GroupStatus, ProviderKind, RequestAnswer, ToolState, UpdateGroup,
+    self, AccountSigninPrompt, AccountSigninState, ApprovalParams, ChatStatus, CustomProviderInput, GroupStatus,
+    ProviderKind, RequestAnswer, ToolState, UpdateGroup,
 };
 use crate::config::{AppConfig, DEFAULT_ORIGIN, ThemePref, normalize_origin};
 use crate::dictation::append_transcript;
@@ -143,11 +144,35 @@ pub struct LightboxItem {
 }
 
 #[derive(Clone, Debug)]
-pub enum AgySignin {
+pub enum AccountSignin {
     Starting(u64),
-    Ready { attempt: String, url: String, opened: bool },
+    Paste { attempt: String, url: String, opened: bool },
+    Device {
+        attempt: String,
+        url: String,
+        code: String,
+        interval: f64,
+        poll_at: Option<f64>,
+    },
     Finishing(String),
     Failed(String),
+}
+
+impl AccountSignin {
+    fn attempt(&self) -> Option<&str> {
+        match self {
+            Self::Paste { attempt, .. } | Self::Device { attempt, .. } | Self::Finishing(attempt) => Some(attempt),
+            Self::Starting(_) | Self::Failed(_) => None,
+        }
+    }
+
+    fn schedule_poll(&mut self, tx: &mut Tx) {
+        if let Self::Device { interval, poll_at, .. } = self {
+            let due = tx.clock() + *interval;
+            *poll_at = Some(due);
+            tx.wake_at(due);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -178,7 +203,7 @@ pub enum ActiveModal {
         slug: String,
         replacing: bool,
     },
-    AgySignin(AgySignin),
+    AccountSignin { slug: String, step: AccountSignin },
     Confirmed {
         key: &'static str,
         width: f32,
@@ -417,8 +442,8 @@ pub struct SettingsState {
     // Providers
     pub providers: Option<Vec<ProviderInfo>>,
     pub providers_unavailable: bool,
-    agy_form: u64,
-    pub agy_code: TextEdit,
+    signin_form: u64,
+    pub signin_code: TextEdit,
     pub provider_key_input: TextEdit,
     pub provider_key_revealed: bool,
     pub add_provider_filter: TextEdit,
@@ -993,7 +1018,7 @@ impl AppState {
     }
 
     pub fn sign_out(&mut self) {
-        self.close_agy_signin();
+        self.close_account_signin();
         self.reset_modules();
         self.clear_usage();
         self.config.cookie = None;
@@ -1031,7 +1056,7 @@ impl AppState {
 
     fn confirm(&mut self, message: &'static str, tx: &mut Tx) {
         let (key, title, width) = match &self.modal {
-            ActiveModal::AgySignin(_) => ("agy-signin", "Google Antigravity", 440.0),
+            ActiveModal::AccountSignin { slug, .. } => ("account-signin", self.signin_title(slug), 440.0),
             ActiveModal::EditPreset(_) => ("preset-editor-dialog", "Model preset", 480.0),
             ActiveModal::NewSecret { .. } => ("new-secret-dialog", "Add secret", 420.0),
             ActiveModal::SecretDetail { name, .. } => ("secret-detail-dialog", name.as_str(), 440.0),
@@ -1053,7 +1078,7 @@ impl AppState {
         let back_to_presets = matches!(self.modal, ActiveModal::EditPreset(_))
             && std::mem::take(&mut self.settings.preset_editor_from_manage);
         // Closing an active sign-in cancels the attempt. It has already succeeded.
-        if !matches!(self.modal, ActiveModal::AgySignin(_)) {
+        if !matches!(self.modal, ActiveModal::AccountSignin { .. }) {
             self.close_modal();
         }
         let until = tx.clock() + 1.0;
@@ -1121,7 +1146,7 @@ impl AppState {
                 return;
             }
         }
-        self.close_agy_signin();
+        self.close_account_signin();
         if matches!(self.modal, ActiveModal::ProviderDetail { .. }) {
             self.settings.provider_key_input = TextEdit::default();
         }
@@ -1266,50 +1291,75 @@ impl AppState {
         }
     }
 
-    fn close_agy_signin(&mut self) {
-        if let ActiveModal::AgySignin(AgySignin::Ready { attempt, .. } | AgySignin::Finishing(attempt)) = &self.modal {
-            self.send_cmd(BackendCmd::CancelAgySignin(attempt.clone()));
-            self.settings.agy_code = TextEdit::default();
+    pub fn signin_title<'a>(&'a self, slug: &'a str) -> &'a str {
+        if slug == "antigravity" { return "Google Antigravity"; }
+        self.settings.providers.iter().flatten().find(|p| p.slug == slug)
+            .map_or(slug, |p| &p.label)
+    }
+
+    fn close_account_signin(&mut self) {
+        if let ActiveModal::AccountSignin { slug, step } = &self.modal {
+            if let Some(attempt) = step.attempt() {
+                self.send_cmd(BackendCmd::CancelAccountSignin { slug: slug.clone(), attempt: attempt.to_owned() });
+            }
+            self.settings.signin_code = TextEdit::default();
         }
     }
 
-    pub fn start_agy_signin(&mut self) {
-        self.settings.agy_form += 1;
-        self.settings.agy_code = TextEdit::default();
-        self.modal = ActiveModal::AgySignin(AgySignin::Starting(self.settings.agy_form));
-        self.send_cmd(BackendCmd::StartAgySignin(self.settings.agy_form));
+    pub fn start_account_signin(&mut self, slug: String) {
+        self.settings.signin_form += 1;
+        let form = self.settings.signin_form;
+        self.settings.signin_code = TextEdit::default();
+        self.modal = ActiveModal::AccountSignin { slug: slug.clone(), step: AccountSignin::Starting(form) };
+        self.send_cmd(BackendCmd::StartAccountSignin { form, slug });
     }
 
-    pub fn open_agy_google(&mut self, tx: &mut Tx) {
-        let ActiveModal::AgySignin(AgySignin::Ready { attempt, url, .. }) = &self.modal else { return };
-        let id = attempt.clone();
-        let open = tx.open_url_then(url, move |s: &mut AppState, result, tx| {
-            let ActiveModal::AgySignin(AgySignin::Ready { attempt, opened, .. }) = &mut s.modal else { return };
-            if *attempt != id { return; }
-            if result.is_ok() {
+    pub fn open_account_link(&mut self, tx: &mut Tx) {
+        let ActiveModal::AccountSignin { step, .. } = &self.modal else { return };
+        let (id, url) = match step {
+            AccountSignin::Paste { attempt, url, .. } | AccountSignin::Device { attempt, url, .. } => (attempt.clone(), url),
+            _ => return,
+        };
+        let open = tx.open_url_redacted_then(url, move |s: &mut AppState, result, tx| {
+            let ActiveModal::AccountSignin { step, .. } = &mut s.modal else { return };
+            if step.attempt() != Some(&id) { return; }
+            if result.is_err() {
+                s.account_signin_failed("Could not open the sign-in page in your browser.".into());
+            } else if let AccountSignin::Paste { opened, .. } = step {
                 *opened = true;
-                tx.focus_when_shown("agy-code", false);
-            } else {
-                s.agy_signin_failed("Could not open Google in your browser.".into());
+                tx.focus_when_shown("signin-code", false);
             }
         });
         if open.is_err() {
-            self.agy_signin_failed("Invalid Google sign-in link.".into());
+            self.account_signin_failed("Invalid sign-in link.".into());
         }
     }
 
-    fn agy_signin_failed(&mut self, error: String) {
-        self.close_agy_signin();
-        self.modal = ActiveModal::AgySignin(AgySignin::Failed(error));
+    fn account_signin_failed(&mut self, error: String) {
+        self.close_account_signin();
+        if let ActiveModal::AccountSignin { step, .. } = &mut self.modal {
+            *step = AccountSignin::Failed(error);
+        }
     }
 
-    pub fn finish_agy_signin(&mut self) {
-        let ActiveModal::AgySignin(AgySignin::Ready { attempt, .. }) = &self.modal else { return };
-        let code = self.settings.agy_code.text.trim().to_owned();
+    pub fn finish_account_signin(&mut self) {
+        let ActiveModal::AccountSignin { slug, step } = &mut self.modal else { return };
+        let AccountSignin::Paste { attempt, .. } = step else { return };
+        let code = self.settings.signin_code.text.trim().to_owned();
         if code.is_empty() { return; }
-        self.settings.agy_code = TextEdit::default();
-        self.send_cmd(BackendCmd::FinishAgySignin { attempt: attempt.clone(), code });
-        self.modal = ActiveModal::AgySignin(AgySignin::Finishing(attempt.clone()));
+        self.settings.signin_code = TextEdit::default();
+        let cmd = BackendCmd::FinishAccountSignin { slug: slug.clone(), attempt: attempt.clone(), code };
+        *step = AccountSignin::Finishing(attempt.clone());
+        self.send_cmd(cmd);
+    }
+
+    pub fn poll_account_signin(&mut self, now: f64) {
+        let ActiveModal::AccountSignin { slug, step: AccountSignin::Device { attempt, poll_at, .. } } = &mut self.modal else { return };
+        if poll_at.is_some_and(|due| now >= due) {
+            *poll_at = None;
+            let cmd = BackendCmd::PollAccountSignin { slug: slug.clone(), attempt: attempt.clone() };
+            self.send_cmd(cmd);
+        }
     }
 
     pub fn save_provider_key(&mut self, tx: &mut Tx) {
@@ -1329,7 +1379,7 @@ impl AppState {
     pub fn open_provider_detail(&mut self, slug: String) {
         self.reset_form();
         if slug == "antigravity" {
-            self.start_agy_signin();
+            self.start_account_signin(slug);
             return;
         }
         self.settings.provider_key_input = TextEdit::default();
@@ -3181,7 +3231,7 @@ impl AppState {
     }
 
     pub fn open_search(&mut self) {
-        self.close_agy_signin();
+        self.close_account_signin();
         self.mobile_drawer_open = false;
         self.close_popovers();
         self.modal = ActiveModal::Search;
@@ -4424,33 +4474,42 @@ impl AppState {
                 }
                 self.settings.log_before = page.before;
             }
-            BackendEvent::AgySigninStarted(form, result) => {
-                if !matches!(self.modal, ActiveModal::AgySignin(AgySignin::Starting(id)) if id == form) {
-                    if let Ok(contracts::AccountSigninPrompt::Paste { attempt, .. }) = result {
-                        self.send_cmd(BackendCmd::CancelAgySignin(attempt));
+            BackendEvent::AccountSigninStarted(form, slug, result) => {
+                if !matches!(self.modal, ActiveModal::AccountSignin { step: AccountSignin::Starting(id), .. } if id == form) {
+                    if let Ok(AccountSigninPrompt::Paste { attempt, .. } | AccountSigninPrompt::Code { attempt, .. }) = result {
+                        self.send_cmd(BackendCmd::CancelAccountSignin { slug, attempt });
                     }
                     return;
                 }
-                self.modal = ActiveModal::AgySignin(match result {
-                    Ok(contracts::AccountSigninPrompt::Paste { attempt, url }) => {
-                        AgySignin::Ready { attempt, url, opened: false }
-                    }
-                    Ok(_) => AgySignin::Failed("Expected a Google sign-in link.".into()),
-                    Err(error) => AgySignin::Failed(error),
-                });
+                let mut step = match result {
+                    Ok(AccountSigninPrompt::Paste { attempt, url }) => AccountSignin::Paste { attempt, url, opened: false },
+                    Ok(AccountSigninPrompt::Code { attempt, verification_url, user_code, poll_interval }) => AccountSignin::Device {
+                        attempt,
+                        url: verification_url,
+                        code: user_code,
+                        interval: poll_interval.max(1) as f64,
+                        poll_at: None,
+                    },
+                    Err(error) => AccountSignin::Failed(error),
+                };
+                step.schedule_poll(tx);
+                // Browsers need a user gesture to open a new tab. Native Add can open the link directly.
+                let open = !cfg!(target_arch = "wasm32") && slug != "antigravity" && matches!(step, AccountSignin::Paste { .. });
+                self.modal = ActiveModal::AccountSignin { slug, step };
+                if open { self.open_account_link(tx); }
             }
-            BackendEvent::AgySigninFinished(attempt, result) => {
-                if !matches!(&self.modal, ActiveModal::AgySignin(AgySignin::Finishing(id)) if *id == attempt) {
-                    return;
-                }
+            BackendEvent::AccountSigninProgress(attempt, result) => {
+                let ActiveModal::AccountSignin { step, .. } = &mut self.modal else { return };
+                if step.attempt() != Some(&attempt) { return; }
                 match result {
-                    Ok(()) => {
+                    Ok(AccountSigninState::Done { .. }) => {
                         self.confirm("Signed in", tx);
                         self.send_cmd(BackendCmd::LoadProviders);
                         self.send_cmd(BackendCmd::LoadDefaultModel { force_refresh: true });
                         self.reload_usage_for_profile();
                     }
-                    Err(error) => self.agy_signin_failed(error),
+                    Ok(AccountSigninState::Error { error }) | Err(error) => self.account_signin_failed(error),
+                    Ok(AccountSigninState::Pending) => step.schedule_poll(tx),
                 }
             }
             BackendEvent::ProvidersLoaded(list) => {

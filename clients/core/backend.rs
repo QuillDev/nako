@@ -88,6 +88,8 @@ type DownloadTarget = rune::FileHandle;
 
 #[derive(Debug)]
 pub enum BackendCmd {
+    Access(u64, crate::access::AccessRequest),
+    Disconnect,
     Connect {
         origin: String,
         cookie: Option<String>,
@@ -463,6 +465,7 @@ pub enum Setting {
 
 #[derive(Debug)]
 pub enum BackendEvent {
+    Access(u64, Result<crate::access::AccessResult, String>),
     MeLoaded {
         origin: String,
         me: Me,
@@ -897,7 +900,7 @@ impl SessionCreds {
         }
     }
 
-    async fn call<T: serde::de::DeserializeOwned>(&self, call: api::Call<T>) -> Result<T, String> {
+    pub(crate) async fn call<T: serde::de::DeserializeOwned>(&self, call: api::Call<T>) -> Result<T, String> {
         self.call_status(call).await.map_err(|(_, msg)| msg)
     }
 
@@ -1006,6 +1009,12 @@ async fn run_worker(
     mut rx: mpsc::UnboundedReceiver<BackendCmd>,
     emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
 ) {
+    // Drop late responses (including socket events) from a previous login.
+    let output = emit;
+    let mut emit = output.clone();
+    let mut active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut owner = false;
+    let mut pending_search: Option<tokio::sync::oneshot::Sender<()>> = None;
     let mut creds: Option<std::sync::Arc<SessionCreds>> = None;
     let mut ws_abort: Option<WsStop> = None;
     let mut ws_out: Option<mpsc::UnboundedSender<String>> = None;
@@ -1129,7 +1138,38 @@ async fn run_worker(
         let Some(cmd) = next_cmd else {
             continue;
         };
+        if matches!(cmd, BackendCmd::Connect { .. } | BackendCmd::SignOut | BackendCmd::Disconnect) {
+            drop(pending_search.take());
+            active.store(false, std::sync::atomic::Ordering::Release);
+            active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let current = active.clone();
+            let output = output.clone();
+            emit = std::sync::Arc::new(move |event| {
+                if current.load(std::sync::atomic::Ordering::Acquire) {
+                    output(event);
+                }
+            });
+        }
         match cmd {
+            BackendCmd::Access(generation, request) => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+                    drop(pending_search.replace(cancel));
+                    spawn_task(async move {
+                        // Searching cached documents and threads scans all profiles.
+                        if matches!(&request, crate::access::AccessRequest::Snapshots(q) if q.q.is_some())
+                            && sleep_or_cancel(350, &mut cancelled).await
+                        {
+                            return;
+                        }
+                        match request.run(&c).await {
+                            Err(e) if e == "401" => emit(BackendEvent::SignedOut),
+                            result => emit(BackendEvent::Access(generation, result)),
+                        }
+                    });
+                }
+            }
             BackendCmd::Connect { origin, cookie } => {
                 if let Some(handle) = ws_abort.take() {
                     handle.stop();
@@ -1163,6 +1203,7 @@ async fn run_worker(
                 match c.call(api::get_me()).await {
                     Ok(me) => {
                         let signed_in = me.signed_in;
+                        owner = matches!(me.role, None | Some(contracts::PortalRole::Owner));
                         let machine_load = me.machine_load.unwrap_or(false);
                         emit(BackendEvent::MeLoaded {
                             origin: origin.clone(),
@@ -1192,7 +1233,10 @@ async fn run_worker(
                                 ws_abort = Some(WsStop(stop_tx));
                             }
 
-                            spawn_initial_loads(c.clone(), emit.clone(), dict_tx.clone());
+                            spawn_initial_loads(c.clone(), emit.clone(), dict_tx.clone(), owner);
+                            if !owner {
+                                continue;
+                            }
 
                             let (load_stop_tx, load_stop_rx) = tokio::sync::oneshot::channel();
                             load_poll_stop = Some(load_stop_tx);
@@ -1298,7 +1342,16 @@ async fn run_worker(
                 let emit = emit.clone();
                 spawn_task(async move {
                     let c = SessionCreds::new(origin, None);
+                    let adding = setup.is_none();
                     match passkey_create(&c, setup).await {
+                        Ok(()) if adding => {
+                            // Registration replaces the cookie and revokes the old socket.
+                            if let Some(window) = web_sys::window() {
+                                crate::web_auth::replace_page_hash("#/settings/account");
+                                let _ = window.location().reload();
+                            }
+                        }
+                        Err(e) if adding => emit(BackendEvent::Error(e)),
                         Ok(()) => emit(BackendEvent::PasskeyDone),
                         Err(e) => emit(BackendEvent::SignInFailed(e)),
                     }
@@ -1339,7 +1392,7 @@ async fn run_worker(
                             Err(e) if e == "401" => emit(BackendEvent::SignedOut),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
-                        if let Ok(rows) = c
+                        if owner && let Ok(rows) = c
                             .call(api::snoozed_sessions())
                             .await
                         {
@@ -1388,7 +1441,7 @@ async fn run_worker(
                                     choice: choice.into(),
                                 });
                             }
-                            if let Ok(procs) = c.call(api::list_processes(&id)).await {
+                            if owner && let Ok(procs) = c.call(api::list_processes(&id)).await {
                                 emit(BackendEvent::ProcessesLoaded {
                                     session_id: id,
                                     processes: procs,
@@ -1657,7 +1710,7 @@ async fn run_worker(
                             {
                                 emit(BackendEvent::SessionsLoaded(rows));
                             }
-                            if let Ok(rows) = c
+                            if owner && let Ok(rows) = c
                                 .call(api::snoozed_sessions())
                                 .await
                             {
@@ -1840,7 +1893,8 @@ async fn run_worker(
                 });
             }
 
-            BackendCmd::SignOut => {
+            BackendCmd::SignOut | BackendCmd::Disconnect => {
+                watched_session = None;
                 if let Some(handle) = ws_abort.take() {
                     handle.stop();
                 }
@@ -1866,10 +1920,12 @@ async fn run_worker(
                 }
                 release_check_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 release_update_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                if let Some(c) = creds.take() {
-                    let _ = c.call(api::logout()).await;
+                if let Some(c) = creds.take() && matches!(cmd, BackendCmd::SignOut) {
+                    if c.call(api::logout()).await.is_ok() {
+                        #[cfg(target_arch = "wasm32")]
+                        notify_login_changed();
+                    }
                 }
-                emit(BackendEvent::SignedOut);
             }
 
             // ── Groups ──────────────────────────────────────────────────────
@@ -2227,7 +2283,7 @@ async fn run_worker(
                         match c.call(api::use_profile(contracts::UseProfile { profile })).await {
                             Ok(p) => {
                                 emit(BackendEvent::ProfileSwitched(Ok(p)));
-                                spawn_initial_loads(c, emit, dict_tx);
+                                spawn_initial_loads(c, emit, dict_tx, true);
                             }
                             Err(e) => emit(BackendEvent::ProfileSwitched(Err(e))),
                         }
@@ -3065,7 +3121,7 @@ async fn run_worker(
                 #[cfg(not(target_arch = "wasm32"))]
                 if !auto_updater_started && !updater::auto_update_disabled() {
                     auto_updater_started = true;
-                    let emit = emit.clone();
+                    let emit = output.clone();
                     let busy = update_busy.clone();
                     let installing = install_in_flight.clone();
                     let staged = staged_update.clone();
@@ -3271,6 +3327,13 @@ async fn run_worker(
 }
 
 #[cfg(target_arch = "wasm32")]
+fn notify_login_changed() {
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = storage.set_item("nako-login", &js_sys::Date::now().to_string());
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 async fn passkey_sign_in(c: &SessionCreds) -> Result<(), String> {
     let options = c.call(api::login_options()).await?;
     let credential = crate::web_auth::get_credential(&options.public_key).await?;
@@ -3278,7 +3341,9 @@ async fn passkey_sign_in(c: &SessionCreds) -> Result<(), String> {
         challenge_id: options.challenge_id,
         credential,
     };
-    c.call(api::finish_login(body)).await.map(|_| ())
+    c.call(api::finish_login(body)).await?;
+    notify_login_changed();
+    Ok(())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -3292,7 +3357,9 @@ async fn passkey_create(c: &SessionCreds, setup: Option<String>) -> Result<(), S
         label: Some(crate::web_auth::device_label().to_owned()),
         credential,
     };
-    c.call(api::finish_register(body)).await.map(|_| ())
+    c.call(api::finish_register(body)).await?;
+    notify_login_changed();
+    Ok(())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -3365,7 +3432,7 @@ async fn run_server_release_poll(
                         if let Some(from) = running_from.take()
                             && rel.installed.as_deref() != Some(from.as_str())
                         {
-                            spawn_initial_loads(c.clone(), emit.clone(), dict_tx.clone());
+                            spawn_initial_loads(c.clone(), emit.clone(), dict_tx.clone(), true);
                         }
                     }
                     emit(BackendEvent::ServerReleaseLoaded(Some(rel)));
@@ -3536,6 +3603,7 @@ fn spawn_initial_loads(
     c: std::sync::Arc<SessionCreds>,
     emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
     dict_tx: mpsc::UnboundedSender<DictationWorkerMsg>,
+    owner: bool,
 ) {
     let c1 = c.clone();
     let e1 = emit.clone();
@@ -3545,13 +3613,18 @@ fn spawn_initial_loads(
             Err(e) if e == "401" => e1(BackendEvent::SignedOut),
             Err(e) => e1(BackendEvent::Error(e)),
         }
-        if let Ok(rows) = c1
+        if owner && let Ok(rows) = c1
             .call(api::snoozed_sessions())
             .await
         {
             e1(BackendEvent::SnoozedSessionsLoaded(rows));
         }
     });
+
+    spawn_default_model_load(c.clone(), emit.clone(), false);
+    if !owner {
+        return;
+    }
 
     let c2 = c.clone();
     let e2 = emit.clone();
@@ -3560,8 +3633,6 @@ fn spawn_initial_loads(
             e2(BackendEvent::CommandsLoaded(cmds));
         }
     });
-
-    spawn_default_model_load(c.clone(), emit.clone(), false);
 
     let c4 = c.clone();
     let e4 = emit.clone();

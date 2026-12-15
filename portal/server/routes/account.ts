@@ -1,4 +1,4 @@
-/** Owner settings routes: passkeys, greeting name, model picks, inbox, and push. */
+/** Account settings routes: passkeys, greeting name, model picks, inbox, and push. */
 import { createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -28,15 +28,15 @@ export function accountRoutes(store: Store, origin: Origin, { data, stateDb }: A
   return {
     "GET /api/passkeys": (request) => {
       const current = signedIn(request);
-      return json(store.credentials().map((c) => ({
+      return json(store.credentials(store.account(current).profile).map((c) => ({
         id: b64url(c.id), label: c.label, created_at: c.created_at, last_used_at: c.last_used_at, current: Buffer.from(c.id).equals(current),
       })));
     },
     "POST /api/me/name": async (request) => {
-      signedIn(request);
       const body = await readBody(request, SetOwnerName);
+      const { profile } = store.account(signedIn(request));
       const name = Array.from(squash(body.name)).slice(0, NAME_MAX).join("");
-      store.setMeta("name", name);
+      store.setName(profile, name);
       return json({ name });
     },
     "GET /api/model-picks": async (request) => {

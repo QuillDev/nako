@@ -1,3 +1,4 @@
+pub(super) mod access;
 mod integrations;
 mod models;
 pub use models::presets_list;
@@ -27,6 +28,8 @@ const NAV_GROUPS: &[(&str, &[(SettingsPage, &Icon)])] = &[
             (SettingsPage::General, &icons::SLIDERS_HORIZONTAL),
             (SettingsPage::Notifications, &icons::BELL),
             (SettingsPage::Account, &icons::USER),
+            (SettingsPage::Users, &icons::USERS),
+            (SettingsPage::Context, &icons::BRAIN),
         ],
     ),
     (
@@ -126,7 +129,7 @@ pub fn view(
                 .on_edit(|s: &mut AppState| &mut s.settings.environment_filter)
                 .build(k),
         ));
-    } else if !phone {
+    } else if !phone && page != SettingsPage::Users {
         content_col = content_col.child(
             text(page.label())
                 .font(k.ty.body_medium)
@@ -143,6 +146,8 @@ pub fn view(
         SettingsPage::General => general_page(s, k),
         SettingsPage::Notifications => notifications_page(s, k),
         SettingsPage::Account => account_page(s, k),
+        SettingsPage::Users => access::users(s, k, phone),
+        SettingsPage::Context => access::context(s, k),
         SettingsPage::Models => models::view(s, k, layer),
         SettingsPage::Errors => observability::errors_page(s, k),
         SettingsPage::Performance => observability::performance_page(s, k),
@@ -210,7 +215,11 @@ fn nav_rail(
         .unwrap_or(true);
     let mut rail = col().w_full().gap(2.0).px(8.0).pt(4.0).pb(24.0 + safe_bottom);
 
+    let visible = |page| s.settings_allowed(page) && (page != SettingsPage::Environments || show_envs);
     for &(group_label, items) in NAV_GROUPS {
+        if !items.iter().any(|&(page, _)| visible(page)) {
+            continue;
+        }
         rail = rail.child(
             text(group_label)
                 .font(k.ty.small)
@@ -220,7 +229,7 @@ fn nav_rail(
                 .pb(3.0),
         );
         for &(page, glyph) in items {
-            if page == SettingsPage::Environments && !show_envs {
+            if !visible(page) {
                 continue;
             }
             let active = !phone && page == active_page;
@@ -523,7 +532,7 @@ fn general_page(s: &AppState, k: &Kit) -> El {
         .children(action_error(feedback, k))
         .child(section_heading("Server & client", k))
         .child(server_row(s, k))
-        .child(build_row(s, k))
+        .children(s.owner().then(|| build_row(s, k)))
         .child(
             row()
                 .w_full()
@@ -532,7 +541,7 @@ fn general_page(s: &AppState, k: &Kit) -> El {
                     Button::new("Sign out")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press(|s: &mut AppState| s.sign_out())
+                        .on_press(AppState::sign_out)
                         .build(k),
                 ),
         )
@@ -635,6 +644,7 @@ fn notifications_page(s: &AppState, k: &Kit) -> El {
 }
 
 fn account_page(s: &AppState, k: &Kit) -> El {
+    #[cfg(not(target_arch = "wasm32"))]
     let browser_url = format!("{}/#/settings/account", s.origin_str());
 
     let mut list = col().w_full().gap(4.0);
@@ -686,6 +696,17 @@ fn account_page(s: &AppState, k: &Kit) -> El {
         }
     }
 
+    let add = Button::new("Add passkey")
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Small);
+    #[cfg(target_arch = "wasm32")]
+    let add = add.on_press(|s: &mut AppState| {
+        s.send_cmd(BackendCmd::PasskeyCreate { origin: s.origin_str(), setup: None });
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    let add = add.on_press(move |_: &mut AppState, tx: &mut rune::Tx| {
+        let _ = tx.open_url(&browser_url);
+    });
     col()
         .w_full()
         .gap(6.0)
@@ -696,20 +717,11 @@ fn account_page(s: &AppState, k: &Kit) -> El {
             Button::new("Sign out")
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
-                .on_press(|s: &mut AppState| s.sign_out())
+                .on_press(AppState::sign_out)
                 .build(k),
         ))
+        .children(access::defaults(s, k))
         .child(section_heading("Passkeys", k))
-        .child(
-            row().w_full().justify_end().child(
-                Button::new("Add passkey")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |_: &mut AppState, tx: &mut rune::Tx| {
-                        let _ = tx.open_url(&browser_url);
-                    })
-                    .build(k),
-            ),
-        )
+        .child(row().w_full().justify_end().child(add.build(k)))
         .child(list)
 }

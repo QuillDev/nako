@@ -9,11 +9,13 @@ import { getProfileHome, resolveDatabaseTarget } from "./config/index.ts";
 import { openDatabase, type AppDatabase } from "./db/database.ts";
 import { migratePortalStateFromSqlite, PortalStateStore, type PortalStateOptions } from "./db/portal-state.ts";
 import type { SessionRow } from "./db/schemas.ts";
+import { SnapshotStore } from "./db/snapshots.ts";
 import { SessionStore } from "./db/sessions.ts";
 import { readThreadPage, readThreadStatus } from "./transcript/thread-page.ts";
 
 export type { AppDatabase } from "./db/database.ts";
 export type { Group, ModelPreset, PortalStateOptions, SessionPr, ThreadMeta } from "./db/portal-state.ts";
+export { publicationKey } from "./db/sessions.ts";
 export type { SessionRow } from "./db/schemas.ts";
 
 /** Portal-owned rows in the agent database, without the raw query handle. */
@@ -22,7 +24,7 @@ export type PortalState = Omit<PortalStateStore, "db">;
 /** The session reads Portal needs; writes stay with the agent. */
 export type SessionReads = Pick<
   SessionStore,
-  "getSession" | "liveSession" | "chatsOf" | "liveSessionsOf" | "displayTitle" | "displayTitles" | "searchPortalSessions"
+  "getKv" | "setKv" | "getSession" | "liveSession" | "chatsOf" | "liveSessionsOf" | "displayTitle" | "displayTitles" | "searchPortalSessions"
 > & {
   /** A transcript page of the chat's live session, with `moved_to` when the session was handed off. */
   threadPage(row: SessionRow, before: number | null, since: number | null): Promise<Awaited<ReturnType<typeof readThreadPage>> & { moved_to?: string }>;
@@ -32,6 +34,7 @@ export type SessionReads = Pick<
 
 export type AgentState = {
   readonly portalState: PortalState;
+  readonly snapshots: SnapshotStore;
   readonly sessions: SessionReads;
   close(): Promise<void>;
 };
@@ -53,6 +56,8 @@ export function attachmentsDir(profile: string, rootHome: string): string {
 
 function sessionReads(store: SessionStore): SessionReads {
   return {
+    getKv: (key) => store.getKv(key),
+    setKv: (key, value) => store.setKv(key, value),
     getSession: (id) => store.getSession(id),
     liveSession: (idOrRow) => store.liveSession(idOrRow),
     chatsOf: (ids, options) => store.chatsOf(ids, options),
@@ -80,10 +85,10 @@ export async function openState(target: string, options: OpenStateOptions = {}):
       console.warn("portal: migrating legacy portal.db state failed:", error);
     }
   }
-  return { portalState, sessions: sessionReads(new SessionStore(appDb)), close: () => appDb.close() };
+  return { portalState, snapshots: new SnapshotStore(appDb), sessions: sessionReads(new SessionStore(appDb)), close: () => appDb.close() };
 }
 
 /** State over a database the caller already opened and keeps owning (test fixtures). */
 export function stateForDatabase(appDb: AppDatabase, options: PortalStateOptions = {}): AgentState {
-  return { portalState: new PortalStateStore(appDb, options), sessions: sessionReads(new SessionStore(appDb)), close: async () => {} };
+  return { portalState: new PortalStateStore(appDb, options), snapshots: new SnapshotStore(appDb), sessions: sessionReads(new SessionStore(appDb)), close: async () => {} };
 }

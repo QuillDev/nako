@@ -6,11 +6,13 @@ import { BadRequestError, isRecord } from "../errors.ts";
 import type { Frame, Hub } from "../hub/api.ts";
 import { RestartPanel, type PanelClock, type PanelPortal } from "../machine/restart_panel.ts";
 import { cookies, json, readBody, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
+import type { StateDbPool } from "../state-db.ts";
 import type { Store } from "../store/store.ts";
 
 export type OwnerHub = Pick<Hub, "connected" | "inboxes" | "backend"> & { broadcast(frame: Frame): Promise<void> };
 
 export type OwnerState = {
+  stateDb: StateDbPool;
   hub: OwnerHub;
   panel: RestartPanel;
   shown: { clear(): void };
@@ -45,10 +47,17 @@ export function ownerRoutes(store: Store, origin: Origin, state: OwnerState): Re
 
   return {
     "GET /api/me": async (request) => {
-      const signed = store.login(cookies(request).get(cookie)) !== null;
+      const credential = store.login(cookies(request).get(cookie));
+      const account = credential && store.account(credential);
+      const owner = account?.role === "owner";
       return json(Me.parse({
-        signed_in: signed, has_passkeys: store.hasCredentials(), connected: hub.connected, origin: origin.origin,
-        ...(signed ? { name: store.meta("name", ""), environments: state.environments != null, machine_load: state.machineLoad != null } : {}),
+        signed_in: !!account, has_passkeys: store.hasCredentials(), connected: hub.connected, origin: origin.origin,
+        ...(account ? {
+          ...account,
+          publish_default: await (await state.stateDb.sessions()).getKv(`portal:publish-default:${account.profile}`) === "1",
+          environments: owner && state.environments != null,
+          machine_load: owner && state.machineLoad != null,
+        } : {}),
       }));
     },
     "GET /api/gateway/restart": (request) => restart(request, false),
@@ -56,6 +65,7 @@ export function ownerRoutes(store: Store, origin: Origin, state: OwnerState): Re
     "POST /api/profile": async (request) => {
       require(request);
       const body = await readBody(request, UseProfile, "Pick a profile");
+      if (store.accounts().some(user => user.role !== "owner" && user.profile === body.profile)) throw new BadRequestError("Reserved profile");
       const profile = await hub.backend("use_profile", body.profile);
       if (!isRecord(profile) || typeof profile.profile !== "string") throw new BadRequestError("invalid profile response");
       const name = profile.profile;

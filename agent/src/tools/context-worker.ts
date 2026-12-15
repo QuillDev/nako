@@ -1,7 +1,7 @@
 /** Runs one search_context read off the gateway's thread, so a slow scan can't stall chats. */
 import { randomBytes } from "node:crypto";
 import { Database, type SQLQueryBindings } from "bun:sqlite";
-import type { ContextSource } from "./context-core.ts";
+import type { ContextReader, ContextSource } from "./context-core.ts";
 import { escapeDocFtsQuery } from "../docs/index-reader.ts";
 
 declare const self: Worker;
@@ -9,13 +9,14 @@ declare const self: Worker;
 export type ContextJob = {
   /** The SQLite file chats and integration traffic are kept in; none means docs only. */
   path?: string;
-  /** The active profile; every chat and platform event read is scoped to it. */
+  /** The active profile. Only Portal can search shared context across profiles. */
   profile: string;
   /** The integration sources logged in platform_events that search reads; none means chats and docs only. */
   sources: ContextSource[];
   /** The local doc store's index; only the owner gets it. */
   docsPath?: string;
   onlyUser?: string;
+  portal?: ContextReader["portal"];
   query?: string;
   channels: string[];
   after?: number;
@@ -106,8 +107,25 @@ function scopedCopy(source: Database, profile: string, userId: string, sources: 
   return copy;
 }
 
+/** Only spoken Portal messages can cross profiles. Never include tools, injected prompts or the notification inbox. */
+function visibleChat(schema: string, profile: string, portal: ContextJob["portal"]): string {
+  const active = `COALESCE(s.profile_name, 'default') = ${sqlString(profile)}`;
+  if (!portal) return active;
+  const published = `EXISTS (SELECT 1 FROM ${schema}.kv WHERE key = 'portal:published:' || json_array(COALESCE(s.profile_name, 'default'), s.chat_id) AND value = '1')`;
+  const spoken = `s.source = 'portal' AND s.hidden = 0 AND s.chat_id NOT IN ('', 'inbox')
+    AND (s.ended_at IS NULL OR s.end_reason = 'handoff') AND COALESCE(m.display_kind, '') IN ('', 'steer')
+    AND (m.role = 'assistant' OR COALESCE(m.sender_type, 'user') = 'user') AND m.tool_calls IS NULL
+    AND COALESCE(m.finish_reason, '') NOT IN ('failure', 'error', 'tool_calls')
+    AND m.content NOT LIKE '%SECRET:%' AND m.content NOT LIKE '%MEDIA:%'
+    AND m.content NOT LIKE '%[attached:%' AND m.content NOT LIKE '%[Image attached at:%'`;
+  if (portal === "admin") return spoken;
+  if (portal === "user") return `${spoken} AND ((${active} AND s.user_id = 'member') OR ${published})`;
+  const managed = `EXISTS (SELECT 1 FROM ${schema}.kv WHERE key = 'portal:role:' || s.profile_name)`;
+  return `(${active} OR (${spoken} AND (${managed} OR ${published})))`;
+}
+
 /** The one row shape every source is read through: the `context` view, plus one view per source keyed by its row id. */
-function defineViews(db: Database, history: boolean, docs: boolean, schema: string, profile: string, sources: ContextSource[]): void {
+function defineViews(db: Database, history: boolean, docs: boolean, schema: string, profile: string, sources: ContextSource[], portal: ContextJob["portal"]): void {
   const parts: string[] = [];
   if (history) {
     const prof = sqlString(profile);
@@ -117,11 +135,12 @@ function defineViews(db: Database, history: boolean, docs: boolean, schema: stri
     db.run(`CREATE TEMP TABLE logged AS SELECT platform, MIN(at) AS since FROM ${schema}.platform_events WHERE profile = ${prof} AND platform IN (${names}) GROUP BY platform`);
     db.run(`CREATE TEMP VIEW context_chat AS
       SELECT m.id AS rid, 'chat' AS channel, m.timestamp AS at,
-        CASE WHEN m.role = 'assistant' THEN 'nako' ELSE COALESCE(m.sender_id, s.user_id, 'user') END AS who,
+        CASE WHEN m.role = 'assistant' THEN 'nako' WHEN s.source = 'portal' AND s.user_id = 'member' THEN s.profile_name
+          ELSE COALESCE(m.sender_id, s.user_id, 'user') END AS who,
         COALESCE(NULLIF(s.title, ''), NULLIF(s.display_name, ''), s.chat_id, s.id) AS place, s.id AS place_id, NULL AS thread,
         m.content AS text, 'session:' || s.id AS link, 'chat:' || m.id AS id, s.source AS detail
       FROM ${schema}.messages m JOIN ${schema}.sessions s ON s.id = m.session_id
-      WHERE COALESCE(s.profile_name, 'default') = ${prof}
+      WHERE ${visibleChat(schema, profile, portal)}
         AND m.role IN ('user', 'assistant') AND COALESCE(m.content, '') <> '' AND COALESCE(m.display_kind, '') <> 'handoff_hidden'
         AND m.timestamp < COALESCE((SELECT since FROM temp.logged l WHERE l.platform = s.source), 1e18)`);
     db.run(`CREATE TEMP VIEW context_event AS
@@ -167,7 +186,7 @@ function scopeRawTables(db: Database, schema: string, profile: string, sources: 
   }
 }
 
-type Row = Omit<ContextHit, "rank"> & { text: string };
+type Row = Omit<ContextHit, "rank">;
 
 /** Each source ranks its own matches; the lists merge by reciprocal rank, so no source's scoring drowns another's. */
 function search(db: Database, job: ContextJob, history: boolean, docs: boolean, schema: string): ContextHit[] {
@@ -195,6 +214,19 @@ function search(db: Database, job: ContextJob, history: boolean, docs: boolean, 
       FROM docs.chunks_fts JOIN context_doc v ON v.rid = chunks_fts.rowid
       WHERE chunks_fts MATCH ?1 AND ${time} ORDER BY bm25(chunks_fts, 4.0, 2.0, 3.0, 1.0) LIMIT ?4`).all(...bounds) as Row[]);
   }
+  if (history && job.portal && (job.channels.includes("doc") || job.channels.includes("slack"))) {
+    // Index only the published copy, never the source, its ID or its channel.
+    db.run("CREATE VIRTUAL TABLE temp.shared_fts USING fts5(title, text, channel UNINDEXED, at UNINDEXED)");
+    db.run(`INSERT INTO shared_fts(title, text, channel, at)
+      SELECT json_extract(value, '$.title'), json_extract(value, '$.text'),
+             json_extract(substr(key, length('portal:shared-item:') + 1), '$[0]'), json_extract(value, '$.published_at')
+      FROM ${schema}.kv WHERE key GLOB 'portal:shared-item:*'`);
+    lists.push(db.query(`SELECT channel, at, NULL AS who, title AS place, 'shared:' || rowid AS place_id,
+        NULL AS thread, snippet(shared_fts, 1, '<<', '>>', '...', 24) AS snippet,
+        NULL AS link, 'shared:' || rowid AS id, 'published snapshot' AS detail
+      FROM shared_fts v WHERE shared_fts MATCH ?1 AND ${time} AND channel IN (?5, ?6)
+      ORDER BY bm25(shared_fts) LIMIT ?4`).all(...bounds, job.channels.includes("doc") ? "doc" : null, job.channels.includes("slack") ? "slack" : null) as Row[]);
+  }
   const scored = lists.flatMap((list) => list.map((row, i) => ({ row, score: 1 / (60 + i) })));
   scored.sort((a, b) => b.score - a.score || (b.row.at ?? 0) - (a.row.at ?? 0));
   return scored.slice(0, job.limit).map(({ row }, i) => ({
@@ -209,7 +241,12 @@ function cell(value: unknown, max: number): unknown {
   return `${value.slice(0, half)}\n[... ${value.length - max} chars cut ...]\n${value.slice(-half)}`;
 }
 
+function invalidMemberJob(job: ContextJob): boolean {
+  return (job.portal === "user" || job.portal === "admin") && Boolean(job.sql || job.docsPath || job.sources.length || job.onlyUser);
+}
+
 export function runContextJob(job: ContextJob): ContextReply {
+  if (invalidMemberJob(job)) return { error: "Only Portal search is available" };
   const profile = job.profile || "default";
   let db: Database;
   let schema = "main";
@@ -232,7 +269,7 @@ export function runContextJob(job: ContextJob): ContextReply {
   try {
     const history = Boolean(job.path) && db.query(`SELECT 1 FROM ${schema}.sqlite_master WHERE name = 'platform_events'`).get() !== null;
     if (job.docsPath) db.query("ATTACH DATABASE ? AS docs").run(job.docsPath);
-    defineViews(db, history, Boolean(job.docsPath), schema, profile, job.sources);
+    defineViews(db, history, Boolean(job.docsPath), schema, profile, job.sources, job.portal);
     const hits = job.query?.trim() ? search(db, job, history, Boolean(job.docsPath), schema) : [];
     if (!job.sql) return { results: hits };
     if (forbiddenSql(job.sql, schema === "main" ? null : schema)) return { error: "ATTACH, PRAGMA, and internal schemas are not allowed" };

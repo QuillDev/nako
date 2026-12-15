@@ -5,6 +5,7 @@
  */
 
 export const BACKEND_SYNC = [
+  "member_profiles", "member_sessions", "member_model", "member_edit",
   "agent_errors", "turn_timings", "turn_timeline", "search_sessions", "sessions", "archived_sessions", "snoozed_sessions",
   "thread_page", "thread_status", "chat_of", "chats_of", "title_of", "session_of", "sessions_of",
   "set_title", "set_archived", "is_archived", "set_pinned", "set_snooze", "is_snoozed", "set_yolo", "commands", "processes", "process_log",
@@ -25,7 +26,7 @@ export const BACKEND_SYNC = [
 ] as const;
 
 export const BACKEND_ASYNC = [
-  "restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "resolve", "set_session_model",
+  "restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "member_inbound", "resolve", "set_session_model",
 ] as const;
 
 export const BACKEND_METHODS = [...BACKEND_SYNC, ...BACKEND_ASYNC] as const;

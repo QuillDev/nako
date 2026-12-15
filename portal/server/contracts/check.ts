@@ -6,7 +6,7 @@ export async function checkClients() {
   const clients = join(import.meta.dir, "../../../clients");
   const sources = new Bun.Glob("{core,desktop,web,android}/**/*.{rs,kt,js,ts}");
   for await (const file of sources.scan(clients)) {
-    if (["core/api.rs", "core/tests.rs", "android/src/bot/nako/rune/WakeContracts.kt"].includes(file)) continue;
+    if (["core/api.rs", "core/tests.rs", "web/public/push-api.js", "android/src/bot/nako/rune/WakeContracts.kt"].includes(file)) continue;
     const source = (await Bun.file(join(clients, file)).text()).replace(/^#\[cfg\(test\)\]\nmod tests \{[\s\S]*?^\}/gm,
       match => match.replace(/[^\n]/g, ""));
     for (const [index, line] of source.split("\n").entries()) {

@@ -3,7 +3,9 @@ import { Frame as FrameSchema, Watch } from "../contracts.ts";
 import { BadRequestError } from "../errors.ts";
 import type { Frame, Hub, HubClient } from "../hub/api.ts";
 import { handshakeRefusal } from "../hub/link.ts";
-import { SocketUpgrade, cookies, json, requireLogin, type Handler, type Origin, type SocketPeer } from "../reply.ts";
+import { SocketUpgrade, cookies, httpError, json, requireLogin, type Handler, type Origin, type SocketPeer } from "../reply.ts";
+import type { StateDbPool } from "../state-db.ts";
+import { memberChat } from "./users.ts";
 import type { Store } from "../store/store.ts";
 import { SESSION_ID } from "../../../agent/src/transcript/transcript.ts";
 import { equal, unb64url } from "../webauthn.ts";
@@ -45,7 +47,7 @@ export function loginRoutes(store: Store, origin: Origin, sockets: Sockets): Rec
       const current = requireLogin(store, request, cookie);
       const target = unb64url(params.id!);
       if (equal(target, current)) throw new BadRequestError("Sign in with another passkey to remove this one");
-      store.removeCredential(target);
+      if (!store.removeCredential(target, store.account(current).profile)) throw httpError(404);
       await sockets.revoke((client) => equal(client.credential, target));
       return json({ ok: true });
     },
@@ -60,7 +62,18 @@ export type SocketHub = Pick<Hub, "connected" | "hermesBuild" | "join" | "leave"
 const presence = Watch.partial();
 const gatewayFrame = (hub: SocketHub): Frame => (hub.connected ? { kind: "hub.connected", hermes: hub.hermesBuild } : { kind: "hub.disconnected" });
 
-export function socketRoutes(store: Store, origin: Origin, hub: SocketHub, sockets: Sockets): Record<string, Handler> {
+async function memberFrame(raw: string, owns: (id: string) => Promise<boolean>) {
+  const frame = JSON.parse(raw) as Frame;
+  switch (frame.kind) {
+    case "hub.connected": return JSON.stringify({ kind: frame.kind, hermes: null });
+    case "hub.disconnected": case "status.synced": case "sessions.changed": return raw;
+    case "status": case "alert": case "event": case "model.changed": return await owns(frame.session) ? raw : null;
+    case "session.moved": return await owns(frame.from) && await owns(frame.to) ? raw : null;
+    default: return null;
+  }
+}
+
+export function socketRoutes(store: Store, origin: Origin, hub: SocketHub, sockets: Sockets, db: StateDbPool): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   return {
     "GET /ws": (request) => {
@@ -68,6 +81,13 @@ export function socketRoutes(store: Store, origin: Origin, hub: SocketHub, socke
       const token = cookies(request).get(cookie) ?? "";
       const refused = handshakeRefusal(request);
       if (refused) return refused;
+      const { profile, role } = store.account(credential);
+      const owns = async (id: string) => {
+        const sessions = await db.sessions();
+        return await sessions.getKv(`portal:role:${profile}`) === role && memberChat(await sessions.getSession(id), profile);
+      };
+      let watching = 0;
+      let delivery = Promise.resolve();
       let peer: SocketPeer;
       let client: SocketClient | null = null;
       const signedOut = () => client?.revoked || !sameCredential(store.login(token), credential);
@@ -78,12 +98,23 @@ export function socketRoutes(store: Store, origin: Origin, hub: SocketHub, socke
       return new SocketUpgrade({
         async open(opened) {
           peer = opened;
-          if (!sameCredential(store.login(token), credential)) return close(1008, "Login revoked");
+          if (signedOut() || store.account(credential).role !== role) return close(1008, "Login revoked");
           client = {
             token, credential, revoked: false,
             async sendText(raw) {
-              if (this.revoked) return;
-              if (peer.readyState !== OPEN || peer.send(raw) <= 0) throw new Error("the socket closed");
+              const write = (data: string) => {
+                if (this.revoked) return;
+                if (peer.readyState !== OPEN || peer.send(data) <= 0) throw new Error("the socket closed");
+              };
+              if (role === "owner") return write(raw);
+              // Preserve event order across asynchronous authorization checks.
+              delivery = delivery.then(async () => {
+                const allowed = await memberFrame(raw, owns);
+                if (!allowed || this.revoked) return;
+                if (signedOut()) return close(1008, "Login revoked");
+                write(allowed);
+              });
+              return delivery;
             },
             close,
           };
@@ -98,7 +129,7 @@ export function socketRoutes(store: Store, origin: Origin, hub: SocketHub, socke
             peer.terminate();
           }
         },
-        message(data) {
+        async message(data) {
           if (!client) return;
           if (Buffer.byteLength(data) >= MAX_SOCKET_MESSAGE) return close(1009, "");
           if (signedOut()) return close(1008, "Login revoked");
@@ -114,12 +145,16 @@ export function socketRoutes(store: Store, origin: Origin, hub: SocketHub, socke
           const frame = parsed.data;
           if (Object.hasOwn(frame, "watch")) {
             const session = typeof frame.watch === "string" ? frame.watch : "";
-            hub.watch(client, SESSION_ID.test(session) ? session : null);
+            const sequence = ++watching;
+            const allowed = SESSION_ID.test(session) && (role === "owner" || await owns(session));
+            if (sequence !== watching || signedOut()) return;
+            hub.watch(client, allowed ? session : null);
           }
           if (typeof frame.looking === "boolean") hub.look(client, frame.looking);
         },
         closed() {
           if (!client) return;
+          client.revoked = true;
           sockets.all.delete(client);
           hub.leave(client);
         },

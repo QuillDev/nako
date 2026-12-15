@@ -6,7 +6,7 @@ import { FileQuery, PageQuery } from "../contracts/chat.ts";
 import { ModelSelection } from "../contracts/models.ts";
 import { realpathSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import type { PortalState } from "../../../agent/src/state.ts";
+import { publicationKey, type PortalState } from "../../../agent/src/state.ts";
 import { LinkConnectionError } from "../../protocol/portal-peer.ts";
 import { ChatRefs } from "../chat-refs.ts";
 import { BadRequestError } from "../errors.ts";
@@ -34,6 +34,13 @@ export const SHOWN_FILES_TTL = 30;
 function parseIndex(raw: string): number {
   if (!/^\d+$/.test(raw)) throw new BadRequestError("bad transcript position");
   return Math.min(Number.MAX_SAFE_INTEGER, Number(raw));
+}
+
+export function pageBounds(request: Request) {
+  const query = readQuery(request, PageQuery);
+  const before = query.before === undefined ? null : parseIndex(query.before);
+  const since = query.since === undefined ? null : parseIndex(query.since);
+  return { before: since === null ? before : null, since: since || null };
 }
 
 // User text alone cannot authorize a path. Only accept the agent's upload markers,
@@ -165,11 +172,13 @@ export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, s
       signedIn(request);
       const session = params.session!;
       if (!SESSION_ID.test(session)) throw new BadRequestError("bad session id");
-      const query = readQuery(request, PageQuery);
-      const before = query.before === undefined ? null : parseIndex(query.before);
-      const since = query.since === undefined ? null : parseIndex(query.since);
-      const opened = await shown.page(hub, session, since === null ? before : null, since || null);
-      const liveSession = typeof opened.moved_to === "string" ? opened.moved_to : session;
+      const { before, since } = pageBounds(request);
+      const page = await shown.page(hub, session, before, since);
+      const liveSession = page.moved_to ?? session;
+      const db = await stateDb.sessions();
+      const row = await db.getSession(liveSession);
+      const opened = row?.source === "portal" && row.chat_id && row.chat_id !== "inbox"
+        ? { ...page, published: await db.getKv(publicationKey(row)) === "1" } : page;
       if (hub.connected && (hub.inboxes === null || hub.inboxes.has(liveSession))) {
         const listed = (await hub.sessions()).find((row) => row.id === liveSession);
         if (listed && listed.notifications) store.setMeta(`seen:${liveSession}`, listed.message_count);
@@ -199,6 +208,13 @@ export type WritesHub = Pick<Hub, "connected" | "running" | "backend" | "interru
 
 const PROCESS_ID = /^proc_[0-9a-f]{1,32}$/;
 const TITLE_MAX = 200;
+
+export async function readTitle(request: Request) {
+  const body = await readBody(request, RenameSession, "Invalid session update");
+  const title = Array.from(body.title.trim()).slice(0, TITLE_MAX).join("");
+  if (!title) throw new BadRequestError("Give it a title");
+  return title;
+}
 
 export function sessionWriteRoutes(store: Store, origin: Origin, hub: WritesHub): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
@@ -281,10 +297,7 @@ export function sessionWriteRoutes(store: Store, origin: Origin, hub: WritesHub)
     "POST /api/sessions/{session}/title": async (request, params) => {
       signedIn(request);
       const session = target(params);
-      const body = await readBody(request, RenameSession, "Invalid session update");
-      const title = Array.from(body.title.trim()).slice(0, TITLE_MAX).join("");
-      if (!title) throw new BadRequestError("Give it a title");
-      return json(Acknowledged.parse(await hub.rename(session, title)));
+      return json(Acknowledged.parse(await hub.rename(session, await readTitle(request))));
     },
     "GET /api/sessions/{session}/votes": async (request, params) => {
       signedIn(request);

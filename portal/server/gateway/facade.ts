@@ -6,7 +6,7 @@ import { ModelBodySchema, type ProfileContext } from "../../../agent/src/agent/p
 import { slackSettings } from "../../../agent/src/config/index.ts";
 import { PortalStateStore } from "../../../agent/src/db/portal-state.ts";
 import { streamWithFallback } from "../../../agent/src/providers/registry.ts";
-import type { AgentRuntimeFacade, NakoRuntime, SlackJudgeInput, SlackVerdict } from "./runtime.ts";
+import type { AgentRuntimeFacade, NakoRuntime, SlackJudgeInput, SlackVerdict, TurnCallbacks, TurnOutput, TurnRequest } from "./runtime.ts";
 import { createPortalToolsFactory, type PortalToolDeps } from "./tools.ts";
 import { setSlackNames, slackNames } from "./transports/slack-names.ts";
 import { type ModulePolicy, turnPolicy } from "./policy.ts";
@@ -65,9 +65,29 @@ export function createAgentFacade(runtime: NakoRuntime, options: PortalOptions =
 }
 
 class PortalAgent extends CoreAgent {
+  protected override async getContext(profile: string, isolated = false) {
+    return super.getContext(profile, isolated || await this.runtime.store.getKv(`portal:role:${profile}`) !== null);
+  }
+
+  override async runTurn(turn: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
+    if (turn.session.source !== "portal" || turn.session.user_id !== "member") return super.runTurn(turn, callbacks);
+    try {
+      return await super.runTurn(turn, callbacks);
+    } catch {
+      return { text: "The chat could not complete this request.", outcome: "failure" };
+    }
+  }
+
+  // Sidebar naming runs independently of turn policy. Use the first-message fallback for members.
+  override async nameChat(profile: string, session: TurnRequest["session"], text: string) {
+    if (session.user_id === "member" || await this.runtime.store.getKv(`portal:role:${profile}`) !== null) return null;
+    return super.nameChat(profile, session, text);
+  }
+
   // Slack free-response judge
 
   async judgeSlack(profile: string, input: SlackJudgeInput): Promise<SlackVerdict | null> {
+    if (await this.runtime.store.getKv(`portal:role:${profile}`) !== null) return null;
     const ctx = await this.getContext(profile);
     const slack = slackSettings(ctx.config);
     const pick = await this.#judgePick(profile, ctx, input.sessionId, "slack_judge_preset", input.chatId);
@@ -85,6 +105,7 @@ class PortalAgent extends CoreAgent {
   }
 
   async judgeComment(profile: string, input: { sessionId: string; instructions: string; text: string }): Promise<SlackVerdict | null> {
+    if (await this.runtime.store.getKv(`portal:role:${profile}`) !== null) return null;
     const ctx = await this.getContext(profile);
     const pick = await this.#judgePick(profile, ctx, input.sessionId, "comment_judge_preset");
     const routes = this.modelsService.resolveRoutes(ctx, pick.provider, pick.model);

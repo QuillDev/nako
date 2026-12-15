@@ -30,6 +30,7 @@ import { agentRoutes } from "./routes/agent.ts";
 import { groupHandlers, groupRoutes } from "./routes/groups.ts";
 import { localApp } from "./routes/local.ts";
 import { mcpRoutes } from "./routes/mcp.ts";
+import { memberRoutes } from "./routes/member.ts";
 import { messageRoutes } from "./routes/messages.ts";
 import { miscRoutes } from "./routes/misc.ts";
 import { ownerRoutes, restartPanel } from "./routes/owner.ts";
@@ -38,7 +39,9 @@ import { secretsRoutes } from "./routes/secrets.ts";
 import { servicesRoutes } from "./routes/services.ts";
 import { ShownFiles, fileRoutes, sessionWriteRoutes, sessionsRoutes } from "./routes/sessions.ts";
 import { signupRoutes } from "./routes/signup.ts";
+import { snapshotRoutes } from "./routes/snapshots.ts";
 import { staticRoutes } from "./routes/static.ts";
+import { authorizeRoutes, userRoutes } from "./routes/users.ts";
 import { voiceRoutes } from "./routes/voice.ts";
 import { Sockets, loginRoutes as wsLoginRoutes, socketRoutes } from "./routes/ws.ts";
 import { StateDbPool } from "./state-db.ts";
@@ -196,12 +199,14 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
   const dictation = new Dictation(store, { command: config.hexCommand });
 
   const routes: Record<string, Handler> = {
-    ...authLoginRoutes(store.db, config.origin, clock, ceremonies),
+    ...authLoginRoutes(store, config.origin, clock, ceremonies),
     ...signupRoutes(store, origin, ceremonies),
     ...accountRoutes(store, origin, {
       data: config.data,
       stateDb,
     }),
+    ...userRoutes(store, origin, api, stateDb, sockets),
+    ...snapshotRoutes(store, origin, stateDb, activeHome),
     ...secretsRoutes(store, origin, api),
     ...voiceRoutes(store, origin, config.data, agent, dictation),
     ...agentRoutes(store, origin, agent.call),
@@ -219,6 +224,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
     ...locationRoutes(store, origin, location),
     ...wakeRoutes(store, origin, wake, phoneAlerts),
     ...ownerRoutes(store, origin, {
+      stateDb,
       hub: api,
       panel,
       shown,
@@ -227,7 +233,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
       environments,
       machineLoad: load.available ? load : null,
     }),
-    ...socketRoutes(store, origin, api, sockets),
+    ...socketRoutes(store, origin, api, sockets, stateDb),
     ...sessionWriteRoutes(store, origin, hub),
     ...messageRoutes(store, origin, hub),
     ...miscRoutes(store, origin, api, {
@@ -242,6 +248,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
   };
 
   checkRoutes(routes);
+  authorizeRoutes(store, cookie, stateDb, sockets, routes, memberRoutes(store, origin, api, stateDb));
   const handler = portal(origin, routes);
 
   function serveLocal(port: number) {

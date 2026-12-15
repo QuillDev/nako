@@ -237,6 +237,43 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
   });
 });
 
+test.each(["user", "admin"])("Portal %s gets context search but cannot use owner instructions, files or commands", async role => {
+  const root = makeTempDir("nako-member-");
+  const home = getProfileHome("work", root);
+  ensureProfileDirs(home);
+  writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
+  writeFileSync(join(home, "SOUL.md"), "Private owner notes");
+  const path = join(root, "blocked.txt");
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
+  cleanups.push(() => runtime.close());
+  await runtime.config.set("work", { model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
+  await runtime.store.setKv("portal:role:work", role);
+  let wire = "";
+  runtime.facade = createAgentFacade(runtime, { agyCommand: null, fetch: async (_url, init) => {
+    wire = String(init?.body);
+    // Ask for a write even when no such tool was offered.
+    const write = !wire.includes("tool_result");
+    const block = write ? { type: "tool_use", id: "t1", name: "write_file" } : { type: "text" };
+    const delta = write ? { type: "input_json_delta", partial_json: JSON.stringify({ path, content: "blocked" }) } : { type: "text_delta", text: "ok" };
+    return sse([
+      { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: block } },
+      { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta } },
+      { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+    ]);
+  } });
+  const say = (text: string) => runtime.handleInbound({ platform: "portal", chatId: "chat", title: "named", profile: "work", userId: "member", text });
+  expect((await say("write it")).text).toBe("ok");
+  expect(wire).toContain("write_file");
+  expect(existsSync(path)).toBe(false);
+  expect(wire).not.toContain("Private owner notes");
+  expect(JSON.parse(wire).tools.map((t: { name: string }) => t.name)).toEqual(["search_context"]);
+  await expect(say("!model reset")).rejects.toThrow();
+  await runtime.store.deleteKv("portal:role:work");
+  await expect(say("unrestricted now?")).rejects.toThrow();
+  const chat = await runtime.findChat("portal", "chat", "work");
+  expect((await runtime.store.getMessages(chat!.id)).filter(m => m.role === "user").map(m => m.content)).toEqual(["write it"]);
+});
+
 describe("Skills named in a message", () => {
   test.each(["local", "portal"])("%s loads named skills and advertises only the tools it provides", async platform => {
     const root = makeTempDir("nako-skill-ref-");

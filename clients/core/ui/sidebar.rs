@@ -94,21 +94,22 @@ pub fn view(
     }
     sb = sb.header(new_chat).header(find_row);
 
-    // Notifications & Docs always sit quietly at the top of the list.
-    if let Some(inbox) = buckets.inbox {
-        sb = sb.child(inbox_row(inbox, open_id == Some(inbox.id.as_str()), k));
-    }
+    if s.owner() {
+        if let Some(inbox) = buckets.inbox {
+            sb = sb.child(inbox_row(inbox, open_id == Some(inbox.id.as_str()), k));
+        }
 
-    let docs_selected = matches!(s.route, ActiveRoute::Docs);
-    sb = sb.child(
-        SidebarRow::new("Docs")
-            .icon(&icons::LIBRARY)
-            .selected(docs_selected)
-            .height(32.0)
-            .on_select(|s: &mut AppState, tx| s.open_docs(tx))
-            .build(k)
-            .key("sb-docs"),
-    );
+        let docs_selected = matches!(s.route, ActiveRoute::Docs);
+        sb = sb.child(
+            SidebarRow::new("Docs")
+                .icon(&icons::LIBRARY)
+                .selected(docs_selected)
+                .height(32.0)
+                .on_select(|s: &mut AppState, tx| s.open_docs(tx))
+                .build(k)
+                .key("sb-docs"),
+        );
+    }
 
     if s.desktops_enabled() {
         sb = sb.child(
@@ -445,12 +446,14 @@ fn chat_row(
             MenuItem::new("Rename")
                 .icon(&icons::PENCIL)
                 .on_select(move |s: &mut AppState| s.start_rename(id_ren.clone())),
-        )
-        .item(
+        );
+    if s.owner() {
+        menu = menu.item(
             MenuItem::new("Move to group…")
                 .icon(&icons::FOLDER)
                 .on_select(move |s: &mut AppState| s.open_group_picker(id_grp.clone())),
         );
+    }
     if let Some(ref grp) = r.group {
         let gid = grp.id.clone();
         let is_lead = grp.lead_session.as_deref() == Some(r.id.as_str());
@@ -469,25 +472,26 @@ fn chat_row(
             .on_select(move |s: &mut AppState| s.set_group_lead(gid.clone(), next_lead.clone())),
         );
     }
-    menu.separator()
-        .item(
+    if s.owner() {
+        menu = menu.separator().item(
             MenuItem::new("Snooze…")
                 .icon(&icons::CLOCK)
                 .on_select(move |s: &mut AppState| s.start_snooze(id_snz.clone())),
-        )
-        .item(
-            MenuItem::new("Archive")
-                .icon(&icons::ARCHIVE)
-                .on_select(move |s: &mut AppState| {
-                    s.close_popovers();
-                    s.sessions.retain(|x| x.id != id_arc);
-                    s.invalidate_cached_session(&id_arc);
-                    s.send_cmd(BackendCmd::ArchiveSession {
-                        session: id_arc.clone(),
-                        archived: true,
-                    });
-                }),
-        )
+        );
+    }
+    menu.item(
+        MenuItem::new("Archive")
+            .icon(&icons::ARCHIVE)
+            .on_select(move |s: &mut AppState| {
+                s.close_popovers();
+                s.sessions.retain(|x| x.id != id_arc);
+                s.invalidate_cached_session(&id_arc);
+                s.send_cmd(BackendCmd::ArchiveSession {
+                    session: id_arc.clone(),
+                    archived: true,
+                });
+            }),
+    )
         .on_close(|s: &mut AppState| s.close_popovers())
         .build(k, layer)
 }
@@ -552,7 +556,7 @@ fn footer(s: &AppState, k: &Kit, layer: &mut Vec<El>, phone: bool, safe_bottom: 
         if s.any_update_ready() {
             bar = bar.child(standalone_update_button(s, k));
         }
-    } else if (s.linked || s.demo_mode)
+    } else if s.owner() && (s.linked || s.demo_mode)
         && let Some(ref agent) = s.agent
     {
         bar = bar.child(agent_version(s, agent, k, layer));

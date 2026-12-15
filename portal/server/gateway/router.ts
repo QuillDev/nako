@@ -30,13 +30,14 @@ export function startRouter(root: string, portalDir: string, listenPort: number,
   const backend = async (method: string, args: unknown[]): Promise<unknown> => {
     // A turn accepted on the old process must be in its snapshot before the new one takes over.
     // Never wait for gateway_handoff itself here: it returns only after promotion.
-    if (gate && (method === "inbound" || method === "resolve")) {
+    const admission = method === "inbound" || method === "member_inbound" || method === "resolve";
+    if (gate && admission) {
       await gate.promise;
       return backend(method, args);
     }
     if (!serving) throw new LinkConnectionError("No release is ready");
     const result = serving.peer.call(method, ...args);
-    if (method !== "inbound" && method !== "resolve") return result;
+    if (!admission) return result;
     admissions.add(result);
     try { return await result; } finally { admissions.delete(result); }
   };

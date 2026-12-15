@@ -290,4 +290,13 @@ async function write(path: string, content: string) {
 await write("core/contracts.rs", source);
 await write("core/api.rs", api);
 await write("android/src/bot/nako/rune/WakeContracts.kt", generateWake());
+// The push worker runs even when the WASM client is closed.
+const me = [...routes].find(([, endpoint]) => endpoint.name === "get_me");
+if (!me || !me[0].startsWith("GET ") || me[1].response !== chat.Me) throw Error("Expected get_me to return Me");
+await write("web/public/push-api.js", `${banner}
+async function getMe() {
+  const response = await fetch(${JSON.stringify(me[0].slice(4))}, { cache: 'no-store', credentials: 'same-origin' })
+  return response.ok ? response.json() : null
+}
+`);
 if (process.argv.includes("--check")) await checkClients();

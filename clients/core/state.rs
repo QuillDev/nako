@@ -48,6 +48,8 @@ pub enum SettingsPage {
     General,
     Notifications,
     Account,
+    Users,
+    Context,
     Models,
     Errors,
     Performance,
@@ -66,6 +68,8 @@ impl SettingsPage {
             Self::General => "General",
             Self::Notifications => "Notifications",
             Self::Account => "Account",
+            Self::Users => "Users",
+            Self::Context => "Context",
             Self::Models => "Models",
             Self::Errors => "Errors",
             Self::Performance => "Performance",
@@ -180,6 +184,7 @@ pub enum ActiveModal {
     #[default]
     None,
     Search,
+    Access(crate::access::AccessDialog),
     RenameChat {
         session_id: String,
     },
@@ -572,6 +577,8 @@ pub struct MiniThreadCache {
 }
 
 pub struct AppState {
+    waker: Arc<dyn Fn() + Send + Sync>,
+    pub access: crate::access::AccessState,
     pub config: AppConfig,
     pub kit_theme: KitTheme,
     pub screen: Screen,
@@ -711,7 +718,7 @@ impl AppState {
             .unwrap_or_else(|| DEFAULT_ORIGIN.to_owned());
         let origin_input = TextEdit::new(initial_origin);
 
-        let image_cache = ImageCache::new(waker);
+        let image_cache = ImageCache::new(waker.clone());
         let avatar_image = image_cache.load(Arc::<[u8]>::from(NAKO_AVATAR_PNG));
         let antigravity_image = image_cache.svg(Arc::<[u8]>::from(ANTIGRAVITY_SVG), 48.0, 2.0);
 
@@ -726,7 +733,9 @@ impl AppState {
             auth_error = Some("That sign-in didn't go through. Try again.".to_owned());
         }
 
-        let screen = if cfg!(target_arch = "wasm32")
+        let screen = if matches!(auth_link, Some(crate::links::AuthLink::Setup(_))) {
+            Screen::SignIn
+        } else if cfg!(target_arch = "wasm32")
             || (config.origin.is_some() && config.cookie.is_some())
         {
             Screen::Main
@@ -737,6 +746,8 @@ impl AppState {
         };
 
         Self {
+            waker,
+            access: Default::default(),
             sidebar_open: config.sidebar_open,
             mobile_drawer_open: false,
             settings_mobile_detail: false,
@@ -844,6 +855,7 @@ impl AppState {
     pub fn attach_backend(&mut self, bridge: Arc<BackendBridge>) {
         self.backend = Some(bridge);
         if !self.demo_mode
+            && !matches!(self.auth_link, Some(crate::links::AuthLink::Setup(_)))
             && let Some(origin) = self.config.origin.clone()
             && (cfg!(target_arch = "wasm32") || self.config.cookie.is_some())
         {
@@ -900,6 +912,9 @@ impl AppState {
     }
 
     pub fn send_cmd(&self, cmd: BackendCmd) {
+        if !self.owner() && matches!(cmd, BackendCmd::LoadProcesses { .. } | BackendCmd::FetchFile { .. }) {
+            return;
+        }
         if let Some(ref b) = self.backend {
             b.send(cmd);
         }
@@ -1014,7 +1029,7 @@ impl AppState {
         self.send_cmd(BackendCmd::CancelSignIn);
     }
 
-    pub fn save_server(&mut self, _tx: &mut Tx) {
+    pub fn save_server(&mut self, tx: &mut Tx) {
         let raw = self.settings.server_input.text.trim();
         let origin = normalize_origin(raw);
         if raw.split_once("://").is_some_and(|(scheme, _)| !matches!(scheme, "http" | "https"))
@@ -1029,52 +1044,44 @@ impl AppState {
             return;
         }
         #[cfg(target_arch = "wasm32")]
-        if let Err(err) = _tx.open_url_same_tab(&origin) {
+        if let Err(err) = tx.open_url_same_tab(&origin) {
             self.settings.page_error = Some(err.to_string());
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.sign_out();
+            self.sign_out(tx);
             self.origin_input = TextEdit::new(origin);
             self.start_browser_signin();
         }
     }
 
     pub fn change_server(&mut self) {
+        self.send_cmd(BackendCmd::Disconnect);
+        self.clear_login();
         self.signing_in = false;
         self.send_cmd(BackendCmd::CancelSignIn);
         self.screen = Screen::Connect;
     }
 
-    pub fn sign_out(&mut self) {
-        self.close_account_signin();
-        self.reset_modules();
-        self.clear_usage();
+    fn clear_login(&mut self) {
         self.config.cookie = None;
         self.config.last_session = None;
         self.config.save();
-        self.mobile_drawer_open = false;
-        self.dictation = DictationUiState::default();
-        self.sessions.clear();
-        self.current = None;
-        self.chat_files = Default::default();
-        self.modal = ActiveModal::None;
-        self.fetched_images.clear();
-        self.fetched_image_bytes.clear();
-        self.inflight_images.clear();
-        self.session_cache.clear();
-        self.session_cache_order.clear();
-        self.failed_images.clear();
-        self.me = None;
-        self.linked = false;
-        self.connected = false;
-        self.connection_settled = false;
-        self.server_release = None;
-        self.server_release_check = ReleaseCheckStatus::Idle;
-        self.server_release_error = None;
-        self.running_server_update = None;
-        self.screen = Screen::SignIn;
+        #[cfg(target_arch = "wasm32")]
+        crate::web_auth::clear_page_hash();
+        let mut fresh = Self::new(self.waker.clone());
+        fresh.config = self.config.clone();
+        fresh.backend = self.backend.take();
+        fresh.screen = Screen::SignIn;
+        fresh.app_update = self.app_update.clone();
+        *self = fresh;
+    }
+
+    pub fn sign_out(&mut self, tx: &mut Tx) {
+        tx.set_title("Nako");
+        self.close_account_signin();
         self.send_cmd(BackendCmd::SignOut);
+        self.clear_login();
     }
 
     pub fn close_popovers(&mut self) {
@@ -1151,6 +1158,9 @@ impl AppState {
     }
 
     pub fn close_modal(&mut self) {
+        if matches!(self.modal, ActiveModal::Access(_)) && self.access.busy {
+            return;
+        }
         if matches!(self.modal, ActiveModal::Confirmed { back_to_presets: true, .. }) {
             self.open_manage_presets();
             return;
@@ -1998,6 +2008,9 @@ impl AppState {
     }
 
     fn open_settings_inner(&mut self, page: SettingsPage, mobile_detail: bool, tx: &mut Tx) {
+        if !self.settings_allowed(page) {
+            return;
+        }
         if self.dictation_is_capturing() {
             self.cancel_dictation();
         }
@@ -2111,6 +2124,9 @@ impl AppState {
     pub fn open_link(&mut self, url: &str, tx: &mut Tx) {
         let origin = self.origin_str();
         if let Some((path, name)) = crate::links::preview_link(url, &origin) {
+            if !self.owner() {
+                return;
+            }
             if crate::model::is_video_path(&name) {
                 self.play_video(LightboxItem { url: path, name }, true);
             } else {
@@ -2119,6 +2135,7 @@ impl AppState {
             return;
         }
         match crate::links::parse_portal_target(url, &origin) {
+            Some(crate::links::PortalTarget::Docs { .. } | crate::links::PortalTarget::Desktops | crate::links::PortalTarget::Group(_)) if !self.owner() => {}
             Some(crate::links::PortalTarget::Chat(id)) => self.open_session(id, tx),
             Some(crate::links::PortalTarget::Group(id)) => self.open_group(&id, tx),
             Some(crate::links::PortalTarget::NewChat) => self.open_new_chat(tx),
@@ -2239,6 +2256,13 @@ impl AppState {
             SettingsPage::Notifications => {}
             SettingsPage::Account => {
                 self.send_cmd(BackendCmd::LoadPasskeys);
+                if self.me.as_ref().is_some_and(|me| me.role.is_some()) {
+                    self.request_access(crate::access::AccessRequest::Defaults);
+                }
+            }
+            SettingsPage::Users => self.request_access(crate::access::AccessRequest::Users),
+            SettingsPage::Context => {
+                self.load_context(false);
             }
             SettingsPage::Models => {
                 self.send_cmd(BackendCmd::LoadProfiles);
@@ -2677,7 +2701,7 @@ impl AppState {
     }
 
     fn load_modules(&self) {
-        if !self.settings.switching_profile {
+        if self.owner() && !self.settings.switching_profile {
             self.send_cmd(BackendCmd::LoadModules(self.settings.modules_generation));
         }
     }
@@ -2898,7 +2922,8 @@ impl AppState {
             return;
         }
 
-        if let ActiveRoute::Chat(ref session_id) = self.route
+        if self.owner()
+            && let ActiveRoute::Chat(ref session_id) = self.route
             && files.is_empty()
             && self.is_slash_command(&text)
         {
@@ -3080,6 +3105,9 @@ impl AppState {
     }
 
     pub fn add_attachments(&mut self, paths: &[PathBuf]) {
+        if !self.owner() {
+            return;
+        }
         for path in paths {
             if self.attachments.iter().any(|a| &a.path == path) {
                 continue;
@@ -3102,6 +3130,9 @@ impl AppState {
     }
 
     pub fn add_attachment_handles(&mut self, handles: &[FileHandle]) {
+        if !self.owner() {
+            return;
+        }
         static NEXT_ATTACHMENT_ID: AtomicU64 = AtomicU64::new(1);
         for handle in handles {
             if let Some(path) = handle.path() {
@@ -3152,6 +3183,9 @@ impl AppState {
     }
 
     pub fn can_paste_attachment(&self) -> bool {
+        if !self.owner() {
+            return false;
+        }
         if self.screen != Screen::Main || !matches!(self.modal, ActiveModal::None) {
             return false;
         }
@@ -3166,6 +3200,9 @@ impl AppState {
     }
 
     pub fn handle_clipboard_paste(&mut self, content: &ClipboardContent) -> bool {
+        if !self.owner() {
+            return false;
+        }
         let mut attached = false;
         if !content.files().is_empty() {
             self.add_attachments(content.files());
@@ -3277,7 +3314,7 @@ impl AppState {
     pub fn trigger_search(&mut self) {
         let q = self.search_input.text.trim().to_owned();
         self.search_sel = 0;
-        if q.chars().count() < 2 {
+        if !self.owner() || q.chars().count() < 2 {
             self.search_hits.clear();
             self.search_loading = false;
             return;
@@ -3633,8 +3670,31 @@ impl AppState {
     }
 
     pub fn apply_event(&mut self, event: BackendEvent, tx: &mut Tx) {
+        // Events already queued on the UI thread can arrive after sign-out.
+        if self.backend.is_some() && matches!(self.screen, Screen::SignIn | Screen::Connect) {
+            match event {
+                BackendEvent::SignInComplete { .. } | BackendEvent::SignInFailed(_)
+                | BackendEvent::SignInUrl { .. } if self.signing_in => {}
+                #[cfg(target_arch = "wasm32")]
+                BackendEvent::PasskeyDone if self.signing_in => {}
+                BackendEvent::AppUpdate(_) | BackendEvent::QuitForUpdate => {}
+                _ => return,
+            }
+        }
         match event {
+            BackendEvent::Access(generation, result) => self.access_result(generation, result),
             BackendEvent::MeLoaded { origin, me } => {
+                if let Some(old) = &self.me
+                    && old.signed_in
+                    && (!me.signed_in || old.role != me.role || old.profile != me.profile
+                        || self.origin_str() != origin)
+                {
+                    let cookie = self.config.cookie.take();
+                    self.clear_login();
+                    if me.signed_in {
+                        self.config.cookie = cookie;
+                    }
+                }
                 self.config.origin = Some(origin);
                 self.config.save();
                 self.connected = me.connected;
@@ -3670,23 +3730,9 @@ impl AppState {
                 self.setting_result(Setting::Name, Ok(()), tx);
             }
             BackendEvent::SignedOut => {
-                self.reset_modules();
-                self.clear_usage();
-                self.config.cookie = None;
-                self.config.save();
-                self.linked = false;
-                self.connected = false;
-                self.me = None;
-                self.machine_load = None;
-                self.cache_warnings.clear();
-                self.dictation = DictationUiState::default();
-                self.server_release = None;
-                self.server_release_check = ReleaseCheckStatus::Idle;
-                self.server_release_error = None;
-                self.running_server_update = None;
-                self.outbox.clear();
-                self.sent_images.clear();
-                self.screen = Screen::SignIn;
+                self.send_cmd(BackendCmd::Disconnect);
+                self.clear_login();
+                tx.set_title("Nako");
             }
             BackendEvent::SignInUrl { url } => {
                 if let Err(err) = tx.open_url(&url) {
@@ -3831,6 +3877,7 @@ impl AppState {
                         .or_else(|| crate::model::last_row_id(&cur.messages))
                         .or(Some(from));
                     cur.merge_chat_titles(session.chat_titles);
+                    cur.published = session.published;
                     cur.title = session.title;
                     cur.source = session.source;
                     cur.running = session.running;
@@ -4964,6 +5011,9 @@ impl AppState {
             name: Some("Alex".into()),
             environments: Some(true),
             machine_load: Some(true),
+            profile: Some("default".into()),
+            role: Some(contracts::PortalRole::Owner),
+            publish_default: Some(false),
         });
         self.settings.name_input = TextEdit::new("Alex");
         self.agent = Some(AgentBuild {

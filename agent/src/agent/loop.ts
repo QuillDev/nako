@@ -500,7 +500,7 @@ class TurnRunner {
     }
     // A pre-upgrade pending upload has only its saved path. Snapshot it once when first sent.
     const latest = conversation.findLast(row => row.role === "user");
-    if (latest && latest.prompt_images == null && latest.content?.includes("[Image attached at:")) {
+    if (!this.#opts.toolContext.restricted && latest && latest.prompt_images == null && latest.content?.includes("[Image attached at:")) {
       const parts = hydrateUserImages(latest.content, join(this.#opts.toolContext.profileHome, "attachments"));
       const images = Array.isArray(parts) ? parts.filter(part => part.type === "image") : [];
       latest.prompt_images = await this.#opts.store.snapshotMessageImages(latest.id, JSON.stringify(images));
@@ -542,6 +542,7 @@ class TurnRunner {
     this.#partial = out;
     this.#providerRanTool = false;
     const onFallback = async (route: ModelRoute, error: unknown) => {
+      if (this.#opts.toolContext.restricted) return;
       await this.#opts.store.appendMessage({
         sessionId: this.#opts.sessionId, role: "system", active: false, finishReason: "provider_fallback",
         content: `${route.provider} / ${route.model}: ${error instanceof Error ? error.message : String(error)}`,

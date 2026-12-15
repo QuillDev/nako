@@ -177,6 +177,29 @@ describe("PortalLink", () => {
     expect(thread.messages[1]!.text).toBe("echo: hi there (1 file)");
   });
 
+  test("member messages stay in their own profile without switching the owner's, and stop on revocation", async () => {
+    const { portal, runtime } = await setup();
+    mkdirSync(join(runtime.rootHome, "profiles", "work"));
+    await runtime.store.setKv("portal:role:work", "admin");
+    const other = await runtime.ensureChat("portal", "elsewhere", { profile: "work", userId: "member", title: "Other chat" });
+    await runtime.ensureChat("portal", "private", { profile: "personal", title: "Not a member chat" });
+    await runtime.store.setKv("portal:role:personal", "user");
+    const { session } = await portal.result("member_inbound", "personal", null, "hello") as { session: string };
+    await portal.waitFor((c) => c.call === "turn_finished");
+    expect(await portal.result("member_sessions", "personal")).toMatchObject([{ id: session, preview: "hello" }]);
+    expect(await portal.call("use_profile", "personal")).toMatchObject({ type: "value" });
+    expect(await portal.result("profiles")).toEqual({ profile: "default", profiles: ["default"] });
+    expect((await runtime.store.getMessages(session)).map(m => m.content)).toEqual(["hello", "echo: hello (0 files)"]);
+
+    expect(await portal.call("member_inbound", "personal", other.id, "wrong thread")).toMatchObject({ type: "value" });
+    expect(await runtime.store.getMessages(other.id)).toHaveLength(0);
+    expect(await portal.call("member_edit", "personal", other.id, "title", "mine")).toMatchObject({ type: "value" });
+    expect((await runtime.store.getSession(other.id))?.title).toBe("Other chat");
+    await runtime.store.setKv("portal:role:personal", "revoked");
+    expect(await portal.call("member_inbound", "personal", session, "too late")).toMatchObject({ type: "value" });
+    expect(await runtime.store.getMessages(session)).toHaveLength(2);
+  });
+
   test("posts status updates to the addressed thread without opening another one", async () => {
     const { portal, link } = await setup();
     const session = await portal.result("new_thread", "parent-chat", "Parent") as string;

@@ -4059,5 +4059,6 @@ pub fn file_api_url(session: &str, path: &str, row_id: Option<i64>) -> String {
         path: path.to_owned(),
         row: row_id.map(|id| id.to_string()),
         download: None,
+        thumbnail: None,
     }).path().to_owned()
 }

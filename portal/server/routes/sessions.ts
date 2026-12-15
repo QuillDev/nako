@@ -369,6 +369,29 @@ function shownFileResponse(request: Request, path: string, raw: string, download
   }, download);
 }
 
+async function videoThumbnail(path: string) {
+  const kind = guessType(path);
+  if (kind !== "video/mp4" && kind !== "video/quicktime") throw httpError(404);
+  try {
+    // A seekable descriptor handles clips with a trailing index without letting
+    // the demuxer open other files or network URLs referenced by the movie.
+    const process = Bun.spawn([
+      "ffmpeg", "-nostdin", "-protocol_whitelist", "fd", "-f", "mov", "-threads", "1",
+      "-max_pixels", "33554432", "-i", "fd:", "-map", "0:v:0", "-frames:v", "1",
+      "-vf", "scale=440:300:force_original_aspect_ratio=decrease", "-threads", "1", "-f", "mjpeg", "pipe:1",
+    ], { stdin: Bun.file(path), stdout: "pipe", stderr: "ignore", timeout: 5000, killSignal: "SIGKILL" });
+    const jpeg = await new Response(process.stdout).bytes();
+    if (await process.exited === 0 && jpeg.length) {
+      return new Response(jpeg, { headers: {
+        "Content-Type": "image/jpeg", "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+      } });
+    }
+  } catch {
+    // ffmpeg is optional. The original video remains playable and downloadable.
+  }
+  throw httpError(404);
+}
+
 function readable(path: string, download: boolean) {
   try {
     const st = statSync(path);
@@ -403,6 +426,7 @@ export function fileRoutes(store: Store, origin: Origin, hub: FileHub, shown: Sh
       }
       const download = query.download === "1";
       if (!readable(path, download)) throw httpError(404);
+      if (!download && query.thumbnail === "1") return videoThumbnail(path);
       return shownFileResponse(request, path, raw, download);
     },
   };

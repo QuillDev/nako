@@ -10,7 +10,7 @@ use std::time::Duration;
 
 pub(crate) struct Video {
     pub file: LightboxItem,
-    fullscreen: bool,
+    pub(super) fullscreen: bool,
     playback: Playback,
     last: Option<(PlayerState, f64, Option<f64>)>,
 }
@@ -125,13 +125,8 @@ fn button(glyph: &'static Icon, label: &str) -> IconButton {
         .side(34.)
 }
 
-pub(super) fn inline(s: &AppState, k: &Kit, file: &LightboxItem) -> El {
-    let active = s
-        .chat_files
-        .video
-        .as_ref()
-        .filter(|v| &v.file == file && !v.fullscreen);
-    panel(k, file, active, false)
+pub(super) fn inline(k: &Kit, video: &Video) -> El {
+    panel(k, video)
         .max_w(590.)
         .radius(12.)
         .border(1., k.c.border_base)
@@ -142,7 +137,7 @@ pub(super) fn fullscreen(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut V
     let Some(v) = &s.chat_files.video else { return };
     let [top, right, bottom, left] = cx.safe_area();
     layer.push(
-        panel(k, &v.file, Some(v), true)
+        panel(k, v)
             .key("video-viewer")
             .absolute(0., 0.)
             .h_full()
@@ -154,47 +149,24 @@ pub(super) fn fullscreen(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut V
     );
 }
 
-fn panel(k: &Kit, file: &LightboxItem, active: Option<&Video>, full: bool) -> El {
-    let download = file.clone();
-    let mut title = row()
-        .items_center()
-        .gap(10.)
-        .grow(1.)
-        .min_w(0.)
-        .h(40.)
-        .child(
-            icon(
-                if active.is_some() {
-                    &icons::FILM
-                } else {
-                    &icons::PLAY
-                },
-                17.,
-            )
-            .color(k.c.icon_base),
-        )
-        .child(
-            text(&file.name)
-                .font(k.ty.text_small)
-                .color(k.c.text_base)
-                .truncate()
-                .min_w(0.),
-        );
-    if active.is_none() {
-        let clip = file.clone();
-        title = title
-            .role("button")
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .label(format!("Play {}", file.name))
-            .on_press(move |s: &mut AppState| s.play_video(clip.clone(), false));
-    }
+fn panel(k: &Kit, v: &Video) -> El {
+    let download = v.file.clone();
     let mut header = row()
         .w_full()
         .items_center()
         .pl(14.)
         .pr(5.)
-        .child(title)
+        .h(40.)
+        .child(icon(&icons::FILM, 17.).color(k.c.icon_base))
+        .child(
+            text(&v.file.name)
+                .pl(10.)
+                .grow(1.)
+                .font(k.ty.text_small)
+                .color(k.c.text_base)
+                .truncate()
+                .min_w(0.),
+        )
         .child(
             button(&icons::ARROW_DOWN_TO_LINE, "Download")
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
@@ -202,13 +174,7 @@ fn panel(k: &Kit, file: &LightboxItem, active: Option<&Video>, full: bool) -> El
                 })
                 .build(k),
         );
-    if full {
-        header = header.child(
-            button(&icons::CLOSE, "Close video")
-                .on_press(|s: &mut AppState, _: &mut Tx| s.close_modal())
-                .build(k),
-        );
-    } else if active.is_some() {
+    if !v.fullscreen {
         header = header.child(
             button(&icons::EXPAND, "Expand video")
                 .on_press(|s: &mut AppState, _: &mut Tx| {
@@ -220,8 +186,12 @@ fn panel(k: &Kit, file: &LightboxItem, active: Option<&Video>, full: bool) -> El
                 .build(k),
         );
     }
+    let header = header.child(
+        button(&icons::CLOSE, "Close video")
+            .on_press(|s: &mut AppState, _: &mut Tx| s.hide_video())
+            .build(k),
+    );
     let panel = col().w_full().fill(k.c.bg_base).child(header);
-    let Some(v) = active else { return panel };
     let message = |label: &str| {
         el().w_full().center().py(24.).px(12.).child(
             text(label)
@@ -237,7 +207,7 @@ fn panel(k: &Kit, file: &LightboxItem, active: Option<&Video>, full: bool) -> El
         _ => return panel.child(message("Can’t preview this video. Try downloading it.")),
     };
     let (w, h) = p.natural_size().unwrap_or((16, 9));
-    let frame = if full {
+    let frame = if v.fullscreen {
         el().w_full().grow(1.).min_h(0.)
     } else {
         el().aspect_fit(w as f32 / h as f32).max_h(360.)

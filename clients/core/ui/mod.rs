@@ -48,9 +48,37 @@ impl drawer::DrawerHost for AppState {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+fn sync_browser_theme(k: &Kit) {
+    use wasm_bindgen::JsCast;
+
+    thread_local! {
+        static LAST: std::cell::Cell<Option<rune::Color>> = const { std::cell::Cell::new(None) };
+    }
+    let bg = k.c.bg_base;
+    if LAST.replace(Some(bg)) == Some(bg) {
+        return;
+    }
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let color = &bg.hex()[..7];
+    if let Ok(Some(meta)) = doc.query_selector("meta[name=theme-color]") {
+        let _ = meta.set_attribute("content", color);
+        let _ = meta.remove_attribute("media");
+    }
+    if let Some(root) = doc.document_element() {
+        let style = root.unchecked_into::<web_sys::HtmlElement>().style();
+        let _ = style.set_property("color-scheme", if k.dark { "dark" } else { "light" });
+        let _ = style.set_property("background-color", color);
+    }
+}
+
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     cx.with_kit(&s.kit_theme, |cx| {
         let k = cx.kit();
+        #[cfg(target_arch = "wasm32")]
+        sync_browser_theme(&k);
         let mut layer = Vec::new();
 
         let updating_note = if let AppUpdateState::Installing { ref version } = s.app_update {

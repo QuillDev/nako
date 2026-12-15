@@ -23,7 +23,7 @@ pub const GROUP_COLORS: &[&str] = &[
     "blue", "green", "yellow", "orange", "red", "teal", "purple", "grey",
 ];
 
-fn is_semver_core(s: &str) -> bool {
+pub fn is_semver_core(s: &str) -> bool {
     let mut parts = s.split('.');
     let ok = (0..3).all(|_| {
         parts
@@ -77,19 +77,23 @@ pub fn app_version() -> &'static str {
     option_env!("NAKO_DESKTOP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
+pub fn build_commit(version: &str) -> Option<&str> {
+    let (_, tail) = version.rsplit_once(['.', '+'])?;
+    let hex = tail.strip_suffix("-dirty").unwrap_or(tail);
+    let stamped = matches!(hex.len(), 7 | 40) && (version.contains("-nightly.") || version.contains('+'));
+    ((7..=40).contains(&hex.len())
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        && (stamped || !hex.bytes().all(|b| b.is_ascii_digit())))
+        .then_some(hex)
+}
+
 /// Compact build label (`0.1.0 (8496984)` when a commit hash suffix is present).
 pub fn short_build_label(version: &str) -> String {
     let base = version_label(version);
-    if let Some(tail) = version.rsplit(['.', '+']).next() {
-        let hex = tail.strip_suffix("-dirty").unwrap_or(tail);
-        if (7..=40).contains(&hex.len())
-            && hex.bytes().all(|b| b.is_ascii_hexdigit())
-            && !hex.bytes().all(|b| b.is_ascii_digit())
-        {
-            return format!("{base} ({})", &hex[..7]);
-        }
+    match build_commit(version) {
+        Some(hex) => format!("{base} ({})", &hex[..7]),
+        None => base.to_owned(),
     }
-    base.to_owned()
 }
 
 /// The update dialog's version line (`0.3.12 nightly · ddf9c3c`).

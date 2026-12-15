@@ -68,6 +68,7 @@ pub(super) fn top_section(s: &AppState, reduced_motion: bool, k: &Kit) -> Option
     let mut section = col()
         .key("group-dock-top")
         .w_full()
+        .clip_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
         .child(addon_header(
             s,

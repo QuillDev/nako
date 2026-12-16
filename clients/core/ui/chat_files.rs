@@ -508,23 +508,11 @@ pub(super) fn media_strip(
                 .key("toggle-files")
                 .on_press(move |s: &mut AppState| {
                     if s.chat_files.collapsed.remove(&key).is_none() {
-                        if s.chat_files.video.as_ref().is_some_and(|v| group.contains(&v.file.url)) {
-                            s.chat_files.video = None;
-                        }
                         s.chat_files.collapsed.insert(key.clone(), group.clone());
                     }
                 }),
         );
         if !open {
-            return reel;
-        }
-    }
-    if let Some(video) = &s.chat_files.video
-        && !video.fullscreen
-        && files.contains(&video.file)
-    {
-        reel = reel.child(super::video::inline(k, video).key("inline-video"));
-        if files.len() == 1 {
             return reel;
         }
     }
@@ -665,12 +653,11 @@ fn tile(
         if download {
             s.download_chat_file(file.url.clone(), file.name.clone(), tx);
         } else if video && !grid {
-            let fullscreen = cfg!(target_os = "android") || tx.touch_tap();
             let reel = match &layout {
                 Tile::Reel(_, _, videos) => videos.clone(),
                 _ => Arc::default(),
             };
-            s.play_video(file.clone(), fullscreen, reel);
+            s.play_video(file.clone(), reel);
         } else if let Some(index) = images.iter().position(|img| img.url == file.url) {
             s.open_lightbox(images.as_ref().clone(), index, tx);
         } else if crate::api::is_file(&file.url) {

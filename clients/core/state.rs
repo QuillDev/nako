@@ -2121,7 +2121,7 @@ impl AppState {
                 return;
             }
             if crate::model::is_video_path(&name) {
-                self.play_video(LightboxItem { url: path, name }, true, Arc::default());
+                self.play_video(LightboxItem { url: path, name }, Arc::default());
             } else {
                 self.preview_chat_file(path, name);
             }

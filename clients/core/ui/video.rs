@@ -1,15 +1,17 @@
 use crate::icons;
 use crate::state::{ActiveModal, AppState, LightboxItem, Screen};
+use nako_rune_ui::lightbox::GalleryKind;
 use rune::{
-    Color, Cursor, Cx, Drag, El, Icon, Phase, Player, PlayerState, SurfaceFit, Tx, col, el, icon, row, text,
+    Color, Cursor, Cx, Drag, El, Icon, Key, Phase, Player, PlayerState, SurfaceFit, Tx, col, el, icon, row, text,
 };
-use rune_kit::{IconButton, IconButtonVariant, Kit, Slider};
+use rune_kit::{IconButton, IconButtonVariant, Kit, Slider, WindowTitlebar};
 use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) struct Video {
     pub file: LightboxItem,
     reel: Arc<[LightboxItem]>,
+    index: usize,
     playback: Playback,
     last: Option<(PlayerState, f64, Option<f64>)>,
 }
@@ -56,7 +58,9 @@ impl AppState {
             });
             Playback::Fetching(request)
         };
+        self.lightbox.reset();
         self.chat_files.video = Some(Video {
+            index: reel.iter().position(|f| f == &file).unwrap_or(0),
             file,
             reel,
             playback,
@@ -77,10 +81,9 @@ impl AppState {
         }
     }
 
-    fn step_video(&mut self, delta: isize) {
+    pub(super) fn step_video(&mut self, delta: isize) {
         let Some(v) = &self.chat_files.video else { return };
-        let Some(index) = v.reel.iter().position(|f| f == &v.file) else { return };
-        let Some(next) = index.checked_add_signed(delta).and_then(|i| v.reel.get(i)) else { return };
+        let Some(next) = v.index.checked_add_signed(delta).and_then(|i| v.reel.get(i)) else { return };
         self.play_video(next.clone(), v.reel.clone());
     }
 
@@ -128,29 +131,40 @@ fn button(glyph: &'static Icon, label: &str) -> IconButton {
 pub(super) fn fullscreen(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
     let Some(v) = &s.chat_files.video else { return };
     let [top, right, bottom, left] = cx.safe_area();
-    layer.push(
-        panel(k, v)
-            .key("video-viewer")
-            .absolute(0., 0.)
-            .h_full()
-            .pt(top)
-            .pr(right)
-            .pb(bottom)
-            .pl(left)
-            .modal_tx(false, |s: &mut AppState, _| s.close_modal()),
-    );
+    let chrome = cx.chrome_insets();
+    let viewer = panel(k, v, chrome)
+        .key("video-viewer")
+        .absolute(0., 0.)
+        .h_full()
+        .pt(top.max(chrome.top))
+        .pr(right)
+        .pb(bottom)
+        .pl(left)
+        .focusable(true)
+        .autofocus()
+        .no_focus_ring()
+        .modal_tx(false, |s: &mut AppState, _| s.close_modal())
+        .on_key(|s: &mut AppState, ev, _| {
+            match ev.key {
+                Key::Left => s.step_video(-1),
+                Key::Right => s.step_video(1),
+                _ => return false,
+            }
+            true
+        });
+    layer.push(s.lightbox.gallery_arrows(viewer, cx, GalleryKind::Video, v.index, v.reel.len()));
 }
 
-fn panel(k: &Kit, v: &Video) -> El {
+fn panel(k: &Kit, v: &Video, chrome: rune::ChromeInsets) -> El {
     let download = v.file.clone();
-    let header = row()
-        .w_full()
-        .items_center()
-        .pl(14.)
-        .pr(5.)
-        .h(40.)
-        .child(icon(&icons::FILM, 17.).color(k.c.icon_base))
-        .child(
+    let header = WindowTitlebar::from_insets(chrome)
+        .key("video-header")
+        .height(chrome.height.max(40.))
+        .trailing_padding(5.)
+        .gap(0.)
+        .fill(k.c.bg_base)
+        .leading(icon(&icons::FILM, 17.).color(k.c.icon_base))
+        .tabs(
             text(&v.file.name)
                 .pl(10.)
                 .grow(1.)
@@ -159,18 +173,19 @@ fn panel(k: &Kit, v: &Video) -> El {
                 .truncate()
                 .min_w(0.),
         )
-        .child(
+        .trailing(
             button(&icons::ARROW_DOWN_TO_LINE, "Download")
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.download_chat_file(download.url.clone(), download.name.clone(), tx);
                 })
                 .build(k),
         )
-        .child(
+        .trailing(
             button(&icons::CLOSE, "Close video")
                 .on_press(|s: &mut AppState, _: &mut Tx| s.hide_video())
                 .build(k),
-        );
+        )
+        .build(k);
     let panel = col().w_full().fill(k.c.bg_base).child(header);
     let message = |label: &str| {
         el().w_full().center().py(24.).px(12.).child(

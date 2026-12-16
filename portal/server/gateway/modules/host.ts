@@ -1,9 +1,9 @@
-/** Runs the modules each profile has turned on, and carries out what they ask of the core. */
+/** Runs enabled modules, and carries out what they ask of the core. */
 import { channelNameKey } from "../../../../agent/src/db/gateway-view.ts";
 import type { SecretsVault } from "../../../../agent/src/vault/vault.ts";
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { type AppConfig, loadProfileEnv } from "../../../../agent/src/config/index.ts";
+import { type AppConfig, loadEnv } from "../../../../agent/src/config/index.ts";
 import type { NakoRuntime, ThreadSignal, TurnSink } from "../runtime.ts";
 import { chatLiveness } from "../desktops/reaper.ts";
 import type { PortalApiCall } from "../tools/groups.ts";
@@ -19,10 +19,11 @@ const SENT = "module-sent:";
 const THREAD = "module-thread:";
 
 const OutboxSchema = z.object({
-  module: z.string(), profile: z.string(), session: z.string(), text: z.string(), marker: z.string(),
+  module: z.string(), session: z.string(), text: z.string(), marker: z.string(),
   since: z.number(), giveUpAfterMs: z.number(), notifyOnly: z.boolean().optional(),
 });
 type OutboxEntry = z.infer<typeof OutboxSchema>;
+const StoredEntry = OutboxSchema.extend({ profile: z.string().optional() });
 
 type Account = { id: string; label: string };
 type Destination = { target: string; label: string };
@@ -35,9 +36,9 @@ export type ModuleHostDeps = {
   modules: readonly NakoModule[];
   /** Portal's loopback API. */
   portal: PortalApiCall;
-  notify: (profile: string, text: string) => Promise<void>;
-  post: (profile: string, target: string, text: string) => Promise<void>;
-  judge: (profile: string, ask: Parameters<ModuleActions["judge"]>[0]) => ReturnType<ModuleActions["judge"]>;
+  notify: (text: string) => Promise<void>;
+  post: (target: string, text: string) => Promise<void>;
+  judge: (ask: Parameters<ModuleActions["judge"]>[0]) => ReturnType<ModuleActions["judge"]>;
   /** Modules this process never starts, like Discord under --no-discord. */
   off?: readonly string[];
   noDocSync?: boolean;
@@ -56,10 +57,7 @@ type Running = {
   module?: { stop?: () => void; suspend?: () => unknown };
 };
 
-/** Connectors by `<profile>:<module>`. */
-type Retired = Array<[string, Map<string, ChatConnector>]>;
-
-/** What a handover carries from one Nako's modules to the next one's, by `<profile>:<module>`. */
+/** Handover keeps the old `default:<module>` keys across a rolling update. */
 export type HandedOver = Record<string, unknown>;
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -94,7 +92,7 @@ function fieldsOf(module: NakoModule, destinations?: Destination[], accounts?: A
  * queued or sent already; the next flush delivers it unless the thread already holds the marker.
  */
 export async function queueMarked(store: Pick<NakoRuntime["store"], "getKv" | "setKv">, entry: Omit<OutboxEntry, "giveUpAfterMs">): Promise<void> {
-  const id = digest(JSON.stringify([entry.module, entry.profile, `marker:${entry.marker}`]));
+  const id = digest(JSON.stringify([entry.module, "default", `marker:${entry.marker}`]));
   if (await store.getKv(SENT + id) || await store.getKv(OUTBOX + id)) return;
   await store.setKv(OUTBOX + id, JSON.stringify({ ...entry, giveUpAfterMs: GIVE_UP_MS } satisfies OutboxEntry));
 }
@@ -129,7 +127,7 @@ export class ModuleHost {
   #active = false;
   #handedOver: HandedOver = {};
   /** Connectors of modules a handover suspended; this Nako still sends through them while it finishes its turns. */
-  #retired: Retired = [];
+  #retired = new Map<string, ChatConnector>();
   #timers: ReturnType<typeof setInterval>[] = [];
   #syncing: Promise<void> = Promise.resolve();
 
@@ -142,7 +140,7 @@ export class ModuleHost {
     if (this.#active) return;
     this.#active = true;
     this.#handedOver = { ...handedOver };
-    this.#retired = [];
+    this.#retired.clear();
     const sync = () => void this.sync().catch(logged);
     const flush = () => void this.flush().catch(logged);
     this.#timers = [setInterval(sync, SYNC_MS), setInterval(flush, FLUSH_MS)];
@@ -163,21 +161,19 @@ export class ModuleHost {
    */
   suspend(): HandedOver {
     const handed: HandedOver = {};
-    const retired: Retired = [];
     for (const [id, running] of this.#running) {
       const suspend = running.module?.suspend;
       if (!suspend) continue;
       running.module = undefined;
       const state = suspend();
-      if (state !== null && state !== undefined) handed[id] = state;
-      if (running.connectors.size > 0) retired.push([id, new Map(running.connectors)]);
+      if (state !== null && state !== undefined) handed[`default:${id}`] = state;
+      for (const [platform, connector] of running.connectors) this.#retired.set(platform, connector);
     }
     this.stop();
-    this.#retired = retired;
     return handed;
   }
 
-  /** Starts, stops and restarts modules to match every profile's config. */
+  /** Starts, stops and restarts modules to match the config. */
   sync(): Promise<void> {
     const run = this.#syncing.catch(() => undefined).then(() => this.#sync());
     this.#syncing = run;
@@ -185,18 +181,16 @@ export class ModuleHost {
   }
 
   async #sync() {
-    for (const profile of this.#deps.runtime.profiles()) {
-      const config = await this.#deps.runtime.config.get(profile);
-      for (const module of this.#deps.modules) {
-        if (!this.#active) return;
-        await this.#syncOne(profile, module, config);
-      }
+    const config = await this.#deps.runtime.config.get();
+    for (const module of this.#deps.modules) {
+      if (!this.#active) return;
+      await this.#syncOne(module, config);
     }
   }
 
-  async #syncOne(profile: string, module: NakoModule, config: AppConfig) {
-    const id = `${profile}:${module.name}`;
-    const { settings, error } = this.#check(profile, module, config);
+  async #syncOne(module: NakoModule, config: AppConfig) {
+    const id = module.name;
+    const { settings, error } = this.#check(module, config);
     const on = config.modules?.[module.name]?.enabled && !this.#deps.off?.includes(module.name);
     const state = on ? JSON.stringify([settings, error]) : null;
     const running = this.#running.get(id);
@@ -207,7 +201,7 @@ export class ModuleHost {
     this.#running.set(id, next);
     if (error === null) {
       try {
-        next.module = await module.start(this.#context(profile, module, settings, next));
+        next.module = await module.start(this.#context(module, settings, next));
         // Stopped while it was starting.
         if (this.#running.get(id) !== next) this.#release(next);
       } catch (e) {
@@ -216,7 +210,7 @@ export class ModuleHost {
         next.error = message(e);
       }
     }
-    if (next.error) await this.#notify(profile, `The ${module.title} module couldn't start: ${next.error}`);
+    if (next.error) await this.#notify(`The ${module.title} module couldn't start: ${next.error}`);
   }
 
   #stopOne(id: string) {
@@ -232,8 +226,8 @@ export class ModuleHost {
     for (const stop of running.stops.splice(0)) stop();
   }
 
-  /** A profile's settings for a module, or why they can't be used. */
-  #check(profile: string, module: NakoModule, config: AppConfig): { settings: Record<string, unknown>; error: string | null } {
+  /** Settings for a module, or why they can't be used. */
+  #check(module: NakoModule, config: AppConfig): { settings: Record<string, unknown>; error: string | null } {
     const fields = fieldsOf(module);
     const parsed = module.settings.safeParse(config.modules?.[module.name]?.settings ?? {});
     if (!parsed.success) {
@@ -242,39 +236,45 @@ export class ModuleHost {
       return { settings: {}, error: `${field?.label ?? (issue.path.join(".") || "Settings")}: ${issue.message}` };
     }
     const settings = parsed.data as Record<string, unknown>;
-    const error = secretError(module, settings, () => this.#deps.runtime.vault(profile)) ?? module.validate?.(this.#actions(profile, module, settings), config);
+    const error = secretError(module, settings, () => this.#deps.runtime.vault()) ?? module.validate?.(this.#actions(module, settings), config);
     return { settings, error: error ?? null };
   }
 
-  /** Alerts never use a different profile's connection, even when this profile turns its own off. */
-  #connectors(profile: string) {
+  #connectors() {
     const connectors = new Map<string, { title: string; connector: ChatConnector }>();
     for (const module of this.#deps.modules) {
-      const running = this.#running.get(`${profile}:${module.name}`);
+      const running = this.#running.get(module.name);
       if (!running?.module) continue;
       for (const [platform, connector] of running.connectors) connectors.set(platform, { title: module.title, connector });
     }
     return connectors;
   }
 
-  async account(profile: string, name: string, value: string): Promise<Account> {
+  async account(name: string, value: string): Promise<Account> {
     const module = this.#deps.modules.find((m) => m.name === name);
     if (!module?.account) throw new Error("This module has no personal account");
     const id = value.trim();
     if (!id || !module.settings.shape.my_account.safeParse(id).success) throw new Error(`Enter a valid ${module.title} user ID`);
-    const label = await module.account(this.#actions(profile, module, {}), id);
+    const label = await module.account(this.#actions(module, {}), id);
     return { id, label: `${label} · ${id}` };
   }
 
-  async #accounts(profile: string, module: NakoModule, current: unknown): Promise<Account[]> {
+  // Imported chats belong to the owner, but their users and DMs belong to another connection.
+  #connectedSessions() {
+    return this.#deps.runtime.store.db.selectFrom("sessions")
+      .where("account_id", "=", "default").where("hidden", "=", 0)
+      .where((eb) => eb.or([eb("profile_name", "is", null), eb("profile_name", "=", "default")]))
+      .where((eb) => eb.or([eb("chat_id", "is", null), eb("chat_id", "not like", "legacy-%")]));
+  }
+
+  async #accounts(module: NakoModule, current: unknown): Promise<Account[]> {
     const users = new Map<string, string>();
     if (typeof current === "string" && current) {
-      const saved = await this.#actions(profile, module, {}).store.get<Account>("my-account");
+      const saved = await this.#actions(module, {}).store.get<Account>("my-account");
       if (saved?.id === current) users.set(current, saved.label);
     }
-    const known = await this.#deps.runtime.store.db.selectFrom("sessions").select(["user_id", "display_name"])
-      .where("profile_name", "=", profile).where("source", "=", module.name).where("hidden", "=", 0)
-      .where("user_id", "is not", null).orderBy("started_at", "desc").execute();
+    const known = await this.#connectedSessions().select(["user_id", "display_name"])
+      .where("source", "=", module.name).where("user_id", "is not", null).orderBy("started_at", "desc").execute();
     for (const { user_id: id, display_name: display } of known) {
       if (!id || users.has(id) || !module.settings.shape.my_account.safeParse(id).success) continue;
       users.set(id, display?.trim() ? `${display.trim()} · ${id}` : id);
@@ -283,12 +283,12 @@ export class ModuleHost {
     return Array.from(users, ([id, label]) => ({ id, label }));
   }
 
-  async #destinations(profile: string, config: AppConfig): Promise<Destination[]> {
-    const connectors = this.#connectors(profile);
+  async #destinations(config: AppConfig): Promise<Destination[]> {
+    const connectors = this.#connectors();
     if (!connectors.size) return [];
-    const chats = await this.#deps.runtime.store.db.selectFrom("sessions").select(["source", "chat_id", "display_name", "user_id"])
-      .where("profile_name", "=", profile).where("source", "in", [...connectors.keys()]).where("chat_type", "=", "dm")
-      .where("ended_at", "is", null).where("hidden", "=", 0).orderBy("started_at", "desc").execute();
+    const chats = await this.#connectedSessions().select(["source", "chat_id", "display_name", "user_id"])
+      .where("source", "in", [...connectors.keys()]).where("chat_type", "=", "dm")
+      .where("ended_at", "is", null).orderBy("started_at", "desc").execute();
     const targets = new Map<string, string>();
     for (const [platform, { title, connector }] of connectors) {
       if (connector.directMessage && config.modules?.[platform]?.settings?.my_account) targets.set(`${platform}:me`, `${title} · DM me`);
@@ -303,41 +303,41 @@ export class ModuleHost {
     return Array.from(targets, ([target, label]) => ({ target, label }));
   }
 
-  /** What Portal's settings show for a profile. */
-  async view(profile: string): Promise<ModuleView[]> {
-    const config = await this.#deps.runtime.config.get(profile);
-    const destinations = await this.#destinations(profile, config);
+  /** What Portal's settings show. */
+  async view(): Promise<ModuleView[]> {
+    const config = await this.#deps.runtime.config.get();
+    const destinations = await this.#destinations(config);
     return Promise.all(this.#deps.modules.map(async (module) => {
       const saved = config.modules?.[module.name];
       const enabled = saved?.enabled === true;
       const settings = Object.fromEntries(Object.entries(module.settings.shape).map(([key, schema]) => {
         const field = schema as z.ZodType;
-        if (field.meta()?.kind === "secret" && !validReference(() => this.#deps.runtime.vault(profile), saved?.settings?.[key])) return [key, null];
+        if (field.meta()?.kind === "secret" && !validReference(() => this.#deps.runtime.vault(), saved?.settings?.[key])) return [key, null];
         const fallback = field.safeParse(undefined);
         return [key, saved?.settings?.[key] ?? (fallback.success ? fallback.data : null)];
       }));
-      const error = this.#running.get(`${profile}:${module.name}`)?.error ?? this.#check(profile, module, config).error;
-      const accounts = module.account ? await this.#accounts(profile, module, settings.my_account) : undefined;
+      const error = this.#running.get(module.name)?.error ?? this.#check(module, config).error;
+      const accounts = module.account ? await this.#accounts(module, settings.my_account) : undefined;
       return { name: module.name, title: module.title, enabled, error: enabled ? error : null, fields: fieldsOf(module, destinations, accounts), settings };
     }));
   }
 
   /** Saves a module's switch or settings and applies them now. A module that's on refuses settings that don't work. */
-  async set(profile: string, name: string, change: { enabled?: boolean; settings?: Record<string, unknown> }): Promise<ModuleView[]> {
+  async set(name: string, change: { enabled?: boolean; settings?: Record<string, unknown> }): Promise<ModuleView[]> {
     const module = this.#deps.modules.find((m) => m.name === name);
     if (!module) throw new Error(`There is no module named "${name}"`);
     if (module.account && change.settings && Object.hasOwn(change.settings, "my_account")) {
       const id = change.settings.my_account;
       if (typeof id !== "string") throw new Error("Select an account or clear the selection");
       if (id) {
-        const account = await this.account(profile, name, id);
-        await this.#actions(profile, module, {}).store.set("my-account", account);
+        const account = await this.account(name, id);
+        await this.#actions(module, {}).store.set("my-account", account);
         change = { ...change, settings: { ...change.settings, my_account: account.id } };
       }
     }
-    await this.#deps.runtime.config.update(profile, (draft) => {
+    await this.#deps.runtime.config.update((draft) => {
       if (change.settings) {
-        const invalid = secretError(module, change.settings, () => this.#deps.runtime.vault(profile));
+        const invalid = secretError(module, change.settings, () => this.#deps.runtime.vault());
         if (invalid) throw new Error(invalid);
         const before = draft.modules?.[name]?.settings ?? {};
         const settings = Object.fromEntries(Object.entries(before).filter(([key]) => !Object.hasOwn(module.settings.shape, key)));
@@ -347,29 +347,29 @@ export class ModuleHost {
         change = { ...change, settings };
       }
       draft.modules = { ...draft.modules, [name]: { ...draft.modules?.[name], ...change } };
-      const { error } = this.#check(profile, module, draft);
+      const { error } = this.#check(module, draft);
       if (error && draft.modules[name]?.enabled) throw new Error(error);
     });
     await this.sync();
-    return this.view(profile);
+    return this.view();
   }
 
-  mcp(profile: string, config: AppConfig) {
+  mcp(config: AppConfig) {
     return this.#deps.modules.flatMap((module) => {
       const saved = config.modules?.[module.name];
       if (!module.mcp || !saved) return [];
-      const { settings, error } = this.#check(profile, module, config);
-      return [module.mcp(this.#actions(profile, module, settings), config, Boolean(saved.enabled && !error))];
+      const { settings, error } = this.#check(module, config);
+      return [module.mcp(this.#actions(module, settings), config, Boolean(saved.enabled && !error))];
     });
   }
 
-  /** The tools a profile's turned-on modules give the agent. */
-  tools(profile: string, config: AppConfig): RegisteredTool[] {
+  /** The tools enabled modules give the agent. */
+  tools(config: AppConfig): RegisteredTool[] {
     return this.#deps.modules.flatMap((module) => {
       if (!module.tools || !config.modules?.[module.name]?.enabled) return [];
-      const { settings, error } = this.#check(profile, module, config);
+      const { settings, error } = this.#check(module, config);
       if (error) return [];
-      const tools = module.tools(this.#actions(profile, module, settings));
+      const tools = module.tools(this.#actions(module, settings));
       for (const tool of tools) {
         const legacyDesktop = module.name === "desktops" && tool.name === "desktop";
         if (!legacyDesktop && !tool.name.startsWith(`${module.name}_`)) throw new Error(`Module ${module.name}'s tool ${tool.name} must start with ${module.name}_`);
@@ -380,60 +380,50 @@ export class ModuleHost {
   }
 
   /** Answers one of Portal's own pages from a module that's on. */
-  async call(profile: string, name: string, method: string, ...args: unknown[]): Promise<unknown> {
+  async call(name: string, method: string, ...args: unknown[]): Promise<unknown> {
     const module = this.#deps.modules.find((m) => m.name === name);
-    const config = await this.#deps.runtime.config.get(profile);
+    const config = await this.#deps.runtime.config.get();
     if (!module || !config.modules?.[name]?.enabled) throw new Error(`${module?.title ?? name} is off`);
-    const { settings, error } = this.#check(profile, module, config);
+    const { settings, error } = this.#check(module, config);
     if (error) throw new Error(error);
-    const run = module.methods?.(this.#actions(profile, module, settings), config)[method];
+    const run = module.methods?.(this.#actions(module, settings), config)[method];
     if (!run) throw new Error(`${module.title} has no ${method}`);
     return run(...args);
   }
 
-  /** The prompt hints of a profile's turned-on modules for one chat, joined by blank lines. */
-  async prompt(profile: string, config: AppConfig, chat: ModuleChat): Promise<string> {
+  /** The prompt hints of enabled modules for one chat, joined by blank lines. */
+  async prompt(config: AppConfig, chat: ModuleChat): Promise<string> {
     const hints: string[] = [];
     for (const module of this.#deps.modules) {
       if (!module.prompt || !config.modules?.[module.name]?.enabled) continue;
-      const { settings, error } = this.#check(profile, module, config);
+      const { settings, error } = this.#check(module, config);
       if (error) continue;
-      const hint = await module.prompt(this.#actions(profile, module, settings), chat);
+      const hint = await module.prompt(this.#actions(module, settings), chat);
       if (hint) hints.push(hint);
     }
     return hints.join("\n\n");
   }
 
-  /** Hands a webhook to the module. With several profiles on, the one whose signature check passes takes it. */
   async webhook(name: string, path: string, request: Request): Promise<Response> {
-    const handlers = [...this.#running].flatMap(([id, running]) => {
-      const handler = id.endsWith(`:${name}`) ? running.webhooks.get(path) : undefined;
-      return handler ? [handler] : [];
-    });
-    if (handlers.length === 0) return new Response("Not found", { status: 404 });
-    const body = await request.arrayBuffer();
-    let reply = new Response("Unauthorized", { status: 401 });
-    for (const handler of handlers) {
-      try {
-        reply = await handler(new Request(request.url, { method: "POST", headers: request.headers, body }));
-      } catch (error) {
-        console.error(`modules: ${name}'s ${path} webhook failed:`, error);
-        return new Response("Failed", { status: 500 });
-      }
-      if (reply.status !== 401) return reply;
+    const handler = this.#running.get(name)?.webhooks.get(path);
+    if (!handler) return new Response("Not found", { status: 404 });
+    try {
+      return await handler(request);
+    } catch (error) {
+      console.error(`modules: ${name}'s ${path} webhook failed:`, error);
+      return new Response("Failed", { status: 500 });
     }
-    return reply;
   }
 
-  #context(profile: string, module: NakoModule, settings: Record<string, unknown>, running: Running): ModuleContext {
-    const failed = (what: string) => (error: unknown) => console.error(`modules: ${module.name} (${profile}) ${what} failed:`, error);
+  #context(module: NakoModule, settings: Record<string, unknown>, running: Running): ModuleContext {
+    const failed = (what: string) => (error: unknown) => console.error(`modules: ${module.name} ${what} failed:`, error);
     const { runtime } = this.#deps;
     return {
-      ...this.#actions(profile, module, settings),
+      ...this.#actions(module, settings),
       noDocSync: this.#deps.noDocSync,
       on: (event: ThreadEvent, handler) => {
         running.stops.push(this.#deps.runtime.onThread((signal: ThreadSignal) => {
-          if (signal.event !== event || signal.profile !== profile) return;
+          if (signal.event !== event || signal.accountId !== "default") return;
           void (async () => handler({ session: signal.session, to: signal.to, outcome: signal.outcome }))().catch(failed(event));
         }));
       },
@@ -449,16 +439,16 @@ export class ModuleHost {
       },
       connect: (platform, connector) => {
         running.connectors.set(platform, connector);
-        if (connector.channelName) this.#deps.runtime.gatewayView.nameChannels(platform, (channel) => this.#connector(platform, profile)?.channelName?.(channel) ?? Promise.resolve(null));
+        if (connector.channelName) this.#deps.runtime.gatewayView.nameChannels(platform, (channel) => this.#connector(platform)?.channelName?.(channel) ?? Promise.resolve(null));
         running.stops.push(() => running.connectors.delete(platform));
         return { bot: (id) => this.#deps.runtime.gatewayView.knowBot(platform, id) };
       },
-      inbound: (inbound, sink) => this.#deps.runtime.handleInbound({ ...inbound, profile }, sink),
+      inbound: (inbound, sink) => this.#deps.runtime.handleInbound(inbound, sink),
       chats: {
-        accept: (inbound, sink) => this.#deps.runtime.acceptInbound({ ...inbound, profile }, sink),
-        record: (inbound) => this.#deps.runtime.recordInbound({ ...inbound, profile }),
-        find: (platform, chatId) => this.#deps.runtime.findChat(platform, chatId, profile),
-        ensure: (platform, chatId, options) => this.#deps.runtime.ensureChat(platform, chatId, { ...options, profile }),
+        accept: (inbound, sink) => this.#deps.runtime.acceptInbound(inbound, sink),
+        record: (inbound) => this.#deps.runtime.recordInbound(inbound),
+        find: (platform, chatId) => this.#deps.runtime.findChat(platform, chatId),
+        ensure: (platform, chatId, options) => this.#deps.runtime.ensureChat(platform, chatId, options),
       },
       kv: {
         get: (key) => this.#deps.runtime.store.getKv(legacyKey(module, key)),
@@ -467,15 +457,15 @@ export class ModuleHost {
       // Read when asked: the agent is wired in after the host is built.
       get judgeSlack() {
         const { facade } = runtime;
-        return facade.judgeSlack && ((input: Parameters<NonNullable<typeof facade.judgeSlack>>[1]) => facade.judgeSlack!(profile, input));
+        return facade.judgeSlack?.bind(facade);
       },
       votes: {
-        cast: (vote) => this.#deps.runtime.votes.cast({ ...vote, profile }),
+        cast: (vote) => this.#deps.runtime.votes.cast(vote),
         retract: (...args) => this.#deps.runtime.votes.retract(...args),
         rememberSent: (...args) => this.#deps.runtime.votes.rememberSent(...args),
       },
       resumed: <T>() => {
-        const id = `${profile}:${module.name}`;
+        const id = `default:${module.name}`;
         const state = this.#handedOver[id];
         delete this.#handedOver[id];
         return (state ?? null) as T | null;
@@ -483,17 +473,18 @@ export class ModuleHost {
     };
   }
 
-  /** The running connector for a platform: the profile's own, else any profile's. */
-  #connector(platform: string, profile?: string): ChatConnector | undefined {
-    const all: Retired = [...[...this.#running].map(([id, r]): Retired[number] => [id, r.connectors]), ...this.#retired];
-    const own = profile ? all.find(([id, c]) => id.startsWith(`${profile}:`) && c.has(platform)) : undefined;
-    return (own ?? all.find(([, c]) => c.has(platform)))?.[1].get(platform);
+  #connector(platform: string): ChatConnector | undefined {
+    for (const running of this.#running.values()) {
+      const connector = running.connectors.get(platform);
+      if (connector) return connector;
+    }
+    return this.#retired.get(platform);
   }
 
-  logSources(profile: string) {
-    const sources = Array.from(this.#connectors(profile), ([id, { title }]) => ({ id, label: title }));
+  logSources() {
+    const sources = Array.from(this.#connectors(), ([id, { title }]) => ({ id, label: title }));
     for (const module of this.#deps.modules) {
-      if (module.logSource && this.#running.get(`${profile}:${module.name}`)?.module) sources.push(module.logSource);
+      if (module.logSource && this.#running.get(module.name)?.module) sources.push(module.logSource);
     }
     return sources.toSorted((a, b) => a.label.localeCompare(b.label));
   }
@@ -502,89 +493,86 @@ export class ModuleHost {
   platforms(): string[] {
     const names = new Set<string>();
     for (const running of this.#running.values()) for (const name of running.connectors.keys()) names.add(name);
-    for (const [, connectors] of this.#retired) for (const name of connectors.keys()) names.add(name);
+    for (const name of this.#retired.keys()) names.add(name);
     return [...names];
   }
 
   /** Sends to a platform a module connects; what the connector returns comes back. */
-  deliver(platform: string, profile: string | undefined, to: ChatTarget, text: string, blocks?: Array<Record<string, unknown>>): Promise<unknown> {
-    if (to.chatId === "me") return this.#dmMe(platform, profile ?? this.#deps.runtime.profile, text, blocks);
-    const connector = this.#connector(platform, profile);
+  deliver(platform: string, to: ChatTarget, text: string, blocks?: Array<Record<string, unknown>>): Promise<unknown> {
+    if (to.chatId?.startsWith("legacy-")) throw new Error("Cannot send to an imported chat");
+    if (to.chatId === "me") return this.#dmMe(platform, text, blocks);
+    const connector = this.#connector(platform);
     if (!connector) throw new Error(`${platform} isn't connected`);
     return connector.deliver(to, text, blocks);
   }
 
-  async #dmMe(platform: string, profile: string, text: string, blocks?: Array<Record<string, unknown>>) {
-    const config = await this.#deps.runtime.config.get(profile);
+  async #dmMe(platform: string, text: string, blocks?: Array<Record<string, unknown>>) {
+    const config = await this.#deps.runtime.config.get();
     const saved = config.modules?.[platform];
     const id = saved?.settings?.my_account;
-    const connector = this.#connectors(profile).get(platform)?.connector;
+    const connector = this.#connectors().get(platform)?.connector;
     if (!saved?.enabled || !connector?.directMessage || typeof id !== "string" || !id) throw new Error(`Set My account in ${platform} first`);
     const chatId = await connector.directMessage(id);
     return connector.deliver({ chatId }, text, blocks);
   }
 
   /** A channel's or thread's recent messages from a platform a module connects; null when it isn't connected or can't say. */
-  history(platform: string, profile: string, channel: string, thread: string | undefined, limit: number): Promise<unknown[]> | null {
-    return this.#connector(platform, profile)?.history?.(channel, thread, limit) ?? null;
+  history(platform: string, channel: string, thread: string | undefined, limit: number): Promise<unknown[]> | null {
+    return this.#connector(platform)?.history?.(channel, thread, limit) ?? null;
   }
 
   /** Where a turn in a module's chat replies when no message started it (a resume, a finished process). */
-  sink(platform: string, profile: string | undefined, chatId: string, replyThread?: string | null): TurnSink | undefined {
-    return this.#connector(platform, profile)?.sink(chatId, replyThread);
+  sink(platform: string, chatId: string, replyThread?: string | null): TurnSink | undefined {
+    if (chatId.startsWith("legacy-")) return undefined;
+    return this.#connector(platform)?.sink(chatId, replyThread);
   }
 
   /** Whether any module limits this chat to guest tools. Asked even with the module off, so turning it off never widens a guest chat. */
-  async restricted(profile: string, config: AppConfig, chat: ModuleChat): Promise<boolean> {
+  async restricted(config: AppConfig, chat: ModuleChat): Promise<boolean> {
     for (const module of this.#deps.modules) {
       if (!module.restricted) continue;
-      const { settings } = this.#check(profile, module, config);
-      if (await module.restricted(this.#actions(profile, module, settings), chat)) return true;
+      const { settings } = this.#check(module, config);
+      if (await module.restricted(this.#actions(module, settings), chat)) return true;
     }
     return false;
   }
 
-  #actions(profile: string, module: NakoModule, settings: Record<string, unknown>): ModuleActions {
+  #actions(module: NakoModule, settings: Record<string, unknown>): ModuleActions {
     const { runtime } = this.#deps;
-    const profileHome = runtime.profileHome(profile);
     const secrets = new Set(fieldsOf(module).filter((f) => f.kind === "secret").map((f) => settings[f.key]));
     return {
-      profile,
-      profileHome,
       rootHome: runtime.rootHome,
-      chatLiveness: chatLiveness(runtime.store, profile),
+      chatLiveness: chatLiveness(runtime.store),
       settings,
-      store: prefixedStore(runtime.store, `${module.storePrefix ?? `module:${module.name}:`}${profile}:`),
+      store: prefixedStore(runtime.store, `${module.storePrefix ?? `module:${module.name}:`}default:`),
       secret: (name) => {
         if (!secrets.has(name)) throw new Error(`Module ${module.name} has no setting naming the secret ${name}`);
-        return runtime.vault(profile).get(name);
+        return runtime.vault().get(name);
       },
-      access: (list) => runtime.access.get(profile, list),
-      env: (name) => process.env[name] ?? loadProfileEnv(profileHome)[name],
+      access: (list) => runtime.access.get(list),
+      env: (name) => process.env[name] ?? loadEnv(runtime.rootHome)[name],
       isThread: async (session) => {
         const row = await runtime.store.getSession(session);
-        return row?.source === "portal" && Boolean(row.chat_id);
+        return row?.source === "portal" && row.account_id === "default" && row.user_id !== "member" && Boolean(row.chat_id);
       },
-      sendToThread: (session, text, key, options) => this.#send(module.name, profile, session, text, key, options),
-      startThread: (thread) => this.#startThread(module.name, profile, thread),
-      judge: (ask) => this.#deps.judge(profile, ask),
-      config: () => runtime.config.get(profile),
-      notify: (text) => this.#deps.notify(profile, text),
+      sendToThread: (session, text, key, options) => this.#send(module.name, session, text, key, options),
+      startThread: (thread) => this.#startThread(module.name, thread),
+      judge: (ask) => this.#deps.judge(ask),
+      config: () => runtime.config.get(),
+      notify: (text) => this.#deps.notify(text),
       post: async (target, text) => {
         const [platform, ...rest] = target.split(":");
-        if (platform === "portal") return this.#deps.post(profile, target, text);
-        const own = this.#connectors(profile).get(platform!);
-        if (!own) throw new Error(`${platform} isn't connected for this profile`);
-        await this.deliver(platform!, profile, { chatId: rest.join(":") || null }, text);
+        if (platform === "portal") return this.#deps.post(target, text);
+        await this.deliver(platform!, { chatId: rest.join(":") || null }, text);
       },
       log: async ({ channelName, ...event }) => {
         const { messageId, platform, channel } = event;
         if (messageId && (event.kind === "message" || event.kind === "sent")) {
-          const known = await runtime.platformLog.message(profile, platform, channel, messageId);
+          const known = await runtime.platformLog.message(platform, channel, messageId);
           if (known.some((row) => row.message_id === messageId && row.kind === event.kind)) return;
         }
-        if (channelName) await runtime.store.setKv(channelNameKey(profile, platform, channel), channelName);
-        await runtime.platformLog.record({ ...event, profile });
+        if (channelName) await runtime.store.setKv(channelNameKey(platform, channel), channelName);
+        await runtime.platformLog.record(event);
       },
     };
   }
@@ -593,16 +581,16 @@ export class ModuleHost {
     return this.#deps.now?.() ?? Date.now();
   }
 
-  async #notify(profile: string, text: string) {
-    await this.#deps.notify(profile, text).catch((error: unknown) => console.error("modules: couldn't post to the inbox:", error));
+  async #notify(text: string) {
+    await this.#deps.notify(text).catch((error: unknown) => console.error("modules: couldn't post to the inbox:", error));
   }
 
-  async #send(module: string, profile: string, session: string, text: string, key: string, { giveUpAfterMs = GIVE_UP_MS, notifyOnly }: Parameters<ModuleActions["sendToThread"]>[3] = {}) {
+  async #send(module: string, session: string, text: string, key: string, { giveUpAfterMs = GIVE_UP_MS, notifyOnly }: Parameters<ModuleActions["sendToThread"]>[3] = {}) {
     const { store } = this.#deps.runtime;
-    const id = digest(JSON.stringify([module, profile, key]));
+    const id = digest(JSON.stringify([module, "default", key]));
     if (await store.getKv(SENT + id) || await store.getKv(OUTBOX + id)) return;
     const marker = `${module}:${id}`;
-    const entry: OutboxEntry = { module, profile, session, text: `${text}\n\n(${marker})`, marker, since: this.#now(), giveUpAfterMs, notifyOnly };
+    const entry: OutboxEntry = { module, session, text: `${text}\n\n(${marker})`, marker, since: this.#now(), giveUpAfterMs, notifyOnly };
     await store.setKv(OUTBOX + id, JSON.stringify(entry));
     await this.#deliver(id);
   }
@@ -628,17 +616,20 @@ export class ModuleHost {
     const { store } = this.#deps.runtime;
     const raw = await store.getKv(OUTBOX + id);
     if (!raw) return;
-    const entry = OutboxSchema.parse(JSON.parse(raw));
+    const entry = StoredEntry.parse(JSON.parse(raw));
     try {
       const live = await store.liveSession(entry.session);
+      // Never redirect an old queue to a member, or a named queue to the owner's inbox.
+      if (live && (live.account_id !== "default" || live.user_id === "member" || live.source !== "portal")) return;
       if (!live) throw new Error("that thread doesn't exist");
       if (!(await this.#chatHas(live, entry.marker))) {
-        if (entry.notifyOnly) await this.#deps.post(entry.profile, `portal:${live.id}`, entry.text);
+        if (entry.notifyOnly) await this.#deps.post(`portal:${live.id}`, entry.text);
         else await this.#deps.portal("POST", `/sessions/${encodeURIComponent(live.id)}/messages`, { text: entry.text });
       }
     } catch (error) {
+      if (entry.profile !== undefined && entry.profile !== "default") return;
       if (this.#now() - entry.since < entry.giveUpAfterMs) return;
-      await this.#deps.notify(entry.profile, `Thread ${entry.session} can't take messages (${message(error)}), so here is its message:\n\n${entry.text}`);
+      await this.#deps.notify(`Thread ${entry.session} can't take messages (${message(error)}), so here is its message:\n\n${entry.text}`);
     }
     await store.setKv(SENT + id, String(this.#now()));
     await store.deleteKv(OUTBOX + id);
@@ -647,6 +638,8 @@ export class ModuleHost {
   /** Whether any thread of this chat, live or handed off, holds the marker. */
   async #chatHas(session: { id: string; source: string; chat_id: string | null }, marker: string): Promise<boolean> {
     const row = await this.#deps.runtime.store.db.selectFrom("messages").innerJoin("sessions", "sessions.id", "messages.session_id").select("messages.id")
+      .where("sessions.account_id", "=", "default")
+      .where((eb) => eb.or([eb("sessions.user_id", "is", null), eb("sessions.user_id", "!=", "member")]))
       .where((eb) => eb.or([
         eb("sessions.id", "=", session.id),
         eb.and([eb("sessions.source", "=", session.source), eb("sessions.chat_id", "=", session.chat_id ?? session.id)]),
@@ -655,14 +648,14 @@ export class ModuleHost {
     return Boolean(row);
   }
 
-  #startThread(module: string, profile: string, thread: Parameters<ModuleActions["startThread"]>[0]): Promise<string> {
-    const id = digest(JSON.stringify([module, profile, thread.key]));
-    const run = this.#starting.get(id) ?? this.#startOnce(id, module, profile, thread).finally(() => this.#starting.delete(id));
+  #startThread(module: string, thread: Parameters<ModuleActions["startThread"]>[0]): Promise<string> {
+    const id = digest(JSON.stringify([module, "default", thread.key]));
+    const run = this.#starting.get(id) ?? this.#startOnce(id, module, thread).finally(() => this.#starting.delete(id));
     this.#starting.set(id, run);
     return run;
   }
 
-  async #startOnce(id: string, module: string, profile: string, thread: Parameters<ModuleActions["startThread"]>[0]): Promise<string> {
+  async #startOnce(id: string, module: string, thread: Parameters<ModuleActions["startThread"]>[0]): Promise<string> {
     const { store } = this.#deps.runtime;
     const raw = await store.getKv(THREAD + id);
     const saved = raw ? (JSON.parse(raw) as { at: number; session?: string }) : null;
@@ -672,6 +665,8 @@ export class ModuleHost {
     if (saved) {
       // An earlier start whose answer was lost may have made it.
       session = (await store.db.selectFrom("messages").innerJoin("sessions", "sessions.id", "messages.session_id").select("sessions.id")
+        .where("sessions.account_id", "=", "default")
+        .where((eb) => eb.or([eb("sessions.user_id", "is", null), eb("sessions.user_id", "!=", "member")]))
         .where("sessions.source", "=", "portal").where("sessions.started_at", ">=", saved.at / 1000 - 60)
         .where("messages.content", "like", `%(${marker})%`).orderBy("sessions.started_at").executeTakeFirst())?.id;
     } else {
@@ -679,7 +674,7 @@ export class ModuleHost {
     }
     if (!session) {
       const made = await this.#deps.portal("POST", "/sessions", {
-        text: `${thread.text}\n\n(${marker})`, title: thread.title, preset: thread.preset, profile, archived: thread.archived ?? false, yolo: true,
+        text: `${thread.text}\n\n(${marker})`, title: thread.title, preset: thread.preset, archived: thread.archived ?? false, yolo: true,
       }) as { session?: string };
       if (!made.session) throw new Error("Portal returned no session id");
       session = made.session;

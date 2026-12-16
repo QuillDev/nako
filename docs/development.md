@@ -22,9 +22,9 @@ try {
 }
 ```
 
-Use an isolated, configured profile home for `rootHome`. The standalone default trusts its caller. Do not expose it directly to external messages.
+Use an isolated, configured home for `rootHome`. The standalone default trusts its caller. Do not expose it directly to external messages.
 
-`portal/server/gateway` hosts the core. The installed launcher stays at `agent/bin/nako-bun.ts` so running services can start the next release. The gateway resolves identities and permissions, supplies tools and search sources, and runs integrations, scheduling and delivery without a UI. Integrations write through the core's profile-scoped log. `portal/server` handles authenticated client requests and uses `agent/src/state.ts` for shared storage and offline reads. `--no-portal` still means no server link, not a change to the gateway's tool set.
+`portal/server/gateway` hosts the core. The installed launcher stays at `agent/bin/nako-bun.ts` so running services can start the next release. The gateway resolves identities and permissions, supplies tools and search sources, and runs integrations, scheduling and delivery without a UI. Integrations write through the core's shared log. `portal/server` handles authenticated client requests and uses `agent/src/state.ts` for shared storage and offline reads. `--no-portal` still means no server link, not a change to the gateway's tool set.
 
 The Rune clients share `clients/core` and keep platform code in `clients/desktop`, `clients/web` and `clients/android`. They handle rendering, input, navigation and device behavior. They use Portal, not the core database.
 
@@ -67,3 +67,9 @@ On Linux with a configured Portal, the first update from 0.3.12 uses the old lau
 
 
 The first update from a release that still runs gateway workers restarts the agent once, since that release can't hand over in place. Its running turns pause and continue after the restart. Later updates hand over in place. The Portal server has its own service lifecycle.
+
+## Portal accounts
+
+One installation uses one home, model configuration, vault and set of integrations. Invite a person from Settings → Users. Their passkey identifies their account. Chat ownership and publishing preferences belong to that account, not to a model or an integration. Members use the configured HTTP model with restricted tools. They do not inherit the owner's commands, integration tools or private instructions.
+
+Upgrades keep the root settings active. Existing member accounts retain their access and history. Other former profiles' sessions belong to the owner. Their vault entries are copied into the root vault without overwriting an existing value. A conflicting name gets a suffix. Keep the old directories for recovery and existing attachments. Their separate settings and jobs are not activated.

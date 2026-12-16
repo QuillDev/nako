@@ -34,8 +34,8 @@ test("someone without access hears once who can let them in; the owner hears who
   });
   const options = { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}`, 
     homeChannel: "CHOME", freeResponseChannels: ["CFREE"] };
-  await runtime.access.add("default", "slack-users", ["UOWNER"]);
-  await runtime.access.add("default", "slack-admins", ["UOWNER"]);
+  await runtime.access.add("slack-users", ["UOWNER"]);
+  await runtime.access.add("slack-admins", ["UOWNER"]);
   let slack = new SlackTransport(slackHost(runtime), options);
   let n = 0;
   const send = (event: Record<string, unknown>) =>

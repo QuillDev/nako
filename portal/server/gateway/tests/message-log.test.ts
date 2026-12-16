@@ -15,13 +15,13 @@ async function world() {
   const slackHistory: Record<string, Array<{ ts: string; user: string | null; text: string; thread_ts: string | null }>> = {
     COLD: [{ ts: "5.0", user: "UOLD", text: "from before logging", thread_ts: null }],
   };
-  const [tool] = createMessageLogTools(store, async (_profile, channel) => slackHistory[channel] ?? []);
-  const ctx = { sessionId: "s", profileName: "default", profileHome: "/tmp", cwd: "/tmp" };
+  const [tool] = createMessageLogTools(store, async (channel) => slackHistory[channel] ?? []);
+  const ctx = { sessionId: "s", accountId: "default", rootHome: "/tmp", cwd: "/tmp" };
   const read = (args: Record<string, unknown>) => tool!.execute(tool!.parameters.parse(args), ctx) as Promise<Record<string, unknown>>;
   return { log: Object.assign(new PlatformLog(store), { store }), read };
 }
 
-const base = { profile: "default", platform: "slack", channel: "C1" };
+const base = { platform: "slack", channel: "C1" };
 const row = { profile: "default", platform: "slack", channel: "C1", thread_id: null, user_id: null, user_name: null, detail: null, reason: null,
   target_id: null, session_id: null, raw: null };
 
@@ -33,7 +33,6 @@ test("the log answers queries by channel, thread, kind and text, and one message
   await log.record({ ...base, kind: "decision", messageId: "2.0", targetId: "1.0", detail: "replied" });
   await log.record({ ...base, kind: "reaction_added", targetId: "2.0", userId: "USAM", detail: "turtle" });
   await log.record({ ...base, kind: "message", messageId: "3.0", userId: "USAM", text: "lunch anyone" });
-  await log.record({ ...base, profile: "work", kind: "message", messageId: "9.0", text: "another profile's deploy" });
 
   const deploy = await read({ platform: "slack", channel: "C1", text: "DEPLOY" });
   expect(deploy.source).toBe("log");

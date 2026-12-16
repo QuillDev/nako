@@ -1,6 +1,7 @@
 /** Published copies are independent of the source cache. Only an explicit unpublish removes one. */
+import { createHash } from "node:crypto";
 import { sql, type RawBuilder } from "kysely";
-import { getProfileHome, listProfiles, loadProfileEnv } from "../config/index.ts";
+import { loadEnv } from "../config/index.ts";
 import { resolveDocStoreRoot, withDocIndex } from "../docs/index-reader.ts";
 import { copyReplyText } from "../transcript/media.ts";
 import type { AppDatabase } from "./database.ts";
@@ -10,30 +11,36 @@ const PREFIX = "portal:shared-item:";
 const MAX_BYTES = 200 * 1024;
 const LIMIT = 50;
 
-type Item = { source: "doc" | "slack"; profile: string; channel: string; id: string };
+type Item = { source: "doc" | "slack"; channel: string; id: string };
 type Match = Item & { title: string };
 type Copy = { title: string; text: string };
 
-function keyOf({ source, profile, channel, id }: Item) {
-  return PREFIX + JSON.stringify([source, profile, channel, id]);
+function keyOf({ source, channel, id }: Item) {
+  return PREFIX + JSON.stringify([source, "default", channel, id]);
 }
 
-function docRoot(home: string, profile: string) {
-  const dir = getProfileHome(profile, home);
-  return resolveDocStoreRoot(dir, { ...process.env, ...loadProfileEnv(dir) });
+// Copies from retired sources can have the same ID as a live item. Give them
+// separate handles for removal, never resolve them against the current cache.
+function publishedItem(key: string): Item {
+  const [source, origin, channel, id] = JSON.parse(key.slice(PREFIX.length)) as [Item["source"], string, string, string];
+  return { source, channel, id: origin === "default" ? id : `frozen:${createHash("sha256").update(key).digest("hex")}` };
 }
 
-function docs(home: string, profile: string, query: string): Match[] {
-  return withDocIndex(docRoot(home, profile), db => db.query<{ id: string; title: string }, [string, string, number]>(`
+function docRoot(home: string) {
+  return resolveDocStoreRoot(home, { ...process.env, ...loadEnv(home) });
+}
+
+function docs(home: string, query: string): Match[] {
+  return withDocIndex(docRoot(home), db => db.query<{ id: string; title: string }, [string, string, number]>(`
     SELECT DISTINCT d.doc_id AS id, d.name AS title FROM docs d JOIN chunks c ON c.doc_id = d.doc_id
     WHERE d.trashed = 0 AND (instr(lower(d.name), lower(?)) OR instr(lower(c.content), lower(?)))
     ORDER BY title LIMIT ?
-  `).all(query, query, LIMIT).map(({ id, title }) => ({ source: "doc" as const, profile, channel: "", id, title }))) ?? [];
+  `).all(query, query, LIMIT).map(({ id, title }) => ({ source: "doc" as const, channel: "", id, title }))) ?? [];
 }
 
 function documentCopy(home: string, item: Item): Copy | null {
   if (item.channel !== "") return null;
-  return withDocIndex(docRoot(home, item.profile), db => {
+  return withDocIndex(docRoot(home), db => {
     const rows = db.query<{ name: string; content: string }, [string]>(`
       SELECT d.name, c.content FROM docs d JOIN chunks c ON c.doc_id = d.doc_id
       WHERE d.doc_id = ? AND d.trashed = 0 ORDER BY c.chunk_index
@@ -50,25 +57,25 @@ function documentCopy(home: string, item: Item): Copy | null {
 }
 
 // Edits and deletes may have no thread id. Resolve them by message before selecting a thread.
-function slack(profiles: string[], filter: RawBuilder<unknown>, postgres: boolean) {
+function slack(filter: RawBuilder<unknown>, postgres: boolean) {
   // A group DM can have a channel-like ID. Only share confirmed channels, never
   // ambiguous imports or conversations with DM history, even for untyped replies.
   const type = postgres ? sql`raw::json ->> 'channel_type'` : sql`json_extract(raw, '$.channel_type')`;
   return sql`WITH channels AS (
-    SELECT profile, channel FROM platform_events
-    WHERE platform = 'slack' AND profile IN (${sql.join(profiles)}) AND kind = 'message'
+    SELECT channel FROM platform_events
+    WHERE platform = 'slack' AND profile = 'default' AND kind = 'message'
       AND raw IS NOT NULL AND channel NOT LIKE 'D%'
-    GROUP BY profile, channel
+    GROUP BY channel
     HAVING count(*) FILTER (WHERE ${type} IN ('channel', 'group')) > 0
        AND count(*) FILTER (WHERE ${type} IN ('im', 'mpim')) = 0
   ), visible AS (
-    SELECT m.profile, m.channel, m.message_id, coalesce(nullif(m.thread_id, ''), m.message_id) AS thread, t.text, m.at
-    FROM platform_events t JOIN channels c ON c.profile = t.profile AND c.channel = t.channel
+    SELECT m.channel, m.message_id, coalesce(nullif(m.thread_id, ''), m.message_id) AS thread, t.text, m.at
+    FROM platform_events t JOIN channels c ON c.channel = t.channel
     JOIN platform_events m ON m.id = (
       SELECT max(o.id) FROM platform_events o WHERE o.platform = 'slack' AND o.channel = t.channel
         AND o.message_id = t.message_id AND o.profile = t.profile AND o.kind IN ('message','sent')
     )
-    WHERE t.platform = 'slack' AND t.channel <> '' AND t.message_id <> ''
+    WHERE t.platform = 'slack' AND t.profile = 'default' AND t.channel <> '' AND t.message_id <> ''
       AND t.kind IN ('message','sent','edited') AND t.text <> '' AND ${filter}
       AND t.id = (
         SELECT e.id FROM platform_events e WHERE e.platform = 'slack' AND e.channel = t.channel
@@ -92,23 +99,21 @@ export class SnapshotStore {
   async list(home: string, query: string) {
     const shared = await this.#store.kvWithPrefix(PREFIX);
     if (!query) return shared.map(({ key, value }) => {
-      const [source, profile, channel, id] = JSON.parse(key.slice(PREFIX.length)) as [Item["source"], string, string, string];
       const { title } = JSON.parse(value) as Copy;
-      return { source, profile, channel, id, title, published: true };
+      return { ...publishedItem(key), title, published: true };
     });
-    const profiles = listProfiles(home);
-    const matches = profiles.flatMap(profile => docs(home, profile, query));
+    const matches = docs(home, query);
     const pattern = `%${query.replace(/[!%_]/g, "!$&")}%`;
     const contains = this.#store.kind === "postgres" ? sql`t.text ILIKE ${pattern} ESCAPE '!'` : sql`t.text LIKE ${pattern} ESCAPE '!'`;
-    const { rows } = await sql<{ profile: string; channel: string; id: string; text: string }>`
-      ${slack(profiles, contains, this.#store.kind === "postgres")}
-      SELECT profile, channel, thread AS id, text FROM (
-        SELECT *, row_number() OVER (PARTITION BY profile, channel, thread ORDER BY message_id) AS pos FROM visible
+    const { rows } = await sql<{ channel: string; id: string; text: string }>`
+      ${slack(contains, this.#store.kind === "postgres")}
+      SELECT channel, thread AS id, text FROM (
+        SELECT *, row_number() OVER (PARTITION BY channel, thread ORDER BY message_id) AS pos FROM visible
       ) hits WHERE pos = 1 ORDER BY at DESC LIMIT ${LIMIT}
     `.execute(this.#store.db);
-    for (const { profile, channel, id, text } of rows) {
+    for (const { channel, id, text } of rows) {
       const title = headline(copyReplyText(text));
-      if (title) matches.push({ source: "slack", profile, channel, id, title });
+      if (title) matches.push({ source: "slack", channel, id, title });
     }
     const published = new Set(shared.map(row => row.key));
     return matches.map(item => Object.assign(item, { published: published.has(keyOf(item)) }));
@@ -116,19 +121,30 @@ export class SnapshotStore {
 
   async #threadCopy(item: Item): Promise<Copy | null> {
     const { rows } = await sql<{ text: string }>`
-      ${slack([item.profile], sql`t.channel = ${item.channel}`, this.#store.kind === "postgres")} SELECT text FROM visible WHERE thread = ${item.id} ORDER BY message_id
+      ${slack(sql`t.channel = ${item.channel}`, this.#store.kind === "postgres")} SELECT text FROM visible WHERE thread = ${item.id} ORDER BY message_id
     `.execute(this.#store.db);
     const text = rows.map(row => copyReplyText(row.text)).filter(Boolean).join("\n");
     return text ? { title: headline(text), text } : null;
   }
 
   async share(home: string, item: Item & { published: boolean }) {
+    if (item.id.startsWith("frozen:")) {
+      if (item.published) return "missing";
+      const copies = await this.#store.kvWithPrefix(PREFIX);
+      for (const { key } of copies) {
+        const copy = publishedItem(key);
+        if (copy.id === item.id && copy.source === item.source && copy.channel === item.channel) {
+          await this.#store.deleteKv(key);
+          break;
+        }
+      }
+      return "ok";
+    }
     const key = keyOf(item);
     if (!item.published) {
       await this.#store.deleteKv(key);
       return "ok";
     }
-    if (!listProfiles(home).includes(item.profile)) return "missing";
     if (await this.#store.getKv(key)) return "ok";
     const copy = item.source === "doc" ? documentCopy(home, item) : await this.#threadCopy(item);
     if (!copy) return "missing";

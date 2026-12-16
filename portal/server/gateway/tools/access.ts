@@ -7,10 +7,10 @@ const LISTS = Object.keys(ACCESS_LISTS) as [AccessList, ...AccessList[]];
 
 export function createAccessTools(deps: { access: AccessStore; sessions: SessionStore }): RegisteredTool[] {
   /** In Slack, coworkers with access get tools too, so only a Slack admin's latest message may change who gets in. */
-  const allowed = async (sessionId: string, profile: string, platform?: string) => {
+  const allowed = async (sessionId: string, platform?: string) => {
     if (platform !== "slack") return true;
     const last = (await deps.sessions.getMessages(sessionId, { activeOnly: true })).findLast((m) => m.role === "user" && m.sender_type === "user");
-    return Boolean(last?.sender_id && (await deps.access.get(profile, "slack-admins")).includes(last.sender_id));
+    return Boolean(last?.sender_id && (await deps.access.get("slack-admins")).includes(last.sender_id));
   };
 
   const manage = defineTool({
@@ -23,11 +23,11 @@ export function createAccessTools(deps: { access: AccessStore; sessions: Session
     }),
     execute: async ({ action, list, ids }, ctx) => {
       if (action === "list") {
-        return Object.fromEntries(await Promise.all(LISTS.map(async (l) => [l, await deps.access.get(ctx.profileName, l)] as const)));
+        return Object.fromEntries(await Promise.all(LISTS.map(async (l) => [l, await deps.access.get(l)] as const)));
       }
       if (!list || ids.length === 0) return { error: "add and remove need a list and at least one id" };
-      if (!await allowed(ctx.sessionId, ctx.profileName, ctx.platform)) return { error: "only the owner can change who has access" };
-      return { list, ids: await deps.access[action](ctx.profileName, list, ids) };
+      if (!await allowed(ctx.sessionId, ctx.platform)) return { error: "only the owner can change who has access" };
+      return { list, ids: await deps.access[action](list, ids) };
     },
   });
   return [manage];

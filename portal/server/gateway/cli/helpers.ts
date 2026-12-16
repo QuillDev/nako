@@ -16,10 +16,10 @@ export function databaseTarget(root: string): string {
   return resolveDatabaseTarget(root);
 }
 
-export async function withRuntime<T>(profile: string | undefined, work: (runtime: NakoRuntime) => Promise<T>): Promise<T> {
+export async function withRuntime<T>(work: (runtime: NakoRuntime) => Promise<T>): Promise<T> {
   const root = getRootHome();
   recordDatabaseTarget(root);
-  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(databaseTarget(root)), profile: profile ?? "default" });
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(databaseTarget(root)) });
   try {
     await upgrade(runtime);
     return await work(runtime);

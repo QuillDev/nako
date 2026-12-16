@@ -64,7 +64,7 @@ export type CreateSessionInput = {
   model?: string | null;
   provider?: string | null;
   cwd?: string | null;
-  profileName?: string;
+  accountId?: string;
   archived?: boolean;
   parentSessionId?: string | null;
 };
@@ -112,7 +112,7 @@ const SearchHitRowSchema = z.object({
 
 /** What a chat with no name and no first message is called. */
 export const UNTITLED = "Untitled";
-type TitledRow = Pick<SessionRow, "id" | "title" | "parent_session_id">;
+type TitledRow = Pick<SessionRow, "id" | "title" | "parent_session_id" | "account_id" | "chat_id" | "source" | "user_id">;
 /** The line Slack and Discord put above a message, and the thread Slack quotes under it. */
 const TRANSPORT_HEADER = /^\[(?:Slack|Discord): from <@[^\n]*\]\n(?:\[Thread context: [^\n]*\]\n[\s\S]*?\n\[End of thread context\]\n+)?/;
 const ATTACHMENT_LINE = /^\[(?:Image attached at|attached): [^\n\]]*\]$/gm;
@@ -145,9 +145,20 @@ export function generateSessionId(now = new Date()): string {
   return `${stamp}_${randomBytes(4).toString("hex")}`;
 }
 
+/** A Portal chat needs both the account and its durable member marker. */
+export function sessionAccount(accountId = "default", table = "sessions") {
+  const account = sql.ref(`${table}.account_id`);
+  const user = sql.ref(`${table}.user_id`);
+  const source = sql.ref(`${table}.source`);
+  if (!accountId) return sql<boolean>`false`;
+  return accountId === "default"
+    ? sql<boolean>`${account} = 'default' AND (${source} <> 'portal' OR coalesce(${user}, '') <> 'member')`
+    : sql<boolean>`${account} = ${accountId} AND ${source} = 'portal' AND ${user} = 'member'`;
+}
+
 /** A Portal chat keeps one sharing decision across all its handoffs. */
-export function publicationKey(row: Pick<SessionRow, "id" | "chat_id" | "profile_name">): string {
-  return `portal:published:${JSON.stringify([row.profile_name ?? "default", row.chat_id || row.id])}`;
+export function publicationKey(row: Pick<SessionRow, "id" | "chat_id" | "account_id">): string {
+  return `portal:published:${JSON.stringify([row.account_id, row.chat_id || row.id])}`;
 }
 
 export type TranscriptRow = Pick<MessageRow, "id" | "role" | "content" | "tool_calls" | "tool_call_id" | "tool_name" | "display_kind" | "finish_reason" | "reasoning" | "timestamp" | "sender_type" | "sender_id">;
@@ -202,7 +213,7 @@ export class SessionStore {
       last_activity_at: now,
       last_activity_description: null,
       git_branch: null,
-      profile_name: input.profileName ?? "default",
+      account_id: input.accountId ?? "default",
       archived: input.archived ? 1 : 0,
       auto_archived: 0,
       pinned: 0,
@@ -210,20 +221,21 @@ export class SessionStore {
       snoozed_until: null,
       woke_at: null,
     };
-    if (row.source === "portal" && row.chat_id && row.chat_id !== "inbox" && !row.parent_session_id) {
+    const stored = { ...row, profile_name: row.account_id };
+    if (row.source === "portal" && row.chat_id && row.chat_id !== "inbox" && !row.chat_id.startsWith("legacy-inbox-") && !row.parent_session_id) {
       await this.db.transaction().execute(async (db) => {
-        await db.insertInto("sessions").values(row).execute();
+        await db.insertInto("sessions").values(stored).execute();
         const store = new SessionStore({ ...this.#appDb, db });
-        const profile = row.profile_name ?? "default";
-        const role = await store.getKv(`portal:role:${profile}`);
-        const owner = row.user_id !== "member" && role === null;
-        const member = row.user_id === "member" && (role === "admin" || role === "user");
+        const accountId = row.account_id;
+        const role = await store.getKv(`portal:role:${accountId}`);
+        const owner = accountId === "default" && row.user_id !== "member" && role === null;
+        const member = accountId !== "default" && row.user_id === "member" && (role === "admin" || role === "user");
         if (!owner && !member) return;
-        const sharing = await store.getKv(`portal:publish-default:${owner ? "default" : profile}`);
+        const sharing = await store.getKv(`portal:publish-default:${accountId}`);
         if (sharing === "1") await store.setKv(publicationKey(row), "1");
       });
     } else {
-      await this.db.insertInto("sessions").values(row).execute();
+      await this.db.insertInto("sessions").values(stored).execute();
     }
     return row;
   }
@@ -243,7 +255,7 @@ export class SessionStore {
       const store = new SessionStore({ ...this.#appDb, db: trx });
       const created = await store.createSession({
         source: from.source, chatId: from.chat_id, chatType: from.chat_type, userId: from.user_id, displayName: from.display_name,
-        title: from.title, model: from.model, provider: from.provider, cwd: from.cwd, profileName: from.profile_name ?? "default",
+        title: from.title, model: from.model, provider: from.provider, cwd: from.cwd, accountId: from.account_id,
         parentSessionId: fromId, archived: from.archived !== 0,
       });
       await trx.updateTable("sessions").set({ pinned: from.pinned, snoozed_until: from.snoozed_until, woke_at: from.woke_at }).where("id", "=", created.id).execute();
@@ -265,12 +277,13 @@ export class SessionStore {
     return row ? SessionRowSchema.parse(row) : null;
   }
 
-  async findByChatId(source: string, chatId: string): Promise<SessionRow | null> {
+  async findByChatId(source: string, chatId: string, accountId = "default"): Promise<SessionRow | null> {
     const row = await this.#appDb.db
       .selectFrom("sessions")
       .selectAll()
       .where("source", "=", source)
       .where("chat_id", "=", chatId)
+      .where(sessionAccount(accountId))
       .where("ended_at", "is", null)
       .orderBy("started_at", "desc")
       .executeTakeFirst();
@@ -282,20 +295,12 @@ export class SessionStore {
     const row = typeof idOrRow === "string" ? await this.getSession(idOrRow) : idOrRow;
     if (!row || row.ended_at === null) return row;
     if (row.end_reason !== "handoff" || !row.chat_id) return row;
-    const live = await this.#appDb.db
-      .selectFrom("sessions")
-      .selectAll()
-      .where("source", "=", row.source)
-      .where("chat_id", "=", row.chat_id)
-      .where("ended_at", "is", null)
-      .where(sql<string>`coalesce(profile_name, 'default')`, "=", row.profile_name ?? "default")
-      .orderBy("started_at", "desc")
-      .executeTakeFirst();
-    return live ? SessionRowSchema.parse(live) : row;
+    if (row.source === "portal" && (row.user_id === "member") !== (row.account_id !== "default")) return row;
+    return (await this.findByChatId(row.source, row.chat_id, row.account_id)) ?? row;
   }
 
   /** Batch session id -> stable chat_id lookup. */
-  async chatsOf(sessionIds: readonly string[], options?: { source?: string; profileName?: string }): Promise<Map<string, string>> {
+  async chatsOf(sessionIds: readonly string[], options?: { source?: string; accountId?: string }): Promise<Map<string, string>> {
     const unique = [...new Set(sessionIds.filter(Boolean))];
     const out = new Map<string, string>();
     for (let i = 0; i < unique.length; i += 500) {
@@ -305,7 +310,7 @@ export class SessionStore {
         .where("id", "in", unique.slice(i, i + 500))
         .where("chat_id", "is not", null);
       if (options?.source) q = q.where("source", "=", options.source);
-      if (options?.profileName) q = q.where(sql<string>`coalesce(profile_name, 'default')`, "=", options.profileName);
+      q = q.where(sessionAccount(options?.accountId));
       for (const row of await q.execute()) {
         if (row.chat_id) out.set(row.id, row.chat_id);
       }
@@ -316,12 +321,12 @@ export class SessionStore {
   /** Batch chat_id (or legacy session_id) -> current live session_id lookup. */
   async liveSessionsOf(
     refs: readonly string[],
-    options?: { source?: string; profileName?: string; preferProfile?: string },
+    options?: { source?: string; accountId?: string },
   ): Promise<Map<string, string>> {
     const unique = [...new Set(refs.filter(Boolean))];
     const out = new Map<string, string>();
     if (unique.length === 0) return out;
-    const byChat = async (chatIds: string[], profileName?: string) => {
+    const byChat = async (chatIds: string[]) => {
       const found = new Map<string, string>();
       for (let i = 0; i < chatIds.length; i += 500) {
         let q = this.#appDb.db
@@ -330,43 +335,33 @@ export class SessionStore {
           .where("chat_id", "in", chatIds.slice(i, i + 500))
           .where("ended_at", "is", null);
         if (options?.source) q = q.where("source", "=", options.source);
-        if (profileName) q = q.where(sql<string>`coalesce(profile_name, 'default')`, "=", profileName);
-        else if (options?.preferProfile) {
-          q = q.orderBy(sql`case when coalesce(profile_name, 'default') = ${options.preferProfile} then 0 else 1 end`, "asc");
-        }
+        q = q.where(sessionAccount(options?.accountId));
         for (const row of await q.orderBy("started_at", "desc").execute()) {
           if (row.chat_id && !found.has(row.chat_id)) found.set(row.chat_id, row.id);
         }
       }
       return found;
     };
-    for (const [chat, id] of await byChat(unique, options?.profileName)) out.set(chat, id);
+    for (const [chat, id] of await byChat(unique)) out.set(chat, id);
     const missing = unique.filter((ref) => !out.has(ref));
     if (missing.length === 0) return out;
-    const byProfile = new Map<string, Array<{ sid: string; chat: string }>>();
+    const handedOff = new Map<string, string>();
     for (let i = 0; i < missing.length; i += 500) {
       let q = this.#appDb.db
         .selectFrom("sessions")
-        .select(["id", "chat_id", "ended_at", "end_reason", "profile_name"])
+        .select(["id", "chat_id", "ended_at", "end_reason"])
         .where("id", "in", missing.slice(i, i + 500));
       if (options?.source) q = q.where("source", "=", options.source);
-      if (options?.profileName) q = q.where(sql<string>`coalesce(profile_name, 'default')`, "=", options.profileName);
+      q = q.where(sessionAccount(options?.accountId));
       for (const row of await q.execute()) {
         if (row.ended_at === null) out.set(row.id, row.id);
-        else if (row.end_reason === "handoff" && row.chat_id) {
-          const prof = row.profile_name ?? "default";
-          const list = byProfile.get(prof) ?? [];
-          list.push({ sid: row.id, chat: row.chat_id });
-          byProfile.set(prof, list);
-        }
+        else if (row.end_reason === "handoff" && row.chat_id) handedOff.set(row.id, row.chat_id);
       }
     }
-    for (const [prof, entries] of byProfile) {
-      const liveForLegacy = await byChat([...new Set(entries.map((e) => e.chat))], prof);
-      for (const { sid, chat } of entries) {
-        const live = liveForLegacy.get(chat);
-        if (live) out.set(sid, live);
-      }
+    const liveForLegacy = await byChat([...new Set(handedOff.values())]);
+    for (const [sid, chat] of handedOff) {
+      const live = liveForLegacy.get(chat);
+      if (live) out.set(sid, live);
     }
     return out;
   }
@@ -377,7 +372,7 @@ export class SessionStore {
     includeArchived?: boolean;
     snoozed?: boolean;
     includeSnoozed?: boolean;
-    profileName?: string;
+    accountId?: string;
     limit?: number;
   }): Promise<SessionRow[]> {
     let q = this.#appDb.db
@@ -389,9 +384,7 @@ export class SessionStore {
     if (options?.source) {
       q = q.where("source", "=", options.source);
     }
-    if (options?.profileName) {
-      q = q.where("profile_name", "=", options.profileName);
-    }
+    q = q.where(sessionAccount(options?.accountId));
     if (options?.archived === true) {
       q = q.where("archived", "=", 1);
     } else if (!options?.includeArchived) {
@@ -414,7 +407,7 @@ export class SessionStore {
     return rows.map((r) => SessionRowSchema.parse(r));
   }
 
-  async agentErrors(profile: string, before: number | null = null, includeShellExits = true) {
+  async agentErrors(accountId: string, before: number | null = null, includeShellExits = true) {
     // Old transcripts predate tool_error. Inspect likely candidates and confirm the actual result.
     type PendingError = {
       id: number; session: string; title: string | null; source: string; at: number;
@@ -426,7 +419,7 @@ export class SessionStore {
     for (;;) {
       let query = this.db.selectFrom("messages as m").innerJoin("sessions as s", "s.id", "m.session_id")
         .select(["m.id", "m.timestamp", "m.session_id", "m.content", "m.tool_name", "m.tool_call_id", "m.role", "m.finish_reason", "s.title", "s.source"])
-        .where(sql<string>`coalesce(s.profile_name, 'default')`, "=", profile)
+        .where(sessionAccount(accountId, "s"))
         .where("s.hidden", "=", 0)
         .where(eb => eb.or([
           eb.and([eb("m.role", "=", "system"), eb("m.finish_reason", "=", "provider_fallback")]),
@@ -512,7 +505,7 @@ export class SessionStore {
   async nameChat(session: SessionRow, title: string): Promise<void> {
     await this.#appDb.db.updateTable("sessions").set({ title })
       .where("source", "=", session.source).where("chat_id", "=", session.chat_id)
-      .where(sql<string>`coalesce(profile_name, 'default')`, "=", session.profile_name ?? "default")
+      .where(sessionAccount(session.account_id))
       .where(sql<string>`coalesce(title, '')`, "=", "")
       .execute();
   }
@@ -545,7 +538,8 @@ export class SessionStore {
     let current = row;
     for (let hops = 0; current.parent_session_id && hops < 100; hops++) {
       const parent = await this.getSession(current.parent_session_id);
-      if (parent?.end_reason !== "handoff") break;
+      if (parent?.end_reason !== "handoff" || parent.account_id !== row.account_id || parent.chat_id !== row.chat_id) break;
+      if (parent.source !== row.source || (parent.user_id === "member") !== (row.user_id === "member")) break;
       current = parent;
     }
     return current.id;
@@ -567,7 +561,7 @@ export class SessionStore {
       .execute();
   }
 
-  async nextSnoozeAt(profileName?: string): Promise<number | null> {
+  async nextSnoozeAt(accountId = "default"): Promise<number | null> {
     let q = this.#appDb.db
       .selectFrom("sessions")
       .select((eb) => eb.fn.min("snoozed_until").as("next"))
@@ -576,23 +570,23 @@ export class SessionStore {
       .where("hidden", "=", 0)
       .where("archived", "=", 0)
       .where("snoozed_until", "is not", null);
-    if (profileName) q = q.where("profile_name", "=", profileName);
+    q = q.where(sessionAccount(accountId));
     const row = await q.executeTakeFirst();
     const raw = row?.next;
     return raw === null || raw === undefined ? null : Number(raw);
   }
 
-  async wakeDueSnoozes(now: number, profileName?: string): Promise<Array<{ id: string; title: string | null; chat_id: string | null; parent_session_id: string | null }>> {
+  async wakeDueSnoozes(now: number, accountId = "default") {
     let q = this.#appDb.db
       .selectFrom("sessions")
-      .select(["id", "title", "chat_id", "parent_session_id"])
+      .select(["id", "title", "chat_id", "account_id", "parent_session_id", "source", "user_id"])
       .where("source", "=", "portal")
       .where("ended_at", "is", null)
       .where("hidden", "=", 0)
       .where("archived", "=", 0)
       .where("snoozed_until", "is not", null)
       .where("snoozed_until", "<=", now);
-    if (profileName) q = q.where("profile_name", "=", profileName);
+    q = q.where(sessionAccount(accountId));
     const due = await q.orderBy("snoozed_until", "asc").execute();
     if (!due.length) return [];
     const ids = due.map((r) => r.id);
@@ -830,7 +824,7 @@ export class SessionStore {
       await trx.deleteFrom("portal_cache_usage").where("recorded_at", "<", now - SIX_HOURS).execute();
       if (input.inputTokens > 0 && input.cacheReadTokens !== undefined && input.cacheable !== false) {
         await sql`INSERT INTO portal_cache_usage (profile_name, provider, recorded_at, input_tokens, cache_read_tokens)
-          SELECT coalesce(profile_name, 'default'), ${input.provider}, ${now}, ${input.inputTokens}, ${cacheRead}
+          SELECT account_id, ${input.provider}, ${now}, ${input.inputTokens}, ${cacheRead}
           FROM sessions WHERE id = ${input.sessionId} AND source = 'portal'`.execute(trx);
       }
 
@@ -866,11 +860,11 @@ export class SessionStore {
     }));
   }
 
-  async portalCacheRates(profile: string) {
+  async portalCacheRates(accountId = "default") {
     const now = Date.now() / 1000;
     const rows = await this.#appDb.db.selectFrom("portal_cache_usage")
       .select(["provider", sql<number>`sum(cache_read_tokens)`.as("cached"), sql<number>`sum(input_tokens)`.as("inputs")])
-      .where("profile_name", "=", profile)
+      .where("profile_name", "=", accountId)
       .where("recorded_at", ">=", now - SIX_HOURS)
       .where("recorded_at", "<=", now)
       .groupBy("provider")
@@ -887,12 +881,12 @@ export class SessionStore {
     return rows.map((r) => SessionUsageRowSchema.parse(r));
   }
 
-  async searchMessages(query: string, options?: { limit?: number; includeArchived?: boolean; profileName?: string; source?: string; spokenOnly?: boolean }): Promise<SearchHit[]> {
+  async searchMessages(query: string, options?: { limit?: number; includeArchived?: boolean; accountId?: string; source?: string; spokenOnly?: boolean }): Promise<SearchHit[]> {
     const trimmed = query.trim();
     if (!trimmed) return [];
     const limit = Math.min(Math.max(options?.limit ?? 20, 1), 100);
     const includeArchived = options?.includeArchived ?? true;
-    const profileFilter = options?.profileName ? sql`AND COALESCE(s.profile_name, 'default') = ${options.profileName}` : sql``;
+    const accountFilter = sessionAccount(options?.accountId, "s");
     const sourceFilter = options?.source ? sql`AND s.source = ${options.source}` : sql``;
     // What someone said, not tool output or injected context.
     const roleFilter = options?.spokenOnly ? sql`AND m.role IN ('user', 'assistant')` : sql``;
@@ -915,7 +909,7 @@ export class SessionStore {
           WHERE messages_fts MATCH ${ftsQuery}
             AND s.hidden = 0
             AND (${includeArchived ? 1 : 0} = 1 OR s.archived = 0)
-            ${profileFilter}
+            AND ${accountFilter}
             ${sourceFilter}
             ${roleFilter}
           ORDER BY m.timestamp DESC
@@ -933,7 +927,7 @@ export class SessionStore {
           WHERE to_tsvector('english', COALESCE(m.content, '')) @@ websearch_to_tsquery('english', ${trimmed})
             AND s.hidden = 0
             AND (${includeArchived ? 1 : 0} = 1 OR s.archived = 0)
-            ${profileFilter}
+            AND ${accountFilter}
             ${sourceFilter}
             ${roleFilter}
           ORDER BY m.timestamp DESC
@@ -954,9 +948,9 @@ export class SessionStore {
     }));
   }
 
-  async sessionPrompt(sessionId: string, profile: string, build: () => string): Promise<string> {
+  async sessionPrompt(sessionId: string, accountId: string, build: () => string): Promise<string> {
     // Legacy imports may contain a different runtime's system_prompt. Start a Nako snapshot once.
-    const key = `nako_prompt:${JSON.stringify([profile, sessionId])}`;
+    const key = `nako_prompt:${JSON.stringify([accountId, sessionId])}`;
     const saved = await this.getKv(key);
     if (saved !== null) return saved;
     await this.db.insertInto("kv").values({ key, value: build() })
@@ -977,7 +971,8 @@ export class SessionStore {
   /** Saves a finished turn's timing with one row per step, and drops traces older than 30 days. */
   async saveTrace(turn: Omit<TurnTraceRow, "id">, spans: Array<Omit<TurnSpanRow, "turn_id">>): Promise<void> {
     await this.#appDb.db.transaction().execute(async (trx) => {
-      const { id } = await trx.insertInto("turn_traces").values(turn).returning("id").executeTakeFirstOrThrow();
+      const { account_id, ...fields } = turn;
+      const { id } = await trx.insertInto("turn_traces").values({ ...fields, profile: account_id }).returning("id").executeTakeFirstOrThrow();
       // SQLite caps bound parameters per statement, so long turns go in chunks.
       for (let i = 0; i < spans.length; i += 100) {
         await trx.insertInto("turn_spans").values(spans.slice(i, i + 100).map((span) => Object.assign({ turn_id: Number(id) }, span))).execute();
@@ -988,15 +983,15 @@ export class SessionStore {
     });
   }
 
-  async listTraces(options?: { sessionId?: string; limit?: number; since?: number; source?: string; profile?: string; before?: number }): Promise<TurnTraceRow[]> {
+  async listTraces(options?: { sessionId?: string; limit?: number; since?: number; source?: string; accountId?: string; before?: number }): Promise<TurnTraceRow[]> {
     let q = this.#appDb.db.selectFrom("turn_traces").selectAll();
     if (options?.sessionId) q = q.where("session_id", "=", options.sessionId);
-    if (options?.profile) q = q.where("profile", "=", options.profile);
+    q = q.where("profile", "=", options?.accountId ?? "default");
     if (options?.before) q = q.where("started_at", "<", options.before);
     if (options?.since) q = q.where("started_at", ">=", options.since);
     if (options?.source) q = q.where("source", "=", options.source);
     const rows = await q.orderBy("started_at", "desc").limit(options?.limit ?? 20).execute();
-    return rows.map((r) => TurnTraceRowSchema.parse(r));
+    return rows.map((r) => TurnTraceRowSchema.parse({ ...r, account_id: r.profile }));
   }
 
   async traceSpans(turnIds: number[]): Promise<TurnSpanRow[]> {
@@ -1037,23 +1032,23 @@ export class SessionStore {
   /** Full-text search over portal chats, collapsing handed-off lineage hits onto each chat's live session. */
   async searchPortalSessions(
     query: string,
-    profileName?: string,
+    accountId = "default",
     limit = 20,
   ): Promise<Array<{ id: string; title: string; snippet: string; archived: boolean; snoozed_until: number | null; at: number }>> {
     const trimmed = String(query ?? "").trim();
     if (Array.from(trimmed).length < 2) return [];
-    const portal = await this.searchMessages(trimmed, { limit: 100, profileName, source: "portal", spokenOnly: true });
+    const portal = await this.searchMessages(trimmed, { limit: 100, accountId, source: "portal", spokenOnly: true });
     const ids = [...new Set(portal.map((h) => h.sessionId))];
     if (ids.length === 0) return [];
     const resolved = await this.liveSessionsOf(ids, {
       source: "portal",
-      ...(profileName ? { profileName } : {}),
+      accountId,
     });
     if (resolved.size === 0) return [];
     const liveIds = [...new Set(resolved.values())];
     const liveRows = await this.#appDb.db
       .selectFrom("sessions")
-      .select(["id", "title", "parent_session_id", "archived", "snoozed_until"])
+      .select(["id", "title", "parent_session_id", "account_id", "chat_id", "source", "user_id", "archived", "snoozed_until"])
       .where("id", "in", liveIds)
       .execute();
     const liveById = new Map(liveRows.map((r) => [r.id, r]));

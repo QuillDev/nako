@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
 import type { ProviderSignIns } from "../providers/signin.ts";
 import { HANDOFF_HIDDEN, HANDOFF_KIND, type Handoff, type QueuedSteer, RestartInterrupt, SteeringQueue } from "./loop.ts";
-import { getProfileHome, listProfiles, loadSoulPrompt, validateProfileName } from "../config/index.ts";
+import { loadSoulPrompt } from "../config/index.ts";
 import type { AppDatabase } from "../db/database.ts";
 import type { MessageRow, SessionRow } from "../db/schemas.ts";
 import { fitImageForModelSync, sniffImageType } from "../tools/vision.ts";
@@ -67,8 +67,8 @@ export type TurnOutcome = "success" | "failure" | "cancelled";
 
 export type TurnRequest = {
   session: SessionRow;
-  profile: string;
-  profileHome: string;
+  accountId: string;
+  rootHome: string;
   systemPrompt: string;
   text: string;
   attachments: string[];
@@ -123,33 +123,34 @@ export type CommandInfo = { name: string; description: string; skill: boolean };
 export interface CoreFacade {
   runTurn: (request: TurnRequest, callbacks: TurnCallbacks) => Promise<TurnOutput>;
   /** A short name for a new chat, or null when `text` doesn't say what it's about. */
-  nameChat?: (profile: string, session: SessionRow, text: string) => Promise<string | null>;
-  providers: (profile: string) => Promise<unknown[]>;
-  usage?: (profile: string, provider?: string) => Promise<unknown[]>;
-  useReset?: (profile: string, provider: string, account: string, force: boolean, grant: string) => Promise<unknown>;
+  nameChat?: (session: SessionRow, text: string) => Promise<string | null>;
+  providers: () => Promise<unknown[]>;
+  usage?: (provider?: string) => Promise<unknown[]>;
+  useReset?: (provider: string, account: string, force: boolean, grant: string) => Promise<unknown>;
   signIns?: ProviderSignIns;
-  setCustomProvider?: (profile: string, body: unknown) => Promise<void>;
-  setProviderKey?: (profile: string, slug: string, value: string) => Promise<void>;
-  removeProviderKey?: (profile: string, slug: string) => Promise<void>;
-  models: (profile: string, forceRefresh?: boolean) => Promise<unknown[]>;
-  model: (profile: string) => Promise<unknown>;
-  modelOptions?: (profile: string, provider: string, model: string) => Promise<unknown>;
-  setModelOptions?: (profile: string, body: unknown) => Promise<void>;
-  sessionModel: (profile: string, sessionId: string) => Promise<unknown>;
-  setSessionModel: (profile: string, sessionId: string, body: unknown) => Promise<unknown>;
-  mcpServers: (profile: string) => Promise<unknown>;
-  mcpAdd?: (profile: string, body: unknown) => Promise<{ name: string }>;
-  mcpSetEnabled?: (profile: string, name: string, enabled: boolean) => Promise<void>;
-  mcpRemove?: (profile: string, name: string) => Promise<void>;
-  mcpTest?: (profile: string, name: string) => Promise<unknown>;
-  mcpSetTools?: (profile: string, name: string, tools: string[], on: string[]) => Promise<void>;
-  mcpStartSignin?: (profile: string, name: string, redirectUri: string) => Promise<unknown>;
+  setCustomProvider?: (body: unknown) => Promise<void>;
+  setProviderKey?: (slug: string, value: string) => Promise<void>;
+  removeProviderKey?: (slug: string) => Promise<void>;
+  models: (forceRefresh?: boolean) => Promise<unknown[]>;
+  model: () => Promise<unknown>;
+  memberModel?: () => Promise<{ provider: string; model: string } | null>;
+  modelOptions?: (provider: string, model: string) => Promise<unknown>;
+  setModelOptions?: (body: unknown) => Promise<void>;
+  sessionModel: (sessionId: string) => Promise<unknown>;
+  setSessionModel: (sessionId: string, body: unknown) => Promise<unknown>;
+  mcpServers: () => Promise<unknown>;
+  mcpAdd?: (body: unknown) => Promise<{ name: string }>;
+  mcpSetEnabled?: (name: string, enabled: boolean) => Promise<void>;
+  mcpRemove?: (name: string) => Promise<void>;
+  mcpTest?: (name: string) => Promise<unknown>;
+  mcpSetTools?: (name: string, tools: string[], on: string[]) => Promise<void>;
+  mcpStartSignin?: (name: string, redirectUri: string) => Promise<unknown>;
   mcpSignin?: (flowId: string) => unknown;
   mcpCancelSignin?: (flowId: string) => void;
   mcpOauthCallback?: (name: string, code: string | null, state: string | null, error: string | null, iss: string | null) => Promise<string>;
-  commands: (profile: string) => Promise<CommandInfo[]>;
-  processes?: (profile: string, sessionId: string) => Promise<unknown[]>;
-  processLog?: (profile: string, sessionId: string, procId: string, lines?: number) => Promise<unknown>;
+  commands: () => Promise<CommandInfo[]>;
+  processes?: (sessionId: string) => Promise<unknown[]>;
+  processLog?: (sessionId: string, procId: string, lines?: number) => Promise<unknown>;
   shutdown?: () => Promise<void>;
 }
 
@@ -171,7 +172,7 @@ export function createStubFacade(): CoreFacade {
 export type RuntimeEvent = "sessions_changed" | "secrets_changed" | "providers_changed" | "mcp_changed";
 
 /** Something that happened to a thread; `to` is the thread a moved one continues in. */
-export type ThreadSignal = { event: "turn_finished" | "session_archived" | "session_moved"; profile: string; session: string; to?: string; outcome?: string };
+export type ThreadSignal = { event: "turn_finished" | "session_archived" | "session_moved"; accountId: string; session: string; to?: string; outcome?: string };
 
 export type InboundMessage = {
   platform: string;
@@ -179,7 +180,7 @@ export type InboundMessage = {
   text: string;
   id?: string;
   files?: InboundFile[];
-  profile?: string;
+  accountId?: string;
   title?: string;
   userId?: string | null;
   displayName?: string | null;
@@ -196,6 +197,11 @@ export type InboundMessage = {
   /** Who sent it, saved on its row; a person (`userId`) when unset. */
   sender?: MessageSender;
 };
+
+function checkSender(accountId: string, platform: string, userId?: string | null): void {
+  const member = platform === "portal" && userId === "member";
+  if (!accountId || (accountId !== "default") !== member) throw new Error("Chat account mismatch");
+}
 
 function senderOf(message: InboundMessage): MessageSender {
   return message.sender ?? { type: "user", id: message.userId ?? null };
@@ -244,6 +250,7 @@ export type TurnSink = {
 };
 
 type ActiveTurn = {
+  accountId: string;
   controller: AbortController;
   steering: SteeringQueue;
   platform: string;
@@ -259,12 +266,11 @@ type PendingAsk = {
   reject: (error: Error) => void;
 };
 
-type ChatOptions = { title?: string | null; profile?: string; cwd?: string | null; userId?: string | null; displayName?: string | null; chatType?: string };
+type ChatOptions = { title?: string | null; accountId?: string; cwd?: string | null; userId?: string | null; displayName?: string | null; chatType?: string };
 
 export type CoreRuntimeOptions = {
   rootHome: string;
   database: AppDatabase;
-  profile?: string;
   facade?: CoreFacade;
 };
 
@@ -279,8 +285,7 @@ export class CoreRuntime {
   readonly platformLog: PlatformLog;
   readonly config: ConfigStore;
   facade: CoreFacade;
-  #profile: string;
-  readonly #vaults = new Map<string, SecretsVault>();
+  #vault?: SecretsVault;
   readonly #listeners = new Set<(event: RuntimeEvent) => void>();
   readonly #threadListeners = new Set<(signal: ThreadSignal) => void>();
   readonly #openingChats = new Map<string, Promise<SessionRow>>();
@@ -296,36 +301,10 @@ export class CoreRuntime {
     this.platformLog = new PlatformLog(this.store);
     this.config = new ConfigStore(this.store);
     this.facade = options.facade ?? createStubFacade();
-    this.#profile = validateProfileName(options.profile ?? "default");
   }
 
-  /** The profile new work runs in unless a message names its own. */
-  get profile(): string {
-    return this.#profile;
-  }
-
-  profiles(): string[] {
-    return listProfiles(this.rootHome);
-  }
-
-  useProfile(name: string): void {
-    if (!this.profiles().includes(name)) {
-      throw new Error(`There is no profile named "${name}"`);
-    }
-    this.#profile = name;
-  }
-
-  profileHome(profile = this.#profile): string {
-    return getProfileHome(profile, this.rootHome);
-  }
-
-  vault(profile = this.#profile): SecretsVault {
-    let vault = this.#vaults.get(profile);
-    if (!vault) {
-      vault = new SecretsVault(this.profileHome(profile));
-      this.#vaults.set(profile, vault);
-    }
-    return vault;
+  vault(): SecretsVault {
+    return this.#vault ??= new SecretsVault(this.rootHome);
   }
 
   on(listener: (event: RuntimeEvent) => void): () => void {
@@ -352,18 +331,19 @@ export class CoreRuntime {
     chatId: string,
     options?: ChatOptions,
   ): Promise<SessionRow> {
-    const profile = options?.profile ?? this.#profile;
-    const key = JSON.stringify([profile, platform, chatId]);
+    const accountId = options?.accountId ?? "default";
+    checkSender(accountId, platform, options?.userId);
+    const key = JSON.stringify([accountId, platform, chatId]);
     const pending = this.#openingChats.get(key);
     if (pending) return pending;
-    const opened = this.#openChat(platform, chatId, profile, options);
+    const opened = this.#openChat(platform, chatId, accountId, options);
     this.#openingChats.set(key, opened);
     try { return await opened; }
     finally { this.#openingChats.delete(key); }
   }
 
-  async #openChat(platform: string, chatId: string, profile: string, options?: ChatOptions): Promise<SessionRow> {
-    const existing = await this.findChat(platform, chatId, profile);
+  async #openChat(platform: string, chatId: string, accountId: string, options?: ChatOptions): Promise<SessionRow> {
+    const existing = await this.findChat(platform, chatId, accountId);
     if (existing) return existing;
     const created = await this.store.createSession({
       source: platform,
@@ -373,23 +353,14 @@ export class CoreRuntime {
       cwd: options?.cwd ?? null,
       userId: options?.userId ?? null,
       displayName: options?.displayName ?? null,
-      profileName: profile,
+      accountId,
     });
     this.emit("sessions_changed");
     return created;
   }
 
-  async findChat(platform: string, chatId: string, profile = this.#profile): Promise<SessionRow | null> {
-    const row = await this.store.db
-      .selectFrom("sessions")
-      .selectAll()
-      .where("source", "=", platform)
-      .where("chat_id", "=", chatId)
-      .where("ended_at", "is", null)
-      .where("profile_name", "=", profile)
-      .orderBy("started_at", "desc")
-      .executeTakeFirst();
-    return row ? this.store.getSession(row.id) : null;
+  async findChat(platform: string, chatId: string, accountId = "default"): Promise<SessionRow | null> {
+    return this.store.findByChatId(platform, chatId, accountId);
   }
 
   /** Every running turn, with the tools it is running now. */
@@ -430,9 +401,9 @@ export class CoreRuntime {
 
   /** Accepts one inbound message, reports whether it started a turn or queued into one, and returns the turn promise. */
   async acceptInbound(message: InboundMessage, sink: TurnSink = {}): Promise<{ accepted: InboundAccepted; done: Promise<TurnOutput> }> {
-    const profile = message.profile ?? this.#profile;
+    const accountId = message.accountId ?? "default";
     const session = await this.ensureChat(message.platform, message.chatId, {
-      profile,
+      accountId,
       title: message.title,
       userId: message.userId,
       displayName: message.displayName,
@@ -440,9 +411,10 @@ export class CoreRuntime {
     });
     const relayed = this.#turns.has(session.id) ? null : await this.relay?.(session.id, message);
     if (relayed) return { accepted: relayed, done: Promise.resolve({ text: "", outcome: "success", persisted: true }) };
-    const joined = this.#joinTurn(session.id, profile, message);
+    const joined = this.#joinTurn(session.id, message);
     if (joined) return { accepted: joined, done: Promise.resolve({ text: "", outcome: joined.delivery === "stopped" ? "cancelled" : "success", persisted: true }) };
     const entry: ActiveTurn = {
+      accountId,
       controller: new AbortController(),
       steering: new SteeringQueue(),
       platform: message.platform,
@@ -454,7 +426,7 @@ export class CoreRuntime {
     const trace = new TurnTrace();
     let saved: { row: MessageRow; attachments: string[] };
     try {
-      saved = await runTraced(trace, () => span("save user message", () => this.#saveUserMessage(session.id, profile, message)));
+      saved = await runTraced(trace, () => span("save user message", () => this.#saveUserMessage(session.id, message)));
     } catch (error) {
       if (this.#turns.get(session.id) === entry) this.#turns.delete(session.id);
       throw error;
@@ -466,13 +438,13 @@ export class CoreRuntime {
       runTraced(trace, () => {
         // Time spent behind this chat's earlier work, before the turn could start.
         trace.record("wait for earlier turn", queuedAt);
-        return this.#tracedTurn(trace, { sessionId: session.id, profile, source: message.platform, trigger }, () =>
-          this.#runTurn(session.id, profile, message, sink, { text: message.text, attachments: saved.attachments }, entry),
+        return this.#tracedTurn(trace, { sessionId: session.id, accountId, source: message.platform, trigger }, () =>
+          this.#runTurn(session.id, accountId, message, sink, { text: message.text, attachments: saved.attachments }, entry),
         );
       }),
     );
     const command = message.text.startsWith("/") && !message.text.startsWith("/skill:");
-    if (policy.nameChats && !session.title && session.message_count === 0 && !command) void this.#nameChat(session, profile, message.text, done);
+    if (policy.nameChats && accountId === "default" && !session.title && session.message_count === 0 && !command) void this.#nameChat(session, message.text, done);
     return {
       accepted: { sessionId: session.id, delivery: "started", id: message.id || String(saved.row.id), rowId: saved.row.id, timestamp: saved.row.timestamp },
       done,
@@ -480,12 +452,12 @@ export class CoreRuntime {
   }
 
   /** Names a new chat from its first message, or from the reply too when the message alone says too little. */
-  async #nameChat(session: SessionRow, profile: string, text: string, done: Promise<TurnOutput>): Promise<void> {
+  async #nameChat(session: SessionRow, text: string, done: Promise<TurnOutput>): Promise<void> {
     try {
-      let name = await this.facade.nameChat?.(profile, session, text);
+      let name = await this.facade.nameChat?.(session, text);
       if (!name) {
         const output = await done;
-        if (output.outcome === "success" && output.text) name = await this.facade.nameChat?.(profile, session, `${text}\n\n[Nako's reply]\n${output.text}`);
+        if (output.outcome === "success" && output.text) name = await this.facade.nameChat?.(session, `${text}\n\n[Nako's reply]\n${output.text}`);
       }
       if (!name) return;
       await this.store.nameChat(session, name);
@@ -496,7 +468,7 @@ export class CoreRuntime {
   }
 
   /** A stop, or a message for the turn already running in this chat; null when it starts a turn. */
-  #joinTurn(sessionId: string, profile: string, message: InboundMessage): InboundAccepted | null {
+  #joinTurn(sessionId: string, message: InboundMessage): InboundAccepted | null {
     if (message.text.trim() === "/stop") {
       // Stops the running turn; it finishes as cancelled and tells its own sink.
       this.#turns.get(sessionId)?.controller.abort();
@@ -504,8 +476,7 @@ export class CoreRuntime {
     }
     const active = this.#turns.get(sessionId);
     if (!active) return null;
-    const profileHome = this.profileHome(profile);
-    const attachments = (message.files ?? []).map((file) => ({ file, path: this.#saveAttachment(profileHome, file) }));
+    const attachments = (message.files ?? []).map((file) => ({ file, path: this.#saveAttachment(file) }));
     const steered = attachmentMessage(message.text, attachments);
     const id = message.id || randomUUID();
     const timestamp = Date.now() / 1000;
@@ -518,20 +489,23 @@ export class CoreRuntime {
 
   /** A message a newer Nako relayed here, for a turn this one runs; null once that turn is over. */
   joinRunningTurn(sessionId: string, message: InboundMessage): InboundAccepted | null {
-    return this.#turns.has(sessionId) ? this.#joinTurn(sessionId, message.profile ?? this.#profile, message) : null;
+    const active = this.#turns.get(sessionId);
+    if (!active || active.accountId !== (message.accountId ?? "default") || active.platform !== message.platform || active.chatId !== message.chatId) return null;
+    checkSender(active.accountId, message.platform, message.userId);
+    return this.#joinTurn(sessionId, message);
   }
 
   /** Saves a message to its chat without a turn, after whatever that chat is already running. */
   async recordInbound(message: InboundMessage): Promise<void> {
-    const profile = message.profile ?? this.#profile;
+    const accountId = message.accountId ?? "default";
     const session = await this.ensureChat(message.platform, message.chatId, {
-      profile,
+      accountId,
       title: message.title,
       userId: message.userId,
       displayName: message.displayName,
       chatType: message.chatType,
     });
-    await this.#enqueue(session.id, () => this.#saveUserMessage(session.id, profile, message));
+    await this.#enqueue(session.id, () => this.#saveUserMessage(session.id, message));
   }
 
   /** Runs one message through the agent, one turn at a time per session. */
@@ -569,22 +543,21 @@ export class CoreRuntime {
     }
   }
 
-  async #saveUserMessage(sessionId: string, profile: string, message: InboundMessage): Promise<{ row: MessageRow; attachments: string[] }> {
-    const profileHome = this.profileHome(profile);
-    const saved = (message.files ?? []).map((file) => ({ file, path: this.#saveAttachment(profileHome, file) }));
+  async #saveUserMessage(sessionId: string, message: InboundMessage): Promise<{ row: MessageRow; attachments: string[] }> {
+    const saved = (message.files ?? []).map((file) => ({ file, path: this.#saveAttachment(file) }));
     const row = await this.store.appendMessage({ sessionId, role: "user", ...attachmentMessage(message.text, saved), sender: senderOf(message) });
     return { row, attachments: saved.map((a) => a.path) };
   }
 
-  async #savePaused(sessionId: string, profile: string, settings: TurnSettings): Promise<void> {
+  async #savePaused(sessionId: string, accountId: string, settings: TurnSettings): Promise<void> {
     const { platform, chatId, replyThread, workdir, model, provider, preset, enabledToolsets, reasoningEffort } = settings;
-    const record = { profile, platform, chatId, replyThread, workdir, model, provider, preset, enabledToolsets, reasoningEffort };
+    const record = { accountId, platform, chatId, replyThread, workdir, model, provider, preset, enabledToolsets, reasoningEffort };
     await this.store.setKv(`${RESUME_PREFIX}${sessionId}`, JSON.stringify(record));
   }
 
   async #runTurn(
     sessionId: string,
-    profile: string,
+    accountId: string,
     settings: TurnSettings,
     sink: TurnSink,
     input: { text: string; attachments: string[] },
@@ -592,19 +565,29 @@ export class CoreRuntime {
   ): Promise<TurnOutput> {
     try {
       const session = (await span("load session", () => this.store.getSession(sessionId)))!;
+      if (session.account_id !== accountId || session.source !== settings.platform || session.chat_id !== settings.chatId) throw new Error("Chat account mismatch");
+      checkSender(accountId, session.source, session.user_id);
       const history = await span("load session", () => this.store.getMessages(sessionId, { activeOnly: true }));
-      return await this.#executeTurn(session, history, profile, settings, sink, input, existing);
+      return await this.#executeTurn(session, history, accountId, settings, sink, input, existing);
     } catch (error) {
       if (existing && this.#turns.get(sessionId) === existing) this.#turns.delete(sessionId);
       throw error;
     }
   }
 
-  async #executeTurn(session: SessionRow, history: MessageRow[], profile: string, settings: TurnSettings,
+  #turnFailure(accountId: string, error: unknown): string {
+    return accountId === "default" ? `The turn failed: ${error instanceof Error ? error.message : String(error)}` : "The chat could not complete this request.";
+  }
+
+  #soul(accountId: string): string {
+    return accountId === "default" ? loadSoulPrompt(this.rootHome) : "";
+  }
+
+  async #executeTurn(session: SessionRow, history: MessageRow[], accountId: string, settings: TurnSettings,
     sink: TurnSink, input: { text: string; attachments: string[] }, existing?: ActiveTurn): Promise<TurnOutput> {
     const sessionId = session.id;
-    const profileHome = this.profileHome(profile);
     const entry: ActiveTurn = existing ?? {
+      accountId,
       controller: new AbortController(),
       steering: new SteeringQueue(),
       platform: settings.platform,
@@ -622,9 +605,9 @@ export class CoreRuntime {
       output = await this.facade.runTurn(
         {
           session,
-          profile,
-          profileHome,
-          systemPrompt: loadSoulPrompt(profileHome),
+          accountId,
+          rootHome: this.rootHome,
+          systemPrompt: this.#soul(accountId),
           text: input.text,
           attachments: input.attachments,
           history,
@@ -658,15 +641,15 @@ export class CoreRuntime {
         },
       );
     } catch (error) {
-      const failed = `The turn failed: ${error instanceof Error ? error.message : String(error)}`;
+      const failed = this.#turnFailure(accountId, error);
       output = { text: controller.signal.aborted ? "" : failed, outcome: "failure" };
     } finally {
       if (this.#turns.get(sessionId) === entry) this.#turns.delete(sessionId);
     }
-    if (output.handoff && !controller.signal.aborted) return this.#continueHandoff(session, profile, settings, sink, output.handoff, steering.drain());
+    if (output.handoff && !controller.signal.aborted) return this.#continueHandoff(session, accountId, settings, sink, output.handoff, steering.drain());
     if (controller.signal.reason instanceof RestartInterrupt) output = { text: "", outcome: "cancelled", persisted: true, paused: true };
     else if (controller.signal.aborted) output = { ...output, outcome: "cancelled" };
-    if (output.paused && resumable) await this.#savePaused(sessionId, profile, settings);
+    if (output.paused && resumable) await this.#savePaused(sessionId, accountId, settings);
 
     if (output.text && !output.persisted) {
       await this.store.appendMessage({
@@ -681,7 +664,7 @@ export class CoreRuntime {
       await this.store.recordUsage({ sessionId, ...output.usage });
     }
     await span("tell turn finished", async () => sink.finished?.(session, output));
-    this.emitThread({ event: "turn_finished", profile, session: sessionId, outcome: output.outcome });
+    this.emitThread({ event: "turn_finished", accountId, session: sessionId, outcome: output.outcome });
     return output;
   }
 
@@ -689,7 +672,7 @@ export class CoreRuntime {
    * Ends the thread and opens its successor on the same chat, seeded with Nako's note and the
    * messages she hadn't answered, then runs the next turn there with the same sink.
    */
-  async #continueHandoff(from: SessionRow, profile: string, settings: TurnSettings, sink: TurnSink, handoff: Handoff,
+  async #continueHandoff(from: SessionRow, accountId: string, settings: TurnSettings, sink: TurnSink, handoff: Handoff,
     queued: QueuedSteer[]): Promise<TurnOutput> {
     const next = await span("hand off thread", () => this.store.handOff(from.id));
     if (!next) {
@@ -715,8 +698,8 @@ export class CoreRuntime {
       await this.store.appendMessage({ sessionId: next.id, role: "user", content: message.content, promptImages: message.promptImages, sender: message.sender });
     }
     this.emit("sessions_changed");
-    this.emitThread({ event: "session_moved", profile, session: from.id, to: next.id });
-    return this.#enqueue(next.id, () => this.#runTurn(next.id, profile, settings, sink, { text: "", attachments: [] }));
+    this.emitThread({ event: "session_moved", accountId, session: from.id, to: next.id });
+    return this.#enqueue(next.id, () => this.#runTurn(next.id, accountId, settings, sink, { text: "", attachments: [] }));
   }
 
   /**
@@ -756,7 +739,7 @@ export class CoreRuntime {
   }
 
   /** Continues every turn a restart paused, telling each chat's transport through `sinkFor`. */
-  async resumePaused(sinkFor: (platform: string, chatId: string, replyThread?: string | null, profile?: string) => TurnSink | undefined): Promise<string[]> {
+  async resumePaused(sinkFor: (platform: string, chatId: string, replyThread?: string | null, accountId?: string) => TurnSink | undefined): Promise<string[]> {
     const resumed: string[] = [];
     for (const row of await this.store.kvWithPrefix(RESUME_PREFIX)) {
       const sessionId = row.key.slice(RESUME_PREFIX.length);
@@ -764,17 +747,23 @@ export class CoreRuntime {
       await this.store.deleteKv(row.key);
       const session = await this.store.getSession(sessionId);
       if (!session) continue;
-      const saved = JSON.parse(row.value) as TurnSettings & { profile: string };
+      // The chat may have been rekeyed during migration. Route only by its durable identity.
+      const saved = JSON.parse(row.value) as TurnSettings & { accountId?: string };
+      const accountId = session.account_id;
+      if (!session.chat_id || session.ended_at !== null || saved.platform !== session.source ||
+          (saved.accountId !== undefined && (saved.accountId !== accountId || saved.chatId !== session.chat_id))) continue;
+      saved.chatId = session.chat_id;
       resumed.push(sessionId);
       void this.#enqueue(sessionId, async () => {
+        checkSender(accountId, session.source, session.user_id);
         const history = await this.store.getMessages(sessionId, { activeOnly: true });
         if (history.at(-1)?.role === "assistant") {
           // Stopped while the model was replying: nothing to answer yet, so say what happened.
           await this.store.appendMessage({ sessionId, role: "user", content: "[Nako restarted while you were replying. Continue where you left off.]", sender: { type: "agent", id: null } });
         }
         const trace = new TurnTrace();
-        return runTraced(trace, () => this.#tracedTurn(trace, { sessionId, profile: saved.profile, source: saved.platform, trigger: "resume" }, () =>
-          this.#runTurn(sessionId, saved.profile, saved, sinkFor(saved.platform, saved.chatId, saved.replyThread, saved.profile) ?? {}, { text: "", attachments: [] })));
+        return runTraced(trace, () => this.#tracedTurn(trace, { sessionId, accountId, source: saved.platform, trigger: "resume" }, () =>
+          this.#runTurn(sessionId, accountId, saved, sinkFor(saved.platform, saved.chatId, saved.replyThread, accountId) ?? {}, { text: "", attachments: [] })));
       }).catch((error: unknown) => console.error(`resume: the turn in ${sessionId} failed`, error));
     }
     return resumed;
@@ -811,8 +800,8 @@ export class CoreRuntime {
     return true;
   }
 
-  #saveAttachment(profileHome: string, file: InboundFile): string {
-    const dir = join(profileHome, "attachments");
+  #saveAttachment(file: InboundFile): string {
+    const dir = join(this.rootHome, "attachments");
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const path = join(dir, `${randomUUID().slice(0, 8)}-${basename(file.filename) || "file"}`);
     writeFileSync(path, file.data, { mode: 0o600 });
@@ -822,13 +811,12 @@ export class CoreRuntime {
   async close(): Promise<void> {
     for (const pending of this.#asks.values()) pending.reject(new Error("The runtime stopped"));
     await this.facade.shutdown?.();
-    for (const vault of this.#vaults.values()) vault.close();
-    this.#vaults.clear();
+    this.#vault?.close();
     await this.database.close();
   }
 }
 
-type TracedTurn = { sessionId: string; profile: string; source: string; trigger: TurnTrigger };
+type TracedTurn = { sessionId: string; accountId: string; source: string; trigger: TurnTrigger };
 
 let build: string | undefined;
 
@@ -842,7 +830,7 @@ export async function saveTurnTrace(store: SessionStore, trace: TurnTrace, turn:
   await store.saveTrace(
     {
       session_id: turn.sessionId,
-      profile: turn.profile,
+      account_id: turn.accountId,
       source: turn.source,
       started_by: turn.trigger,
       started_at: trace.startedAt / 1000,

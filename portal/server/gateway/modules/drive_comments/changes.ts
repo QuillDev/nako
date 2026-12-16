@@ -6,7 +6,7 @@ const DAY = 86_400_000;
 type Channel = { id: string; address: string; hash: string; expires: number; resource: string };
 const digest = (token: string) => createHash("sha256").update(token).digest();
 
-/** Only a wake-up. The profile's saved Drive cursor, not the request, decides what to read. */
+/** Only a wake-up. The saved Drive cursor, not the request, decides what to read. */
 export function watchShares(ctx: ModuleContext, source: CommentSource, address: string, seeded: Promise<void>, read: () => Promise<void>) {
   const stop = new AbortController();
   let opening: { id: string; hash: string } | undefined;
@@ -51,7 +51,7 @@ export function watchShares(ctx: ModuleContext, source: CommentSource, address: 
         if (starting) wake();
         return;
       }
-      const drive = source(ctx.profileHome);
+      const drive = source(ctx.rootHome);
       const cursor = await ctx.store.get<string>("changes:");
       if (!drive || !cursor || stop.signal.aborted) return;
       const id = randomUUID();

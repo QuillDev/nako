@@ -60,7 +60,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
                     } else if s.settings.modules_unavailable {
                         "Modules are unavailable."
                     } else {
-                        "Desktops isn’t enabled for this profile."
+                        "The Desktops module isn’t enabled."
                     })
                     .font(k.ty.ui)
                     .color(k.c.text_muted),

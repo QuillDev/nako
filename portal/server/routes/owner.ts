@@ -1,28 +1,24 @@
-/** Owner identity, gateway restart panel, and profile switching routes. */
+/** Owner identity and gateway restart panel. */
 import { Me } from "../contracts.ts";
 import { RestartAction } from "../contracts/operations.ts";
-import { UseProfile } from "../contracts/providers.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
-import type { Frame, Hub } from "../hub/api.ts";
+import type { Hub } from "../hub/api.ts";
 import { RestartPanel, type PanelClock, type PanelPortal } from "../machine/restart_panel.ts";
-import { cookies, json, readBody, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { cookies, json, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { StateDbPool } from "../state-db.ts";
 import type { Store } from "../store/store.ts";
 
-export type OwnerHub = Pick<Hub, "connected" | "inboxes" | "backend"> & { broadcast(frame: Frame): Promise<void> };
+export type OwnerHub = Pick<Hub, "connected" | "backend">;
 
 export type OwnerState = {
   stateDb: StateDbPool;
   hub: OwnerHub;
   panel: RestartPanel;
-  shown: { clear(): void };
-  chatRefs?: { clear(): void } | null;
-  inspector?: { reset?(): void } | null;
   environments?: unknown;
   machineLoad?: unknown;
 };
 
-export function restartPanel(store: Store, hub: Pick<OwnerHub, "connected" | "backend">, ops: PanelPortal["ops"], clock?: PanelClock) {
+export function restartPanel(store: Store, hub: OwnerHub, ops: PanelPortal["ops"], clock?: PanelClock) {
   const portal: PanelPortal = {
     store,
     hub: {
@@ -41,7 +37,7 @@ export function restartPanel(store: Store, hub: Pick<OwnerHub, "connected" | "ba
 }
 
 export function ownerRoutes(store: Store, origin: Origin, state: OwnerState): Record<string, Handler> {
-  const { hub, panel, shown, chatRefs = null } = state;
+  const { hub, panel } = state;
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const require = (request: Request) => requireLogin(store, request, cookie);
 
@@ -54,7 +50,7 @@ export function ownerRoutes(store: Store, origin: Origin, state: OwnerState): Re
         signed_in: !!account, has_passkeys: store.hasCredentials(), connected: hub.connected, origin: origin.origin,
         ...(account ? {
           ...account,
-          publish_default: await (await state.stateDb.sessions()).getKv(`portal:publish-default:${account.profile}`) === "1",
+          publish_default: await (await state.stateDb.sessions()).getKv(`portal:publish-default:${account.account_id}`) === "1",
           environments: owner && state.environments != null,
           machine_load: owner && state.machineLoad != null,
         } : {}),
@@ -62,20 +58,6 @@ export function ownerRoutes(store: Store, origin: Origin, state: OwnerState): Re
     },
     "GET /api/gateway/restart": (request) => restart(request, false),
     "POST /api/gateway/restart": (request) => restart(request, true),
-    "POST /api/profile": async (request) => {
-      require(request);
-      const body = await readBody(request, UseProfile, "Pick a profile");
-      if (store.accounts().some(user => user.role !== "owner" && user.profile === body.profile)) throw new BadRequestError("Reserved profile");
-      const profile = await hub.backend("use_profile", body.profile);
-      if (!isRecord(profile) || typeof profile.profile !== "string") throw new BadRequestError("invalid profile response");
-      const name = profile.profile;
-      store.setMeta("profile", name);
-      hub.inboxes = null;
-      shown.clear();
-      chatRefs?.clear();
-      await hub.broadcast({ kind: "profile.changed", profile: name });
-      return json(profile);
-    },
   };
 
   async function restart(request: Request, post: boolean) {

@@ -1,4 +1,4 @@
-/** Agent-backed reads and controls that do not hold hub state: profiles, usage, timings, gateway logs, docs, desktops. */
+/** Agent-backed reads and controls that do not hold hub state: usage, timings, gateway logs, docs, desktops. */
 import type { AgentCall } from "../agent-link.ts";
 import { ModelOptionsQuery } from "../contracts/models.ts";
 import { ErrorsQuery, GatewayContextQuery, GatewayLogQuery, GatewayMessageQuery, TimingsQuery, UsageQuery, UsageResetRequest } from "../contracts/operations.ts";
@@ -44,10 +44,6 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
   }
 
   return {
-    "GET /api/profile": async (request) => {
-      signedIn(request);
-      return json(await call("profiles"));
-    },
     "GET /api/model/options": async (request) => {
       signedIn(request);
       const params = readQuery(request, ModelOptionsQuery);

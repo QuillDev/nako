@@ -167,16 +167,16 @@ export function validateGoogleAccount(name: string | null | undefined): string |
   return name;
 }
 
-export function googleTokenPath(profileHome: string, account: string | null | undefined): string {
+export function googleTokenPath(rootHome: string, account: string | null | undefined): string {
   const acct = validateGoogleAccount(account);
-  return acct === null ? join(profileHome, "google_token.json") : join(profileHome, "google_tokens", `${acct}.json`);
+  return acct === null ? join(rootHome, "google_token.json") : join(rootHome, "google_tokens", `${acct}.json`);
 }
 
-export function googleClientSecretPath(profileHome: string, account: string | null | undefined): string {
-  const shared = join(profileHome, "google_client_secret.json");
+export function googleClientSecretPath(rootHome: string, account: string | null | undefined): string {
+  const shared = join(rootHome, "google_client_secret.json");
   const acct = validateGoogleAccount(account);
   if (acct === null) return shared;
-  const own = join(profileHome, "google_tokens", `${acct}.client.json`);
+  const own = join(rootHome, "google_tokens", `${acct}.client.json`);
   return existsSync(own) ? own : shared;
 }
 
@@ -191,8 +191,8 @@ type StoredGoogleToken = {
   [key: string]: unknown;
 };
 
-function readClientFallback(profileHome: string, account: string | null | undefined): { client_id?: string; client_secret?: string; token_uri?: string } {
-  const path = googleClientSecretPath(profileHome, account);
+function readClientFallback(rootHome: string, account: string | null | undefined): { client_id?: string; client_secret?: string; token_uri?: string } {
+  const path = googleClientSecretPath(rootHome, account);
   if (!existsSync(path)) return {};
   try {
     const raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
@@ -235,7 +235,7 @@ function isPdfHeader(bytes: Uint8Array): boolean {
 
 export class RealGoogleBackend implements GoogleBackend {
   apiCalls = 0;
-  readonly #profileHome: string;
+  readonly #rootHome: string;
   readonly #account: string | null;
   readonly #fetch: FetchLike;
   readonly #sleepFn: ((ms: number) => Promise<void>) | undefined;
@@ -244,11 +244,11 @@ export class RealGoogleBackend implements GoogleBackend {
   #cachedExpiryMs: number | null = null;
 
   constructor(
-    profileHome: string,
+    rootHome: string,
     account: string | null | undefined = "work",
     options: { fetch?: FetchLike; sleepFn?: (ms: number) => Promise<void>; now?: () => number } = {},
   ) {
-    this.#profileHome = profileHome;
+    this.#rootHome = rootHome;
     this.#account = validateGoogleAccount(account);
     this.#fetch = options.fetch ?? fetch;
     this.#sleepFn = options.sleepFn;
@@ -256,7 +256,7 @@ export class RealGoogleBackend implements GoogleBackend {
   }
 
   get tokenPath(): string {
-    return googleTokenPath(this.#profileHome, this.#account);
+    return googleTokenPath(this.#rootHome, this.#account);
   }
 
   #readTokenFile(): StoredGoogleToken {
@@ -274,7 +274,7 @@ export class RealGoogleBackend implements GoogleBackend {
   }
 
   async #refreshAccessToken(stored: StoredGoogleToken, refreshToken: string): Promise<string> {
-    const fallback = readClientFallback(this.#profileHome, this.#account);
+    const fallback = readClientFallback(this.#rootHome, this.#account);
     const clientId = (stored.client_id ?? fallback.client_id ?? "").trim();
     const clientSecret = (stored.client_secret ?? fallback.client_secret ?? "").trim();
     const tokenUri = (stored.token_uri ?? fallback.token_uri ?? DEFAULT_GOOGLE_TOKEN_URI).trim();
@@ -560,9 +560,9 @@ export class RealGoogleBackend implements GoogleBackend {
 }
 
 /** The Google account the doc sync reads Drive with: the first one in its config, else the default token. */
-function driveAccount(profileHome: string): string | null {
+function driveAccount(rootHome: string): string | null {
   try {
-    const cfg = JSON.parse(readFileSync(join(resolveDocStoreRoot(profileHome), "config.json"), "utf8")) as { accounts?: Record<string, unknown> };
+    const cfg = JSON.parse(readFileSync(join(resolveDocStoreRoot(rootHome), "config.json"), "utf8")) as { accounts?: Record<string, unknown> };
     const first = Object.keys(cfg.accounts ?? {})[0];
     return first && first !== "default" ? first : null;
   } catch {
@@ -570,8 +570,8 @@ function driveAccount(profileHome: string): string | null {
   }
 }
 
-/** Reads a profile's Drive, or null when it isn't signed in. */
-export function googleBackendFor(profileHome: string): RealGoogleBackend | null {
-  const account = driveAccount(profileHome);
-  return existsSync(googleTokenPath(profileHome, account)) ? new RealGoogleBackend(profileHome, account) : null;
+/** Reads Google Drive, or null when it isn't signed in. */
+export function googleBackendFor(rootHome: string): RealGoogleBackend | null {
+  const account = driveAccount(rootHome);
+  return existsSync(googleTokenPath(rootHome, account)) ? new RealGoogleBackend(rootHome, account) : null;
 }

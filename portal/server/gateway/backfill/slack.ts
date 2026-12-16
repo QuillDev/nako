@@ -41,7 +41,6 @@ const HOUSEKEEPING = new Set(["channel_join", "channel_leave", "group_join", "gr
 
 export type BackfillOptions = {
   store: SessionStore;
-  profile: string;
   botToken: string;
   api?: string;
   fetch?: typeof fetch;
@@ -184,13 +183,13 @@ class Backfill {
   }
 
   #base(channel: string, m: SlackMessage) {
-    return { at: Number(m.ts), profile: this.#options.profile, platform: "slack", channel, thread_id: m.thread_ts && m.thread_ts !== m.ts ? m.thread_ts : null,
+    return { at: Number(m.ts), profile: "default", platform: "slack", channel, thread_id: m.thread_ts && m.thread_ts !== m.ts ? m.thread_ts : null,
       reason: null, backfilled: 1 };
   }
 
   async #messageRow(channel: string, m: SlackMessage): Promise<Row[]> {
     const db = this.#options.store.db;
-    const logged = await db.selectFrom("platform_events").select("id").where("profile", "=", this.#options.profile).where("platform", "=", "slack")
+    const logged = await db.selectFrom("platform_events").select("id").where("profile", "=", "default").where("platform", "=", "slack")
       .where("channel", "=", channel).where("message_id", "=", m.ts).where("kind", "in", ["message", "sent"]).executeTakeFirst();
     if (logged) {
       this.counts.skipped += 1;
@@ -213,7 +212,7 @@ class Backfill {
     for (const reaction of m.reactions ?? []) {
       for (const user of reaction.users) {
         if (user === this.#bot.user) continue;
-        const logged = await db.selectFrom("platform_events").select("id").where("profile", "=", this.#options.profile).where("platform", "=", "slack")
+        const logged = await db.selectFrom("platform_events").select("id").where("profile", "=", "default").where("platform", "=", "slack")
           .where("channel", "=", channel).where("target_id", "=", m.ts).where("user_id", "=", user).where("detail", "=", reaction.name)
           .where("kind", "=", "reaction_added").executeTakeFirst();
         if (logged) continue;
@@ -235,7 +234,7 @@ export async function backfillSlack(options: BackfillOptions): Promise<BackfillC
   if (!auth.ok || !auth.user_id) throw new Error(`Slack auth.test failed: ${auth.error ?? "no user"}`);
 
   // Threads the bot answered in, as kept by its own chats, in case Slack's short list of repliers leaves it out.
-  const knownThreads = new Set((await db.selectFrom("sessions").select("chat_id").where("source", "=", "slack").where("profile_name", "=", options.profile).execute())
+  const knownThreads = new Set((await db.selectFrom("sessions").select("chat_id").where("source", "=", "slack").where("account_id", "=", "default").execute())
     .flatMap((r) => (r.chat_id?.includes(":") ? [r.chat_id] : [])));
   const linked = new Map((await db.selectFrom("reply_messages").select(["channel", "message_id", "session_id"]).where("platform", "=", "slack").execute())
     .map((r) => [`${r.channel}:${r.message_id}`, r.session_id]));

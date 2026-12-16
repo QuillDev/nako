@@ -1048,7 +1048,7 @@ fn account_signin_dialog(
                     "Paste the authorization code from the sign-in page."
                 }
             } else if google {
-                "Sign in with Google, then come back here with the code. All profiles use this account."
+                "Sign in with Google, then come back here with the code."
             } else {
                 "Sign in, then come back here with the authorization code."
             }
@@ -1198,14 +1198,10 @@ fn build_provider_detail_dialog(
         if !prov.connected || replacing {
             body = body
                 .child(
-                    text(if prov.slug == "elevenlabs" {
-                        "Paste your API key. It's saved to the profile you're using."
-                    } else {
-                        "Paste your API key. It's shared by every profile."
-                    })
-                    .font(k.ty.text_small)
-                    .color(k.c.text_muted)
-                    .wrap(),
+                    text("Paste your API key.")
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted)
+                        .wrap(),
                 )
                 .child(
                     row()
@@ -1279,14 +1275,10 @@ fn build_provider_detail_dialog(
                 );
         } else {
             body = body.child(
-                text(if prov.slug == "elevenlabs" {
-                    "An API key is saved for this profile."
-                } else {
-                    "An API key is saved and shared by every profile."
-                })
-                .font(k.ty.text_small)
-                .color(k.c.text_muted)
-                .wrap(),
+                text("An API key is saved.")
+                    .font(k.ty.text_small)
+                    .color(k.c.text_muted)
+                    .wrap(),
             );
             footer_row = footer_row
                 .child(

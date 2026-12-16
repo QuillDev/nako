@@ -1,8 +1,8 @@
 use crate::api;
 use crate::backend::{BackendCmd, SessionCreds};
 use crate::contracts::{
-    AccountStatus, ChangeRole, ContextItem, ContextQuery, InviteUser, MemberRole, PortalRole,
-    PortalUser, PortalUsers, Publication, ShareSnapshot, SnapshotItem, SnapshotQuery,
+    ChangeRole, ContextItem, ContextQuery, InviteUser, MemberRole, PortalRole, PortalUser,
+    PortalUsers, Publication, ShareSnapshot, SnapshotItem, SnapshotQuery,
 };
 use crate::state::{ActiveModal, AppState, SettingsPage};
 use rune::TextEdit;
@@ -27,7 +27,6 @@ pub enum AccessResult {
     Users(PortalUsers),
     Invitation(String),
     Changed,
-    Defaults(String, bool),
     PublishedDefault(bool),
     Chats(Vec<ContextItem>, bool),
     Snapshots(Vec<SnapshotItem>),
@@ -41,13 +40,13 @@ impl AccessRequest {
         Ok(match self {
             Self::Users => Users(c.call(api::list_users()).await?),
             Self::Invite(body) => Invitation(c.call(api::invite_user(body)).await?.url),
-            Self::Role(profile, role) => {
-                c.call(api::change_role(&profile, ChangeRole { role }))
+            Self::Role(account_id, role) => {
+                c.call(api::change_role(&account_id, ChangeRole { role }))
                     .await?;
                 Changed
             }
-            Self::Revoke(profile) => {
-                c.call(api::revoke_user(&profile)).await?;
+            Self::Revoke(account_id) => {
+                c.call(api::revoke_user(&account_id)).await?;
                 Changed
             }
             Self::Defaults => {
@@ -55,10 +54,7 @@ impl AccessRequest {
                 if !me.signed_in {
                     return Err("401".into());
                 }
-                Defaults(
-                    me.profile.unwrap_or_default(),
-                    me.publish_default.unwrap_or(false),
-                )
+                PublishedDefault(me.publish_default.unwrap_or(false))
             }
             Self::PublishDefault(published) => PublishedDefault(
                 c.call(api::set_publish_default(Publication { published }))
@@ -87,7 +83,7 @@ impl AccessRequest {
 #[derive(Default)]
 pub struct AccessState {
     pub users: Option<PortalUsers>,
-    pub profile_picker: ComboboxState,
+    pub invite_name: TextEdit,
     pub role_picker: ComboboxState,
     pub query: TextEdit,
     pub snapshots: bool,
@@ -102,15 +98,14 @@ pub struct AccessState {
 #[derive(Clone, Debug)]
 pub enum AccessDialog {
     User {
-        profile: String,
-        status: Option<AccountStatus>,
+        user: Option<PortalUser>,
         role: MemberRole,
     },
     InviteLink {
         url: String,
         copied: bool,
     },
-    Revoke(String),
+    Revoke(PortalUser),
     Publish {
         title: String,
         session: String,
@@ -140,16 +135,11 @@ impl AppState {
     }
 
     pub fn edit_user(&mut self, user: Option<&PortalUser>) {
-        self.access.profile_picker = Default::default();
+        self.access.invite_name = Default::default();
         self.access.role_picker = Default::default();
         self.access.error = None;
-        let profile = user
-            .map(|u| u.profile.clone())
-            .or_else(|| self.access.users.as_ref()?.profiles.first().cloned())
-            .unwrap_or_default();
         self.modal = ActiveModal::Access(AccessDialog::User {
-            profile,
-            status: user.map(|u| u.status),
+            user: user.cloned(),
             role: if user.is_some_and(|u| u.role == PortalRole::Admin) {
                 MemberRole::Admin
             } else {
@@ -207,12 +197,6 @@ impl AppState {
             Changed => {
                 self.close_modal();
                 self.request_access(AccessRequest::Users);
-            }
-            Defaults(profile, value) => {
-                if let Some(me) = &mut self.me {
-                    me.profile = Some(profile);
-                    me.publish_default = Some(value);
-                }
             }
             PublishedDefault(value) => {
                 if let Some(me) = &mut self.me {

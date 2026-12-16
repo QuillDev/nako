@@ -19,7 +19,6 @@ const shown = (s: DesktopStatus) => ({
 });
 
 export function createDesktopTools(deps: {
-  profileHome: string;
   rootHome: string;
   config: () => AppConfig | undefined | Promise<AppConfig | undefined>;
   chats?: Pick<ChatLiveness, "live">;
@@ -59,7 +58,7 @@ export function createDesktopTools(deps: {
           return { released: name };
         }
         m.touch(name);
-        const out = join(scratchDir(deps.profileHome), `desktop-${name}-${Date.now()}.png`);
+        const out = join(scratchDir(deps.rootHome), `desktop-${name}-${Date.now()}.png`);
         await m.screenshot(name, out);
         const png = readFileSync(out);
         rmSync(out, { force: true });

@@ -3,8 +3,9 @@ import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { SecretsVault } from "../../../../agent/src/vault/vault.ts";
 import { ConfigStore } from "../../../../agent/src/db/config.ts";
-import { loadProfileEnv } from "../../../../agent/src/config/index.ts";
+import { loadEnv } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { SessionStore } from "../../../../agent/src/db/sessions.ts";
 import { NakoRuntime } from "../runtime.ts";
@@ -18,7 +19,7 @@ function nako(home: string, ...args: string[]): string {
   if (run.exitCode !== 0) throw new Error(run.stderr.toString());
   return run.stdout.toString();
 }
-const config = (home: string, profile = "default") => JSON.parse(nako(home, "config", "show", "--profile", profile)) as Record<string, unknown>;
+const config = (home: string) => JSON.parse(nako(home, "config", "show")) as Record<string, unknown>;
 
 /** A home as 0.3.12 left it: settings in config.yaml, its database where the root config.yaml says, tokens in .env. */
 async function home0312() {
@@ -26,7 +27,6 @@ async function home0312() {
   const db = join(home, "elsewhere", "nako.db");
   mkdirSync(join(home, "elsewhere"));
   mkdirSync(join(home, "profiles", "work"), { recursive: true });
-  mkdirSync(join(home, "profiles", "idle"), { recursive: true });
   writeFileSync(join(home, "config.yaml"), `database:\n  url: ${db}\nmodel:\n  provider: anthropic\n  default: claude-sonnet-5-5\nplatforms:\n  slack:\n    extra:\n      allow_admin_from: UADMIN\n`);
   writeFileSync(join(home, ".env"), "SLACK_BOT_TOKEN=xoxb\nSLACK_APP_TOKEN=xapp\nSLACK_ALLOWED_USERS=UQ,UK\nDISCORD_BOT_TOKEN=d\n");
   writeFileSync(join(home, "profiles", "work", "config.yaml"), "model:\n  provider: openai\n  default: gpt-6\n");
@@ -46,10 +46,10 @@ test("a 0.3.12 home updated straight to this release keeps its database, setting
   const { home, db } = await home0312();
 
   expect(nako(home, "status")).toContain(db);
-  // What `serve` does on start, for the profile it serves.
+  // What `serve` does on start.
   const start = async () => {
     const runtime = new NakoRuntime({ rootHome: home, database: await openDatabase(db) });
-    await upgrade(runtime, loadProfileEnv(home));
+    await upgrade(runtime, loadEnv(home));
     await runtime.close();
   };
   await start();
@@ -58,9 +58,6 @@ test("a 0.3.12 home updated straight to this release keeps its database, setting
     platforms: { slack: { extra: { allow_admin_from: "UADMIN" } } },
     modules: { slack: { enabled: true }, discord: { enabled: true } },
   });
-  // Another profile keeps its own settings; its tokens turn nothing on until it is the one served.
-  expect(config(home, "work")).toEqual({ model: { provider: "openai", default: "gpt-6" } });
-  expect(config(home, "idle")).toEqual({});
   expect(nako(home, "access", "list")).toMatch(/slack-users\s+UQ,UK\n.*slack-admins\s+UADMIN/s);
 
   // What the user changes after the update sticks across starts, even where the old file still says otherwise.
@@ -101,7 +98,7 @@ test("a database that already held settings keeps them over any old config.yaml,
   const db = await openDatabase(join(home, "state.db"));
   // A release between 0.3.12 and this one moved the settings; since then the user cleared the
   // model, turned Slack off, and never set anything for work.
-  await new ConfigStore(new SessionStore(db)).set("default", { terminal: { cwd: "/w" }, modules: { slack: { enabled: false } } });
+  await new ConfigStore(new SessionStore(db)).set({ terminal: { cwd: "/w" }, modules: { slack: { enabled: false } } });
   await db.close();
   const start = async () => {
     const runtime = new NakoRuntime({ rootHome: home, database: await openDatabase(join(home, "state.db")) });
@@ -112,7 +109,6 @@ test("a database that already held settings keeps them over any old config.yaml,
   expect(nako(home, "status")).toContain(join(home, "state.db"));
   await start();
   expect(config(home)).toEqual({ terminal: { cwd: "/w" }, modules: { slack: { enabled: false }, discord: { enabled: true }, desktops: { enabled: true } } });
-  expect(config(home, "work")).toEqual({});
 
   // A module the user removes after the upgrade isn't turned back on by the next start.
   nako(home, "config", "unset", "modules.discord");
@@ -129,11 +125,9 @@ test("a database that already held settings keeps them over any old config.yaml,
   expect(nako(fresh, "status")).toContain(join(fresh, "state.db"));
 }, 30_000);
 
-test("a profile whose upgrade fails keeps the start from finishing, the others still upgrade, and fixing it lets the next start finish", async () => {
+test("a failed upgrade blocks startup until fixed without losing earlier settings", async () => {
   const home = mkdtempSync(join(tmpdir(), "nako-retry-"));
-  mkdirSync(join(home, "profiles", "broken"), { recursive: true });
   writeFileSync(join(home, "config.yaml"), "model:\n  default: kept\n");
-  writeFileSync(join(home, "profiles", "broken", "config.yaml"), "model: [unclosed\n");
   // A review script watch missing the fields the review module needs.
   const watch = { repo: "acme/app", pr: 9, session: "s9", ask: "wait", head: "h", draft: false, added: 1, since: "t" };
   mkdirSync(join(home, "state", "review-followups"), { recursive: true });
@@ -141,15 +135,12 @@ test("a profile whose upgrade fails keeps the start from finishing, the others s
   writeFileSync(followups, JSON.stringify({ open: [{ repo: "acme/app", pr: 9 }] }));
   const runtime = new NakoRuntime({ rootHome: home, database: await openDatabase(join(home, "state.db")) });
 
-  await expect(upgrade(runtime, {})).rejects.toThrow("broken");
-  expect(await runtime.config.get("default")).toEqual({ model: { default: "kept" } });
-  expect(await runtime.config.get("broken")).toEqual({});
+  await expect(upgrade(runtime, {})).rejects.toThrow();
+  expect(await runtime.config.get()).toEqual({ model: { default: "kept" } });
   expect(await runtime.store.getKv("module:review:default:watch:acme/app#9")).toBeNull();
 
-  writeFileSync(join(home, "profiles", "broken", "config.yaml"), "model:\n  default: fixed\n");
   writeFileSync(followups, JSON.stringify({ open: [watch] }));
   await upgrade(runtime, {});
-  expect(await runtime.config.get("broken")).toEqual({ model: { default: "fixed" } });
   expect(JSON.parse((await runtime.store.getKv("module:review:default:watch:acme/app#9"))!)).toMatchObject(watch);
   await runtime.close();
 });
@@ -170,4 +161,37 @@ test("a Drive comment message a release before modules saved but didn't send is 
   expect(JSON.parse((await runtime.store.getKv("comment_watch:default:seen:F1"))!)).toEqual(["c0", "c1", "r1"]);
   expect(await runtime.store.getKv("comment_watch:default:outbox:F1")).toBeNull();
   await runtime.close();
+});
+
+test("upgrading merges only the owner's vaults once without replacing secrets or importing member keys", async () => {
+  const home = mkdtempSync(join(tmpdir(), "nako-vault-"));
+  const runtime = new NakoRuntime({ rootHome: home, database: await openDatabase(":memory:") });
+  try {
+    const root = runtime.vault();
+    root.put("TOKEN", "original");
+    const other = new SecretsVault(join(home, "profiles", "work"));
+    other.put("TOKEN", "different");
+    other.put("FRESH", "added", { note: "keep this" });
+    other.close();
+    const member = new SecretsVault(join(home, "profiles", "guest"));
+    member.put("PRIVATE", "not shared");
+    member.close();
+    await runtime.store.setKv("portal:role:guest", "revoked");
+    const orphan = new SecretsVault(join(home, "profiles", "orphan"));
+    orphan.put("OTHER", "not shared");
+    orphan.close();
+    await runtime.store.createSession({ source: "portal", accountId: "orphan", userId: "member" });
+    await upgrade(runtime, {});
+    expect(root.get("FRESH")).toBe("added");
+    expect(root.about("FRESH")?.note).toBe("keep this");
+    expect(root.get("TOKEN")).toBe("original");
+    expect(root.allValues().map(row => row.value).toSorted()).toEqual(["added", "different", "original"]);
+    root.remove("FRESH");
+    await upgrade(runtime, {});
+    expect(root.list()).toHaveLength(2);
+    expect(root.get("FRESH")).toBeNull();
+  } finally {
+    await runtime.close();
+    rmSync(home, { recursive: true, force: true });
+  }
 });

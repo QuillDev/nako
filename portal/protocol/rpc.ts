@@ -5,11 +5,11 @@
  */
 
 export const BACKEND_SYNC = [
-  "member_profiles", "member_sessions", "member_model", "member_edit",
+  "member_sessions", "member_model", "member_edit",
   "agent_errors", "turn_timings", "turn_timeline", "search_sessions", "sessions", "archived_sessions", "snoozed_sessions",
   "thread_page", "thread_status", "chat_of", "chats_of", "title_of", "session_of", "sessions_of",
   "set_title", "set_archived", "is_archived", "set_pinned", "set_snooze", "is_snoozed", "set_yolo", "commands", "processes", "process_log",
-  "profiles", "use_profile", "models", "model", "usage", "use_reset",
+  "models", "model", "usage", "use_reset",
   "secrets", "secret", "set_secret", "create_secret", "remove_secret",
   "providers", "set_custom_provider", "set_provider_key", "remove_provider_key", "start_provider_signin", "provider_signin",
   "start_account_signin", "finish_account_signin", "account_signin", "cancel_account_signin", "remove_account",

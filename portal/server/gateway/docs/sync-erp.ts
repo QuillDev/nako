@@ -197,21 +197,21 @@ export async function syncErpContext(
   return stats;
 }
 
-export function erpConfigured(profileHome: string, env: Record<string, string | undefined>, server?: string): boolean {
-  return Boolean(env.NAKO_ERP_TOKEN?.trim()) || existsSync(join(profileHome, "mcp-tokens", `${server || DEFAULT_ERP_SERVER_NAME}.json`));
+export function erpConfigured(rootHome: string, env: Record<string, string | undefined>, server?: string): boolean {
+  return Boolean(env.NAKO_ERP_TOKEN?.trim()) || existsSync(join(rootHome, "mcp-tokens", `${server || DEFAULT_ERP_SERVER_NAME}.json`));
 }
 
 export function erpProvider(
-  profileHome: string,
+  rootHome: string,
   env: Record<string, string | undefined>,
   options: { serverName?: string; apiUrl?: string; application?: FetchLike },
 ): DocumentProvider<ErpSyncStats | null> {
   return {
     source: "erp_context",
     label: "ERP",
-    configured: Boolean(options.application) || erpConfigured(profileHome, env, options.serverName),
+    configured: Boolean(options.application) || erpConfigured(rootHome, env, options.serverName),
     async sync(store, { warnings, errors }) {
-      const { backend, reason } = buildErpBackend(profileHome, { env, ...options });
+      const { backend, reason } = buildErpBackend(rootHome, { env, ...options });
       if (!backend) {
         warnings.push(`erp_context: skipped (${reason})`);
         return null;

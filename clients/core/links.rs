@@ -249,7 +249,7 @@ pub fn short_id(id: &str) -> String {
     }
 }
 
-/// Extracts a valid id from `@session:<profile>/<id>` or `@session:<id>`.
+/// Extracts a valid id from `@session:<id>` or a legacy qualified reference.
 pub fn session_id_of(raw: &str) -> Option<&str> {
     let id = match raw.find('/') {
         Some(idx) => &raw[idx + 1..],

@@ -400,7 +400,7 @@ export class DesktopManager {
 }
 
 export type ChatLiveness = {
-  /** The chat's live session after following handoffs; null when finished, undefined for another profile. */
+  /** The chat's live session after following handoffs; null when finished, undefined for a non-owner chat. */
   live(sessionId: string): Promise<{ id: string } | null | undefined>;
   /** Unix seconds of the chat's newest message. */
   lastActivity(sessionId: string): Promise<number | null>;

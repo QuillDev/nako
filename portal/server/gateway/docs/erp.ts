@@ -203,14 +203,14 @@ export class RealErpContextBackend implements ErpContextBackend {
   }
 }
 
-export function erpBaseUrl(profileHome: string, env: Record<string, string | undefined>, serverName: string): string {
-  const store = new McpTokenStore(join(profileHome, "mcp-tokens"), serverName);
+export function erpBaseUrl(rootHome: string, env: Record<string, string | undefined>, serverName: string): string {
+  const store = new McpTokenStore(join(rootHome, "mcp-tokens"), serverName);
   const issuer = store.metadata()?.issuer;
   return env.NAKO_ERP_API_URL?.trim() || (typeof issuer === "string" && issuer.trim()) || DEFAULT_ERP_API_URL;
 }
 
 export function buildErpBackend(
-  profileHome: string,
+  rootHome: string,
   options: {
     env?: Record<string, string | undefined>;
     serverName?: string;
@@ -222,8 +222,8 @@ export function buildErpBackend(
 ): { backend: RealErpContextBackend | null; reason: string } {
   const env = options.env ?? process.env;
   const serverName = options.serverName || DEFAULT_ERP_SERVER_NAME;
-  const tokenStore = new McpTokenStore(join(profileHome, "mcp-tokens"), serverName);
-  const baseUrl = options.apiUrl || erpBaseUrl(profileHome, env, serverName);
+  const tokenStore = new McpTokenStore(join(rootHome, "mcp-tokens"), serverName);
+  const baseUrl = options.apiUrl || erpBaseUrl(rootHome, env, serverName);
   if (options.application) {
     return { backend: new RealErpContextBackend({ baseUrl, token: "", fetch: options.application }), reason: "" };
   }

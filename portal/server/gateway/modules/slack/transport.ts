@@ -243,10 +243,10 @@ export function slackChatId(event: Pick<SlackMessage, "channel" | "channel_type"
 }
 
 /** What the connection uses of its module's context; `bot` names the bot's own account. */
-export type SlackHost = Pick<ModuleContext, "profile" | "access" | "log" | "votes" | "chats" | "kv" | "judgeSlack"> & { bot(id: string): void };
+export type SlackHost = Pick<ModuleContext, "access" | "log" | "votes" | "chats" | "kv" | "judgeSlack"> & { bot(id: string): void };
 
-/** The message as the core takes it: the module adds the profile. */
-type Inbound = Omit<InboundMessage, "profile">;
+/** Platform messages always go to the owner. */
+type Inbound = Omit<InboundMessage, "accountId">;
 
 export async function resolveSlackAccount(connection: Pick<SlackOptions, "apiUrl" | "fetch">, token: string | undefined, id: string) {
   if (!token) throw new Error("Set the Slack bot token first");
@@ -578,10 +578,10 @@ export class SlackTransport {
   }
 
   #replyKey(channel: string, ts: string): string {
-    return `slack-reply:${this.#host.profile}:${channel}:${ts}`;
+    return `slack-reply:default:${channel}:${ts}`;
   }
 
-  /** Adds a row to the platform log under this bot's profile. */
+  /** Adds a row to the platform log. */
   #log(event: Omit<LogEvent, "platform">): Promise<void> {
     return this.#host.log({ platform: "slack", ...event });
   }
@@ -627,7 +627,7 @@ export class SlackTransport {
    */
   async #tellNoAccess(event: SlackMessage, sender: string): Promise<void> {
     if (event.channel_type !== "im" && !this.#mentioned(event)) return;
-    const key = `slack-no-access:${this.#host.profile}:${sender}`;
+    const key = `slack-no-access:default:${sender}`;
     const told = Number(await this.#host.kv.get(key));
     if (told && Date.now() - told < NO_ACCESS_COOLDOWN_MS) return;
     await this.#host.kv.set(key, String(Date.now()));
@@ -648,7 +648,7 @@ export class SlackTransport {
 
   /** Whether the message tags the bot or says one of the names it goes by. */
   async #named(event: Pick<SlackMessage, "text">): Promise<boolean> {
-    return this.#mentioned(event) || saysName(event.text, await slackNames({ getKv: (key) => this.#host.kv.get(key) }, this.#host.profile));
+    return this.#mentioned(event) || saysName(event.text, await slackNames({ getKv: (key) => this.#host.kv.get(key) }));
   }
 
   async #freeResponse(event: SlackMessage): Promise<boolean> {
@@ -823,7 +823,7 @@ export class SlackTransport {
     const where = event.channel_type === "im" ? `DM ${event.channel}`
       : `${event.thread_ts ? `thread ${event.thread_ts}` : "top-level"} in channel ${event.channel}${this.#mentioned(event) ? " (mentioned you)" : await this.#freeResponse(event) ? " (free-response: reply only if relevant, else NO_REPLY)" : ""}`;
     const owner = !event.bot_id && event.user && event.user === this.#options.myAccount;
-    return `[Slack: from ${sender}${owner ? ", the profile owner" : ""}${name ? ` (${name})` : ""}${event.bot_id ? ", a bot" : ""}; ${where}; you are <@${this.#botUserId ?? "unknown"}>]\n`;
+    return `[Slack: from ${sender}${owner ? ", the owner" : ""}${name ? ` (${name})` : ""}${event.bot_id ? ", a bot" : ""}; ${where}; you are <@${this.#botUserId ?? "unknown"}>]\n`;
   }
 
   /** Logs a message from someone else, then the chat it continues; null, with the reason logged, when it gets none. */

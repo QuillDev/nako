@@ -410,7 +410,7 @@ class FakeGoogleBackend implements GoogleBackend {
 describe("native doc sync: Google Drive", () => {
   test("bootstraps Drive docs, paged sheets, slides, and CSV into docs-view and search_context without spurious commits", async () => {
     const home = makeTempHome();
-    const store = DocStore.forProfile(home, {});
+    const store = DocStore.forRoot(home, {});
     store.ensureInitialized();
 
     const backend = new FakeGoogleBackend();
@@ -509,8 +509,8 @@ describe("native doc sync: Google Drive", () => {
       expect(slideRead.markdown.indexOf("| Line | Actual |")).toBeLessThan(slideRead.markdown.indexOf("Preliminary close figures"));
     }
 
-    const docSearch = createContextTools({ profileHome: home, env: {} }).find((t) => t.name === "search_context")!;
-    const toolCtx = { sessionId: "test", profileName: "default", profileHome: home, cwd: home, signal: new AbortController().signal };
+    const docSearch = createContextTools({ rootHome: home, env: {} }).find((t) => t.name === "search_context")!;
+    const toolCtx = { sessionId: "test", accountId: "default", rootHome: home, cwd: home, signal: new AbortController().signal };
     const vintHits = (await docSearch.execute({ query: "vintage", channels: ["doc"], params: [], limit: 20, max_cell: 4000 }, toolCtx)) as {
       results: Array<{ place_id: string; link: string }>;
     };
@@ -528,7 +528,7 @@ describe("native doc sync: Google Drive", () => {
 
   test("handles incremental change feed idle poll, retry queue, dirty-file protection, move, and trash", async () => {
     const home = makeTempHome();
-    const store = DocStore.forProfile(home, {});
+    const store = DocStore.forRoot(home, {});
     store.ensureInitialized();
 
     const backend = new FakeGoogleBackend();
@@ -688,7 +688,7 @@ describe("native doc sync: Google OAuth and backoff", () => {
 describe("native doc sync: ERP context", () => {
   test("authenticates ERP context with session cookie, rotates & refreshes tokens, paginates, dedupes linked docs, and trashes deleted docs", async () => {
     const home = makeTempHome();
-    const store = DocStore.forProfile(home, {});
+    const store = DocStore.forRoot(home, {});
     store.ensureInitialized();
 
     // Seed a Drive doc linked to erp-linked so syncErpContext skips creating a duplicate erp:erp-linked doc.
@@ -841,11 +841,11 @@ describe("native doc sync: ERP context", () => {
 });
 
 describe("native doc sync: health and service", () => {
-  test("tracks sync health, alerts after 3 failures with cooldown, emits recovery, and skips unconfigured profiles", async () => {
+  test("tracks sync health, alerts after 3 failures with cooldown, emits recovery, and skips unconfigured providers", async () => {
     const emptyHome = makeTempHome();
     const delivered: string[] = [];
-    const moduleAt = (profileHome: string) => ({
-      profileHome, env: () => undefined, post: async (target: string, text: string) => void delivered.push(`${target} ${text}`),
+    const moduleAt = (rootHome: string) => ({
+      rootHome, env: () => undefined, post: async (target: string, text: string) => void delivered.push(`${target} ${text}`),
       settings: { interval_seconds: 120, alert_target: "slack:D123" },
       every: (_ms: number, handler: () => Promise<void>) => { tick = handler; },
     });
@@ -855,7 +855,7 @@ describe("native doc sync: health and service", () => {
     expect(existsSync(join(emptyHome, "doc-store"))).toBe(false);
 
     const home = makeTempHome();
-    const store = DocStore.forProfile(home, {});
+    const store = DocStore.forRoot(home, {});
     store.ensureInitialized();
     store.saveConfig({ accounts: {} });
 
@@ -911,7 +911,7 @@ describe("native doc sync: health and service", () => {
     if (!gs) return;
 
     const home = makeTempHome();
-    const store = DocStore.forProfile(home, {});
+    const store = DocStore.forRoot(home, {});
     store.ensureInitialized();
     const makePdf = (labels: string[]): Uint8Array => {
       const dir = mkdtempSync(join(tmpdir(), "nako-test-slide-pdf-"));

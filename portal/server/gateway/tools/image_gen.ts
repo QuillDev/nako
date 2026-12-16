@@ -10,7 +10,7 @@ type Provider = "openai" | "gemini" | "openrouter";
 type Reference = { mimeType: string; bytes: Uint8Array };
 
 export type ImageGenDeps = {
-  profileHome: string;
+  rootHome: string;
   env?: Record<string, string | undefined>;
   providerKey?: (name: string) => string | undefined;
   config?: Record<string, unknown>;
@@ -126,7 +126,7 @@ export function createImageGenTools(deps: ImageGenDeps): RegisteredTool[] {
     defineTool({
       name: "image_generate",
       description:
-        "Generate an image from a prompt (optionally editing/using reference images) with OpenAI, Gemini or OpenRouter, and save it as a PNG under the profile's images/ directory. Returns the file path.",
+        "Generate an image from a prompt (optionally editing/using reference images) with OpenAI, Gemini or OpenRouter, and save it as a PNG in the images/ directory. Returns the file path.",
       parameters: z.object({
         prompt: z.string().min(1),
         provider: z.enum(["openai", "gemini", "openrouter"]).optional(),
@@ -154,7 +154,7 @@ export function createImageGenTools(deps: ImageGenDeps): RegisteredTool[] {
               : await viaOpenRouter(f, key, model, args.prompt, refs);
         const out = args.output_path
           ? expandPath(args.output_path, ctx.cwd)
-          : join(deps.profileHome, "images", `${new Date().toISOString().replaceAll(/[:.]/g, "-")}-${slug(args.prompt)}.png`);
+          : join(deps.rootHome, "images", `${new Date().toISOString().replaceAll(/[:.]/g, "-")}-${slug(args.prompt)}.png`);
         mkdirSync(join(out, ".."), { recursive: true });
         writeFileSync(out, png);
         return {

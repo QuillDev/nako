@@ -17,7 +17,7 @@ export const BUILTIN_COMMANDS: CommandInfo[] = [
   { name: "stop", description: "Stop the running turn", skill: false },
   { name: "compact", description: "Summarize older turns to free context space", skill: false },
   { name: "handoff", description: "Continue in a fresh thread from a note Nako writes; add a goal or leave it to her", skill: false },
-  { name: "status", description: "Show profile, active model, and connected MCP servers", skill: false },
+  { name: "status", description: "Show active model and connected MCP servers", skill: false },
   { name: "model", description: "Switch this chat to a named preset (/model preset name or /model reset)", skill: false },
 ];
 
@@ -43,13 +43,15 @@ export const ModelBodySchema = z.looseObject({
 /** The model a chat left on a switch, kept until its next turn hands off. */
 export const SwitchSchema = z.object({ provider: z.string(), model: z.string() });
 
-export type ProfileContext = {
-  profile: string;
-  profileHome: string;
+export type ModelContext = {
   config: AppConfig;
-  env: Record<string, string | undefined>;
   auth: AuthLoader;
   registry: ProviderRegistry;
+};
+
+export type AgentContext = ModelContext & {
+  rootHome: string;
+  env: Record<string, string | undefined>;
   claudeResets: ClaudeResets;
   skills: SkillsStore;
   tools: BuiltinTools;
@@ -68,20 +70,21 @@ export type AgentFacadeOptions = {
   baseUrls?: Partial<Record<string, string>>;
   agyCommand?: string | null;
   createTools?: (deps: CoreToolDeps) => BuiltinTools;
+  contextPolicy?: CoreToolDeps["contextPolicy"];
   policy?: (turn: TurnRequest, config: AppConfig) => Promise<TurnPolicy>;
   autoApprove?: (turn: TurnRequest) => Promise<boolean>;
   channelModel?: (session: Pick<TurnRequest["session"], "source" | "chat_id">, config: AppConfig) => { provider: string; model: string; effort?: string; speed?: string } | undefined;
-  presets?: (profile: string) => Promise<unknown>;
+  presets?: () => Promise<unknown>;
   toolsets?: Readonly<Record<string, string>>;
   onProcessExit?: CoreToolDeps["onProcessExit"];
-  /** The tools of the modules a profile has on. */
-  moduleMcp?: (profile: string, config: AppConfig) => ModuleMcpServer[];
-  moduleTools?: (profile: string, config: AppConfig) => RegisteredTool[];
+  /** Tools and MCP servers of enabled modules. */
+  moduleMcp?: (config: AppConfig) => ModuleMcpServer[];
+  moduleTools?: (config: AppConfig) => RegisteredTool[];
 };
 
 export type ContextAccess = {
-  getContext: (profile: string) => Promise<ProfileContext>;
-  reloadProfile: (profile: string) => Promise<void>;
+  getContext: () => Promise<AgentContext>;
+  reloadContext: () => Promise<void>;
   reloadAuth: () => void;
 };
 

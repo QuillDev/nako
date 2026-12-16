@@ -12,9 +12,9 @@ export const PortalRole = z.enum(["owner", "admin", "user"]);
 export const Me = z.object({
   signed_in: flag, has_passkeys: flag, connected: flag, origin: text.optional(),
   name: text.optional(), environments: flag.optional(), machine_load: flag.optional(),
-  profile: text.optional(), role: PortalRole.optional(), publish_default: flag.optional(),
+  account_id: text.optional(), role: PortalRole.optional(), publish_default: flag.optional(),
 });
-export const RetiringThread = z.object({ id, title: text, platform: text, profile: text, tools: text.array() });
+export const RetiringThread = z.object({ id, title: text, platform: text, tools: text.array() });
 export const RetiringSlot = z.object({ instance: id, version: text, threads: RetiringThread.array() });
 export const AgentBuild = z.object({ version: text, build: text, queued: text.optional(), retiring: RetiringSlot.array().optional() });
 
@@ -116,7 +116,6 @@ export const Frame = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("prs.changed") }),
   z.object({ kind: z.literal("model.changed"), session: id }),
   z.object({ kind: z.literal("session.moved"), from: id, to: id }),
-  z.object({ kind: z.literal("profile.changed"), profile: text }),
   z.object({ kind: z.literal("hub.connected"), hermes: AgentBuild.nullable() }),
   z.object({ kind: z.literal("hub.disconnected") }),
   z.object({ kind: z.literal("status.synced") }),

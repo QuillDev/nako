@@ -54,7 +54,7 @@ export class ChatRefs {
     this.#source = source;
   }
 
-  /** Forget cached mappings (called on reconnect, profile switch or backend switch). */
+  /** Forget cached mappings (called on reconnect or backend switch). */
   clear(): void {
     this.#sessionToChat.clear();
     this.#chatToSession.clear();

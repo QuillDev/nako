@@ -93,7 +93,7 @@ describe("CronScheduler", () => {
       return Promise.resolve();
     };
     const scheduler = new CronScheduler({
-      profileHome: home,
+      rootHome: home,
       now: () => now,
       run: (_job, prompt) => Promise.resolve({ text: `ran: ${prompt}`, ok: true }),
       deliverers: { slack: record, portal: record, discord: record },
@@ -140,7 +140,7 @@ describe("CronScheduler", () => {
     ];
     writeFileSync(join(home, "cron", "jobs.json"), JSON.stringify({ jobs }));
     const scheduler = new CronScheduler({
-      profileHome: home,
+      rootHome: home,
       now: () => now,
       run: () => Promise.reject(new Error("provider down")),
     });

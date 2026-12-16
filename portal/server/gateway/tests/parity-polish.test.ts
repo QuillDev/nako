@@ -48,7 +48,7 @@ describe("cron parity", () => {
 
   test("cronjob_manage writes origin that CronScheduler parses without dropping the job", async () => {
     const home = makeTempDir("cron-origin-");
-    const tools = createCronTools({ profileHome: home });
+    const tools = createCronTools({ rootHome: home });
     const manage = tools[0]!;
     const created = (await manage.execute(
       {
@@ -59,12 +59,12 @@ describe("cron parity", () => {
         schedule: "every 10m",
         deliver: "origin",
       },
-      { sessionId: "sess-1", profileName: "default", profileHome: home, cwd: home, platform: "portal", chatId: "chat-42" },
+      { sessionId: "sess-1", accountId: "default", rootHome: home, cwd: home, platform: "portal", chatId: "chat-42" },
     )) as { created: { id: string } };
 
     const delivered: Array<{ platform: string; chatId: string | null; text: string }> = [];
     const scheduler = new CronScheduler({
-      profileHome: home,
+      rootHome: home,
       run: async () => ({ text: "hello from cron", ok: true }),
       deliverers: {
         portal: async (to, text) => {
@@ -99,7 +99,7 @@ describe("cron parity", () => {
     let llmCalls = 0;
     let deliveries = 0;
     const scheduler = new CronScheduler({
-      profileHome: home,
+      rootHome: home,
       run: async () => {
         llmCalls += 1;
         return { text: "oops", ok: true };
@@ -131,7 +131,7 @@ describe("cron parity", () => {
 
     const seenPrompts: string[] = [];
     const scheduler = new CronScheduler({
-      profileHome: home,
+      rootHome: home,
       run: async (_job, prompt) => {
         seenPrompts.push(prompt);
         return { text: `saw run ${seenPrompts.length}`, ok: true };
@@ -185,7 +185,7 @@ describe("cron parity", () => {
     let mode: "ok" | "silent" | "fail" = "ok";
 
     const scheduler = new CronScheduler({
-      profileHome: home,
+      rootHome: home,
       loadSkill: (name) => (name === "my-skill" ? "SKILL BODY HERE" : null),
       onAttachToSession: async (to, text) => {
         attached.push(`${to.platform}:${to.chatId}:${text}`);
@@ -231,7 +231,7 @@ describe("messaging, groups, media uploads, effort, MCP config, migrator", () =>
     });
     await tool!.execute(
       { target: "portal:new", message: "done", media_files: ["/tmp/shot.png"] },
-      { sessionId: "s1", profileName: "default", profileHome: "/tmp", cwd: "/tmp" },
+      { sessionId: "s1", accountId: "default", rootHome: "/tmp", cwd: "/tmp" },
     );
     expect(calls).toEqual([{ target: "portal:new", message: "done\nMEDIA:/tmp/shot.png" }]);
   });
@@ -247,7 +247,7 @@ describe("messaging, groups, media uploads, effort, MCP config, migrator", () =>
       },
     });
     const byName = new Map(tools.map((t) => [t.name, t]));
-    const ctx = { sessionId: "sess-abc", profileName: "default", profileHome: "/tmp", cwd: "/tmp" };
+    const ctx = { sessionId: "sess-abc", accountId: "default", rootHome: "/tmp", cwd: "/tmp" };
     await byName.get("group_add")!.execute({ group: "Work", create: true, color: "blue" }, ctx);
     expect(reqs).toEqual([
       { method: "GET", path: "/groups", body: undefined },
@@ -266,16 +266,16 @@ describe("messaging, groups, media uploads, effort, MCP config, migrator", () =>
       },
     });
     const spawn = tools.find((t) => t.name === "spawn_thread")!;
-    const ctx = { sessionId: "sess-lead", profileName: "default", profileHome: "/tmp", cwd: "/tmp", platform: "portal" };
+    const ctx = { sessionId: "sess-lead", accountId: "default", rootHome: "/tmp", cwd: "/tmp", platform: "portal" };
     expect(await spawn.execute({ brief: "fix the bug end to end", preset: "Coding", title: "bug" }, ctx)).toEqual({ session_id: "sess-new" });
     expect(await spawn.execute({ brief: "also check ci", to: "sess-new" }, ctx)).toEqual({ session_id: "sess-new" });
     await spawn.execute({ brief: "look at this", preset: "Coding", title: "review api#1" }, ctx);
     await spawn.execute({ brief: "look at this", preset: "Coding" }, { ...ctx, platform: "slack" });
     expect(reqs).toEqual([
-      { method: "POST", path: "/sessions", body: { text: "fix the bug end to end", preset: "Coding", profile: "default", title: "bug", cwd: undefined, yolo: true, archived: false, from: "sess-lead" } },
+      { method: "POST", path: "/sessions", body: { text: "fix the bug end to end", preset: "Coding", title: "bug", cwd: undefined, yolo: true, archived: false, from: "sess-lead" } },
       { method: "POST", path: "/sessions/sess-new/messages", body: { text: "also check ci", from: "sess-lead" } },
-      { method: "POST", path: "/sessions", body: { text: "look at this", preset: "Coding", profile: "default", title: "review api#1", cwd: undefined, yolo: true, archived: true, from: "sess-lead" } },
-      { method: "POST", path: "/sessions", body: { text: "look at this", preset: "Coding", profile: "default", title: undefined, cwd: undefined, yolo: true, archived: true, from: "sess-lead" } },
+      { method: "POST", path: "/sessions", body: { text: "look at this", preset: "Coding", title: "review api#1", cwd: undefined, yolo: true, archived: true, from: "sess-lead" } },
+      { method: "POST", path: "/sessions", body: { text: "look at this", preset: "Coding", title: undefined, cwd: undefined, yolo: true, archived: true, from: "sess-lead" } },
     ]);
 
     const registry = new ToolRegistry();
@@ -341,21 +341,21 @@ describe("messaging, groups, media uploads, effort, MCP config, migrator", () =>
     const facade = createAgentFacade(runtime, { connectMcp: false, fetch: fakeFetch });
     runtime.facade = facade;
     try {
-      await facade.setModelOptions!("default", { provider: "openai", model: "gpt-5.4", effort: "high" });
-      const defModel = (await facade.model("default")) as { effort?: string };
+      await facade.setModelOptions!({ provider: "openai", model: "gpt-5.4", effort: "high" });
+      const defModel = (await facade.model()) as { effort?: string };
       expect(defModel.effort).toBe("high");
 
       await runtime.handleInbound({ platform: "portal", chatId: "c1", text: "hi" });
       expect(capturedEffort).toBe("high");
 
-      await facade.mcpAdd!("default", { name: "demo", url: "https://example.com/mcp", token: "tok123" });
-      await facade.mcpSetTools!("default", "demo", ["a", "b"], ["a"]);
-      const cfg = await runtime.config.get("default");
+      await facade.mcpAdd!({ name: "demo", url: "https://example.com/mcp", token: "tok123" });
+      await facade.mcpSetTools!("demo", ["a", "b"], ["a"]);
+      const cfg = await runtime.config.get();
       expect(cfg.mcp_servers?.demo?.url).toBe("https://example.com/mcp");
       expect(cfg.mcp_servers?.demo?.disabled_tools).toEqual(["b"]);
       expect(existsSync(join(dir, "config.yaml"))).toBe(false);
-      await facade.mcpRemove!("default", "demo");
-      expect((await runtime.config.get("default")).mcp_servers?.demo).toBeUndefined();
+      await facade.mcpRemove!("demo");
+      expect((await runtime.config.get()).mcp_servers?.demo).toBeUndefined();
     } finally {
       await runtime.close();
     }
@@ -364,21 +364,21 @@ describe("messaging, groups, media uploads, effort, MCP config, migrator", () =>
   test("execute_code provides json_parse, shell_quote, retry and terminal exports session/home env", async () => {
     const dir = makeTempDir("exec-term-");
     const reg = new ToolRegistry();
-    for (const t of createExecuteCodeTools({ registry: reg, profileHome: dir })) reg.register(t);
+    for (const t of createExecuteCodeTools({ registry: reg, rootHome: dir })) reg.register(t);
     const res = (await reg.call(
       "execute_code",
       { code: 'from hermes_tools import json_parse, shell_quote, retry\nprint(json_parse("prefix {\\"a\\": 1}")["a"], shell_quote("a b"), retry(lambda: 7))' },
-      { sessionId: "s-exec", profileName: "default", profileHome: dir, cwd: dir },
+      { sessionId: "s-exec", accountId: "default", rootHome: dir, cwd: dir },
     )) as { stdout: string; error: string | null };
     expect(res.error).toBeNull();
     expect(res.stdout.trim()).toBe("1 'a b' 7");
 
-    const tm = new TerminalManager({ profileHome: dir });
+    const tm = new TerminalManager({ rootHome: dir });
     for (const t of createTerminalTools(tm)) reg.register(t);
     const out = (await reg.call(
       "terminal",
       { command: 'printf "%s|%s" "$HERMES_SESSION_ID" "$HERMES_HOME"' },
-      { sessionId: "sess-env-1", profileName: "default", profileHome: dir, cwd: dir },
+      { sessionId: "sess-env-1", accountId: "default", rootHome: dir, cwd: dir },
     )) as { output: string };
     expect(out.output).toBe(`sess-env-1|${dir}`);
     tm.shutdown();
@@ -449,7 +449,7 @@ describe("portal schema parity", () => {
 test("Portal replays the first system prompt and original upload after a restart", async () => {
   const dir = makeTempDir("immutable-portal-");
   writeFileSync(join(dir, ".env"), "OPENAI_API_KEY=sk-test\n");
-  writeFileSync(join(dir, "SOUL.md"), "Original profile instructions.");
+  writeFileSync(join(dir, "SOUL.md"), "Original instructions.");
   const requests: Array<{ instructions: string; input: unknown[] }> = [];
   const fetch: FetchLike = async (_url, init) => {
     requests.push(JSON.parse(String(init?.body)));
@@ -468,19 +468,19 @@ test("Portal replays the first system prompt and original upload after a restart
   try {
     await runtime.handleInbound({ ...message, text: "Describe the upload", files: [{ filename: "photo.png", data: PNG_1X1 }] });
     await runtime.close();
-    writeFileSync(join(dir, "SOUL.md"), "Updated profile instructions.");
+    writeFileSync(join(dir, "SOUL.md"), "Updated instructions.");
     rmSync(join(dir, "attachments"), { recursive: true });
     runtime = await start();
     await runtime.handleInbound({ ...message, text: "Continue", workdir: dir });
     await runtime.handleInbound({ ...message, chatId: "new", text: "Hello" });
     expect(requests).toHaveLength(3);
     const [first, next, fresh] = requests;
-    expect(first!.instructions).toContain("Original profile instructions.");
+    expect(first!.instructions).toContain("Original instructions.");
     expect(first!.instructions).not.toContain("Current date:");
     expect(next!.instructions).toBe(first!.instructions);
     expect(next!.input.slice(0, first!.input.length)).toEqual(first!.input);
     expect(JSON.stringify(first!.input)).toContain(PNG_1X1.toString("base64"));
-    expect(fresh!.instructions).toContain("Updated profile instructions.");
+    expect(fresh!.instructions).toContain("Updated instructions.");
   } finally {
     await runtime.close();
   }

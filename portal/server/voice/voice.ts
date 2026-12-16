@@ -1,4 +1,4 @@
-/** Text-to-speech playback: per-profile voice provider settings, clip caching, and word timings. */
+/** Text-to-speech playback: voice provider settings, clip caching, and word timings. */
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -184,15 +184,8 @@ export class Voice {
     throw new Error(`no voice provider kind ${String(name)}`);
   }
 
-  private profile(): string {
-    const shown = this.store.meta("profile", null);
-    return typeof shown === "string" && shown ? shown : "default";
-  }
-
   settings(): { active: string | null; providers: VoiceProviderRow[]; speed: number } {
-    const profile = this.profile();
-    let saved = this.store.meta(`voice:${profile}`, null);
-    if (saved === null && profile === "default") saved = this.store.meta("voice", null);
+    const saved = this.store.meta("voice:default") ?? this.store.meta("voice");
     const rec = isRecord(saved) ? saved : {};
     const providers = Array.isArray(rec.providers) ? (rec.providers.filter(isRecord) as VoiceProviderRow[]) : [];
     const speed = Number(rec.speed ?? 1);
@@ -204,7 +197,7 @@ export class Voice {
   }
 
   private save<T>(settings: T): T {
-    this.store.setMeta(`voice:${this.profile()}`, settings);
+    this.store.setMeta("voice:default", settings);
     return settings;
   }
 
@@ -272,7 +265,7 @@ export class Voice {
     const settings = this.settings();
     if (settings.active === null) fail("No voice provider is on");
     const provider = this.provider(settings.active);
-    if (!provider.voice) fail("Pick a voice in Settings > Model & profile");
+    if (!provider.voice) fail("Pick a voice in Settings");
     const spoken = Array.from(speakable(text)).slice(0, MAX_CHARS).join("");
     if (!spoken) fail("Nothing in that reply to read aloud");
     const clip = createHash("sha256").update(JSON.stringify([provider.kind, provider.voice, provider.model, spoken])).digest("hex");

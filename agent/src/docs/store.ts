@@ -175,8 +175,8 @@ export class DocStore {
     this.lockFilePath = join(this.root, "sync.lock.active");
   }
 
-  static forProfile(profileHome: string, env?: Record<string, string | undefined>): DocStore {
-    return new DocStore(resolveDocStoreRoot(profileHome, env));
+  static forRoot(rootHome: string, env?: Record<string, string | undefined>): DocStore {
+    return new DocStore(resolveDocStoreRoot(rootHome, env));
   }
 
   async withLock<T>(fn: () => Promise<T> | T, options: { timeoutMs?: number } = {}): Promise<T> {

@@ -1,6 +1,6 @@
 /** The portal gateway log reads platform events and saved portal transcripts. */
 import { sql } from "kysely";
-import type { SessionStore } from "./sessions.ts";
+import { sessionAccount, type SessionStore } from "./sessions.ts";
 
 const PAGE = 50;
 /** Who a portal message is from in the stream's person filter. */
@@ -38,7 +38,7 @@ type EventRow = {
 };
 
 /** The kv key holding a channel's display name, written by the transports as they see channels. */
-export const channelNameKey = (profile: string, platform: string, channel: string) => `gateway-channel:${profile}:${platform}:${channel}`;
+export const channelNameKey = (platform: string, channel: string) => `gateway-channel:default:${platform}:${channel}`;
 
 /** Slack and Discord record the chat on the decision linking a question to its reply. */
 function messageSession(message: EventRow, related: EventRow[]): string | null {
@@ -102,13 +102,13 @@ export class GatewayView {
   }
 
   /** Names the channels with no saved name yet, a few at a time; a failed lookup is tried again next time. */
-  async #learnNames(profile: string, channels: Array<{ platform: string; channel: string }>, known: Map<string, string>): Promise<void> {
-    const missing = channels.filter((c) => this.#namers.has(c.platform) && !known.has(channelNameKey(profile, c.platform, c.channel)));
+  async #learnNames(channels: Array<{ platform: string; channel: string }>, known: Map<string, string>): Promise<void> {
+    const missing = channels.filter((c) => this.#namers.has(c.platform) && !known.has(channelNameKey(c.platform, c.channel)));
     for (const c of missing.slice(0, NAMES_PER_READ)) {
       try {
         const name = await this.#namers.get(c.platform)!(c.channel);
         if (!name) continue;
-        const key = channelNameKey(profile, c.platform, c.channel);
+        const key = channelNameKey(c.platform, c.channel);
         await this.#store.setKv(key, name);
         known.set(key, name);
       } catch (error) {
@@ -125,18 +125,18 @@ export class GatewayView {
     return this.#store.db;
   }
 
-  async #channelNames(profile: string, pairs: Array<[string, string]>): Promise<Map<string, string>> {
-    const keys = [...new Set(pairs.map(([p, c]) => channelNameKey(profile, p, c)))];
+  async #channelNames(pairs: Array<[string, string]>): Promise<Map<string, string>> {
+    const keys = [...new Set(pairs.map(([p, c]) => channelNameKey(p, c)))];
     if (keys.length === 0) return new Map();
     const rows = await this.#db.selectFrom("kv").select(["key", "value"]).where("key", "in", keys).execute();
     return new Map(rows.map((r) => [r.key, r.value]));
   }
 
   /** The newest name each person went by, for reactions and rows that carry only an id. */
-  async #userNames(profile: string, ids: string[]): Promise<Map<string, string>> {
+  async #userNames(ids: string[]): Promise<Map<string, string>> {
     const wanted = [...new Set(ids)];
     if (wanted.length === 0) return new Map();
-    const rows = await this.#db.selectFrom("platform_events").select(["user_id", "user_name"]).where("profile", "=", profile)
+    const rows = await this.#db.selectFrom("platform_events").select(["user_id", "user_name"]).where("profile", "=", "default")
       .where("user_id", "in", wanted).where("user_name", "is not", null).orderBy("id", "desc").execute();
     const out = new Map<string, string>();
     for (const r of rows) if (r.user_id && r.user_name && !out.has(r.user_id)) out.set(r.user_id, r.user_name);
@@ -144,8 +144,8 @@ export class GatewayView {
   }
 
   /** The bot's own user ids on each platform: the running connections', and any its logged posts carry. */
-  async #botIds(profile: string): Promise<Array<{ platform: string; user: string }>> {
-    const rows = await this.#db.selectFrom("platform_events").select(["platform", "user_id"]).distinct().where("profile", "=", profile)
+  async #botIds(): Promise<Array<{ platform: string; user: string }>> {
+    const rows = await this.#db.selectFrom("platform_events").select(["platform", "user_id"]).distinct().where("profile", "=", "default")
       .where("kind", "=", "sent").where("user_id", "is not", null).execute();
     const ids = new Set([...rows.map((r) => `${r.platform}\u0000${r.user_id}`), ...[...this.#bots].map(([p, u]) => `${p}\u0000${u}`)]);
     return [...ids].map((k) => ({ platform: k.split("\u0000")[0]!, user: k.split("\u0000")[1]! }));
@@ -158,8 +158,8 @@ export class GatewayView {
       or lower(text) glob '*[^a-z0-9_]nako[^a-z0-9_]*')`;
   }
 
-  async #logRows(profile: string, f: StreamFilters, limit: number): Promise<EventRow[]> {
-    let q = this.#db.selectFrom("platform_events").selectAll().where("profile", "=", profile);
+  async #logRows(f: StreamFilters, limit: number): Promise<EventRow[]> {
+    let q = this.#db.selectFrom("platform_events").selectAll().where("profile", "=", "default");
     const platforms = many(f.platform);
     if (platforms.length) q = q.where("platform", "in", platforms);
     if (f.channel) q = q.where("channel", "=", f.channel);
@@ -179,10 +179,10 @@ export class GatewayView {
     if (f.kind === "replied" || f.kind === "ignored") {
       const detail = f.kind === "replied" ? "replied" : "ignored";
       q = q.where("kind", "=", "message").where("message_id", "in", (eb) => eb.selectFrom("platform_events as d").select("d.target_id")
-        .where("d.profile", "=", profile).where("d.kind", "=", "decision").where("d.detail", "=", detail));
+        .where("d.profile", "=", "default").where("d.kind", "=", "decision").where("d.detail", "=", detail));
     }
     if (f.to) {
-      const bots = await this.#botIds(profile);
+      const bots = await this.#botIds();
       q = q.where("kind", "=", "message").where((eb) => eb.or([
         // Slack DM channel ids start with D; a Discord message from outside a server carries no guild.
         eb.and([eb("platform", "=", "slack"), eb("channel", "like", "D%")]),
@@ -198,14 +198,14 @@ export class GatewayView {
     return (await q.orderBy("at", "desc").orderBy("id", "desc").limit(limit).execute()) as unknown as EventRow[];
   }
 
-  async #portalRows(profile: string, f: StreamFilters, limit: number) {
+  async #portalRows(f: StreamFilters, limit: number) {
     const platforms = many(f.platform), users = many(f.user);
     const you = !users.length || users.includes(YOU), nako = !f.to && (!users.length || users.includes(NAKO));
     const roles = [...(you && f.kind !== "nako" ? ["user"] : []), ...(nako && f.kind !== "people" ? ["assistant"] : [])];
     if ((platforms.length && !platforms.includes("portal")) || f.kind?.match(/^(replied|ignored)$/) || !roles.length) return [];
     let q = this.#db.selectFrom("messages as m").innerJoin("sessions as s", "s.id", "m.session_id")
       .select(["m.id", "m.session_id", "m.role", "m.content", "m.timestamp", "s.title"])
-      .where("s.source", "=", "portal").where("s.profile_name", "=", profile).where("m.display_kind", "is", null);
+      .where("s.source", "=", "portal").where(sessionAccount("default", "s")).where("m.display_kind", "is", null);
     q = q.where("m.role", "in", roles);
     // A person's own words, and Nako's finished replies, not the tool rounds in between.
     q = q.where((eb) => eb.or([
@@ -219,23 +219,23 @@ export class GatewayView {
   }
 
   /** Everything said, newest first: people's messages and Nako's posts, each with what came of it. */
-  async stream(profile: string, f: StreamFilters = {}): Promise<{ rows: StreamRow[]; before: number | null }> {
+  async stream(f: StreamFilters = {}): Promise<{ rows: StreamRow[]; before: number | null }> {
     const limit = f.limit ?? PAGE;
     const onlyPortal = many(f.platform).length > 0 && many(f.platform).every((p) => p === "portal");
-    const logRows = onlyPortal ? [] : await this.#logRows(profile, f, limit);
-    const portal = await this.#portalRows(profile, f, limit);
+    const logRows = onlyPortal ? [] : await this.#logRows(f, limit);
+    const portal = await this.#portalRows(f, limit);
     const ids = logRows.map((r) => r.message_id!).filter(Boolean);
-    const related = ids.length === 0 ? [] : (await this.#db.selectFrom("platform_events").selectAll().where("profile", "=", profile)
+    const related = ids.length === 0 ? [] : (await this.#db.selectFrom("platform_events").selectAll().where("profile", "=", "default")
       .where((eb) => eb.or([eb("target_id", "in", ids), eb.and([eb("message_id", "in", ids), eb("kind", "in", ["edited", "deleted", "decision"])])]))
       .orderBy("id").execute()) as unknown as EventRow[];
-    const names = await this.#channelNames(profile, logRows.map((r) => [r.platform, r.channel]));
+    const names = await this.#channelNames(logRows.map((r) => [r.platform, r.channel]));
     const rows: StreamRow[] = logRows.map((r) => {
       const about = related.filter((x) => x.platform === r.platform && x.channel === r.channel && (x.target_id === r.message_id || x.message_id === r.message_id));
       const edits = r.kind === "sent" && r.platform !== "drive" ? [] : about.filter((x) => x.kind === "edited" && x.message_id === r.message_id);
       const nako = r.kind === "sent";
       return {
         key: `${r.platform}:${r.channel}:${r.message_id}`, platform: r.platform, channel: r.channel,
-        channel_name: names.get(channelNameKey(profile, r.platform, r.channel)) ?? null, message_id: r.message_id!, user_id: r.user_id,
+        channel_name: names.get(channelNameKey(r.platform, r.channel)) ?? null, message_id: r.message_id!, user_id: r.user_id,
         user_name: nako ? "Nako" : r.user_name, nako, text: edits.at(-1)?.text || r.text || "", at: Number(r.at),
         outcome: nako ? null : outcomeOf(about.filter((x) => x.kind === "decision" && x.target_id === r.message_id && x.detail !== null)),
         reactions: standing(about.filter((x) => x.kind.startsWith("reaction_"))), edited: edits.length > 0,
@@ -259,37 +259,37 @@ export class GatewayView {
   }
 
   /** The channels and people the stream's pickers offer, and the bot's own ids, so a mention of it reads as Nako. */
-  async filters(profile: string) {
-    const channels = await this.#db.selectFrom("platform_events").select(["platform", "channel"]).where("profile", "=", profile)
+  async filters() {
+    const channels = await this.#db.selectFrom("platform_events").select(["platform", "channel"]).where("profile", "=", "default")
       .where("kind", "in", ["message", "sent"]).groupBy(["platform", "channel"]).execute();
-    const names = await this.#channelNames(profile, channels.map((c) => [c.platform, c.channel]));
-    await this.#learnNames(profile, channels, names);
+    const names = await this.#channelNames(channels.map((c) => [c.platform, c.channel]));
+    await this.#learnNames(channels, names);
     const people = await this.#db.selectFrom("platform_events").select(["platform", "user_id", sql<string>`max(user_name)`.as("user_name")])
-      .where("profile", "=", profile).where("kind", "=", "message").where("user_id", "is not", null).groupBy(["platform", "user_id"]).execute();
+      .where("profile", "=", "default").where("kind", "=", "message").where("user_id", "is not", null).groupBy(["platform", "user_id"]).execute();
     return {
-      channels: channels.map((c) => ({ platform: c.platform, channel: c.channel, name: names.get(channelNameKey(profile, c.platform, c.channel)) ?? null })),
+      channels: channels.map((c) => ({ platform: c.platform, channel: c.channel, name: names.get(channelNameKey(c.platform, c.channel)) ?? null })),
       people: people.map((p) => ({ platform: p.platform, user: p.user_id!, name: p.user_name ?? null })),
-      bots: await this.#botIds(profile),
+      bots: await this.#botIds(),
     };
   }
 
   /** One message and everything that happened to it, oldest first. */
-  async message(profile: string, platform: string, channel: string, messageId: string) {
-    if (platform === "portal") return this.#portalMessage(profile, channel, messageId);
-    const rows = (await this.#db.selectFrom("platform_events").selectAll().where("profile", "=", profile).where("platform", "=", platform)
+  async message(platform: string, channel: string, messageId: string) {
+    if (platform === "portal") return this.#portalMessage(channel, messageId);
+    const rows = (await this.#db.selectFrom("platform_events").selectAll().where("profile", "=", "default").where("platform", "=", platform)
       .where("channel", "=", channel).where((eb) => eb.or([eb("message_id", "=", messageId), eb("target_id", "=", messageId)]))
       .orderBy("at").orderBy("id").limit(500).execute()) as unknown as EventRow[];
     const self = rows.find((r) => (r.kind === "message" || r.kind === "sent") && r.message_id === messageId);
     if (!self) return null;
     const replyIds = rows.filter((r) => r.kind === "decision" && r.detail === "replied" && r.target_id === messageId && r.message_id).map((r) => r.message_id!);
-    const replies = replyIds.length === 0 ? [] : (await this.#db.selectFrom("platform_events").selectAll().where("profile", "=", profile)
+    const replies = replyIds.length === 0 ? [] : (await this.#db.selectFrom("platform_events").selectAll().where("profile", "=", "default")
       .where("platform", "=", platform).where("channel", "=", channel).where("kind", "=", "sent").where("message_id", "in", replyIds).execute()) as unknown as EventRow[];
     // For Nako's own post, the message it answered.
     const answered = rows.find((r) => r.kind === "decision" && r.detail === "replied" && r.message_id === messageId)?.target_id ?? null;
-    const source = answered ? await this.#db.selectFrom("platform_events").select(["text", "user_name"]).where("profile", "=", profile)
+    const source = answered ? await this.#db.selectFrom("platform_events").select(["text", "user_name"]).where("profile", "=", "default")
       .where("platform", "=", platform).where("channel", "=", channel).where("kind", "=", "message").where("message_id", "=", answered).executeTakeFirst() : null;
     const reactions = rows.filter((r) => r.kind.startsWith("reaction_") && r.target_id === messageId);
-    const names = await this.#userNames(profile, [...reactions, ...rows].map((r) => r.user_id ?? "").filter(Boolean));
+    const names = await this.#userNames([...reactions, ...rows].map((r) => r.user_id ?? "").filter(Boolean));
     const nameOf = (r: EventRow) => r.user_name ?? (r.user_id ? names.get(r.user_id) ?? null : null);
     const nako = self.kind === "sent";
     const events = [
@@ -302,9 +302,9 @@ export class GatewayView {
     ].toSorted((a, b) => a.at - b.at);
     const seen = new Map<string, { emoji: string; user: string | null; removed: boolean }>();
     for (const r of reactions) seen.set(`${r.user_id}\u0000${r.detail}`, { emoji: r.detail ?? "", user: nameOf(r) ?? r.user_id, removed: r.kind === "reaction_removed" });
-    const names2 = await this.#channelNames(profile, [[platform, channel]]);
+    const names2 = await this.#channelNames([[platform, channel]]);
     return {
-      platform, channel, channel_name: names2.get(channelNameKey(profile, platform, channel)) ?? null, message_id: messageId,
+      platform, channel, channel_name: names2.get(channelNameKey(platform, channel)) ?? null, message_id: messageId,
       user_name: nako ? "Nako" : nameOf(self), nako, text: self.text ?? "", at: Number(self.at), backfilled: Number(self.backfilled) === 1,
       session: messageSession(self, rows) ?? replies.find((r) => r.session_id)?.session_id ?? null,
       in_reply_to: source ? { user_name: source.user_name, text: source.text } : null, events, reactions: [...seen.values()],
@@ -316,15 +316,15 @@ export class GatewayView {
    * A GitHub row's conversation is its PR. A Slack thread reply's is its thread; any other Slack message's is the channel's
    * top-level messages. A Discord channel and a portal chat are one conversation each.
    */
-  async context(profile: string, platform: string, channel: string, messageId: string, dir: ContextDirection = "around"): Promise<ContextPage | null> {
-    if (platform === "portal") return this.#portalContext(profile, channel, messageId, dir);
-    const self = (await this.#db.selectFrom("platform_events").selectAll().where("profile", "=", profile).where("platform", "=", platform)
+  async context(platform: string, channel: string, messageId: string, dir: ContextDirection = "around"): Promise<ContextPage | null> {
+    if (platform === "portal") return this.#portalContext(channel, messageId, dir);
+    const self = (await this.#db.selectFrom("platform_events").selectAll().where("profile", "=", "default").where("platform", "=", platform)
       .where("channel", "=", channel).where("message_id", "=", messageId).where("kind", "in", ["message", "sent"])
       .orderBy("id").executeTakeFirst()) as unknown as EventRow | undefined;
     if (!self) return null;
     const thread = platform !== "drive" && self.thread_id === self.message_id ? null : self.thread_id;
     const base = () => {
-      let q = this.#db.selectFrom("platform_events").selectAll().where("profile", "=", profile).where("platform", "=", platform)
+      let q = this.#db.selectFrom("platform_events").selectAll().where("profile", "=", "default").where("platform", "=", platform)
         .where("channel", "=", channel).where("kind", "in", ["message", "sent"]);
       if (platform === "slack" || platform === "github" || platform === "drive") {
         q = thread
@@ -346,10 +346,10 @@ export class GatewayView {
     const seen = new Set<string>();
     const rows = picked.filter((r) => r.message_id && !seen.has(r.message_id) && seen.add(r.message_id));
     const ids = rows.map((r) => r.message_id!);
-    const changes = ids.length === 0 ? [] : (await this.#db.selectFrom("platform_events").select(["kind", "message_id", "text"]).where("profile", "=", profile)
+    const changes = ids.length === 0 ? [] : (await this.#db.selectFrom("platform_events").select(["kind", "message_id", "text"]).where("profile", "=", "default")
       .where("platform", "=", platform).where("channel", "=", channel).where("kind", "in", ["edited", "deleted"]).where("message_id", "in", ids)
       .orderBy("id").execute());
-    const names = await this.#userNames(profile, rows.filter((r) => !r.user_name && r.user_id).map((r) => r.user_id!));
+    const names = await this.#userNames(rows.filter((r) => !r.user_name && r.user_id).map((r) => r.user_id!));
     return {
       thread: thread !== null,
       older: dir !== "newer" && before.length > keep,
@@ -366,11 +366,11 @@ export class GatewayView {
     };
   }
 
-  async #portalContext(profile: string, session: string, id: string, dir: ContextDirection): Promise<ContextPage | null> {
+  async #portalContext(session: string, id: string, dir: ContextDirection): Promise<ContextPage | null> {
     const anchor = Number(id);
     if (!Number.isSafeInteger(anchor)) return null;
     const base = () => this.#db.selectFrom("messages as m").innerJoin("sessions as s", "s.id", "m.session_id")
-      .select(["m.id", "m.role", "m.content", "m.timestamp"]).where("s.source", "=", "portal").where("s.profile_name", "=", profile)
+      .select(["m.id", "m.role", "m.content", "m.timestamp"]).where("s.source", "=", "portal").where(sessionAccount("default", "s"))
       .where("m.session_id", "=", session).where("m.display_kind", "is", null)
       // The same rows the stream shows: a person's words and Nako's finished replies.
       .where((eb) => eb.or([
@@ -392,9 +392,9 @@ export class GatewayView {
     };
   }
 
-  async #portalMessage(profile: string, session: string, id: string) {
+  async #portalMessage(session: string, id: string) {
     const row = await this.#db.selectFrom("messages as m").innerJoin("sessions as s", "s.id", "m.session_id")
-      .select(["m.id", "m.role", "m.content", "m.timestamp", "s.title"]).where("s.source", "=", "portal").where("s.profile_name", "=", profile)
+      .select(["m.id", "m.role", "m.content", "m.timestamp", "s.title"]).where("s.source", "=", "portal").where(sessionAccount("default", "s"))
       .where("m.session_id", "=", session).where("m.id", "=", Number(id)).executeTakeFirst();
     if (!row) return null;
     const vote = await this.#db.selectFrom("reply_votes").select("vote").where("platform", "=", "portal").where("channel", "=", session)

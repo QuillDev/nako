@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAgentFacade } from "../facade.ts";
-import { type AppConfig, ensureProfileDirs } from "../../../../agent/src/config/index.ts";
+import { type AppConfig, ensureRootDirs } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { readThreadPage } from "../../../../agent/src/transcript/thread-page.ts";
 import { NakoRuntime } from "../runtime.ts";
@@ -28,7 +28,7 @@ function reply(text: string, inputTokens = 10): Response {
 async function setup(config: AppConfig = {}, fill = "", answers = ["NOTE: finish the importer, next step is the CSV parser", "picking up the CSV parser"], promptSizes: number[] = []) {
   const root = mkdtempSync(join(tmpdir(), "nako-handoff-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
-  ensureProfileDirs(root);
+  ensureRootDirs(root);
   writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
   const wires: string[] = [];
   const fetch = async (_url: unknown, options?: { body?: string }) => {
@@ -37,8 +37,8 @@ async function setup(config: AppConfig = {}, fill = "", answers = ["NOTE: finish
     return reply(answers.shift() ?? "extra", promptSizes.shift() ?? 10);
   };
   const db = await openDatabase(":memory:");
-  const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
-  await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" }, ...config });
+  const runtime = new NakoRuntime({ rootHome: root, database: db });
+  await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" }, ...config });
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: fetch as never, agyCommand: null });
   cleanups.push(() => runtime.close());
   const first = await runtime.ensureChat("portal", "chat-1", { title: "importer" });
@@ -107,7 +107,7 @@ test("a chat below the line stays put; /handoff, with or without a goal, hands o
 
 test("switching models hands off on the next turn, with the note written by the model the chat left", async () => {
   const { runtime, first, wires } = await setup();
-  await runtime.facade.setSessionModel("default", first.id, { provider: "anthropic", model: "claude-haiku-4-5" });
+  await runtime.facade.setSessionModel(first.id, { provider: "anthropic", model: "claude-haiku-4-5" });
 
   const out = await runtime.handleInbound({ platform: "portal", chatId: "chat-1", text: "keep going" });
 
@@ -125,8 +125,8 @@ test("switching models hands off on the next turn, with the note written by the 
 
 test("switching away and back before the next message keeps the chat where it is", async () => {
   const { runtime, first } = await setup();
-  await runtime.facade.setSessionModel("default", first.id, { provider: "anthropic", model: "claude-haiku-4-5" });
-  await runtime.facade.setSessionModel("default", first.id, { provider: "anthropic", model: "claude-sonnet-5-5" });
+  await runtime.facade.setSessionModel(first.id, { provider: "anthropic", model: "claude-haiku-4-5" });
+  await runtime.facade.setSessionModel(first.id, { provider: "anthropic", model: "claude-sonnet-5-5" });
   await runtime.handleInbound({ platform: "portal", chatId: "chat-1", text: "keep going" });
   expect((await runtime.findChat("portal", "chat-1"))?.id).toBe(first.id);
 });
@@ -147,7 +147,7 @@ test("a turn the provider measured near the line hands off on the next message's
 
 test("a chat near the provider's advertised limit hands off even if the built-in window is larger", async () => {
   const { runtime, first } = await setup({}, "", ["sure", "NOTE: continue", "done"], [95_000]);
-  await runtime.facade.models("default");
+  await runtime.facade.models();
   await runtime.handleInbound({ platform: "portal", chatId: "chat-1", text: "short question" });
   await runtime.handleInbound({ platform: "portal", chatId: "chat-1", text: "and the next one" });
   expect((await runtime.store.getSession(first.id))?.end_reason).toBe("handoff");
@@ -191,7 +191,7 @@ test("stale session ids keep resolving to the live thread across handoffs", asyn
   expect(await runtime.store.chatsOf([first.id, mid.id, live.id], { source: "portal" })).toEqual(
     new Map([[first.id, "chat-1"], [mid.id, "chat-1"], [live.id, "chat-1"]]),
   );
-  expect(await runtime.store.liveSessionsOf(["chat-1", first.id], { source: "portal", preferProfile: "default" })).toEqual(
+  expect(await runtime.store.liveSessionsOf(["chat-1", first.id], { source: "portal" })).toEqual(
     new Map([["chat-1", live.id], [first.id, live.id]]),
   );
 
@@ -209,7 +209,7 @@ test("stale session ids keep resolving to the live thread across handoffs", asyn
   expect(hits.map((h) => h.id)).toContain(live.id);
   expect(await link.post(first.id, "posted to stale id")).toBe("chat-1");
   expect((await runtime.store.getMessages(live.id)).some((m) => m.content === "posted to stale id")).toBe(true);
-  await runtime.facade.setSessionModel("default", first.id, { provider: "anthropic", model: "claude-haiku-4-5" });
+  await runtime.facade.setSessionModel(first.id, { provider: "anthropic", model: "claude-haiku-4-5" });
   expect((await runtime.store.getSession(live.id))?.model).toBe("claude-haiku-4-5");
 
   // Following up through spawn_thread with an old session id updates task_origin on the live session and returns its id.
@@ -224,7 +224,7 @@ test("stale session ids keep resolving to the live thread across handoffs", asyn
   }).find((t) => t.name === "spawn_thread")!;
   const result = await spawn.execute(
     { to: first.id, brief: "follow up", reply_to: "slack:C1:1.0", rules: "updated rule" } as never,
-    { sessionId: live.id, profileName: "default", profileHome: runtime.rootHome, cwd: runtime.rootHome } as never,
+    { sessionId: live.id, accountId: "default", rootHome: runtime.rootHome, cwd: runtime.rootHome } as never,
   );
   expect(result).toEqual({ session_id: live.id });
   expect(postedPath).toBe(`/sessions/${encodeURIComponent(live.id)}/messages`);
@@ -253,7 +253,7 @@ test("helpers for archived chats or Slack requests start archived unless explici
       return { session: child.id };
     },
   }).find(t => t.name === "spawn_thread")!;
-  const ctx = { sessionId: first.id, profileName: "default", profileHome: runtime.rootHome, cwd: runtime.rootHome, platform: "portal" };
+  const ctx = { sessionId: first.id, accountId: "default", rootHome: runtime.rootHome, cwd: runtime.rootHome, platform: "portal" };
   const task = { brief: "format the sheet", preset: "Coding" };
   await spawn.execute({ ...task, title: "ordinary" }, ctx);
   const slack = await spawn.execute({ ...task, title: "request", reply_to: "slack:C1:1.0" }, ctx) as { session_id: string };

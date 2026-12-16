@@ -9,6 +9,9 @@ import { messageRoutes } from "./routes/messages.ts";
 import { miscRoutes } from "./routes/misc.ts";
 import { secretsRoutes } from "./routes/secrets.ts";
 import { fileRoutes, ShownFiles } from "./routes/sessions.ts";
+import { openDatabase } from "../../agent/src/db/database.ts";
+import { SessionStore } from "../../agent/src/db/sessions.ts";
+import { stateForDatabase } from "../../agent/src/state.ts";
 import { Store } from "./store/store.ts";
 import { Voice } from "./voice/voice.ts";
 import { mediaPaths } from "../../agent/src/transcript/media.ts";
@@ -140,10 +143,15 @@ test("model reads follow the agent catalog and only signed-in refreshes fetch ne
   }
 });
 
-test("chat files serve a large download and a shown upload but not other profiles, examples, unlisted files or symlinks", async () => {
+test("chat files serve shown uploads from the original chat but not other histories, examples, unlisted files or symlinks", async () => {
   const root = mkdtempSync(join(tmpdir(), "portal-files-"));
   const store = new Store(join(root, "portal.db"));
+  const db = await openDatabase(":memory:");
   try {
+    const sessions = new SessionStore(db);
+    await sessions.createSession({ id: "imported", source: "portal" });
+    await db.db.updateTable("sessions").set({ profile_name: "other" }).where("id", "=", "imported").execute();
+    const state = stateForDatabase(db);
     const dir = join(root, "attachments");
     const other = join(root, "profiles", "other", "attachments");
     mkdirSync(dir);
@@ -166,11 +174,11 @@ test("chat files serve a large download and a shown upload but not other profile
     const messages = [{ role: "user", text }, { role: "assistant", text: `MEDIA:${archive}` }];
     const hub = { connected: true, openPage: async () => ({ messages }) };
     const origin = portalOrigin("https://portal.example.test");
-    const app = portal(origin, fileRoutes(store, origin, hub, new ShownFiles(() => 100, () => dir)));
+    const app = portal(origin, fileRoutes(store, origin, hub, new ShownFiles(() => 100, () => dir, id => state.sessions.legacyUploads(id, root))));
     const key = new Uint8Array([1]);
     store.addCredential(key, new Uint8Array([2]), 0, "dev");
     const headers = { Host: "portal.example.test", Cookie: `__Host-portal=${store.startLogin(key)}` };
-    const get = (path: string, query = "") => app(new Request(`${origin.origin}/api/file?session=chat&path=${encodeURIComponent(path)}${query}`, { headers }));
+    const get = (path: string, query = "", session = "chat") => app(new Request(`${origin.origin}/api/file?session=${session}&path=${encodeURIComponent(path)}${query}`, { headers }));
     expect((await get(archive)).status).toBe(404);
     expect((await get(unlisted, "&download=1")).status).toBe(404);
     const download = await get(archive, "&download=1");
@@ -181,8 +189,10 @@ test("chat files serve a large download and a shown upload but not other profile
     expect(new TextDecoder().decode(bytes.subarray(0, 6))).toBe("report");
     const response = await get(upload);
     expect(await response.text()).toBe("trail notes");
+    expect(await (await get(outside, "", "imported")).text()).toBe("private");
     for (const path of [outside, traversal, link, example, unlisted, raw]) expect((await get(path)).status).toBe(404);
   } finally {
+    await db.close();
     store.close();
     rmSync(root, { recursive: true, force: true });
   }

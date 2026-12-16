@@ -269,11 +269,6 @@ pub fn list_passkeys() -> Call<Vec<Passkey>> {
     Call::new(Method::GET, path, Body::None)
 }
 
-pub fn get_profiles() -> Call<ProfilesState> {
-    let path = "/api/profile".to_owned();
-    Call::new(Method::GET, path, Body::None)
-}
-
 pub fn get_providers() -> Call<Vec<ProviderInfo>> {
     let path = "/api/providers".to_owned();
     Call::new(Method::GET, path, Body::None)
@@ -635,11 +630,6 @@ pub fn remove_passkey(id: &str) -> Call<Acknowledged> {
     Call::new(Method::POST, path, Body::Json(Ok(b"{}".to_vec())))
 }
 
-pub fn use_profile(body: UseProfile) -> Call<ProfilesState> {
-    let path = "/api/profile".to_owned();
-    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
-}
-
 pub fn save_custom_provider(body: CustomProviderInput) -> Call<Acknowledged> {
     let path = "/api/providers/custom".to_owned();
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
@@ -813,13 +803,13 @@ pub fn invite_user(body: InviteUser) -> Call<InviteLink> {
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 
-pub fn revoke_user(profile: &str) -> Call<Acknowledged> {
-    let path = format!("/api/users/{}/revoke", segment(profile));
+pub fn revoke_user(account_id: &str) -> Call<Acknowledged> {
+    let path = format!("/api/users/{}/revoke", segment(account_id));
     Call::new(Method::POST, path, Body::Json(Ok(b"{}".to_vec())))
 }
 
-pub fn change_role(profile: &str, body: ChangeRole) -> Call<Acknowledged> {
-    let path = format!("/api/users/{}/role", segment(profile));
+pub fn change_role(account_id: &str, body: ChangeRole) -> Call<Acknowledged> {
+    let path = format!("/api/users/{}/role", segment(account_id));
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 

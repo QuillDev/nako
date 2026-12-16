@@ -7,7 +7,7 @@
 import { chmodSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { claudeDirectories } from "./claude-logins.ts";
-import { type AppConfig, loadProfileEnv } from "../config/index.ts";
+import { type AppConfig, loadEnv } from "../config/index.ts";
 import type { FetchLike } from "./http.ts";
 import { ProviderHttpError } from "./http.ts";
 
@@ -33,9 +33,9 @@ export const CODEX_OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token";
 const REFRESH_SKEW_MS = 5 * 60 * 1000;
 
 export type AuthLoaderOptions = {
-  profileHome: string;
+  rootHome: string;
   config?: AppConfig;
-  /** Extra env layered under the profile .env (defaults to process.env). */
+  /** Extra env layered under the root .env (defaults to process.env). */
   env?: Record<string, string | undefined>;
   fetch?: FetchLike;
   now?: () => number;
@@ -109,7 +109,7 @@ function nonEmpty(value: unknown): string | undefined {
 }
 
 export class AuthLoader {
-  readonly profileHome: string;
+  readonly rootHome: string;
   #config: AppConfig;
   readonly #fetch: FetchLike;
   readonly #now: () => number;
@@ -121,12 +121,12 @@ export class AuthLoader {
   readonly #inflight = new Map<string, Promise<Credential>>();
 
   constructor(options: AuthLoaderOptions) {
-    this.profileHome = options.profileHome;
+    this.rootHome = options.rootHome;
     this.#config = options.config ?? {};
     this.#fetch = options.fetch ?? fetch;
     this.#now = options.now ?? Date.now;
     this.#baseEnv = options.env ?? process.env;
-    this.#env = { ...this.#baseEnv, ...loadProfileEnv(options.profileHome) };
+    this.#env = { ...this.#baseEnv, ...loadEnv(options.rootHome) };
     this.#anthropicTokenUrl = options.anthropicTokenUrl ?? ANTHROPIC_OAUTH_TOKEN_URL;
     this.#codexTokenUrl = options.codexTokenUrl ?? CODEX_OAUTH_TOKEN_URL;
     this.#agyOverride = options.agyCommand;
@@ -137,7 +137,7 @@ export class AuthLoader {
   }
 
   reload(): void {
-    this.#env = { ...this.#baseEnv, ...loadProfileEnv(this.profileHome) };
+    this.#env = { ...this.#baseEnv, ...loadEnv(this.rootHome) };
   }
 
   env(name: string): string | undefined {
@@ -156,7 +156,7 @@ export class AuthLoader {
   #claudeLogins(): Array<{ path: string; file: ClaudeLoginFile }> {
 
     const out: Array<{ path: string; file: ClaudeLoginFile }> = [];
-    for (const dir of claudeDirectories(this.profileHome, this.#config)) {
+    for (const dir of claudeDirectories(this.rootHome, this.#config)) {
       const path = join(dir, ".credentials.json");
       if (!existsSync(path) || !statSync(path).isFile()) continue;
       const file = readJson<ClaudeLoginFile>(path);
@@ -207,7 +207,7 @@ export class AuthLoader {
   }
 
   #peekCodex(): Credential | null {
-    const path = join(this.profileHome, "auth.json");
+    const path = join(this.rootHome, "auth.json");
     const auth = readJson<AuthJson>(path);
     const tokens = auth?.providers?.["openai-codex"]?.tokens;
     const pooled = auth?.credential_pool?.["openai-codex"]?.find((e) => nonEmpty(e.access_token));

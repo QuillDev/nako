@@ -37,7 +37,7 @@ test("only the owner's Slack commands run; anyone else's are refused before the 
     }, websocket: { open(ws) { sockets = [...sockets, ws]; ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
   });
   const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
-  await runtime.access.add("default", "slack-admins", ["UOWNER"]);
+  await runtime.access.add("slack-admins", ["UOWNER"]);
   let n = 0;
   const send = async (event: Record<string, unknown>) => {
     const before = posts.length;

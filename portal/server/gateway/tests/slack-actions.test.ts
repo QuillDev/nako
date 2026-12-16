@@ -73,7 +73,7 @@ async function fakeSlack() {
   const slack = (token = "test") => new SlackTransport(slackHost(runtime), { botToken: token, appToken: "test", apiUrl: api, fetch: reach as typeof fetch });
   const receive = (event: Record<string, unknown>) =>
     socket!.send(JSON.stringify({ type: "events_api", envelope_id: "e1", payload: { event: { type: "message", ...event } } }));
-  const ctx = { sessionId: "s1", profileName: "default", profileHome: root, cwd: root };
+  const ctx = { sessionId: "s1", accountId: "default", rootHome: root, cwd: root };
   return {
     messages, slack, ctx, root, outside, runtime, receive, connected: () => socket !== null,
     close: async () => { server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); },

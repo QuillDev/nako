@@ -22,27 +22,6 @@ const VOICE_SPEEDS: [(f64, &str); 4] = [(0.9, "0.9x"), (1.0, "1.0x"), (1.15, "1.
 pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut out = col().w_full().gap(6.0);
 
-    // Profile first: every setting below belongs to it.
-    if let Some(ref profiles) = s.settings.profiles
-        && profiles.profiles.len() > 1
-    {
-        let picker = dropdown(
-            s,
-            k,
-            layer,
-            Dropdown {
-                key: "profile",
-                popover: ActivePopover::ProfilePicker,
-                a11y: "Choose profile",
-                label: profiles.profile.clone(),
-                options: profiles.profiles.iter().map(|p| (p.clone(), p.clone())).collect(),
-                current: profiles.profile.clone(),
-                on_pick: pick_profile,
-            },
-        );
-        out = out.child(setting_row("Profile", k, picker));
-    }
-
     // Default model picker (presets only)
     let def_preset = s
         .default_model
@@ -440,15 +419,6 @@ fn dropdown(s: &AppState, k: &Kit, layer: &mut Vec<El>, d: Dropdown) -> El {
         .on_close(|s: &mut AppState| s.close_popovers())
         .child(list)
         .build(k, layer)
-}
-
-fn pick_profile(s: &mut AppState, name: &str) {
-    if let Some(ref mut pr) = s.settings.profiles {
-        pr.profile = name.to_owned();
-    }
-    if !s.demo_mode {
-        s.switch_profile(name.to_owned());
-    }
 }
 
 /// `""` turns reading aloud off.

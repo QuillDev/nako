@@ -56,8 +56,8 @@ function collectRelativeFiles(baseDir: string, currentDir = baseDir, out: string
 export class SkillsStore {
   readonly #skillsDir: string;
 
-  constructor(profileHome: string) {
-    this.#skillsDir = join(profileHome, "skills");
+  constructor(rootHome: string) {
+    this.#skillsDir = join(rootHome, "skills");
     mkdirSync(this.#skillsDir, { recursive: true, mode: 0o700 });
   }
 

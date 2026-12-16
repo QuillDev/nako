@@ -3,6 +3,8 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writ
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import WebSocket from "ws";
+import { openDatabase } from "../../agent/src/db/database.ts";
+import { SessionStore } from "../../agent/src/db/sessions.ts";
 import { Store } from "./store/store.ts";
 
 const source = join(import.meta.dir, "..", "..");
@@ -70,6 +72,9 @@ async function start(host?: string) {
   const data = join(root, "data");
   mkdirSync(join(root, "web"), { recursive: true });
   mkdirSync(data);
+  const db = await openDatabase(join(data, "state.db"));
+  await new SessionStore(db).createSession({ id: "s1", source: "portal", chatId: "c1" });
+  await db.close();
   writeFileSync(join(root, "web", "index.html"), "portal");
   writeFileSync(join(data, "local-token"), "local-token\n");
   const port = freePortPair();

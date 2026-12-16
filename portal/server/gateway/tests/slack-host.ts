@@ -5,26 +5,25 @@ import type { ModulePolicy } from "../policy.ts";
 import type { NakoRuntime, SlackJudgeInput } from "../runtime.ts";
 
 /** What the Slack module's context gives its connection, straight over a runtime, for tests that drive the connection alone. */
-export function slackHost(runtime: NakoRuntime, profile = "default"): SlackHost {
+export function slackHost(runtime: NakoRuntime): SlackHost {
   return {
-    profile,
-    access: (list) => runtime.access.get(profile, list),
-    log: (event) => runtime.platformLog.record({ ...event, profile }),
+    access: (list) => runtime.access.get(list),
+    log: (event) => runtime.platformLog.record(event),
     votes: {
-      cast: (vote) => runtime.votes.cast({ ...vote, profile }),
+      cast: (vote) => runtime.votes.cast(vote),
       retract: (...args) => runtime.votes.retract(...args),
       rememberSent: (...args) => runtime.votes.rememberSent(...args),
     },
     chats: {
-      accept: (message, sink) => runtime.acceptInbound({ ...message, profile }, sink),
-      record: (message) => runtime.recordInbound({ ...message, profile }),
-      find: (platform, chatId) => runtime.findChat(platform, chatId, profile),
-      ensure: (platform, chatId, options) => runtime.ensureChat(platform, chatId, { ...options, profile }),
+      accept: (message, sink) => runtime.acceptInbound(message, sink),
+      record: (message) => runtime.recordInbound(message),
+      find: (platform, chatId) => runtime.findChat(platform, chatId),
+      ensure: (platform, chatId, options) => runtime.ensureChat(platform, chatId, options),
     },
     kv: { get: (key) => runtime.store.getKv(key), set: (key, value) => runtime.store.setKv(key, value) },
     get judgeSlack() {
       const judge = runtime.facade.judgeSlack;
-      return judge && ((input: SlackJudgeInput) => judge.call(runtime.facade, profile, input));
+      return judge && ((input: SlackJudgeInput) => judge.call(runtime.facade, input));
     },
     bot: (id) => runtime.gatewayView.knowBot("slack", id),
   };
@@ -32,6 +31,5 @@ export function slackHost(runtime: NakoRuntime, profile = "default"): SlackHost 
 
 /** The prompt policy the gateway gives the agent, with only the Slack module, for tests that read what a Slack turn is told. */
 export function slackPolicy(runtime: NakoRuntime): ModulePolicy {
-  const host = new ModuleHost({ runtime, modules: [slack], portal: async () => ({}), notify: async () => {}, post: async () => {}, judge: async () => null });
-  return { prompt: (profile, config, chat) => host.prompt(profile, config, chat), restricted: (profile, config, chat) => host.restricted(profile, config, chat) };
+  return new ModuleHost({ runtime, modules: [slack], portal: async () => ({}), notify: async () => {}, post: async () => {}, judge: async () => null });
 }

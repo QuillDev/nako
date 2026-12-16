@@ -68,15 +68,15 @@ export interface Hub {
   statusFrames(): StatusFrame[];
 
   searchSessions(query: string): Promise<unknown>;
-  sessions(memberProfile?: string): Promise<ListedSession[]>;
-  archived(memberProfile?: string): Promise<{ id: string; title: Json; started_at: Json }[]>;
+  sessions(memberAccountId?: string): Promise<ListedSession[]>;
+  archived(memberAccountId?: string): Promise<{ id: string; title: Json; started_at: Json }[]>;
   snoozed(): Promise<{ id: string; title: Json; started_at: Json; snoozed_until: number }[]>;
   threadStatus(session: string, last: number, tools: number): Promise<Opened>;
   openPage(session: string, before: number | null, since: number | null): Promise<SessionPage>;
-  create(text: unknown, files?: Upload[], title?: string | null, cwd?: string | null, yolo?: boolean, archived?: boolean, sender?: unknown, model?: unknown, profile?: string | null): Promise<{ session: string } & JsonObject>;
+  create(text: unknown, files?: Upload[], title?: string | null, cwd?: string | null, yolo?: boolean, archived?: boolean, sender?: unknown, model?: unknown): Promise<{ session: string } & JsonObject>;
   adopt(session: string): Promise<{ session: unknown }>;
   send(session: string, text: unknown, files?: Upload[], sender?: unknown, clientId?: string | null): Promise<Sent>;
-  memberSend(profile: string, session: string | null, text: string, clientId: string | null): Promise<Sent & { session: string }>;
+  memberSend(accountId: string, session: string | null, text: string, clientId: string | null): Promise<Sent & { session: string }>;
   interrupt(session: string): Promise<{ ok: true }>;
   answer(requestId: unknown, result: JsonObject): Promise<{ ok: true }>;
   archive(session: string, archived?: boolean): Promise<{ ok: true }>;

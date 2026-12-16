@@ -14,7 +14,6 @@
 #   GH_REPO                   GitHub repo (default: QuillDev/nako)
 #   RELEASE_TAG               GitHub release tag (default: desktop-rune-canary)
 #   NAKO_DESKTOP_RELEASE_DIR  Persistent state/cache dir (default: ~/.local/share/nako-desktop-release)
-#   NAKO_SECRET_PROFILE       Nako vault profile (default: default)
 #   MAC_CROSS_ZIG_BIN         Dir containing zig / python-zig (default: ~/.local/share/mac-cross/zigvenv/bin)
 #   MACOS_SDK_ROOT            macOS SDK path (default: ~/.local/share/mac-cross/MacOSX26.1.sdk)
 #   MACOSX_DEPLOYMENT_TARGET  macOS deployment target (default: 11.0)
@@ -29,7 +28,6 @@ REPO_URL="${REPO_URL:-$DEFAULT_REPO_URL}"
 RELEASE_REF="${RELEASE_REF:-origin/develop}"
 RELEASE_TAG="${RELEASE_TAG:-desktop-rune-canary}"
 STATE_DIR="${NAKO_DESKTOP_RELEASE_DIR:-$HOME/.local/share/nako-desktop-release}"
-NAKO_SECRET_PROFILE="${NAKO_SECRET_PROFILE:-default}"
 MAC_CROSS_ZIG_BIN="${MAC_CROSS_ZIG_BIN:-$HOME/.local/share/mac-cross/zigvenv/bin}"
 MACOS_SDK_ROOT="${MACOS_SDK_ROOT:-$HOME/.local/share/mac-cross/MacOSX26.1.sdk}"
 MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
@@ -37,6 +35,11 @@ ANDROID_HOME="${ANDROID_HOME:-$HOME/.local/share/android-toolchain/sdk}"
 XWIN_CACHE_DIR="${XWIN_CACHE_DIR:-$HOME/.cache/cargo-xwin}"
 DRY_RUN="${DRY_RUN:-0}"
 FORCE="${FORCE:-0}"
+
+if [[ ${NAKO_SECRET_PROFILE:-default} != default ]]; then
+  echo "NAKO_SECRET_PROFILE is no longer supported. Check the signing keys in the Nako vault before releasing." >&2
+  exit 1
+fi
 
 WATCH_PATHS=(
   "clients"
@@ -361,10 +364,10 @@ for p in m["packages"]:
 
   android_pkg_cmd=(bash "$REPO_DIR/scripts/release/package-desktop-rune-android.sh")
   if [ -z "${NAKO_RUNE_ANDROID_KEYSTORE_PASSWORD:-}" ]; then
-    android_pkg_cmd=(nako secret run --profile "$NAKO_SECRET_PROFILE" NAKO_RUNE_ANDROID_KEYSTORE_PASSWORD -- "${android_pkg_cmd[@]}")
+    android_pkg_cmd=(nako secret run NAKO_RUNE_ANDROID_KEYSTORE_PASSWORD -- "${android_pkg_cmd[@]}")
   fi
   if [ -z "${NAKO_RUNE_ANDROID_KEYSTORE:-}" ]; then
-    android_pkg_cmd=(nako secret run --profile "$NAKO_SECRET_PROFILE" NAKO_RUNE_ANDROID_KEYSTORE -- "${android_pkg_cmd[@]}")
+    android_pkg_cmd=(nako secret run NAKO_RUNE_ANDROID_KEYSTORE -- "${android_pkg_cmd[@]}")
   fi
   VERSION="$VERSION" \
   VERSION_CODE="$VERSION_CODE" \
@@ -388,10 +391,10 @@ for p in m["packages"]:
       ' _ "$REPO_DIR/clients/pubkey.txt" "$WIN_ZIP"
     )
     if [ -z "${NAKO_UPDATER_KEY_PASSWORD:-}" ]; then
-      dry_verify_cmd=(nako secret run --profile "$NAKO_SECRET_PROFILE" NAKO_UPDATER_KEY_PASSWORD -- "${dry_verify_cmd[@]}")
+      dry_verify_cmd=(nako secret run NAKO_UPDATER_KEY_PASSWORD -- "${dry_verify_cmd[@]}")
     fi
     if [ -z "${NAKO_UPDATER_KEY:-}" ]; then
-      dry_verify_cmd=(nako secret run --profile "$NAKO_SECRET_PROFILE" NAKO_UPDATER_KEY -- "${dry_verify_cmd[@]}")
+      dry_verify_cmd=(nako secret run NAKO_UPDATER_KEY -- "${dry_verify_cmd[@]}")
     fi
     "${dry_verify_cmd[@]}"
     log "DRY_RUN=1 complete. Artifacts written to $DIST_DIR:"
@@ -412,10 +415,10 @@ for p in m["packages"]:
     "android-arm64=$ANDROID_APK"
   )
   if [ -z "${NAKO_UPDATER_KEY_PASSWORD:-}" ]; then
-    pub_cmd=(nako secret run --profile "$NAKO_SECRET_PROFILE" NAKO_UPDATER_KEY_PASSWORD -- "${pub_cmd[@]}")
+    pub_cmd=(nako secret run NAKO_UPDATER_KEY_PASSWORD -- "${pub_cmd[@]}")
   fi
   if [ -z "${NAKO_UPDATER_KEY:-}" ]; then
-    pub_cmd=(nako secret run --profile "$NAKO_SECRET_PROFILE" NAKO_UPDATER_KEY -- "${pub_cmd[@]}")
+    pub_cmd=(nako secret run NAKO_UPDATER_KEY -- "${pub_cmd[@]}")
   fi
   GH_TOKEN="${GH_TOKEN:-$(gh auth token)}" \
   GH_REPO="$GH_REPO" \

@@ -22,38 +22,37 @@ export type AccountConfig = { data: string; stateDb: StateDbPool };
 export function accountRoutes(store: Store, origin: Origin, { data, stateDb }: AccountConfig): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const signedIn = (request: Request) => requireLogin(store, request, cookie);
-  const activeProfile = () => String(store.meta("profile", "default") || "default");
   let vapid: string | undefined;
 
   return {
     "GET /api/passkeys": (request) => {
       const current = signedIn(request);
-      return json(store.credentials(store.account(current).profile).map((c) => ({
+      return json(store.credentials(store.account(current).account_id).map((c) => ({
         id: b64url(c.id), label: c.label, created_at: c.created_at, last_used_at: c.last_used_at, current: Buffer.from(c.id).equals(current),
       })));
     },
     "POST /api/me/name": async (request) => {
       const body = await readBody(request, SetOwnerName);
-      const { profile } = store.account(signedIn(request));
+      const { account_id: accountId } = store.account(signedIn(request));
       const name = Array.from(squash(body.name)).slice(0, NAME_MAX).join("");
-      store.setName(profile, name);
+      store.setName(accountId, name);
       return json({ name });
     },
     "GET /api/model-picks": async (request) => {
       signedIn(request);
-      return json(await (await stateDb.portalState()).modelPicks(activeProfile()));
+      return json(await (await stateDb.portalState()).modelPicks());
     },
     "POST /api/model-picks/presets": async (request) => {
       signedIn(request);
-      return json(await (await stateDb.portalState()).putModelPreset(await readBody(request, SaveModelPreset, "A preset needs a name and a model"), activeProfile()));
+      return json(await (await stateDb.portalState()).putModelPreset(await readBody(request, SaveModelPreset, "A preset needs a name and a model")));
     },
     "POST /api/model-picks/presets/{id}/remove": async (request, params) => {
       signedIn(request);
-      return json(await (await stateDb.portalState()).removeModelPreset(params.id, activeProfile()));
+      return json(await (await stateDb.portalState()).removeModelPreset(params.id));
     },
     "POST /api/model-picks/favorites": async (request) => {
       signedIn(request);
-      return json(await (await stateDb.portalState()).toggleModelFavorite(await readBody(request, ModelRoute, "A model pick needs a provider and model"), activeProfile()));
+      return json(await (await stateDb.portalState()).toggleModelFavorite(await readBody(request, ModelRoute, "A model pick needs a provider and model")));
     },
     "GET /api/inbox": (request) => {
       signedIn(request);

@@ -150,7 +150,7 @@ if (JSON.parse(input).type === "control_request") {
   const db = await openDatabase(":memory:");
   try {
     const store = new SessionStore(db);
-    const makeClient = () => new ClaudeCliClient(new AuthLoader({ profileHome: home, env: {} }), command, store);
+    const makeClient = () => new ClaudeCliClient(new AuthLoader({ rootHome: home, env: {} }), command, store);
     let client = makeClient();
     const send = async (sessionId: string) => {
       writeFileSync(join(home, "attempts"), "");
@@ -188,7 +188,7 @@ test("Claude subscription chats use the selected CLI login, replay history and r
   const login = join(home, "claude-logins", "account");
   mkdirSync(login, { recursive: true });
   writeFileSync(join(login, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "test" } }));
-  const auth = new AuthLoader({ profileHome: home, env: {} });
+  const auth = new AuthLoader({ rootHome: home, env: {} });
   expect(new ProviderRegistry({ auth }).client("claude-subscription-directsdk-experimental")).toBeInstanceOf(ClaudeCliClient);
   const command = join(home, "claude");
   writeFileSync(command, `#!/usr/bin/env bun
@@ -306,7 +306,7 @@ describe("Anthropic Messages streaming", () => {
       ),
     );
     const now = 1_800_000_000_000;
-    const auth = new AuthLoader({ profileHome: home, env: {}, now: () => now, anthropicTokenUrl: `${tokenServer.url}/v1/oauth/token` });
+    const auth = new AuthLoader({ rootHome: home, env: {}, now: () => now, anthropicTokenUrl: `${tokenServer.url}/v1/oauth/token` });
     const registry = new ProviderRegistry({ auth, baseUrls: { "claude-subscription": api.url } });
     const client = registry.client("claude-subscription-directsdk-experimental");
 
@@ -419,7 +419,7 @@ describe("OpenAI-protocol streaming", () => {
         ]),
       );
     });
-    const auth = new AuthLoader({ profileHome: home, env: {}, codexTokenUrl: `${tokenServer.url}/oauth/token` });
+    const auth = new AuthLoader({ rootHome: home, env: {}, codexTokenUrl: `${tokenServer.url}/oauth/token` });
     const client = new ProviderRegistry({ auth, baseUrls: { "openai-codex": api.url } }).client("openai-codex");
 
     const events = await collect(client.stream({ model: "gpt-6-luna", systemPrompt: "sys", messages: TOOL_HISTORY, tools: [WEATHER_TOOL], maxTokens: 999 }));
@@ -469,7 +469,7 @@ describe("Gemini and Antigravity", () => {
     );
     const home = tempDir("nako-gem-");
     writeFileSync(join(home, ".env"), "GEMINI_API_KEY=gem-key\n");
-    const client = new ProviderRegistry({ auth: new AuthLoader({ profileHome: home, env: {} }), baseUrls: { gemini: server.url } }).client("gemini");
+    const client = new ProviderRegistry({ auth: new AuthLoader({ rootHome: home, env: {} }), baseUrls: { gemini: server.url } }).client("gemini");
     const request = { model: "models/gemini-3-pro-preview", systemPrompt: "sys", reasoningEffort: "high", tools: [WEATHER_TOOL] };
     const history: ChatMessage[] = [
       { role: "user", content: [{ type: "text", text: "weather?" }, { type: "image", mimeType: "image/png", base64: "AA==" }] },
@@ -588,7 +588,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
 }`);
     chmodSync(fake, 0o755);
-    const client = new AntigravityClient({ command: fake, profileHome: dir, timeoutMs: 3000 });
+    const client = new AntigravityClient({ command: fake, rootHome: dir, timeoutMs: 3000 });
     const ask = (messages: ChatMessage[]) => collect(client.stream({ sessionId: "chat", model: "test", messages }));
     const entries = () => readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
 
@@ -628,7 +628,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 describe("ProviderRegistry", () => {
   test("Claude subscription keeps 1M picks and effort options when the CLI resolves plain model IDs", async () => {
     const home = tempDir("nako-claude-models-");
-    const auth = new AuthLoader({ profileHome: home, env: { CLAUDE_CODE_OAUTH_TOKEN: "test" } });
+    const auth = new AuthLoader({ rootHome: home, env: { CLAUDE_CODE_OAUTH_TOKEN: "test" } });
     writeFileSync(join(home, "claude"), `#!/usr/bin/env bun
 const { request_id, request } = await Bun.stdin.json();
 if (request.subtype !== "initialize") process.exit(1);
@@ -664,7 +664,7 @@ console.log(JSON.stringify({ type: "control_response", response: { request_id, r
         { slug: "gpt-6.2-sol", visibility: "list", context_window: 80000, supported_reasoning_levels: [], service_tiers: [{ id: "other" }] },
       ] });
     });
-    const auth = new AuthLoader({ profileHome: home, env: { OPENAI_API_KEY: "other" } });
+    const auth = new AuthLoader({ rootHome: home, env: { OPENAI_API_KEY: "other" } });
     const registry = new ProviderRegistry({ auth, baseUrls: { "openai-codex": `${server.url}/codex/` } });
     expect(await registry.listModels("codex")).toEqual([
       { id: "new", name: "New", contextWindow: 123456, efforts: ["low", "persistent"], speeds: ["normal", "fast", "ultrafast"] },
@@ -684,7 +684,7 @@ console.log(JSON.stringify({ type: "control_response", response: { request_id, r
       if (path !== "/v1beta/models?pageToken=p%2B2" || outage) return new Response(null, { status: 503 });
       return Response.json({ models: [{ name: "models/gemini-2.5-pro", supportedGenerationMethods: ["generateContent"], inputTokenLimit: 700000, thinking: true }] });
     });
-    const auth = new AuthLoader({ profileHome: tempDir("nako-catalog-"), env: { GEMINI_API_KEY: "google", OPENAI_API_KEY: "other" } });
+    const auth = new AuthLoader({ rootHome: tempDir("nako-catalog-"), env: { GEMINI_API_KEY: "google", OPENAI_API_KEY: "other" } });
     const registry = new ProviderRegistry({ auth, baseUrls: { gemini: server.url } });
     expect(await registry.listModels("google")).toMatchObject([
       { id: "gemini-3-pro-preview", contextWindow: 800000, efforts: ["low", "high"] },
@@ -702,19 +702,19 @@ console.log(JSON.stringify({ type: "control_response", response: { request_id, r
       { id: "advanced", architecture: { output_modalities: ["text"] }, context_length: 90000,
         reasoning: { supported_efforts: ["high", "low", "none"], mandatory: true } },
     ] }));
-    const auth = new AuthLoader({ profileHome: tempDir("nako-catalog-"), env: { OPENROUTER_API_KEY: "router" } });
+    const auth = new AuthLoader({ rootHome: tempDir("nako-catalog-"), env: { OPENROUTER_API_KEY: "router" } });
     const registry = new ProviderRegistry({ auth, baseUrls: { openrouter: server.url } });
     const rows = await registry.listModels("openrouter");
     expect(rows).toHaveLength(61);
     expect(rows.at(-1)).toMatchObject({ id: "advanced", contextWindow: 90000, efforts: ["high", "low"], speeds: [] });
   });
 
-  test("reports provider status from the profile without exposing secrets, and builds the fallback chain", () => {
+  test("reports provider status from the root home without exposing secrets, and builds the fallback chain", () => {
     const home = tempDir("nako-reg-");
     writeFileSync(join(home, ".env"), "OPENROUTER_API_KEY=sk-or-secret-value\n");
     mkdirSync(join(home, "claude-logins", "a"), { recursive: true });
     writeFileSync(join(home, "claude-logins", "a", ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "sk-ant-oat-secret", refreshToken: "rt-secret", expiresAt: 4_000_000_000_000 } }));
-    const auth = new AuthLoader({ profileHome: home, env: {}, agyCommand: null });
+    const auth = new AuthLoader({ rootHome: home, env: {}, agyCommand: null });
     const registry = new ProviderRegistry({
       auth,
       config: {

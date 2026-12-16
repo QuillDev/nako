@@ -184,7 +184,7 @@ export class CodeWorker {
 
   constructor(options: {
     language: WorkerLanguage;
-    profileHome: string;
+    rootHome: string;
     cwd: string;
     handler: ToolHandler;
     params?: Record<string, string[]>;
@@ -193,7 +193,7 @@ export class CodeWorker {
   }) {
     this.language = options.language;
     this.#handler = options.handler;
-    const dir = join(scratchDir(options.profileHome), "workers");
+    const dir = join(scratchDir(options.rootHome), "workers");
     mkdirSync(dir, { recursive: true });
     const script = join(dir, options.language === "python" ? "nako_worker.py" : "nako_worker.mjs");
     writeFileSync(script, options.language === "python" ? PYTHON_WORKER : BUN_WORKER, "utf8");
@@ -333,7 +333,7 @@ export class CodeWorkerPool {
 
 export function createExecuteCodeTools(deps: {
   registry: ToolRegistry;
-  profileHome: string;
+  rootHome: string;
   pool?: CodeWorkerPool;
   maxToolCalls?: number;
 }): RegisteredTool[] {
@@ -357,7 +357,7 @@ export function createExecuteCodeTools(deps: {
         if (!worker) {
           worker = new CodeWorker({
             language,
-            profileHome: deps.profileHome,
+            rootHome: deps.rootHome,
             cwd: ctx.cwd,
             params: paramOrder(deps.registry),
             handler: (name, args) =>

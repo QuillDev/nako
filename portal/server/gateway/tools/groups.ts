@@ -52,7 +52,9 @@ async function followUpThread(
   sessions: SessionStore | undefined,
   opts: { to: string; brief: string; from?: string; replyTo?: string; rules?: string },
 ): Promise<{ session_id: string }> {
-  const target = (await sessions?.liveSession(opts.to))?.id ?? opts.to;
+  const live = await sessions?.liveSession(opts.to);
+  if (live && (live.account_id !== "default" || live.user_id === "member")) throw new Error(`No session ${opts.to}`);
+  const target = live?.id ?? opts.to;
   // A thread already working for another request is a different task: don't steer it with this one.
   const owned = sessions ? await readTaskOrigin(sessions, target) : null;
   if (opts.replyTo && owned && owned.replyTo !== opts.replyTo) {
@@ -75,10 +77,10 @@ export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall
   return [
     defineTool({
       name: "preset_manage",
-      description: "List, create, edit or remove this profile's named presets. Instructions are Markdown. For edit, supply the preset name or ID and only the fields to change. Does not switch the current chat.",
+      description: "List, create, edit or remove named presets. Instructions are Markdown. For edit, supply the preset name or ID and only the fields to change. Does not switch the current chat.",
       deferred: true,
       parameters: z.object({ action: z.enum(["list", "create", "edit", "remove"]), preset: z.string().optional(), name: z.string().optional(), icon: z.string().optional(), instructions: z.string().max(16000).optional(), pick: z.object({ provider: z.string().optional(), model: z.string().optional(), effort: z.string().optional(), speed: z.string().optional() }).optional() }),
-      execute: async (args, ctx) => call(args.action === "list" ? "GET" : "POST", `/profiles/${q(ctx.profileName)}/presets`, args.action === "list" ? undefined : args),
+      execute: async (args) => call(args.action === "list" ? "GET" : "POST", "/presets", args.action === "list" ? undefined : args),
     }),
     defineTool({
       name: "group_list",
@@ -212,7 +214,7 @@ export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall
           /\b(re-?)?review/.test(`${title ?? ""}\n${brief.slice(0, 400)}`.toLowerCase()) ||
           await backgroundCaller(deps.sessions, from)
         );
-        const started = (await call("POST", "/sessions", { text: brief, preset, profile: ctx.profileName, title, cwd, yolo: true, archived: archive, from })) as { session?: string };
+        const started = (await call("POST", "/sessions", { text: brief, preset, title, cwd, yolo: true, archived: archive, from })) as { session?: string };
         if (!started.session) throw new Error("Portal returned no session id");
         if (reply_to && deps.sessions) await writeTaskOrigin(deps.sessions, started.session, { replyTo: reply_to, rules });
         return { session_id: started.session };

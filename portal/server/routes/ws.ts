@@ -5,7 +5,7 @@ import type { Frame, Hub, HubClient } from "../hub/api.ts";
 import { handshakeRefusal } from "../hub/link.ts";
 import { SocketUpgrade, cookies, httpError, json, requireLogin, type Handler, type Origin, type SocketPeer } from "../reply.ts";
 import type { StateDbPool } from "../state-db.ts";
-import { memberChat } from "./users.ts";
+import { memberChat, ownerChat } from "./users.ts";
 import type { Store } from "../store/store.ts";
 import { SESSION_ID } from "../../../agent/src/transcript/transcript.ts";
 import { equal, unb64url } from "../webauthn.ts";
@@ -47,7 +47,7 @@ export function loginRoutes(store: Store, origin: Origin, sockets: Sockets): Rec
       const current = requireLogin(store, request, cookie);
       const target = unb64url(params.id!);
       if (equal(target, current)) throw new BadRequestError("Sign in with another passkey to remove this one");
-      if (!store.removeCredential(target, store.account(current).profile)) throw httpError(404);
+      if (!store.removeCredential(target, store.account(current).account_id)) throw httpError(404);
       await sockets.revoke((client) => equal(client.credential, target));
       return json({ ok: true });
     },
@@ -62,8 +62,13 @@ export type SocketHub = Pick<Hub, "connected" | "hermesBuild" | "join" | "leave"
 const presence = Watch.partial();
 const gatewayFrame = (hub: SocketHub): Frame => (hub.connected ? { kind: "hub.connected", hermes: hub.hermesBuild } : { kind: "hub.disconnected" });
 
-async function memberFrame(raw: string, owns: (id: string) => Promise<boolean>) {
+async function socketFrame(raw: string, owner: boolean, owns: (id: string) => Promise<boolean>) {
   const frame = JSON.parse(raw) as Frame;
+  if (owner) {
+    if ("session" in frame && !await owns(frame.session)) return null;
+    if (frame.kind === "session.moved" && (!await owns(frame.from) || !await owns(frame.to))) return null;
+    return raw;
+  }
   switch (frame.kind) {
     case "hub.connected": return JSON.stringify({ kind: frame.kind, hermes: null });
     case "hub.disconnected": case "status.synced": case "sessions.changed": return raw;
@@ -81,10 +86,11 @@ export function socketRoutes(store: Store, origin: Origin, hub: SocketHub, socke
       const token = cookies(request).get(cookie) ?? "";
       const refused = handshakeRefusal(request);
       if (refused) return refused;
-      const { profile, role } = store.account(credential);
+      const { account_id: accountId, role } = store.account(credential);
       const owns = async (id: string) => {
         const sessions = await db.sessions();
-        return await sessions.getKv(`portal:role:${profile}`) === role && memberChat(await sessions.getSession(id), profile);
+        if (role === "owner") return ownerChat(await sessions.getSession(id));
+        return await sessions.getKv(`portal:role:${accountId}`) === role && memberChat(await sessions.getSession(id), accountId);
       };
       let watching = 0;
       let delivery = Promise.resolve();
@@ -106,10 +112,9 @@ export function socketRoutes(store: Store, origin: Origin, hub: SocketHub, socke
                 if (this.revoked) return;
                 if (peer.readyState !== OPEN || peer.send(data) <= 0) throw new Error("the socket closed");
               };
-              if (role === "owner") return write(raw);
               // Preserve event order across asynchronous authorization checks.
               delivery = delivery.then(async () => {
-                const allowed = await memberFrame(raw, owns);
+                const allowed = await socketFrame(raw, role === "owner", owns);
                 if (!allowed || this.revoked) return;
                 if (signedOut()) return close(1008, "Login revoked");
                 write(allowed);
@@ -146,7 +151,7 @@ export function socketRoutes(store: Store, origin: Origin, hub: SocketHub, socke
           if (Object.hasOwn(frame, "watch")) {
             const session = typeof frame.watch === "string" ? frame.watch : "";
             const sequence = ++watching;
-            const allowed = SESSION_ID.test(session) && (role === "owner" || await owns(session));
+            const allowed = SESSION_ID.test(session) && await owns(session);
             if (sequence !== watching || signedOut()) return;
             hub.watch(client, allowed ? session : null);
           }

@@ -268,8 +268,8 @@ function toDocSummary(row: IndexedDocRow, refs: RemoteRefRow[]): DocSummary {
   };
 }
 
-export function listCachedDocs(profileHome: string, env?: Record<string, string | undefined>): DocsListResult {
-  const storeRoot = resolveDocStoreRoot(profileHome, env);
+export function listCachedDocs(rootHome: string, env?: Record<string, string | undefined>): DocsListResult {
+  const storeRoot = resolveDocStoreRoot(rootHome, env);
   const { healthy, sync_error } = readSyncHealth(storeRoot);
   const loaded = withDocIndex(storeRoot, (db) => {
     const rows = readActiveDocs(db);
@@ -386,12 +386,12 @@ function readBoundedText(path: string): string {
 }
 
 export function readCachedDocContent(
-  profileHome: string,
+  rootHome: string,
   docId: string,
   tab?: string | null,
   env?: Record<string, string | undefined>,
 ): DocReadResult {
-  const storeRoot = resolveDocStoreRoot(profileHome, env);
+  const storeRoot = resolveDocStoreRoot(rootHome, env);
   const result = withDocIndex(storeRoot, (db): DocReadResult => {
     const row = readActiveDoc(db, docId);
     if (!row) throw new DocNotFoundError("No cached document with that id");
@@ -447,7 +447,7 @@ export function readCachedDocContent(
 }
 
 export function resolveCachedDocAsset(
-  profileHome: string,
+  rootHome: string,
   docId: string,
   assetName: string,
   env?: Record<string, string | undefined>,
@@ -455,7 +455,7 @@ export function resolveCachedDocAsset(
   if (!assetName || assetName === "." || assetName === ".." || !SAFE_ASSET_NAME.test(assetName)) {
     throw new DocNotFoundError("No cached document asset with that name");
   }
-  const storeRoot = resolveDocStoreRoot(profileHome, env);
+  const storeRoot = resolveDocStoreRoot(rootHome, env);
   const result = withDocIndex(storeRoot, (db): DocAssetRef => {
     const row = readActiveDoc(db, docId);
     if (!row || row.doc_type !== "slides") {
@@ -531,7 +531,7 @@ function cleanSnippet(raw: string): string {
 }
 
 export function searchCachedDocs(
-  profileHome: string,
+  rootHome: string,
   query: string,
   limit = 30,
   env?: Record<string, string | undefined>,
@@ -539,7 +539,7 @@ export function searchCachedDocs(
   const trimmed = query.trim();
   if (!trimmed) return { query: "", results: [] };
 
-  const storeRoot = resolveDocStoreRoot(profileHome, env);
+  const storeRoot = resolveDocStoreRoot(rootHome, env);
   const bounded = Math.max(1, Math.min(50, Math.floor(limit || 30)));
   const hits = withDocIndex(storeRoot, (db) => searchDocIndex(db, trimmed, bounded));
   if (!hits) return { query: trimmed, results: [] };

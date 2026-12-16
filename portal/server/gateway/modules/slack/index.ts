@@ -1,4 +1,4 @@
-/** Talks with people on Slack over Socket Mode: one bot connection per profile that has it on. */
+/** Talks with people on Slack over Socket Mode. */
 import { z } from "zod";
 import { defineModule, slackSenderHint, slackSettings, slackSilenceHint } from "../api.ts";
 import { createSlackTools } from "./tools.ts";
@@ -6,8 +6,8 @@ import { resolveSlackAccount, type SlackOptions, SlackTransport } from "./transp
 
 /** `connection` points the bot at another Slack, like a test's. */
 export function createSlack(connection: Pick<SlackOptions, "apiUrl" | "fetch"> = {}) {
-  /** Each profile's running connection, which its tools edit and download through; a retiring Nako keeps it to finish its turns. */
-  const transports = new Map<string, SlackTransport>();
+  /** The running connection used to edit and download; a retiring Nako keeps it to finish its turns. */
+  let active: SlackTransport | null = null;
   return defineModule({
     name: "slack",
     title: "Slack",
@@ -15,7 +15,7 @@ export function createSlack(connection: Pick<SlackOptions, "apiUrl" | "fetch"> =
       my_account: z.string().regex(/^(?:[UW][A-Z0-9]+)?$/).default("").meta({ label: "My account", kind: "text" }),
     }),
     account: (ctx, id) => resolveSlackAccount(connection, ctx.env("SLACK_BOT_TOKEN"), id),
-    tools: (ctx) => createSlackTools(() => transports.get(ctx.profile) ?? null),
+    tools: () => createSlackTools(() => active),
     prompt: async (ctx, chat) => {
       if (chat.source !== "slack") return undefined;
       const slack = slackSettings(await ctx.config());
@@ -24,7 +24,7 @@ export function createSlack(connection: Pick<SlackOptions, "apiUrl" | "fetch"> =
     start: async (ctx) => {
       const botToken = ctx.env("SLACK_BOT_TOKEN");
       const appToken = ctx.env("SLACK_APP_TOKEN");
-      if (!botToken || !appToken) throw new Error("set SLACK_BOT_TOKEN and SLACK_APP_TOKEN in this profile's .env");
+      if (!botToken || !appToken) throw new Error("set SLACK_BOT_TOKEN and SLACK_APP_TOKEN in .env");
       let transport: SlackTransport | null = null;
       const link = ctx.connect("slack", {
         deliver: (to, text, blocks) => transport!.send(to.chatId, text, to.threadId, blocks),
@@ -41,13 +41,13 @@ export function createSlack(connection: Pick<SlackOptions, "apiUrl" | "fetch"> =
         live: async () => slackSettings(await ctx.config()),
       });
       transport = slack;
-      transports.set(ctx.profile, slack);
+      active = slack;
       slack.start().catch((error: unknown) => console.error("slack: couldn't start", error));
       console.log("slack: connecting");
       return {
         stop: () => {
           slack.stop();
-          if (transports.get(ctx.profile) === slack) transports.delete(ctx.profile);
+          if (active === slack) active = null;
         },
         // Socket Mode has no session to resume: the next Nako connects anew, and this one keeps posting for the turns it finishes.
         suspend: () => { slack.stop(); return null; },

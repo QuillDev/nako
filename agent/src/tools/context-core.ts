@@ -1,4 +1,4 @@
-/** search_context: one search over the profile's chats, cached docs and whatever sources integrations log in, read through one row shape. */
+/** search_context: one search over chats, cached docs and whatever sources integrations log in, read through one row shape. */
 import { existsSync } from "node:fs";
 import { z } from "zod";
 import type { ToolContext } from "../providers/types.ts";
@@ -55,6 +55,11 @@ function run(job: ContextJob): Promise<ContextReply> {
   }).finally(() => worker.terminate());
 }
 
+function ownerDocIndex(deps: CoreContextDeps): string | undefined {
+  const path = docIndexPath(resolveDocStoreRoot(deps.rootHome, deps.env));
+  return existsSync(path) ? path : undefined;
+}
+
 function seconds(value: string | undefined): number | undefined | null {
   if (!value) return undefined;
   const ms = Date.parse(value);
@@ -62,7 +67,7 @@ function seconds(value: string | undefined): number | undefined | null {
 }
 
 export type CoreContextDeps = {
-  profileHome: string;
+  rootHome: string;
   env?: Record<string, string | undefined>;
   /** The SQLite file chats are kept in; without it only docs are searched. */
   path?: string;
@@ -89,7 +94,7 @@ async function memberSearch(path: string | undefined, policy: ContextPolicy, ctx
   const before = seconds(args.before);
   if (after === null || before === null) return { error: "after and before take ISO dates, like 2026-11-01" };
   const reply = await run({
-    path, profile: ctx.profileName, portal: role, sources: [], params: [], maxCell: 0,
+    path, accountId: ctx.accountId, portal: role, sources: [], params: [], maxCell: 0,
     query: args.query, channels: args.channels, limit: args.limit, after, before,
   });
   if (!("results" in reply) || (await policy.reader(ctx)).portal !== role) return { error: "Portal search unavailable" };
@@ -120,7 +125,7 @@ export function createCoreContextTools(deps: CoreContextDeps): RegisteredTool[] 
       execute: async (args, ctx) => {
         const reader = await policy.reader(ctx);
         if (reader.portal === "user" || reader.portal === "admin") return memberSearch(deps.path, policy, ctx, reader.portal, args);
-        if (ctx.restricted || (!reader.all && !reader.userId)) return { error: "search isn't available in this chat" };
+        if (ctx.accountId !== "default" || ctx.restricted || (!reader.all && !reader.userId)) return { error: "search isn't available in this chat" };
         const searching = Boolean(args.query?.trim() || args.sql);
         if (args.log_outcome || (args.doc_id && !searching)) return reader.all ? docAction(deps, args) : { error: "docs are only searchable by the owner" };
         if (!searching) return { error: "Pass a query, sql, or a doc_id to read." };
@@ -128,13 +133,12 @@ export function createCoreContextTools(deps: CoreContextDeps): RegisteredTool[] 
         const before = seconds(args.before);
         if (after === null || before === null) return { error: "after and before take ISO dates, like 2026-11-01" };
 
-        const docsPath = docIndexPath(resolveDocStoreRoot(deps.profileHome, deps.env));
         const reply = await run({
           path: deps.path,
-          profile: ctx.profileName,
+          accountId: ctx.accountId,
           portal: reader.portal,
           sources: [...policy.sources],
-          docsPath: reader.all && existsSync(docsPath) ? docsPath : undefined,
+          docsPath: reader.all ? ownerDocIndex(deps) : undefined,
           ...(reader.all ? {} : { onlyUser: reader.userId! }),
           query: args.query,
           channels: args.channels,

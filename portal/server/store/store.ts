@@ -1,11 +1,11 @@
 // The portal's local auth and device state: passkeys, sign-in sessions, setup links, push subscriptions, settings, and inbox.
 import { Database, type SQLQueryBindings } from "bun:sqlite";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { z } from "zod";
 import { MemberRole, PortalUser } from "../contracts/identity.ts";
-import { BadRequestError } from "../errors.ts";
+import { BadRequestError, squash } from "../errors.ts";
 
 export const LOGIN_TTL = 30 * 24 * 3600;
 export const LOGIN_RENEW_INTERVAL = 5 * 60;
@@ -19,6 +19,7 @@ const credentialColumns = `
     created_at REAL NOT NULL,
     last_used_at REAL`;
 
+// Keep the legacy `profile` column as the account ID so passkeys and setup links survive upgrades.
 // Pre-account Portal servers must not see member passkeys or invites as owner credentials.
 export const SCHEMA = `
 CREATE TABLE IF NOT EXISTS credentials (${credentialColumns});
@@ -123,47 +124,63 @@ export class Store {
   // Accounts
 
   private owner() {
-    return { profile: "default", role: "owner" as const, name: z.string().parse(this.meta("name", "")) };
+    return { account_id: "default", role: "owner" as const, name: z.string().parse(this.meta("name", "")) };
   }
 
   account(credentialId: Uint8Array): z.infer<typeof Account> {
     if (this.run("SELECT 1 FROM credentials WHERE id=?", [credentialId]).length) return this.owner();
-    const member = this.db.query(`SELECT profile, name, role FROM members JOIN member_credentials USING(profile)
+    const member = this.db.query(`SELECT profile AS account_id, name, role FROM members JOIN member_credentials USING(profile)
       WHERE id=? AND status='active'`).get(credentialId);
     if (!member) throw new BadRequestError("Unknown passkey");
     return Member.parse(member);
   }
 
   accounts(): z.infer<typeof PortalUser>[] {
-    const members = this.db.query("SELECT profile, name, role, status FROM members ORDER BY profile").all();
+    // Management labels come from the owner, never from a member's editable greeting.
+    const members = this.db.query(`SELECT profile AS account_id, coalesce(json_extract(value, '$'), profile) AS name, role, status
+      FROM members LEFT JOIN meta ON meta.key='invite-name:' || profile ORDER BY name`).all();
     return [{ ...this.owner(), status: "active" }, ...PortalUser.array().parse(members)];
   }
 
-  setName(profile: string, name: string) {
-    if (profile === "default") this.setMeta("name", name);
-    else this.run("UPDATE members SET name=? WHERE profile=? AND status='active'", [name, profile]);
+  setName(accountId: string, name: string) {
+    if (accountId === "default") this.setMeta("name", name);
+    else this.run("UPDATE members SET name=? WHERE profile=? AND status='active'", [name, accountId]);
   }
 
-  invite(profile: string, role: z.infer<typeof MemberRole>): string {
-    if (!profile || profile === "default" || profile === this.meta("profile")) throw new BadRequestError("Choose a dedicated profile");
-    const token = this.tokenUrlsafe(32);
-    const result = this.changes(`INSERT INTO members (profile, name, role, status, invite_hash, expires_at)
-      VALUES (?, ?, ?, 'invited', ?, ?) ON CONFLICT(profile) DO UPDATE SET role=excluded.role, status='invited',
-      invite_hash=excluded.invite_hash, expires_at=excluded.expires_at WHERE members.status != 'active'`,
-      [profile, profile, role, sha256(token), this.clock() + SETUP_TTL]);
-    if (!result.changes) throw new BadRequestError("That profile already has an account");
-    return token;
-  }
-
-  setRole(profile: string, role: z.infer<typeof MemberRole>): boolean {
-    return this.changes("UPDATE members SET role=? WHERE profile=? AND status='active'", [role, profile]).changes === 1;
-  }
-
-  revokeAccount(profile: string): boolean {
+  invite(name: string, role: z.infer<typeof MemberRole>, existingId?: string) {
     return this.transaction(() => {
-      this.run("DELETE FROM logins WHERE credential_id IN (SELECT id FROM member_credentials WHERE profile=?)", [profile]);
-      this.run("DELETE FROM member_credentials WHERE profile=?", [profile]);
-      return this.changes("UPDATE members SET status='revoked', invite_hash=NULL, expires_at=NULL WHERE profile=?", [profile]).changes === 1;
+      const token = this.tokenUrlsafe(32);
+      const expires = this.clock() + SETUP_TTL;
+      const accounts = this.accounts();
+      if (existingId !== undefined) {
+        const member = accounts.find(user => user.account_id === existingId);
+        if (!member || member.name !== name || member.status === "active") throw new BadRequestError("Cannot re-invite this account");
+        this.run(`UPDATE members SET role=?, status='invited', invite_hash=?, expires_at=? WHERE profile=?`,
+          [role, sha256(token), expires, existingId]);
+        return { accountId: existingId, token, label: name };
+      }
+      const label = squash(name);
+      if (!label || Array.from(label).length > 40) throw new BadRequestError("Use a name between 1 and 40 characters");
+      if (label.toLowerCase() === "owner" || accounts.some(user => user.name.toLowerCase() === label.toLowerCase())) {
+        throw new BadRequestError("That name is already in use");
+      }
+      const accountId = randomUUID();
+      this.run(`INSERT INTO members (profile, name, role, status, invite_hash, expires_at) VALUES (?, ?, ?, 'invited', ?, ?)`,
+        [accountId, label, role, sha256(token), expires]);
+      this.setMeta(`invite-name:${accountId}`, label);
+      return { accountId, token, label };
+    });
+  }
+
+  setRole(accountId: string, role: z.infer<typeof MemberRole>): boolean {
+    return this.changes("UPDATE members SET role=? WHERE profile=? AND status='active'", [role, accountId]).changes === 1;
+  }
+
+  revokeAccount(accountId: string): boolean {
+    return this.transaction(() => {
+      this.run("DELETE FROM logins WHERE credential_id IN (SELECT id FROM member_credentials WHERE profile=?)", [accountId]);
+      this.run("DELETE FROM member_credentials WHERE profile=?", [accountId]);
+      return this.changes("UPDATE members SET status='revoked', invite_hash=NULL, expires_at=NULL WHERE profile=?", [accountId]).changes === 1;
     });
   }
 
@@ -173,18 +190,18 @@ export class Store {
     return this.run("SELECT 1 FROM credentials LIMIT 1").length > 0;
   }
 
-  addCredential(credentialId: Uint8Array, coseKey: Uint8Array, signCount: number, label: string, profile = "default"): void {
+  addCredential(credentialId: Uint8Array, coseKey: Uint8Array, signCount: number, label: string, accountId = "default"): void {
     this.transaction(() => {
       if (!credentialId.length || this.credential(credentialId)) throw new BadRequestError("Invalid or duplicate passkey");
       const args = [credentialId, coseKey, signCount, label, this.clock()];
-      if (profile === "default") {
+      if (accountId === "default") {
         this.run("INSERT INTO credentials (id, cose_key, sign_count, label, created_at) VALUES (?, ?, ?, ?, ?)", args);
         return;
       }
       const updated = this.changes(`UPDATE members SET status='active', invite_hash=NULL, expires_at=NULL
-        WHERE profile=? AND status!='revoked'`, [profile]);
+        WHERE profile=? AND status!='revoked'`, [accountId]);
       if (!updated.changes) throw new BadRequestError("Unknown account");
-      this.run("INSERT INTO member_credentials (id, cose_key, sign_count, label, created_at, profile) VALUES (?, ?, ?, ?, ?, ?)", [...args, profile]);
+      this.run("INSERT INTO member_credentials (id, cose_key, sign_count, label, created_at, profile) VALUES (?, ?, ?, ?, ?, ?)", [...args, accountId]);
     });
   }
 
@@ -193,9 +210,9 @@ export class Store {
     return row ? Credential.parse(row) : null;
   }
 
-  credentials(profile = "default"): CredentialRow[] {
+  credentials(accountId = "default"): CredentialRow[] {
     const rows = this.db.query("SELECT id, label, created_at, last_used_at FROM portal_credentials WHERE profile=? ORDER BY created_at");
-    return CredentialRow.array().parse(rows.all(profile));
+    return CredentialRow.array().parse(rows.all(accountId));
   }
 
   usedCredential(credentialId: Uint8Array, signCount: number): void {
@@ -204,11 +221,11 @@ export class Store {
     this.run("UPDATE member_credentials SET sign_count=?, last_used_at=? WHERE id=?", args);
   }
 
-  removeCredential(credentialId: Uint8Array, profile = "default"): boolean {
+  removeCredential(credentialId: Uint8Array, accountId = "default"): boolean {
     return this.transaction(() => {
-      const removed = profile === "default"
+      const removed = accountId === "default"
         ? this.changes("DELETE FROM credentials WHERE id=?", [credentialId])
-        : this.changes("DELETE FROM member_credentials WHERE id=? AND profile=?", [credentialId, profile]);
+        : this.changes("DELETE FROM member_credentials WHERE id=? AND profile=?", [credentialId, accountId]);
       if (!removed.changes) return false;
       this.run("DELETE FROM logins WHERE credential_id=?", [credentialId]);
       return true;
@@ -260,18 +277,18 @@ export class Store {
     return token;
   }
 
-  setupProfile(token: string): string | null {
+  setupAccountId(token: string): string | null {
     const args = [sha256(token), this.clock()];
     if (this.run("SELECT 1 FROM setup_links WHERE token_hash=? AND expires_at>=?", args).length) return "default";
     const invite = this.run("SELECT profile FROM members WHERE invite_hash=? AND expires_at>=? AND status='invited'", args);
     return z.string().nullable().parse(invite[0]?.[0] ?? null);
   }
 
-  useSetupLink(token: string, profile = "default"): boolean {
+  useSetupLink(token: string, accountId = "default"): boolean {
     const args = [sha256(token), this.clock()];
-    if (profile === "default") return this.changes("DELETE FROM setup_links WHERE token_hash=? AND expires_at>=?", args).changes === 1;
+    if (accountId === "default") return this.changes("DELETE FROM setup_links WHERE token_hash=? AND expires_at>=?", args).changes === 1;
     return this.changes(`UPDATE members SET invite_hash=NULL, expires_at=NULL
-      WHERE invite_hash=? AND expires_at>=? AND profile=? AND status='invited'`, [...args, profile]).changes === 1;
+      WHERE invite_hash=? AND expires_at>=? AND profile=? AND status='invited'`, [...args, accountId]).changes === 1;
   }
 
   // Small settings

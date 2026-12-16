@@ -41,7 +41,7 @@ import { ShownFiles, fileRoutes, sessionWriteRoutes, sessionsRoutes } from "./ro
 import { signupRoutes } from "./routes/signup.ts";
 import { snapshotRoutes } from "./routes/snapshots.ts";
 import { staticRoutes } from "./routes/static.ts";
-import { authorizeRoutes, userRoutes } from "./routes/users.ts";
+import { authorizeRoutes, ownerChat, userRoutes } from "./routes/users.ts";
 import { voiceRoutes } from "./routes/voice.ts";
 import { Sockets, loginRoutes as wsLoginRoutes, socketRoutes } from "./routes/ws.ts";
 import { StateDbPool } from "./state-db.ts";
@@ -68,21 +68,13 @@ export type PortalOptions = {
   callTimeoutMs?: number;
 };
 
-function gatewayChanged(hub: Hub, store: Store, stateDb: StateDbPool, inspector: GroupInspector, ops: MachineOps, shown: ShownFiles, chatRefs: ChatRefs) {
+function gatewayChanged(hub: Hub, stateDb: StateDbPool, inspector: GroupInspector, ops: MachineOps, shown: ShownFiles, chatRefs: ChatRefs) {
   return async (connected: boolean) => {
     shown.clear();
     chatRefs.clear();
     inspector.reset();
     void ops.gatewayChanged(connected)?.catch((error) => console.warn("portal: reading the agent version failed:", error));
     if (connected) {
-      const saved = store.meta("profile", null);
-      if (saved) {
-        try {
-          await hub.backend("use_profile", saved);
-        } catch (error) {
-          console.warn(`portal: can't show saved profile ${String(saved)}; showing the default`, error);
-        }
-      }
       hub.connected = true;
       try {
         await chatRefs.migrate(await stateDb.portalState());
@@ -128,8 +120,11 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
   const phoneAlerts = new PhoneAlerts(clock);
   const hub = new Hub(async () => null, {
     alert: (session, title, text) => {
-      phoneAlerts.send(session, title, text);
-      void pusher.notify(title, text, session).catch((error) => console.warn("portal: background push task failed:", error));
+      hub.spawn(async () => {
+        if (!ownerChat(await (await stateDb.sessions()).getSession(session))) return;
+        phoneAlerts.send(session, title, text);
+        await pusher.notify(title, text, session);
+      });
     },
   });
 
@@ -148,7 +143,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
     try {
       const sessions = await stateDb.sessions();
       const row = await sessions.getSession(session);
-      if (!row || row.source !== "portal" || (row.profile_name ?? "default") !== store.meta("profile", "default")) return null;
+      if (!ownerChat(row)) return null;
       return await read(sessions, row);
     } catch (error) {
       if (error instanceof LinkConnectionError) throw error;
@@ -163,9 +158,9 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
     chat_of: (session) => offline.chatOf(session),
     chats_of: (sessions) => offline.chatsOf(sessions),
     title_of: (session) => offline.titleOf(session),
-    session_of: (chat) => offline.sessionOf(chat, String(store.meta("profile", "default"))),
-    sessions_of: (chats) => offline.sessionsOf(chats, String(store.meta("profile", "default"))),
-    search_sessions: (text) => offline.searchSessions(text, String(store.meta("profile", "default"))),
+    session_of: (chat) => offline.sessionOf(chat),
+    sessions_of: (chats) => offline.sessionsOf(chats),
+    search_sessions: (text) => offline.searchSessions(text),
   };
 
   const environments = config.environmentsCommand
@@ -175,11 +170,8 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
   const load = new MachineLoad();
   const api = hub as unknown as HubApi;
   const chatRefs = chatRefsForHub(api);
-  const groups = groupHandlers({ store, stateDb, hub: api, inspector, chatRefs, readOnly: false, clock });
-  const shown = new ShownFiles(clock, () => {
-    const profile = String(store.meta("profile", "default") || "default");
-    return attachmentsDir(profile, activeHome());
-  });
+  const groups = groupHandlers({ stateDb, hub: api, inspector, chatRefs, readOnly: false, clock });
+  const shown = new ShownFiles(clock, () => attachmentsDir(activeHome()), async id => (await stateDb.sessions()).legacyUploads(id, activeHome()));
   const sockets = new Sockets(api);
   const location = new LocationTracker(store, api, clock);
   const wake = new WakeAlarm(store, clock);
@@ -187,7 +179,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
   void ops.refresh().catch((error) => console.warn("portal: reading the agent version failed:", error));
   const panel = restartPanel(store, api, ops);
   panel.lifecycle();
-  link.onChange = gatewayChanged(hub, store, stateDb, inspector, ops, shown, chatRefs);
+  link.onChange = gatewayChanged(hub, stateDb, inspector, ops, shown, chatRefs);
 
   const agent = {
     call: (method: string, ...args: unknown[]) => link.call(method, ...args),
@@ -205,7 +197,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
       data: config.data,
       stateDb,
     }),
-    ...userRoutes(store, origin, api, stateDb, sockets),
+    ...userRoutes(store, origin, stateDb, sockets),
     ...snapshotRoutes(store, origin, stateDb, activeHome),
     ...secretsRoutes(store, origin, api),
     ...voiceRoutes(store, origin, config.data, agent, dictation),
@@ -227,9 +219,6 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
       stateDb,
       hub: api,
       panel,
-      shown,
-      chatRefs,
-      inspector,
       environments,
       machineLoad: load.available ? load : null,
     }),
@@ -255,7 +244,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
     const token = readFileSync(join(config.data, "local-token"), "utf8").trim();
     let server: Server<GatewaySocket> | undefined;
     const gateway: Handler = (request) => link.handle(request, server!) as Response;
-    const app = localApp(token, { store, stateDb, hub: api, groups, chatRefs, gateway, location, wake });
+    const app = localApp(token, { stateDb, hub: api, groups, chatRefs, gateway, location, wake });
     server = Bun.serve<GatewaySocket>({
       hostname: "127.0.0.1",
       port,

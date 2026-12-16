@@ -299,10 +299,10 @@ export async function receive(ctx: ModuleContext, source: CommentSource, client:
   if (failure) throw failure;
 }
 
-/** A dedicated topic and same-named pull subscription per profile. */
+/** A dedicated topic and same-named pull subscription. */
 export function listen(ctx: ModuleContext, source: CommentSource, topic: string) {
   const queue = queueFor(topic);
-  const subscriber = new RealGoogleBackend(ctx.profileHome, "drive-events");
+  const subscriber = new RealGoogleBackend(ctx.rootHome, "drive-events");
   const stop = new AbortController();
   const deadline = () => AbortSignal.any([stop.signal, AbortSignal.timeout(120_000)]);
   let retryAt = 0;
@@ -340,7 +340,7 @@ export function listen(ctx: ModuleContext, source: CommentSource, topic: string)
     const files = (await new WatchedFiles(ctx).list()).map(({ id }) => id);
     const key = JSON.stringify(files);
     if (!requested && key === previous && Date.now() < nextSync) return;
-    const drive = source(ctx.profileHome);
+    const drive = source(ctx.rootHome);
     if (!drive) throw new Error("No Drive sign-in for event subscriptions");
     for (const [id, until] of retries) if (until <= Date.now()) retries.delete(id);
     requested = false;

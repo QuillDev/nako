@@ -5,7 +5,7 @@ import type { SessionStore } from "../db/sessions.ts";
 import { claudeAccountId } from "../providers/claude-logins.ts";
 import type { CustomProvider } from "../providers/custom.ts";
 import { catalogModel, canonicalProviderId, type CatalogModel, contextWindowFor, fallbackModels } from "../providers/registry.ts";
-import type { AgentFacadeOptions, ProfileContext } from "./profile-context.ts";
+import type { AgentFacadeOptions, ModelContext } from "./agent-context.ts";
 
 const TTL = 6 * 60 * 60 * 1000;
 const RETRY = 60_000;
@@ -20,15 +20,15 @@ const savedCatalog = z.object({
 type Entry = { expires: number; models?: CatalogModel[]; refresh?: Promise<void> };
 type Read = "list" | "force" | "cached";
 
-/** Profiles share provider logins. Never store a credential or reuse a different account's models. */
+/** Never store a credential or reuse a different account's models. */
 export class ModelCatalog {
   readonly #entries = new Map<string, Entry | Promise<Entry>>();
 
   constructor(private readonly store: SessionStore, private readonly baseUrls: AgentFacadeOptions["baseUrls"]) {}
 
-  #key(ctx: ProfileContext, provider: string) {
+  #key(ctx: ModelContext, provider: string) {
     const custom = ctx.registry.custom(provider);
-    if (custom) return this.#customKey(ctx, custom, ctx.registry.customKey(custom));
+    if (custom) return this.#customKey(custom, ctx.registry.customKey(custom));
     const cred = ctx.auth.peek(provider);
     if (!cred) return null;
     const account = provider === "claude-subscription" && !cred.source.startsWith("env:")
@@ -39,13 +39,13 @@ export class ModelCatalog {
     return `model_catalog:${provider}:${hash}`;
   }
 
-  #customKey(ctx: ProfileContext, provider: CustomProvider, apiKey: string) {
-    const hash = createHash("sha256").update(JSON.stringify([ctx.profile, provider.base_url, apiKey])).digest("hex");
+  #customKey(provider: CustomProvider, apiKey: string) {
+    const hash = createHash("sha256").update(JSON.stringify(["default", provider.base_url, apiKey])).digest("hex");
     return `model_catalog:${provider.slug}:${hash}`;
   }
 
-  async discover(ctx: ProfileContext, provider: CustomProvider, apiKey: string) {
-    const key = this.#customKey(ctx, provider, apiKey);
+  async discover(ctx: ModelContext, provider: CustomProvider, apiKey: string) {
+    const key = this.#customKey(provider, apiKey);
     const models = await ctx.registry.listModels(provider.slug, { provider, apiKey }).catch(() => []);
     if (!models.length) {
       const entry = await this.#load(key);
@@ -66,7 +66,7 @@ export class ModelCatalog {
     return raw ? savedCatalog.parse(JSON.parse(raw)) : { expires: 0 };
   }
 
-  async #refresh(ctx: ProfileContext, provider: string, key: string, entry: Entry) {
+  async #refresh(ctx: ModelContext, provider: string, key: string, entry: Entry) {
     const models = await ctx.registry.listModels(provider).catch(() => []);
     if (!models.length || this.#key(ctx, provider) !== key) {
       entry.expires = Math.max(entry.expires, Date.now() + RETRY);
@@ -77,7 +77,7 @@ export class ModelCatalog {
     await this.store.setKv(key, JSON.stringify({ models, expires: entry.expires })).catch(() => undefined);
   }
 
-  async list(ctx: ProfileContext, provider: string, read: Read = "list"): Promise<CatalogModel[]> {
+  async list(ctx: ModelContext, provider: string, read: Read = "list"): Promise<CatalogModel[]> {
     const key = this.#key(ctx, provider);
     if (!key) return fallbackModels(provider);
     let entry = this.#entries.get(key);
@@ -105,7 +105,7 @@ export class ModelCatalog {
     return [...models, ...manual.filter(id => !ids.has(id)).map(id => catalogModel(provider, { id }))];
   }
 
-  async options(ctx: ProfileContext, provider: string, model: string, read: Read = "cached") {
+  async options(ctx: ModelContext, provider: string, model: string, read: Read = "cached") {
     const rows = await this.list(ctx, canonicalProviderId(provider), read);
     const match = rows.find(row => row.id === model);
     return { efforts: match?.efforts ?? [], speeds: match?.speeds ?? [], contextWindow: match?.contextWindow ?? contextWindowFor(model) };

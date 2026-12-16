@@ -1,20 +1,20 @@
-/** Standalone agent: profile lifecycle, turn orchestration and slash commands. */
+/** Standalone agent: context lifecycle, turn orchestration and slash commands. */
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { z } from "zod";
-import { foldMemoryIntoSoul, loadProfileEnv, OWNER_ONLY_MARK, resolveDatabaseTarget } from "../config/index.ts";
+import { type AppConfig, foldMemoryIntoSoul, loadEnv, OWNER_ONLY_MARK, resolveDatabaseTarget } from "../config/index.ts";
 import { isPostgresUrl } from "../db/database.ts";
 import { McpManager } from "../mcp/manager.ts";
 import type { McpSignInSnapshot } from "../mcp/signin.ts";
 import { AuthLoader } from "../providers/auth.ts";
 import { MACHINE_SOURCES } from "../providers/claude-cache-warmer.ts";
-import type { ClaudePool } from "../providers/claude-pool.ts";
 import { ClaudeResets } from "../providers/claude-resets.ts";
 import { isCompletionRoute, ProviderRegistry, streamWithFallback } from "../providers/registry.ts";
 import { ProviderSignIns } from "../providers/signin.ts";
 import type { AgentToolHost, ToolCall, ToolSchemaSpec } from "../providers/types.ts";
 import type { CoreFacade, CommandInfo, CoreRuntime, TurnCallbacks, TurnOutput, TurnRequest } from "./runtime.ts";
 import { SkillsStore } from "../skills/store.ts";
+import { createCoreContextTools } from "../tools/context-core.ts";
 import { createCoreTools } from "../tools/core.ts";
 import { ToolRegistry } from "../tools/registry.ts";
 import { span } from "../trace.ts";
@@ -27,11 +27,12 @@ import {
   BUILTIN_COMMANDS,
   filterToolsForToolsets,
   type TurnPolicy,
-  type ProfileContext,
+  type AgentContext,
+  type ModelContext,
   SwitchSchema,
   TOOLSET_BY_TOOL,
   toolSummary,
-} from "./profile-context.ts";
+} from "./agent-context.ts";
 import { buildSystemPrompt } from "./prompt.ts";
 import { ProvidersService } from "./providers-service.ts";
 
@@ -62,10 +63,9 @@ const SecretResolveSchema = z.looseObject({
 export class CoreAgent implements CoreFacade {
   readonly #runtime: CoreRuntime;
   readonly #options: AgentFacadeOptions;
-  readonly #contexts = new Map<string, ProfileContext>();
+  #context?: AgentContext;
+  #modelContext?: ModelContext;
   readonly #activeAsks = new Map<string, TurnCallbacks["ask"]>();
-  #auth: AuthLoader | null = null;
-  #claudePool: ClaudePool | null = null;
   readonly #claudeResets: ClaudeResets;
   readonly #providers: ProvidersService;
   readonly #models: ModelService;
@@ -82,8 +82,8 @@ export class CoreAgent implements CoreFacade {
     }, { antigravity: options.agyCommand });
     this.#claudeResets = new ClaudeResets(options.fetch ?? fetch);
     const access = {
-      getContext: (profile: string) => this.getContext(profile),
-      reloadProfile: (profile: string) => this.#reloadProfile(profile),
+      getContext: () => this.getContext(),
+      reloadContext: () => this.#reloadContext(),
       reloadAuth: () => this.#reloadAuth(),
     };
     this.#models = new ModelService(runtime, options, access);
@@ -91,67 +91,66 @@ export class CoreAgent implements CoreFacade {
     this.#mcp = new McpService(runtime, options, access);
   }
 
-  async #getAuth(): Promise<AuthLoader> {
-    const defaultConfig = await this.#runtime.config.get("default");
-    if (this.#auth) {
-      this.#auth.useConfig(defaultConfig);
-      return this.#auth;
+  #getModelContext(config: AppConfig): ModelContext {
+    if (this.#modelContext) {
+      const ctx = this.#modelContext;
+      ctx.config = config;
+      ctx.auth.useConfig(config);
+      ctx.registry.useConfig(config);
+      return ctx;
     }
-    this.#auth = new AuthLoader({
-      config: defaultConfig,
-      profileHome: this.#runtime.rootHome,
+    const auth = new AuthLoader({
+      config,
+      rootHome: this.#runtime.rootHome,
       fetch: this.#options.fetch,
       agyCommand: this.#options.agyCommand,
     });
-    return this.#auth;
+    const registry = new ProviderRegistry({
+      auth,
+      secret: name => this.#runtime.vault().get(name),
+      claudeAccountStore: this.#runtime.store,
+      config,
+      fetch: this.#options.fetch,
+      baseUrls: this.#options.baseUrls,
+    });
+    registry.claude.warmer.onEdge = (sessionId) => void this.#runtime.whenIdle(sessionId, () => this.#compactAtCacheEdge(sessionId));
+    this.#modelContext = { config, auth, registry };
+    return this.#modelContext;
   }
 
   #reloadAuth(): void {
-    this.#auth?.reload();
-    this.#claudePool?.invalidate();
+    this.#modelContext?.auth.reload();
+    this.#modelContext?.registry.claude.pool.invalidate();
   }
 
   protected get runtime() { return this.#runtime; }
   protected get modelsService() { return this.#models; }
 
-  protected async getContext(profile: string, isolated = false): Promise<ProfileContext> {
+  protected async getContext(): Promise<AgentContext> {
     // Config edits in the database reach the next turn without a restart.
-    const [config, auth] = await Promise.all([this.#runtime.config.get(profile), this.#getAuth()]);
-    const modules = isolated ? [] : this.#options.moduleMcp?.(profile, config) ?? [];
-    const connect = !isolated && (this.#options.connectMcp ?? true);
-    let ctx = this.#contexts.get(profile);
+    const config = await this.#runtime.config.get();
+    const { auth, registry } = this.#getModelContext(config);
+    const modules = this.#options.moduleMcp?.(config) ?? [];
+    const connect = this.#options.connectMcp ?? true;
+    let ctx = this.#context;
     if (ctx) {
-      if (config !== ctx.config) {
-        ctx.config = config;
-        ctx.registry.useConfig(config);
-      }
-      if (!isolated) this.#useModuleTools(ctx);
+      ctx.config = config;
+      this.#useModuleTools(ctx);
       const starts = ctx.mcp.useModules(modules, config.mcp_servers, connect);
       if (starts.length) await Promise.allSettled(starts);
       return ctx;
     }
 
-    const profileHome = this.#runtime.profileHome(profile);
-    const env: Record<string, string | undefined> = { ...process.env, ...loadProfileEnv(profileHome) };
-    const registry = new ProviderRegistry({
-      auth,
-      secret: name => this.#runtime.vault(profile).get(name),
-      claudeAccountStore: this.#runtime.store,
-      claudePool: this.#claudePool ?? undefined,
-      config,
-      fetch: this.#options.fetch,
-      baseUrls: this.#options.baseUrls,
-    });
-    this.#claudePool ??= registry.claude.pool;
-    registry.claude.warmer.onEdge = (sessionId) => void this.#runtime.whenIdle(sessionId, () => this.#compactAtCacheEdge(profile, sessionId));
-    if (!isolated) foldMemoryIntoSoul(profileHome);
-    const skills = new SkillsStore(profileHome);
-    const vault = this.#runtime.vault(profile);
+    const rootHome = this.#runtime.rootHome;
+    const env: Record<string, string | undefined> = { ...process.env, ...loadEnv(rootHome) };
+    foldMemoryIntoSoul(rootHome);
+    const skills = new SkillsStore(rootHome);
+    const vault = this.#runtime.vault();
 
     const tools = (this.#options.createTools ?? createCoreTools)({
-      profileHome,
+      rootHome,
       config,
-      liveConfig: () => this.#runtime.config.get(profile),
+      liveConfig: () => this.#runtime.config.get(),
       env,
       providerKey: (name) => auth.env(name),
       skills,
@@ -160,10 +159,10 @@ export class CoreAgent implements CoreFacade {
       vault,
       mcpSignIn: {
         // A pasted link finishes the sign-in, so a loopback address works for any server.
-        start: (p, server) => this.mcpStartSignin(p, server, "http://127.0.0.1:8765/mcp/oauth/callback") as Promise<McpSignInSnapshot>,
+        start: (server) => this.mcpStartSignin(server, "http://127.0.0.1:8765/mcp/oauth/callback") as Promise<McpSignInSnapshot>,
         finish: (server, code, state, error, iss) => this.mcpOauthCallback(server, code, state, error, iss),
       },
-      listPresets: (name) => this.#models.presets(name),
+      listPresets: () => this.#models.presets(),
       onProcessExit: this.#options.onProcessExit,
       onSecretRequest: async (req) => {
         const ask = this.#activeAsks.get(req.sessionId);
@@ -185,11 +184,11 @@ export class CoreAgent implements CoreFacade {
 
     const mcp = new McpManager({
       registry: tools.registry,
-      profileHome,
+      rootHome,
       servers: config.mcp_servers,
       modules,
       onSaveEnabled: async (name, enabled) => {
-        await this.#runtime.config.update(profile, (draft) => {
+        await this.#runtime.config.update((draft) => {
           draft.mcp_servers ??= {};
           draft.mcp_servers[name] = { ...draft.mcp_servers[name], enabled };
         });
@@ -198,9 +197,9 @@ export class CoreAgent implements CoreFacade {
       fetch: this.#options.fetch,
     });
 
-    ctx = { profile, profileHome, config, env, auth, registry, claudeResets: this.#claudeResets, skills, tools, mcp };
-    if (!isolated) this.#useModuleTools(ctx);
-    this.#contexts.set(profile, ctx);
+    ctx = { rootHome, config, env, auth, registry, claudeResets: this.#claudeResets, skills, tools, mcp };
+    this.#useModuleTools(ctx);
+    this.#context = ctx;
 
     if (connect && mcp.list().length > 0) {
       void mcp
@@ -212,22 +211,21 @@ export class CoreAgent implements CoreFacade {
     return ctx;
   }
 
-  /** Gives a profile the tools of the modules its config turns on, and takes back the others. */
-  #useModuleTools({ profile, config, tools: { registry } }: ProfileContext): void {
+  /** Refresh the tools of enabled modules. */
+  #useModuleTools({ config, tools: { registry } }: AgentContext): void {
     for (const tool of registry.list()) if (tool.source?.startsWith("module:")) registry.unregister(tool.name);
-    registry.registerAll(this.#options.moduleTools?.(profile, config) ?? []);
+    registry.registerAll(this.#options.moduleTools?.(config) ?? []);
   }
 
-  async #reloadProfile(profile: string): Promise<void> {
-    const existing = this.#contexts.get(profile);
-    if (!existing) return;
-    this.#contexts.delete(profile);
-    existing.tools.shutdown();
-    await existing.registry.close().catch(() => undefined);
-    await existing.mcp.shutdown().catch(() => undefined);
+  async #reloadContext(): Promise<void> {
+    const existing = this.#context;
+    this.#context = undefined;
+    existing?.tools.shutdown();
+    await this.#modelContext?.registry.close().catch(() => undefined);
+    await existing?.mcp.shutdown().catch(() => undefined);
   }
 
-  async #handleSlashCommand(request: TurnRequest, ctx: ProfileContext, policy: TurnPolicy): Promise<TurnOutput | null> {
+  async #handleSlashCommand(request: TurnRequest, ctx: AgentContext, policy: TurnPolicy): Promise<TurnOutput | null> {
     const trimmed = request.text.trim().replace(/^!model(?=\s|$)/, "/model");
     if (!trimmed.startsWith("/")) return null;
     const [cmd, ...rest] = trimmed.split(/\s+/);
@@ -238,7 +236,6 @@ export class CoreAgent implements CoreFacade {
       const mcpCount = ctx.mcp.status().filter((s) => s.state === "connected").length;
       return {
         text: [
-          `profile: ${request.profile}`,
           `model: ${active ? `${active.model} via ${active.provider}` : "none configured"}`,
           `messages: ${request.history.length}`,
           `mcp connected: ${mcpCount}/${ctx.mcp.status().length}`,
@@ -274,18 +271,18 @@ export class CoreAgent implements CoreFacade {
     if (cmd === "/model") {
       if (policy.guest) return { text: "preset selection is owner-only.", outcome: "failure" };
       if (arg.toLowerCase() === "reset") {
-        await this.setSessionModel(request.profile, request.session.id, { reset: true });
-        return { text: "reset this chat to the profile default.", outcome: "success" };
+        await this.setSessionModel(request.session.id, { reset: true });
+        return { text: "reset this chat to the default.", outcome: "success" };
       }
-      const presets = await this.#models.presets(request.profile);
+      const presets = await this.#models.presets();
       if (!arg) {
-        const id = await this.#models.presetId(request.profile, request.session.id, Boolean(request.session.model || request.session.provider));
+        const id = await this.#models.presetId(request.session.id, Boolean(request.session.model || request.session.provider));
         return { text: `current preset: ${presets.find(p => p.id === id)?.name ?? "none"}. available presets: ${presets.map(p => p.name).join(", ") || "none"}.`, outcome: "success" };
       }
       const matches = presets.filter(p => p.name.toLowerCase() === arg.toLowerCase());
       if (matches.length !== 1) return { text: `unknown or ambiguous preset: ${arg}. use !model to list presets.`, outcome: "failure" };
       const preset = matches[0]!;
-      await this.setSessionModel(request.profile, request.session.id, { presetId: preset.id });
+      await this.setSessionModel(request.session.id, { presetId: preset.id });
       return { text: `switched this chat to ${preset.name}.`, outcome: "success" };
     }
 
@@ -293,7 +290,7 @@ export class CoreAgent implements CoreFacade {
   }
 
   /** Each `/skill:<name>` in the message loads that skill into the turn, kept out of the chat's view. */
-  async #loadNamedSkills(request: TurnRequest, ctx: ProfileContext): Promise<void> {
+  async #loadNamedSkills(request: TurnRequest, ctx: AgentContext): Promise<void> {
     const names = new Set([...request.text.matchAll(SKILL_REF)].map(m => m[1]!));
     for (const name of names) {
       if (!ctx.skills.find(name)) continue;
@@ -308,7 +305,7 @@ export class CoreAgent implements CoreFacade {
   }
 
   /** Whether a chat hands off to a fresh thread when full; off for scheduled work and guests, or with compression.handoff: false. */
-  #handoffSettings(ctx: ProfileContext, source: string, guest: boolean): boolean {
+  #handoffSettings(ctx: AgentContext, source: string, guest: boolean): boolean {
     return !guest && !MACHINE_SOURCES.has(source) && ctx.config.compression?.handoff !== false;
   }
 
@@ -316,7 +313,7 @@ export class CoreAgent implements CoreFacade {
    * This turn's handoff settings. A `/handoff [goal]` message hands off right away, and so does the
    * first turn after a model switch, with the note written by the model the chat is leaving.
    */
-  async #handoffFor(request: TurnRequest, ctx: ProfileContext, guest: boolean) {
+  async #handoffFor(request: TurnRequest, ctx: AgentContext, guest: boolean) {
     if (!this.#handoffSettings(ctx, request.session.source, guest)) return false;
     const text = request.text.trim();
     if (/^\/handoff(?:\s|$)/.test(text)) {
@@ -339,22 +336,21 @@ export class CoreAgent implements CoreFacade {
     return isPostgresUrl(target) || !existsSync(target) ? undefined : target;
   }
 
-  #toolSpecs(request: TurnRequest, ctx: ProfileContext, specs: ToolSchemaSpec[], policy: TurnPolicy): ToolSchemaSpec[] {
-    if (policy.guest) return specs.filter(spec => policy.tools.has(spec.name) && (!policy.isolated || ctx.tools.registry.get(spec.name)?.source === "builtin"));
+  #toolSpecs(request: TurnRequest, ctx: AgentContext, specs: ToolSchemaSpec[], policy: TurnPolicy): ToolSchemaSpec[] {
+    if (policy.guest) return specs.filter(spec => policy.tools.has(spec.name));
     return filterToolsForToolsets(specs, request.enabledToolsets, ctx.mcp.list().map((s) => s.name), this.#options.toolsets);
   }
 
-  #sessionPrompt(request: TurnRequest, ctx: ProfileContext, policy: TurnPolicy): Promise<string> {
-    if (policy.guest && policy.isolated) return Promise.resolve(policy.instructions ?? "");
+  #sessionPrompt(request: TurnRequest, ctx: AgentContext, policy: TurnPolicy): Promise<string> {
     const build = () => buildSystemPrompt({
-      profileHome: request.profileHome,
+      rootHome: request.rootHome,
       soul: policy.guest ? request.systemPrompt.split(OWNER_ONLY_MARK)[0]!.trimEnd() : request.systemPrompt,
       skills: policy.guest ? undefined : ctx.skills,
       extra: policy.instructions,
     });
     // Never reuse an owner snapshot for a restricted turn.
     if (policy.guest) return Promise.resolve(build());
-    return this.#runtime.store.sessionPrompt(request.session.id, request.profile, build);
+    return this.#runtime.store.sessionPrompt(request.session.id, request.accountId, build);
   }
 
   /**
@@ -362,15 +358,16 @@ export class CoreAgent implements CoreFacade {
    * prompt again anyway. Only a chat someone types into, with at least half the compaction threshold
    * in context, as Hermes does at its cache edge.
    */
-  async #compactAtCacheEdge(profile: string, sessionId: string): Promise<void> {
-    const ctx = await this.getContext(profile);
+  async #compactAtCacheEdge(sessionId: string): Promise<void> {
     const session = await this.#runtime.store.getSession(sessionId);
+    if (!session || session.account_id !== "default" || session.user_id === "member") return;
+    const ctx = await this.getContext();
     // A chat that hands off keeps its full history until then.
-    if (!session || MACHINE_SOURCES.has(session.source) || this.#handoffSettings(ctx, session.source, false)) return;
+    if (MACHINE_SOURCES.has(session.source) || this.#handoffSettings(ctx, session.source, false)) return;
     const routes = this.#models.resolveRoutes(ctx, session.provider, session.model);
     if (routes.length === 0) return;
     const contextWindow = (await this.#models.catalog.options(ctx, routes[0]!.provider, routes[0]!.model)).contextWindow;
-    const systemPrompt = await this.#runtime.store.getKv(`nako_prompt:${JSON.stringify([profile, sessionId])}`) ?? "";
+    const systemPrompt = await this.#runtime.store.getKv(`nako_prompt:${JSON.stringify([session.account_id, sessionId])}`) ?? "";
     const { summaries, conversation } = splitHistory(await this.#runtime.store.getMessages(sessionId, { activeOnly: true }));
     const tokens = estimateTokens([...summaryMessages(summaries), ...conversation.map(row => rowToMessage(row))], systemPrompt);
     if (tokens < contextWindow * COMPACTION_THRESHOLD * CACHE_EDGE_CONTEXT_SHARE) return;
@@ -388,11 +385,11 @@ export class CoreAgent implements CoreFacade {
       const file = resolve(cwd, path);
       if (!file.startsWith(resolve(cwd) + sep) || realpathSync(file) !== file) return;
       const stat = statSync(file, { bigint: true });
-      if (stat.isFile()) return JSON.stringify([request.profile, request.session.id, request.session.user_id, title, args, file, String(stat.dev), String(stat.ino), String(stat.ctimeNs)]);
+      if (stat.isFile()) return JSON.stringify([request.accountId, request.session.id, request.session.user_id, title, args, file, String(stat.dev), String(stat.ino), String(stat.ctimeNs)]);
     } catch { /* A missing or inaccessible file still needs a decision. */ }
   }
 
-  #agyHost(request: TurnRequest, ctx: ProfileContext, cwd: string, callbacks: TurnCallbacks, policy: TurnPolicy): AgentToolHost {
+  #agyHost(request: TurnRequest, ctx: AgentContext, cwd: string, callbacks: TurnCallbacks, policy: TurnPolicy): AgentToolHost {
     // A restricted turn runs its selected tools through MCP. The ordinary coding turn
     // gives the provider its workspace and only publishes Nako capabilities over MCP.
     const nativeTools = request.enabledToolsets == null;
@@ -407,7 +404,7 @@ export class CoreAgent implements CoreFacade {
     return {
       cwd, nativeTools, tools: providerTools.specs(),
       execute: (name, args, signal) => providerTools.call(name, args, {
-        sessionId: request.session.id, profileName: request.profile, profileHome: request.profileHome,
+        sessionId: request.session.id, accountId: request.accountId, rootHome: request.rootHome,
         cwd, platform: request.session.source, chatId: request.session.chat_id ?? request.session.id, signal,
       }),
       approve: async (title, args, signal, reads) => {
@@ -426,31 +423,41 @@ export class CoreAgent implements CoreFacade {
     };
   }
 
-  async #prepareTurn(turn: TurnRequest) {
-    const policy: TurnPolicy = this.#options.policy ? await this.#options.policy(turn, await this.#runtime.config.get(turn.profile)) : { guest: false };
+  #isolatedTurn(request: TurnRequest, config: AppConfig, policy: TurnPolicy & { guest: true }) {
+    const ctx = this.#getModelContext(config);
+    // Only configured routes, never an arbitrary signed-in provider when the configured CLI is missing.
+    const routes = ctx.registry.routes().filter(isCompletionRoute);
+    if (!routes.length) return { reply: { text: "This chat needs an API model configured by the owner.", outcome: "failure" as const } };
+
+    // Never build the owner's tools, even when the first turn after startup is a member's.
+    const tools = new ToolRegistry();
+    if (this.#options.contextPolicy && policy.tools.has("search_context")) {
+      const context = createCoreContextTools({ rootHome: this.#runtime.rootHome, path: this.#historyPath(), policy: this.#options.contextPolicy });
+      tools.registerAll(context.filter(tool => tool.name === "search_context"));
+    }
+    return {
+      ctx, request, policy, routes, tools, specs: tools.specs(), isolated: true, cwd: "",
+      systemPrompt: policy.instructions ?? "", handoff: false as const,
+      reasoningEffort: config.model?.reasoning_effort, presetInstructions: undefined, agentHost: undefined,
+    };
+  }
+
+  async #prepareTurn(turn: TurnRequest, callbacks: TurnCallbacks) {
+    const config = await this.#runtime.config.get();
+    const policy: TurnPolicy = this.#options.policy ? await this.#options.policy(turn, config) : { guest: false };
+    if (turn.accountId !== turn.session.account_id) throw new Error("Chat account mismatch");
+    if (policy.guest && policy.isolated) return this.#isolatedTurn(turn, config, policy);
+    if (turn.accountId !== "default" || turn.session.user_id === "member") throw new Error("Isolated chat policy required");
+
     const { guest } = policy;
     const request = guest ? { ...turn, enabledToolsets: [] } : turn;
-    const isolated = guest && policy.isolated;
-    const ctx = await this.getContext(turn.profile, isolated);
-    const slash = isolated ? null : await this.#handleSlashCommand(request, ctx, policy);
+    const ctx = await this.getContext();
+    const slash = await this.#handleSlashCommand(request, ctx, policy);
     if (slash) return { reply: slash };
     if (!guest) await this.#loadNamedSkills(request, ctx);
     const { pick, preset } = await this.#models.turnPreset(request, ctx, guest);
-    const routes = isolated
-      ? this.#models.resolveRoutes(ctx).filter(isCompletionRoute)
-      : this.#models.resolveRoutes(ctx, pick.provider, pick.model);
-    if (routes.length === 0) {
-      const text = isolated ? "This chat needs an API model configured by the owner." : "no model provider is configured yet. check .env, auth.json, or claude-logins.";
-      return { reply: { text, outcome: "failure" as const } };
-    }
-    return { ctx, policy, request, isolated, pick, preset, routes };
-  }
-
-  async runTurn(turn: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
-    const prepared = await this.#prepareTurn(turn);
-    if (prepared.reply) return prepared.reply;
-    const { ctx, policy, request, isolated, pick, preset, routes } = prepared;
-    const { guest } = policy;
+    const routes = this.#models.resolveRoutes(ctx, pick.provider, pick.model);
+    if (!routes.length) return { reply: { text: "no model provider is configured yet. check .env, auth.json, or claude-logins.", outcome: "failure" as const } };
     const cwd = request.workdir || request.session.cwd || ctx.config.terminal?.cwd || process.cwd();
     // Read every turn rather than frozen in the prompt snapshot, so a later rule from the requester applies.
     const systemPrompt = [await span("build prompt", () => this.#sessionPrompt(request, ctx, policy)), guest ? "" : policy.turnInstructions].filter(Boolean).join("\n\n");
@@ -458,30 +465,41 @@ export class CoreAgent implements CoreFacade {
     const speed = await span("read chat settings", () => this.#models.sessionSpeed(ctx, request.session.id, pick.speed));
     await this.#models.applyRouteOptions(ctx, routes, speed);
     const specs = this.#toolSpecs(request, ctx, ctx.tools.registry.specs(), policy);
-    const callable = new Set(specs.map(spec => spec.name));
+    return {
+      ctx, request, policy, routes, tools: ctx.tools.registry, specs, isolated: false, cwd, systemPrompt, reasoningEffort,
+      presetInstructions: this.#models.instructionsFor(preset, routes[0]!),
+      handoff: await this.#handoffFor(request, ctx, guest),
+      agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, cwd, callbacks, policy) : undefined,
+    };
+  }
 
-    const handoff = await this.#handoffFor(request, ctx, guest);
+  async runTurn(turn: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
+    const prepared = await this.#prepareTurn(turn, callbacks);
+    if (prepared.reply) return prepared.reply;
+    const { ctx, request, policy, routes, tools, specs, isolated, cwd, systemPrompt, reasoningEffort, handoff } = prepared;
+    const { guest } = policy;
+    const callable = new Set(specs.map(spec => spec.name));
     let roundText = "";
-    this.#activeAsks.set(request.session.id, callbacks.ask);
+    if (!isolated) this.#activeAsks.set(request.session.id, callbacks.ask);
     try {
       const result = await runAgentTurn({
         store: this.#runtime.store,
         sessionId: request.session.id,
         routes,
         systemPrompt,
-        presetInstructions: this.#models.instructionsFor(preset, routes[0]!),
+        presetInstructions: prepared.presetInstructions,
         tools: specs,
-        agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, cwd, callbacks, policy) : undefined,
+        agentHost: prepared.agentHost,
         executor: {
           // Enforce the guest allowlist even for calls the model invented. Owners may invoke deferred tools directly.
-          execute: (call: ToolCall, toolCtx) => !guest || (callable.has(call.name) && (!isolated || ctx.tools.registry.get(call.name)?.source === "builtin"))
-            ? ctx.tools.registry.call(call.name, call.arguments, toolCtx)
+          execute: (call: ToolCall, toolCtx) => !guest || callable.has(call.name)
+            ? tools.call(call.name, call.arguments, toolCtx)
             : Promise.resolve({ error: `"${call.name}" isn't available here` }),
         },
         toolContext: {
           restricted: isolated,
-          profileName: request.profile,
-          profileHome: request.profileHome,
+          accountId: request.accountId,
+          rootHome: request.rootHome,
           cwd,
           platform: request.session.source,
           chatId: request.session.chat_id ?? request.session.id,
@@ -530,43 +548,50 @@ export class CoreAgent implements CoreFacade {
       }
       return { text: result.text, outcome, persisted: true };
     } finally {
-      this.#activeAsks.delete(request.session.id);
-      ctx.registry.claude.warmer.endTurn(request.session.id);
+      if (!isolated) {
+        this.#activeAsks.delete(request.session.id);
+        ctx.registry.claude.warmer.endTurn(request.session.id);
+      }
     }
   }
 
   // Provider, model, and MCP delegation
 
-  usage(profile: string, provider?: string) { return this.#providers.usage(profile, provider); }
-  useReset(profile: string, provider: string, account: string, force: boolean, grant: string) { return this.#providers.useReset(profile, provider, account, force, grant); }
-  providers(profile: string) { return this.#providers.providers(profile); }
-  setCustomProvider(profile: string, body: unknown) { return this.#providers.setCustomProvider(profile, body); }
-  setProviderKey(profile: string, slug: string, value: string) { return this.#providers.setProviderKey(profile, slug, value); }
-  removeProviderKey(profile: string, slug: string) { return this.#providers.removeProviderKey(profile, slug); }
+  usage(provider?: string) { return this.#providers.usage(provider); }
+  useReset(provider: string, account: string, force: boolean, grant: string) { return this.#providers.useReset(provider, account, force, grant); }
+  providers() { return this.#providers.providers(); }
+  setCustomProvider(body: unknown) { return this.#providers.setCustomProvider(body); }
+  setProviderKey(slug: string, value: string) { return this.#providers.setProviderKey(slug, value); }
+  removeProviderKey(slug: string) { return this.#providers.removeProviderKey(slug); }
 
-  models(profile: string, forceRefresh = false) { return this.#models.models(profile, forceRefresh); }
-  model(profile: string) { return this.#models.model(profile); }
-  modelOptions(profile: string, provider: string, model: string) { return this.#models.modelOptions(profile, provider, model); }
-  setModelOptions(profile: string, body: unknown) { return this.#models.setModelOptions(profile, body); }
-  sessionModel(profile: string, sessionId: string) { return this.#models.sessionModel(profile, sessionId); }
-  setSessionModel(profile: string, sessionId: string, body: unknown) { return this.#models.setSessionModel(profile, sessionId, body); }
+  models(forceRefresh = false) { return this.#models.models(forceRefresh); }
+  model() { return this.#models.model(); }
+  async memberModel() {
+    const ctx = this.#getModelContext(await this.#runtime.config.get());
+    const route = ctx.registry.routes().find(isCompletionRoute);
+    return route ? { provider: route.provider, model: route.model } : null;
+  }
+  modelOptions(provider: string, model: string) { return this.#models.modelOptions(provider, model); }
+  setModelOptions(body: unknown) { return this.#models.setModelOptions(body); }
+  sessionModel(sessionId: string) { return this.#models.sessionModel(sessionId); }
+  setSessionModel(sessionId: string, body: unknown) { return this.#models.setSessionModel(sessionId, body); }
 
-  mcpServers(profile: string) { return this.#mcp.mcpServers(profile); }
-  mcpAdd(profile: string, body: unknown) { return this.#mcp.mcpAdd(profile, body); }
-  mcpSetEnabled(profile: string, name: string, enabled: boolean) { return this.#mcp.mcpSetEnabled(profile, name, enabled); }
-  mcpRemove(profile: string, name: string) { return this.#mcp.mcpRemove(profile, name); }
-  mcpTest(profile: string, name: string) { return this.#mcp.mcpTest(profile, name); }
-  mcpSetTools(profile: string, name: string, tools: string[], on: string[]) { return this.#mcp.mcpSetTools(profile, name, tools, on); }
-  mcpStartSignin(profile: string, name: string, redirectUri: string) { return this.#mcp.mcpStartSignin(profile, name, redirectUri); }
+  mcpServers() { return this.#mcp.mcpServers(); }
+  mcpAdd(body: unknown) { return this.#mcp.mcpAdd(body); }
+  mcpSetEnabled(name: string, enabled: boolean) { return this.#mcp.mcpSetEnabled(name, enabled); }
+  mcpRemove(name: string) { return this.#mcp.mcpRemove(name); }
+  mcpTest(name: string) { return this.#mcp.mcpTest(name); }
+  mcpSetTools(name: string, tools: string[], on: string[]) { return this.#mcp.mcpSetTools(name, tools, on); }
+  mcpStartSignin(name: string, redirectUri: string) { return this.#mcp.mcpStartSignin(name, redirectUri); }
   mcpSignin(flowId: string) { return this.#mcp.mcpSignin(flowId); }
   mcpCancelSignin(flowId: string) { return this.#mcp.mcpCancelSignin(flowId); }
   mcpOauthCallback(name: string, code: string | null, state: string | null, error: string | null, iss: string | null) { return this.#mcp.mcpOauthCallback(name, code, state, error, iss); }
 
   // Chat names
 
-  async nameChat(profile: string, session: TurnRequest["session"], text: string): Promise<string | null> {
-    if (!text.trim()) return null;
-    const ctx = await this.getContext(profile);
+  async nameChat(session: TurnRequest["session"], text: string): Promise<string | null> {
+    if (!text.trim() || session.account_id !== "default" || session.user_id === "member") return null;
+    const ctx = await this.getContext();
     const pick = this.#models.turnModel({ session }, ctx);
     let name = "";
     // No sessionId: it would cancel the chat's own cache keep-alives.
@@ -587,8 +612,8 @@ export class CoreAgent implements CoreFacade {
 
   // Commands, background processes, and shutdown
 
-  async commands(profile: string): Promise<CommandInfo[]> {
-    const ctx = await this.getContext(profile);
+  async commands(): Promise<CommandInfo[]> {
+    const ctx = await this.getContext();
     const skillCommands: CommandInfo[] = ctx.skills.list().map((s) => ({
       name: s.name,
       description: s.description,
@@ -597,8 +622,8 @@ export class CoreAgent implements CoreFacade {
     return [...BUILTIN_COMMANDS, ...skillCommands];
   }
 
-  async processes(profile: string, sessionId: string): Promise<unknown[]> {
-    const ctx = await this.getContext(profile);
+  async processes(sessionId: string): Promise<unknown[]> {
+    const ctx = await this.getContext();
     return ctx.tools.terminal
       .list()
       .filter((p) => p.sessionId === sessionId)
@@ -616,8 +641,8 @@ export class CoreAgent implements CoreFacade {
       }));
   }
 
-  async processLog(profile: string, sessionId: string, procId: string, lines = 200): Promise<unknown> {
-    const ctx = await this.getContext(profile);
+  async processLog(sessionId: string, procId: string, lines = 200): Promise<unknown> {
+    const ctx = await this.getContext();
     const proc = ctx.tools.terminal.get(procId);
     if (!proc || proc.sessionId !== sessionId) return null;
     const redacted = ctx.tools.terminal.redact(proc.output);
@@ -627,14 +652,8 @@ export class CoreAgent implements CoreFacade {
 
   async shutdown(): Promise<void> {
     this.signIns.shutdown();
-    for (const ctx of this.#contexts.values()) {
-      ctx.tools.shutdown();
-      await ctx.registry.close().catch(() => undefined);
-      await ctx.mcp.shutdown().catch(() => undefined);
-    }
-    this.#contexts.clear();
-    this.#auth = null;
-    this.#claudePool = null;
+    await this.#reloadContext();
+    this.#modelContext = undefined;
   }
 }
 

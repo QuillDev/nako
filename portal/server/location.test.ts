@@ -24,7 +24,6 @@ function setup() {
   const tracker = new LocationTracker(store, hub, clock);
   const app = portal(origin, locationRoutes(store, origin, tracker));
   const local = localApp("secret-local-token", {
-    store,
     stateDb: {} as StateDbPool,
     hub: hub as unknown as HubApi,
     groups: {} as GroupHandlers,

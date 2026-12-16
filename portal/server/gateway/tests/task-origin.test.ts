@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAgentFacade } from "../facade.ts";
-import { ensureProfileDirs } from "../../../../agent/src/config/index.ts";
+import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { NakoRuntime } from "../runtime.ts";
 import { readThreadPage } from "../../../../agent/src/transcript/thread-page.ts";
@@ -40,7 +40,7 @@ function sse(steps: Step[]): Response {
 async function setup(answer: (last: string) => Step[]) {
   const root = mkdtempSync(join(tmpdir(), "nako-origin-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
-  ensureProfileDirs(root);
+  ensureRootDirs(root);
   writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
   const systems: string[] = [];
   const fetch = async (_url: unknown, options?: { body?: string }) => {
@@ -52,8 +52,8 @@ async function setup(answer: (last: string) => Step[]) {
   const slack = { failNext: 0 };
   const steered: string[] = [];
   const db = await openDatabase(":memory:");
-  const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
-  await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
+  const runtime = new NakoRuntime({ rootHome: root, database: db });
+  await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
   runtime.facade = createAgentFacade(runtime, {
     connectMcp: false, fetch: fetch as never, agyCommand: null,
     onSendMessage: async ({ target, message }) => {

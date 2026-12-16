@@ -5,7 +5,7 @@ export const driveSync = defineModule({
   title: "Google Drive Document Sync",
   settings: documentSettings,
   start: async (ctx) => {
-    scheduleDocuments(ctx, (env) => driveProvider(ctx.profileHome, env));
+    scheduleDocuments(ctx, (env) => driveProvider(ctx.rootHome, env));
     return {};
   },
 });

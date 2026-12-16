@@ -10,15 +10,15 @@ export * from "../../../agent/src/agent/runtime.ts";
 
 export interface AgentRuntimeFacade extends CoreFacade {
   /** Whether Nako should answer a Slack message; null when the judge couldn't decide. */
-  judgeSlack?: (profile: string, input: SlackJudgeInput) => Promise<SlackVerdict | null>;
+  judgeSlack?: (input: SlackJudgeInput) => Promise<SlackVerdict | null>;
   /** The preset the Slack judge runs on (none means each chat's own model) and the names Nako goes by in Slack. */
-  slackJudge?: (profile: string) => Promise<{ presetId?: string; names: string[] }>;
-  setSlackJudge?: (profile: string, body: unknown) => Promise<void>;
+  slackJudge?: () => Promise<{ presetId?: string; names: string[] }>;
+  setSlackJudge?: (body: unknown) => Promise<void>;
   /** Whether Nako should act on a Drive comment; null when the judge couldn't decide. */
-  judgeComment?: (profile: string, input: { sessionId: string; instructions: string; text: string }) => Promise<SlackVerdict | null>;
+  judgeComment?: (input: { sessionId: string; instructions: string; text: string }) => Promise<SlackVerdict | null>;
   /** The preset the Drive comment judge runs on; no preset means it uses the home thread's model. */
-  commentJudge?: (profile: string) => Promise<{ presetId?: string }>;
-  setCommentJudge?: (profile: string, body: unknown) => Promise<void>;
+  commentJudge?: () => Promise<{ presetId?: string }>;
+  setCommentJudge?: (body: unknown) => Promise<void>;
 }
 
 /** `sessionId` is null while the message has no chat yet; `chatId` is the one it would get. */
@@ -40,18 +40,23 @@ export class NakoRuntime extends CoreRuntime {
     this.access = new AccessStore(this.store);
   }
 
-  // Steering an active turn skips the facade, so check before saving files, joining or relaying.
-  override async acceptInbound(message: InboundMessage, sink?: TurnSink) {
-    const profile = message.profile ?? this.profile;
-    if (await memberChat(this, profile, message.platform, message.userId ?? null, message.chatId)) {
+  // Steering skips the facade. Check before saving files, joining locally or relaying.
+  async checkInbound(message: InboundMessage) {
+    const accountId = message.accountId ?? "default";
+    const member = await memberChat(this, accountId, message.platform, message.userId ?? null, message.chatId);
+    if (member) {
       const command = message.text.trim();
-      if (!message.profile || message.files?.length || message.sender || message.workdir || message.provider || message.model || message.preset ||
-          message.enabledToolsets || message.reasoningEffort ||
+      if (message.files?.length || message.sender || message.workdir || message.provider || message.model || message.preset ||
+          message.enabledToolsets || message.reasoningEffort || (message.trigger && message.trigger !== "message") ||
           (command !== "/stop" && /^(?:\/|!model(?:\s|$))/.test(command))) throw new Error("Send text only");
-      const session = await this.findChat("portal", message.chatId, profile);
-      if (session && (session.user_id !== "member" || session.hidden)) throw new Error("Member chat unavailable");
+      const session = await this.findChat(message.platform, message.chatId, accountId);
+      if (session?.hidden) throw new Error("Member chat unavailable");
     }
-    return super.acceptInbound({ ...message, profile }, sink);
+  }
+
+  override async acceptInbound(message: InboundMessage, sink?: TurnSink) {
+    await this.checkInbound(message);
+    return super.acceptInbound(message, sink);
   }
 
   protected override sourcePolicy(platform: string) {

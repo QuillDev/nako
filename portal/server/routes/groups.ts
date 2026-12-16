@@ -8,11 +8,9 @@ import type { Hub } from "../hub/api.ts";
 import { STATUS_DONE, STATUS_IDLE, STATUS_NEEDS_YOU, STATUS_WAITING, STATUS_WORKING, cleanSnippet, fallbackThreadStatus, isBackgroundThread, sortThreads, summarizeCounts, type GroupInspector } from "../overview/overview.ts";
 import { json, readBody, readJson, type Handler } from "../reply.ts";
 import type { StateDbPool } from "../state-db.ts";
-import type { Store } from "../store/store.ts";
 import { SESSION_ID } from "../../../agent/src/transcript/transcript.ts";
 
 export type GroupDeps = {
-  store: Store;
   stateDb: StateDbPool;
   hub: Hub;
   inspector: GroupInspector | null;
@@ -34,10 +32,9 @@ export function connected<T extends Pick<Hub, "connected">>(hub: T) {
   return hub;
 }
 
-export function groupHandlers({ store, stateDb, hub, inspector, chatRefs, readOnly, clock }: GroupDeps) {
+export function groupHandlers({ stateDb, hub, inspector, chatRefs, readOnly, clock }: GroupDeps) {
   const refs = chatRefs ?? chatRefsForHub(hub);
   const requestSessions = () => new Set([...hub.requests.values()].map((r) => r.session).filter(Boolean));
-  const activeProfile = () => String(store.meta("profile", "default") || "default");
 
   function fallbackStatus(row: Record<string, unknown>, explicit: unknown = null, archived = false) {
     const sid = String(row.id ?? "");
@@ -254,8 +251,8 @@ export function groupHandlers({ store, stateDb, hub, inspector, chatRefs, readOn
     const composed = inheritGoal && raw.goal ? `[Group goal: ${raw.name}]\n${raw.goal}\n\n${text}` : text;
     if (dryRun) return json({ dry_run: true, read_only: readOnly, group: await refs.resolveGroup(raw), title, composed_text: composed });
     const live = connected(hub);
-    const spawn = !new URL(request.url).pathname.startsWith("/api/") || body.preset ? await portalState.spawnPick(body, activeProfile()) : null;
-    const created = await live.create(composed, [], title, null, false, false, body.from || null, spawn?.pick ?? null, spawn?.profile ?? null);
+    const spawn = !new URL(request.url).pathname.startsWith("/api/") || body.preset ? await portalState.spawnPick(body) : null;
+    const created = await live.create(composed, [], title, null, false, false, body.from || null, spawn?.pick ?? null);
     const chat = await live.backend("chat_of", created.session);
     if (typeof chat === "string" && chat) await portalState.setChatGroup(chat, raw.id);
     await changed();

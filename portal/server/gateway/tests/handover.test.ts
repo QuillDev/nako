@@ -130,7 +130,7 @@ async function setup<P extends FakePortal | TestHub>(makePortal: () => P, routed
   cleanups.push(() => { model.stop(true); portal.server.stop(true); });
   writeFileSync(join(home, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
   const initDb = await openDatabase(join(home, "state.db"));
-  await new ConfigStore(new SessionStore(initDb)).set("default", {
+  await new ConfigStore(new SessionStore(initDb)).set({
     model: { provider: "anthropic", default: "claude-sonnet-5-5", base_url: model.url.origin },
   });
   await initDb.close();

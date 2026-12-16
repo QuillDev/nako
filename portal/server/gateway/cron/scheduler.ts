@@ -1,5 +1,5 @@
 /**
- * Runs a profile's scheduled jobs from `<profileHome>/cron/jobs.json`, the same file Nako keeps:
+ * Runs scheduled jobs from `<rootHome>/cron/jobs.json`, the same file Nako keeps:
  * `{jobs: [...], updated_at}`, each job with a schedule of kind "cron" (5-field expression),
  * "interval" (every N minutes) or "once" (an ISO time). Unknown job fields are kept as they are.
  *
@@ -17,7 +17,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync,
 import { extname, isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { slackSilenceHint } from "../transports/slack-silence.ts";
-import { loadProfileEnv } from "../../../../agent/src/config/index.ts";
+import { loadEnv } from "../../../../agent/src/config/index.ts";
 
 const FIELD_RANGES = [
   { min: 0, max: 59 },
@@ -344,7 +344,7 @@ export type CronRunResult = { text: string; ok: boolean; skipped?: boolean; noCh
 export type CronRunner = (job: CronJob, prompt: string) => Promise<CronRunResult>;
 
 export type CronSchedulerOptions = {
-  profileHome: string;
+  rootHome: string;
   run: CronRunner;
   /** Read at each delivery, so a platform that connects later is reachable. */
   deliverers?: Record<string, Deliverer> | (() => Record<string, Deliverer>);
@@ -371,7 +371,7 @@ export function nextRunAfter(schedule: CronSchedule, after: Date, timeZone?: str
 
 export class CronScheduler {
   readonly jobsPath: string;
-  readonly #profileHome: string;
+  readonly #rootHome: string;
   readonly #run: CronRunner;
   readonly #liveDeliverers: () => Record<string, Deliverer>;
   readonly #loadSkill?: (name: string) => string | null;
@@ -385,8 +385,8 @@ export class CronScheduler {
   readonly #runningJobs = new Set<string>();
 
   constructor(options: CronSchedulerOptions) {
-    this.#profileHome = options.profileHome;
-    this.jobsPath = join(options.profileHome, "cron", "jobs.json");
+    this.#rootHome = options.rootHome;
+    this.jobsPath = join(options.rootHome, "cron", "jobs.json");
     this.#run = options.run;
     const deliverers = options.deliverers ?? {};
     this.#liveDeliverers = typeof deliverers === "function" ? deliverers : () => deliverers;
@@ -457,7 +457,7 @@ export class CronScheduler {
     if (!job) return;
     change(job);
     file.updated_at = iso(this.#now());
-    mkdirSync(join(this.#profileHome, "cron"), { recursive: true, mode: 0o700 });
+    mkdirSync(join(this.#rootHome, "cron"), { recursive: true, mode: 0o700 });
     const tmp = `${this.jobsPath}.tmp.${process.pid}`;
     writeFileSync(tmp, `${JSON.stringify(file, null, 2)}\n`, { mode: 0o600 });
     renameSync(tmp, this.jobsPath);
@@ -520,7 +520,7 @@ export class CronScheduler {
   }
 
   #latestOutputFor(jobId: string): string | null {
-    const dir = join(this.#profileHome, "cron", "output", jobId);
+    const dir = join(this.#rootHome, "cron", "output", jobId);
     if (!existsSync(dir)) return null;
     const files = readdirSync(dir)
       .filter((f) => f.endsWith(".md") && f !== MONITOR_SNAPSHOT_FILE)
@@ -535,7 +535,7 @@ export class CronScheduler {
   }
 
   #archiveRun(job: CronJob, now: Date, text: string): void {
-    const dir = join(this.#profileHome, "cron", "output", job.id);
+    const dir = join(this.#rootHome, "cron", "output", job.id);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const header = `# Cron Job: ${job.name ?? job.id}\n\n**Job ID:** ${job.id}\n**Run Time:** ${iso(now)}\n\n## Response\n\n`;
     writeFileSync(join(dir, `${iso(now).replaceAll(":", "-")}.md`), `${header}${text}\n`, { mode: 0o600 });
@@ -577,7 +577,7 @@ export class CronScheduler {
     const hash = sha256(monOut);
     const prevHash = job.monitor_state?.hash ?? null;
     if (prevHash && prevHash === hash) return { skip: true };
-    const snapPath = join(this.#profileHome, "cron", "output", job.id, MONITOR_SNAPSHOT_FILE);
+    const snapPath = join(this.#rootHome, "cron", "output", job.id, MONITOR_SNAPSHOT_FILE);
     const prevOutput = existsSync(snapPath) ? readFileSync(snapPath, "utf8") : "";
     const capped = monOut.length > MAX_CONTEXT_CHARS ? `${monOut.slice(0, MAX_CONTEXT_CHARS)}\n... [output truncated]` : monOut;
     const diff = prevHash ? buildMonitorDiff(prevOutput, monOut) : "";
@@ -655,7 +655,7 @@ export class CronScheduler {
   ): void {
     const finishedAt = this.#now();
     if (monitorCommit) {
-      const dir = join(this.#profileHome, "cron", "output", job.id);
+      const dir = join(this.#rootHome, "cron", "output", job.id);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       writeFileSync(join(dir, MONITOR_SNAPSHOT_FILE), monitorCommit.output, { mode: 0o600 });
     }
@@ -694,17 +694,17 @@ export class CronScheduler {
   }
 
   async #runScript(script: string, workdir?: string): Promise<string> {
-    const path = isAbsolute(script) ? script : join(this.#profileHome, "scripts", script);
+    const path = isAbsolute(script) ? script : join(this.#rootHome, "scripts", script);
     if (!existsSync(path)) throw new Error(`The job's script ${path} doesn't exist`);
     const ext = extname(path);
     const cmd = ext === ".py" ? ["python3", path] : ext === ".sh" ? ["bash", path] : [path];
-    const cwd = workdir && existsSync(workdir) && statSync(workdir).isDirectory() ? workdir : this.#profileHome;
-    const profileEnv = loadProfileEnv(this.#profileHome);
+    const cwd = workdir && existsSync(workdir) && statSync(workdir).isDirectory() ? workdir : this.#rootHome;
+    const fileEnv = loadEnv(this.#rootHome);
     const env: Record<string, string> = {};
     for (const [k, v] of Object.entries(process.env)) if (v !== undefined) env[k] = v;
-    for (const [k, v] of Object.entries(profileEnv)) if (v !== undefined) env[k] = v;
-    env.HERMES_HOME = this.#profileHome;
-    env["NAKO_HOME"] = this.#profileHome;
+    for (const [k, v] of Object.entries(fileEnv)) if (v !== undefined) env[k] = v;
+    env.HERMES_HOME = this.#rootHome;
+    env["NAKO_HOME"] = this.#rootHome;
     const proc = Bun.spawn(cmd, { cwd, env, stdout: "pipe", stderr: "pipe", timeout: SCRIPT_TIMEOUT_MS });
     const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
     if (code !== 0) throw new Error(`${script} exited ${code}: ${stderr.trim().slice(-500)}`);

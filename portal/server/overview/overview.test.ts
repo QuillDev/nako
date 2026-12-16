@@ -115,7 +115,7 @@ test("group overview, group list, and sessions ignore stale saved working in bot
   // 1. Inspector path (normal operation reading state.db messages).
   const inspector = new GroupInspector(stateDb, { clock: () => now });
   const appWithInspector = portal(origin, {
-    ...groupRoutes(groupHandlers({ store, stateDb, hub: hubApi, inspector, readOnly: false, clock: () => now }), signedIn),
+    ...groupRoutes(groupHandlers({ stateDb, hub: hubApi, inspector, readOnly: false, clock: () => now }), signedIn),
     ...sessionsRoutes(store, origin, hub, new ShownFiles(() => now), { stateDb, inspector }),
   });
 
@@ -159,7 +159,7 @@ test("group overview, group list, and sessions ignore stale saved working in bot
 
   // 2. Fallback path (when inspector is unavailable).
   const appFallback = portal(origin, {
-    ...groupRoutes(groupHandlers({ store, stateDb, hub: hubApi, inspector: null, readOnly: false, clock: () => now }), signedIn),
+    ...groupRoutes(groupHandlers({ stateDb, hub: hubApi, inspector: null, readOnly: false, clock: () => now }), signedIn),
     ...sessionsRoutes(store, origin, hub, new ShownFiles(() => now), { stateDb, inspector: null }),
   });
 

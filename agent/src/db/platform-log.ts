@@ -15,7 +15,6 @@ import type { SessionStore } from "./sessions.ts";
 export type PlatformEventKind = "message" | "edited" | "deleted" | "decision" | "sent" | "reaction_added" | "reaction_removed";
 
 export type PlatformEvent = {
-  profile: string;
   platform: string;
   kind: PlatformEventKind;
   channel: string;
@@ -45,7 +44,7 @@ export class PlatformLog {
   async record(event: PlatformEvent): Promise<void> {
     try {
       await this.#store.db.insertInto("platform_events").values({
-        at: Date.now() / 1000, profile: event.profile, platform: event.platform, kind: event.kind, channel: event.channel,
+        at: Date.now() / 1000, profile: "default", platform: event.platform, kind: event.kind, channel: event.channel,
         message_id: event.messageId ?? null, thread_id: event.threadId ?? null, user_id: event.userId ?? null,
         user_name: event.userName ?? null, text: event.text ?? null, detail: event.detail ?? null, reason: event.reason ?? null,
         target_id: event.targetId ?? null, session_id: event.sessionId ?? null,
@@ -57,12 +56,12 @@ export class PlatformLog {
   }
 
   /** Adds or replaces one item an integration keeps searchable; only items added this way are ever replaced. */
-  async putItem(profile: string, item: ContextItem): Promise<void> {
+  async putItem(item: ContextItem): Promise<void> {
     const values = {
       user_id: item.userId ?? null, user_name: item.userName ?? null, text: item.text, thread_id: item.thread ?? null,
       session_id: item.sessionId ?? null, raw: item.raw === undefined ? null : JSON.stringify(item.raw),
     };
-    const key = { profile, platform: item.source, channel: item.channel, message_id: item.id, kind: "context_item" };
+    const key = { profile: "default", platform: item.source, channel: item.channel, message_id: item.id, kind: "context_item" };
     await this.#store.db.transaction().execute(async trx => {
       // SQLite serializes writers. On Postgres also serialize the first two puts of a new key.
       if (this.#store.kind === "postgres") await sql`SELECT pg_advisory_xact_lock(hashtext(${JSON.stringify(key)}))`.execute(trx);
@@ -75,15 +74,15 @@ export class PlatformLog {
   }
 
   /** Takes an item added with putItem out of search; transport history is never removed. */
-  async removeItem(profile: string, source: string, channel: string, id: string): Promise<void> {
+  async removeItem(source: string, channel: string, id: string): Promise<void> {
     await this.#store.db.deleteFrom("platform_events").where(eb => eb.and({
-      profile, platform: source, channel, message_id: id, kind: "context_item",
+      profile: "default", platform: source, channel, message_id: id, kind: "context_item",
     })).execute();
   }
 
   /** Rows matching every filter given, newest first by when they happened; `before` pages back from a row id. */
-  async query(profile: string, filters: LogFilters = {}): Promise<LogRow[]> {
-    let q = this.#store.db.selectFrom("platform_events").selectAll().where("profile", "=", profile);
+  async query(filters: LogFilters = {}): Promise<LogRow[]> {
+    let q = this.#store.db.selectFrom("platform_events").selectAll().where("profile", "=", "default");
     if (filters.platform) q = q.where("platform", "in", [filters.platform].flat());
     if (filters.channel) q = q.where("channel", "=", filters.channel);
     if (filters.thread) q = q.where((eb) => eb.or([eb("thread_id", "=", filters.thread!), eb("message_id", "=", filters.thread!)]));
@@ -102,9 +101,9 @@ export class PlatformLog {
   }
 
   /** One message with everything about it: the message, its edits and deletes, decisions, replies and reactions, oldest first. */
-  async message(profile: string, platform: string, channel: string, messageId: string): Promise<LogRow[]> {
+  async message(platform: string, channel: string, messageId: string): Promise<LogRow[]> {
     const rows = await this.#store.db.selectFrom("platform_events").selectAll()
-      .where("profile", "=", profile).where("platform", "=", platform).where("channel", "=", channel)
+      .where("profile", "=", "default").where("platform", "=", platform).where("channel", "=", channel)
       .where((eb) => eb.or([eb("message_id", "=", messageId), eb("target_id", "=", messageId)]))
       .orderBy("at", "asc").orderBy("id", "asc").limit(500).execute();
     return rows.map(logRow);
@@ -127,7 +126,7 @@ export type ContextItem = {
 /** A stored row without its raw event, with numbers as numbers whichever database it came from. */
 function logRow(row: Omit<Database["platform_events"], "id" | "backfilled"> & { id: unknown; backfilled: unknown }): LogRow {
   return {
-    id: Number(row.id), at: Number(row.at), profile: row.profile, platform: row.platform, kind: row.kind, channel: row.channel,
+    id: Number(row.id), at: Number(row.at), platform: row.platform, kind: row.kind, channel: row.channel,
     message_id: row.message_id, thread_id: row.thread_id, user_id: row.user_id, user_name: row.user_name, text: row.text,
     detail: row.detail, reason: row.reason, target_id: row.target_id, session_id: row.session_id, backfilled: Number(row.backfilled) === 1,
   };
@@ -139,7 +138,7 @@ export type LogFilters = {
 };
 
 export type LogRow = {
-  id: number; at: number; profile: string; platform: string; kind: string; channel: string; message_id: string | null;
+  id: number; at: number; platform: string; kind: string; channel: string; message_id: string | null;
   thread_id: string | null; user_id: string | null; user_name: string | null; text: string | null; detail: string | null;
   reason: string | null; target_id: string | null; session_id: string | null; backfilled: boolean;
 };

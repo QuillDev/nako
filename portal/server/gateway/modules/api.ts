@@ -1,4 +1,6 @@
 /** What a module is and the only way it reaches the core. Modules import from here and their own folder, nothing else. */
+import type { Delegation } from "../delegation/types.ts";
+export type { Delegation };
 import type { z } from "zod";
 import type { AppConfig } from "../../../../agent/src/config/index.ts";
 import type { AccessList } from "../../../../agent/src/db/access.ts";
@@ -154,6 +156,7 @@ export type NakoModule<T extends z.ZodObject = z.ZodObject> = {
   validate?: (ctx: ModuleActions<z.output<T>>, config: AppConfig) => string | null;
   mcp?: (ctx: ModuleActions<z.output<T>>, config: AppConfig, enabled: boolean) => ModuleMcpServer;
   tools?: (ctx: ModuleActions<z.output<T>>) => RegisteredTool[];
+  delegatedTools?: (ctx: ModuleActions<z.output<T>>, scope: Delegation) => RegisteredTool[];
   /** What Portal's own pages can ask of it. */
   methods?: (ctx: ModuleActions<z.output<T>>, config: AppConfig) => Record<string, (...args: unknown[]) => Promise<unknown>>;
   /** Text added to the system prompt of a chat; the module checks the chat's source itself. */

@@ -126,7 +126,7 @@ test("after a handover each message is answered once by the new Nako, the old on
   slack.say("C1", "10.0", "follow-up", "9.0");
   await until(() => slack.posts.length === 1);
   expect(slack.posts[0]).toEqual({ channel: "C1", text: "reply 1", thread_ts: "9.0" });
-  expect(await runtime.findChat("slack", "C1:8.0")).not.toBeNull();
+  expect((await runtime.findChat("slack", "C1:8.0:team:U123"))?.user_id).toBe("U123");
 
   const handed = old.suspend();
   await until(() => slack.sockets.length === 0);

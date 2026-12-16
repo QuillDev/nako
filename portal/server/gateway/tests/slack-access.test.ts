@@ -36,6 +36,7 @@ test("someone without access hears once who can let them in; the owner hears who
     homeChannel: "CHOME", freeResponseChannels: ["CFREE"] };
   await runtime.access.add("slack-users", ["UOWNER"]);
   await runtime.access.add("slack-admins", ["UOWNER"]);
+  await runtime.config.set({ modules: { slack: { enabled: true } } });
   let slack = new SlackTransport(slackHost(runtime), options);
   let n = 0;
   const send = (event: Record<string, unknown>) =>

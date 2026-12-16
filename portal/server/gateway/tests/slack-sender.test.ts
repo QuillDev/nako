@@ -13,7 +13,7 @@ async function until(check: () => boolean) {
   throw new Error("Slack did not deliver the message to the agent");
 }
 
-test("every Slack message the agent sees names its real sender, and so does the thread it joins", async () => {
+test("every Slack message names its real sender without importing other people’s messages", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-slack-sender-"));
   const prompts: string[] = [];
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), facade: {
@@ -36,7 +36,9 @@ test("every Slack message the agent sees names its real sender, and so does the 
       return Response.json({ ok: true, ts: `${Date.now()}` });
     }, websocket: { open(ws) { sockets = [...sockets, ws]; ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
   });
+  await runtime.config.set({ modules: { slack: { enabled: true } } });
   const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}`, freeResponseChannels: ["CFREE"] });
+  await runtime.access.add("slack-users", ["UOWNER", "UCOWORKER", "BSENTRY"]);
   const cases: Array<[Record<string, unknown>, string]> = [
     [{ user: "UCOWORKER", channel: "D1", channel_type: "im", text: "hi", ts: "1.0" }, "[Slack: from <@UCOWORKER> (Jules); DM D1; you are <@UBOT>]"],
     [{ user: "UCOWORKER", channel: "D1", channel_type: "im", text: "in a dm thread", ts: "1.1", thread_ts: "1.0" }, "[Slack: from <@UCOWORKER> (Jules); DM D1; you are <@UBOT>]"],
@@ -56,7 +58,7 @@ test("every Slack message the agent sees names its real sender, and so does the 
       await until(() => prompts.length > i);
     }
     expect(prompts.map((p) => p.split("\n")[0])).toEqual(cases.map(([, origin]) => origin));
-    expect(prompts.at(-1)).toContain("you (bot): vps-4 is in stock\n<@UOWNER> (Alex): nice\n");
+    expect(prompts.at(-1)).not.toContain("nice");
   } finally { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -79,6 +81,7 @@ test("names and ids the model writes around a tag post as one real Slack tag", a
       return Response.json({ ok: true, ts: `${Date.now()}` });
     }, websocket: { open(ws) { sockets = [...sockets, ws]; ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
   });
+  await runtime.config.set({ modules: { slack: { enabled: true } } });
   const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
   try {
     await slack.start(); await until(() => sockets.length === 1);

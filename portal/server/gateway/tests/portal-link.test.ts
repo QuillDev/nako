@@ -129,6 +129,55 @@ async function setup(facade: AgentRuntimeFacade = echoFacade()) {
   return { portal, runtime, link };
 }
 
+describe("PortalLink thread origins", () => {
+  test("an external chat can't become or steer an owner thread, including through a legacy worker", async () => {
+    const { portal, runtime } = await setup();
+    const target = await runtime.ensureChat("portal", "target");
+    const external = await runtime.ensureChat("discord", "channel", { userId: "123" });
+    const worker = await runtime.ensureChat("portal", "worker");
+    await runtime.store.appendMessage({ sessionId: worker.id, role: "user", content: "old brief", sender: { type: "thread", id: external.id } });
+    const live = (await runtime.store.handOff(worker.id))!;
+    const legacy = await runtime.ensureChat("portal", "old");
+    await runtime.store.setKv(`task_origin:${legacy.id}`, JSON.stringify({ replyTo: "slack:C1:1" }));
+    const review = await runtime.ensureChat("portal", "review");
+    await runtime.store.appendMessage({ sessionId: review.id, role: "user", content: "old watch\n\n(review:0123456789abcdef01234567)" });
+    const watcher = await runtime.ensureChat("portal", "watcher");
+    await runtime.store.appendMessage({ sessionId: watcher.id, role: "user", content: "old reply", sender: { type: "process", id: "review-followups" } });
+    const member = await runtime.ensureChat("portal", "other", { userId: "member", accountId: "work" });
+    const adopted = (await runtime.store.handOff((await runtime.ensureChat("portal", "adopted")).id))!;
+    await runtime.store.appendMessage({ sessionId: adopted.id, role: "user", content: "old ask", sender: { type: "user", id: "U1" } });
+    const unknown = await runtime.ensureChat("portal", "unknown");
+    await runtime.store.appendMessage({ sessionId: unknown.id, role: "user", content: "old worker", sender: { type: "thread", id: null } });
+    const send = (id: string) => portal.call("inbound", "target", "continue", [], null, { type: "thread", id });
+    for (const id of [external.id, live.id, legacy.id, review.id, watcher.id, member.id, adopted.id, unknown.id, "gone", ""]) expect((await send(id)).error).toBeDefined();
+    expect(await runtime.store.getMessages(target.id)).toHaveLength(0);
+    expect((await portal.call("adopt", "new", external.id)).error).toBeDefined();
+    expect(await runtime.findChat("portal", "new")).toBeNull();
+    const owner = await runtime.ensureChat("cli", "source");
+    expect((await portal.call("adopt", "new", owner.id)).result).toBe(owner.id);
+    await runtime.store.appendMessage({ sessionId: owner.id, role: "user", content: "new review\n\n(review-owner:0123456789abcdef01234567)" });
+    expect((await send(owner.id)).result).toMatchObject({ delivery: "started" });
+    await portal.waitFor(c => c.call === "turn_finished");
+    expect((await runtime.store.getMessages(target.id))[0]?.sender_id).toBe(owner.id);
+  });
+
+  test("revoking an owner DM also blocks relays from the Portal work it started", async () => {
+    const { portal, runtime } = await setup();
+    await runtime.config.set({ modules: { discord: { enabled: true, settings: { my_account: "123" } } } });
+    await runtime.access.add("discord-users", ["123"]);
+    await runtime.access.add("discord-owners", ["123"]);
+    const owner = await runtime.ensureChat("discord", "123:owner:123", { userId: "123", chatType: "dm" });
+    const worker = await runtime.ensureChat("portal", "worker");
+    const send = (chat: string, id: string) => portal.call("inbound", chat, "continue", [], null, { type: "thread", id });
+    expect((await portal.call("adopt", "new", owner.id)).error).toBeDefined();
+    expect((await send("worker", owner.id)).result).toMatchObject({ delivery: "started" });
+    await portal.waitFor(c => c.call === "turn_finished");
+    await runtime.access.remove("discord-owners", ["123"]);
+    expect((await send("target", worker.id)).error).toBeDefined();
+    expect(await runtime.findChat("portal", "target")).toBeNull();
+  });
+});
+
 describe("PortalLink", () => {
   test("dials /gateway as the bun backend with the server's code and token", async () => {
     const { portal } = await setup();

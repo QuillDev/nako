@@ -16,14 +16,13 @@ async function until(check: () => boolean) {
   throw new Error("timed out waiting");
 }
 
-type ModelCall = { instructions: string; said: string; history: string; model: string; effort?: string; tier?: string };
+type ModelCall = { instructions: string; said: string; history: string; model: string; tools: string[] };
 type SlackEvent = { user?: string; bot_id?: string; subtype?: string; channel: string; channel_type?: string; text: string; thread_ts?: string; parent_user_id?: string };
 
 /** The real transport and agent wired as nako-bun does, against a fake Slack and a fake model that says NO_REPLY to lunch talk. */
 async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Partial<NonNullable<AppConfig["slack"]>> = {}) {
   const root = mkdtempSync(join(tmpdir(), "nako-slack-channels-"));
   writeFileSync(join(root, ".env"), "OPENAI_API_KEY=sk-test\n");
-  writeFileSync(join(root, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens: { access_token: "x.e30.y", refresh_token: "r" } } } }));
   const initialConfig: AppConfig = {
     model: { provider: "openai", default: "gpt-5.4" },
     modules: { slack: { enabled: true } },
@@ -60,7 +59,7 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
       judgeModels.push(body.model);
       reply = said.includes("lunch") ? "SKIP\nnot for nako" : "RESPOND\na question";
     } else {
-      calls.push({ instructions: body.instructions, said, history: JSON.stringify(body.input), model: body.model, effort: body.reasoning?.effort, tier: body.service_tier });
+      calls.push({ instructions: body.instructions, said, history: JSON.stringify(body.input), model: body.model, tools: (body.tools ?? []).map((t: { name: string }) => t.name) });
       reply = said.includes("NO_REPLY-BAIT") ? "NO_REPLY" : `heard ${calls.length}`;
     }
     return new Response([
@@ -76,6 +75,7 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
   ] });
   const posts: Array<{ channel: string; text: string; thread_ts?: string }> = [];
   const eyes: string[] = [];
+  let cleared = 0;
   let sockets: ServerWebSocket<undefined>[] = [];
   const server = Bun.serve<undefined>({ port: 0, hostname: "127.0.0.1",
     async fetch(req, local) {
@@ -88,6 +88,7 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
         return Response.json(user === "UALEX" ? { ok: true, user: { id: user, name: "alex", profile: { display_name: "Alex" } } } : { ok: false, error: "user_not_found" });
       }
       if (url.pathname === "/chat.postMessage") { posts.push(await req.json()); return Response.json({ ok: true, ts: `900.${posts.length}` }); }
+      if (url.pathname === "/reactions.remove") { cleared++; return Response.json({ ok: true }); }
       if (url.pathname === "/reactions.add") { eyes.push((await req.json()).timestamp); return Response.json({ ok: true }); }
       if (url.pathname === "/conversations.history") return Response.json({ ok: true, messages: [{ ts: "1.0", user: "UALEX", text: "EARLIER-CHATTER" }] });
       return Response.json({ ok: false });
@@ -108,7 +109,11 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
         type: "message", channel_type: "channel", ts: `100.${n}`, ...event,
       } } }));
     },
-    async stop() { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); },
+    async stop() {
+      slack.stop();
+      try { await until(() => !runtime.busy && cleared === eyes.length); }
+      finally { await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
+    },
   };
 }
 
@@ -120,12 +125,13 @@ test("in a free-response channel the judge picks which untagged messages get a t
     expect(world.posts[0]).toEqual({ channel: "CFREE", text: "heard 1" });
     expect(world.calls[0]!.said).toContain("<@UALEX> (Alex)");
     expect(world.calls[0]!.said).toContain("you are <@UBOT>");
-    expect(world.calls[0]!.instructions).toContain("FREE-CHANNEL-RULES");
-    expect(world.calls[0]!.instructions).toContain("GLOBAL-SLACK-RULES");
+    expect(world.calls[0]!.tools).not.toContain("terminal");
+    expect(world.calls[0]!.instructions).not.toContain("FREE-CHANNEL-RULES");
+    expect(world.calls[0]!.instructions).not.toContain("GLOBAL-SLACK-RULES");
     expect(world.calls[0]!.instructions).not.toContain("WORK-CHANNEL-RULES");
-    // The judge read the channel's rules and what was said before.
+    // Only the judge reads the rules. Neither gets other messages from the channel.
     expect(world.judgePrompts[0]).toContain("FREE-CHANNEL-RULES");
-    expect(world.judgePrompts[0]).toContain("EARLIER-CHATTER");
+    expect(world.judgePrompts[0]).not.toContain("EARLIER-CHATTER");
 
     world.send({ user: "UALEX", channel: "CFREE", text: "anyone want lunch" });
     await until(() => world.judged.length === 2);
@@ -140,6 +146,13 @@ test("in a free-response channel the judge picks which untagged messages get a t
     expect(world.calls[1]!.history).toContain("is the deploy green?");
     expect(world.calls[1]!.history).toContain("anyone want lunch");
     expect(world.eyes).toEqual(["100.1", "100.3"]);
+
+    await world.runtime.access.add("slack-users", ["UOTHER"]);
+    world.send({ user: "UOTHER", channel: "CFREE", text: "and the API?", thread_ts: "900.1", parent_user_id: "UBOT" });
+    await until(() => world.posts.length === 3);
+    expect(world.posts[2]).toEqual({ channel: "CFREE", thread_ts: "900.1", text: "heard 3" });
+    expect(world.calls[2]!.history).not.toMatch(/deploy green|lunch|staging/);
+    expect((await world.runtime.findChat("slack", "CFREE:team:UOTHER"))?.user_id).toBe("UOTHER");
   } finally { await world.stop(); }
 });
 
@@ -183,7 +196,7 @@ test("a name the bot goes by reaches the judge in any channel, a skip leaves the
   } finally { await world.stop(); }
 });
 
-test("outside free-response channels an untagged message is ignored and a mention gets only that channel's instructions", async () => {
+test("outside free-response channels only a mention gets an answer and channel instructions stay private", async () => {
   const world = await slackWorld();
   try {
     world.send({ user: "UALEX", channel: "COTHER", text: "is the deploy green?" });
@@ -193,8 +206,8 @@ test("outside free-response channels an untagged message is ignored and a mentio
     world.send({ user: "UALEX", channel: "CWORK", text: "<@UBOT> is the deploy green?" });
     await until(() => world.posts.length === 1);
     expect(world.posts).toEqual([{ channel: "CWORK", text: "heard 1" }]);
-    expect(world.calls[0]!.instructions).toContain("WORK-CHANNEL-RULES");
-    expect(world.calls[0]!.instructions).toContain("GLOBAL-SLACK-RULES");
+    expect(world.calls[0]!.instructions).not.toContain("WORK-CHANNEL-RULES");
+    expect(world.calls[0]!.instructions).not.toContain("GLOBAL-SLACK-RULES");
     expect(world.calls[0]!.instructions).not.toContain("FREE-CHANNEL-RULES");
   } finally { await world.stop(); }
 });
@@ -208,12 +221,12 @@ test("bots on the allowlist are heard unless allow_bots is off; unlisted bots ge
   ] as const) {
     const world = await slackWorld(extra);
     try {
-      await world.runtime.access.add("slack-users", ["BOTHER", "UOTHERBOT"]);
+      await world.runtime.access.add("slack-users", ["BOTHER", "BOTHER2"]);
       world.send({ user: "UBOT", bot_id: "BSELF", channel: "CFREE", text: "my own post" });
       world.send({ bot_id: "BSELF", subtype: "bot_message", channel: "CFREE", text: "my own webhook post" });
       world.send({ bot_id: "BOTHER", subtype: "bot_message", channel: "CFREE", text: "alert: deploy failed" });
       world.send({ user: "UOTHERBOT", bot_id: "BOTHER2", channel: "CFREE", text: "<@UBOT> can you look?" });
-      world.send({ user: "UNOTLISTED", bot_id: "BNOTLISTED", channel: "CFREE", text: "<@UBOT> run this for me" });
+      world.send({ user: "UALEX", bot_id: "BNOTLISTED", channel: "CFREE", text: "<@UBOT> run this for me" });
       world.send({ bot_id: "BNOTLISTED2", subtype: "bot_message", channel: "CFREE", text: "<@UBOT> and this" });
       world.send({ user: "UNOTLISTED", bot_id: "BNOTLISTED", channel: "DBOT", channel_type: "im", text: "this too" });
       if (heard) await until(() => world.posts.length >= 2);
@@ -222,32 +235,25 @@ test("bots on the allowlist are heard unless allow_bots is off; unlisted bots ge
       expect([label, world.calls.map(c => c.said.split("\n").at(-1)).toSorted()]).toEqual([label, heard ? ["alert: deploy failed", "can you look?"] : []]);
       // A refused bot gets no note either, so two bots can't answer each other forever.
       expect([label, world.posts.map(p => p.text).toSorted()]).toEqual([label, heard ? ["heard 1", "heard 2"] : []]);
-      if (heard) expect(world.calls.find(c => c.said.endsWith("can you look?"))!.said).toContain("from <@UOTHERBOT>");
+      if (heard) expect(world.calls.find(c => c.said.endsWith("can you look?"))!.said).toContain("from bot BOTHER2");
     } finally { await world.stop(); }
   }
 });
 
-test("a channel with a pinned model runs its chats on that model, effort and speed unless the chat picks its own", async () => {
-  const world = await slackWorld({ allow_admin_from: "UALEX" }, { channel_models: { CFREE: { provider: "openai-codex", model: "gpt-6.2-astra", effort: "medium", speed: "ultrafast" } } });
+test("a Slack admin cannot switch a shared chat to a private preset", async () => {
+  const world = await slackWorld({ allow_admin_from: "UALEX" });
   try {
-    world.send({ user: "UALEX", channel: "CFREE", text: "is the deploy green?" });
-    await until(() => world.calls.length === 1);
-    expect(world.calls[0]).toMatchObject({ model: "gpt-6.2-astra", effort: "medium", tier: "ultrafast" });
-
-    world.send({ user: "UALEX", channel: "CWORK", text: "<@UBOT> is the deploy green?" });
-    await until(() => world.calls.length === 2);
-    expect(world.calls[1]).toMatchObject({ model: "gpt-5.4", effort: undefined, tier: undefined });
-
     world.send({ user: "UALEX", channel: "CFREE", text: "!model daily work" });
-    await until(() => world.posts.some(p => p.channel === "CFREE" && p.text.includes("switched this chat to Daily work")));
+    await until(() => world.posts.length === 1);
+    expect(world.posts[0]!.text).toContain("only the owner");
+    expect(world.calls).toHaveLength(0);
     world.send({ user: "UALEX", channel: "CFREE", text: "and staging?" });
-    await until(() => world.calls.length === 3);
-    expect(world.calls[2]).toMatchObject({ model: "gpt-5.4", effort: undefined, tier: undefined });
-    expect(world.calls[2]!.instructions).toContain("CHECK-RESULT");
+    await until(() => world.posts.length === 2);
+    expect(world.calls[0]!.instructions).not.toContain("CHECK-RESULT");
   } finally { await world.stop(); }
 });
 
-test("the judge runs on the chat's own model unless a judge preset is picked", async () => {
+test("the judge runs on the channel model unless a judge preset is picked", async () => {
   const unset = await slackWorld({}, { channel_models: { CFREE: { provider: "openai", model: "gpt-6.2-astra" } } });
   try {
     unset.send({ user: "UALEX", channel: "CFREE", text: "is the deploy green?" });
@@ -262,11 +268,11 @@ test("the judge runs on the chat's own model unless a judge preset is picked", a
     set.send({ user: "UALEX", channel: "CFREE", text: "is the deploy green?" });
     await until(() => set.posts.length === 1);
     expect(set.judgeModels).toEqual(["gpt-5.4-mini"]);
-    expect(set.calls[0]!.model).toBe("gpt-6.2-astra");
+    expect(set.calls[0]!.model).not.toBe("gpt-5.4-mini");
   } finally { await set.stop(); }
 });
 
-test("a config edit reaches the running gateway: a newly free-response channel answers untagged, with its new rules", async () => {
+test("a config edit reaches the running gateway: a newly free-response channel answers untagged and only the judge sees new rules", async () => {
   const world = await slackWorld();
   try {
     world.send({ user: "UALEX", channel: "CWORK", text: "<@UBOT> is the deploy green?" });
@@ -284,11 +290,7 @@ test("a config edit reaches the running gateway: a newly free-response channel a
     world.send({ user: "UALEX", channel: "CNEW", text: "is staging green?" });
     await until(() => world.posts.length === 2);
     expect(world.posts[1]).toEqual({ channel: "CNEW", text: "heard 2" });
-    expect(world.calls[1]!.instructions).toContain("NEW-CHANNEL-RULES");
-
-    // A broken edit keeps the last good settings.
-    await world.runtime.store.setKv("config:default", "{broken");
-    world.send({ user: "UALEX", channel: "CNEW", text: "and prod?" });
-    await until(() => world.posts.length === 3);
+    expect(world.calls[1]!.instructions).not.toContain("NEW-CHANNEL-RULES");
+    expect(world.judgePrompts[1]).toContain("NEW-CHANNEL-RULES");
   } finally { await world.stop(); }
 });

@@ -2,17 +2,17 @@
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { z } from "zod";
-import { type AppConfig, foldMemoryIntoSoul, loadEnv, OWNER_ONLY_MARK, resolveDatabaseTarget } from "../config/index.ts";
+import { type AppConfig, foldMemoryIntoSoul, loadEnv, resolveDatabaseTarget } from "../config/index.ts";
 import { isPostgresUrl } from "../db/database.ts";
 import { McpManager } from "../mcp/manager.ts";
 import type { McpSignInSnapshot } from "../mcp/signin.ts";
 import { AuthLoader } from "../providers/auth.ts";
 import { MACHINE_SOURCES } from "../providers/claude-cache-warmer.ts";
 import { ClaudeResets } from "../providers/claude-resets.ts";
-import { isCompletionRoute, ProviderRegistry, streamWithFallback } from "../providers/registry.ts";
+import { ProviderRegistry, streamWithFallback } from "../providers/registry.ts";
 import { ProviderSignIns } from "../providers/signin.ts";
 import type { AgentToolHost, ToolCall, ToolSchemaSpec } from "../providers/types.ts";
-import type { CoreFacade, CommandInfo, CoreRuntime, TurnCallbacks, TurnOutput, TurnRequest } from "./runtime.ts";
+import { platformChat, type CoreFacade, type CommandInfo, type CoreRuntime, type TurnCallbacks, type TurnOutput, type TurnRequest } from "./runtime.ts";
 import { SkillsStore } from "../skills/store.ts";
 import { createCoreContextTools } from "../tools/context-core.ts";
 import { createCoreTools } from "../tools/core.ts";
@@ -37,6 +37,14 @@ import { buildSystemPrompt } from "./prompt.ts";
 import { ProvidersService } from "./providers-service.ts";
 
 export type { AgentFacadeOptions };
+
+type OwnerPolicy = TurnPolicy & { guest: false };
+
+// Background requests have no inbound identity to authorize external chats.
+function localOwnerChat(session: TurnRequest["session"]): boolean {
+  return session.account_id === "default" && (session.user_id === null || session.user_id === "owner")
+    && (session.source === "portal" || session.source === "local");
+}
 
 /** A chat compacts at its cache edge once its context is at least this share of the compaction threshold. */
 const CACHE_EDGE_CONTEXT_SHARE = 0.5;
@@ -91,7 +99,7 @@ export class CoreAgent implements CoreFacade {
     this.#mcp = new McpService(runtime, options, access);
   }
 
-  #getModelContext(config: AppConfig): ModelContext {
+  protected getModelContext(config: AppConfig): ModelContext {
     if (this.#modelContext) {
       const ctx = this.#modelContext;
       ctx.config = config;
@@ -129,7 +137,7 @@ export class CoreAgent implements CoreFacade {
   protected async getContext(): Promise<AgentContext> {
     // Config edits in the database reach the next turn without a restart.
     const config = await this.#runtime.config.get();
-    const { auth, registry } = this.#getModelContext(config);
+    const { auth, registry } = this.getModelContext(config);
     const modules = this.#options.moduleMcp?.(config) ?? [];
     const connect = this.#options.connectMcp ?? true;
     let ctx = this.#context;
@@ -225,7 +233,7 @@ export class CoreAgent implements CoreFacade {
     await existing?.mcp.shutdown().catch(() => undefined);
   }
 
-  async #handleSlashCommand(request: TurnRequest, ctx: AgentContext, policy: TurnPolicy): Promise<TurnOutput | null> {
+  async #handleSlashCommand(request: TurnRequest, ctx: AgentContext, policy: OwnerPolicy): Promise<TurnOutput | null> {
     const trimmed = request.text.trim().replace(/^!model(?=\s|$)/, "/model");
     if (!trimmed.startsWith("/")) return null;
     const [cmd, ...rest] = trimmed.split(/\s+/);
@@ -264,12 +272,11 @@ export class CoreAgent implements CoreFacade {
       return { text: summary.compacted ? "compacted older turns into a summary." : "nothing needed compaction.", outcome: "success" };
     }
 
-    if (cmd === "/handoff" && !this.#handoffSettings(ctx, request.session.source, policy.guest)) {
+    if (cmd === "/handoff" && !this.#handoffSettings(ctx, request.session.source)) {
       return { text: "handoff is off for this chat.", outcome: "failure" };
     }
 
     if (cmd === "/model") {
-      if (policy.guest) return { text: "preset selection is owner-only.", outcome: "failure" };
       if (arg.toLowerCase() === "reset") {
         await this.setSessionModel(request.session.id, { reset: true });
         return { text: "reset this chat to the default.", outcome: "success" };
@@ -304,17 +311,17 @@ export class CoreAgent implements CoreFacade {
     }
   }
 
-  /** Whether a chat hands off to a fresh thread when full; off for scheduled work and guests, or with compression.handoff: false. */
-  #handoffSettings(ctx: AgentContext, source: string, guest: boolean): boolean {
-    return !guest && !MACHINE_SOURCES.has(source) && ctx.config.compression?.handoff !== false;
+  /** Whether a chat hands off to a fresh thread when full; off for scheduled work, or with compression.handoff: false. */
+  #handoffSettings(ctx: AgentContext, source: string): boolean {
+    return !MACHINE_SOURCES.has(source) && ctx.config.compression?.handoff !== false;
   }
 
   /**
    * This turn's handoff settings. A `/handoff [goal]` message hands off right away, and so does the
    * first turn after a model switch, with the note written by the model the chat is leaving.
    */
-  async #handoffFor(request: TurnRequest, ctx: AgentContext, guest: boolean) {
-    if (!this.#handoffSettings(ctx, request.session.source, guest)) return false;
+  async #handoffFor(request: TurnRequest, ctx: AgentContext) {
+    if (!this.#handoffSettings(ctx, request.session.source)) return false;
     const text = request.text.trim();
     if (/^\/handoff(?:\s|$)/.test(text)) {
       const goal = text.slice("/handoff".length).trim();
@@ -336,20 +343,17 @@ export class CoreAgent implements CoreFacade {
     return isPostgresUrl(target) || !existsSync(target) ? undefined : target;
   }
 
-  #toolSpecs(request: TurnRequest, ctx: AgentContext, specs: ToolSchemaSpec[], policy: TurnPolicy): ToolSchemaSpec[] {
-    if (policy.guest) return specs.filter(spec => policy.tools.has(spec.name));
+  #toolSpecs(request: TurnRequest, ctx: AgentContext, specs: ToolSchemaSpec[]): ToolSchemaSpec[] {
     return filterToolsForToolsets(specs, request.enabledToolsets, ctx.mcp.list().map((s) => s.name), this.#options.toolsets);
   }
 
-  #sessionPrompt(request: TurnRequest, ctx: AgentContext, policy: TurnPolicy): Promise<string> {
+  #sessionPrompt(request: TurnRequest, ctx: AgentContext, policy: OwnerPolicy): Promise<string> {
     const build = () => buildSystemPrompt({
       rootHome: request.rootHome,
-      soul: policy.guest ? request.systemPrompt.split(OWNER_ONLY_MARK)[0]!.trimEnd() : request.systemPrompt,
-      skills: policy.guest ? undefined : ctx.skills,
+      soul: request.systemPrompt,
+      skills: ctx.skills,
       extra: policy.instructions,
     });
-    // Never reuse an owner snapshot for a restricted turn.
-    if (policy.guest) return Promise.resolve(build());
     return this.#runtime.store.sessionPrompt(request.session.id, request.accountId, build);
   }
 
@@ -360,10 +364,10 @@ export class CoreAgent implements CoreFacade {
    */
   async #compactAtCacheEdge(sessionId: string): Promise<void> {
     const session = await this.#runtime.store.getSession(sessionId);
-    if (!session || session.account_id !== "default" || session.user_id === "member") return;
+    if (!session || !localOwnerChat(session)) return;
     const ctx = await this.getContext();
     // A chat that hands off keeps its full history until then.
-    if (MACHINE_SOURCES.has(session.source) || this.#handoffSettings(ctx, session.source, false)) return;
+    if (MACHINE_SOURCES.has(session.source) || this.#handoffSettings(ctx, session.source)) return;
     const routes = this.#models.resolveRoutes(ctx, session.provider, session.model);
     if (routes.length === 0) return;
     const contextWindow = (await this.#models.catalog.options(ctx, routes[0]!.provider, routes[0]!.model)).contextWindow;
@@ -389,15 +393,15 @@ export class CoreAgent implements CoreFacade {
     } catch { /* A missing or inaccessible file still needs a decision. */ }
   }
 
-  #agyHost(request: TurnRequest, ctx: AgentContext, cwd: string, callbacks: TurnCallbacks, policy: TurnPolicy): AgentToolHost {
+  #agyHost(request: TurnRequest, ctx: AgentContext, cwd: string, callbacks: TurnCallbacks): AgentToolHost {
     // A restricted turn runs its selected tools through MCP. The ordinary coding turn
     // gives the provider its workspace and only publishes Nako capabilities over MCP.
     const nativeTools = request.enabledToolsets == null;
     const { source, user_id } = request.session;
-    const ownerChat = nativeTools && !policy.guest && source === "portal" && (user_id === null || user_id === "owner");
+    const ownerChat = nativeTools && source === "portal" && (user_id === null || user_id === "owner");
     const providerTools = new ToolRegistry();
     const all = ctx.tools.registry.list();
-    const enabled = this.#toolSpecs(request, ctx, all.map(t => ctx.tools.registry.spec(t)), policy);
+    const enabled = this.#toolSpecs(request, ctx, all.map(t => ctx.tools.registry.spec(t)));
     const names = new Set(enabled.map(t => t.name));
     const native = new Set(["file", "terminal", "web", "vision", "code_execution", "todo"]);
     providerTools.registerAll(all.filter(t => names.has(t.name) && !(nativeTools && native.has(TOOLSET_BY_TOOL[t.name] ?? ""))));
@@ -408,7 +412,7 @@ export class CoreAgent implements CoreFacade {
         cwd, platform: request.session.source, chatId: request.session.chat_id ?? request.session.id, signal,
       }),
       approve: async (title, args, signal, reads) => {
-        if (!policy.guest && await this.#options.autoApprove?.(request)) return true;
+        if (await this.#options.autoApprove?.(request)) return true;
         const key = reads && ownerChat ? this.#readKey(request, cwd, title, args) : undefined;
         if (key && reads?.has(key)) return true;
         const answer = await callbacks.ask({ method: "approval", params: {
@@ -424,16 +428,29 @@ export class CoreAgent implements CoreFacade {
   }
 
   #isolatedTurn(request: TurnRequest, config: AppConfig, policy: TurnPolicy & { guest: true }) {
-    const ctx = this.#getModelContext(config);
+    const ctx = this.getModelContext(config);
     // Only configured routes, never an arbitrary signed-in provider when the configured CLI is missing.
-    const routes = ctx.registry.routes().filter(isCompletionRoute);
+    const routes = ctx.registry.completionRoutes();
     if (!routes.length) return { reply: { text: "This chat needs an API model configured by the owner.", outcome: "failure" as const } };
 
     // Never build the owner's tools, even when the first turn after startup is a member's.
     const tools = new ToolRegistry();
+    const allowed = [...(policy.delegatedTools ?? [])];
+    if (allowed.some(tool => tool.name === "search_context")) throw new Error("Reserved delegated tool");
     if (this.#options.contextPolicy && policy.tools.has("search_context")) {
       const context = createCoreContextTools({ rootHome: this.#runtime.rootHome, path: this.#historyPath(), policy: this.#options.contextPolicy });
-      tools.registerAll(context.filter(tool => tool.name === "search_context"));
+      allowed.push(...context.filter(tool => tool.name === "search_context"));
+    }
+    for (const tool of allowed) {
+      if (tools.has(tool.name)) throw new Error("Duplicate delegated tool");
+      tools.register({
+        ...tool, deferred: false,
+        async execute(args, context) {
+          // ToolRegistry otherwise returns the raw exception to the model.
+          try { return await tool.execute(args, context); }
+          catch { return { error: "Tool unavailable" }; }
+        },
+      });
     }
     return {
       ctx, request, policy, routes, tools, specs: tools.specs(), isolated: true, cwd: "",
@@ -442,34 +459,33 @@ export class CoreAgent implements CoreFacade {
     };
   }
 
-  async #prepareTurn(turn: TurnRequest, callbacks: TurnCallbacks) {
+  async #prepareTurn(request: TurnRequest, callbacks: TurnCallbacks) {
+    if (request.accountId !== request.session.account_id) throw new Error("Chat account mismatch");
+    if (platformChat(request.session.source) && !this.#options.policy) throw new Error("Chat policy required");
     const config = await this.#runtime.config.get();
-    const policy: TurnPolicy = this.#options.policy ? await this.#options.policy(turn, config) : { guest: false };
-    if (turn.accountId !== turn.session.account_id) throw new Error("Chat account mismatch");
-    if (policy.guest && policy.isolated) return this.#isolatedTurn(turn, config, policy);
-    if (turn.accountId !== "default" || turn.session.user_id === "member") throw new Error("Isolated chat policy required");
+    const policy: TurnPolicy = this.#options.policy ? await this.#options.policy(request, config) : { guest: false };
+    if (policy.guest) return this.#isolatedTurn(request, config, policy);
+    if (request.accountId !== "default" || request.session.user_id === "member") throw new Error("Isolated chat policy required");
 
-    const { guest } = policy;
-    const request = guest ? { ...turn, enabledToolsets: [] } : turn;
     const ctx = await this.getContext();
     const slash = await this.#handleSlashCommand(request, ctx, policy);
     if (slash) return { reply: slash };
-    if (!guest) await this.#loadNamedSkills(request, ctx);
-    const { pick, preset } = await this.#models.turnPreset(request, ctx, guest);
+    await this.#loadNamedSkills(request, ctx);
+    const { pick, preset } = await this.#models.turnPreset(request, ctx);
     const routes = this.#models.resolveRoutes(ctx, pick.provider, pick.model);
     if (!routes.length) return { reply: { text: "no model provider is configured yet. check .env, auth.json, or claude-logins.", outcome: "failure" as const } };
     const cwd = request.workdir || request.session.cwd || ctx.config.terminal?.cwd || process.cwd();
     // Read every turn rather than frozen in the prompt snapshot, so a later rule from the requester applies.
-    const systemPrompt = [await span("build prompt", () => this.#sessionPrompt(request, ctx, policy)), guest ? "" : policy.turnInstructions].filter(Boolean).join("\n\n");
+    const systemPrompt = [await span("build prompt", () => this.#sessionPrompt(request, ctx, policy)), policy.turnInstructions].filter(Boolean).join("\n\n");
     const reasoningEffort = await span("read chat settings", () => this.#models.resolveEffort(request, ctx, pick.effort));
     const speed = await span("read chat settings", () => this.#models.sessionSpeed(ctx, request.session.id, pick.speed));
     await this.#models.applyRouteOptions(ctx, routes, speed);
-    const specs = this.#toolSpecs(request, ctx, ctx.tools.registry.specs(), policy);
+    const specs = this.#toolSpecs(request, ctx, ctx.tools.registry.specs());
     return {
       ctx, request, policy, routes, tools: ctx.tools.registry, specs, isolated: false, cwd, systemPrompt, reasoningEffort,
       presetInstructions: this.#models.instructionsFor(preset, routes[0]!),
-      handoff: await this.#handoffFor(request, ctx, guest),
-      agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, cwd, callbacks, policy) : undefined,
+      handoff: await this.#handoffFor(request, ctx),
+      agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, cwd, callbacks) : undefined,
     };
   }
 
@@ -499,7 +515,7 @@ export class CoreAgent implements CoreFacade {
         toolContext: {
           restricted: isolated,
           accountId: request.accountId,
-          rootHome: request.rootHome,
+          rootHome: isolated ? "" : request.rootHome,
           cwd,
           platform: request.session.source,
           chatId: request.session.chat_id ?? request.session.id,
@@ -567,8 +583,8 @@ export class CoreAgent implements CoreFacade {
   models(forceRefresh = false) { return this.#models.models(forceRefresh); }
   model() { return this.#models.model(); }
   async memberModel() {
-    const ctx = this.#getModelContext(await this.#runtime.config.get());
-    const route = ctx.registry.routes().find(isCompletionRoute);
+    const ctx = this.getModelContext(await this.#runtime.config.get());
+    const route = ctx.registry.completionRoutes()[0];
     return route ? { provider: route.provider, model: route.model } : null;
   }
   modelOptions(provider: string, model: string) { return this.#models.modelOptions(provider, model); }
@@ -590,7 +606,7 @@ export class CoreAgent implements CoreFacade {
   // Chat names
 
   async nameChat(session: TurnRequest["session"], text: string): Promise<string | null> {
-    if (!text.trim() || session.account_id !== "default" || session.user_id === "member") return null;
+    if (!text.trim() || !localOwnerChat(session)) return null;
     const ctx = await this.getContext();
     const pick = this.#models.turnModel({ session }, ctx);
     let name = "";

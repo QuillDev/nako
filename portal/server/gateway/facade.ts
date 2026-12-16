@@ -2,7 +2,7 @@
 import { z } from "zod";
 import { CoreAgent, type AgentFacadeOptions } from "../../../agent/src/agent/facade.ts";
 import type { ModelService } from "../../../agent/src/agent/model-service.ts";
-import { ModelBodySchema, type AgentContext } from "../../../agent/src/agent/agent-context.ts";
+import { ModelBodySchema, type ModelContext } from "../../../agent/src/agent/agent-context.ts";
 import { slackSettings } from "../../../agent/src/config/index.ts";
 import { PortalStateStore } from "../../../agent/src/db/portal-state.ts";
 import { streamWithFallback } from "../../../agent/src/providers/registry.ts";
@@ -59,7 +59,7 @@ export function createAgentFacade(runtime: NakoRuntime, options: PortalOptions =
     createTools,
     contextPolicy: portalContextPolicy(runtime.store, runtime.access),
     toolsets: TOOLSETS,
-    policy: (turn, config) => turnPolicy(runtime, turn, config, modules),
+    policy: (turn, config) => turnPolicy(runtime, turn, config, modules, onSendMessage),
     autoApprove: async ({ session, accountId }) => accountId === "default" && session.user_id !== "member" && session.source === "portal" && await runtime.store.getKv(`yolo:portal:default:${session.chat_id ?? session.id}`) === "1",
     channelModel: (session, config) => session.source === "slack" ? slackSettings(config).channelModels[(session.chat_id ?? "").split(":")[0]!] : undefined,
     presets: async () => portalApiCall ? portalApiCall("GET", "/presets") : (await state.modelPicks()).presets,
@@ -79,11 +79,11 @@ class PortalAgent extends CoreAgent {
   // Slack free-response judge
 
   async judgeSlack(input: SlackJudgeInput): Promise<SlackVerdict | null> {
-    const ctx = await this.getContext();
+    const ctx = this.getModelContext(await this.runtime.config.get());
     const slack = slackSettings(ctx.config);
     const pick = await this.#judgePick(ctx, input.sessionId, "slack_judge_preset", input.chatId);
     const names = await slackNames(this.runtime.store);
-    const routes = this.modelsService.resolveRoutes(ctx, pick.provider, pick.model);
+    const routes = ctx.registry.completionRoutes(pick);
     if (routes.length === 0) return null;
     const rules = [slack.append, slack.channelPrompts[input.channel]].filter(Boolean).join("\n\n");
     const prompt = [
@@ -96,9 +96,9 @@ class PortalAgent extends CoreAgent {
   }
 
   async judgeComment(input: { sessionId: string; instructions: string; text: string }): Promise<SlackVerdict | null> {
-    const ctx = await this.getContext();
+    const ctx = this.getModelContext(await this.runtime.config.get());
     const pick = await this.#judgePick(ctx, input.sessionId, "comment_judge_preset");
-    const routes = this.modelsService.resolveRoutes(ctx, pick.provider, pick.model);
+    const routes = ctx.registry.completionRoutes(pick);
     if (routes.length === 0) return null;
     return this.#verdict(routes, pick.effort, input.sessionId, "drive", input.instructions, input.text);
   }
@@ -129,7 +129,7 @@ class PortalAgent extends CoreAgent {
   }
 
   /** The judge's model: the preset picked in Settings, else whatever the chat itself runs on. */
-  async #judgePick(ctx: AgentContext, sessionId: string | null, key: JudgeKey, chatId?: string): Promise<{ provider?: string; model?: string; effort?: string }> {
+  async #judgePick(ctx: ModelContext, sessionId: string | null, key: JudgeKey, chatId?: string): Promise<{ provider?: string; model?: string; effort?: string }> {
     const { presetId } = await this.#judge(key);
     if (presetId) {
       const preset = (await this.modelsService.presets()).find(p => p.id === presetId);

@@ -1,4 +1,6 @@
 /** Runs enabled modules, and carries out what they ask of the core. */
+import type { Delegation } from "../delegation/types.ts";
+import { assertTrustedOrigin } from "../task-origin.ts";
 import { channelNameKey } from "../../../../agent/src/db/gateway-view.ts";
 import type { SecretsVault } from "../../../../agent/src/vault/vault.ts";
 import { createHash } from "node:crypto";
@@ -363,6 +365,13 @@ export class ModuleHost {
     });
   }
 
+  delegatedTools(config: AppConfig, scope: Delegation): RegisteredTool[] {
+    const erp = this.#deps.modules.find(module => module.name === "erp");
+    if (!erp?.delegatedTools || !config.modules?.erp?.enabled || this.#deps.off?.includes("erp")) return [];
+    const { settings, error } = this.#check(erp, config);
+    return error ? [] : erp.delegatedTools(this.#actions(erp, settings), scope);
+  }
+
   /** The tools enabled modules give the agent. */
   tools(config: AppConfig): RegisteredTool[] {
     return this.#deps.modules.flatMap((module) => {
@@ -553,7 +562,8 @@ export class ModuleHost {
       env: (name) => process.env[name] ?? loadEnv(runtime.rootHome)[name],
       isThread: async (session) => {
         const row = await runtime.store.getSession(session);
-        return row?.source === "portal" && row.account_id === "default" && row.user_id !== "member" && Boolean(row.chat_id);
+        if (row?.source !== "portal" || row.account_id !== "default" || row.user_id === "member" || !row.chat_id) return false;
+        return assertTrustedOrigin(runtime.store, session).then(() => true, () => false);
       },
       sendToThread: (session, text, key, options) => this.#send(module.name, session, text, key, options),
       startThread: (thread) => this.#startThread(module.name, thread),
@@ -589,7 +599,7 @@ export class ModuleHost {
     const { store } = this.#deps.runtime;
     const id = digest(JSON.stringify([module, "default", key]));
     if (await store.getKv(SENT + id) || await store.getKv(OUTBOX + id)) return;
-    const marker = `${module}:${id}`;
+    const marker = `${module === "review" ? "review-owner" : module}:${id}`;
     const entry: OutboxEntry = { module, session, text: `${text}\n\n(${marker})`, marker, since: this.#now(), giveUpAfterMs, notifyOnly };
     await store.setKv(OUTBOX + id, JSON.stringify(entry));
     await this.#deliver(id);
@@ -617,11 +627,18 @@ export class ModuleHost {
     const raw = await store.getKv(OUTBOX + id);
     if (!raw) return;
     const entry = StoredEntry.parse(JSON.parse(raw));
+    // Older review notices could contain a teammate's message and wake an owner turn.
+    if (entry.module === "review" && entry.marker !== `review-owner:${id}`) {
+      await store.deleteKv(OUTBOX + id);
+      await this.#notify("Skipped an unverified review update. Check the review in GitHub.");
+      return;
+    }
     try {
       const live = await store.liveSession(entry.session);
       // Never redirect an old queue to a member, or a named queue to the owner's inbox.
       if (live && (live.account_id !== "default" || live.user_id === "member" || live.source !== "portal")) return;
       if (!live) throw new Error("that thread doesn't exist");
+      await assertTrustedOrigin(store, live.id);
       if (!(await this.#chatHas(live, entry.marker))) {
         if (entry.notifyOnly) await this.#deps.post(`portal:${live.id}`, entry.text);
         else await this.#deps.portal("POST", `/sessions/${encodeURIComponent(live.id)}/messages`, { text: entry.text });
@@ -660,7 +677,7 @@ export class ModuleHost {
     const raw = await store.getKv(THREAD + id);
     const saved = raw ? (JSON.parse(raw) as { at: number; session?: string }) : null;
     if (saved?.session) return saved.session;
-    const marker = `${module}:${id}`;
+    const marker = `${module === "review" ? "review-owner" : module}:${id}`;
     let session: string | undefined;
     if (saved) {
       // An earlier start whose answer was lost may have made it.
@@ -668,7 +685,7 @@ export class ModuleHost {
         .where("sessions.account_id", "=", "default")
         .where((eb) => eb.or([eb("sessions.user_id", "is", null), eb("sessions.user_id", "!=", "member")]))
         .where("sessions.source", "=", "portal").where("sessions.started_at", ">=", saved.at / 1000 - 60)
-        .where("messages.content", "like", `%(${marker})%`).orderBy("sessions.started_at").executeTakeFirst())?.id;
+        .where(eb => eb.or([eb("messages.content", "like", `%(${marker})%`), eb("messages.content", "like", `%(${module}:${id})%`)])).orderBy("sessions.started_at").executeTakeFirst())?.id;
     } else {
       await store.setKv(THREAD + id, JSON.stringify({ at: this.#now() }));
     }

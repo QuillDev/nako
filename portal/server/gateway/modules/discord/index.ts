@@ -1,9 +1,10 @@
 /** Talks with people on Discord: one bot connection that a handover passes on without dropping a message. */
 import { z } from "zod";
 import { defineModule, type ModuleActions, type ModuleChat } from "../api.ts";
-import { resolveDiscordAccount, type DiscordOptions, type DiscordSession, DiscordTransport, discordGuest, discordGuestHint, discordSenderHint } from "./transport.ts";
+import { resolveDiscordAccount, type DiscordOptions, type DiscordSession, DiscordTransport, discordGuestHint, discordSenderHint } from "./transport.ts";
 
-const guestChat = async (ctx: ModuleActions, chat: ModuleChat) => chat.source === "discord" && discordGuest(chat.userId, await ctx.access("discord-owners"));
+const guestChat = (ctx: ModuleActions, chat: ModuleChat) => chat.source === "discord" &&
+  (!chat.userId || chat.userId !== ctx.settings.my_account || !chat.chatId?.endsWith(`:owner:${chat.userId}`));
 
 /** `connection` points the bot at another Discord, like a test's. */
 export function createDiscord(connection: Pick<DiscordOptions, "gatewayUrl" | "apiUrl" | "fetch"> = {}) {
@@ -16,7 +17,7 @@ export function createDiscord(connection: Pick<DiscordOptions, "gatewayUrl" | "a
     account: (ctx, id) => resolveDiscordAccount(connection, ctx.env("DISCORD_BOT_TOKEN"), id),
     prompt: async (ctx, chat) => {
       if (chat.source !== "discord") return undefined;
-      return [discordSenderHint, await guestChat(ctx, chat) ? discordGuestHint : ""].filter(Boolean).join("\n\n");
+      return [discordSenderHint, guestChat(ctx, chat) ? discordGuestHint : ""].filter(Boolean).join("\n\n");
     },
     restricted: guestChat,
     start: async (ctx) => {
@@ -25,7 +26,7 @@ export function createDiscord(connection: Pick<DiscordOptions, "gatewayUrl" | "a
       let transport: DiscordTransport | null = null;
       const link = ctx.connect("discord", {
         deliver: (to, text) => transport!.deliver(to.chatId, text),
-        sink: (chatId) => transport!.resumeSink(chatId),
+        sink: (chatId, replyTo) => transport!.resumeSink(chatId, replyTo),
         directMessage: (id) => transport!.directMessage(id),
         dmChannel: (chatId) => chatId.split(":")[0] || null,
         channelName: (channel) => transport!.channelName(channel),

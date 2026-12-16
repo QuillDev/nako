@@ -29,7 +29,7 @@ async function issue(origin: string, clientId: string, clientSecret: string): Pr
 }
 
 /** The two transports and manual sync reuse a token across restarts. Changing either credential or the endpoint invalidates it. */
-export function applicationFetch(home: string, origin: string, credentials: () => [string | null, string | null]): FetchLike {
+export function applicationFetch(home: string, origin: string, credentials: () => [string | null, string | null], check?: () => Promise<void>): FetchLike {
   const path = join(home, "erp-application.token");
   function access(rejected?: string): Promise<Token> {
     const [id, secret] = credentials();
@@ -57,13 +57,14 @@ export function applicationFetch(home: string, origin: string, credentials: () =
   return async (url, init) => {
     if (new URL(url).origin !== origin) throw new Error("Unexpected ERP origin");
     const headers = new Headers(init?.headers);
-    const send = ({ token }: Token) => {
+    const send = async ({ token }: Token) => {
+      await check?.();
       headers.set("Authorization", `Bearer ${token}`);
       return fetch(url, { ...init, headers, redirect: "error" });
     };
     const current = await access();
     let res = await send(current);
-    if (res.status === 401) {
+    if (res.status === 401 && (!check || !init?.method || init.method === "GET")) {
       await res.body?.cancel();
       res = await send(await access(current.token));
     }

@@ -13,7 +13,7 @@ async function until(check: () => boolean) {
   throw new Error("Slack did not answer");
 }
 
-test("only the owner's Slack commands run; anyone else's are refused before the agent sees them", async () => {
+test("only a linked and allowed owner in a Slack DM can run commands", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-slack-admin-"));
   const ran: string[] = [];
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), facade: {
@@ -36,8 +36,9 @@ test("only the owner's Slack commands run; anyone else's are refused before the 
       return Response.json({ ok: true, ts: `${posts.length}.5` });
     }, websocket: { open(ws) { sockets = [...sockets, ws]; ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
   });
-  const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
-  await runtime.access.add("slack-admins", ["UOWNER"]);
+  const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", myAccount: "UOWNER", apiUrl: `http://127.0.0.1:${server.port}` });
+  await runtime.config.set({ modules: { slack: { enabled: true, settings: { my_account: "UOWNER" } } } });
+  await runtime.access.add("slack-admins", ["UOWNER", "UOTHER"]);
   let n = 0;
   const send = async (event: Record<string, unknown>) => {
     const before = posts.length;
@@ -48,24 +49,26 @@ test("only the owner's Slack commands run; anyone else's are refused before the 
     await slack.start(); await until(() => sockets.length === 1);
     await send({ user: "UCOWORKER", channel: "D2", channel_type: "im", text: "/model openai/gpt-5" });
     await send({ user: "UCOWORKER", channel: "C1", channel_type: "channel", text: "<@UBOT> /status" });
-    await send({ bot_id: "BOTHER", username: "other bot", subtype: "bot_message", channel: "C1", channel_type: "channel", text: "<@UBOT> /compact" });
-    await send({ user: "UCOWORKER", channel: "D2", channel_type: "im", text: "!model" });
-    await send({ bot_id: "BOTHER", username: "other bot", subtype: "bot_message", channel: "C1", channel_type: "channel", text: "<@UBOT> !model reset" });
+    await send({ user: "UOTHER", channel: "D3", channel_type: "im", text: "!model" });
+    await send({ user: "UOWNER", channel: "G1", channel_type: "mpim", text: "<@UBOT> /compact" });
     await send({ user: "UCOWORKER", channel: "D2", channel_type: "im", text: "/etc/hosts looks off" });
     await send({ user: "UOWNER", channel: "D1", channel_type: "im", text: "/status" });
     await send({ user: "UOWNER", channel: "C1", channel_type: "channel", text: "<@UBOT> /model openai/gpt-5" });
     await send({ user: "UOWNER", channel: "C1", channel_type: "channel", text: "<@UBOT> !model reset" });
-    expect(ran).toEqual(["/status", "/model openai/gpt-5", "/model reset"]);
+    await runtime.access.remove("slack-admins", ["UOWNER"]);
+    await send({ user: "UOWNER", channel: "D1", channel_type: "im", text: "/status" });
+    expect(ran).toEqual(["/status"]);
+    const refused = "only the owner can run commands here.";
     expect(posts).toEqual([
-      { channel: "D2", text: "only the owner can run commands here." },
-      { channel: "C1", text: "only the owner can run commands here." },
-      { channel: "C1", text: "only the owner can run commands here." },
-      { channel: "D2", text: "only the owner can run commands here." },
-      { channel: "C1", text: "only the owner can run commands here." },
+      { channel: "D2", text: refused },
+      { channel: "C1", text: refused },
+      { channel: "D3", text: refused },
+      { channel: "G1", text: refused },
       { channel: "D2", text: "chat reply" },
       { channel: "D1", text: "ran /status" },
-      { channel: "C1", text: "ran /model openai/gpt-5" },
-      { channel: "C1", text: "ran /model reset" },
+      { channel: "C1", text: refused },
+      { channel: "C1", text: refused },
+      { channel: "D1", text: refused },
     ]);
   } finally { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
 });

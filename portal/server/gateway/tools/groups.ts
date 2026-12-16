@@ -6,7 +6,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import type { SessionStore } from "../../../../agent/src/db/sessions.ts";
-import { readTaskOrigin, writeTaskOrigin } from "../task-origin.ts";
+import { assertTrustedOrigin, readTaskOrigin, writeTaskOrigin } from "../task-origin.ts";
 import { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 
 const COLORS = ["blue", "green", "yellow", "orange", "red", "teal", "purple", "grey"] as const;
@@ -49,24 +49,24 @@ function resolveSessions(sessions: string[] | undefined, current: string): strin
 
 async function followUpThread(
   call: PortalApiCall,
-  sessions: SessionStore | undefined,
-  opts: { to: string; brief: string; from?: string; replyTo?: string; rules?: string },
+  sessions: SessionStore,
+  opts: { to: string; brief: string; from: string; replyTo?: string; rules?: string },
 ): Promise<{ session_id: string }> {
-  const live = await sessions?.liveSession(opts.to);
-  if (live && (live.account_id !== "default" || live.user_id === "member")) throw new Error(`No session ${opts.to}`);
-  const target = live?.id ?? opts.to;
+  const live = await sessions.liveSession(opts.to);
+  if (!live || live.source !== "portal" || live.ended_at !== null) throw new Error(`No session ${opts.to}`);
+  const target = live.id;
+  await assertTrustedOrigin(sessions, target);
   // A thread already working for another request is a different task: don't steer it with this one.
-  const owned = sessions ? await readTaskOrigin(sessions, target) : null;
+  const owned = await readTaskOrigin(sessions, target);
   if (opts.replyTo && owned && owned.replyTo !== opts.replyTo) {
     throw new Error(`Thread ${target} works for ${owned.replyTo}, not ${opts.replyTo}; start a new thread for this request`);
   }
   await call("POST", `/sessions/${q(target)}/messages`, { text: opts.brief, from: opts.from });
-  if (opts.replyTo && sessions) await writeTaskOrigin(sessions, target, { replyTo: opts.replyTo, rules: opts.rules ?? owned?.rules });
+  if (opts.replyTo) await writeTaskOrigin(sessions, target, { replyTo: opts.replyTo, rules: opts.rules ?? owned?.rules });
   return { session_id: target };
 }
 
-async function backgroundCaller(sessions: SessionStore | undefined, from: string | undefined): Promise<boolean> {
-  if (!sessions || !from) return false;
+async function backgroundCaller(sessions: SessionStore, from: string): Promise<boolean> {
   if ((await sessions.getSession(from))?.archived) return true;
   return (await readTaskOrigin(sessions, from))?.replyTo.startsWith("slack:") ?? false;
 }
@@ -206,7 +206,9 @@ export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall
           .describe("Standing rules from the requester, word for word (approvals, review holds, where to ask). Replaces earlier rules for the same request; never put secrets here."),
       }),
       execute: async ({ brief, preset, title, cwd, to, archived, reply_to, rules }, ctx) => {
-        const from = ctx.sessionId || undefined;
+        const from = ctx.sessionId;
+        if (!deps.sessions || !from || ctx.accountId !== "default" || brief.trimStart().startsWith("/")) throw new Error("Owner thread and text brief required");
+        await assertTrustedOrigin(deps.sessions, from);
         if (to) return followUpThread(call, deps.sessions, { to, brief, from, replyTo: reply_to, rules });
         if (!preset) throw new Error("Choose a preset for the new thread");
         const archive = archived ?? (
@@ -216,7 +218,7 @@ export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall
         );
         const started = (await call("POST", "/sessions", { text: brief, preset, title, cwd, yolo: true, archived: archive, from })) as { session?: string };
         if (!started.session) throw new Error("Portal returned no session id");
-        if (reply_to && deps.sessions) await writeTaskOrigin(deps.sessions, started.session, { replyTo: reply_to, rules });
+        if (reply_to) await writeTaskOrigin(deps.sessions, started.session, { replyTo: reply_to, rules });
         return { session_id: started.session };
       },
     }),

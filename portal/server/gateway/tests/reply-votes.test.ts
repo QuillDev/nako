@@ -61,6 +61,7 @@ test("thumbs on the bot's Slack replies count as votes, old replies included, an
     }, websocket: { open(ws) { sockets.push(ws); ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
   });
   cleanups.push(() => void server.stop(true));
+  await runtime.config.set({ modules: { slack: { enabled: true } } });
   const slack = new SlackTransport(slackHost(runtime), { botToken: "t", appToken: "t", apiUrl: `http://127.0.0.1:${server.port}` });
   await slack.start();
   cleanups.push(() => slack.stop());
@@ -125,7 +126,7 @@ test("thumbs on the bot's Slack replies count as votes, old replies included, an
 });
 
 const reaction = (user: string, emoji: string, author?: string) =>
-  ({ user_id: user, channel_id: "DM1", message_id: "m1", emoji: { name: emoji }, ...(author ? { message_author_id: author } : {}), member: { user: { username: user.toLowerCase() } } });
+  ({ user_id: user, channel_id: "101", message_id: "m1", emoji: { name: emoji }, ...(author ? { message_author_id: author } : {}), member: { user: { username: user.toLowerCase() } } });
 
 test("thumbs on the bot's Discord replies count as votes, and taking one off takes it back", async () => {
   const runtime = await runtimeAnswering("done, the cron runs at 6 AM");
@@ -135,6 +136,7 @@ test("thumbs on the bot's Discord replies count as votes, and taking one off tak
     async fetch(req, srv) {
       const url = new URL(req.url);
       if (url.pathname === "/gateway" && srv.upgrade(req)) return;
+      if (url.pathname === "/channels/101") return Response.json({ id: "101", type: 1, recipients: [{ id: "201" }] });
       const message = url.pathname.match(/channels\/[^/]+\/messages\/([^/]+)$/)?.[1];
       if (message && req.method === "GET") return Response.json({ id: message, content: sent[message] ?? "" });
       if (/channels\/[^/]+\/messages$/.test(url.pathname) && req.method === "POST") {
@@ -163,7 +165,7 @@ test("thumbs on the bot's Discord replies count as votes, and taking one off tak
   await Bun.sleep(50);
   const dispatch = (t: string, d: unknown) => socket.send(JSON.stringify({ op: 0, s: 2, t, d }));
 
-  dispatch("MESSAGE_CREATE", { id: "u1", channel_id: "DM1", content: "move the cron", author: { id: "OWNER", username: "alex" } });
+  dispatch("MESSAGE_CREATE", { id: "u1", channel_id: "101", content: "move the cron", author: { id: "201", username: "alex" } });
   await until(() => Object.keys(sent).length === 1);
   await Bun.sleep(50);
 
@@ -181,27 +183,26 @@ test("thumbs on the bot's Discord replies count as votes, and taking one off tak
   expect((await savedVotes(runtime))[0]?.vote).toBe(1);
 
   dispatch("MESSAGE_REACTION_ADD", reaction("SAM", "🐢", "BOT"));
-  dispatch("MESSAGE_CREATE", { id: "u2", channel_id: "G1", guild_id: "S1", content: "lunch anyone", author: { id: "SAM", username: "sam" } });
-  await until(async () => (await logged(runtime)).length === 11);
-  dispatch("MESSAGE_UPDATE", { id: "u2", channel_id: "G1", content: "lunch anyone?", author: { id: "SAM", username: "sam" } });
-  dispatch("MESSAGE_UPDATE", { id: "u2", channel_id: "G1", embeds: [] });
-  dispatch("MESSAGE_DELETE", { id: "u2", channel_id: "G1" });
+  dispatch("MESSAGE_CREATE", { id: "u2", channel_id: "102", guild_id: "S1", content: "lunch anyone", author: { id: "202", username: "sam" } });
+  await until(async () => (await logged(runtime)).length === 10);
+  dispatch("MESSAGE_UPDATE", { id: "u2", channel_id: "102", content: "lunch anyone?", author: { id: "202", username: "sam" } });
+  dispatch("MESSAGE_UPDATE", { id: "u2", channel_id: "102", embeds: [] });
+  dispatch("MESSAGE_DELETE", { id: "u2", channel_id: "102" });
   await host.deliver("discord", { chatId: "G1" }, "nightly replay: 0 mismatches");
-  await until(async () => (await logged(runtime)).length === 14);
+  await until(async () => (await logged(runtime)).length === 13);
   // The bot's own reactions stay out, an embed loading isn't an edit; everyone else's are kept, any emoji.
   expect(await logged(runtime)).toEqual([
-    ["message", null, "u1", "OWNER"],
-    ["decision", "turn", "u1", "OWNER"],
+    ["message", null, "u1", "201"],
+    ["decision", "turn", "u1", "201"],
     ["sent", null, "m1", "BOT"],
-    ["edited", null, "m1", "BOT"],
     ["decision", "replied", "m1", null],
     ["reaction_added", "👍", "m1", "SAM"],
     ["reaction_added", "👎🏽", "m1", "RILEY"],
     ["reaction_removed", "👎🏽", "m1", "RILEY"],
     ["reaction_added", "🐢", "m1", "SAM"],
-    ["message", null, "u2", "SAM"],
-    ["decision", "ignored", "u2", "SAM"],
-    ["edited", null, "u2", "SAM"],
+    ["message", null, "u2", "202"],
+    ["decision", "ignored", "u2", "202"],
+    ["edited", null, "u2", "202"],
     ["deleted", null, "u2", null],
     ["sent", null, "m2", "BOT"],
   ]);

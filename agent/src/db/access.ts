@@ -5,10 +5,10 @@
 import type { SessionStore } from "./sessions.ts";
 
 export const ACCESS_LISTS = {
-  "slack-users": "Slack user ids that may talk to Nako; empty means anyone",
-  "slack-admins": "Slack user ids that may run slash commands",
+  "slack-users": "Slack ids that may talk to Nako; empty allows all people, bots require an explicit bot id",
+  "slack-admins": "Full access and commands require a DM from My account, allowed by slack-users and listed here; empty grants nobody",
   "discord-users": "Discord user ids that may talk to Nako; empty means anyone",
-  "discord-owners": "Discord user ids that get the full agent; everyone else is a guest. Empty means every allowed user",
+  "discord-owners": "Full access requires a DM from My account, allowed by discord-users and listed here; empty grants nobody",
 } as const;
 
 export type AccessList = keyof typeof ACCESS_LISTS;

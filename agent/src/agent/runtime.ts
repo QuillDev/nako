@@ -3,7 +3,6 @@ import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
 import type { ProviderSignIns } from "../providers/signin.ts";
 import { HANDOFF_HIDDEN, HANDOFF_KIND, type Handoff, type QueuedSteer, RestartInterrupt, SteeringQueue } from "./loop.ts";
-import { loadSoulPrompt } from "../config/index.ts";
 import type { AppDatabase } from "../db/database.ts";
 import type { MessageRow, SessionRow } from "../db/schemas.ts";
 import { fitImageForModelSync, sniffImageType } from "../tools/vision.ts";
@@ -68,8 +67,10 @@ export type TurnOutcome = "success" | "failure" | "cancelled";
 export type TurnRequest = {
   session: SessionRow;
   accountId: string;
+  /** The inbound sender, not a guess from the session or transcript. */
+  requesterId?: string | null;
   rootHome: string;
-  systemPrompt: string;
+  systemPrompt?: string;
   text: string;
   attachments: string[];
   history: MessageRow[];
@@ -203,6 +204,28 @@ function checkSender(accountId: string, platform: string, userId?: string | null
   if (!accountId || (accountId !== "default") !== member) throw new Error("Chat account mismatch");
 }
 
+export function platformChat(source: string): source is "slack" | "discord" {
+  return source === "slack" || source === "discord";
+}
+
+// Portal owner chats may be opened before anyone types, and get internal process notices.
+function sameRequester(source: string, stored: string | null, userId?: string | null): boolean {
+  if (source === "portal") return (stored ?? "owner") === (userId ?? "owner");
+  if (platformChat(source) && (typeof userId !== "string" || !userId.trim())) return false;
+  return stored === (userId ?? null);
+}
+
+function checkSession(session: SessionRow, accountId: string, settings: TurnSettings): void {
+  if (session.account_id !== accountId || session.source !== settings.platform || session.chat_id !== settings.chatId) throw new Error("Chat account mismatch");
+  checkSender(accountId, session.source, session.user_id);
+  if (!sameRequester(session.source, session.user_id, settings.userId)) throw new Error("Chat sender mismatch");
+}
+
+function checkMessage(message: InboundMessage): void {
+  if (platformChat(message.platform) && !message.userId?.trim()) throw new Error("Missing chat sender");
+  if (message.sender?.type === "user" && message.sender.id !== (message.userId ?? null)) throw new Error("Chat sender mismatch");
+}
+
 function senderOf(message: InboundMessage): MessageSender {
   return message.sender ?? { type: "user", id: message.userId ?? null };
 }
@@ -211,7 +234,7 @@ function senderOf(message: InboundMessage): MessageSender {
 export type TurnTrigger = "message" | "cron" | "process" | "resume";
 
 /** What a turn runs with besides its transcript; saved with a paused turn so it resumes the same way. */
-type TurnSettings = Pick<InboundMessage, "platform" | "chatId" | "replyThread" | "workdir" | "model" | "provider" | "preset" | "enabledToolsets" | "reasoningEffort">;
+type TurnSettings = Pick<InboundMessage, "platform" | "chatId" | "userId" | "replyThread" | "workdir" | "model" | "provider" | "preset" | "enabledToolsets" | "reasoningEffort">;
 
 const RESUME_PREFIX = "resume_turn:";
 
@@ -251,6 +274,7 @@ export type TurnSink = {
 
 type ActiveTurn = {
   accountId: string;
+  requesterId: string | null;
   controller: AbortController;
   steering: SteeringQueue;
   platform: string;
@@ -399,9 +423,8 @@ export class CoreRuntime {
     return entry.steering.sendNow(id, timestamp);
   }
 
-  /** Accepts one inbound message, reports whether it started a turn or queued into one, and returns the turn promise. */
-  async acceptInbound(message: InboundMessage, sink: TurnSink = {}): Promise<{ accepted: InboundAccepted; done: Promise<TurnOutput> }> {
-    const accountId = message.accountId ?? "default";
+  async #inboundSession(message: InboundMessage, accountId: string): Promise<SessionRow> {
+    checkMessage(message);
     const session = await this.ensureChat(message.platform, message.chatId, {
       accountId,
       title: message.title,
@@ -409,12 +432,23 @@ export class CoreRuntime {
       displayName: message.displayName,
       chatType: message.chatType,
     });
+    // Even concurrent first messages share an open. Check each caller, not just the creator.
+    checkSession(session, accountId, message);
+    return session;
+  }
+
+  /** Accepts one inbound message, reports whether it started a turn or queued into one, and returns the turn promise. */
+  async acceptInbound(message: InboundMessage, sink: TurnSink = {}): Promise<{ accepted: InboundAccepted; done: Promise<TurnOutput> }> {
+    message = { ...message };
+    const accountId = message.accountId ?? "default";
+    const session = await this.#inboundSession(message, accountId);
     const relayed = this.#turns.has(session.id) ? null : await this.relay?.(session.id, message);
     if (relayed) return { accepted: relayed, done: Promise.resolve({ text: "", outcome: "success", persisted: true }) };
     const joined = this.#joinTurn(session.id, message);
     if (joined) return { accepted: joined, done: Promise.resolve({ text: "", outcome: joined.delivery === "stopped" ? "cancelled" : "success", persisted: true }) };
     const entry: ActiveTurn = {
       accountId,
+      requesterId: message.userId ?? null,
       controller: new AbortController(),
       steering: new SteeringQueue(),
       platform: message.platform,
@@ -469,12 +503,13 @@ export class CoreRuntime {
 
   /** A stop, or a message for the turn already running in this chat; null when it starts a turn. */
   #joinTurn(sessionId: string, message: InboundMessage): InboundAccepted | null {
+    const active = this.#turns.get(sessionId);
+    if (active && !sameRequester(active.platform, active.requesterId, message.userId)) throw new Error("Chat sender mismatch");
     if (message.text.trim() === "/stop") {
       // Stops the running turn; it finishes as cancelled and tells its own sink.
-      this.#turns.get(sessionId)?.controller.abort();
+      active?.controller.abort();
       return { delivery: "stopped", id: message.id ?? "", timestamp: Date.now() / 1000 };
     }
-    const active = this.#turns.get(sessionId);
     if (!active) return null;
     const attachments = (message.files ?? []).map((file) => ({ file, path: this.#saveAttachment(file) }));
     const steered = attachmentMessage(message.text, attachments);
@@ -491,20 +526,16 @@ export class CoreRuntime {
   joinRunningTurn(sessionId: string, message: InboundMessage): InboundAccepted | null {
     const active = this.#turns.get(sessionId);
     if (!active || active.accountId !== (message.accountId ?? "default") || active.platform !== message.platform || active.chatId !== message.chatId) return null;
+    checkMessage(message);
     checkSender(active.accountId, message.platform, message.userId);
     return this.#joinTurn(sessionId, message);
   }
 
   /** Saves a message to its chat without a turn, after whatever that chat is already running. */
   async recordInbound(message: InboundMessage): Promise<void> {
+    message = { ...message };
     const accountId = message.accountId ?? "default";
-    const session = await this.ensureChat(message.platform, message.chatId, {
-      accountId,
-      title: message.title,
-      userId: message.userId,
-      displayName: message.displayName,
-      chatType: message.chatType,
-    });
+    const session = await this.#inboundSession(message, accountId);
     await this.#enqueue(session.id, () => this.#saveUserMessage(session.id, message));
   }
 
@@ -550,8 +581,8 @@ export class CoreRuntime {
   }
 
   async #savePaused(sessionId: string, accountId: string, settings: TurnSettings): Promise<void> {
-    const { platform, chatId, replyThread, workdir, model, provider, preset, enabledToolsets, reasoningEffort } = settings;
-    const record = { accountId, platform, chatId, replyThread, workdir, model, provider, preset, enabledToolsets, reasoningEffort };
+    const { platform, chatId, userId, replyThread, workdir, model, provider, preset, enabledToolsets, reasoningEffort } = settings;
+    const record = { accountId, platform, chatId, userId, replyThread, workdir, model, provider, preset, enabledToolsets, reasoningEffort };
     await this.store.setKv(`${RESUME_PREFIX}${sessionId}`, JSON.stringify(record));
   }
 
@@ -565,8 +596,7 @@ export class CoreRuntime {
   ): Promise<TurnOutput> {
     try {
       const session = (await span("load session", () => this.store.getSession(sessionId)))!;
-      if (session.account_id !== accountId || session.source !== settings.platform || session.chat_id !== settings.chatId) throw new Error("Chat account mismatch");
-      checkSender(accountId, session.source, session.user_id);
+      checkSession(session, accountId, settings);
       const history = await span("load session", () => this.store.getMessages(sessionId, { activeOnly: true }));
       return await this.#executeTurn(session, history, accountId, settings, sink, input, existing);
     } catch (error) {
@@ -575,12 +605,8 @@ export class CoreRuntime {
     }
   }
 
-  #turnFailure(accountId: string, error: unknown): string {
-    return accountId === "default" ? `The turn failed: ${error instanceof Error ? error.message : String(error)}` : "The chat could not complete this request.";
-  }
-
-  #soul(accountId: string): string {
-    return accountId === "default" ? loadSoulPrompt(this.rootHome) : "";
+  #turnFailure(session: SessionRow, error: unknown): string {
+    return session.account_id === "default" && !platformChat(session.source) ? `The turn failed: ${error instanceof Error ? error.message : String(error)}` : "The chat could not complete this request.";
   }
 
   async #executeTurn(session: SessionRow, history: MessageRow[], accountId: string, settings: TurnSettings,
@@ -588,6 +614,7 @@ export class CoreRuntime {
     const sessionId = session.id;
     const entry: ActiveTurn = existing ?? {
       accountId,
+      requesterId: settings.userId ?? null,
       controller: new AbortController(),
       steering: new SteeringQueue(),
       platform: settings.platform,
@@ -606,8 +633,8 @@ export class CoreRuntime {
         {
           session,
           accountId,
+          requesterId: entry.requesterId,
           rootHome: this.rootHome,
-          systemPrompt: this.#soul(accountId),
           text: input.text,
           attachments: input.attachments,
           history,
@@ -641,7 +668,7 @@ export class CoreRuntime {
         },
       );
     } catch (error) {
-      const failed = this.#turnFailure(accountId, error);
+      const failed = this.#turnFailure(session, error);
       output = { text: controller.signal.aborted ? "" : failed, outcome: "failure" };
     } finally {
       if (this.#turns.get(sessionId) === entry) this.#turns.delete(sessionId);
@@ -678,6 +705,7 @@ export class CoreRuntime {
     if (!next) {
       // Another turn already continued this chat. Messages only this turn held go to that thread.
       const live = (await this.store.liveSession(from.id)) ?? from;
+      checkSession(live, accountId, settings);
       for (const message of queued) {
         await this.store.appendMessage({ sessionId: live.id, role: "user", content: message.content, promptImages: message.promptImages, sender: message.sender });
       }
@@ -685,6 +713,7 @@ export class CoreRuntime {
       await sink.finished?.(live, output);
       return output;
     }
+    checkSession(next, accountId, settings);
     const name = (await this.store.displayTitle(from)).replace(/\s+/g, " ").replaceAll('"', "'").slice(0, 80);
     await this.store.appendMessage({
       sessionId: next.id, role: "user", sender: { type: "agent", id: from.id }, displayKind: HANDOFF_KIND,
@@ -752,6 +781,8 @@ export class CoreRuntime {
       const accountId = session.account_id;
       if (!session.chat_id || session.ended_at !== null || saved.platform !== session.source ||
           (saved.accountId !== undefined && (saved.accountId !== accountId || saved.chatId !== session.chat_id))) continue;
+      if ((platformChat(session.source) || accountId !== "default") && saved.accountId === undefined) continue;
+      if (!sameRequester(session.source, session.user_id, saved.userId)) continue;
       saved.chatId = session.chat_id;
       resumed.push(sessionId);
       void this.#enqueue(sessionId, async () => {

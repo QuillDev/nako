@@ -1,8 +1,11 @@
 /** Talks with people on Slack over Socket Mode. */
 import { z } from "zod";
-import { defineModule, slackSenderHint, slackSettings, slackSilenceHint } from "../api.ts";
+import { defineModule, type ModuleActions, type ModuleChat, slackSenderHint, slackSettings, slackSilenceHint } from "../api.ts";
 import { createSlackTools } from "./tools.ts";
 import { resolveSlackAccount, type SlackOptions, SlackTransport } from "./transport.ts";
+
+const guestChat = (ctx: ModuleActions, chat: ModuleChat) => chat.source === "slack" &&
+  (!chat.userId || chat.userId !== ctx.settings.my_account || !chat.chatId?.endsWith(`:owner:${chat.userId}`));
 
 /** `connection` points the bot at another Slack, like a test's. */
 export function createSlack(connection: Pick<SlackOptions, "apiUrl" | "fetch"> = {}) {
@@ -16,8 +19,9 @@ export function createSlack(connection: Pick<SlackOptions, "apiUrl" | "fetch"> =
     }),
     account: (ctx, id) => resolveSlackAccount(connection, ctx.env("SLACK_BOT_TOKEN"), id),
     tools: () => createSlackTools(() => active),
+    restricted: guestChat,
     prompt: async (ctx, chat) => {
-      if (chat.source !== "slack") return undefined;
+      if (chat.source !== "slack" || guestChat(ctx, chat)) return undefined;
       const slack = slackSettings(await ctx.config());
       return [slackSilenceHint, slackSenderHint, slack.append, slack.channelPrompts[(chat.chatId ?? "").split(":")[0]!]].filter(Boolean).join("\n\n");
     },
@@ -30,7 +34,7 @@ export function createSlack(connection: Pick<SlackOptions, "apiUrl" | "fetch"> =
         deliver: (to, text, blocks) => transport!.send(to.chatId, text, to.threadId, blocks),
         sink: (chatId, replyThread) => transport!.resumeSink(chatId, replyThread),
         directMessage: (id) => transport!.directMessage(id),
-        dmChannel: (chatId) => /^D[A-Z0-9]+$/.test(chatId) ? chatId : null,
+        dmChannel: (chatId) => /^(D[A-Z0-9]+)(?::(?:owner|dm):[UW][A-Z0-9]+)?$/.exec(chatId)?.[1] ?? null,
         channelName: (channel) => transport!.channelName(channel),
         history: (channel, thread, limit) => transport!.history(channel, thread, limit),
       });

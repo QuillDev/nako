@@ -31,6 +31,7 @@ function fakeDiscord() {
       if (url.pathname === "/users/123456789012345678") return Response.json({ id: "123456789012345678", username: "sky", global_name: "Alex" });
       if (url.pathname === "/users/@me/channels" && (await req.json()).recipient_id === "123456789012345678") return Response.json({ id: "DM9", type: 1 });
       if (url.pathname.startsWith("/gateway") && srv.upgrade(req, { data: { n: sockets.length } })) return;
+      if (url.pathname === "/channels/101") return Response.json({ id: "101", type: 1, recipients: [{ id: "201" }] });
       const channel = url.pathname.match(/channels\/([^/]+)\/messages$/)?.[1];
       if (channel && req.method === "POST") {
         posts.push({ channel, content: (await req.json() as { content: string }).content });
@@ -52,9 +53,9 @@ function fakeDiscord() {
     },
   });
   cleanups.push(() => void server.stop(true));
-  const say = (id: string, content: string) => {
+  const say = (id: string, content: string, group = false) => {
     expect(sockets).toHaveLength(1);
-    sockets[0]!.send(JSON.stringify({ op: 0, s: 3, t: "MESSAGE_CREATE", d: { id, channel_id: "DM1", content, author: { id: "OWNER", username: "alex" } } }));
+    sockets[0]!.send(JSON.stringify({ op: 0, s: 3, t: "MESSAGE_CREATE", d: { id, channel_id: group ? "102" : "101", ...(group ? { guild_id: "301", mentions: [{ id: "BOT" }] } : {}), content, author: { id: "201", username: "alex" } } }));
   };
   return { sockets, opened, closed, posts, say, connection: { gatewayUrl: `ws://127.0.0.1:${server.port}/gateway`, apiUrl: `http://127.0.0.1:${server.port}` } };
 }
@@ -95,10 +96,10 @@ test("a handover resumes Discord's session in the new Nako, each message is answ
   // The old connection closed without ending the session (1000 would).
   expect(discord.closed).toEqual([4000]);
 
-  discord.say("u2", "after");
+  discord.say("u2", "after", true);
   await until(() => discord.posts.length === 2);
   await Bun.sleep(100);
-  expect(discord.posts).toEqual([{ channel: "DM1", content: "reply 1" }, { channel: "DM1", content: "reply 2" }]);
+  expect(discord.posts).toEqual([{ channel: "101", content: "reply 1" }, { channel: "102", content: "reply 2" }]);
   await next.deliver("discord", { chatId: "G1" }, "from cron");
   await old.deliver("discord", { chatId: "G1" }, "from a turn the old one finishes");
   expect(discord.posts.slice(2)).toEqual([{ channel: "G1", content: "from cron" }, { channel: "G1", content: "from a turn the old one finishes" }]);

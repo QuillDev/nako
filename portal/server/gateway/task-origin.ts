@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isOwnerDM } from "./delegation/policy.ts";
 import type { SessionStore } from "../../../agent/src/db/sessions.ts";
 
 /**
@@ -15,13 +16,55 @@ export type TaskOrigin = z.infer<typeof TaskOriginSchema>;
 
 export const TASK_ORIGIN_KEY = (sessionId: string) => `task_origin:${sessionId}`;
 
+// Old records identify only a reply address. They cannot prove who started the work.
+const OwnerTask = TaskOriginSchema.extend({ requester: z.literal("owner") });
+
 export async function readTaskOrigin(store: SessionStore, sessionId: string): Promise<TaskOrigin | null> {
-  const parsed = TaskOriginSchema.safeParse(JSON.parse((await store.getKv(TASK_ORIGIN_KEY(sessionId))) || "null"));
-  return parsed.success ? parsed.data : null;
+  const raw = await store.getKv(TASK_ORIGIN_KEY(sessionId));
+  if (raw === null) return null;
+  const { replyTo, rules } = OwnerTask.parse(JSON.parse(raw));
+  return { replyTo, rules };
 }
 
 export async function writeTaskOrigin(store: SessionStore, sessionId: string, origin: TaskOrigin): Promise<void> {
-  await store.setKv(TASK_ORIGIN_KEY(sessionId), JSON.stringify(origin));
+  await store.setKv(TASK_ORIGIN_KEY(sessionId), JSON.stringify({ ...origin, requester: "owner" }));
+}
+
+/** Follow handoffs and persisted relays, including replies back to a parent (cycles are normal). */
+export async function assertTrustedOrigin(store: SessionStore, sessionId: string): Promise<void> {
+  if (await store.getKv("portal:role:default") !== null) throw new Error("Not an owner account");
+  const pending = new Set([sessionId]);
+  for (const id of pending) {
+    const row = await store.getSession(id);
+    if (!row || row.account_id !== "default") throw new Error("Unknown thread");
+    if (row.source === "portal" || row.source === "cli" || row.source === "cron") {
+      if (row.user_id !== null && row.user_id !== "owner") throw new Error("Not an owner thread");
+    } else if (!await isOwnerDM(store, row)) throw new Error("Not an owner DM");
+    await readTaskOrigin(store, id);
+    if (row.parent_session_id) pending.add(row.parent_session_id);
+    await checkSenders(store, id, row.user_id ?? "owner", pending);
+  }
+}
+
+async function checkSenders(store: SessionStore, id: string, user: string, pending: Set<string>) {
+  // Old automatic reviews could be started or steered by strangers. Reject the
+  // legacy watcher's sender and the module's exact delivery suffix, never grant by text.
+  const messages = await store.db.selectFrom("messages").select(["sender_type", "sender_id"])
+    .select(eb => eb.case().when("sender_type", "=", "thread").then(null).else(eb.ref("content")).end().as("text"))
+    .where("session_id", "=", id).where("role", "=", "user")
+    .where(eb => eb.or([
+      eb("sender_type", "=", "thread"),
+      eb.and([eb("sender_type", "=", "user"), eb("sender_id", "!=", user)]),
+      eb.and([eb("sender_type", "=", "process"), eb("sender_id", "=", "review-followups")]),
+      eb("content", "like", "%\n\n(review:________________________)"),
+    ])).execute();
+  for (const { sender_type: type, sender_id: sender, text } of messages) {
+    if (type === "thread") {
+      if (!sender) throw new Error("Unknown thread");
+      pending.add(sender);
+    } else if ((type === "user" && sender !== null && sender !== user) || (type === "process" && sender === "review-followups")
+      || /\n\n\(review:[0-9a-f]{24}\)$/.test(text ?? "")) throw new Error("Unverified thread origin");
+  }
 }
 
 /** The record as the thread reads it. */

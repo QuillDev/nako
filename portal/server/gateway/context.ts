@@ -1,4 +1,5 @@
 /** What Portal adds to core context search: its integration sources (Slack, Discord, GitHub) and who on them may read what. */
+import { isOwnerDM } from "./delegation/policy.ts";
 import type { AccessStore } from "../../../agent/src/db/access.ts";
 import type { SessionRow } from "../../../agent/src/db/schemas.ts";
 import type { SessionStore } from "../../../agent/src/db/sessions.ts";
@@ -36,19 +37,13 @@ async function readerOf(ctx: ToolContext, sessions: SessionStore, access?: Acces
   if (ctx.platform === "portal") return session?.source === "portal" ? { all: true, portal: "owner" } : denied;
   if (ctx.platform === "cron" || ctx.platform === undefined) return { all: true };
   if (!access) return denied;
-  return integrationReader(ctx, sessions, access, session);
+  return integrationReader(ctx, sessions, session);
 }
 
-async function integrationReader(ctx: ToolContext, sessions: SessionStore, access: AccessStore, session: SessionRow | null): Promise<ContextReader> {
-  if (ctx.platform === "discord") {
-    const owners = await access.get("discord-owners");
-    const userId = session?.user_id ?? null;
-    return owners.length === 0 || (userId !== null && owners.includes(userId)) ? { all: true } : { all: false, userId };
-  }
-  const last = (await sessions.getMessages(ctx.sessionId, { activeOnly: true })).findLast((m) => m.role === "user" && m.sender_type === "user");
-  const userId = last?.sender_id ?? session?.user_id ?? null;
-  if (ctx.platform === "slack" && userId && (await access.get("slack-admins")).includes(userId)) return { all: true };
-  return { all: false, userId };
+async function integrationReader(ctx: ToolContext, sessions: SessionStore, session: SessionRow | null): Promise<ContextReader> {
+  if (!session || session.source !== ctx.platform) return denied;
+  if (await isOwnerDM(sessions, session)) return { all: true };
+  return { all: false, userId: session.user_id };
 }
 
 export function portalContextPolicy(sessions?: SessionStore, access?: AccessStore): ContextPolicy {

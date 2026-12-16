@@ -7,6 +7,7 @@ import type { NakoRuntime, SlackJudgeInput } from "../runtime.ts";
 /** What the Slack module's context gives its connection, straight over a runtime, for tests that drive the connection alone. */
 export function slackHost(runtime: NakoRuntime): SlackHost {
   return {
+    config: () => runtime.config.get(),
     access: (list) => runtime.access.get(list),
     log: (event) => runtime.platformLog.record(event),
     votes: {

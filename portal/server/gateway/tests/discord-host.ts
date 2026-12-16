@@ -4,6 +4,7 @@ import type { NakoRuntime } from "../runtime.ts";
 /** What the Discord module's context gives its connection, straight over a runtime, for tests that never connect. */
 export function discordHost(runtime: NakoRuntime): DiscordHost {
   return {
+    config: () => runtime.config.get(),
     access: (list) => runtime.access.get(list),
     log: (event) => runtime.platformLog.record(event),
     inbound: (message, sink) => runtime.handleInbound(message, sink),

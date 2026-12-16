@@ -34,6 +34,7 @@ test("Slack replies in place, including threaded DMs, and ignores redelivery aft
       message(_ws, raw) { seen.add(JSON.parse(String(raw)).envelope_id); },
     },
   });
+  await runtime.config.set({ modules: { slack: { enabled: true } } });
   const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
   function send(id: string, channel: string, ts: string, thread?: string, text = `<@UBOT> ${ts}`, parent?: string) {
     sockets.at(-1)!.send(JSON.stringify({ type: "events_api", envelope_id: id, payload: { event: {
@@ -49,7 +50,7 @@ test("Slack replies in place, including threaded DMs, and ignores redelivery aft
     send("d", "D1", "4.0", "3.0"); await until(() => posts.length >= 4);
     send("other", "C2", "5.0", "1", "unrelated", "UOTHER");
     send("under-reply", "C1", "6.0", "1", "follow-up"); await until(() => posts.length >= 5);
-    const original = await runtime.findChat("slack", "C1:1.0");
+    const original = await runtime.findChat("slack", "C1:1.0:team:UHUMAN");
     expect((await runtime.store.getMessages(original!.id)).filter(r => r.role === "user").map(r => r.content?.split("\n").at(-1))).toEqual(["1.0", "2.0", "follow-up"]);
     send("older-reply", "C1", "7.0", "old-parent", "old thread", "UBOT"); await until(() => posts.length >= 6);
     expect(seen.has("retry")).toBe(true);
@@ -62,7 +63,7 @@ test("Slack replies in place, including threaded DMs, and ignores redelivery aft
   } finally { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test("a reply under a cron post starts its chat knowing the thread so far, once", async () => {
+test("a reply under a cron post never brings other people’s history into the turn", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-slack-thread-"));
   const prompts: string[] = [];
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), facade: {
@@ -94,6 +95,7 @@ test("a reply under a cron post starts its chat knowing the thread so far, once"
       return Response.json({ ok: false });
     }, websocket: { open(ws) { sockets = [...sockets, ws]; ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
   });
+  await runtime.config.set({ modules: { slack: { enabled: true } } });
   const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
   function reply(id: string, text: string) {
     const ts = `100.${thread.length + 1}`;
@@ -107,7 +109,7 @@ test("a reply under a cron post starts its chat knowing the thread so far, once"
     reply("a", "can you order one?"); await until(() => prompts.length === 1);
     reply("b", "the cheapest plan"); await until(() => prompts.length === 2);
     expect(prompts).toEqual([
-      "[Slack: from <@UHUMAN>; thread 100.1 in channel C1; you are <@UBOT>]\n[Thread context: earlier messages in this Slack thread]\nyou (bot): ovh vps-4 is in stock, $27.50/mo\n<@UFRIEND>: nice\n[End of thread context]\n\ncan you order one?",
+      "[Slack: from <@UHUMAN>; thread 100.1 in channel C1; you are <@UBOT>]\ncan you order one?",
       "[Slack: from <@UHUMAN>; thread 100.1 in channel C1; you are <@UBOT>]\nthe cheapest plan",
     ]);
   } finally { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
@@ -123,18 +125,18 @@ test("Slack stays silent on NO_REPLY and posts ordinary replies once they finish
   } });
   try {
     const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
-    const session = await runtime.ensureChat("slack", "C1:1.0");
-    const quiet = slack.resumeSink("C1:1.0");
+    const session = await runtime.ensureChat("slack", "C1:1.0:team:U1", { userId: "U1" });
+    const quiet = slack.resumeSink("C1:1.0:team:U1");
     for (const text of [" \nN", " \nNO_RE", " \nNO_REPLY\n"]) await quiet.text?.(text);
     await quiet.finished?.(session, { text: " \nNO_REPLY\n", outcome: "success" });
-    const reply = slack.resumeSink("C1:1.0");
+    const reply = slack.resumeSink("C1:1.0:team:U1");
     await reply.text?.("NO_REPLY is");
     await reply.finished?.(session, { text: "NO_REPLY is a marker", outcome: "success" });
     expect(writes).toEqual([{ method: "/chat.postMessage", text: "NO_REPLY is a marker" }]);
   } finally { await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test("a failed turn never shows its error in the chat: the home DM gets it, the asker a short note", async () => {
+test("a failed turn passes private error details to neither the home channel nor the shared chat", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-failed-"));
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
   const writes: Array<{ channel: string; text: string }> = [];
@@ -145,10 +147,9 @@ test("a failed turn never shows its error in the chat: the home DM gets it, the 
   } });
   try {
     const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", homeChannel: "DHOME", apiUrl: `http://127.0.0.1:${server.port}` });
-    const session = await runtime.ensureChat("slack", "C1");
-    await slack.resumeSink("C1").finished?.(session, { text: "The turn failed: Unable to connect", outcome: "failure" });
+    const session = await runtime.ensureChat("slack", "C1:team:U1", { userId: "U1" });
+    await slack.resumeSink("C1:team:U1").finished?.(session, { text: "The turn failed: Unable to connect", outcome: "failure" });
     expect(writes).toEqual([
-      { channel: "DHOME", text: "a turn in C1 failed: The turn failed: Unable to connect" },
       { channel: "C1", text: "something went wrong on my end, try again in a minute." },
     ]);
   } finally { await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
@@ -179,6 +180,7 @@ test("an untagged reply joins a thread the bot posted in, even when someone else
       return Response.json({ ok: true, ts: "999.1" });
     }, websocket: { open(ws) { sockets = [...sockets, ws]; ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
   });
+  await runtime.config.set({ modules: { slack: { enabled: true } } });
   const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}` });
   function reply(id: string, parent: string, ts: string, text: string) {
     sockets.at(-1)!.send(JSON.stringify({ type: "events_api", envelope_id: id, payload: { event: {
@@ -191,7 +193,7 @@ test("an untagged reply joins a thread the bot posted in, even when someone else
     reply("b", "200.1", "200.3", "what is that row?"); await until(() => prompts.length === 1);
     await Bun.sleep(50);
     expect(prompts).toEqual(["what is that row?"]);
-    expect(await runtime.findChat("slack", "C1:300.1")).toBeNull();
+    expect(await runtime.findChat("slack", "C1:300.1:team:UHUMAN")).toBeNull();
   } finally { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
 });
 

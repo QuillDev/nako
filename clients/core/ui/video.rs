@@ -1,16 +1,16 @@
 use crate::icons;
 use crate::state::{ActiveModal, AppState, LightboxItem, Screen};
 use rune::{
-    Color, Cursor, Cx, El, Icon, Player, PlayerState, SurfaceFit, Tx, col, el, icon, row, text,
+    Color, Cursor, Cx, Drag, El, Icon, Phase, Player, PlayerState, SurfaceFit, Tx, col, el, icon, row, text,
 };
 use rune_kit::{IconButton, IconButtonVariant, Kit, Slider};
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) struct Video {
     pub file: LightboxItem,
     pub(super) fullscreen: bool,
+    reel: Arc<[LightboxItem]>,
     playback: Playback,
     last: Option<(PlayerState, f64, Option<f64>)>,
 }
@@ -39,7 +39,7 @@ impl Video {
 }
 
 impl AppState {
-    pub fn play_video(&mut self, file: LightboxItem, fullscreen: bool) {
+    pub fn play_video(&mut self, file: LightboxItem, fullscreen: bool, reel: Arc<[LightboxItem]>) {
         if !crate::api::is_file(&file.url) || !matches!(self.screen, Screen::Main) {
             return;
         }
@@ -60,6 +60,7 @@ impl AppState {
         self.chat_files.video = Some(Video {
             file,
             fullscreen,
+            reel,
             playback,
             last: None,
         });
@@ -78,6 +79,13 @@ impl AppState {
                 _ => Playback::Unavailable,
             };
         }
+    }
+
+    fn step_video(&mut self, delta: isize) {
+        let Some(v) = &self.chat_files.video else { return };
+        let Some(index) = v.reel.iter().position(|f| f == &v.file) else { return };
+        let Some(next) = index.checked_add_signed(delta).and_then(|i| v.reel.get(i)) else { return };
+        self.play_video(next.clone(), true, v.reel.clone());
     }
 
     pub fn hide_video(&mut self) {
@@ -214,8 +222,23 @@ fn panel(k: &Kit, v: &Video) -> El {
     let frame = frame
         .fill(Color::BLACK)
         .video(p, SurfaceFit::Fit)
-        .cursor(Cursor::Pointer)
-        .on_press(move |_: &mut AppState| toggle(&player));
+        .cursor(Cursor::Pointer);
+    let frame = if v.fullscreen {
+        frame.on_drag(move |s: &mut AppState, d: &mut Drag, _: &mut Tx| {
+            if !matches!(d.phase, Phase::Up) || d.cancelled() {
+                return;
+            }
+            if d.dy >= 70. && d.dy > d.dx.abs() {
+                s.hide_video();
+            } else if d.dx.abs() >= 70. && d.dx.abs() > d.dy.abs() {
+                s.step_video(if d.dx < 0. { 1 } else { -1 });
+            } else if d.dx.hypot(d.dy) < 8. {
+                toggle(&player);
+            }
+        })
+    } else {
+        frame.on_press(move |_: &mut AppState| toggle(&player))
+    };
     panel.items_center().child(frame).child(controls(p, k))
 }
 

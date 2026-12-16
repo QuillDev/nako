@@ -19,7 +19,8 @@ use crate::model::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::updater;
 #[cfg(not(target_arch = "wasm32"))]
-use futures_util::{SinkExt, StreamExt};
+use futures_util::SinkExt;
+use futures_util::StreamExt;
 #[cfg(not(target_arch = "wasm32"))]
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue, ORIGIN, USER_AGENT};
 use std::collections::HashMap;
@@ -851,16 +852,24 @@ async fn fetch_chat_file(
     let creds = creds?;
     let req = api::file_link(url)?.request(&creds.http, &creds.origin).ok()?;
     let resp = req.send().await.ok()?.error_for_status().ok()?;
-    const THUMBNAIL_LIMIT: u64 = 2 * 1024 * 1024;
-    if thumbnail
-        && resp
-            .content_length()
-            .is_none_or(|size| size > THUMBNAIL_LIMIT)
-    {
+    if !thumbnail {
+        return Some(resp.bytes().await.ok()?.to_vec());
+    }
+    // A proxy can stream a small preview without sending Content-Length.
+    const LIMIT: usize = 2 * 1024 * 1024;
+    if resp.content_length().is_some_and(|n| n > LIMIT as u64) {
         return None;
     }
-    let bytes = resp.bytes().await.ok()?;
-    (!thumbnail || bytes.len() as u64 <= THUMBNAIL_LIMIT).then(|| bytes.to_vec())
+    let mut bytes = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.ok()?;
+        if chunk.len() > LIMIT - bytes.len() {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Some(bytes)
 }
 
 impl SessionCreds {

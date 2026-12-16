@@ -2121,7 +2121,7 @@ impl AppState {
                 return;
             }
             if crate::model::is_video_path(&name) {
-                self.play_video(LightboxItem { url: path, name }, true);
+                self.play_video(LightboxItem { url: path, name }, true, Arc::default());
             } else {
                 self.preview_chat_file(path, name);
             }
@@ -3156,8 +3156,12 @@ impl AppState {
                 } else {
                     handle.name().to_owned()
                 };
+                let key = format!("handle-{seq}");
+                if is_image_path(&name) {
+                    Self::load_attachment_thumbnail(key.clone(), handle.clone());
+                }
                 self.attachments.push(PendingAttachment {
-                    key: format!("handle-{seq}"),
+                    key,
                     path: PathBuf::new(),
                     name,
                     handle: Some(handle.clone()),

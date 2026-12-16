@@ -9,7 +9,7 @@ use rune_kit::{IconButton, IconButtonVariant, Kit};
 use super::{lightbox, modal::Modal};
 use crate::icons;
 use crate::model::{is_image_path, is_text_path};
-use crate::state::{ActiveModal, AppState};
+use crate::state::{ATTACHMENT_THUMB_PT, ActiveModal, AppState};
 
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const ROWS: usize = 100;
@@ -54,6 +54,33 @@ enum Page {
 }
 
 impl AppState {
+    pub(crate) fn load_attachment_thumbnail(key: String, file: FileHandle) {
+        if file.size().is_some_and(|n| n > MAX_BYTES) {
+            return;
+        }
+        let finish = move |bytes: std::io::Result<Vec<u8>>| {
+            if let Ok(bytes) = bytes
+                && bytes.len() as u64 <= MAX_BYTES
+                && let Some(app) = crate::WAKE_SLOT.get()
+            {
+                app.update(move |s, _| {
+                    if let Some(item) = s.attachments.iter_mut().find(|a| a.key == key) {
+                        item.preview = Some(s.image_cache.load_scaled(bytes, ATTACHMENT_THUMB_PT, 2.0));
+                    }
+                });
+            }
+        };
+        let limit = MAX_BYTES as usize + 1;
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = rune::task::spawn("attachment-thumbnail", move || {
+            finish(file.read_range_bytes(0, limit));
+        });
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            finish(file.read_range(0, limit).await);
+        });
+    }
+
     pub fn preview_attachment(&mut self, idx: usize) {
         let Some(item) = self.attachments.get(idx) else {
             return;

@@ -396,7 +396,7 @@ fn docs_reader(
     if s.docs.loading_doc {
         inner = inner.child(skeleton::doc_reader(k));
     } else if let Some(ref content) = s.docs.content {
-        inner = render_doc_content(s, inner, content, k);
+        inner = render_doc_content(s, inner, content, phone, k);
     } else {
         inner = inner.child(
             col()
@@ -434,7 +434,7 @@ fn docs_reader(
     pane
 }
 
-fn render_doc_content(s: &AppState, mut col_el: El, content: &DocContentResponse, k: &Kit) -> El {
+fn render_doc_content(s: &AppState, mut col_el: El, content: &DocContentResponse, phone: bool, k: &Kit) -> El {
     let doc = content.doc();
     let mut meta = row().w_full().flex_wrap().center_y().gap(8.0);
     if !doc.folder_path.is_empty() {
@@ -515,8 +515,11 @@ fn render_doc_content(s: &AppState, mut col_el: El, content: &DocContentResponse
     {
         let refs = Rc::new(RefLookup::from_state(s));
         col_el = col_el.child(
-            chat::portal_markdown(md, false, None, false, &refs, k)
-                .key(format!("doc-md-{}", doc.doc_id)),
+            chat::portal_markdown(
+                md, false, None, false, &refs, k,
+                chat::CodeFrames::new(s, phone, ("doc", &doc.doc_id)),
+            )
+            .key(format!("doc-md-{}", doc.doc_id)),
         );
     } else if let DocContentResponse::Sheet {
         rows, truncated, ..

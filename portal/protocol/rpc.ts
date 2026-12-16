@@ -26,7 +26,7 @@ export const BACKEND_SYNC = [
 ] as const;
 
 export const BACKEND_ASYNC = [
-  "restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "member_inbound", "resolve", "set_session_model",
+  "restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "member_inbound", "send_now", "resolve", "set_session_model",
 ] as const;
 
 export const BACKEND_METHODS = [...BACKEND_SYNC, ...BACKEND_ASYNC] as const;

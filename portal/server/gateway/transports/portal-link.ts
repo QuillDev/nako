@@ -632,6 +632,11 @@ export class PortalLink {
         const from = sender?.type === "thread" && sender.id ? { type: "thread" as const, id: String(sender.id) } : undefined;
         return this.#startTurn(String(chat), String(text ?? ""), decoded, clientId ? String(clientId) : undefined, from);
       },
+      send_now: async (session: string, id: string, timestamp: number) => {
+        const row = await this.#portalSession(session);
+        if (!row || row.source !== "portal" || (row.user_id !== null && row.user_id !== "owner")) return false;
+        return rt.sendNow(row.id, id, timestamp);
+      },
       resolve: async (request: { id?: unknown }, result: unknown) => {
         const id = typeof request?.id === "string" ? request.id : "";
         if (!(await rt.answerAsk(id, result))) throw new ValueError("That request is no longer open");

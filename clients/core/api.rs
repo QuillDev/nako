@@ -768,6 +768,11 @@ pub fn pin_session(session: &str, body: PinSession) -> Call<Acknowledged> {
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 
+pub fn send_now(session: &str, body: SendNow) -> Call<Acknowledged> {
+    let path = format!("/api/sessions/{}/send-now", segment(session));
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
 pub fn snooze_session(session: &str, body: SnoozeSession) -> Call<Acknowledged> {
     let path = format!("/api/sessions/{}/snooze", segment(session));
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))

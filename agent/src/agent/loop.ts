@@ -10,7 +10,7 @@ import type { MessageSender, SessionStore } from "../db/sessions.ts";
 import type { MessageRow } from "../db/schemas.ts";
 import { z } from "zod";
 import { contextWindowFor, type ModelRoute, streamWithFallback } from "../providers/registry.ts";
-import type { AgentToolHost, ChatMessage, StreamEvent, ToolCall, ToolContext, ToolSchemaSpec, UsageStats } from "../providers/types.ts";
+import type { AgentToolHost, ChatMessage, ContentPart, LiveSteer, StreamEvent, ToolCall, ToolContext, ToolSchemaSpec, UsageStats } from "../providers/types.ts";
 import { COMPACTION_THRESHOLD, compactIfNeeded, generousTokens, hydrateUserImages, pairToolResults, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
 import { annotate, endedSpan, setRound, span, startSpan } from "../trace.ts";
 
@@ -23,17 +23,31 @@ export type QueuedSteer = { id?: string; content: string; promptImages: string |
 /** User messages typed while a turn runs; drained between tool rounds. */
 export class SteeringQueue {
   #items: QueuedSteer[] = [];
-  #receiver?: (text: string, promptImages: string | null, id?: string, timestamp?: number, sender?: MessageSender) => void;
+  /** Installed only while the provider can accept a steer; it awaits persistence before the round can drain. */
+  live?: (item: QueuedSteer) => Promise<boolean>;
+  #sending = false;
 
-  forward(receiver: (text: string, promptImages: string | null, id?: string, timestamp?: number, sender?: MessageSender) => void): void {
-    this.#receiver = receiver;
-    for (const item of this.drain()) receiver(item.content, item.promptImages, item.id, item.timestamp, item.sender);
+  async sendNow(id: string, timestamp: number): Promise<boolean> {
+    const matches = this.#items.filter(item => item.id === id);
+    const item = matches[0];
+    if (!item || matches.length !== 1 || Math.round(item.timestamp * 1000) !== Math.round(timestamp * 1000) || item.sender?.type !== "user" ||
+        item.sender.id !== "owner" || this.#sending || !this.live) return false;
+    this.#sending = true;
+    try {
+      return await this.live(item);
+    } finally {
+      this.#sending = false;
+    }
+  }
+
+  remove(item: QueuedSteer): void {
+    const index = this.#items.indexOf(item);
+    if (index >= 0) this.#items.splice(index, 1);
   }
 
   push(text: string, promptImages: string | null = null, id?: string, timestamp = Date.now() / 1000, sender?: MessageSender): void {
     if (!text.trim()) return;
-    if (this.#receiver) this.#receiver(text, promptImages, id, timestamp, sender);
-    else this.#items.push({ id, content: text, promptImages, timestamp, sender });
+    this.#items.push({ id, content: text, promptImages, timestamp, sender });
   }
 
   drain(): QueuedSteer[] {
@@ -528,6 +542,19 @@ class TurnRunner {
       systemPrompt: system,
       messages: [...messages, ...extra],
       tools: this.#opts.tools,
+      setSteer: this.#opts.agentHost?.nativeTools && !this.#writingNote ? (send?: LiveSteer) => {
+        const queue = this.#opts.steering;
+        if (!queue) return;
+        queue.live = send && (item => {
+          const images: ContentPart[] = JSON.parse(item.promptImages ?? "[]");
+          const content: ChatMessage["content"] = images.length ? [{ type: "text", text: item.content }, ...images] : item.content;
+          return send({ role: "user", content }, async confirmed => {
+            this.#providerRanTool = true;
+            queue.remove(item);
+            await this.#saveSteer(item, confirmed);
+          });
+        });
+      } : undefined,
       agentHost: this.#opts.agentHost,
       maxTokens: this.#opts.maxTokens,
       reasoningEffort: this.#opts.reasoningEffort,
@@ -723,19 +750,22 @@ class TurnRunner {
 
   async #injectSteering(): Promise<boolean> {
     const queued = this.#opts.steering?.drain() ?? [];
-    for (const message of queued) {
-      const row = await this.#opts.store.appendMessage({
-        sessionId: this.#opts.sessionId,
-        role: "user",
-        content: message.content,
-        promptImages: message.promptImages,
-        timestamp: message.timestamp,
-        displayKind: "steer",
-        sender: message.sender,
-      });
-      this.#callbacks.onSteer?.(message.content, message.id, row.id);
-    }
+    for (const message of queued) await this.#saveSteer(message, true);
     return queued.length > 0;
+  }
+
+  async #saveSteer(message: QueuedSteer, confirmed: boolean): Promise<void> {
+    const row = await this.#opts.store.appendMessage({
+      sessionId: this.#opts.sessionId,
+      role: "user",
+      content: confirmed ? message.content : `[Delivery unconfirmed] ${message.content}`,
+      active: confirmed,
+      promptImages: message.promptImages,
+      timestamp: message.timestamp,
+      displayKind: confirmed ? "steer" : null,
+      sender: message.sender,
+    });
+    if (confirmed) this.#callbacks.onSteer?.(message.content, message.id, row.id);
   }
 
   #finish(status: TurnStatus): TurnResult {

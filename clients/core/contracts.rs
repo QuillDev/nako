@@ -2723,6 +2723,13 @@ pub struct SendMessage {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct SendNow {
+    #[serde(deserialize_with = "nonempty")]
+    pub id: String,
+    pub timestamp: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Sender {
     #[serde(deserialize_with = "nonempty")]
     pub session: String,

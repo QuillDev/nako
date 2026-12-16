@@ -1,5 +1,6 @@
 /** Standalone agent: profile lifecycle, turn orchestration and slash commands. */
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { resolve, sep } from "node:path";
 import { z } from "zod";
 import { foldMemoryIntoSoul, loadProfileEnv, OWNER_ONLY_MARK, resolveDatabaseTarget } from "../config/index.ts";
 import { isPostgresUrl } from "../db/database.ts";
@@ -377,10 +378,26 @@ export class CoreAgent implements CoreFacade {
       .catch(() => undefined);
   }
 
+  // Only a single, unchanged workspace file. Never turn a shell title or a path prefix into a grant.
+  #readKey(request: TurnRequest, cwd: string, title: string, args: Record<string, unknown>): string | undefined {
+    const [field] = Object.keys(args);
+    if ((field !== "path" && field !== "AbsolutePath") || Object.keys(args).length !== 1) return;
+    const path = args[field];
+    if (typeof path !== "string" || path.split(/[\\/]/).some(part => part.startsWith("."))) return;
+    try {
+      const file = resolve(cwd, path);
+      if (!file.startsWith(resolve(cwd) + sep) || realpathSync(file) !== file) return;
+      const stat = statSync(file, { bigint: true });
+      if (stat.isFile()) return JSON.stringify([request.profile, request.session.id, request.session.user_id, title, args, file, String(stat.dev), String(stat.ino), String(stat.ctimeNs)]);
+    } catch { /* A missing or inaccessible file still needs a decision. */ }
+  }
+
   #agyHost(request: TurnRequest, ctx: ProfileContext, cwd: string, callbacks: TurnCallbacks, policy: TurnPolicy): AgentToolHost {
     // A restricted turn runs its selected tools through MCP. The ordinary coding turn
     // gives the provider its workspace and only publishes Nako capabilities over MCP.
     const nativeTools = request.enabledToolsets == null;
+    const { source, user_id } = request.session;
+    const ownerChat = nativeTools && !policy.guest && source === "portal" && (user_id === null || user_id === "owner");
     const providerTools = new ToolRegistry();
     const all = ctx.tools.registry.list();
     const enabled = this.#toolSpecs(request, ctx, all.map(t => ctx.tools.registry.spec(t)), policy);
@@ -393,11 +410,17 @@ export class CoreAgent implements CoreFacade {
         sessionId: request.session.id, profileName: request.profile, profileHome: request.profileHome,
         cwd, platform: request.session.source, chatId: request.session.chat_id ?? request.session.id, signal,
       }),
-      approve: async (title, args, signal) => {
+      approve: async (title, args, signal, reads) => {
         if (!policy.guest && await this.#options.autoApprove?.(request)) return true;
+        const key = reads && ownerChat ? this.#readKey(request, cwd, title, args) : undefined;
+        if (key && reads?.has(key)) return true;
         const answer = await callbacks.ask({ method: "approval", params: {
-          description: title, command: JSON.stringify(args), choices: ["once", "deny"],
+          description: title, command: JSON.stringify(args), choices: key ? ["once", "thread_read", "deny"] : ["once", "deny"],
         } }, signal) as { choice?: string } | null;
+        if (answer?.choice === "thread_read" && reads && key && !signal.aborted && this.#readKey(request, cwd, title, args) === key) {
+          reads.add(key);
+          return true;
+        }
         return answer?.choice === "once";
       },
     };

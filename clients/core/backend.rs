@@ -150,6 +150,11 @@ pub enum BackendCmd {
         session: String,
         text: String,
     },
+    SendNow {
+        session: String,
+        id: String,
+        timestamp: f64,
+    },
     StopTurn {
         session: String,
     },
@@ -569,6 +574,10 @@ pub enum BackendEvent {
         session: String,
         client_id: String,
         error: String,
+    },
+    SendNowFinished {
+        session: String,
+        error: Option<String>,
     },
     MessageSteered {
         session: String,
@@ -1652,6 +1661,19 @@ async fn run_worker(
                         }
                     });
                 }
+            }
+
+            BackendCmd::SendNow { session, id, timestamp } => {
+                let c = creds.clone();
+                let emit = emit.clone();
+                spawn_task(async move {
+                    let error = if let Some(c) = c {
+                        c.call(api::send_now(&session, contracts::SendNow { id, timestamp })).await.err()
+                    } else {
+                        Some("Not connected".into())
+                    };
+                    emit(BackendEvent::SendNowFinished { session, error });
+                });
             }
 
             BackendCmd::StopTurn { session } => {

@@ -1,6 +1,7 @@
 /** Runs enabled modules, and carries out what they ask of the core. */
 import type { Delegation } from "../delegation/types.ts";
 import { assertTrustedOrigin } from "../task-origin.ts";
+import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { channelNameKey } from "../../../../agent/src/db/gateway-view.ts";
 import type { SecretsVault } from "../../../../agent/src/vault/vault.ts";
 import { createHash } from "node:crypto";
@@ -257,6 +258,7 @@ export class ModuleHost {
     if (!module?.account) throw new Error("This module has no personal account");
     const id = value.trim();
     if (!id || !module.settings.shape.my_account.safeParse(id).success) throw new Error(`Enter a valid ${module.title} user ID`);
+    if ((await this.#memberIds(name)).has(id)) throw new Error("Unlink this member in Users first");
     const label = await module.account(this.#actions(module, {}), id);
     return { id, label: `${label} · ${id}` };
   }
@@ -269,16 +271,22 @@ export class ModuleHost {
       .where((eb) => eb.or([eb("chat_id", "is", null), eb("chat_id", "not like", "legacy-%")]));
   }
 
+  async #memberIds(name: string) {
+    const links = await new ChatBindings(this.#deps.runtime.store).list();
+    return new Set(links.filter(link => link.platform === name).map(link => link.user_id));
+  }
+
   async #accounts(module: NakoModule, current: unknown): Promise<Account[]> {
     const users = new Map<string, string>();
     if (typeof current === "string" && current) {
       const saved = await this.#actions(module, {}).store.get<Account>("my-account");
       if (saved?.id === current) users.set(current, saved.label);
     }
+    const members = await this.#memberIds(module.name);
     const known = await this.#connectedSessions().select(["user_id", "display_name"])
       .where("source", "=", module.name).where("user_id", "is not", null).orderBy("started_at", "desc").execute();
     for (const { user_id: id, display_name: display } of known) {
-      if (!id || users.has(id) || !module.settings.shape.my_account.safeParse(id).success) continue;
+      if (!id || users.has(id) || members.has(id) || !module.settings.shape.my_account.safeParse(id).success) continue;
       users.set(id, display?.trim() ? `${display.trim()} · ${id}` : id);
     }
     if (typeof current === "string" && current && !users.has(current)) users.set(current, current);
@@ -427,8 +435,12 @@ export class ModuleHost {
   #context(module: NakoModule, settings: Record<string, unknown>, running: Running): ModuleContext {
     const failed = (what: string) => (error: unknown) => console.error(`modules: ${module.name} ${what} failed:`, error);
     const { runtime } = this.#deps;
+    const bindings = new ChatBindings(runtime.store);
+    const chatPlatform = module.name;
     return {
       ...this.#actions(module, settings),
+      binding: async userId => chatPlatform === "slack" || chatPlatform === "discord" ? (await bindings.resolve(chatPlatform, userId))?.token ?? null : null,
+      linkCode: async userId => chatPlatform === "slack" || chatPlatform === "discord" ? bindings.issue(chatPlatform, userId) : null,
       noDocSync: this.#deps.noDocSync,
       on: (event: ThreadEvent, handler) => {
         running.stops.push(this.#deps.runtime.onThread((signal: ThreadSignal) => {

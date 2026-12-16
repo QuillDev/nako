@@ -25,7 +25,7 @@ export interface AgentRuntimeFacade extends CoreFacade {
 }
 
 /** `sessionId` is null while the message has no chat yet; `chatId` is the one it would get. */
-export type SlackJudgeInput = { sessionId: string | null; chatId: string; channel: string; recent: string; message: string; tagged: boolean };
+export type SlackJudgeInput = { userId: string; sessionId: string | null; chatId: string; channel: string; recent: string; message: string; tagged: boolean };
 export type SlackVerdict = { respond: boolean; reason: string };
 
 export type RuntimeOptions = CoreRuntimeOptions & { facade?: AgentRuntimeFacade };

@@ -7,6 +7,7 @@ import { createAgentFacade } from "../facade.ts";
 import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { ModuleHost } from "../modules/host.ts";
+import { bindDiscord } from "./discord-host.ts";
 import { createDiscord } from "../modules/discord/index.ts";
 import { NakoRuntime } from "../runtime.ts";
 
@@ -49,6 +50,8 @@ test("only the linked Discord owner in a verified DM gets private history, tools
 
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
   await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" }, modules: { discord: { enabled: true, settings: { my_account: "123456789012345678" } } } });
+  await bindDiscord(runtime, "202");
+  const token = await bindDiscord(runtime, "203");
   let host: ModuleHost | null = null;
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: modelFetch, agyCommand: null,
     modules: { prompt: (config, chat) => host!.prompt(config, chat), restricted: (config, chat) => host!.restricted(config, chat) } });
@@ -86,7 +89,7 @@ test("only the linked Discord owner in a verified DM gets private history, tools
   const socket = await connected;
   await Bun.sleep(50);
   let next = 0;
-  const say = async (author: string, content: string, channel: string, ignored?: "webhook" | "recipient") => {
+  const say = async (author: string, content: string, channel: string, ignored?: "webhook" | "recipient" | "revoked") => {
     const before = posts.length;
     socket.send(JSON.stringify({ op: 0, s: 2, t: "MESSAGE_CREATE", d: {
       id: String(++next), channel_id: channel, content, author: { id: author, username: author === "203" ? "guest" : "sky" },
@@ -95,6 +98,7 @@ test("only the linked Discord owner in a verified DM gets private history, tools
     } }));
     for (let i = 0; i < 300; i++) {
       const log = await runtime.platformLog.message("discord", channel, String(next));
+      if (ignored && log.length) expect(log.some(row => row.kind === "message")).toBe(false);
       const decision = log.find(row => row.detail === "replied" || row.detail === "ignored");
       if (decision) {
         expect(decision.detail).toBe(ignored ? "ignored" : "replied");
@@ -107,6 +111,9 @@ test("only the linked Discord owner in a verified DM gets private history, tools
     throw new Error("Discord message did not settle");
   };
 
+  socket.send(JSON.stringify({ op: 0, s: 2, t: "MESSAGE_CREATE", d: {
+    id: "link", channel_id: "101", content: "!link", author: { id: "123456789012345678", username: "sky" },
+  } }));
   await say("123456789012345678", "impersonated", "101", "webhook");
   await say("123456789012345678", "impersonated", "102", "recipient");
   expect(modelCalls).toEqual([]);
@@ -133,7 +140,7 @@ test("only the linked Discord owner in a verified DM gets private history, tools
   expect(guest.last).toContain("[Discord: from <@203> (guest), a guest;");
   expect(guest.last).not.toContain("owner-only-note");
   expect(posts.at(-1)).toEqual({ channel: "103", upload: false });
-  expect((await runtime.findChat("discord", "103:dm:203"))?.user_id).toBe("203");
+  expect((await runtime.findChat("discord", `103:${token}:dm:203`))?.user_id).toBe("203");
 
   const tried = await say("203", `read it: ${secretFile}`, "103");
   expect(tried.last).toContain("isn't available here");
@@ -141,8 +148,8 @@ test("only the linked Discord owner in a verified DM gets private history, tools
   expect(downloads).toBe(0);
 
   await runtime.access.remove("discord-owners", ["123456789012345678", "202"]);
-  const revoked = await say("123456789012345678", "now?", "101");
-  expect(revoked.tools).not.toContain("terminal");
-  expect(revoked.last).not.toContain("owner-only-note");
-  expect(posts.at(-1)).toEqual({ channel: "101", upload: false });
+  const before = modelCalls.length;
+  await say("123456789012345678", "now?", "101", "revoked");
+  await say("123456789012345678", "now?", "104", "revoked");
+  expect(modelCalls).toHaveLength(before);
 });

@@ -8,7 +8,8 @@ import { createStubFacade, NakoRuntime } from "../runtime.ts";
 import { createDiscord } from "../modules/discord/index.ts";
 import { ModuleHost } from "../modules/host.ts";
 import { SlackTransport } from "../modules/slack/transport.ts";
-import { slackHost } from "./slack-host.ts";
+import { bindDiscord } from "./discord-host.ts";
+import { linkSlack, slackHost, slackUser } from "./slack-host.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });
@@ -56,12 +57,13 @@ test("thumbs on the bot's Slack replies count as votes, old replies included, an
         const ts = new URLSearchParams(await req.text()).get("ts")!;
         return Response.json({ ok: true, messages: history[ts] ? [{ ts, text: history[ts] }] : [] });
       }
-      if (url.pathname === "/users.info") return Response.json({ ok: true, user: { real_name: "Alex" } });
+      if (url.pathname === "/users.info") return slackUser(req, { real_name: "Alex" });
       return Response.json({ ok: true });
     }, websocket: { open(ws) { sockets.push(ws); ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
   });
   cleanups.push(() => void server.stop(true));
   await runtime.config.set({ modules: { slack: { enabled: true } } });
+  for (const id of ["UHUMAN", "USAM", "UALEX", "URILEY"]) await linkSlack(runtime, id);
   const slack = new SlackTransport(slackHost(runtime), { botToken: "t", appToken: "t", apiUrl: `http://127.0.0.1:${server.port}` });
   await slack.start();
   cleanups.push(() => slack.stop());
@@ -80,8 +82,11 @@ test("thumbs on the bot's Slack replies count as votes, old replies included, an
   await Bun.sleep(50);
 
   react("reaction_added", "UALEX", "+1::skin-tone-3", "101.0");
+  await until(async () => (await logged(runtime)).length === 5);
   react("reaction_added", "USAM", "-1", "50.0");
+  await until(async () => (await logged(runtime)).length === 6);
   react("reaction_added", "USAM", "+1", "60.0", "UHUMAN");
+  await until(async () => (await logged(runtime)).length === 7);
   react("reaction_added", "URILEY", "tada", "101.0");
   await until(async () => (await savedVotes(runtime)).length === 2);
   expect(await savedVotes(runtime)).toEqual([
@@ -97,7 +102,9 @@ test("thumbs on the bot's Slack replies count as votes, old replies included, an
   event({ type: "message", user: "UHUMAN", channel: "C1", channel_type: "channel", text: "lunch anyone", ts: "2.0" });
   await until(async () => (await logged(runtime)).length === 11);
   event({ type: "message", subtype: "message_changed", channel: "C1", message: { ts: "2.0", user: "UHUMAN", text: "lunch anyone?" }, previous_message: { ts: "2.0", user: "UHUMAN" } });
+  await until(async () => (await logged(runtime)).length === 12);
   event({ type: "message", subtype: "message_deleted", channel: "C1", deleted_ts: "2.0", previous_message: { ts: "2.0", user: "UHUMAN" } });
+  await until(async () => (await logged(runtime)).length === 13);
   // A post outside a turn (cron, send_message) is logged as the bot's, and its own edit shows up once.
   const [cron] = await slack.send("C1", "nightly replay: 0 mismatches");
   await slack.update("C1", cron!, "nightly replay: 0 mismatches, all clear");
@@ -126,7 +133,7 @@ test("thumbs on the bot's Slack replies count as votes, old replies included, an
 });
 
 const reaction = (user: string, emoji: string, author?: string) =>
-  ({ user_id: user, channel_id: "101", message_id: "m1", emoji: { name: emoji }, ...(author ? { message_author_id: author } : {}), member: { user: { username: user.toLowerCase() } } });
+  ({ user_id: user, channel_id: "101", message_id: "m1", emoji: { name: emoji }, ...(author ? { message_author_id: author } : {}), member: { user: { id: user, username: user === "204" ? "sam" : "riley" } } });
 
 test("thumbs on the bot's Discord replies count as votes, and taking one off takes it back", async () => {
   const runtime = await runtimeAnswering("done, the cron runs at 6 AM");
@@ -157,6 +164,7 @@ test("thumbs on the bot's Discord replies count as votes, and taking one off tak
   process.env.DISCORD_BOT_TOKEN = "t";
   cleanups.push(() => { delete process.env.DISCORD_BOT_TOKEN; });
   await runtime.config.set({ modules: { discord: { enabled: true } } });
+  for (const id of ["201", "202", "203", "204"]) await bindDiscord(runtime, id);
   const host = new ModuleHost({ runtime, modules: [createDiscord({ gatewayUrl: `ws://127.0.0.1:${server.port}/gateway`, apiUrl: `http://127.0.0.1:${server.port}` })],
     portal: async () => ({}), notify: async () => undefined, post: async () => {}, judge: async () => null });
   host.start();
@@ -169,25 +177,29 @@ test("thumbs on the bot's Discord replies count as votes, and taking one off tak
   await until(() => Object.keys(sent).length === 1);
   await Bun.sleep(50);
 
-  dispatch("MESSAGE_REACTION_ADD", reaction("SAM", "👍", "BOT"));
-  dispatch("MESSAGE_REACTION_ADD", reaction("RILEY", "👎🏽", "BOT"));
+  dispatch("MESSAGE_REACTION_ADD", reaction("204", "👍", "BOT"));
+  await until(async () => (await logged(runtime)).length === 5);
+  dispatch("MESSAGE_REACTION_ADD", reaction("203", "👎🏽", "BOT"));
   dispatch("MESSAGE_REACTION_ADD", reaction("BOT", "👍", "BOT"));
   await until(async () => (await savedVotes(runtime)).length === 2);
   expect((await savedVotes(runtime)).map((v) => [v.voter, v.vote, v.text])).toEqual([
-    ["RILEY", -1, "done, the cron runs at 6 AM"],
-    ["SAM", 1, "done, the cron runs at 6 AM"],
+    ["203", -1, "done, the cron runs at 6 AM"],
+    ["204", 1, "done, the cron runs at 6 AM"],
   ]);
 
-  dispatch("MESSAGE_REACTION_REMOVE", reaction("RILEY", "👎🏽"));
+  dispatch("MESSAGE_REACTION_REMOVE", reaction("203", "👎🏽"));
   await until(async () => (await savedVotes(runtime)).length === 1);
   expect((await savedVotes(runtime))[0]?.vote).toBe(1);
 
-  dispatch("MESSAGE_REACTION_ADD", reaction("SAM", "🐢", "BOT"));
+  dispatch("MESSAGE_REACTION_ADD", reaction("204", "🐢", "BOT"));
+  await until(async () => (await logged(runtime)).length === 8);
   dispatch("MESSAGE_CREATE", { id: "u2", channel_id: "102", guild_id: "S1", content: "lunch anyone", author: { id: "202", username: "sam" } });
   await until(async () => (await logged(runtime)).length === 10);
   dispatch("MESSAGE_UPDATE", { id: "u2", channel_id: "102", content: "lunch anyone?", author: { id: "202", username: "sam" } });
+  await until(async () => (await logged(runtime)).length === 11);
   dispatch("MESSAGE_UPDATE", { id: "u2", channel_id: "102", embeds: [] });
   dispatch("MESSAGE_DELETE", { id: "u2", channel_id: "102" });
+  await until(async () => (await logged(runtime)).length === 12);
   await host.deliver("discord", { chatId: "G1" }, "nightly replay: 0 mismatches");
   await until(async () => (await logged(runtime)).length === 13);
   // The bot's own reactions stay out, an embed loading isn't an edit; everyone else's are kept, any emoji.
@@ -196,10 +208,10 @@ test("thumbs on the bot's Discord replies count as votes, and taking one off tak
     ["decision", "turn", "u1", "201"],
     ["sent", null, "m1", "BOT"],
     ["decision", "replied", "m1", null],
-    ["reaction_added", "👍", "m1", "SAM"],
-    ["reaction_added", "👎🏽", "m1", "RILEY"],
-    ["reaction_removed", "👎🏽", "m1", "RILEY"],
-    ["reaction_added", "🐢", "m1", "SAM"],
+    ["reaction_added", "👍", "m1", "204"],
+    ["reaction_added", "👎🏽", "m1", "203"],
+    ["reaction_removed", "👎🏽", "m1", "203"],
+    ["reaction_added", "🐢", "m1", "204"],
     ["message", null, "u2", "202"],
     ["decision", "ignored", "u2", "202"],
     ["edited", null, "u2", "202"],

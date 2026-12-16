@@ -123,6 +123,10 @@ export type ModuleActions<S = Record<string, unknown>> = {
 };
 
 export type ModuleContext<S = Record<string, unknown>> = ModuleActions<S> & {
+  /** A current member's chat generation, never an owner credential. */
+  binding(userId: string): Promise<string | null>;
+  /** Only deliver directly to the verified sender, never through the agent or platform log. */
+  linkCode(userId: string): Promise<string | null>;
   readonly noDocSync?: boolean;
   on(event: ThreadEvent, handler: (info: ThreadEventInfo) => void | Promise<void>): void;
   /** Answers POST /modules/<module>/<path> on the local API. The request isn't authenticated: check its signature, and answer 401 when it's wrong. */

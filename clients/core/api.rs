@@ -239,6 +239,11 @@ pub fn get_me() -> Call<Me> {
     Call::new(Method::GET, path, Body::None)
 }
 
+pub fn list_connections() -> Call<ChatConnections> {
+    let path = "/api/me/connections".to_owned();
+    Call::new(Method::GET, path, Body::None)
+}
+
 pub fn get_model() -> Call<DefaultModel> {
     let path = "/api/model".to_owned();
     Call::new(Method::GET, path, Body::None)
@@ -580,6 +585,16 @@ pub fn cancel_mcp_signin(flow: &str) -> Call<Acknowledged> {
     Call::new(Method::POST, path, Body::Json(Ok(b"{}".to_vec())))
 }
 
+pub fn claim_connection(body: ClaimConnection) -> Call<Acknowledged> {
+    let path = "/api/me/connections".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn disconnect_self(body: SetConnection) -> Call<Acknowledged> {
+    let path = "/api/me/disconnect".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
 pub fn set_owner_name(body: SetOwnerName) -> Call<OwnerName> {
     let path = "/api/me/name".to_owned();
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
@@ -800,6 +815,16 @@ pub fn reset_usage(body: UsageResetRequest) -> Call<UsageResetResult> {
 
 pub fn invite_user(body: InviteUser) -> Call<InviteLink> {
     let path = "/api/users/invite".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn connect_user(account_id: &str, body: SetConnection) -> Call<Acknowledged> {
+    let path = format!("/api/users/{}/connect", segment(account_id));
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn disconnect_user(account_id: &str, body: SetConnection) -> Call<Acknowledged> {
+    let path = format!("/api/users/{}/disconnect", segment(account_id));
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 

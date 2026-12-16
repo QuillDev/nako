@@ -51,7 +51,7 @@ async function requestApproval(ctx: Delegation, notify: (message: string) => Pro
 
 export function approvalTools(ctx: Delegation): RegisteredTool[] {
   const { notify, requester } = ctx;
-  if (!notify || !/^(?:portal|slack|discord):[A-Za-z0-9_-]{1,128}$/.test(requester)) return [];
+  if (!notify || !/^(?:portal:[A-Za-z0-9_-]{1,128} via )?(?:portal|slack|discord):[A-Za-z0-9_-]{1,128}$/.test(requester)) return [];
   return [defineTool({
     name: "request_owner_approval",
     description: "Ask the owner to review one exact action and complete it manually. Never approves or executes. Use IDs, not secrets. For spend, use a positive decimal string with two places and an order reference.",

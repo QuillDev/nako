@@ -1,11 +1,15 @@
 import { Database as BunSqlite } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BadRequestError } from "../src/errors.ts";
+import { ChatBindings } from "../src/db/bindings.ts";
+import { ConfigStore } from "../src/db/config.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { PortalStateStore, migratePortalStateFromSqlite } from "../src/db/portal-state.ts";
+import { SessionStore } from "../src/db/sessions.ts";
+import { openState } from "../src/state.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -94,4 +98,105 @@ test("migratePortalStateFromSqlite copies legacy portal.db rows once and is idem
   expect((await state.sessionPrs("chat-a"))[0]?.number).toBe(99);
   expect((await state.modelPicks()).presets).toMatchObject([{ name: "Daily" }]);
   expect((await state.modelPicks()).favorites).toHaveLength(1);
+});
+
+async function chatAccounts() {
+  const dir = mkdtempSync(join(tmpdir(), "chat-bindings-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "state.db");
+  const db = await openDatabase(path);
+  cleanups.push(() => db.close());
+  const store = new SessionStore(db);
+  const config = new ConfigStore(store);
+  await config.set({ modules: { slack: { enabled: true }, discord: { enabled: true } } });
+  await store.setKv("portal:role:staff", "user");
+  await store.setKv("portal:role:editor", "admin");
+  const portal = await openState(path);
+  cleanups.push(() => portal.close());
+  return { config, store, gateway: new ChatBindings(store), portal: portal.bindings };
+}
+
+test("one claimant wins across connections and re-linking gets a new history key", async () => {
+  const { gateway, portal, store } = await chatAccounts();
+  const issued = await Promise.all([gateway.issue("slack", "W2"), portal.issue("slack", "W2")]);
+  expect(issued.filter(Boolean).length).toBe(1);
+  const code = issued.find(Boolean);
+  if (!code) throw new Error("Expected a DM code");
+  const persisted = JSON.stringify(await store.kvWithPrefix(""));
+  expect(persisted.includes(code) || persisted.includes(code.replace("-", ""))).toBe(false);
+  const [staff, editor] = await Promise.all([portal.claim("staff", code), gateway.claim("editor", code)]);
+  expect(staff).not.toBe(editor);
+  const account = staff ? "staff" : "editor";
+  const other = staff ? "editor" : "staff";
+  expect(await gateway.issue("slack", "W2")).toBeNull();
+  expect(await portal.list(other)).toEqual([]);
+  expect(await portal.assign(account, "slack", "U3")).toBe(false);
+  expect(await portal.assign(other, "slack", "W2")).toBe(false);
+  expect(await portal.unlink(other, "slack", "W2")).toBe(false);
+  expect(await portal.unlink(account, "slack", "U3")).toBe(false);
+  expect(await portal.list()).toEqual([{ account_id: account, platform: "slack", user_id: "W2" }]);
+  const first = await gateway.resolve("slack", "W2");
+  expect(first?.accountId).toBe(account);
+  expect(first?.token).toMatch(/^[0-9a-f]{32}$/);
+  expect(await portal.unlink(account, "slack", "W2")).toBe(true);
+  expect(await gateway.resolve("slack", "W2")).toBeNull();
+  expect(await portal.claim(other, code)).toBe(false);
+  expect(await portal.assign(account, "slack", "W2")).toBe(true);
+  const next = await gateway.resolve("slack", "W2");
+  expect(next?.accountId).toBe(account);
+  expect(next?.token).not.toBe(first?.token);
+  expect(await portal.assign(account, "discord", "123")).toBe(true);
+  expect(await portal.assign(other, "slack", "U3")).toBe(true);
+  await store.setKv(`portal:role:${account}`, "revoked");
+  expect(await gateway.resolve("discord", "123")).toBeNull();
+  await portal.clear(account);
+  await store.setKv(`portal:role:${account}`, "user");
+  expect(await portal.list()).toEqual([{ account_id: other, platform: "slack", user_id: "U3" }]);
+});
+
+test("disabled modules, owner IDs, bot IDs and nonmembers cannot be linked", async () => {
+  const { portal, gateway, config, store } = await chatAccounts();
+  await store.setKv("portal:role:default", "admin");
+  await store.setKv("portal:role:former", "revoked");
+  for (const account of ["default", "former", "unknown"]) {
+    expect(await portal.assign(account, "discord", "123")).toBe(false);
+  }
+  const pending = await gateway.issue("slack", "U2");
+  if (!pending) throw new Error("Expected a DM code");
+  expect(await portal.claim("former", pending)).toBe(false);
+  expect(await portal.assign("staff", "discord", "123456789012345678901")).toBe(false);
+  expect(await portal.assign("editor", "discord", "321")).toBe(true);
+  await config.set({ modules: { slack: { enabled: true, settings: { my_account: "U2" } }, discord: { enabled: false } } });
+  expect(await gateway.resolve("discord", "321")).toBeNull();
+  expect(await portal.unlink("editor", "discord", "321")).toBe(true);
+  for (const [platform, id] of [["slack", "B1"], ["slack", "USLACKBOT"], ["slack", "U2"], ["discord", "123"]] as const) {
+    expect(await gateway.issue(platform, id)).toBeNull();
+    expect(await portal.assign("staff", platform, id)).toBe(false);
+  }
+  expect(await portal.claim("staff", pending)).toBe(false);
+  expect(await portal.list()).toEqual([]);
+});
+
+test("DM codes expire after ten minutes, are throttled, and cannot survive manual linking", async () => {
+  const { gateway, portal } = await chatAccounts();
+  const now = Date.now();
+  setSystemTime(now);
+  cleanups.push(() => { setSystemTime(); });
+  const first = await gateway.issue("discord", "123");
+  if (!first) throw new Error("Expected a DM code");
+  expect(await gateway.issue("discord", "123")).toBeNull();
+  setSystemTime(now + 600_000);
+  expect(await portal.claim("staff", first)).toBe(false);
+  const second = await gateway.issue("discord", "123");
+  if (!second) throw new Error("Expected a new code");
+  setSystemTime(now + 660_000);
+  const latest = await gateway.issue("discord", "123");
+  if (!latest) throw new Error("Expected a replacement code");
+  for (let i = 0; i < 5; i++) expect(await portal.claim("staff", second)).toBe(false);
+  expect(await portal.claim("staff", latest)).toBe(false);
+  expect(await portal.list()).toEqual([]);
+  expect(await portal.assign("editor", "discord", "123")).toBe(true);
+  expect(await portal.unlink("editor", "discord", "123")).toBe(true);
+  expect(await portal.claim("editor", latest)).toBe(false);
+  expect(await gateway.resolve("discord", "123")).toBeNull();
 });

@@ -14,11 +14,17 @@ const ts = (seconds: number) => `${seconds}.000100`;
 /** A fake Slack: channel C1 where the bot posted at the top level at T, and channel C2 where it only replied in one thread. */
 function fakeSlack() {
   const history: Record<string, Array<Record<string, unknown>>> = {
+    D1: [
+      { ts: ts(T), user: "U1", text: "!link" },
+      { ts: ts(T + 1), user: "UBOT", text: "Nako link code: ABCDE-FGHJK" },
+    ],
     C1: [
       { ts: ts(T - 2 * DAY), user: "UOLD", text: "too old to keep" },
       { ts: ts(T - DAY / 2), user: "UALEX", text: "is the deploy green?", reactions: [{ name: "turtle", users: ["USAM", "UBOT"] }] },
       { ts: ts(T), user: "UBOT", bot_id: "BBOT", text: "yes, all green", reply_count: 1, reply_users: ["USAM"] },
       { ts: ts(T + 10), user: "USAM", text: "nice", subtype: undefined },
+      { ts: ts(T + 12), user: "USAM", text: "ABCDE-FGHJK" },
+      { ts: ts(T + 11), user: "USAM", attachments: [{ text: "Nako link code: ABCDE-FGHJK" }] },
       { ts: ts(T + 20), user: "USAM", subtype: "channel_join", text: "<@USAM> has joined" },
     ],
     C2: [
@@ -46,7 +52,7 @@ function fakeSlack() {
       return new Response("", { status: 429, headers: { "retry-after": "0" } });
     }
     if (method === "auth.test") return Response.json({ ok: true, user_id: "UBOT", bot_id: "BBOT" });
-    if (method === "users.conversations") return Response.json({ ok: true, channels: [{ id: "C1" }, { id: "C2" }, { id: "CNONE" }] });
+    if (method === "users.conversations") return Response.json({ ok: true, channels: [{ id: "D1" }, { id: "C1" }, { id: "C2" }, { id: "CNONE" }] });
     if (method === "users.info") return Response.json({ ok: true, user: { profile: { display_name: params.get("user")!.toLowerCase().slice(1) } } });
     if (method === "conversations.history") {
       const channel = params.get("channel")!;

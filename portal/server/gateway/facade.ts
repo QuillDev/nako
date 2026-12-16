@@ -4,6 +4,8 @@ import { CoreAgent, type AgentFacadeOptions } from "../../../agent/src/agent/fac
 import type { ModelService } from "../../../agent/src/agent/model-service.ts";
 import { ModelBodySchema, type ModelContext } from "../../../agent/src/agent/agent-context.ts";
 import { slackSettings } from "../../../agent/src/config/index.ts";
+import { ConfigStore } from "../../../agent/src/db/config.ts";
+import { audience } from "./delegation/policy.ts";
 import { PortalStateStore } from "../../../agent/src/db/portal-state.ts";
 import { streamWithFallback } from "../../../agent/src/providers/registry.ts";
 import type { AgentRuntimeFacade, NakoRuntime, SlackJudgeInput, SlackVerdict, TurnCallbacks, TurnOutput, TurnRequest } from "./runtime.ts";
@@ -79,7 +81,7 @@ class PortalAgent extends CoreAgent {
   // Slack free-response judge
 
   async judgeSlack(input: SlackJudgeInput): Promise<SlackVerdict | null> {
-    const ctx = this.getModelContext(await this.runtime.config.get());
+    const ctx = this.getModelContext(await new ConfigStore(this.runtime.store).get());
     const slack = slackSettings(ctx.config);
     const pick = await this.#judgePick(ctx, input.sessionId, "slack_judge_preset", input.chatId);
     const names = await slackNames(this.runtime.store);
@@ -92,6 +94,12 @@ class PortalAgent extends CoreAgent {
       `[Recent messages, oldest first]\n${input.recent || "(none)"}`,
       `[New message]\n${input.message}`,
     ].join("\n\n");
+    if (!input.chatId.startsWith(`${input.channel}:`)) return null;
+    const checkAccess = async () => {
+      const config = await new ConfigStore(this.runtime.store).get();
+      if (!await audience(this.runtime.store, config, "slack", input.chatId, "channel", input.userId)) throw new Error("Chat unavailable");
+    };
+    for (const route of routes) route.checkAccess = checkAccess;
     return this.#verdict(routes, pick.effort, input.sessionId, "slack", SLACK_JUDGE_PROMPT, prompt);
   }
 

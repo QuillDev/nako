@@ -45,7 +45,7 @@ export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, con
     return restrictedPolicy(runtime, request, "member", modules, send);
   }
   const scope = await chatScope(runtime, request);
-  if (scope === "team" || scope === "dm") return restrictedPolicy(runtime, request, scope, modules, send);
+  if (scope && scope !== "owner") return restrictedPolicy(runtime, request, scope, modules, send);
   if (source === "portal") await assertTrustedOrigin(runtime.store, session);
   const chat = { session, source, chatId, userId: userId ?? null };
   if (await modules?.restricted(config, chat)) throw new Error("Chat unavailable");

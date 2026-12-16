@@ -5,9 +5,9 @@
 import type { SessionStore } from "./sessions.ts";
 
 export const ACCESS_LISTS = {
-  "slack-users": "Slack ids that may talk to Nako; empty allows all people, bots require an explicit bot id",
+  "slack-users": "Limit Slack access to these IDs; empty allows all linked members and the configured owner",
   "slack-admins": "Full access and commands require a DM from My account, allowed by slack-users and listed here; empty grants nobody",
-  "discord-users": "Discord user ids that may talk to Nako; empty means anyone",
+  "discord-users": "Limit Discord access to these IDs; empty allows all linked members and the configured owner",
   "discord-owners": "Full access requires a DM from My account, allowed by discord-users and listed here; empty grants nobody",
 } as const;
 

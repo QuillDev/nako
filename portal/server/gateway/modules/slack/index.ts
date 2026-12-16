@@ -34,7 +34,7 @@ export function createSlack(connection: Pick<SlackOptions, "apiUrl" | "fetch"> =
         deliver: (to, text, blocks) => transport!.send(to.chatId, text, to.threadId, blocks),
         sink: (chatId, replyThread) => transport!.resumeSink(chatId, replyThread),
         directMessage: (id) => transport!.directMessage(id),
-        dmChannel: (chatId) => /^(D[A-Z0-9]+)(?::(?:owner|dm):[UW][A-Z0-9]+)?$/.exec(chatId)?.[1] ?? null,
+        dmChannel: (chatId) => /^(D[A-Z0-9]+)(?::(?:owner|[a-f0-9]{32}:dm):[UW][A-Z0-9]+)?$/.exec(chatId)?.[1] ?? null,
         channelName: (channel) => transport!.channelName(channel),
         history: (channel, thread, limit) => transport!.history(channel, thread, limit),
       });

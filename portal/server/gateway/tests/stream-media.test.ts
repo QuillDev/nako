@@ -5,9 +5,9 @@ import { dirname, join } from "node:path";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { NakoRuntime } from "../runtime.ts";
 import { DiscordTransport } from "../modules/discord/transport.ts";
-import { discordHost } from "./discord-host.ts";
+import { bindDiscord, discordHost } from "./discord-host.ts";
 import { SlackTransport } from "../modules/slack/transport.ts";
-import { slackHost } from "./slack-host.ts";
+import { linkSlack, slackHost } from "./slack-host.ts";
 
 const PNG_1X1 = Buffer.from(
   "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082",
@@ -44,11 +44,13 @@ describe("a finished chat reply with a MEDIA line", () => {
     const discord = new DiscordTransport(discordHost(runtime), { token: "tok", myAccount: "1", fetch: receive, homeChannel: "101" });
     const slack = new SlackTransport(slackHost(runtime), { botToken: "t", appToken: "t", myAccount: "U1", fetch: receive, homeChannel: "D1" });
     try {
+      const directSlack = `D2:${await linkSlack(runtime, "U2")}:dm:U2`;
+      const directDiscord = `102:${await bindDiscord(runtime, "2")}:dm:2`;
       for (const [platform, chat, sink] of [
-        ["slack", "D1:dm:U1", slack.resumeSink("D1:dm:U1")],
-        ["discord", "101:dm:1", discord.resumeSink("101:dm:1", "123")],
+        ["slack", directSlack, slack.resumeSink(directSlack)],
+        ["discord", directDiscord, discord.resumeSink(directDiscord, "123")],
       ] as const) {
-        const session = await runtime.ensureChat(platform, chat, { userId: chat.split(":")[2] });
+        const session = await runtime.ensureChat(platform, chat, { userId: chat.split(":").at(-1) });
         await sink.text?.("private error");
         await sink.finished?.(session, { outcome: "failure", text: "private error" });
         await sink.finished?.(session, { outcome: "success", text: `report\nMEDIA:${img}` });
@@ -64,8 +66,8 @@ describe("a finished chat reply with a MEDIA line", () => {
         await sink.finished?.(session, { outcome: "success", text: `private report\nMEDIA:${img}` });
       }
       expect(replies).toMatchObject([
-        { channel: "D1", text: expect.stringContaining("try again") },
-        { channel: "D1", text: expect.stringContaining("report") },
+        { channel: "D2", text: expect.stringContaining("try again") },
+        { channel: "D2", text: expect.stringContaining("report") },
         { content: expect.stringContaining("try again") },
         { content: expect.stringContaining("report"), message_reference: { message_id: "123" } },
       ]);

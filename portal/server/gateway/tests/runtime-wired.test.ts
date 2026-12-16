@@ -7,6 +7,7 @@ import { createCoreAgent } from "../../../../agent/src/agent/facade.ts";
 import { CoreRuntime } from "../../../../agent/src/agent/runtime.ts";
 import { createAgentFacade } from "../facade.ts";
 import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
+import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { NakoRuntime } from "../runtime.ts";
 import { PortalLink } from "../transports/portal-link.ts";
@@ -848,10 +849,21 @@ test("only the linked owner's direct chat can use owner tools, even for Slack ad
   cleanups.push(() => runtime.close());
   await runtime.access.add("slack-admins", ["U1", "U2"]);
   await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" },
-    modules: { slack: { enabled: true, settings: { my_account: "U1" } } }, delegation: { "slack:U2": { code: true } } });
+    modules: { slack: { enabled: true, settings: { my_account: "U1" } }, discord: { enabled: true } },
+    delegation: { "portal:staff": { code: true, platforms: { discord: [] } }, "slack:U2": { code: true },
+      "portal:reader": { platforms: { slack: ["code"] } } } });
+  const links = new ChatBindings(runtime.store);
   let wire = "";
+  let judgeRequests = 0;
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null, fetch: async (_url, init) => {
     wire = String(init?.body);
+    if (wire.includes("question during unlink")) {
+      judgeRequests++;
+      if (judgeRequests === 1) {
+        await links.unlink("reader", "slack", "U2");
+        return new Response(null, { status: 503 });
+      }
+    }
     return sse([
       { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } },
       { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } } },
@@ -863,19 +875,33 @@ test("only the linked owner's direct chat can use owner tools, even for Slack ad
   });
   const config = await runtime.config.get();
   await runtime.config.set({});
-  await runtime.facade.judgeSlack!({ sessionId: null, chatId: "C1:team:U2", channel: "C1", tagged: true, recent: "", message: "no configured judge" });
+  await runtime.facade.judgeSlack!({ userId: "U2", sessionId: null, chatId: "C1:team:U2", channel: "C1", tagged: true, recent: "", message: "no configured judge" });
   expect(wire).toBe("");
   await runtime.config.set(config);
   await expect(runtime.handleInbound({ platform: "unknown", chatId: "chat", text: "hello" })).rejects.toThrow();
   await expect(runtime.handleInbound({ platform: "portal", userId: "other", chatId: "chat", text: "hello" })).rejects.toThrow();
   await expect(say("U1", "D1:dm:U2:owner:U1")).rejects.toThrow();
+  await runtime.facade.judgeSlack!({ userId: "U2", sessionId: null, chatId: "C1:team:U2", channel: "C1", tagged: true, recent: "", message: "unlinked" });
+  await expect(say("U2", "D2:dm:U2")).rejects.toThrow("Chat unavailable");
   expect(wire).toBe("");
   expect((await say("U1", "D1:owner:U1")).text).toBe("ok");
   expect(wire).toContain("Private owner notes");
-  expect((await say("U2", "D2:dm:U2")).text).toBe("ok");
+  await runtime.store.setKv("portal:role:staff", "admin");
+  await links.assign("staff", "slack", "U2");
+  await links.assign("staff", "discord", "22");
+  const slack = (await links.resolve("slack", "U2"))!.token;
+  const discord = (await links.resolve("discord", "22"))!.token;
+  const dm = `D2:${slack}:dm:U2`;
+  expect((await say("U2", dm)).text).toBe("ok");
   expect(wire).not.toContain("Private owner notes");
   expect(wire).toContain("run_python_tests");
-  expect((await say("U2", "C1:team:U2", "channel")).text).toBe("ok");
+  expect(wire).not.toContain("search_context");
+  await runtime.handleInbound({ platform: "discord", userId: "22", chatId: `101:${discord}:dm:22`, chatType: "dm", text: "hello" });
+  expect(wire).not.toContain("run_python_tests");
+  expect((await say("U2", `C1:${slack}:team:U2`, "channel")).text).toBe("ok");
+  expect(wire).not.toContain("run_python_tests");
+  expect((await say("U1", "C1:self:team:U1", "channel")).text).toBe("ok");
+  expect(wire).not.toContain("Private owner notes");
   expect(wire).not.toContain("run_python_tests");
   await expect(say("U2", "D1:owner:U1")).rejects.toThrow();
   await expect(say("U2", "D2:owner:U2")).rejects.toThrow();
@@ -884,7 +910,22 @@ test("only the linked owner's direct chat can use owner tools, even for Slack ad
   await runtime.access.remove("slack-admins", ["U1"]);
   await expect(say("U1", "D1:owner:U1")).rejects.toThrow();
   await runtime.access.add("slack-users", ["U1"]);
-  await expect(say("U2", "D2:dm:U2")).rejects.toThrow();
+  await expect(say("U2", dm)).rejects.toThrow();
+  await runtime.access.remove("slack-users", ["U1"]);
+  await links.unlink("staff", "slack", "U2");
+  await runtime.store.setKv("portal:role:reader", "user");
+  await links.assign("reader", "slack", "U2");
+  const token = (await links.resolve("slack", "U2"))!.token;
+  wire = "";
+  await expect(say("U2", dm)).rejects.toThrow();
+  expect(wire).toBe("");
+  expect((await say("U2", `D2:${token}:dm:U2`)).text).toBe("ok");
+  expect(wire).not.toContain("run_python_tests");
+
+  await runtime.config.set({ ...config, fallback_model: { provider: "anthropic", model: "claude-haiku-5-5" } });
+  await runtime.facade.judgeSlack!({ userId: "U2", sessionId: null, chatId: `C1:${token}:team:U2`, channel: "C1",
+    tagged: true, recent: "", message: "question during unlink" });
+  expect(judgeRequests).toBe(1);
 });
 
 test("a member can request one exact merge in the owner inbox, but not after revocation during the turn", async () => {
@@ -894,14 +935,18 @@ test("a member can request one exact merge in the owner inbox, but not after rev
   cleanups.push(() => runtime.close());
   await runtime.store.setKv("portal:role:reader", "user");
   await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
+  const links = new ChatBindings(runtime.store);
   const sent: string[] = [];
   const sha = "a".repeat(40);
+  let requests = 0;
   let pr = 1;
   runtime.facade = createAgentFacade(runtime, {
     onSendMessage: async ({ target, message }) => { sent.push(`${target} ${message}`); return { ok: true }; },
     fetch: async (_url, init) => {
       const action = { kind: "merge", repo: "example/project", pr, base: "main", sha };
+      requests++;
       if (pr === 2) await runtime.store.deleteKv("portal:role:reader");
+      if (pr === 4) await links.unlink("reader", "discord", "22");
       const ask = !String(init?.body).includes("tool_result");
       const block = ask ? { type: "tool_use", id: "t1", name: "request_owner_approval" } : { type: "text" };
       const delta = ask ? { type: "input_json_delta", partial_json: JSON.stringify({ action }) } : { type: "text_delta", text: "done" };
@@ -921,4 +966,19 @@ test("a member can request one exact merge in the owner inbox, but not after rev
   pr++;
   await ask();
   expect(sent).toHaveLength(1);
+
+  await runtime.store.setKv("portal:role:reader", "user");
+  await runtime.config.set({ ...await runtime.config.get(), modules: { discord: { enabled: true } } });
+  await links.assign("reader", "discord", "22");
+  const token = (await links.resolve("discord", "22"))!.token;
+  const dm = () => runtime.handleInbound({ platform: "discord", userId: "22", chatId: `${pr}:${token}:dm:22`, chatType: "dm", text: "merge it" });
+  pr++;
+  await dm();
+  expect(sent[1]).toContain("portal:reader");
+  expect(sent[1]).toContain("discord:22");
+  pr++;
+  requests = 0;
+  await dm();
+  expect(sent).toHaveLength(2);
+  expect(requests).toBe(1);
 });

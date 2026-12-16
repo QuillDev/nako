@@ -42,13 +42,17 @@ dev setup and rolling releases live in [docs/development.md](docs/development.md
 
 configure an explicit shared HTTP API model (primary or fallback) before inviting anyone. restricted turns and message judges don't use personal subscriptions, local agent CLIs or automatic provider selection. the service pays for model calls. use a provider approved for the data you share and set usage limits there.
 
-portal users can search their chats and published context. admins can search spoken messages in unpublished portal chats too, not the inbox, integration DMs or tool records. don't use portal admin for someone who shouldn't see that history. neither role inherits owner tools. slack and discord use separate histories per sender and audience. only a one-to-one DM matching both “my account” and the explicit `slack-admins` or `discord-owners` list gets owner tools. `slack-users` and `discord-users` still control admission (empty admits everyone, except slack bots need explicit admission). shared chats never receive individual grants, even for the owner.
+portal users can search their chats and published context. admins can search spoken messages in unpublished portal chats too, not the inbox, integration DMs or tool records. don't use portal admin for someone who shouldn't see that history. neither role inherits owner tools.
 
-use the owner's local CLI to set a grant for one verified ID. these are examples, not defaults. use `portal:<account_id>`, `slack:<user_id>` or `discord:<user_id>`. setting an entry replaces it. remove it before re-inviting or reassigning an account.
+after accepting an invite, DM `!link` to Nako one-on-one in Slack or Discord. enter the single-use code in Portal → Settings → Connected accounts within 10 minutes. only enter a code you requested yourself. never send it to someone else. disconnect there to stop access. the owner can also link a verified user ID or disconnect it under Settings → Users. no groups, bots or display names. Slack needs `users:read` and `im:write` to verify the sender and DM.
+
+unlinked members can't use the agent. `slack-users` and `discord-users` can further limit who can talk to it. an empty list adds no restriction. revoking Portal access disconnects both accounts. each new link starts fresh conversations. the owner's “my account” is separate and also requires explicit membership in `slack-admins` or `discord-owners`. only the owner's DM gets owner tools. shared chats never receive individual grants, even for the owner.
+
+use the owner's local CLI to grant permissions to a Portal account. its linked DMs inherit these grants, not Portal history search. `platforms` can only narrow the grants: omit a platform to inherit, or use `[]` for none. the first example allows code but not invoices on Slack and neither on Discord. old `slack:` and `discord:` grants are ignored. setting an entry replaces it. remove it before re-inviting or reassigning an account.
 
 ```sh
-nako config set delegation.portal:example '{"code":true,"erp":["invoice_read","invoice_submit"]}'
-nako config set delegation.slack:U123ABC '{"github":[{"repo":"example/project","id":101,"installation":201,"base":"main","sha":"0123456789abcdef0123456789abcdef01234567","files":["src/example.py"],"safeToShare":true,"draft":{"repo":"example-sandbox/project","id":102,"installation":202,"safeToShare":true,"noAutomation":true}}]}'
+nako config set delegation.portal:example '{"code":true,"erp":["invoice_read","invoice_submit"],"platforms":{"slack":["code"],"discord":[]}}'
+nako config set delegation.portal:example '{"github":[{"repo":"example/project","id":101,"installation":201,"base":"main","sha":"0123456789abcdef0123456789abcdef01234567","files":["src/example.py"],"safeToShare":true,"draft":{"repo":"example-sandbox/project","id":102,"installation":202,"safeToShare":true,"noAutomation":true}}]}'
 nako config unset delegation.portal:example
 ```
 

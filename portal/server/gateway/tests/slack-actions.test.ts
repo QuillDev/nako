@@ -7,7 +7,7 @@ import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { createStubFacade, NakoRuntime } from "../runtime.ts";
 import { createSlackTools } from "../modules/slack/tools.ts";
 import { SlackTransport } from "../modules/slack/transport.ts";
-import { slackHost } from "./slack-host.ts";
+import { linkSlack, slackHost, slackUser } from "./slack-host.ts";
 
 async function until(check: () => boolean) {
   for (let i = 0; i < 300; i++) { if (check()) return; await Bun.sleep(10); }
@@ -25,6 +25,7 @@ async function fakeSlack() {
   }, async fetch(req, local) {
     const url = new URL(req.url);
     if (url.pathname === "/socket" && local.upgrade(req)) return;
+    if (url.pathname === "/users.info") return slackUser(req);
     if (url.pathname === "/auth.test") return Response.json({ ok: true, user_id: "UBOT" });
     if (url.pathname === "/apps.connections.open") return Response.json({ ok: true, url: `ws://${url.host}/socket` });
     if (url.pathname === "/chat.postMessage") {
@@ -153,6 +154,7 @@ test("only a verified owner DM may bring in files and only from Slack's file hos
   fake.runtime.facade = { ...createStubFacade(), runTurn: async (req) => { got.push(...req.attachments.map((path) => readFileSync(path, "utf8"))); return { text: "ok", outcome: "success" }; } };
   const slack = fake.slack();
   await fake.runtime.config.set({ modules: { slack: { enabled: true, settings: { my_account: "UOWNER" } } } });
+  await linkSlack(fake.runtime, "UGUEST");
   await fake.runtime.access.add("slack-admins", ["UOWNER"]);
   try {
     await slack.start();

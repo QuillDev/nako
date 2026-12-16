@@ -6,6 +6,7 @@
 import type { Database as BunSqlite } from "bun:sqlite";
 import { join } from "node:path";
 import { resolveDatabaseTarget } from "./config/index.ts";
+import { ChatBindings } from "./db/bindings.ts";
 import { openDatabase, type AppDatabase } from "./db/database.ts";
 import { migratePortalStateFromSqlite, PortalStateStore, type PortalStateOptions } from "./db/portal-state.ts";
 import type { SessionRow } from "./db/schemas.ts";
@@ -34,6 +35,7 @@ export type SessionReads = Pick<
 };
 
 export type AgentState = {
+  readonly bindings: ChatBindings;
   readonly portalState: PortalState;
   readonly snapshots: SnapshotStore;
   readonly sessions: SessionReads;
@@ -94,10 +96,18 @@ export async function openState(target: string, options: OpenStateOptions = {}):
       console.warn("portal: migrating legacy portal.db state failed:", error);
     }
   }
-  return { portalState, snapshots: new SnapshotStore(appDb), sessions: sessionReads(new SessionStore(appDb)), close: () => appDb.close() };
+  return { ...stateStores(appDb, portalState), close: () => appDb.close() };
 }
 
 /** State over a database the caller already opened and keeps owning (test fixtures). */
 export function stateForDatabase(appDb: AppDatabase, options: PortalStateOptions = {}): AgentState {
-  return { portalState: new PortalStateStore(appDb, options), snapshots: new SnapshotStore(appDb), sessions: sessionReads(new SessionStore(appDb)), close: async () => {} };
+  return { ...stateStores(appDb, new PortalStateStore(appDb, options)), close: async () => {} };
+}
+
+function stateStores(appDb: AppDatabase, portalState: PortalStateStore) {
+  const store = new SessionStore(appDb);
+  return {
+    portalState, snapshots: new SnapshotStore(appDb),
+    bindings: new ChatBindings(store), sessions: sessionReads(store),
+  };
 }

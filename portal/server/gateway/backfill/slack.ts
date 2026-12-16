@@ -97,7 +97,11 @@ class SlackReader {
     do {
       const page = PageSchema.parse(await this.call(method, { ...params, limit: "200", ...(cursor ? { cursor } : {}) }));
       if (!page.ok) throw new Error(`Slack ${method} failed: ${page.error ?? "unknown"}`);
-      out.push(...page.messages);
+      // Exclude authentication exchanges (including embedded quotes) before picking the first bot post.
+      for (const message of page.messages) {
+        const raw = JSON.stringify(message);
+        if (!/!link\b|nako link code:/i.test(raw) && !/\b[A-Z2-9]{5}-[A-Z2-9]{5}\b/.test(raw)) out.push(message);
+      }
       cursor = page.response_metadata?.next_cursor ?? "";
     } while (cursor);
     return out.toSorted((a, b) => Number(a.ts) - Number(b.ts));

@@ -24,39 +24,52 @@ const GatewayFrameSchema = z.looseObject({
   t: z.string().nullish(),
 });
 
-const MessageCreateSchema = z.looseObject({
+const snowflake = z.string().regex(/^\d{1,20}$/);
+const discordUser = z.object({
+  id: snowflake, username: z.string().min(1), bot: z.boolean().optional(), system: z.boolean().optional(),
+});
+// Only keep the sender's own fields. Discord embeds other messages (including private codes) in replies.
+const MessageCreateSchema = z.object({
   id: z.string(),
-  channel_id: z.string().regex(/^\d+$/),
+  channel_id: snowflake,
   guild_id: z.string().nullish(),
   content: z.string().default(""),
-  author: z.looseObject({ id: z.string().regex(/^\d+$/), username: z.string().optional(), bot: z.boolean().optional() }),
-  mentions: z.array(z.looseObject({ id: z.string() })).default([]),
-  attachments: z.array(z.looseObject({ url: z.string(), filename: z.string(), content_type: z.string().optional() })).default([]),
+  author: discordUser,
+  webhook_id: z.unknown().optional(),
+  application_id: z.unknown().optional(),
+  mentions: z.array(z.object({ id: z.string() })).default([]),
+  attachments: z.array(z.object({ url: z.string(), filename: z.string(), content_type: z.string().optional() })).default([]),
 });
 
-const MessageUpdateSchema = z.looseObject({
-  id: z.string(),
-  channel_id: z.string(),
-  content: z.string().optional(),
-  author: z.looseObject({ id: z.string(), username: z.string().optional() }).optional(),
-});
+const MessageDeleteSchema = z.object({ id: z.string(), channel_id: snowflake });
 
-const MessageDeleteSchema = z.looseObject({ id: z.string(), channel_id: z.string() });
-
-const ReactionSchema = z.looseObject({
-  user_id: z.string(),
-  channel_id: z.string(),
+const ReactionSchema = z.object({
+  user_id: snowflake,
+  channel_id: snowflake,
   message_id: z.string(),
   message_author_id: z.string().optional(),
-  emoji: z.looseObject({ name: z.string().nullish() }),
-  member: z.looseObject({ user: z.looseObject({ username: z.string().optional() }).optional() }).optional(),
+  emoji: z.object({ name: z.string().nullish() }),
+  member: z.object({ user: discordUser.optional() }).optional(),
 });
+
+const linkAttempt = /!link\b/i;
+const linkCode = /Nako link code:|\b[A-Z2-9]{5}-[A-Z2-9]{5}\b/;
+
+function scopedChat(chatId: string) {
+  const match = /^(\d{1,20}):(owner|self:team|[a-f0-9]{32}:(?:dm|team)):(\d{1,20})$/.exec(chatId);
+  if (!match) return null;
+  const [, channel, scope, sender] = match;
+  const owner = scope === "owner";
+  return { channel, sender, owner, token: owner ? "self" : scope.split(":")[0] };
+}
+
+type Chat = NonNullable<ReturnType<typeof scopedChat>>;
 
 /** A Gateway session another process can resume, so Discord replays what it sent in between. */
 export type DiscordSession = { sessionId: string; resumeUrl: string; seq: number | null; botId?: string | null };
 
 /** What the connection uses of its module's context; `bot` names the bot's own account. */
-export type DiscordHost = Pick<ModuleContext, "config" | "access" | "log" | "inbound" | "votes"> & { bot(id: string): void };
+export type DiscordHost = Pick<ModuleContext, "config" | "access" | "binding" | "linkCode" | "log" | "inbound" | "votes"> & { bot(id: string): void };
 
 export type DiscordOptions = {
   myAccount?: string;
@@ -74,8 +87,8 @@ export async function resolveDiscordAccount(connection: Pick<DiscordOptions, "ap
   const res = await (connection.fetch ?? fetch)(`${connection.apiUrl ?? API}/users/${id}`, {
     headers: { Authorization: `Bot ${token}` }, redirect: "error", signal: AbortSignal.timeout(10_000),
   });
-  const user = res.ok && z.object({ id: z.literal(id), username: z.string().min(1), global_name: z.string().nullish(), bot: z.boolean().optional() }).safeParse(await res.json());
-  if (!user || !user.success || user.data.bot) throw new Error("Couldn't find a Discord user with this ID");
+  const user = res.ok && discordUser.extend({ global_name: z.string().nullish() }).safeParse(await res.json());
+  if (!user || !user.success || user.data.id !== id || user.data.bot || user.data.system) throw new Error("Couldn't find a Discord user with this ID");
   return [user.data.global_name, `@${user.data.username}`].filter(Boolean).join(" ");
 }
 
@@ -136,10 +149,11 @@ export class DiscordTransport {
     this.start();
   }
 
-  async #rest(method: string, path: string, body?: unknown): Promise<unknown> {
+  async #rest(method: string, path: string, body?: unknown, chat?: Chat): Promise<unknown> {
     for (let attempt = 0; attempt < 5; attempt += 1) {
+      if (chat && !await this.#current(chat)) throw new Error("Discord chat unavailable");
       const res = await this.#fetch(`${this.#api}${path}`, {
-        method,
+        method, redirect: "error",
         headers: { Authorization: `Bot ${this.#options.token}`, "Content-Type": "application/json" },
         body: body === undefined ? undefined : JSON.stringify(body),
       });
@@ -154,7 +168,8 @@ export class DiscordTransport {
     throw new Error(`Discord ${method} ${path} stayed rate limited`);
   }
 
-  async #uploadFiles(channelId: string, text: string, files: string[], replyTo?: string): Promise<string> {
+  async #uploadFiles(channelId: string, text: string, files: string[], replyTo?: string, chat?: Chat): Promise<string> {
+    if (chat && !await this.#current(chat)) throw new Error("Discord chat unavailable");
     const form = new FormData();
     const payload: Record<string, unknown> = { content: text.slice(0, DISCORD_LIMIT), allowed_mentions: { parse: [] } };
     if (replyTo) payload.message_reference = { message_id: replyTo, fail_if_not_exists: false };
@@ -171,32 +186,35 @@ export class DiscordTransport {
     return z.object({ id: z.string() }).parse(await res.json()).id;
   }
 
-  /** Sends text (and any `MEDIA:/path` lines as file uploads, unless `uploads` is off) to a channel; returns message ids. */
-  async send(channelId: string, rawText: string, replyTo?: string, uploads = true): Promise<string[]> {
-    const { text, media } = uploads ? extractMediaLines(rawText) : { text: rawText, media: [] };
+  /** Only unscoped notifications and owner DMs can send files. */
+  async send(target: string | Chat, rawText: string, replyTo?: string): Promise<string[]> {
+    const channelId = typeof target === "string" ? target : target.channel;
+    const chat = typeof target === "string" ? undefined : target;
+    const { text, media } = !chat || chat.owner ? extractMediaLines(rawText) : { text: rawText, media: [] };
     const ids: string[] = [];
     const chunks = text ? chunkText(text, DISCORD_LIMIT) : [];
     for (const [i, chunk] of chunks.entries()) {
       const attach = i === chunks.length - 1 ? media : [];
       if (attach.length > 0) {
-        ids.push(await this.#uploadFiles(channelId, chunk, attach, i === 0 ? replyTo : undefined));
+        ids.push(await this.#uploadFiles(channelId, chunk, attach, i === 0 ? replyTo : undefined, chat));
       } else {
         const body: Record<string, unknown> = { content: chunk, allowed_mentions: { parse: [] } };
         if (i === 0 && replyTo) body.message_reference = { message_id: replyTo, fail_if_not_exists: false };
-        const sent = z.object({ id: z.string() }).parse(await this.#rest("POST", `/channels/${channelId}/messages`, body));
+        const sent = z.object({ id: z.string() }).parse(await this.#rest("POST", `/channels/${channelId}/messages`, body, chat));
         ids.push(sent.id);
       }
       await this.#log({ kind: "sent", channel: channelId, messageId: ids.at(-1), userId: this.#botId, text: attach.length ? [chunk, ...attach.map((m) => `MEDIA:${m}`)].join("\n") : chunk });
     }
     if (chunks.length === 0 && media.length > 0) {
-      ids.push(await this.#uploadFiles(channelId, "", media, replyTo));
+      ids.push(await this.#uploadFiles(channelId, "", media, replyTo, chat));
       await this.#log({ kind: "sent", channel: channelId, messageId: ids.at(-1), userId: this.#botId, text: media.map((m) => `MEDIA:${m}`).join("\n") });
     }
     return ids;
   }
 
-  async edit(channelId: string, messageId: string, text: string): Promise<void> {
-    await this.#rest("PATCH", `/channels/${channelId}/messages/${messageId}`, { content: text.slice(0, DISCORD_LIMIT) });
+  async #edit(chat: Chat, messageId: string, text: string): Promise<void> {
+    const channelId = chat.channel;
+    await this.#rest("PATCH", `/channels/${channelId}/messages/${messageId}`, { content: text.slice(0, DISCORD_LIMIT) }, chat);
     await this.#log({ kind: "edited", channel: channelId, messageId, userId: this.#botId, text: text.slice(0, DISCORD_LIMIT) });
   }
 
@@ -209,7 +227,9 @@ export class DiscordTransport {
   async deliver(channelId: string | null, text: string): Promise<void> {
     const target = channelId ?? this.#options.homeChannel;
     if (!target) throw new Error("Set DISCORD_HOME_CHANNEL to deliver there");
-    await this.send(target.replace(/:(?:owner|dm|team):\d+$/, ""), text);
+    const chat = target.includes(":") ? scopedChat(target) : target;
+    if (!chat) throw new Error("Discord chat unavailable");
+    await this.send(chat, text);
   }
 
   #connect(): void {
@@ -318,57 +338,43 @@ export class DiscordTransport {
       this.#attempt = 0;
       return;
     }
-    if (type === "MESSAGE_CREATE") {
+    if (!this.#botId) return;
+    if (type === "MESSAGE_CREATE" || type === "MESSAGE_UPDATE") {
       const message = MessageCreateSchema.safeParse(data);
-      if (message.success) void this.#onMessage(message.data).catch((error: unknown) => console.error("discord: handling a message failed", error));
+      if (message.success) void this.#onMessage(message.data, type === "MESSAGE_UPDATE").catch((error: unknown) => console.error("discord: handling a message failed", error));
     }
-    if (type === "MESSAGE_UPDATE" || type === "MESSAGE_DELETE") void this.#onChange(type, data);
-    if (type === "MESSAGE_REACTION_ADD" || type === "MESSAGE_REACTION_REMOVE") {
-      const reaction = ReactionSchema.safeParse(data);
-      if (reaction.success) {
-        const r = reaction.data;
-        if (r.user_id !== this.#botId) {
-          void this.#log({ kind: type === "MESSAGE_REACTION_ADD" ? "reaction_added" : "reaction_removed", channel: r.channel_id, targetId: r.message_id,
-            userId: r.user_id, userName: r.member?.user?.username ?? null, detail: r.emoji.name ?? null, raw: r });
-        }
-        void this.#onReaction(type === "MESSAGE_REACTION_ADD", r).catch((error: unknown) => console.error("discord: saving a vote failed", error));
-      }
-    }
-  }
-
-  /**
-   * A 👍 or 👎 on one of the bot's messages is a vote on that reply; taking it off takes the vote
-   * back. A removal doesn't say whose message it was, but only the bot's messages hold votes.
-   */
-  async #onReaction(added: boolean, reaction: z.infer<typeof ReactionSchema>): Promise<void> {
-    const vote = voteOf(reaction.emoji.name ?? "");
-    if (!vote || reaction.user_id === this.#botId) return;
-    const { channel_id: channel, message_id: messageId, user_id: voter } = reaction;
-    if (!added) {
-      await this.#host.votes.retract("discord", channel, messageId, voter, vote);
-      return;
-    }
-    if (!this.#botId || reaction.message_author_id !== this.#botId) return;
-    const sent = await this.#rest("GET", `/channels/${channel}/messages/${messageId}`)
-      .then((m) => z.looseObject({ content: z.string().default("") }).parse(m).content, (error: unknown) => {
-        console.error("discord: couldn't read the voted message", error);
-        return null;
-      });
-    await this.#host.votes.cast({ platform: "discord", channel, messageId, voter, voterName: reaction.member?.user?.username ?? null, vote, text: sent });
-  }
-
-  /** Logs someone's edit or delete; the bot's own edits were logged when it made them. */
-  async #onChange(type: "MESSAGE_UPDATE" | "MESSAGE_DELETE", data: unknown): Promise<void> {
     if (type === "MESSAGE_DELETE") {
       const deleted = MessageDeleteSchema.safeParse(data);
-      if (deleted.success) await this.#log({ kind: "deleted", channel: deleted.data.channel_id, messageId: deleted.data.id, raw: deleted.data });
-      return;
+      if (deleted.success) void this.#log({ kind: "deleted", channel: deleted.data.channel_id, messageId: deleted.data.id, raw: deleted.data });
     }
-    // An update with no content is only an embed loading.
-    const update = MessageUpdateSchema.safeParse(data);
-    if (!update.success || update.data.content === undefined || update.data.author?.id === this.#botId) return;
-    const u = update.data;
-    await this.#log({ kind: "edited", channel: u.channel_id, messageId: u.id, userId: u.author?.id, userName: u.author?.username ?? null, text: u.content, raw: u });
+    if (type === "MESSAGE_REACTION_ADD" || type === "MESSAGE_REACTION_REMOVE") {
+      const reaction = ReactionSchema.safeParse(data);
+      if (reaction.success) void this.#onReaction(type === "MESSAGE_REACTION_ADD", reaction.data).catch(() => console.error("discord: saving a vote failed"));
+    }
+  }
+
+  /** A removal or a DM reaction can lack a member. Verify the voter before logging even the emoji. */
+  async #onReaction(added: boolean, reaction: z.infer<typeof ReactionSchema>): Promise<void> {
+    const { channel_id: channel, message_id: messageId, user_id: voter } = reaction;
+    const user = reaction.member?.user;
+    if (voter === this.#botId || user && (user.id !== voter || user.bot || user.system)) return;
+    const token = await this.#identity(voter);
+    if (!token) return;
+    if (!user) {
+      await resolveDiscordAccount(this.#options, this.#options.token, voter);
+      if (token !== await this.#identity(voter)) return;
+    }
+    const voterName = user?.username ?? null;
+    const emoji = reaction.emoji.name ?? "";
+    await this.#log({ kind: added ? "reaction_added" : "reaction_removed", channel, targetId: messageId,
+      userId: voter, userName: voterName, detail: emoji, raw: reaction });
+    const vote = voteOf(emoji);
+    if (!vote) return;
+    if (!added) return this.#host.votes.retract("discord", channel, messageId, voter, vote);
+    if (reaction.message_author_id !== this.#botId) return;
+    const { content } = z.object({ content: z.string() }).parse(await this.#rest("GET", `/channels/${channel}/messages/${messageId}`));
+    if (linkCode.test(content) || token !== await this.#identity(voter)) return;
+    await this.#host.votes.cast({ platform: "discord", channel, messageId, voter, voterName, vote, text: content });
   }
 
   /** Adds a row to the platform log. */
@@ -388,44 +394,72 @@ export class DiscordTransport {
     return this.#log({ kind: "decision", channel: message.channel_id, targetId: message.id, userId: message.author.id, detail, reason });
   }
 
-  async #allowed(sender: string) {
-    if (!(await this.#host.config()).modules?.discord?.enabled) return false;
+  async #identity(sender: string) {
+    const discord = (await this.#host.config()).modules?.discord;
+    if (!discord?.enabled) return null;
     const allowed = z.array(z.string()).parse(await this.#host.access("discord-users"));
-    return !allowed.length || allowed.includes(sender);
+    if (allowed.length && !allowed.includes(sender)) return null;
+    if (sender !== discord.settings?.my_account) return this.#host.binding(sender);
+    const owners = z.array(z.string()).parse(await this.#host.access("discord-owners"));
+    return sender === this.#options.myAccount && owners.includes(sender) ? "self" : null;
   }
 
-  async #owner(sender: string) {
-    if (sender !== this.#options.myAccount) return false;
-    const discord = (await this.#host.config()).modules?.discord;
-    return discord?.settings?.my_account === sender &&
-      z.array(z.string()).parse(await this.#host.access("discord-owners")).includes(sender);
+  async #current(chat: Chat) {
+    return chat.token === await this.#identity(chat.sender);
   }
 
   /** Group DMs also lack guild_id. Only a verified 1:1 with the sender is private. */
   async #scope(message: z.infer<typeof MessageCreateSchema>) {
     if (message.guild_id != null) return "team";
-    const channel = z.object({ id: z.literal(message.channel_id), type: z.number(), recipients: z.array(z.object({ id: z.string() })) })
+    const channel = z.object({ id: z.literal(message.channel_id), type: z.number(), recipients: z.array(discordUser.omit({ username: true })) })
       .parse(await this.#rest("GET", `/channels/${message.channel_id}`));
     if (channel.type === 3) return "team";
-    const userId = message.author.id;
-    if (channel.type !== 1 || channel.recipients.length !== 1 || channel.recipients[0]!.id !== userId) return null;
-    return await this.#owner(userId) ? "owner" : "dm";
+    const [recipient] = channel.recipients;
+    if (channel.type !== 1 || channel.recipients.length !== 1 || recipient.id !== message.author.id || recipient.bot || recipient.system) return null;
+    return "dm";
   }
 
-  async #onMessage(message: z.infer<typeof MessageCreateSchema>): Promise<void> {
-    if (message.author.id === this.#botId) return;
-    await this.#log({ kind: "message", channel: message.channel_id, messageId: message.id, userId: message.author.id,
-      userName: message.author.username ?? null, text: message.content, raw: message });
-    if (message.author.bot || message.author.system || message.webhook_id !== undefined || message.application_id !== undefined) return void await this.#decided(message, "ignored", "from a bot");
-    const userId = message.author.id;
-    if (!await this.#allowed(userId)) return void await this.#decided(message, "ignored", "no access");
+  async #link(message: z.infer<typeof MessageCreateSchema>) {
+    if (message.content.trim() !== "!link" || message.guild_id != null || message.author.id === this.#options.myAccount) return;
+    if (await this.#scope(message) !== "dm") return;
+    const code = await this.#host.linkCode(message.author.id);
+    if (!code) return;
+    // Bypass send() and its platform log. The caller must not print Discord errors, which can echo the code.
+    await this.#rest("POST", `/channels/${message.channel_id}/messages`, {
+      content: `Nako link code: ${code}\nEnter it in Portal Settings > Connected accounts within 10 minutes. Don't share it.`,
+      allowed_mentions: { parse: [] },
+    });
+  }
+
+  async #onMessage(message: z.infer<typeof MessageCreateSchema>, edit: boolean): Promise<void> {
+    const { author, channel_id: channel, content } = message;
+    const userId = author.id;
+    if (userId === this.#botId || linkCode.test(content) || (edit && !content)) return;
+    const human = !author.bot && !author.system && message.webhook_id === undefined && message.application_id === undefined;
+    if (linkAttempt.test(content)) {
+      if (human && !edit) await this.#link(message).catch(() => console.error("discord: account linking failed"));
+      return;
+    }
+    if (!human) return this.#decided(message, "ignored", "from a bot");
+    const token = await this.#identity(userId);
+    if (!token) return this.#decided(message, "ignored", "no access");
+    if (edit) return this.#log({ kind: "edited", channel, messageId: message.id, userId, userName: author.username, text: content, raw: message });
+    await this.#answer(message, token);
+  }
+
+  async #answer(message: z.infer<typeof MessageCreateSchema>, token: string) {
+    const { author, channel_id: channel, content } = message;
+    const userId = author.id;
     const scope = await this.#scope(message);
-    if (!scope) return void await this.#decided(message, "ignored", "unverified DM");
-    const direct = scope !== "team";
+    if (!scope) return this.#decided(message, "ignored", "unverified DM");
+    if (message.guild_id == null && token !== await this.#identity(userId)) return;
+    const direct = scope === "dm";
+    const owner = direct && token === "self";
+    const chatId = owner ? `${channel}:owner:${userId}` : `${channel}:${token}:${scope}:${userId}`;
+    await this.#log({ kind: "message", channel, messageId: message.id, userId, userName: author.username, text: content, raw: message });
     const mentioned = message.mentions.some((m) => m.id === this.#botId);
-    if (!direct && (this.#options.requireMention ?? true) && !mentioned) return void await this.#decided(message, "ignored", "not addressed");
-    const text = message.content.replaceAll(`<@${this.#botId}>`, "").replaceAll(`<@!${this.#botId}>`, "").trim();
-    const owner = scope === "owner";
+    if (!direct && (this.#options.requireMention ?? true) && !mentioned) return this.#decided(message, "ignored", "not addressed");
+    const text = content.replaceAll(`<@${this.#botId}>`, "").replaceAll(`<@!${this.#botId}>`, "").trim();
     const files = owner ? await Promise.all(
       message.attachments.map(async (a) => ({
         filename: a.filename,
@@ -438,37 +472,32 @@ export class DiscordTransport {
     await this.#host.inbound(
       {
         platform: "discord",
-        chatId: `${message.channel_id}:${scope}:${userId}`,
-        text: this.#labeled(message, text, owner, direct),
+        chatId,
+        text: this.#labeled(message, text, token === "self", direct),
         files,
         userId,
-        displayName: message.author.username ?? null,
+        displayName: author.username,
         chatType: direct ? "dm" : "channel",
         replyThread: message.id,
       },
-      this.#sink(message.channel_id, owner, message.id),
+      this.resumeSink(chatId, message.id),
     );
   }
 
   /** Who is speaking and where, verified by Discord rather than claimed in the text. Full-access commands go through bare. */
-  #labeled(message: z.infer<typeof MessageCreateSchema>, text: string, owner: boolean, direct: boolean): string {
+  #labeled(message: z.infer<typeof MessageCreateSchema>, text: string, linked: boolean, direct: boolean): string {
+    const owner = direct && linked;
     if (owner && text.startsWith("/")) return text;
-    const name = message.author.username ? ` (${message.author.username})` : "";
+    const name = ` (${message.author.username})`;
     const where = !direct ? `channel ${message.channel_id}` : `DM ${message.channel_id}`;
-    const linked = message.author.id === this.#options.myAccount;
     return `[Discord: from <@${message.author.id}>${linked ? ", the owner" : ""}${name}, ${owner ? "full access" : "a guest"}; ${where}; you are <@${this.#botId ?? "unknown"}>]\n${text}`;
   }
 
   /** Where a turn resumed after a restart replies. */
   resumeSink(chatId: string, replyTo?: string | null): TurnSink {
-    const channel = chatId.split(":")[0]!;
-    const owner = /^\d+:owner:\d+$/.test(chatId);
-    if (owner && chatId.split(":")[2] !== this.#options.myAccount) return {};
-    return this.#sink(channel, owner, replyTo ?? undefined);
-  }
-
-  /** The runtime emits the final text before the outcome, so only the owner may see the stream. */
-  #sink(channelId: string, owner: boolean, replyTo?: string): TurnSink {
+    const chat = scopedChat(chatId);
+    if (!chat) return {};
+    const { channel: channelId, owner } = chat;
     let messageId: string | null = null;
     let lastEdit = 0;
     let pending: Promise<unknown> = Promise.resolve();
@@ -477,42 +506,42 @@ export class DiscordTransport {
       return pending;
     };
     return {
-      started: () => void this.#rest("POST", `/channels/${channelId}/typing`).catch(() => undefined),
+      started: () => void this.#rest("POST", `/channels/${channelId}/typing`, undefined, chat).catch(() => undefined),
+      // The runtime emits the final text before the outcome, so only the owner may see the stream.
       text: (raw) => {
         if (!owner) return;
         const { text } = extractMediaLines(raw);
         if (!text || text.length > DISCORD_LIMIT || Date.now() - lastEdit < EDIT_EVERY_MS) return;
         lastEdit = Date.now();
         void queue(async () => {
-          const sender = this.#options.myAccount;
-          if (!sender || !await this.#owner(sender) || !await this.#allowed(sender)) return;
-          if (messageId) await this.edit(channelId, messageId, text);
-          else messageId = (await this.send(channelId, text, replyTo))[0] ?? null;
+          if (!await this.#current(chat)) return;
+          if (messageId) await this.#edit(chat, messageId, text);
+          else messageId = (await this.send(chat, text, replyTo ?? undefined))[0] ?? null;
         });
       },
       finished: async (session, result) => {
         await queue(async () => {
           if (!result.text) return;
-          if (owner && (!session.user_id || !await this.#owner(session.user_id) || !await this.#allowed(session.user_id))) return;
+          if (session.user_id !== chat.sender || session.chat_id !== chatId || !await this.#current(chat)) return;
           if (result.outcome === "failure") {
             await this.#log({ kind: "decision", channel: channelId, targetId: replyTo, sessionId: session.id, detail: "turn failed", reason: result.text });
           }
           if (!owner && result.outcome !== "success") {
-            await this.send(channelId, TURN_FAILED_NOTE, replyTo, false);
+            await this.send(chat, TURN_FAILED_NOTE, replyTo ?? undefined);
             return;
           }
           const ids: string[] = [];
           if (!messageId) {
-            ids.push(...await this.send(channelId, result.text, replyTo, owner));
+            ids.push(...await this.send(chat, result.text, replyTo ?? undefined));
           } else {
             const { text, media } = extractMediaLines(result.text);
             if (text) {
               const [first, ...rest] = chunkText(text, DISCORD_LIMIT);
-              await this.edit(channelId, messageId, first!);
+              await this.#edit(chat, messageId, first!);
               ids.push(messageId);
-              for (const chunk of rest) ids.push(...await this.send(channelId, chunk));
+              for (const chunk of rest) ids.push(...await this.send(chat, chunk));
             }
-            if (media.length > 0) ids.push(await this.#uploadFiles(channelId, "", media));
+            if (media.length > 0) ids.push(await this.#uploadFiles(channelId, "", media, undefined, chat));
           }
           for (const id of ids) await this.#log({ kind: "decision", channel: channelId, messageId: id, targetId: replyTo, sessionId: session.id, detail: "replied" });
           await this.#host.votes.rememberSent("discord", channelId, ids, session.id);

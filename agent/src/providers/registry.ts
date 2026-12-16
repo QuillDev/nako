@@ -131,7 +131,7 @@ export type ProviderStatus = {
   models: ModelInfo[];
 };
 
-export type ModelRoute = { provider: string; model: string; client: ProviderClient; contextWindow?: number; serviceTier?: string };
+export type ModelRoute = { provider: string; model: string; client: ProviderClient; contextWindow?: number; serviceTier?: string; checkAccess?: () => Promise<void> };
 
 /** These clients only return completions and tool requests. Local agent CLIs can act on the host. */
 function isCompletionRoute({ provider, client }: ModelRoute): boolean {
@@ -373,6 +373,8 @@ export async function* streamWithFallback(
   let lastError: unknown;
   for (const [i, route] of routes.entries()) {
     for (let attempt = 0; ; attempt++) {
+      // Revalidate restricted chats on every dispatch, including retries, fallback and compaction.
+      if (route.checkAccess) await route.checkAccess();
       let started = false;
       try {
         for await (const event of route.client.stream({

@@ -431,6 +431,7 @@ export class CoreAgent implements CoreFacade {
     const ctx = this.getModelContext(config);
     // Only configured routes, never an arbitrary signed-in provider when the configured CLI is missing.
     const routes = ctx.registry.completionRoutes();
+    for (const route of routes) route.checkAccess = policy.checkAccess;
     if (!routes.length) return { reply: { text: "This chat needs an API model configured by the owner.", outcome: "failure" as const } };
 
     // Never build the owner's tools, even when the first turn after startup is a member's.

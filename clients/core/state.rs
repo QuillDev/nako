@@ -627,6 +627,7 @@ pub struct AppState {
     pub loading_older: bool,
     pub chat_at_bottom: bool,
     pub live: Live,
+    pub sending_now: HashMap<String, String>,
     pub outbox: Vec<OutboxItem>,
     /// Local previews of images sent from this app, by client message id.
     pub sent_images: HashMap<String, Vec<String>>,
@@ -786,6 +787,7 @@ impl AppState {
             loading_older: false,
             chat_at_bottom: true,
             live: Live::default(),
+            sending_now: HashMap::new(),
             outbox: Vec::new(),
             sent_images: HashMap::new(),
             command_notes: HashMap::new(),
@@ -4152,10 +4154,13 @@ impl AppState {
                     text,
                     timestamp,
                 } => {
+                    // A queued event may already have arrived and been followed by a steer.
+                    let before = self.outbox.len();
                     self.outbox
                         .retain(|o| !(o.session == session && (o.id == client_id || o.id == id)));
                     if let Some(ref mut cur) = self.current
                         && cur.session == session
+                        && self.outbox.len() < before
                     {
                         cur.running = true;
                         upsert_queued(
@@ -4202,6 +4207,12 @@ impl AppState {
                 self.outbox
                     .retain(|o| !(o.session == session && o.id == client_id));
                 self.banner_error = Some(error);
+            }
+            BackendEvent::SendNowFinished { session, error } => {
+                self.sending_now.remove(&session);
+                if let Some(error) = error {
+                    self.banner_error = Some(error);
+                }
             }
             BackendEvent::MessageSteered {
                 session,

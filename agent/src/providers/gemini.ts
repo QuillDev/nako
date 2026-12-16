@@ -115,6 +115,7 @@ type WarmSession = {
   images: Image[];
   /** Rows agy wrote itself during its last turn; Nako stores them, but agy needs no copy. */
   ownCalls: Set<string>;
+  steers: string[];
   ownAnswer: string;
   busy: boolean;
   idle?: ReturnType<typeof setTimeout>;
@@ -123,7 +124,12 @@ type WarmSession = {
 /** The messages agy hasn't seen yet, without the ones it wrote itself; null when the history diverged. */
 function unseen(warm: WarmSession, messages: ChatMessage[], prints: string[]): ChatMessage[] | null {
   if (prints.length <= warm.seen.length || warm.seen.some((print, i) => prints[i] !== print)) return null;
-  return messages.slice(warm.seen.length).filter(msg => {
+  let steer = 0;
+  return messages.slice(warm.seen.length).filter((msg, index) => {
+    if (msg.role === "user" && prints[warm.seen.length + index] === warm.steers[steer]) {
+      steer++;
+      return false;
+    }
     if (msg.role === "tool") return !warm.ownCalls.has(msg.toolCallId ?? "");
     if (msg.role !== "assistant") return true;
     if (msg.toolCalls?.length) return !msg.toolCalls.every(call => warm.ownCalls.has(call.id));
@@ -180,14 +186,14 @@ export class AntigravityClient implements ProviderClient {
     const prints = req.messages.map(fingerprint);
     const reusable = current && current.key === key && current.session.alive ? unseen(current, req.messages, prints) : null;
     if (current && reusable?.length) {
-      yield* this.#continue(req.sessionId, current, reusable, prints, host, req.signal);
+      yield* this.#continue(req.sessionId, current, reusable, prints, req);
       return;
     }
     if (current) this.#drop(req.sessionId, current);
     checkPromptBytes(this.id, formatAgyPrompt(req.messages), instructions);
     const session = await span("agy open session", () => AgySession.open({ ...options, cwd }));
-    const fresh: WarmSession = { key, session, seen: [], images: [], ownCalls: new Set(), ownAnswer: "", busy: false };
-    yield* this.#continue(req.sessionId, fresh, req.messages, prints, host, req.signal);
+    const fresh: WarmSession = { key, session, seen: [], images: [], ownCalls: new Set(), steers: [], ownAnswer: "", busy: false };
+    yield* this.#continue(req.sessionId, fresh, req.messages, prints, req);
   }
 
   #workspace(req: CompletionRequest): string | undefined {
@@ -200,7 +206,7 @@ export class AntigravityClient implements ProviderClient {
 
   /** Sends the messages agy hasn't seen and keeps the conversation for the chat's next request. */
   async *#continue(sessionId: string, warm: WarmSession, delta: ChatMessage[], prints: string[],
-    host: AgentToolHost | undefined, signal: AbortSignal | undefined): AsyncGenerator<StreamEvent> {
+    req: CompletionRequest): AsyncGenerator<StreamEvent> {
     this.#warm.set(sessionId, warm);
     const images = [...warm.images];
     const prompt = formatAgyPrompt(delta, images);
@@ -210,8 +216,23 @@ export class AntigravityClient implements ProviderClient {
     const ownCalls = new Set<string>();
     let answer = "";
     let finished = false;
+    const steers: string[] = [];
     try {
-      for await (const event of warm.session.prompt(prompt, host, signal)) {
+      const stream = warm.session.prompt(prompt, req.agentHost, req.signal, send => {
+        req.setSteer?.(send && (async (message, save) => {
+          const next = [...images];
+          const parts = formatAgyPrompt([message], next);
+          checkPromptBytes(this.id, parts, "");
+          return send(parts, async confirmed => {
+            await save(confirmed);
+            if (confirmed) {
+              images.push(...next.slice(images.length));
+              steers.push(fingerprint(message));
+            }
+          });
+        }));
+      });
+      for await (const event of stream) {
         if (event.type === "provider-tool-start") { ownCalls.add(event.call.id); answer = ""; }
         if (event.type === "text-delta") answer += event.text;
         if (event.type === "done") finished = true;
@@ -220,7 +241,7 @@ export class AntigravityClient implements ProviderClient {
     } finally {
       warm.busy = false;
       if (!this.#closed && finished && warm.session.alive) {
-        Object.assign(warm, { seen: prints, images, ownCalls, ownAnswer: answer });
+        Object.assign(warm, { seen: prints, images, ownCalls, steers, ownAnswer: answer });
         warm.idle = setTimeout(() => this.#drop(sessionId, warm), AGY_IDLE_MS);
         warm.idle.unref?.();
       } else {

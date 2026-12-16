@@ -529,6 +529,118 @@ test("the Portal sends the selected Claude organization and grant to the reset s
   expect(writes).toEqual(["https://api.anthropic.com/api/organizations/org-two/reset_rate_limits"]);
 });
 
+test("only the selected queued message reaches live agy, once, and only exact thread reads repeat", async () => {
+  const root = makeTempDir("nako-agy-queue-");
+  const workdir = makeTempDir("nako-agy-files-");
+  ensureProfileDirs(root);
+  writeFileSync(join(workdir, "notes.txt"), "example");
+  const log = join(root, "prompts");
+  const agy = join(root, "agy");
+  writeFileSync(agy, `#!/usr/bin/env bun
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const emit = x => console.log(JSON.stringify(x));
+const log = value => appendFileSync(${JSON.stringify(log)}, value + "\\n");
+const update = text => emit({ method: "session/update", params: { sessionId: "s", update: {
+  sessionUpdate: "agent_message_chunk", content: { type: "text", text }
+} } });
+const finish = id => emit({ id, result: { stopReason: "end_turn" } });
+const read = { kind: "read", title: "Read file", rawInput: { path: "notes.txt" } };
+const calls = [read, read, { ...read, kind: "execute", rawInput: { CommandLine: "example" } }, read];
+function ask(i) {
+  const choices = i === 3 ? ["allow_once", "reject_once"] : ["allow_once", "allow_always", "reject_once"];
+  emit({ method: "session/request_permission", id: 100 + i, params: { sessionId: "s", toolCall: calls[i],
+    options: choices.map(kind => ({ kind, optionId: kind })) } });
+}
+let primary, completed = false;
+for await (const line of createInterface({ input: process.stdin })) {
+  const m = JSON.parse(line);
+  if (m.method === "initialize") emit({ id: m.id, result: { agentInfo: { name: "Antigravity ACP Server", version: "1.5.31" } } });
+  if (m.method === "session/new") emit({ id: m.id, result: { sessionId: "s", models: { currentModelId: "gemini-test" } } });
+  if (m.method === "session/prompt") {
+    const text = m.params.prompt.map(p => p.text).join("");
+    log(text);
+    if (!primary) { primary = m.id; ask(0); }
+    else if (text.includes("disconnect")) process.exit(0);
+    else if (text.includes("wait in queue") && !completed) emit({ id: m.id, error: { message: "busy" } });
+    else if (!completed) { completed = true; update("done"); finish(primary); finish(m.id); }
+    else { update("next"); finish(m.id); }
+  }
+  if (m.result?.outcome) {
+    log(m.result.outcome.optionId);
+    if (m.id < 103) ask(m.id - 99);
+    else {
+      for (const status of ["in_progress", "completed"]) emit({ method: "session/update", params: { sessionId: "s",
+        update: { sessionUpdate: "tool_call", toolCallId: "one", kind: "read", title: "Reading", status } } });
+    }
+  }
+}
+`, { mode: 0o700 });
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), profile: "default" });
+  await runtime.config.set("default", { model: { provider: "antigravity", default: "gemini-test" } });
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: agy });
+  const chat = { platform: "portal", chatId: "queue-demo", title: "named", userId: "owner", workdir };
+  const first = Promise.withResolvers<string>();
+  const working = Promise.withResolvers<void>();
+  const choices: unknown[] = [];
+  const { accepted, done } = await runtime.acceptInbound({ ...chat, text: "start" }, {
+    ask: (_, req) => {
+      choices.push(req.params.choices);
+      if (choices.length === 1) first.resolve(req.id);
+      else runtime.resolveAsk(req.id, { choice: "thread_read" });
+    },
+    tool: () => working.resolve(),
+  });
+  cleanups.push(async () => {
+    await runtime.handleInbound({ ...chat, text: "/stop" });
+    await done;
+    await runtime.close();
+  });
+  const session = accepted.sessionId!;
+  const send = new PortalLink(runtime).methods().send_now as (session: string, id: string, ts: number) => Promise<boolean>;
+  const approval = await first.promise;
+  const waiting = (await runtime.acceptInbound({ ...chat, text: "wait in queue" })).accepted;
+  const selected = (await runtime.acceptInbound({ ...chat, text: "urgent", files: [{ filename: "demo.txt", data: Buffer.from("saved") }] })).accepted;
+  expect(await send(session, selected.id, selected.timestamp)).toBe(false);
+  runtime.resolveAsk(approval, { choice: "thread_read" });
+  await working.promise;
+  expect(choices).toEqual([["once", "thread_read", "deny"], ["once", "deny"], ["once", "deny"]]);
+  expect(readFileSync(log, "utf8")).toContain("allow_once\nallow_once\nreject_once\nreject_once");
+  expect(await send(session, selected.id, selected.timestamp - 1)).toBe(false);
+  expect(await send(session, waiting.id, waiting.timestamp)).toBe(false);
+  expect(runtime.activeTurnsFor("portal")[0]!.queued.map(q => q.id)).toEqual([waiting.id, selected.id]);
+  expect(await Promise.all([send(session, selected.id, selected.timestamp), send(session, selected.id, selected.timestamp)])).toEqual([true, false]);
+  expect((await done).outcome).toBe("success");
+  const steers = (await runtime.store.getMessages(session)).filter(row => row.display_kind === "steer");
+  expect(steers.map(row => row.content)).toEqual([selected.text!, "wait in queue"]);
+  expect(selected.text).toContain("demo.txt");
+  const prompts = readFileSync(log, "utf8");
+  expect(prompts).toContain(selected.text!);
+  expect(prompts.match(/User:\nurgent/g)).toHaveLength(1);
+  expect(prompts).toEndWith("wait in queue\n");
+
+  // Even with the same workspace and file, another thread has to ask again.
+  const other = { ...chat, chatId: "queue-other" };
+  const ready = Promise.withResolvers<void>();
+  const second = await runtime.acceptInbound({ ...other, text: "start" }, {
+    ask: (_, req) => {
+      runtime.resolveAsk(req.id, { choice: "deny" });
+    },
+    tool: () => ready.resolve(),
+  });
+  await ready.promise;
+  expect(readFileSync(log, "utf8").slice(prompts.length)).toContain("reject_once\nreject_once\nreject_once\nreject_once");
+  const disconnected = (await runtime.acceptInbound({ ...other, text: "disconnect" })).accepted;
+  const otherId = second.accepted.sessionId!;
+  expect(await send(session, disconnected.id, disconnected.timestamp)).toBe(false);
+  expect(await send(otherId, disconnected.id, disconnected.timestamp)).toBe(false);
+  await second.done;
+  const saved = await runtime.store.getMessages(otherId);
+  expect(saved.filter(row => row.content?.includes("disconnect") && row.role === "user")).toMatchObject([
+    { active: 0, content: "[Delivery unconfirmed] disconnect" },
+  ]);
+});
+
 test("reuses one warm Antigravity session across turns in a chat and closes it on shutdown", async () => {
   const root = makeTempDir("nako-agy-reuse-");
   const workdir = makeTempDir("nako-agy-work-");

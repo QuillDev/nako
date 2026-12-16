@@ -421,6 +421,13 @@ export class CoreRuntime {
     return out;
   }
 
+  sendNow(session: string, id: string, timestamp: number): Promise<boolean> | false {
+    const entry = this.#turns.get(session);
+    if (!entry || entry.platform !== "portal" || this.#draining || entry.controller.signal.aborted ||
+        [...this.#asks.values()].some(ask => ask.sessionId === session)) return false;
+    return entry.steering.sendNow(id, timestamp);
+  }
+
   /** Accepts one inbound message, reports whether it started a turn or queued into one, and returns the turn promise. */
   async acceptInbound(message: InboundMessage, sink: TurnSink = {}): Promise<{ accepted: InboundAccepted; done: Promise<TurnOutput> }> {
     const profile = message.profile ?? this.#profile;

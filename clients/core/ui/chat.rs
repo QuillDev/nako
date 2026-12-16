@@ -27,6 +27,7 @@ use std::rc::Rc;
 
 const APPROVAL_LABELS: &[(&str, &str)] = &[
     ("once", "Allow once"),
+    ("thread_read", "Always allow this read in thread"),
     ("session", "Allow this session"),
     ("always", "Always allow"),
     ("deny", "Deny"),
@@ -675,7 +676,38 @@ fn transcript_view(
     }
 
     if let Some(ref queued) = cur.queued {
+        let can_steer = cur.running
+            && s.owner()
+            && s.connected
+            && cur.requests.is_empty()
+            && s.active_model_choice()
+                .is_some_and(|m| crate::model::model_provider_key(&m.provider) == "antigravity");
         for q in queued {
+            let mut status = row()
+                .center_y()
+                .gap(8.0)
+                .child(text("Queued").font(k.ty.small).color(k.c.text_muted));
+            if can_steer {
+                let session = cur.session.clone();
+                let id = q.id.clone();
+                let timestamp = q.timestamp;
+                let pending = s.sending_now.get(&session);
+                status = status.child(
+                    Button::new(if pending == Some(&id) { "Sending…" } else { "Send now" })
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .disabled(pending.is_some())
+                        .on_press(move |s: &mut AppState| {
+                            s.sending_now.insert(session.clone(), id.clone());
+                            s.send_cmd(BackendCmd::SendNow {
+                                session: session.clone(),
+                                id: id.clone(),
+                                timestamp,
+                            });
+                        })
+                        .build(k),
+                );
+            }
             stream = stream.child(
                 row()
                     .key(format!("pending-{}", q.id))
@@ -690,7 +722,7 @@ fn transcript_view(
                             .radius(18.0)
                             .fill(user_bubble(k).alpha(0.75))
                             .child(render_pending_body(s, &cur.session, &q.id, &q.text, &refs, k))
-                            .child(text("Queued").font(k.ty.small).color(k.c.text_muted)),
+                            .child(status),
                     ),
             );
         }
@@ -2040,28 +2072,34 @@ fn render_request(s: &AppState, req: &PortalRequest, k: &Kit) -> El {
                 .fill(k.c.layer_01)
                 .border(1.0, k.c.warning.border)
                 .child(
-                    row()
-                        .center_y()
-                        .gap(6.0)
-                        .child(
-                            text("Needs your ok.")
-                                .font(k.ty.ui_medium)
-                                .color(k.c.warning.fg),
-                        )
-                        .child(
-                            text(params.description.as_deref().unwrap_or(""))
-                                .font(k.ty.ui)
-                                .color(k.c.text_base)
-                                .wrap(),
-                        ),
+                    text("Needs your ok.")
+                        .font(k.ty.ui_medium)
+                        .color(k.c.warning.fg),
                 );
+            if let Some(ref description) = params.description {
+                card = card.child(
+                    text(description)
+                        .font(k.ty.ui)
+                        .color(k.c.text_base)
+                        .w_full()
+                        .wrap_anywhere()
+                        .selectable(true),
+                );
+            }
             if let Some(ref cmd) = params.command {
                 card = card.child(
                     el().w_full()
                         .padding(10.0)
                         .radius(8.0)
                         .fill(k.c.layer_02)
-                        .child(text(cmd).font(k.ty.mono).color(k.c.text_base).wrap()),
+                        .child(
+                            text(cmd)
+                                .font(k.ty.mono)
+                                .color(k.c.text_base)
+                                .w_full()
+                                .wrap_anywhere()
+                                .selectable(true),
+                        ),
                 );
             }
             let mut actions = row().flex_wrap().gap(8.0);

@@ -2,7 +2,7 @@
 import type { z } from "zod";
 import { AnswerRequest, ReplyVote, SessionCommand } from "../contracts/threads.ts";
 import { Acknowledged, ArchiveSession, ArchivedSession, OpenSession, PinSession, RenameSession, SessionRow, SnoozeSession, SnoozedSession } from "../contracts.ts";
-import { FileQuery, PageQuery } from "../contracts/chat.ts";
+import { FileQuery, PageQuery, SendNow } from "../contracts/chat.ts";
 import { ModelSelection } from "../contracts/models.ts";
 import { realpathSync, statSync } from "node:fs";
 import { dirname } from "node:path";
@@ -270,6 +270,15 @@ export function sessionWriteRoutes(store: Store, origin: Origin, hub: WritesHub)
       const session = target(params);
       const { text } = await readBody(request, SessionCommand, "Write a command");
       return json(await hub.command(session, text));
+    },
+    "POST /api/sessions/{session}/send-now": async (request, params) => {
+      signedIn(request);
+      const session = target(params);
+      const { id, timestamp } = await readBody(request, SendNow, "Invalid queued message");
+      if (await hub.backend("send_now", session, id, timestamp) !== true) {
+        throw httpError(409, "Can't send now. Check the queue and any pending approvals.");
+      }
+      return json({ ok: true });
     },
     "POST /api/sessions/{session}/stop": async (request, params) => {
       signedIn(request);

@@ -1,7 +1,8 @@
 import { z } from "zod";
+import { prKey } from "./start.ts";
 import { defineTool, type RegisteredTool } from "../api.ts";
 import type { GitHub } from "./github.ts";
-import { ciNews, dismissedKeys, prKey, type ReviewContext, Watches } from "./watches.ts";
+import { ciNews, dismissedKeys, type ReviewContext, Watches } from "./watches.ts";
 
 const PR = { repo: z.string().regex(/^[\w.-]+\/[\w.-]+$/).describe("owner/name"), pr: z.number().int().positive() };
 
@@ -10,7 +11,7 @@ export function reviewTools(ctx: ReviewContext, github: GitHub): RegisteredTool[
   return [
     defineTool({
       name: "review_watch",
-      description: "Watch a PR this thread has reviewed. Post notifications without starting a turn for pushes, replies, change requests, dismissals and CI problems. Approvals stay silent. The watch ends at merge or close. Call it again after every review or new ask. Pass the slack fields to be notified of Slack DM replies too.",
+      description: "Watch a PR this thread has reviewed. Automatic reviews re-review eligible new heads. Other watches, replies, change requests, dismissals and CI problems only post notifications. Approvals stay silent. The watch ends at merge or close. Call it again after every review or new ask. Pass the slack fields to be notified of Slack DM replies too.",
       parameters: z.object({
         ...PR,
         ask: z.string().min(1).describe("What you're waiting for and what you'll do when it arrives"),

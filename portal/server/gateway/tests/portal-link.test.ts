@@ -161,6 +161,21 @@ describe("PortalLink thread origins", () => {
     expect((await runtime.store.getMessages(target.id))[0]?.sender_id).toBe(owner.id);
   });
 
+  test("an old review reply doesn't lock an owner chat or let the reviewer send another request", async () => {
+    const { portal, runtime } = await setup();
+    const lead = await runtime.ensureChat("portal", "lead");
+    const review = await runtime.ensureChat("portal", "review");
+    await runtime.store.appendMessage({ sessionId: lead.id, role: "user", content: "check the change", sender: { type: "user", id: "owner" } });
+    await runtime.store.appendMessage({ sessionId: review.id, role: "user", content: "old brief\n\n(review:0123456789abcdef01234567)" });
+    await runtime.store.appendMessage({ sessionId: lead.id, role: "user", content: "report", sender: { type: "thread", id: review.id } });
+    const live = (await runtime.store.handOff(lead.id))!;
+    expect((await portal.call("inbound", "lead", "new ask", [], null, { type: "thread", id: review.id })).error).toBeDefined();
+    expect(await runtime.store.getMessages(live.id)).toHaveLength(0);
+    expect((await portal.call("inbound", "lead", "continue")).result).toMatchObject({ delivery: "started" });
+    await portal.waitFor(c => c.call === "turn_finished");
+    expect((await runtime.store.getMessages(live.id))[0]?.content).toBe("continue");
+  });
+
   test("revoking an owner DM also blocks relays from the Portal work it started", async () => {
     const { portal, runtime } = await setup();
     await runtime.config.set({ modules: { discord: { enabled: true, settings: { my_account: "123" } } } });

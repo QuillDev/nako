@@ -2,7 +2,8 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { type GitHub, ItemSchema, type Pull, PullSchema } from "./github.ts";
-import { prKey, type ReviewContext } from "./watches.ts";
+import { eligible, owner, prKey, type Reviewed, startReview, stranger } from "./start.ts";
+import type { ReviewContext } from "./watches.ts";
 
 const FIRST_REVIEW = new Set(["opened", "reopened", "ready_for_review"]);
 const PayloadSchema = z.object({
@@ -16,9 +17,6 @@ const PayloadSchema = z.object({
 });
 type Payload = z.infer<typeof PayloadSchema>;
 
-/** A PR's first-review thread; saved before the thread starts. */
-export type Reviewed = { head: string; at: number; session: string | null };
-
 /** A PR something happened to, by number, or by head when GitHub didn't say which. */
 export type Touched = { repo: string; pr?: number; head?: string };
 
@@ -28,31 +26,19 @@ export function signed(secret: string, body: string, header: string | null): boo
   return sent.length === want.length && timingSafeEqual(sent, want);
 }
 
-function skipReason(pull: Pull, { settings }: ReviewContext): string | null {
-  const author = pull.user?.login ?? "";
-  if (pull.draft || pull.state !== "open") return "draft or not open";
-  if (pull.user?.type === "Bot" || author.endsWith("[bot]")) return "a bot's PR";
-  if (settings.skip_authors.includes(author)) return `${author} opted out`;
-  if (pull.title.toLowerCase().startsWith("cutover")) return "a release";
-  if (settings.skip_bases.includes(pull.base.ref) && settings.skip_heads.includes(pull.head.ref)) return "a release";
-  return null;
-}
-
-function owner(ctx: ReviewContext, user: Pull["user"]) {
-  return user?.type === "User" && !!user.id && String(user.id) === ctx.settings.owner_id;
-}
-
 async function firstReview(ctx: ReviewContext, repo: string, pull: Pull) {
-  const key = prKey(repo, pull.number);
-  if (!owner(ctx, pull.user) || skipReason(pull, ctx)) return;
-  const done = await ctx.store.get<Reviewed>(`reviewed:${key}`);
-  if (done?.session) return;
-  const author = pull.user?.login ?? "";
-  const values: Record<string, string> = { repo, number: String(pull.number), url: pull.html_url, head: pull.head.sha, author, title: "(see GitHub)", base: "(see GitHub)" };
-  const brief = ctx.settings.brief.replaceAll(/\{(\w+)\}/g, (whole, name: string) => values[name] ?? whole);
-  const started: Reviewed = { head: pull.head.sha, at: Date.now() / 1000, session: null };
-  started.session = await ctx.startThread({ key: `first:${key}`, title: `auto review ${key} (${author})`, text: brief, preset: ctx.settings.preset, archived: true });
-  await ctx.store.set(`reviewed:${key}`, started);
+  if (!eligible(ctx, repo, pull)) return;
+  const done = await ctx.store.get<Reviewed>(`reviewed:${prKey(repo, pull.number)}`);
+  if (!done?.session) await startReview(ctx, repo, pull);
+}
+
+async function onReady(ctx: ReviewContext, github: GitHub, repo: string, payload: Payload) {
+  const pull = PullSchema.parse(payload.pull_request);
+  const { sender } = payload;
+  if (sender?.type !== "User" || !sender.id || (sender.id !== pull.user?.id && !owner(ctx, sender))) return;
+  // GitHub may hide private org membership on the webhook. Verify the same author on the live PR.
+  const live = stranger(pull) && !owner(ctx, pull.user) ? await github.pull(repo, pull.number) : pull;
+  if (live.number === pull.number && live.user?.id === pull.user?.id) await firstReview(ctx, repo, live);
 }
 
 function mentioned(ctx: ReviewContext, payload: Payload): boolean {
@@ -80,11 +66,9 @@ export async function handleDelivery(ctx: ReviewContext, github: GitHub, event: 
   const repo = payload.repository?.full_name;
   if (!repo || (ctx.settings.repos.length > 0 && !ctx.settings.repos.includes(repo))) return [];
   if (ctx.settings.skip_repos.some((name) => name.toLowerCase() === repo.toLowerCase())) return touchedBy(event, repo, payload);
-  // A signed event authenticates GitHub, not the person asking for owner tools.
-  if (!owner(ctx, payload.sender)) return touchedBy(event, repo, payload);
   if (event === "pull_request" && FIRST_REVIEW.has(payload.action ?? "")) {
-    await firstReview(ctx, repo, PullSchema.parse(payload.pull_request));
-  } else if (event === "issue_comment" || event === "pull_request_review_comment") {
+    await onReady(ctx, github, repo, payload);
+  } else if (owner(ctx, payload.sender) && (event === "issue_comment" || event === "pull_request_review_comment")) {
     const number = touchedBy(event, repo, payload)[0]?.pr;
     if (number && owner(ctx, payload.comment?.user) && mentioned(ctx, payload)) {
       await firstReview(ctx, repo, await github.pull(repo, number));

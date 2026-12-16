@@ -10,6 +10,7 @@ import { backfillSlack } from "../backfill/slack.ts";
 import { getRootHome, loadEnv } from "../../../../agent/src/config/index.ts";
 import { CronScheduler } from "../cron/scheduler.ts";
 import { ACCESS_LISTS, type AccessList } from "../../../../agent/src/db/access.ts";
+import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { getConfigPath, setConfigPath, unsetConfigPath } from "../../../../agent/src/db/config.ts";
 import { desktopManager } from "../desktops/reaper.ts";
 import { runSetup } from "../desktops/setup.ts";
@@ -219,7 +220,9 @@ const sendOnly = () => { throw new Error("nako slack only sends"); };
 
 /** What the Slack connection needs when a script runs it outside the gateway: it posts, logs and edits, and never takes messages in. */
 function slackHost(runtime: NakoRuntime): SlackHost {
+  const bindings = new ChatBindings(runtime.store);
   return {
+    containsCode: text => bindings.containsCode(text),
     access: (list) => runtime.access.get(list),
     log: (event) => runtime.platformLog.record(event),
     votes: {

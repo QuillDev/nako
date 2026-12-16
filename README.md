@@ -64,7 +64,9 @@ nako config unset delegation.portal:example
 
 teammates can send a specific merge, deploy, production change or payment proposal to the owner's portal inbox. it expires after 24 hours. verify and perform it manually in the target service. no reply grants permission to act. grants are checked again at tool use. revocation can't take back history, data already shared or requests already dispatched. check uncertain writes in the target service before intervening. teammates can't start owner threads, access host tools or use the owner's browser or sign-ins.
 
-before upgrading, finish or stop older turns and review existing automation. old unverified integration chats and delegated threads won't resume with owner tools. start fresh instead. review watches now notify without starting a turn. automatic reviews require the human owner's numeric GitHub ID in review settings and matching signed sender, author and, when applicable, tagger. a bot name doesn't count.
+before upgrading, finish or stop older turns and review existing automation. old unverified integration chats and delegated threads won't resume with owner tools. start fresh instead. an old reply from one of those threads doesn't lock your own chat.
+
+automatic reviews cover PRs opened or marked ready by their authors in eligible repositories. GitHub must identify the author as a repository owner, member or collaborator, or the configured human owner. set the owner's numeric GitHub ID in review settings to let only that person request a review by tag. watched automatic reviews re-review new heads. comments, Slack replies and CI results can send notifications but never start a turn on their own.
 
 ## contributing
 

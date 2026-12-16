@@ -14,10 +14,6 @@ const FORM_METHODS = new Set(["files.getUploadURLExternal", "files.info"]);
 export const SLACK_LIMIT = 3900;
 const REQUESTER_SUFFIX = /:(?:owner|(?:self|[a-f0-9]{32}):(?:dm|team)):([UW][A-Z0-9]+)$/;
 
-function includesLink(text: string) {
-  return /!link\b|Nako link code:/i.test(text) || /\b[A-Z2-9]{5}-[A-Z2-9]{5}\b/.test(text);
-}
-
 function requester(identity: string, dm: boolean, id: string) {
   if (identity === "self" && dm) return `:owner:${id}`;
   return `:${identity}:${dm ? "dm" : "team"}:${id}`;
@@ -256,7 +252,7 @@ export function slackChatId(event: Pick<SlackMessage, "channel" | "channel_type"
 }
 
 /** What the connection uses of its module's context; `bot` names the bot's own account. */
-export type SlackHost = Pick<ModuleContext, "access" | "log" | "votes" | "chats" | "kv" | "judgeSlack"> & Partial<Pick<ModuleContext, "config" | "binding" | "linkCode">> & { bot(id: string): void };
+export type SlackHost = Pick<ModuleContext, "access" | "log" | "votes" | "chats" | "kv" | "judgeSlack" | "containsCode"> & Partial<Pick<ModuleContext, "config" | "binding" | "linkCode">> & { bot(id: string): void };
 
 /** Platform messages use the default workspace; the sender determines access. */
 type Inbound = Omit<InboundMessage, "accountId">;
@@ -554,7 +550,7 @@ export class SlackTransport {
   /** Logs someone's edit or delete; the bot's own were logged when it made them. */
   async #onChange(event: z.infer<typeof ChangeEventSchema>): Promise<void> {
     const author = event.subtype === "message_changed" ? event.message : event.previous_message;
-    if (!author?.user || automated(event) || !humanMessage(author) || includesLink(JSON.stringify(event)) || !await this.#admitted(author.user)) return;
+    if (!author?.user || automated(event) || !humanMessage(author) || await this.#includesLink(event) || !await this.#admitted(author.user)) return;
     if (event.subtype === "message_changed") {
       const m = event.message!;
       await this.#log({ kind: "edited", channel: event.channel, messageId: m.ts, threadId: m.thread_ts, userId: m.user, text: m.text });
@@ -565,7 +561,7 @@ export class SlackTransport {
 
   /** A 👍 or 👎 on one of the bot's messages is a vote on that reply; taking it off takes the vote back. */
   async #onReaction(event: z.infer<typeof ReactionEventSchema>): Promise<void> {
-    if (!humanMessage(event) || includesLink(JSON.stringify(event)) || !await this.#admitted(event.user)) return;
+    if (!humanMessage(event) || await this.#includesLink(event) || !await this.#admitted(event.user)) return;
     await this.#log({ kind: event.type, channel: event.item.channel, targetId: event.item.ts, userId: event.user, detail: event.reaction });
     const vote = voteOf(event.reaction);
     if (!vote || event.item.type !== "message" || !this.#botUserId || event.item_user !== this.#botUserId) return;
@@ -576,7 +572,7 @@ export class SlackTransport {
       return;
     }
     const text = await this.#messageText(channel, ts);
-    if (text && includesLink(text)) return;
+    if (text && await this.#includesLink(text)) return;
     await votes.cast({ platform: "slack", channel, messageId: ts, voter: event.user, voterName: this.#names.get(event.user) ?? null,
       vote, text });
   }
@@ -657,7 +653,7 @@ export class SlackTransport {
     const user = await slackUser(this.#options, this.#options.botToken, sender).catch(() => null);
     if (!user) return false;
     const name = user.profile?.display_name || user.real_name || user.name;
-    if (name && !includesLink(name)) this.#names.set(sender, name);
+    if (name && !await this.#includesLink(name)) this.#names.set(sender, name);
     else this.#names.delete(sender);
     return true;
   }
@@ -800,7 +796,7 @@ export class SlackTransport {
     const visible = [];
     const admitted = new Map<string, boolean>();
     for (const m of json.data.messages) {
-      if (includesLink(JSON.stringify(m))) continue;
+      if (await this.#includesLink(m)) continue;
       if (m.user !== this.#botUserId || (m.bot_id && m.bot_id !== this.#botId)) {
         if (!m.user || !humanMessage(m)) continue;
         if (!admitted.has(m.user)) admitted.set(m.user, !!await this.#admitted(m.user));
@@ -850,6 +846,10 @@ export class SlackTransport {
     return `[Slack: from ${sender}${owner ? ", the owner" : ""}${name ? ` (${name})` : ""}; ${where}; you are <@${this.#botUserId ?? "unknown"}>]\n`;
   }
 
+  #includesLink(message: unknown) {
+    return /!link\b/i.test(JSON.stringify(message)) || this.#host.containsCode(message);
+  }
+
   async #onMessage(event: SlackMessage): Promise<void> {
     const userId = event.user;
     if (!userId || !/^[UW][A-Z0-9]+$/.test(userId) || userId === this.#botUserId || !humanMessage(event)) return;
@@ -857,7 +857,7 @@ export class SlackTransport {
     const isDm = event.channel_type === "im";
     if (!/^[CDG][A-Z0-9]+$/.test(event.channel) || isDm !== event.channel.startsWith("D")) return;
     if (!this.#firstTime(`${event.channel}:${event.ts}`)) return;
-    if (includesLink(JSON.stringify(event))) {
+    if (await this.#includesLink(event)) {
       if (isDm) await this.#link(event, userId);
       return;
     }

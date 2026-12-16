@@ -1,10 +1,11 @@
 /** Reviews pull requests: GitHub's webhook starts a review thread, and the thread hears what happens on the PR after. */
+import { prKey } from "./start.ts";
 import { defineModule } from "../api.ts";
 import { type GitHub, GitHubClient, RateLimited } from "./github.ts";
 import { logDelivery } from "./log.ts";
 import { ReviewSettings } from "./settings.ts";
 import { reviewTools } from "./tools.ts";
-import { checkWatch, prKey, type Watch, Watches } from "./watches.ts";
+import { checkWatch, type Watch, Watches } from "./watches.ts";
 import { handleDelivery, signed, type Touched } from "./webhook.ts";
 
 const SWEEP_MS = 15 * 60_000;

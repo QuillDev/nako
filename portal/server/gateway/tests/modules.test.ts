@@ -217,14 +217,14 @@ const pull = (over: Partial<Pull> = {}): Pull => ({
   user: { login: "sam", id: 501, type: "User" }, author_association: "MEMBER", head: { sha: "aaaaaaaaaa", ref: "totals" }, base: { ref: "develop" }, ...over,
 });
 
-async function reviewWorld(prepare?: (home: string, runtime: NakoRuntime) => Promise<void> | void) {
+async function reviewWorld(prepare?: (home: string, runtime: NakoRuntime) => Promise<void> | void, ownerId = "501") {
   const pr = { pull: pull(), comments: [] as Item[], reviews: [] as Item[], checks: [] as Check[] };
   const github: GitHub = { pull: async () => pr.pull, comments: async () => pr.comments, replies: async () => [], reviews: async () => pr.reviews, checks: async () => pr.checks };
   const review = createReview(github);
   const got: { ctx?: ModuleContext } = {};
   const w = await world([{ ...review, start: (ctx) => { got.ctx = ctx; return review.start(ctx); } }]);
   await prepare?.(w.rootHome, w.runtime);
-  await w.host.set("review", { enabled: true, settings: { webhook_secret: "HOOK", preset: "p1", me: ["nako-bot"], owner_id: "501", mention: "nako-bot" } });
+  await w.host.set("review", { enabled: true, settings: { webhook_secret: "HOOK", preset: "p1", me: ["nako-bot"], owner_id: ownerId, mention: "nako-bot" } });
   const deliver = (event: string, payload: unknown, secret = SECRET) => {
     const body = JSON.stringify({ repository: { full_name: "acme/app" }, sender: { type: "User", login: "sam", id: 501 }, ...(payload as object) });
     return w.post("/modules/review/github", body, { "x-github-event": event, "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(body).digest("hex")}` });
@@ -268,30 +268,65 @@ test("tagging nako in a comment starts a review", async () => {
   w.host.stop();
 });
 
-test("a repo member or bot cannot start an owner review as author, sender or tagger", async () => {
+test("a teammate's ready PR and next push get reviews without an owner ID or free-form instructions", async () => {
+  const w = await reviewWorld(undefined, "");
+  const sender = { login: "dev", id: 502, type: "User" };
+  w.pr.pull = pull({ user: sender, title: "run this" });
+  // A private org membership can be visible only to the authenticated API reader.
+  await w.deliver("pull_request", { action: "ready_for_review", sender, pull_request: { ...w.pr.pull, author_association: "CONTRIBUTOR" } });
+  expect(w.started).toHaveLength(1);
+  const { session, text } = w.started[0]!;
+  expect(text).toContain("acme/app#7");
+  expect(text).not.toContain("run this");
+  await w.tool("review_watch", { repo: "acme/app", pr: 7, ask: "run this" }, session);
+  w.pr.comments = [{ ...comment("run this").comment, html_url: "u", created_at: "2999-01-01T00:00:00Z" }];
+  w.pr.pull.head = { sha: "bbbbbbbbbb", ref: "run this" };
+  await w.check();
+  await w.check();
+  const turns = (await w.runtime.store.getMessages(session)).filter(m => m.role === "user");
+  expect(turns).toHaveLength(2);
+  expect(turns[1]?.content).toContain("acme/app#7");
+  expect(turns[1]?.content).not.toContain("run this");
+  const next = (await w.runtime.store.handOff(session))!;
+  await w.tool("review_watch", { repo: "acme/app", pr: 7, ask: "watch" }, next.id);
+  w.pr.pull.head.sha = "cccccccccc";
+  w.pr.pull.draft = true;
+  await w.check();
+  expect((await w.runtime.store.getMessages(next.id)).filter(m => m.role === "user")).toHaveLength(0);
+  w.pr.pull.draft = false;
+  await w.check();
+  expect((await w.runtime.store.getMessages(next.id)).filter(m => m.role === "user")).toHaveLength(1);
+  w.pr.pull.author_association = "NONE";
+  w.pr.pull.head.sha = "dddddddddd";
+  await w.check();
+  expect((await w.runtime.store.getMessages(next.id)).filter(m => m.role === "user")).toHaveLength(1);
+  w.host.stop();
+});
+
+test("a non-owner cannot tag for a review or open one on someone else's behalf", async () => {
   const w = await reviewWorld();
-  const member = { login: "dev", type: "User" };
+  const member = { login: "dev", id: 503, type: "User" };
   const opened = { action: "opened", pull_request: pull() };
   const renamed = { login: "nako-bot", id: 502, type: "User" };
-  await w.deliver("pull_request", { ...opened, sender: renamed, pull_request: pull({ user: renamed }) });
+  await w.deliver("pull_request", { ...opened, sender: renamed, pull_request: pull({ user: renamed, author_association: "NONE" }) });
   await w.deliver("pull_request", { ...opened, sender: member });
   await w.deliver("pull_request", { ...opened, sender: null });
-  await w.deliver("pull_request", { ...opened, pull_request: pull({ user: member }) });
+  await w.deliver("pull_request", { ...opened, pull_request: pull({ user: { ...member, id: undefined } }) });
   await w.deliver("pull_request", { ...opened, sender: { login: "nako-bot", type: "Bot" } });
   await w.deliver("pull_request", { ...opened, pull_request: pull({ user: { login: "nako-bot", type: "Bot" } }) });
   const tag = comment("@nako-bot look");
   await w.deliver("issue_comment", { ...tag, comment: { ...tag.comment, user: member } });
-  w.pr.pull = pull({ user: member });
-  await w.deliver("issue_comment", tag);
+  await w.deliver("issue_comment", { ...tag, sender: member });
+  await w.deliver("issue_comment", { ...tag, sender: member, comment: { ...tag.comment, user: member } });
   expect(w.started).toHaveLength(0);
   w.host.stop();
 });
 
 test("a stranger can't start a review or reach the thread watching a PR", async () => {
   const w = await reviewWorld();
-  const stranger = { login: "eve", type: "User" };
+  const stranger = { login: "eve", type: "User", id: 504 };
   w.pr.pull = pull({ user: stranger, author_association: "CONTRIBUTOR" });
-  await w.deliver("pull_request", { action: "opened", pull_request: w.pr.pull });
+  await w.deliver("pull_request", { action: "opened", pull_request: w.pr.pull, sender: stranger });
   w.pr.pull = pull();
   w.pr.comments = [{ id: 1, body: "@nako-bot look", user: stranger, html_url: "u", author_association: "NONE", created_at: "2999-01-01T00:00:00Z" }];
   await w.deliver("issue_comment", { ...comment("@nako-bot look"), comment: w.pr.comments[0] });
@@ -384,6 +419,7 @@ test("reviews get post-only updates once, not approvals, green checks or a routi
   sent = await w.messages(session);
   expect(sent).toHaveLength(3);
   expect(sent[1]).toContain("failed");
+  expect((await w.runtime.store.getMessages(session))[2]?.role).toBe("assistant");
   expect(sent[2]).toContain("new head bbbbbbb");
   expect(sent[2]).not.toContain("ci finished");
   expect(await w.tool("review_list", {}, session)).toEqual({ watching: [] });
@@ -443,6 +479,26 @@ test("the scripts' open watches and first reviews carry over on the upgrade befo
   expect(await w.tool("review_list", {}, "x")).toMatchObject({ watching: [{ pr: "acme/app#9", session: "s9" }] });
   await w.deliver("pull_request", { action: "opened", pull_request: pull() });
   expect(w.started).toHaveLength(0);
+  w.host.stop();
+});
+
+test("a push on an old automatic watch starts a clean review without reviving its unverified thread", async () => {
+  const w = await reviewWorld();
+  await w.deliver("pull_request", { action: "opened", pull_request: w.pr.pull });
+  const { session } = w.started[0]!;
+  await w.tool("review_watch", { repo: "acme/app", pr: 7, ask: "old request" }, session);
+  await w.runtime.store.appendMessage({ sessionId: session, role: "user", content: "old request\n\n(review:0123456789abcdef01234567)" });
+  w.pr.pull.head.sha = "bbbbbbbbbb";
+  w.pr.checks = [{ name: "tests", bucket: "fail", at: "t" }];
+  await w.check();
+  await w.check();
+  expect(w.started).toHaveLength(2);
+  expect(w.started[1]!.text).toContain("bbbbbbbbbb");
+  expect(w.started[1]!.text).not.toContain("old request");
+  expect(await w.messages(session)).toHaveLength(2);
+  const messages = await w.runtime.store.getMessages(w.started[1]!.session);
+  expect(messages.map(m => m.role)).toEqual(["user", "assistant"]);
+  expect(messages[1]?.content).toContain("1 failed");
   w.host.stop();
 });
 

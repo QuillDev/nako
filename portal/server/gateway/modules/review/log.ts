@@ -2,8 +2,8 @@
 import { z } from "zod";
 import type { LogEvent } from "../api.ts";
 import { ItemSchema } from "./github.ts";
-import { prKey, type ReviewContext, Watches } from "./watches.ts";
-import type { Reviewed } from "./webhook.ts";
+import { type ReviewContext, Watches } from "./watches.ts";
+import { prKey, type Reviewed } from "./start.ts";
 
 const Person = z.object({ login: z.string(), type: z.string().optional() });
 const Pr = z.object({ number: z.number(), title: z.string(), html_url: z.string(), body: z.string().nullish(), merged: z.boolean().optional() });

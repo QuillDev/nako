@@ -1,5 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { backfillSlack } from "../backfill/slack.ts";
+import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
+import { ConfigStore } from "../../../../agent/src/db/config.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { PlatformLog } from "../../../../agent/src/db/platform-log.ts";
 import { SessionStore } from "../../../../agent/src/db/sessions.ts";
@@ -11,8 +13,15 @@ const DAY = 86_400;
 const T = 1_000_000;
 const ts = (seconds: number) => `${seconds}.000100`;
 
+async function issueCode(store: SessionStore) {
+  await new ConfigStore(store).set({ modules: { slack: { enabled: true } } });
+  const code = await new ChatBindings(store).issue("slack", "U1");
+  if (!code) throw new Error("Expected a DM code");
+  return code;
+}
+
 /** A fake Slack: channel C1 where the bot posted at the top level at T, and channel C2 where it only replied in one thread. */
-function fakeSlack() {
+function fakeSlack(code: string) {
   const history: Record<string, Array<Record<string, unknown>>> = {
     D1: [
       { ts: ts(T), user: "U1", text: "!link" },
@@ -22,8 +31,8 @@ function fakeSlack() {
       { ts: ts(T - 2 * DAY), user: "UOLD", text: "too old to keep" },
       { ts: ts(T - DAY / 2), user: "UALEX", text: "is the deploy green?", reactions: [{ name: "turtle", users: ["USAM", "UBOT"] }] },
       { ts: ts(T), user: "UBOT", bot_id: "BBOT", text: "yes, all green", reply_count: 1, reply_users: ["USAM"] },
-      { ts: ts(T + 10), user: "USAM", text: "nice", subtype: undefined },
-      { ts: ts(T + 12), user: "USAM", text: "ABCDE-FGHJK" },
+      { ts: ts(T + 10), user: "USAM", text: "ASSET-TRACK", subtype: undefined },
+      { ts: ts(T + 12), user: "USAM", text: `pasted:\n${code}` },
       { ts: ts(T + 11), user: "USAM", attachments: [{ text: "Nako link code: ABCDE-FGHJK" }] },
       { ts: ts(T + 20), user: "USAM", subtype: "channel_join", text: "<@USAM> has joined" },
     ],
@@ -73,7 +82,7 @@ test("a backfill keeps chats the bot posted in from a day before its first post,
   const log = new PlatformLog(store);
   // The live log already caught Sam's thread reply as it happened.
   await log.record({ platform: "slack", kind: "message", channel: "C1", messageId: ts(T + 30), threadId: ts(T), userId: "USAM", text: "and staging?" });
-  const api = fakeSlack();
+  const api = fakeSlack(await issueCode(store));
   const run = () => backfillSlack({ store, botToken: "t", api, pace: 0 });
 
   expect(await run()).toEqual({ conversations: 2, threads: 2, messages: 4, sent: 2, reactions: 2, skipped: 1 });
@@ -87,7 +96,7 @@ test("a backfill keeps chats the bot posted in from a day before its first post,
     ["C1", "message", ts(T - DAY / 2), "UALEX", "is the deploy green?", 1],
     ["C1", "reaction_added", ts(T - DAY / 2), "USAM", "turtle", 1],
     ["C1", "sent", ts(T), "UBOT", "yes, all green", 1],
-    ["C1", "message", ts(T + 10), "USAM", "nice", 1],
+    ["C1", "message", ts(T + 10), "USAM", "ASSET-TRACK", 1],
     ["C1", "message", ts(T + 30), "USAM", "and staging?", 0],
     ["C1", "reaction_added", ts(T + 30), "UALEX", "rocket", 1],
     // C2: only the thread the bot replied in, from a day before its reply; channel chatter and older thread replies stay out.
@@ -106,7 +115,7 @@ test("a dry run counts what it would add and writes nothing", async () => {
   const database = await openDatabase(":memory:");
   cleanups.push(() => database.close());
   const store = new SessionStore(database);
-  const counts = await backfillSlack({ store, botToken: "t", api: fakeSlack(), dryRun: true, pace: 0 });
+  const counts = await backfillSlack({ store, botToken: "t", api: fakeSlack(await issueCode(store)), dryRun: true, pace: 0 });
   expect(counts).toEqual({ conversations: 2, threads: 2, messages: 5, sent: 2, reactions: 2, skipped: 0 });
   expect(await store.db.selectFrom("platform_events").select("id").execute()).toHaveLength(0);
 });

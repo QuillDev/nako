@@ -6,6 +6,7 @@
  * original time, marked backfilled. Anything the log already has is skipped, so it can run again.
  */
 import { z } from "zod";
+import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import type { Database } from "../../../../agent/src/db/schemas.ts";
 import type { SessionStore } from "../../../../agent/src/db/sessions.ts";
 
@@ -60,6 +61,7 @@ export type BackfillCounts = { conversations: number; threads: number; messages:
 
 /** Talks to Slack's Web API with the bot token, waiting out rate limits. */
 class SlackReader {
+  readonly #bindings: ChatBindings;
   readonly #api: string;
   readonly #fetch: typeof fetch;
   readonly #token: string;
@@ -68,6 +70,7 @@ class SlackReader {
   #last = 0;
 
   constructor(options: BackfillOptions) {
+    this.#bindings = new ChatBindings(options.store);
     this.#api = options.api ?? "https://slack.com/api";
     this.#fetch = options.fetch ?? fetch;
     this.#token = options.botToken;
@@ -100,7 +103,7 @@ class SlackReader {
       // Exclude authentication exchanges (including embedded quotes) before picking the first bot post.
       for (const message of page.messages) {
         const raw = JSON.stringify(message);
-        if (!/!link\b|nako link code:/i.test(raw) && !/\b[A-Z2-9]{5}-[A-Z2-9]{5}\b/.test(raw)) out.push(message);
+        if (!/!link\b/i.test(raw) && !await this.#bindings.containsCode(message)) out.push(message);
       }
       cursor = page.response_metadata?.next_cursor ?? "";
     } while (cursor);

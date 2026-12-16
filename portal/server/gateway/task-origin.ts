@@ -30,7 +30,7 @@ export async function writeTaskOrigin(store: SessionStore, sessionId: string, or
   await store.setKv(TASK_ORIGIN_KEY(sessionId), JSON.stringify({ ...origin, requester: "owner" }));
 }
 
-/** Follow handoffs and persisted relays, including replies back to a parent (cycles are normal). */
+/** Follow handoffs and the thread that started the work, not every thread that reported back. */
 export async function assertTrustedOrigin(store: SessionStore, sessionId: string): Promise<void> {
   if (await store.getKv("portal:role:default") !== null) throw new Error("Not an owner account");
   const pending = new Set([sessionId]);
@@ -42,27 +42,32 @@ export async function assertTrustedOrigin(store: SessionStore, sessionId: string
     } else if (!await isOwnerDM(store, row)) throw new Error("Not an owner DM");
     await readTaskOrigin(store, id);
     if (row.parent_session_id) pending.add(row.parent_session_id);
-    await checkSenders(store, id, row.user_id ?? "owner", pending);
+    else {
+      // New relays are checked at ingress. An old reply isn't the origin of this chat.
+      const first = await store.db.selectFrom("messages").select(["sender_type", "sender_id"])
+        .where("session_id", "=", id).where("role", "=", "user").orderBy("id").limit(1).executeTakeFirst();
+      if (first?.sender_type === "thread") {
+        if (!first.sender_id) throw new Error("Unknown thread");
+        pending.add(first.sender_id);
+      }
+    }
+    await checkSenders(store, id, row.user_id ?? "owner");
   }
 }
 
-async function checkSenders(store: SessionStore, id: string, user: string, pending: Set<string>) {
+async function checkSenders(store: SessionStore, id: string, user: string) {
   // Old automatic reviews could be started or steered by strangers. Reject the
   // legacy watcher's sender and the module's exact delivery suffix, never grant by text.
   const messages = await store.db.selectFrom("messages").select(["sender_type", "sender_id"])
     .select(eb => eb.case().when("sender_type", "=", "thread").then(null).else(eb.ref("content")).end().as("text"))
     .where("session_id", "=", id).where("role", "=", "user")
     .where(eb => eb.or([
-      eb("sender_type", "=", "thread"),
       eb.and([eb("sender_type", "=", "user"), eb("sender_id", "!=", user)]),
       eb.and([eb("sender_type", "=", "process"), eb("sender_id", "=", "review-followups")]),
       eb("content", "like", "%\n\n(review:________________________)"),
     ])).execute();
   for (const { sender_type: type, sender_id: sender, text } of messages) {
-    if (type === "thread") {
-      if (!sender) throw new Error("Unknown thread");
-      pending.add(sender);
-    } else if ((type === "user" && sender !== null && sender !== user) || (type === "process" && sender === "review-followups")
+    if ((type === "user" && sender !== null && sender !== user) || (type === "process" && sender === "review-followups")
       || /\n\n\(review:[0-9a-f]{24}\)$/.test(text ?? "")) throw new Error("Unverified thread origin");
   }
 }

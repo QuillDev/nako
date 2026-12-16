@@ -1492,7 +1492,7 @@ fn group_swatch_hex(name: &str) -> u32 {
 }
 
 /// Crisp, anti-aliased rounded square swatch for inline `@group:` capsule pills, cached per color.
-fn group_swatch_pixels(name: &str) -> Pixels {
+pub(super) fn group_swatch_pixels(name: &str) -> Pixels {
     thread_local! {
         static CACHE: RefCell<HashMap<u32, Pixels>> = RefCell::new(HashMap::new());
     }
@@ -1540,6 +1540,19 @@ enum PlacedPill {
     Image(std::ops::Range<usize>, PillStyle, Pixels),
 }
 
+pub(super) fn user_tag_bg(k: &Kit) -> Color {
+    k.c.text_base.alpha(if k.dark { 0.11 } else { 0.08 })
+}
+
+pub(super) fn tag_style(bg: Color, fg: Color) -> PillStyle {
+    PillStyle::new()
+        .bg(bg)
+        .fg(fg)
+        .radius(999.0)
+        .pad_x(7.5)
+        .margin_x(1.0)
+}
+
 fn portal_pill(
     range: std::ops::Range<usize>,
     target: &PortalTarget,
@@ -1547,12 +1560,7 @@ fn portal_pill(
     bg: Color,
     fg: Color,
 ) -> Option<PlacedPill> {
-    let base = PillStyle::new()
-        .bg(bg)
-        .fg(fg)
-        .radius(999.0)
-        .pad_x(7.5)
-        .margin_x(1.0);
+    let base = tag_style(bg, fg);
     match target {
         PortalTarget::Group(id) => {
             let color_name = refs.group_info(id).map(|(_, c)| c).unwrap_or("");
@@ -1819,7 +1827,7 @@ fn render_user_text(body: &str, refs: &RefLookup, k: &Kit) -> El {
     let mut link_entries = Vec::with_capacity(matches.len());
     let mut pills: Vec<PlacedPill> = Vec::with_capacity(matches.len());
     let mut last = 0usize;
-    let pill_bg = k.c.text_base.alpha(if k.dark { 0.11 } else { 0.08 });
+    let pill_bg = user_tag_bg(k);
     let link_color = k.role_color(TextRole::Link);
 
     for m in matches {

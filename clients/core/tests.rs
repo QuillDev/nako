@@ -200,7 +200,7 @@ fn interactive_composer_popups_model_picker_and_secret_dock() {
     rt.frame(1.0 / 60.0);
     assert!(rt.find("composer-popup-option-0").is_some());
     rt.click("composer-popup-option-0");
-    assert_eq!(rt.state.composer.text, "check @group:grp-rune ");
+    assert_eq!(rt.state.composer_text(), "check @group:grp-rune ");
 
     // 4. Pending secret request takes over the composer with SecretDock.
     rt.update(|s, _| {

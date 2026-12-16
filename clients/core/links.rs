@@ -669,7 +669,15 @@ pub struct TagMatch {
 }
 
 pub fn find_tag_matches(run: &str, refs: &RefLookup) -> Vec<TagMatch> {
-    let mut matches = find_mentions(run, refs);
+    let mut matches = Vec::new();
+    for_each_mention(run, |range, is_group, id| {
+        let (target, label) = if is_group {
+            (format!("{GROUP_HREF}{id}"), refs.group_label(id))
+        } else {
+            (format!("{CHAT_HREF}{id}"), refs.chat_label(id))
+        };
+        matches.push(TagMatch { range, target, label });
+    });
     if refs.files.is_empty() || !run.contains('.') {
         return matches;
     }
@@ -694,14 +702,13 @@ pub fn find_tag_matches(run: &str, refs: &RefLookup) -> Vec<TagMatch> {
     matches
 }
 
-fn find_mentions(run: &str, refs: &RefLookup) -> Vec<TagMatch> {
+pub fn for_each_mention(run: &str, mut visit: impl FnMut(std::ops::Range<usize>, bool, &str)) {
     if !run.contains("@session:") && !run.contains("@group:") {
-        return Vec::new();
+        return;
     }
 
     let bytes = run.as_bytes();
     let len = bytes.len();
-    let mut out = Vec::new();
     let mut i = 0usize;
 
     while i < len {
@@ -755,23 +762,12 @@ fn find_mentions(run: &str, refs: &RefLookup) -> Vec<TagMatch> {
         };
 
         if let Some(id) = session_id_of(raw_val) {
-            let (target, label) = if is_group {
-                (format!("{GROUP_HREF}{id}"), refs.group_label(id))
-            } else {
-                (format!("{CHAT_HREF}{id}"), refs.chat_label(id))
-            };
-            out.push(TagMatch {
-                range: i..match_end,
-                target,
-                label,
-            });
+            visit(i..match_end, is_group, id);
             i = match_end;
         } else {
             i = val_start;
         }
     }
-
-    out
 }
 
 /// Finds bare `http://` and `https://` addresses in a plain text run, without the sentence

@@ -53,7 +53,6 @@ const ReactionSchema = z.object({
 });
 
 const linkAttempt = /!link\b/i;
-const linkCode = /Nako link code:|\b[A-Z2-9]{5}-[A-Z2-9]{5}\b/;
 
 function scopedChat(chatId: string) {
   const match = /^(\d{1,20}):(owner|self:team|[a-f0-9]{32}:(?:dm|team)):(\d{1,20})$/.exec(chatId);
@@ -69,7 +68,7 @@ type Chat = NonNullable<ReturnType<typeof scopedChat>>;
 export type DiscordSession = { sessionId: string; resumeUrl: string; seq: number | null; botId?: string | null };
 
 /** What the connection uses of its module's context; `bot` names the bot's own account. */
-export type DiscordHost = Pick<ModuleContext, "config" | "access" | "binding" | "linkCode" | "log" | "inbound" | "votes"> & { bot(id: string): void };
+export type DiscordHost = Pick<ModuleContext, "config" | "access" | "binding" | "linkCode" | "containsCode" | "log" | "inbound" | "votes"> & { bot(id: string): void };
 
 export type DiscordOptions = {
   myAccount?: string;
@@ -373,7 +372,7 @@ export class DiscordTransport {
     if (!added) return this.#host.votes.retract("discord", channel, messageId, voter, vote);
     if (reaction.message_author_id !== this.#botId) return;
     const { content } = z.object({ content: z.string() }).parse(await this.#rest("GET", `/channels/${channel}/messages/${messageId}`));
-    if (linkCode.test(content) || token !== await this.#identity(voter)) return;
+    if (await this.#host.containsCode(content) || token !== await this.#identity(voter)) return;
     await this.#host.votes.cast({ platform: "discord", channel, messageId, voter, voterName, vote, text: content });
   }
 
@@ -434,7 +433,7 @@ export class DiscordTransport {
   async #onMessage(message: z.infer<typeof MessageCreateSchema>, edit: boolean): Promise<void> {
     const { author, channel_id: channel, content } = message;
     const userId = author.id;
-    if (userId === this.#botId || linkCode.test(content) || (edit && !content)) return;
+    if (userId === this.#botId || await this.#host.containsCode(message) || (edit && !content)) return;
     const human = !author.bot && !author.system && message.webhook_id === undefined && message.application_id === undefined;
     if (linkAttempt.test(content)) {
       if (human && !edit) await this.#link(message).catch(() => console.error("discord: account linking failed"));

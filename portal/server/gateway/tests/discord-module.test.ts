@@ -119,17 +119,17 @@ test("only a private Discord !link gets a code, without forwarding unlinked mess
   expect((await runtime.platformLog.query({ kinds: ["message", "edited", "sent", "reaction_added"] })).length).toBe(0);
   await runtime.access.add("discord-users", ["201"]);
   discord.say("5", "!link extra", true);
-  discord.say("paste", code);
+  discord.say("paste", `here it is:\n${code}`);
   discord.say("echo", discord.posts[0]!.content, false, { author: { id: "205", username: "bot", bot: true } });
   discord.dispatch("MESSAGE_REACTION_ADD", react);
-  discord.say("6", "hello", false, { referenced_message: discord.posts[0] });
+  discord.say("6", "SPLIT-SHIFT", false, { referenced_message: discord.posts[0] });
   await until(() => discord.posts.length >= 2);
   expect(discord.posts.map(p => p.channel)).toEqual(["101", "101"]);
   expect(discord.posts[1]?.content === "reply 1").toBe(true);
   expect(await runtime.store.db.selectFrom("reply_votes").select("voter").execute()).toEqual([]);
   const log = await runtime.store.db.selectFrom("platform_events").selectAll().execute();
   expect(JSON.stringify(log).includes(code)).toBe(false);
-  expect(log.filter(row => row.kind === "message").map(row => row.text)).toEqual(["hello"]);
+  expect(log.filter(row => row.kind === "message").map(row => row.text)).toEqual(["SPLIT-SHIFT"]);
 });
 
 test("resumed Discord replies stop at ACL revocation or unlink, and re-linking opens a fresh chat", async () => {

@@ -140,7 +140,7 @@ test("after a handover each message is answered once by the new Nako, the old on
   const old = host();
   old.start();
   await until(() => slack.sockets.length === 1);
-  slack.say("C1", "10.0", "follow-up", "9.0");
+  slack.say("C1", "10.0", "HELLO-WORLD", "9.0");
   await until(() => slack.posts.length === 1);
   expect(slack.posts[0]).toEqual({ channel: "C1", text: "reply 1", thread_ts: "9.0" });
   expect((await runtime.findChat("slack", `C1:8.0:${token}:team:U123`))?.user_id).toBe("U123");
@@ -233,13 +233,13 @@ test("only a verified human's own DM gets a claimable !link code, kept out of ch
   for (const user of ["U123", "U456"]) {
     slack.event({ type: "reaction_added", user, reaction: "+1", item_user: "UBOT", item: { type: "message", channel: "D9", ts: "1.0" } });
   }
-  slack.say("D9", "14.1", code!);
+  slack.say("D9", "14.1", `pasted:\n${code}`);
   slack.say("C1", "15.0", "<@UBOT> !link");
-  slack.say("D9", "16.0", "now linked");
+  slack.say("D9", "16.0", "can you check HELLO-WORLD and ASSET-TRACK");
   await until(() => slack.posts.length >= 2);
   slack.event({ type: "reaction_added", user: "U456", reaction: "+1", item_user: "UBOT", item: { type: "message", channel: "D9", ts: "2.0" } });
   await Bun.sleep(50);
-  expect(prompts.map(p => p.endsWith("now linked"))).toEqual([true]);
+  expect(prompts.map(p => p.endsWith("can you check HELLO-WORLD and ASSET-TRACK"))).toEqual([true]);
   expect(slack.posts.length).toBe(2);
   expect(await runtime.store.db.selectFrom("reply_votes").select("voter").execute()).toEqual([]);
   const rows = await runtime.store.db.selectFrom("platform_events").selectAll().execute();

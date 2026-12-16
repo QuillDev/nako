@@ -102,6 +102,8 @@ export type ModuleActions<S = Record<string, unknown>> = {
   env(name: string): string | undefined;
   /** Whether a session is a Portal thread that can take messages. */
   isThread(session: string): Promise<boolean>;
+  /** The session continuing a Portal thread after handoffs, including archived reviews. */
+  currentThread(session: string): Promise<string | null>;
   /**
    * Sends a message into a thread, or the thread it was handed off to. Resolves once the message is
    * saved for delivery, which is retried; each key goes out once. A thread that refuses it for
@@ -127,6 +129,7 @@ export type ModuleContext<S = Record<string, unknown>> = ModuleActions<S> & {
   binding(userId: string): Promise<string | null>;
   /** Only deliver directly to the verified sender, never through the agent or platform log. */
   linkCode(userId: string): Promise<string | null>;
+  containsCode(message: unknown): Promise<boolean>;
   readonly noDocSync?: boolean;
   on(event: ThreadEvent, handler: (info: ThreadEventInfo) => void | Promise<void>): void;
   /** Answers POST /modules/<module>/<path> on the local API. The request isn't authenticated: check its signature, and answer 401 when it's wrong. */

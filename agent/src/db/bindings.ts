@@ -18,13 +18,14 @@ const stateSchema = jsonText.pipe(z.object({
   revision: z.int(),
   links: identity.extend({ account_id: z.string(), token: z.string().regex(/^[0-9a-f]{32}$/) }).array(),
   codes: identity.extend({ hash: z.string(), issued: z.number() }).array(),
+  redacted: z.array(z.string()).default([]),
   failures: z.object({ account_id: z.string(), at: z.number() }).array(),
 }));
 type State = z.infer<typeof stateSchema>;
 type Platform = z.infer<typeof identity>["platform"];
 
 function decode(raw: string | null): State {
-  return raw === null ? { revision: 0, links: [], codes: [], failures: [] } : stateSchema.parse(raw);
+  return raw === null ? { revision: 0, links: [], codes: [], redacted: [], failures: [] } : stateSchema.parse(raw);
 }
 
 function codeGroup() {
@@ -65,6 +66,8 @@ export class ChatBindings {
       const raw = await this.#store.getKv(KEY);
       const state = decode(raw);
       const now = Date.now();
+      // Keep recent digests without identities so pasted codes stay out of history even after redemption.
+      state.redacted = [...new Set([...state.redacted, ...state.codes.map(c => c.hash)])].slice(-2048);
       state.codes = state.codes.filter(c => now - c.issued < 10 * MINUTE);
       state.failures = state.failures.filter(f => now - f.at < MINUTE);
       const result = await apply(state, now);
@@ -78,6 +81,26 @@ export class ChatBindings {
         : db.updateTable("kv").set({ value }).where("key", "=", KEY).where("value", "=", raw).returning("key");
       if (await write.executeTakeFirst()) return result;
     }
+  }
+
+  /** A word pair isn't a credential unless we actually issued it. */
+  async containsCode(message: unknown): Promise<boolean> {
+    // Scan original fields: JSON escaping would turn a newline before a code into a literal n.
+    const fields = [message];
+    const candidates: string[] = [];
+    while (fields.length) {
+      const value = fields.pop();
+      if (typeof value === "string") {
+        if (/Nako link code:/i.test(value)) return true;
+        for (const match of value.matchAll(/\b[A-HJKMNP-Z2-9]{5}-?[A-HJKMNP-Z2-9]{5}\b/gi)) candidates.push(match[0]);
+      } else if (value && typeof value === "object") {
+        for (const field of Object.values(value)) fields.push(field);
+      }
+    }
+    if (!candidates.length) return false;
+    const { codes, redacted } = decode(await this.#store.getKv(KEY));
+    const hashes = new Set([...redacted, ...codes.map(c => c.hash)]);
+    return candidates.some(candidate => hashes.has(digest(candidate)));
   }
 
   async issue(platform: Platform, userId: string): Promise<string | null> {

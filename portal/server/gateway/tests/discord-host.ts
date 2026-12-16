@@ -15,6 +15,7 @@ export function discordHost(runtime: NakoRuntime): DiscordHost {
   const bindings = new ChatBindings(runtime.store);
   return {
     binding: async id => (await bindings.resolve("discord", id))?.token ?? null,
+    containsCode: text => bindings.containsCode(text),
     linkCode: id => bindings.issue("discord", id),
     config: () => runtime.config.get(),
     access: (list) => runtime.access.get(list),

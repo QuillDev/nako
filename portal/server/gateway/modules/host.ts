@@ -440,6 +440,7 @@ export class ModuleHost {
     return {
       ...this.#actions(module, settings),
       binding: async userId => chatPlatform === "slack" || chatPlatform === "discord" ? (await bindings.resolve(chatPlatform, userId))?.token ?? null : null,
+      containsCode: text => bindings.containsCode(text),
       linkCode: async userId => chatPlatform === "slack" || chatPlatform === "discord" ? bindings.issue(chatPlatform, userId) : null,
       noDocSync: this.#deps.noDocSync,
       on: (event: ThreadEvent, handler) => {
@@ -572,6 +573,10 @@ export class ModuleHost {
       },
       access: (list) => runtime.access.get(list),
       env: (name) => process.env[name] ?? loadEnv(runtime.rootHome)[name],
+      currentThread: async session => {
+        const row = await runtime.store.liveSession(session);
+        return row?.source === "portal" && row.account_id === "default" && row.user_id !== "member" ? row.id : null;
+      },
       isThread: async (session) => {
         const row = await runtime.store.getSession(session);
         if (row?.source !== "portal" || row.account_id !== "default" || row.user_id === "member" || !row.chat_id) return false;

@@ -262,7 +262,7 @@ pub(super) fn render_mini_transcript(
     let refs = Rc::new(RefLookup::from_state(s).with_files(session_id, &blocks));
     let mut stream = col().w_full().gap(12.0).px(14.0).py(10.0);
     for block in blocks {
-        stream = stream.child(render_block(s, session_id, block, None, &refs, k));
+        stream = stream.child(render_block(s, session_id, block, None, &refs, false, k));
     }
     if let Some(live) = live {
         let live_tail = build_live_tail(messages, live, running);
@@ -274,6 +274,7 @@ pub(super) fn render_mini_transcript(
                 k.c.layer_01,
                 reduced_motion,
                 &refs,
+                false,
                 k,
             ));
         }
@@ -658,6 +659,7 @@ fn transcript_view(
             block,
             find_q.as_deref(),
             &refs,
+            phone,
             k,
         ));
     }
@@ -671,6 +673,7 @@ fn transcript_view(
             k.c.bg_base,
             reduced_motion,
             &refs,
+            phone,
             k,
         ));
     }
@@ -780,6 +783,7 @@ fn render_block(
     block: TranscriptBlock,
     find_q: Option<&str>,
     refs: &Rc<RefLookup>,
+    phone: bool,
     k: &Kit,
 ) -> El {
     match block {
@@ -902,6 +906,7 @@ fn render_block(
                                 true,
                                 refs,
                                 k,
+                                CodeFrames::new(s, phone, (session_id, "reason", &key)),
                             )
                             .key(format!("reason-md-{key}")),
                         ),
@@ -912,8 +917,11 @@ fn render_block(
             }
 
             if !body.is_empty() {
-                let md = portal_markdown(&body, false, None, true, refs, k)
-                    .key(format!("md-{key}"));
+                let md = portal_markdown(
+                    &body, false, None, true, refs, k,
+                    CodeFrames::new(s, phone, (session_id, "reply", &key)),
+                )
+                .key(format!("md-{key}"));
                 msg = msg.child(md);
             }
 
@@ -1034,6 +1042,7 @@ fn render_block(
                                         true,
                                         refs,
                                         k,
+                                        CodeFrames::new(s, phone, (session_id, &md_key)),
                                     )
                                     .key(md_key),
                                 ),
@@ -1119,12 +1128,13 @@ pub(super) fn portal_markdown(
     wrap_anywhere: bool,
     refs: &Rc<RefLookup>,
     k: &Kit,
+    frames: CodeFrames,
 ) -> El {
     let normalized = links::normalize_portal_chat_links(source, &refs.origin);
     let src = normalized.as_ref();
     let has_tags = src.contains("@session:") || src.contains("@group:");
     if !has_tags {
-        return build_markdown_chunk(src, streaming, style, wrap_anywhere, refs, k);
+        return build_markdown_chunk(src, streaming, style, wrap_anywhere, refs, k, frames);
     }
 
     let muted_mode = style.is_some();
@@ -1159,7 +1169,7 @@ pub(super) fn portal_markdown(
             None
         };
         stack = stack.child(
-            build_markdown_chunk(chunk, streaming, st, wrap_anywhere, refs, k)
+            build_markdown_chunk(chunk, streaming, st, wrap_anywhere, refs, k, frames.chunk(idx))
                 .key(format!("pm-m-{idx}")),
         );
     }
@@ -1173,6 +1183,7 @@ fn build_markdown_chunk(
     wrap_anywhere: bool,
     refs: &Rc<RefLookup>,
     k: &Kit,
+    frames: CodeFrames,
 ) -> El {
     let refs_file = Rc::clone(refs);
     let refs_open = Rc::clone(refs);
@@ -1195,13 +1206,110 @@ fn build_markdown_chunk(
         .on_link_tx(move |s: &mut AppState, url, tx| {
             s.open_link(refs_open.file_url(url).unwrap_or(url), tx)
         });
-    if let Some(st) = style {
-        md = md.style(st);
-    }
     if wrap_anywhere {
         md = md.wrap_anywhere(true);
     }
-    md.build(k)
+    let style = style.unwrap_or_else(|| MarkdownStyle::from_kit(k));
+    if src.contains("```") || src.contains("~~~") {
+        frames.apply(md, style, k)
+    } else {
+        md.render(&style)
+    }
+}
+
+const CODE_RADIUS: f32 = 12.0;
+const CODE_INSET: f32 = 5.0;
+const CODE_INNER_RADIUS: f32 = CODE_RADIUS - CODE_INSET;
+
+#[derive(Clone, Copy, Hash)]
+pub(super) struct CodeFrames {
+    scope: u64,
+    copied: Option<u64>,
+    phone: bool,
+}
+
+impl CodeFrames {
+    pub(super) fn new(s: &AppState, phone: bool, scope: impl std::hash::Hash) -> Self {
+        Self {
+            scope: rune::memo::digest(&scope).0,
+            copied: s.copied_code.as_ref().map(|(id, _)| *id),
+            phone,
+        }
+    }
+
+    fn chunk(self, index: usize) -> Self {
+        Self { scope: rune::memo::digest(&(self.scope, index)).0, ..self }
+    }
+
+    fn apply(self, md: Markdown, style: MarkdownStyle, k: &Kit) -> El {
+        let style = style.code_block_radius(CODE_INNER_RADIUS)
+            .code_block(k.c.layer_01, k.c.layer_01);
+        let kit = Rc::new(k.clone());
+        let diff_kit = Rc::clone(&kit);
+        md.code_frame_key((self, k.dark, k.ty.small_medium.size.to_bits()))
+            .code_frame(move |card, code| {
+                let label = code_language(code.language);
+                self.frame(card, code.source, label, code.index, &kit)
+            })
+            .diff_frame(move |card, diff| {
+                self.frame(card, diff.source, "Diff", diff.index, &diff_kit)
+            })
+            .render(&style)
+    }
+
+    fn frame(self, card: El, source: &str, label: &str, index: usize, k: &Kit) -> El {
+        let id = rune::memo::digest(&(self.scope, label, index)).0;
+        let source = source.to_owned();
+        let size = if self.phone { 36.0 } else { 30.0 };
+        let copy = CopyButton::on_press_tx(move |_: &mut AppState, tx| {
+            tx.copy_then(source.clone(), move |s: &mut AppState, result, tx| {
+                if result.is_ok() {
+                    let mut feedback = rune_kit::CopyButtonState::new();
+                    feedback.trigger_tx(CopyButton::DEFAULT_DURATION, tx);
+                    s.copied_code = Some((id, feedback));
+                    tx.announce("Copied", rune::LiveRegion::Polite);
+                } else {
+                    tx.announce("Copy failed", rune::LiveRegion::Polite);
+                }
+            });
+        })
+        .label("Copy code")
+        .copied(self.copied == Some(id))
+        .build(k)
+        .size(size, size)
+        .radius(CODE_INNER_RADIUS)
+        .hover(Color::TRANSPARENT)
+        .focus_ring_radius(CODE_INNER_RADIUS)
+        .hover_fill(k.c.layer_01);
+        let header = row().w_full().center_y().pl(12.0).gap(4.0)
+            .child(text(label).font(k.ty.small_medium).color(k.c.text_muted).grow(1.0).truncate())
+            .child(copy);
+        col().w_full().radius(CODE_RADIUS).fill(k.c.layer_02)
+            .border(1.0, k.c.border_base)
+            .padding(CODE_INSET)
+            .gap(4.0)
+            .child(header)
+            .child(card)
+    }
+}
+
+fn code_language(language: Option<&str>) -> &str {
+    let lang = language.unwrap_or_default();
+    match lang.to_ascii_lowercase().as_str() {
+        "" | "text" | "txt" | "plain" | "plaintext" => "Plain text",
+        "yaml" | "yml" => "YAML",
+        "sql" => "SQL",
+        "json" => "JSON",
+        "html" => "HTML",
+        "css" => "CSS",
+        "js" | "javascript" => "JavaScript",
+        "ts" | "typescript" => "TypeScript",
+        "py" | "python" => "Python",
+        "md" | "markdown" => "Markdown",
+        "rs" | "rust" => "Rust",
+        "bash" => "Bash",
+        _ => lang,
+    }
 }
 
 /// Splits markdown into top-level blank-line-separated chunks while keeping fenced code blocks intact.
@@ -2005,6 +2113,7 @@ fn render_live_turn(
     surface_bg: Color,
     reduced_motion: bool,
     refs: &Rc<RefLookup>,
+    phone: bool,
     k: &Kit,
 ) -> El {
     let mut live_col = col().key("live-turn").w_full().gap(10.0);
@@ -2021,8 +2130,11 @@ fn render_live_turn(
                 streaming,
             } => {
                 live_col = live_col.child(
-                    portal_markdown(text, *streaming, None, true, refs, k)
-                        .key(format!("live-md-{id}")),
+                    portal_markdown(
+                        text, *streaming, None, true, refs, k,
+                        CodeFrames::new(s, phone, (session_id, "live", id)),
+                    )
+                    .key(format!("live-md-{id}")),
                 );
             }
         }

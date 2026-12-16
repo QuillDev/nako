@@ -633,6 +633,7 @@ pub struct AppState {
     pub sent_images: HashMap<String, Vec<String>>,
     pub command_notes: HashMap<String, Vec<CommandNote>>,
     pub expanded_tools: HashSet<String>,
+    pub copied_code: Option<(u64, rune_kit::CopyButtonState)>,
     pub expanded_reasoning: HashSet<String>,
     pub expanded_system: HashSet<String>,
     pub expanded_handoff: HashSet<String>,
@@ -792,6 +793,7 @@ impl AppState {
             sent_images: HashMap::new(),
             command_notes: HashMap::new(),
             expanded_tools: HashSet::new(),
+            copied_code: None,
             expanded_reasoning: HashSet::new(),
             expanded_system: HashSet::new(),
             expanded_handoff: HashSet::new(),
@@ -1126,6 +1128,10 @@ impl AppState {
     }
 
     pub fn poll_feedback(&mut self, now: f64) -> bool {
+        let code_expired = self.copied_code.as_mut().is_some_and(|(_, state)| state.poll(now));
+        if code_expired {
+            self.copied_code = None;
+        }
         let count = self.settings.feedback.len();
         if self.route == ActiveRoute::Settings(SettingsPage::Mcp) && self.settings.mcp_tab == 2
             && matches!(self.settings.feedback.get(&Setting::AddServer), Some(Feedback::Done(until)) if now >= *until)
@@ -1137,7 +1143,7 @@ impl AppState {
             self.close_modal();
             return true;
         }
-        self.settings.build_copy.poll(now) || count != self.settings.feedback.len()
+        self.settings.build_copy.poll(now) || code_expired || count != self.settings.feedback.len()
     }
 
     pub fn setting_result(&mut self, setting: Setting, result: Result<(), String>, tx: &mut Tx) {

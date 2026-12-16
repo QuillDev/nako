@@ -538,15 +538,19 @@ pub(super) fn media_strip(
         .scroll_x()
         .scroll_edge_fade(20.0)
         .scroll_x_wheel(true);
+    let videos: Arc<[_]> = files.iter()
+        .filter(|f| is_video_path(&f.name) && crate::api::is_file(&f.url))
+        .cloned()
+        .collect();
     for file in &files {
-        strip = strip.child(tile(s, file, &images, Tile::Reel(w, h), k));
+        strip = strip.child(tile(s, file, &images, Tile::Reel(w, h, videos.clone()), k));
     }
     reel.child(strip)
 }
 
 enum Tile {
     Single,
-    Reel(f32, f32),
+    Reel(f32, f32, Arc<[LightboxItem]>),
     Grid(f32, f32),
 }
 
@@ -559,7 +563,7 @@ fn tile(
 ) -> El {
     let (w, h) = match layout {
         Tile::Single => (220.0, 150.0),
-        Tile::Reel(w, h) | Tile::Grid(w, h) => (w, h),
+        Tile::Reel(w, h, _) | Tile::Grid(w, h) => (w, h),
     };
     let grid = matches!(layout, Tile::Grid(..));
     let image = is_image_path(&file.name);
@@ -661,7 +665,12 @@ fn tile(
         if download {
             s.download_chat_file(file.url.clone(), file.name.clone(), tx);
         } else if video && !grid {
-            s.play_video(file.clone(), false);
+            let fullscreen = cfg!(target_os = "android") || tx.touch_tap();
+            let reel = match &layout {
+                Tile::Reel(_, _, videos) => videos.clone(),
+                _ => Arc::default(),
+            };
+            s.play_video(file.clone(), fullscreen, reel);
         } else if let Some(index) = images.iter().position(|img| img.url == file.url) {
             s.open_lightbox(images.as_ref().clone(), index, tx);
         } else if crate::api::is_file(&file.url) {

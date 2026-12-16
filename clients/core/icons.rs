@@ -140,12 +140,6 @@ pub static FILM: Icon = Icon {
     body: r#"<g fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 4v16M18 4v16M2 9h4m12 0h4M2 15h4m12 0h4"/></g>"#,
 };
 
-pub static EXPAND: Icon = Icon {
-    name: "expand",
-    view: 24.0,
-    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M4 9V4h5m6 0h5v5m0 6v5h-5M9 20H4v-5"/>"#,
-};
-
 pub static SOUND: Icon = Icon {
     name: "sound",
     view: 24.0,

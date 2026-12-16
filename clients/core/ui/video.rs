@@ -9,7 +9,6 @@ use std::time::Duration;
 
 pub(crate) struct Video {
     pub file: LightboxItem,
-    pub(super) fullscreen: bool,
     reel: Arc<[LightboxItem]>,
     playback: Playback,
     last: Option<(PlayerState, f64, Option<f64>)>,
@@ -39,7 +38,7 @@ impl Video {
 }
 
 impl AppState {
-    pub fn play_video(&mut self, file: LightboxItem, fullscreen: bool, reel: Arc<[LightboxItem]>) {
+    pub fn play_video(&mut self, file: LightboxItem, reel: Arc<[LightboxItem]>) {
         if !crate::api::is_file(&file.url) || !matches!(self.screen, Screen::Main) {
             return;
         }
@@ -59,14 +58,11 @@ impl AppState {
         };
         self.chat_files.video = Some(Video {
             file,
-            fullscreen,
             reel,
             playback,
             last: None,
         });
-        if fullscreen {
-            self.modal = ActiveModal::Video;
-        }
+        self.modal = ActiveModal::Video;
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -85,7 +81,7 @@ impl AppState {
         let Some(v) = &self.chat_files.video else { return };
         let Some(index) = v.reel.iter().position(|f| f == &v.file) else { return };
         let Some(next) = index.checked_add_signed(delta).and_then(|i| v.reel.get(i)) else { return };
-        self.play_video(next.clone(), true, v.reel.clone());
+        self.play_video(next.clone(), v.reel.clone());
     }
 
     pub fn hide_video(&mut self) {
@@ -100,9 +96,7 @@ impl AppState {
         let Some(v) = &mut self.chat_files.video else {
             return false;
         };
-        if !matches!(self.screen, Screen::Main)
-            || v.fullscreen != matches!(self.modal, ActiveModal::Video)
-        {
+        if !matches!(self.screen, Screen::Main) || !matches!(self.modal, ActiveModal::Video) {
             self.hide_video();
             return true;
         }
@@ -131,14 +125,6 @@ fn button(glyph: &'static Icon, label: &str) -> IconButton {
         .side(34.)
 }
 
-pub(super) fn inline(k: &Kit, video: &Video) -> El {
-    panel(k, video)
-        .max_w(590.)
-        .radius(12.)
-        .border(1., k.c.border_base)
-        .clip_rounded(12.)
-}
-
 pub(super) fn fullscreen(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
     let Some(v) = &s.chat_files.video else { return };
     let [top, right, bottom, left] = cx.safe_area();
@@ -157,7 +143,7 @@ pub(super) fn fullscreen(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut V
 
 fn panel(k: &Kit, v: &Video) -> El {
     let download = v.file.clone();
-    let mut header = row()
+    let header = row()
         .w_full()
         .items_center()
         .pl(14.)
@@ -179,24 +165,12 @@ fn panel(k: &Kit, v: &Video) -> El {
                     s.download_chat_file(download.url.clone(), download.name.clone(), tx);
                 })
                 .build(k),
-        );
-    if !v.fullscreen {
-        header = header.child(
-            button(&icons::EXPAND, "Expand video")
-                .on_press(|s: &mut AppState, _: &mut Tx| {
-                    if let Some(v) = &mut s.chat_files.video {
-                        v.fullscreen = true;
-                        s.modal = ActiveModal::Video;
-                    }
-                })
+        )
+        .child(
+            button(&icons::CLOSE, "Close video")
+                .on_press(|s: &mut AppState, _: &mut Tx| s.hide_video())
                 .build(k),
         );
-    }
-    let header = header.child(
-        button(&icons::CLOSE, "Close video")
-            .on_press(|s: &mut AppState, _: &mut Tx| s.hide_video())
-            .build(k),
-    );
     let panel = col().w_full().fill(k.c.bg_base).child(header);
     let message = |label: &str| {
         el().w_full().center().py(24.).px(12.).child(
@@ -212,19 +186,15 @@ fn panel(k: &Kit, v: &Video) -> El {
         Playback::Loaded(p) if !matches!(p.state(), PlayerState::Failed(_)) => p,
         _ => return panel.child(message("Can’t preview this video. Try downloading it.")),
     };
-    let (w, h) = p.natural_size().unwrap_or((16, 9));
-    let frame = if v.fullscreen {
-        el().w_full().grow(1.).min_h(0.)
-    } else {
-        el().aspect_fit(w as f32 / h as f32).max_h(360.)
-    };
     let player = p.clone();
-    let frame = frame
+    let frame = el()
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
         .fill(Color::BLACK)
         .video(p, SurfaceFit::Fit)
-        .cursor(Cursor::Pointer);
-    let frame = if v.fullscreen {
-        frame.on_drag(move |s: &mut AppState, d: &mut Drag, _: &mut Tx| {
+        .cursor(Cursor::Pointer)
+        .on_drag(move |s: &mut AppState, d: &mut Drag, _: &mut Tx| {
             if !matches!(d.phase, Phase::Up) || d.cancelled() {
                 return;
             }
@@ -235,10 +205,7 @@ fn panel(k: &Kit, v: &Video) -> El {
             } else if d.dx.hypot(d.dy) < 8. {
                 toggle(&player);
             }
-        })
-    } else {
-        frame.on_press(move |_: &mut AppState| toggle(&player))
-    };
+        });
     panel.items_center().child(frame).child(controls(p, k))
 }
 

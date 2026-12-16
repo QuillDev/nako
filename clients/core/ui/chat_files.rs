@@ -150,7 +150,7 @@ impl AppState {
         }
     }
 
-    // Fetch one visible document at a time. Full previews are separate, user-initiated requests.
+    // Fetch one visible thumbnail at a time. Full previews are separate, user-initiated requests.
     fn next_thumbnail(&mut self) {
         let files = &mut self.chat_files;
         if files.request.is_some() {
@@ -159,7 +159,11 @@ impl AppState {
         if let Some(file) = files.pending.front() {
             let request = Arc::new(());
             files.request = Some(request.clone());
-            let url = file.url.clone();
+            let url = if is_video_path(&file.name) {
+                format!("{}&thumbnail=1", file.url)
+            } else {
+                file.url.clone()
+            };
             self.send_cmd(BackendCmd::FetchPreview {
                 url,
                 thumbnail: true,
@@ -515,17 +519,17 @@ pub(super) fn media_strip(
             return reel;
         }
     }
-    if files.len() == 1 && images.len() == 1 {
+    if let Some(video) = &s.chat_files.video
+        && !video.fullscreen
+        && files.contains(&video.file)
+    {
+        reel = reel.child(super::video::inline(k, video).key("inline-video"));
+        if files.len() == 1 {
+            return reel;
+        }
+    }
+    if files.len() == 1 && (images.len() == 1 || is_video_path(&files[0].name)) {
         return tile(s, &files[0], &images, Tile::Single, k);
-    }
-    let (videos, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| {
-        is_video_path(&f.name) && crate::api::is_file(&f.url)
-    });
-    for file in videos {
-        reel = reel.child(super::video::inline(s, k, &file).key(inline_key(&file)));
-    }
-    if files.is_empty() {
-        return reel;
     }
     let (w, h) = if user { (117.0, 78.0) } else { (156.0, 104.0) };
     let mut strip = row()
@@ -559,6 +563,7 @@ fn tile(
     };
     let grid = matches!(layout, Tile::Grid(..));
     let image = is_image_path(&file.name);
+    let video = is_video_path(&file.name) && crate::api::is_file(&file.url);
     let failed = s.failed_images.contains(&file.url)
         || s.fetched_images
             .get(&file.url)
@@ -571,7 +576,13 @@ fn tile(
         )
     });
     let download = failed || (!previewable_file(&file.name) && !browser_preview);
-    let action = if download { "Download" } else { "View" };
+    let action = if download {
+        "Download"
+    } else if video {
+        "Play"
+    } else {
+        "View"
+    };
     let mut button = col()
         .key(if grid {
             format!("grid-{}", file.url)
@@ -586,7 +597,7 @@ fn tile(
         .label(format!("{action} {}", file.name))
         .radius(8.0)
         .hover_fill(k.c.hover);
-    let visual = if let Some(img) = s
+    let mut visual = if let Some(img) = s
         .fetched_images
         .get(&file.url)
         .filter(|img| img.error().is_none())
@@ -599,9 +610,6 @@ fn tile(
                 SurfaceFit::Fill
             },
         )
-    } else if is_video_path(&file.name) {
-        el().size(w, h).fill(k.c.layer_02).center()
-            .child(icon(&icons::PLAY, 24.0).color(k.c.icon_base))
     } else if let Some(thumb) = s.chat_files.thumbnails.get(&file.url) {
         thumb.render(k, w, h)
     } else if failed || !previewable_file(&file.name) {
@@ -617,6 +625,15 @@ fn tile(
         }
         el().size(w, h).fill(k.c.layer_02)
     };
+    if video {
+        visual = visual.center().child(
+            el().size(32., 32.)
+                .radius(16.)
+                .fill(Color::BLACK)
+                .center()
+                .child(icon(&icons::PLAY, 16.).color(Color::WHITE)),
+        );
+    }
     button = button.child(
         visual
             .radius(8.0)
@@ -643,6 +660,8 @@ fn tile(
         let from_sheet = matches!(s.modal, ActiveModal::ChatFiles);
         if download {
             s.download_chat_file(file.url.clone(), file.name.clone(), tx);
+        } else if video && !grid {
+            s.play_video(file.clone(), false);
         } else if let Some(index) = images.iter().position(|img| img.url == file.url) {
             s.open_lightbox(images.as_ref().clone(), index, tx);
         } else if crate::api::is_file(&file.url) {

@@ -515,6 +515,7 @@ impl Table {
 }
 
 pub(super) enum Thumbnail {
+    Video(Option<Image>),
     Page(Image, f32),
     Lines(Vec<Vec<String>>),
     Unavailable,
@@ -524,6 +525,8 @@ impl Thumbnail {
     pub(super) fn render(&self, k: &Kit, w: f32, h: f32) -> El {
         let base = col().size(w, h).clip_rounded(8.0).fill(k.c.layer_01);
         match self {
+            Self::Video(Some(frame)) => base.pixels_fit(frame.pixels(), rune::SurfaceFit::Fit),
+            Self::Video(None) => base,
             Self::Page(page, ratio) => base.child(
                 rune::el()
                     .size(w, w * ratio)
@@ -564,6 +567,11 @@ impl AppState {
         let Some((url, name)) = self.chat_files.thumbnail_target() else {
             return;
         };
+        if crate::model::is_video_path(&name) {
+            let frame = bytes.map(|jpeg| self.image_cache.load(jpeg));
+            self.finish_thumbnail(request, url, Thumbnail::Video(frame));
+            return;
+        }
         let Some(bytes) = bytes else {
             self.finish_thumbnail(request, url, Thumbnail::Unavailable);
             return;

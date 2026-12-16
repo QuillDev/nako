@@ -123,6 +123,7 @@ pub fn file(query: FileQuery) -> Call<Raw> {
     params.append_pair("path", &query.path);
     if let Some(value) = &query.row { params.append_pair("row", value); }
     if let Some(value) = &query.download { params.append_pair("download", value); }
+    if let Some(value) = &query.thumbnail { params.append_pair("thumbnail", value); }
     let query = params.finish();
     if !query.is_empty() { path.push('?'); path.push_str(&query); }
     Call::new(Method::GET, path, Body::None)

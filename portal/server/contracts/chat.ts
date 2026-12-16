@@ -10,7 +10,7 @@ const message = z.object({ text });
 export const CreateMessage = message.extend({ model: ModelSelection.optional() });
 export const SendMessage = message.extend({ id: text.optional() });
 export const PageQuery = z.object({ paging: text.optional(), since: text.optional(), before: text.optional() });
-export const FileQuery = z.object({ session: text, path: text, row: text.optional(), download: text.optional() });
+export const FileQuery = z.object({ session: text, path: text, row: text.optional(), download: text.optional(), thumbnail: text.optional() });
 
 export const endpoints = {
   "GET /api/sessions": {
